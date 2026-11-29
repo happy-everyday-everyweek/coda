@@ -22,8 +22,10 @@ class CodaApp : Application() {
         // 进程守卫（#818）：CrashActivity 跑在 :crash 进程，onCreate 每个进程
         // 都会走。MCP 服务器、扩展二进制释放、更新清理都只能主进程做——
         // :crash 里再跑一遍会端口冲突、与主进程并发写同一运行目录。
-        if (!isMainProcess()) return
+        // 主题模式与进程无关：:crash 进程的崩溃页也要跟随用户选择的浅色/深色，
+        // 所以先应用夜模式再走进程守卫；readNightMode 自带异常回退，进程内执行无副作用
         AppCompatDelegate.setDefaultNightMode(readNightMode())
+        if (!isMainProcess()) return
         // 手机控制：开关开启时恢复本地 MCP 服务器（供内核连接）
         try {
             PhoneControl.startIfEnabled(this)

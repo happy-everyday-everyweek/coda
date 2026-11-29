@@ -24,7 +24,7 @@ internal object DownloadOutcome {
         /** 其它非 2xx：按未知 HTTP 失败处理。 */
         HTTP_OTHER,
 
-        /** 连接重置、TLS 失败、磁盘写满等 IO 问题。 */
+        /** 连接重置、TLS 失败等网络 IO 问题：多为当前源抖动，换源合理。与源无关的本地写入失败归 [PLACE_FAILED]，不落在这里。 */
         IO,
 
         /** 长度或 sha256 不符：内容坏了，必须换源而不是重试同一个。 */

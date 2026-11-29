@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.util.UUID
 
 /**
  * 把下载好并校验通过的临时文件放到最终位置。
@@ -44,7 +45,14 @@ internal object AssetPlacement {
         // 复制先写目标同目录的 staging 再 rename（OCR #823）：直接写 target
         // 会让进程被杀/并发 ensure 的 step-1 校验看到半截文件，无 sha256 的
         // spec 甚至能把截断文件当成品。失败只删自己的 staging，绝不动已有 target。
-        val staging = File(target.parentFile, target.name + "." + System.nanoTime() + ".staging")
+        // staging 名用 UUID 而不是 nanoTime：nanoTime 跨线程/跨调用不保证唯一，
+        // 并发 place 同一 target 时可能算出同名 staging，一方 finally 删掉另一方的
+        // 半成品文件，报出莫名的「复制长度不符」。UUID 让每次就位独占自己的 staging。
+        val staging =
+            File(
+                target.parentFile,
+                target.name + "." + UUID.randomUUID() + ".staging",
+            )
         val copyError =
             runCatching {
                 try {

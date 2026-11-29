@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 工作区根目录的选择与旧目录迁移决策（#764、#765、#769）。
@@ -100,5 +101,25 @@ internal object WorkspaceRoots {
      * （TOCTOU），拷贝失败后核对 FileAlreadyExistsException，确认不是并发写入
      * 才允许走到这里。新增调用方时必须复刻同样的前置检查。
      */
-    fun discardPartial(brand: File): Boolean = runCatching { brand.deleteRecursively() }.getOrDefault(false)
+    fun discardPartial(brand: File): Boolean = runCatching { deleteTree(brand) }.getOrDefault(false)
+
+    /**
+     * 不跟随目录符号链接的递归删除（OCR medium）。
+     *
+     * 实测本项目所用 kotlin-stdlib 2.2.20 的 [File.deleteRecursively] 会顺着目录符号
+     * 链接下钻：链接条目经 listFiles 拿到后 isDirectory 为 true，walk 便进入链接目标
+     * 删其内容。brand 里若混入指向工作区之外的链接，会把链接目标里的用户数据一并
+     * 删掉。这里先用 [Files.isSymbolicLink] 挡住链接：链接本体按文件删（delete 只删
+     * 链接、不碰目标），只有真实目录才下钻，删到哪一步都越不出 brand 这棵树。
+     */
+    private fun deleteTree(file: File): Boolean {
+        if (Files.isSymbolicLink(file.toPath())) return file.delete() || !file.exists()
+        var ok = true
+        if (file.isDirectory) {
+            file.listFiles()?.forEach { child ->
+                if (!deleteTree(child)) ok = false
+            }
+        }
+        return (file.delete() || !file.exists()) && ok
+    }
 }

@@ -3,6 +3,7 @@ package com.coda.mobileui.core
 import android.content.Context
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 启动时的静默更新：查到新版本就在后台把包下好，不打扰用户。
@@ -27,6 +28,12 @@ internal object SilentUpdater {
     private val started = AtomicBoolean(false)
 
     /**
+     * 是否有流程正在跑。started 锁住不等于在跑：流程失败后闸门也会一直锁着
+     * （约束 2「失败不重试」），所以 takeReady 复位闸门前要单独确认这个标记。
+     */
+    private val inFlight = AtomicBoolean(false)
+
+    /**
      * 已经下好、可以安装的包。
      *
      * 结果与文件必须成对发布：拆成两个 volatile 字段时，读者可能看到不成对的组合，
@@ -41,16 +48,24 @@ internal object SilentUpdater {
     }
 
     /** 最近一次后台下载完成的包；单个引用发布，保证成对可见。 */
-    @Volatile
-    private var ready: Ready? = null
+    private val readyRef = AtomicReference<Ready?>()
+
+    /**
+     * 一次读取取回成对的（结果，文件），避免两个 getter 各读一次 volatile
+     * 期间被新流程覆盖或被 [takeReady] 清空，拿到不成对的组合。
+     */
+    fun readyPair(): Pair<UpdateChecker.Result, File>? {
+        val snapshot = readyRef.get() ?: return null
+        return if (snapshot.usable()) snapshot.result to snapshot.file else null
+    }
 
     /** 已就绪的包（可能已被系统清理，用 [Ready.usable] 判断）。 */
     val readyFile: File?
-        get() = ready?.takeIf { it.usable() }?.file
+        get() = readyPair()?.second
 
     /** 已就绪包对应的更新信息。 */
     val readyResult: UpdateChecker.Result?
-        get() = ready?.takeIf { it.usable() }?.result
+        get() = readyPair()?.first
 
     /** 上一次静默流程的结论，用于排查（不上界面）。 */
     @Volatile
@@ -60,7 +75,8 @@ internal object SilentUpdater {
     /**
      * 查一次并在需要时下载。
      *
-     * 同步执行，必须放后台线程；结果通过 [onReady] 回调交出，无结果时不回调。
+     * 同步执行，必须放后台线程（主线程调用会被直接拒绝并记 error）；
+     * 结果通过 [onReady] 回调交出，无结果时不回调。
      *
      * @param onReady 下载完成（或发现同版本已存在）时回调，**切到主线程**执行，
      */
@@ -68,107 +84,138 @@ internal object SilentUpdater {
         ctx: Context,
         onReady: ((UpdateChecker.Result, File) -> Unit)? = null,
     ) {
+        // 契约是同步阻塞、必须后台线程（否则主线程会 ANR / NetworkOnMainThreadException）。
+        // 在代码里强制，而不是只靠 KDoc；放在闸门之前：拒绝不算跑过，闸门保持打开。
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            lastOutcome = "在主线程调用，已拒绝"
+            AppLog.e(TAG, "checkAndFetch 必须在后台线程调用")
+            return
+        }
+
         if (!started.compareAndSet(false, true)) {
             // 已经跑过：如果上次下好了，这次直接把它交出去，不重复下载。
-            AppLog.i(TAG, "已在本次会话执行过，跳过；上次结果=$lastOutcome")
             // 有效性判定统一走 Ready.usable()，不再各调用点各写一套。
-            ready?.takeIf { it.usable() }?.let { deliver(onReady, it.result, it.file) }
-            return
-        }
-
-        // 全链路用 INFO 而不是 DEBUG：AppLog.minLevel 默认就是 INFO，
-        // 用 d() 写的行在正式包里会被直接丢弃，等于没埋点。
-        // 进度步进在这里复位，不依赖 started 闸门隐式保证「只跑一次所以不用重置」。
-        lastStepLogged = -1
-        val t0 = System.currentTimeMillis()
-        AppLog.i(
-            TAG,
-            "开始静默更新检查 current=${UpdateChecker.currentVersionCode}" +
-                "(${UpdateChecker.currentVersionName}) channel=${UpdateChecker.channel}",
-        )
-
-        if (!UpdateInstaller.isSupportedAbi()) {
-            lastOutcome = "架构不支持，跳过"
-            AppLog.w(TAG, "架构不支持，跳过（SUPPORTED_ABIS 无 arm64）")
-            return
-        }
-
-        val r =
-            try {
-                UpdateChecker.check(ctx, onLog = { AppLog.i(TAG, it) })
-            } catch (t: Exception) {
-                lastOutcome = "检查失败：${t.javaClass.simpleName}: ${t.message}"
-                AppLog.e(TAG, "检查抛异常：$lastOutcome", t)
+            val cached = readyRef.get()
+            if (cached != null && !cached.usable()) {
+                // 文件被系统清理是瞬态原因：清掉失效快照后本线程继续走完整流程，
+                // 否则 started 永远为 true，本进程再也无法重新下载（与 takeReady
+                // 里 OCR #819 的处理意图一致）。下载按版本号命名，天然幂等。
+                // 但接手必须排他：有流程在跑时绝不能再起一个下载去抢同一个
+                // .part 文件；CAS 清理也必须赢——两个线程同时读到这份 stale
+                // 快照时，只有清成功的那一个继续，输的直接退出。
+                if (inFlight.get()) {
+                    AppLog.i(TAG, "已有流程在跑，跳过")
+                    return
+                }
+                if (!readyRef.compareAndSet(cached, null)) {
+                    // 快照刚被并发方动过（发布了新包或已被清理）：交给对方驱动。
+                    val fresh = readyRef.get()
+                    if (fresh != null && fresh.usable()) {
+                        deliver(onReady, fresh.result, fresh.file)
+                    }
+                    return
+                }
+                AppLog.w(TAG, "上次的包已不存在，重新走完整流程")
+            } else {
+                AppLog.i(TAG, "已在本次会话执行过，跳过；上次结果=$lastOutcome")
+                cached?.let { deliver(onReady, it.result, it.file) }
                 return
             }
-        val checkMs = System.currentTimeMillis() - t0
-        if (!r.ok) {
-            lastOutcome = "检查失败：${r.error}"
-            AppLog.w(TAG, "检查失败（${checkMs}ms）：${r.error}")
-            return
-        }
-        if (!r.hasUpdate) {
-            lastOutcome = "已是最新"
-            AppLog.i(TAG, "已是最新（${checkMs}ms）远端最高=${r.versionCode}")
-            return
         }
 
-        AppLog.i(
-            TAG,
-            "发现新版本 ${r.versionCode}（${r.versionName}）" +
-                " 大小=${fmtSize(r.apkSize)} 渠道=${r.tag} 当前=${UpdateChecker.currentVersionCode}" +
-                " sha256=${r.sha256?.take(12) ?: "无"}",
-        )
+        inFlight.set(true)
+        try {
+            // 进度步进只属于这一次流程，改成局部变量由进度闭包捕获：
+            // 放在实例字段上时两段并发流程会互相把 step 推高，丢掉一整段进度日志。
+            var lastStepLogged = -1
+            val t0 = System.currentTimeMillis()
+            AppLog.i(
+                TAG,
+                "开始静默更新检查 current=${UpdateChecker.currentVersionCode}" +
+                    "(${UpdateChecker.currentVersionName}) channel=${UpdateChecker.channel}",
+            )
 
-        // 同版本已经下好时 download() 会直接复用，这里先探一下，
-        // 免得日志里出现一段没有意义的「再下一次」。
-        val t1 = System.currentTimeMillis()
-        val file =
-            try {
-                UpdateInstaller.download(
-                    ctx,
-                    r,
-                    onProgress = { done, total ->
-                        // 进度回调太密，只在 25% 的整数倍上落日志，避免刷爆文件。
-                        if (total > 0) {
-                            val p = (done * 100 / total).toInt()
-                            // 按步进比较而不是精确命中 25 的倍数：进度是按块跳变的，
-                            // 快速下载可能 12 → 41 → 78，倍数一个都命中不了、日志一行不出。
-                            val step = p / 25
-                            if (step > lastStepLogged) {
-                                lastStepLogged = step
-                                AppLog.i(TAG, "下载进度 $p%（${fmtSize(done)}/${fmtSize(total)}）")
+            if (!UpdateInstaller.isSupportedAbi()) {
+                lastOutcome = "架构不支持，跳过"
+                AppLog.w(TAG, "架构不支持，跳过（SUPPORTED_ABIS 无 arm64）")
+                return
+            }
+
+            val r =
+                try {
+                    UpdateChecker.check(ctx, onLog = { AppLog.i(TAG, it) })
+                } catch (t: Exception) {
+                    lastOutcome = "检查失败：${t.javaClass.simpleName}: ${t.message}"
+                    AppLog.e(TAG, "检查抛异常：$lastOutcome", t)
+                    return
+                }
+            val checkMs = System.currentTimeMillis() - t0
+            if (!r.ok) {
+                lastOutcome = "检查失败：${r.error}"
+                AppLog.w(TAG, "检查失败（${checkMs}ms）：${r.error}")
+                return
+            }
+            if (!r.hasUpdate) {
+                lastOutcome = "已是最新"
+                AppLog.i(TAG, "已是最新（${checkMs}ms）远端最高=${r.versionCode}")
+                return
+            }
+
+            AppLog.i(
+                TAG,
+                "发现新版本 ${r.versionCode}（${r.versionName}）" +
+                    " 大小=${fmtSize(r.apkSize)} 渠道=${r.tag} 当前=${UpdateChecker.currentVersionCode}" +
+                    " sha256=${r.sha256?.take(12) ?: "无"}",
+            )
+
+            // 同版本已经下好时 download() 会直接复用，这里先探一下，
+            // 免得日志里出现一段没有意义的「再下一次」。
+            val t1 = System.currentTimeMillis()
+            val file =
+                try {
+                    UpdateInstaller.download(
+                        ctx,
+                        r,
+                        onProgress = { done, total ->
+                            // 进度回调太密，只在 25% 的整数倍上落日志，避免刷爆文件。
+                            if (total > 0) {
+                                val p = (done * 100 / total).toInt()
+                                // 按步进比较而不是精确命中 25 的倍数：进度是按块跳变的，
+                                // 快速下载可能 12 → 41 → 78，倍数一个都命中不了、日志一行不出。
+                                val step = p / 25
+                                if (step > lastStepLogged) {
+                                    lastStepLogged = step
+                                    AppLog.i(TAG, "下载进度 $p%（${fmtSize(done)}/${fmtSize(total)}）")
+                                }
                             }
-                        }
-                    },
-                    onLog = { AppLog.i(TAG, it) },
-                )
-            } catch (t: Exception) {
-                lastOutcome = "下载异常：${t.javaClass.simpleName}: ${t.message}"
-                AppLog.e(TAG, "下载抛异常：$lastOutcome", t)
+                        },
+                        onLog = { AppLog.i(TAG, it) },
+                    )
+                } catch (t: Exception) {
+                    lastOutcome = "下载异常：${t.javaClass.simpleName}: ${t.message}"
+                    AppLog.e(TAG, "下载抛异常：$lastOutcome", t)
+                    return
+                }
+            val dlMs = System.currentTimeMillis() - t1
+            if (file == null) {
+                // 静默路径不提示失败：弱网下很常见，下个版本再查即可。
+                lastOutcome = "下载失败（${dlMs}ms）"
+                AppLog.w(TAG, "后台下载失败，本次不再重试。耗时 ${dlMs}ms")
                 return
             }
-        val dlMs = System.currentTimeMillis() - t1
-        if (file == null) {
-            // 静默路径不提示失败：弱网下很常见，下个版本再查即可。
-            lastOutcome = "下载失败（${dlMs}ms）"
-            AppLog.w(TAG, "后台下载失败，本次不再重试。耗时 ${dlMs}ms")
-            return
+
+            readyRef.set(Ready(r, file))
+            lastOutcome = "已就绪：${file.name}"
+            AppLog.i(
+                TAG,
+                "后台下载完成 ${file.name} 体积=${fmtSize(file.length())} 耗时=${dlMs}ms" +
+                    " 总计=${System.currentTimeMillis() - t0}ms",
+            )
+            deliver(onReady, r, file)
+        } finally {
+            inFlight.set(false)
         }
-
-        ready = Ready(r, file)
-        lastOutcome = "已就绪：${file.name}"
-        AppLog.i(
-            TAG,
-            "后台下载完成 ${file.name} 体积=${fmtSize(file.length())} 耗时=${dlMs}ms" +
-                " 总计=${System.currentTimeMillis() - t0}ms",
-        )
-        deliver(onReady, r, file)
     }
-
-    /** 上一次记过日志的进度步进（每 25% 一档），每次流程开始时复位。 */
-    @Volatile
-    private var lastStepLogged = -1
 
     /**
      * 把就绪结果交给调用方，统一切到主线程。
@@ -206,18 +253,25 @@ internal object SilentUpdater {
      * 就不必再走一遍查询与下载，直接给用户「立即安装」。
      */
     fun takeReady(): Pair<UpdateChecker.Result, File>? {
-        val snapshot = ready ?: return null
-        if (!snapshot.usable()) {
-            AppLog.w(TAG, "已记录的包不存在了（可能被系统清理）：${snapshot.file.absolutePath}")
-            // 清掉失效状态：留着它会让后续每次调用都重复打同一条告警。
-            ready = null
-            // OCR #819：只清 ready 不复位 started，下次 checkAndFetch 会被闸门
-            // 挡住又发现 ready==null，本进程再也无法重新下载。系统清缓存是
-            // 瞬态原因，必须放行完整流程（下载按版本号命名，天然幂等）。
-            started.set(false)
+        val snapshot = readyRef.get() ?: return null
+        if (snapshot.usable()) {
+            AppLog.i(TAG, "复用已下载的包：${snapshot.file.name}（${fmtSize(snapshot.file.length())}）")
+            return snapshot.result to snapshot.file
+        }
+        AppLog.w(TAG, "已记录的包不存在了（可能被系统清理）：${snapshot.file.absolutePath}")
+        // 只有仍然是这份失效快照时才清理：CAS 防止把并发刚发布的新包误删。
+        if (!readyRef.compareAndSet(snapshot, null)) {
+            AppLog.i(TAG, "失效快照已被并发更新，放弃本次清理")
             return null
         }
-        AppLog.i(TAG, "复用已下载的包：${snapshot.file.name}（${fmtSize(snapshot.file.length())}）")
-        return snapshot.result to snapshot.file
+        // OCR #819：只清 ready 不复位 started，下次 checkAndFetch 会被闸门
+        // 挡住又发现 ready==null，本进程再也无法重新下载。系统清缓存是
+        // 瞬态原因，必须放行完整流程（下载按版本号命名，天然幂等）。
+        // 但有流程正在跑时不能复位闸门：那等于下载中途重新开门，第二个线程
+        // 会跟着抢同一个 .part 文件；跑着的那条结束时自然会发布新包或锁住闸门。
+        if (!inFlight.get()) {
+            started.set(false)
+        }
+        return null
     }
 }

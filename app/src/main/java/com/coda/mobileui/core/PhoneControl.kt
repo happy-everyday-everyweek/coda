@@ -19,6 +19,10 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 手机控制业务错误（转成 MCP 工具错误返回）。 */
@@ -46,6 +50,7 @@ object PhoneControl {
     fun isEnabled(ctx: Context): Boolean = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("enabled", false)
 
     /** 会话 token：首次生成后持久化；写进 MCP 配置的 Authorization 头。 */
+    @Synchronized
     fun token(ctx: Context): String {
         val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val existing = sp.getString("token", null)
@@ -127,6 +132,7 @@ object PhoneControl {
      * 配置读取失败时直接返回 false：把损坏文件当成空对象会把用户其它 MCP 配置一起覆盖掉。
      * 写入走临时文件再替换，避免中断留下半个 JSON。
      */
+    @Synchronized
     fun syncMcpConfig(
         ctx: Context,
         enable: Boolean,
@@ -167,8 +173,13 @@ object PhoneControl {
                 servers.remove(SERVER_NAME)
             }
             f.parentFile?.mkdirs()
-            val tmp = File(f.parentFile, "config.json.coda-tmp")
-            tmp.writeText(root.toString(2))
+            // 每次调用用唯一临时文件，避免并发调用互踩同一个固定名 tmp；
+            // 写入后 fsync 再原子改名，中断不会留下半个 JSON。
+            val tmp = File.createTempFile("config.json.coda-", ".tmp", f.parentFile)
+            FileOutputStream(tmp).use { out ->
+                out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
             if (!tmp.renameTo(f)) {
                 tmp.delete()
                 false
@@ -208,7 +219,23 @@ class PhoneControlServer(
     @Volatile
     var isRunning = false
         private set
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
+
+    /**
+     * 连接处理线程池：固定上限，满员即拒绝（拒绝时由 acceptLoop 关闭该 socket），
+     * 避免本地进程连发连接把线程/内存耗尽（单请求最长可占线程 30s）。
+     */
+    private val connPool =
+        ThreadPoolExecutor(
+            MAX_CONN_THREADS,
+            MAX_CONN_THREADS,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+        ) { r -> Thread(r, "coda-phone-conn") }
+            .apply { allowCoreThreadTimeOut(true) }
 
     /** 服务器是否真实存活（socket 仍有效且未被停用）。 */
     fun isAlive(): Boolean {
@@ -230,11 +257,16 @@ class PhoneControlServer(
 
     fun stop() {
         isRunning = false
-        try {
-            serverSocket?.close()
-        } catch (_: Throwable) {
+        // 清空引用与 close 放进同一把锁：避免 acceptLoop 的 finally 读到旧引用后再写 null，
+        // 造成「看起来已停止但 socket 仍占着端口」的错位状态。
+        synchronized(this) {
+            try {
+                serverSocket?.close()
+            } catch (_: Throwable) {
+            }
+            serverSocket = null
         }
-        serverSocket = null
+        connPool.shutdown()
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -246,7 +278,12 @@ class PhoneControlServer(
                     } catch (_: Throwable) {
                         break
                     }
-                Thread({ handleConnection(socket) }, "coda-phone-conn").start()
+                try {
+                    connPool.execute { handleConnection(socket) }
+                } catch (_: RejectedExecutionException) {
+                    // 满员：直接关闭连接，客户端重试即可，不再为每个连接起一个无限线程。
+                    runCatching { socket.close() }
+                }
             }
         } finally {
             // accept 循环意外结束（如 socket 被系统回收）：复位状态，避免界面误报“运行中”。
@@ -254,7 +291,9 @@ class PhoneControlServer(
             // 还必须关掉监听 socket：只复位标志的话端口仍被占着，
             // 之后即便先 stopServer 再 startServer 也绑不上，服务无法恢复（#363）。
             runCatching { ss.close() }
-            if (serverSocket === ss) serverSocket = null
+            synchronized(this) {
+                if (serverSocket === ss) serverSocket = null
+            }
         }
     }
 
@@ -274,6 +313,7 @@ class PhoneControlServer(
             method = parts[0].uppercase()
             path = parts[1].substringBefore('?')
             var contentLength = 0
+            var sawContentLength = false
             var auth: String? = null
             var headerCount = 0
             var headerBytes = 0
@@ -292,7 +332,17 @@ class PhoneControlServer(
                 val name = line.substring(0, idx).trim().lowercase()
                 val value = line.substring(idx + 1).trim()
                 when (name) {
-                    "content-length" -> contentLength = value.toIntOrNull() ?: 0
+                    "content-length" -> {
+                        val parsed = value.toIntOrNull()
+                        // 非法或重复的 Content-Length 是畸形帧头：明确回 400，
+                        // 不能静默当成 0（等于把坏请求当作无 body 接受）。
+                        if (parsed == null || sawContentLength) {
+                            writeEmpty(output, 400)
+                            return
+                        }
+                        sawContentLength = true
+                        contentLength = parsed
+                    }
                     "authorization" -> auth = value
                     "transfer-encoding" -> chunked = value.contains("chunked", ignoreCase = true)
                 }
@@ -426,6 +476,7 @@ class PhoneControlServer(
         private const val MAX_HEADER_TOTAL = 64 * 1024
         private const val MAX_HEADER_COUNT = 100
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        private const val MAX_CONN_THREADS = 4
     }
 }
 

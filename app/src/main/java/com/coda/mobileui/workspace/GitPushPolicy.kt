@@ -25,6 +25,9 @@ internal object GitPushPolicy {
      * `symbolic-ref --short -q HEAD` 的成败直接得知（[Git.branchOrNull]），
      * 不再按「像不像十六进制 hash」猜：`deadbeef`、`cafe123` 都是合法分支名，
      * 旧的 hex 启发式会把这些分支的推送误杀（OCR medium）。
+     *
+     * 注意：现实调用路径里，push 只在 stderr 含「no upstream branch」时才调用本方法；
+     * detached HEAD 的推送报的是另一条消息，因此 detached 分支只是防御性兜底。
      */
     fun decide(
         firstError: String,
@@ -32,7 +35,12 @@ internal object GitPushPolicy {
         branch: String?,
     ): Decision {
         val shown = branch ?: ""
-        if (!firstError.contains("no upstream branch")) {
+        // detached HEAD 的 push 报的是「You are not currently on a branch」，
+        // 不会带 "no upstream branch"；先判分支，避免远端数量把真正原因盖掉。
+        // （现实路径里 push 只在 stderr 带 "no upstream branch" 时才进来，这里是防御性兜底。）
+        if (branch.isNullOrEmpty()) return Decision(null, shown, "当前不在具名分支上（detached HEAD）")
+        // git 的消息会被 gettext 翻译，措辞也随版本变化：大小写不敏感匹配。
+        if (!firstError.contains("no upstream branch", ignoreCase = true)) {
             return Decision(null, shown, "不是缺少上游分支的错误")
         }
         val names = remotes.map { it.trim() }.filter { it.isNotEmpty() }
@@ -42,7 +50,6 @@ internal object GitPushPolicy {
         }
         val remote = names[0]
         if (!safeRef(remote)) return Decision(null, shown, "远端名不合法：${sanitizeForDisplay(remote)}")
-        if (branch.isNullOrEmpty()) return Decision(null, shown, "当前不在具名分支上（detached HEAD）")
         if (!safeRef(branch)) return Decision(null, shown, "分支名不合法：${sanitizeForDisplay(branch)}")
         return Decision(remote, branch, "")
     }

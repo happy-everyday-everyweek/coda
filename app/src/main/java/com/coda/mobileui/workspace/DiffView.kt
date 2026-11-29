@@ -164,7 +164,9 @@ internal class DiffView(
         // 交给 Group 的一律是副本：Group.lines 声明成 List，实际别名可变缓冲会被后续改动带跑。
         val groups = byName.map { (name, list) -> Group(name, list.toList()) }.toMutableList()
         // 没有 diff 头的纯文本也会成一组，放在最前面；是否成组显式带回给调用方。
-        val hasPreamble = preamble.isNotEmpty()
+        // 只有真的有内容才算前导组（OCR medium）：diff 文本以空行开头时，
+        // preamble 里是空串，isNotEmpty 会凭空渲染一张无名空卡片。
+        val hasPreamble = preamble.any { it.isNotBlank() }
         if (hasPreamble) groups.add(0, Group("", preamble.toList()))
         // total 只数 diff --git 头、前导组不占数；去掉 coerceAtLeast 兜底——
         // 前导组会让 groups.size 比 total 多 1，那行兜底把它算进 total，

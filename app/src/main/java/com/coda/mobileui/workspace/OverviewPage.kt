@@ -39,6 +39,9 @@ class OverviewPage(
     private var snapshot: Snapshot? = null
     private var loading = false
 
+    /** loading 期间到来的刷新请求不静默丢弃：记一笔，在途请求结束后补跑一次（见 refresh）。 */
+    private var refreshPending = false
+
     /** 加载失败的原因；非空时页面显示错误而不是永远「读取中」（#547）。 */
     private var loadError: String? = null
 
@@ -92,7 +95,12 @@ class OverviewPage(
     }
 
     private fun refresh() {
-        if (loading) return
+        if (loading) {
+            // 记录一次挂起刷新：在途请求结束（含结果被丢弃的守卫分支）后再补跑一遍，
+            // 避免这次请求静默丢失、页面停在旧数据上。
+            refreshPending = true
+            return
+        }
         loading = true
         loadError = null
         render()
@@ -103,6 +111,7 @@ class OverviewPage(
                 // 同 Git 失败路径：出错时不再保留上一个仓库的旧提交列表。
                 snapshot = null
                 render()
+                runPendingRefresh()
                 return@ensureEnv
             }
             // 在主线程先钉住本次要读的目录：任务执行期间用户可能切换根目录，
@@ -124,8 +133,10 @@ class OverviewPage(
                         loadError = null
                         snapshot = result
                         render()
+                        runPendingRefresh()
                     } else {
                         loading = false
+                        runPendingRefresh()
                     }
                 },
                 // 不传 onError 的话，任何 Git 异常都会让 loading 永远为 true，
@@ -139,12 +150,21 @@ class OverviewPage(
                         // 的提交列表，报错与陈旧数据同屏互相矛盾。
                         snapshot = null
                         render()
+                        runPendingRefresh()
                     } else {
                         loading = false
+                        runPendingRefresh()
                     }
                 },
             )
         }
+    }
+
+    /** 在途请求收尾后补跑挂起的刷新；此刻 loading 已为 false，不会形成排队链。 */
+    private fun runPendingRefresh() {
+        if (!refreshPending) return
+        refreshPending = false
+        refresh()
     }
 
     private fun render() {
@@ -204,7 +224,9 @@ class OverviewPage(
 
     /** 只重建任务区块；其余部分与 controller 状态无关，保持原样以免滚动位置被重置。 */
     private fun renderTasksOnly(todos: List<ZParse.ZTodo>) {
-        lastTodos = todos
+        // 存内容快照而不是同一个可变 list 的引用（OCR high）：controller 原地增删时
+        // 下面的 == 会因同一实例直接判定相等，任务区块永远不再刷新。
+        lastTodos = todos.toList()
         val box = taskBox ?: return
         box.removeAllViews()
         if (todos.isEmpty()) {

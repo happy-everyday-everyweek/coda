@@ -257,8 +257,11 @@ internal fun TextView.crossFadeText(
     newText: CharSequence,
     duration: Long = 110L,
 ) {
-    if (text == newText) return
+    // 先取消再比较（OCR high）：text==newText 早退时，在途 crossFade 的取消
+    // 闭包仍会在之后把旧的 newText 写进来并胜出。先 cancel 冲掉挂起的
+    // applyNow(false)（它会更新 text），比较才基于最新文本。
     animate().cancel()
+    if (text == newText) return
     // withEndAction 只在正常结束时执行：动画被取消（列表行回收、视图 detach、
     // 竞争动画）时不会触发，视图就永久停在 alpha=0、文本还是旧的。
     // 这里把取消也当成一次收尾，且只应用一次。
@@ -319,7 +322,12 @@ internal fun View.enterFrom(
     offsetYPx: Float,
     duration: Long = Motion.PANEL_MS,
 ) {
+    // 先摘监听器再取消（OCR medium）：视图正处于 exitTo 时，animate().cancel()
+    // 会同步派发退场监听器的 cancel 路径，fire() 把 stale 的 after（清理/导航）
+    // 跑掉。摘掉后取消静默，再手动清退场标记，之后的 exitTo 不会被陈旧标记挡住。
+    clearAnimatorListener()
     animate().cancel()
+    exitingViews.remove(this)
     alpha = 0f
     translationY = offsetYPx
 

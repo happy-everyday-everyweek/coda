@@ -51,7 +51,11 @@ export function planRender(prev, next) {
   const b = next || [];
   if (b.length < a.length) return { rebuild: true, append: [], update: [] };
   for (let i = 0; i < a.length; i++) {
-    if ((a[i].id ?? i) !== (b[i].id ?? i)) {
+    // /api/state 的每条消息都带 id（服务端对缺 id 消息合成稳定 id，见
+    // WebUiHost.stateJson/ZParse）。两侧都缺 id 时 `undefined !== undefined`
+    // 恒为 false，同长窗口滑动会被误判成就地更新——显式把缺 id 当作对不
+    // 上，按错位整表重建，宁可重建也不静默错位。
+    if (!a[i].id || !b[i].id || a[i].id !== b[i].id) {
       return { rebuild: true, append: [], update: [] };
     }
   }
@@ -185,7 +189,9 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
       // HTTP 层失败文案与停止侧共用同一套拼装（服务端 error 优先，其次状态码）。
       const msg = httpFailureMessage('发送失败', r, j);
       if (msg) {
-        alert(msg);
+        // alert 同样由调用方注入：若它抛错会被下面的 catch 重新分类成
+        // 「网络失败」，把可诊断的 HTTP 失败盖成断线文案。兜住，分类保持不变。
+        try { alert(msg); } catch (_) {}
         return { sent: false, reason: 'error' };
       }
       // 成功路径的本地回调：若在这里抛错，会被下面的 catch 重新分类成
@@ -193,7 +199,10 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
       try { clearInput(); refresh(); } catch (_) {}
       return { sent: true };
     } catch (e) {
-      alert(failureMessage('发送失败', e));
+      // alert 同样由调用方注入：兜住，保证网络失败也稳定返回
+      // { sent: false, reason: 'network' }——否则它抛错会让 send() reject，
+      // 调用方（未 await/catch）拿到 unhandled rejection 还丢掉失败分类。
+      try { alert(failureMessage('发送失败', e)); } catch (_) {}
       return { sent: false, reason: 'network' };
     } finally {
       busyTo(false);
@@ -226,9 +235,10 @@ export function createStopper({ request, notify, onNetworkError, refresh }) {
       message = stopErrorMessage(r, j);
       ok = !message;
     } catch (e) {
-      // 这里只兜请求/网络异常。notify 不放在 try 内（见下），否则它抛错会被
-      // 当成网络异常、把一次正常/已拿到 HTTP 失败的停止翻成断线态。
-      if (onNetworkError) onNetworkError();
+      // 这里只兜请求/网络异常。onNetworkError 同样由调用方注入：若它自身抛错，
+      // 会从 catch 里逃出去让 stop() reject，丢掉 finally 之后的 notify 与
+      // { ok, stopped } 返回值。与 poller 的 onError 一样兜住，把失败限死在钩子内。
+      try { if (onNetworkError) onNetworkError(); } catch (_) {}
       message = failureMessage('停止失败', e);
     } finally {
       // 不论成败都刷新一次，让运行态/按钮跟随服务端真实状态。
@@ -237,6 +247,10 @@ export function createStopper({ request, notify, onNetworkError, refresh }) {
       try { if (refresh) refresh(); } catch (_) {}
     }
     // 提示放到 try/catch 之外：注入的 notifier 若抛错，不再影响失败分类。
+    // 该传播行为是既有契约（tools/test_webui_client.mjs
+    // 'stopper does not misclassify a throwing notifier as a network error'
+    // 断言 stop() 以 notifier 的错误 reject）：分类不受影响，同时让调用方
+    // 感知通知失败，而不是静默吞掉。
     if (message) notify(message);
     // 与服务端契约对齐：ok 表示请求本身成功；stopped 取服务端的 stopped 字段
     // （无事可停时服务端回 ok:true / stopped:false），不要用「无 error」冒充已停。

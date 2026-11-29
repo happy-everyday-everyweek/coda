@@ -87,12 +87,17 @@ internal object HighlightCache {
      *
      * 返回 0 表示整篇移除。长度变过或历史不可复用时必须整篇来：
      * span 的实际位置已经与 [firstChanged]（来自旧 token 坐标）不在同一坐标系里。
+     *
+     * [reusable] 缺省为 false（OCR medium）：默认 true 时调用方漏传会把陈旧历史
+     * 当成可增量，#778 的失效模式原样复发；漏传宁可整篇重建。生产调用方
+     * CodeHighlighter.apply 显式传入 reusable 判定结果；测试要验证增量路径时
+     * 也须显式传 reusable = true。
      */
     fun removeFrom(
         previousLength: Int,
         currentLength: Int,
         firstChanged: Int,
-        reusable: Boolean = true,
+        reusable: Boolean = false,
     ): Int {
         if (!reusable) return 0
         if (previousLength != currentLength) return 0

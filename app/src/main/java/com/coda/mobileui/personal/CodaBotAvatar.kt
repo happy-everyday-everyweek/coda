@@ -65,6 +65,26 @@ class CodaBotAvatar @JvmOverloads constructor(
     /** 解码请求令牌：发出新请求即自增，旧请求的结果回来时直接丢弃。 */
     private var decodeToken = 0
 
+    private companion object {
+        /**
+         * 解码专用后台线程：进程内共享一条，串行执行。
+         *
+         * 之前每次请求起一条裸 Thread：快速换头像/旋转时会同时跑多个解码器，
+         * 每个都做两次磁盘读加整图解码；且线程与 lambda 都持着视图强引用，
+         * 视图 detach 后在途解码照样跑完、Bitmap 无人回收。
+         * 必须挂在 companion（进程级单例）上：CodaBotPage 每次打开页面都新建
+         * 头像视图，实例级线程池会随页面反复打开不断泄漏常驻线程。
+         * 单线程串行天然限流；任务开头的令牌复查让被新请求顶掉的旧请求直接跳过解码。
+         */
+        private val decodeExecutor: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "coda-avatar-decode").apply {
+                    isDaemon = true
+                    priority = Thread.MIN_PRIORITY
+                }
+            }
+    }
+
     init {
         // OCR low #139/#140：clipToOutline 单用不会产生圆角——默认轮廓从 background
         // 推导，本控件没有 background。显式给圆角矩形轮廓，图片与像素网格一起被裁。
@@ -107,13 +127,20 @@ class CodaBotAvatar @JvmOverloads constructor(
         if (profile.avatarUri.isNotEmpty()) {
             // OCR low #33：直接 setImageURI 会把整张大图解码进控件，相册原图动辄
             // 几十 MB，足以 OOM。先读边界按控件尺寸算采样率再解码。
-            // uri 本身畸形时记一条日志并清空，不让异常抛给调用方。
-            runCatching { Uri.parse(profile.avatarUri) }
-                .onSuccess { loadScaled(it) }
-                .onFailure {
-                    AppLog.w(TAG, "头像 uri 解析失败 uri=${profile.avatarUri}: ${it.message}")
-                    setImageDrawable(null)
-                }
+            // Uri.parse 是宽松解析器，从不抛异常——原来那条 onFailure 实际是死代码。
+            // 显式校验 scheme 拒绝畸形输入（本地头像只有 content/file 两类来源，
+            // 见 CodaBotStore.setAvatar），并复用空 uri 分支的同一套失效：
+            // 只清 drawable 会让在途的旧解码把图贴回来，onSizeChanged 还会按
+            // 旧 avatarUri 重解一次，失效的头像反复出现。
+            val parsed = runCatching { Uri.parse(profile.avatarUri) }.getOrNull()
+            if (parsed != null && parsed.scheme != null) {
+                loadScaled(parsed)
+            } else {
+                AppLog.w(TAG, "头像 uri 解析失败 uri=${profile.avatarUri}")
+                avatarUri = null
+                decodeToken++
+                setImageDrawable(null)
+            }
         } else {
             // 令牌加一：让仍在途的旧解码结果作废，避免清空后旧图又被贴回来。
             avatarUri = null
@@ -132,8 +159,11 @@ class CodaBotAvatar @JvmOverloads constructor(
         decodedTarget = target
         val resolver = context.contentResolver
         // 两次 openInputStream 加完整解码都是磁盘 IO + 大图解码，放在主线程
-        // 会卡顿甚至 ANR，挪到后台线程，结果通过 post 回到主线程再贴。
-        Thread {
+        // 会卡顿甚至 ANR，挪到共享解码线程，结果通过 post 回到主线程再贴。
+        decodeExecutor.execute {
+            // 开工前复查令牌：排队期间又来了新请求（或清空）的话，
+            // 这个任务直接跳过，不再做两次磁盘读加整图解码。
+            if (token != decodeToken) return@execute
             val result = runCatching { decodeScaled(resolver, uri, target) }
             post {
                 if (token != decodeToken) return@post
@@ -153,7 +183,7 @@ class CodaBotAvatar @JvmOverloads constructor(
                         setImageDrawable(null)
                     }
             }
-        }.start()
+        }
     }
 
     /** 后台线程上按 [target] 解码：先读边界算采样率，再真正解码一次。 */
@@ -163,13 +193,31 @@ class CodaBotAvatar @JvmOverloads constructor(
         target: Int,
     ): Bitmap? {
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
-        // 采样率按最长边算：原先要求宽高都 ≥ target，长截图/全景图这类极端
-        // 宽高比永远降不了采样（30000x200 会整图解码），正是想防的 OOM。
-        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        val boundsRead =
+            runCatching {
+                resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+            }.isSuccess
+        // 边界读不出来（流打不开/权限被收回）或本身不是有效图片时直接放弃：
+        // 否则 maxSide = -1、采样恒为 1，第二次解码会按原尺寸整图解码——
+        // 正是这个方法要防的 OOM。
+        if (!boundsRead || bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        // 采样率改为按总像素预算算：原先只按最长边算，极端宽高比两头都照顾不到——
+        // 30000x200 按 200px 目标算出 sample=128，解出来只剩 234x1~2，
+        // CENTER_CROP 把 1~2 行源像素放大成整块糊图；而 30000x30000 这类
+        // 超大图又会整图解码（正是想防的 OOM）。
+        // 现在只要「宽高各降一半后总像素仍在预算内」就继续加倍采样，直到落到
+        // 预算内为止：预算取目标的 16 倍面积（约 750KB 位图），选出来的是
+        // 内存允许下最大的短边分辨率，两个方向都不会被压没。
+        // 全程用 Long：宽高乘积在超大图（30000x30000）下会溢出 Int。
+        val w = bounds.outWidth.toLong()
+        val h = bounds.outHeight.toLong()
+        val targetLong = target.toLong()
+        val pixelBudget = targetLong * targetLong * 16
         var sample = 1
-        while (maxSide / (sample * 2) >= target) {
+        var sampleLong = 1L
+        while (w / (sampleLong * 2) * (h / (sampleLong * 2)) > pixelBudget) {
             sample *= 2
+            sampleLong *= 2
         }
         val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
         return resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) }

@@ -67,6 +67,11 @@ object DiffLines {
         var files = 0
         var added = 0
         var removed = 0
+        // kinds 可由调用方传入（OCR r1）：长度不一致说明传了过期/错位的分类结果，
+        // 与其让 kinds[i] 抛出含糊的下标越界，不如在入口处给出可定位的契约错误。
+        require(kinds.size == lines.size) {
+            "kinds(${kinds.size}) 与 lines(${lines.size}) 长度必须一致"
+        }
         lines.forEachIndexed { i, line ->
             when (kinds[i]) {
                 DiffLineKind.FILE_HEADER ->

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -264,9 +265,11 @@ class OAuthSheet(
         panel.append("准备网关：${provider.name}", emphasis = true)
 
         // 装二进制、装插件、起进程都要几秒，放后台，回来再画授权信息。
-        Thread {
+        spawnWorker {
             // 把最后一条进度记下来：失败时它就是真实原因，不能再盖成一句笼统的提示。
             val lastStep = arrayOf("")
+            // prepare 抛异常也走统一收口（OCR high）：不接住线程就死在
+            // main.post 之前，界面停在没有失败提示也没有重试按钮的状态。
             val ok =
                 try {
                     OAuthLogin.prepare(host, provider) { text ->
@@ -296,8 +299,10 @@ class OAuthSheet(
                 // 不能在主线程调，否则抛 NetworkOnMainThreadException。
                 // 之前这一步踩了：prepare 走的是后台线程，到了 begin 却已经
                 // 被 main.post 切回主线程，于是网关什么都准备好了，卡在最后一步。
-                Thread {
+                spawnWorker {
                     val reasonHolder = arrayOfNulls<String>(1)
+                    // begin 抛异常同样要收口（OCR high）：这里不接住的话
+                    // main.post 不执行，进度面板停在「网关已就绪」没有下文。
                     val started =
                         try {
                             OAuthLogin.begin(host, provider, realm)
@@ -310,6 +315,7 @@ class OAuthSheet(
                         if (closed) return@post
                         session = started
                         if (started == null) {
+                            polling = false
                             // 不再只说「请重试」：panelJson 里已经把状态码、响应体、
                             // 或者「字段缺失」这类具体原因记进 lastBeginError。
                             val text =
@@ -334,9 +340,9 @@ class OAuthSheet(
                             startPolling()
                         }
                     }
-                }.apply { isDaemon = true }.start()
+                }
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /** 设备码流程显示短码；其余流程显示授权地址，都可在应用内打开。 */
@@ -413,8 +419,35 @@ class OAuthSheet(
 
         val cookies = CookieManager.getInstance()
         // 必须等清理回调再加载页面，否则第一次请求可能还带着上一个账号的 Cookie。
+        // 存储在 API 33+ 只清授权站点（deleteOrigin），低版本没有这个 API 只能
+        // 回落全量 deleteAllData（宁多清，不留上一账号的站点数据）。
+        // Cookie 这层没有按站点清除的 API（CookieManager 只有全局
+        // removeAllCookies），只能保持全局清——这是平台限制，
+        // 浏览器引擎页面登录态会跟着被清掉。
+        val parsed = runCatching { android.net.Uri.parse(url) }.getOrNull()
+        // WebStorage 的 origin 是 scheme://host:port 形式：网关走非默认端口
+        // （http://127.0.0.1:8317），不带端口就匹配不到，等于没清。
+        // host 取不到时拼不出合法 origin，此时只走下面的全量回落。
+        val origin =
+            parsed
+                ?.host
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { h ->
+                    val port = parsed.port
+                    "${parsed.scheme ?: "https"}://$h" + if (port != -1) ":$port" else ""
+                }
+                .orEmpty()
         cookies.removeAllCookies {
-            runCatching { WebStorage.getInstance().deleteAllData() }
+            runCatching {
+                // API 33+ 按站点清理；拼不出 origin 或低版本没有 deleteOrigin 时
+                // 回落全量 deleteAllData——宁多清也不能留着上一账号的站点存储
+                // （串号正是这段要防的），「清不了」不算安全的退化路径。
+                if (origin.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    WebStorage.getInstance().deleteOrigin(origin)
+                } else {
+                    WebStorage.getInstance().deleteAllData()
+                }
+            }
             main.post {
                 if (epoch != webViewEpoch) return@post
                 cookiesCleared = true
@@ -441,6 +474,37 @@ class OAuthSheet(
 
     /** openInWebView 的轮次号：重试时前进，旧一轮的清理回调/兜底据此全部失效。 */
     private var webViewEpoch = 0
+
+    /**
+     * 本流程启动过的后台线程（prepare/begin/poll/modelsFor）。
+     *
+     * 裸 daemon 线程在卡片关闭后还会继续跑网络请求、甚至替插件建好登录会话，
+     * 并一直握着 host 的引用（OCR medium/performance）。收在字段里，teardown
+     * 统一 interrupt——注意这只是尽力而为：阻塞在 socket 读上的同步请求不响应
+     * 中断，真正的收口靠 `closed` 标志丢弃迟到的 main.post；结束后线程自行
+     * 出列，设备码轮询每 2 秒一个也不会堆积。
+     */
+    private val workers = mutableListOf<Thread>()
+
+    /** 起一个登记在案的 daemon 后台线程；跑完（含被中断）后自行出列。 */
+    private fun spawnWorker(block: () -> Unit) {
+        val thread =
+            Thread {
+                try {
+                    block()
+                } catch (_: InterruptedException) {
+                    // teardown 触发的中断：请求按取消处理，不再回调。
+                } finally {
+                    // currentThread() 必须在工作线程上取：main.post 的 lambda 跑在
+                    // 主线程，那里取到的永远是主线程，出列等于空操作。
+                    val self = Thread.currentThread()
+                    main.post { workers.remove(self) }
+                }
+            }
+        workers.add(thread)
+        thread.isDaemon = true
+        thread.start()
+    }
 
     private fun buildWebView(
         column: LinearLayout,
@@ -693,8 +757,13 @@ class OAuthSheet(
         statusText = status
         column.addView(status)
 
-        Thread {
-            val list = OAuthLogin.modelsFor(host, provider)
+        spawnWorker {
+            // 后台线程异常兜底（OCR high）：不接住的话线程死在 main.post 之前，
+            // 界面永远停在「读取模型清单…」，没有任何收口。
+            val list =
+                runCatching { OAuthLogin.modelsFor(host, provider) }
+                    .onFailure { AppLog.e("OAuthSheet", "读取模型清单失败：${it.message}", it) }
+                    .getOrDefault(emptyList())
             main.post {
                 // 卡片已关闭/拆除：迟到的结果不能再写 models（会污染之后的 commit）
                 // 或往已脱离的 column 里加视图，与 renderAuthorize 的收口保持一致。
@@ -717,7 +786,7 @@ class OAuthSheet(
                     )
                 }
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     // ---------------------------------------------------------------- 交互
@@ -788,8 +857,18 @@ class OAuthSheet(
                         showAuthNotice("授权超时，请重新发起登录")
                         return
                     }
-                    Thread {
-                        val result = OAuthLogin.poll(host, current)
+                    // poll 请求走登记线程：teardown 统一收口（OCR medium/performance）。
+                    spawnWorker {
+                        // 轮询线程异常兜底（OCR high）：poll 抛出去线程就死在
+                        // main.post 之前，polling 卡在 true、超时分支到不了，
+                        // 界面永远停在「等待授权」。这里接住并按 Failed 收口，
+                        // 让 showAuthNotice 给出终态与重试入口。
+                        val result =
+                            try {
+                                OAuthLogin.poll(host, current)
+                            } catch (e: Throwable) {
+                                OAuthLogin.Result.Failed("轮询异常：${e.message ?: e.javaClass.simpleName}")
+                            }
                         main.post {
                             // 卡片已关闭或已开始新一轮：旧请求的结果直接丢弃。
                             if (closed || !polling) return@post
@@ -811,7 +890,7 @@ class OAuthSheet(
                                 }
                             }
                         }
-                    }.apply { isDaemon = true }.start()
+                    }
                 }
             }
         pollTick = tick
@@ -829,16 +908,42 @@ class OAuthSheet(
             progressPanel != null -> progressPanel?.append(text, emphasis = true)
             else -> Toast.makeText(host, text, Toast.LENGTH_LONG).show()
         }
-        // 给重新发起的入口：重跑 prepare/begin。navigate 会把整页描述清空后按
-        // 新描述重建（只带 content 的话标题/副标题/底栏按钮全被清掉，用户连
-        // 「取消」都没有了），所以这里像 show/rebuild 一样四件套配齐。
+        // 给重新发起的入口（OCR medium）：之前这里直接重跑 renderAuthorize，
+        // 插件持续回 Failed 时会无人操作也一路重新建会话。现在只重建页面
+        // （标题/副标题/取消按钮齐全），把发起时机交还给用户——主按钮经
+        // rebuild 以 step=1 重新渲染授权页，才会真正再跑 prepare/begin。
         hostSheet.navigate {
             title("添加 ${provider.name}")
             subtitle(provider.vendor)
-            content { col -> renderAuthorize(col) }
-            primaryAction("继续") { self -> onPrimary(self) }
+            content { col -> renderIdleAuthorize(col, text) }
+            primaryAction("重新发起登录") { self -> rebuild(self) }
             secondaryAction("取消") { self -> self.dismiss() }
         }
+    }
+
+    /**
+     * 授权步的空闲态页面：展示失败/超时原因，不自动发起新会话。
+     *
+     * 沿用 renderAuthorize 的清列与 WebView 销毁逻辑，但跳过 prepare/begin：
+     * 重试入口只有用户点「重新准备网关」或主按钮这一个。
+     */
+    private fun renderIdleAuthorize(column: LinearLayout, notice: String) {
+        webView?.let { view ->
+            runCatching {
+                view.stopLoading()
+                view.destroy()
+            }
+        }
+        webView = null
+        column.removeAllViews()
+        val panel = ProgressLogView(host)
+        progressPanel = panel
+        column.addView(panel.view)
+        panel.append(notice, emphasis = true)
+        // 失败/超时是终态，与 renderAuthorize 的三个终态分支一样收掉进度条：
+        // 不停的话「准备网关」那条线会在终态页上一直空转（OCR medium）。
+        panel.finish()
+        column.addView(button("重新准备网关") { renderAuthorize(column) })
     }
 
     /** 收尾：把账号落成一条普通 provider（baseUrl 指向本机网关）。 */
@@ -846,11 +951,16 @@ class OAuthSheet(
         // 用户可能在「读取模型清单…」还没回来时就点了完成；这时 models 是空的，
         // 落库会存下一条没有模型的供应商，面板要等下次启动对账才恢复。
         // 空清单就再取一次，取不到才按空保存（启动对账还会补）。
+        // 线程里的 modelsFor 有 HTTP 异常兜底（OCR high）：抛出去会让
+        // finishCommit 不跑，用户明明授权成功了却既不落库也不报失败。
         if (models.isEmpty()) {
-            Thread {
-                val live = OAuthLogin.modelsFor(host, provider)
+            spawnWorker {
+                val live =
+                    runCatching { OAuthLogin.modelsFor(host, provider) }
+                        .onFailure { AppLog.e("OAuthSheet", "确认阶段取模型清单失败：${it.message}", it) }
+                        .getOrDefault(emptyList())
                 main.post { finishCommit(live) }
-            }.apply { isDaemon = true }.start()
+            }
         } else {
             finishCommit(models)
         }
@@ -888,6 +998,13 @@ class OAuthSheet(
     private fun teardown() {
         closed = true
         polling = false
+        // 收掉还在跑的后台线程（OCR medium/performance）：prepare/begin/poll/
+        // modelsFor 都是裸 daemon 线程，只翻 closed 标志拦不住它们的网络请求
+        // 与网关登录会话，线程还握着 host 回调。interrupt 对阻塞在 socket 读上
+        // 的同步请求只是尽力而为；真正的收口是上面的 closed 检查把迟到的
+        // main.post 全部丢弃，已结束的线程出列后不再持有引用。
+        for (thread in workers) thread.interrupt()
+        workers.clear()
         pollTick?.let { main.removeCallbacks(it) }
         pollTick = null
         cookieFallback?.let { main.removeCallbacks(it) }

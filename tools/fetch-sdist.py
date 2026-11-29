@@ -8,6 +8,7 @@
 """
 
 import hashlib
+import http.client
 import pathlib
 import sys
 import re
@@ -52,11 +53,13 @@ def verify(data, expected):
 
 
 def sdist_url(name, version):
-    """PyPI 官方 sdist 地址；目录段按 PEP 503 归一化，文件名归一为下划线。"""
+    """PyPI 官方 sdist 地址；目录段按 PEP 503 归一化，文件名前缀沿用原始名。"""
     # 目录段必须用归一化名（OCR medium #827 同类）：调用方传 pydantic_core 时，
     # legacy /packages/source/<首字母>/<归一化名>/ 路径用下划线写法会 404。
+    # 文件名不能跟着归一化：PyPI 上的 sdist 沿用项目原始名（zope.interface-5.4.0.tar.gz），
+    # 点号也归一成下划线会对这类包 404（OCR r1 medium，已实测 files.pythonhosted.org）。
     norm = normalize_name(name)
-    stem = norm.replace("-", "_")
+    stem = name.replace("-", "_")
     return (
         "https://files.pythonhosted.org/packages/source/"
         f"{norm[0]}/{norm}/{stem}-{version}.tar.gz"
@@ -88,8 +91,10 @@ def main(argv):
         # 对部分上传会 404，原来会直接抛 urllib 的 traceback。
         print(f"下载 {url} 失败：HTTP {exc.code} {exc.reason}", file=sys.stderr)
         return 1
-    except urllib.error.URLError as exc:
-        print(f"下载 {url} 失败：{exc.reason}", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        # urlopen 不会把读取阶段的 socket.timeout / IncompleteRead 包成 URLError，
+        # 不接住这些会绕过上面的可操作提示直接 traceback 退出。
+        print(f"下载 {url} 失败：{exc}", file=sys.stderr)
         return 1
     if not verify(data, expected):
         print(

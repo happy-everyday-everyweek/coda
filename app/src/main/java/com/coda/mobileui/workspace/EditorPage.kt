@@ -16,8 +16,10 @@ class EditorPage(
 ) : FilesPage(host, state) {
     override val kind: String = WorkspaceTabs.EDITOR
 
-    override val title: String =
-        state.optString("name").ifEmpty {
+    // 计算属性：宿主会改写 state["path"]（onFilesMoved）或移除 path（onFilesDeleted），
+    // 固定快照会让标签总览与持久化读到过期的旧文件名。
+    override val title: String
+        get() = state.optString("name").ifEmpty {
             state.optString("path").substringAfterLast('/')
         }.ifEmpty { "编辑器" }
 
@@ -37,8 +39,10 @@ class EditorPage(
     }
 
     /** 菜单项标签，[menuItems] 与 [onMenuItem] 共用一份，避免两处硬编码不一致。 */
-    private const val MENU_SAVE = "保存"
-    private const val MENU_CLOSE_TAB = "关闭标签"
+    private companion object {
+        const val MENU_SAVE = "保存"
+        const val MENU_CLOSE_TAB = "关闭标签"
+    }
 
     override fun menuItems(): List<String> = listOf(MENU_SAVE, MENU_CLOSE_TAB)
 

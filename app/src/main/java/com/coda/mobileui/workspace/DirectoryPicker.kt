@@ -48,16 +48,7 @@ object DirectoryPicker {
                 // OCR low #503：caption/onPicked 只用于本函数其余部分，bindContent 不再收。
                 bindContent(into, activity, startAt, column)
             }
-            primaryAction("选择此目录") {
-                val target = dirOf(into) ?: currentDirOf(startAt)
-                if (!writable(target)) {
-                    Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
-                    return@primaryAction
-                }
-                onPicked(target)
-                removeDir(into)
-                into.dismiss()
-            }
+            primaryAction("选择此目录") { confirmAction(into, activity, startAt, onPicked) }
         }
         into.onDismiss { removeDir(into) }
     }
@@ -143,16 +134,40 @@ object DirectoryPicker {
     }
 
     /**
-     * 目标目录是否真的可写（OCR low #67）：只读挂载/受保护目录能打开能浏览，
-     * 但 .coda 状态永远存不下，用户只会觉得「工作区坏了」。这里做一次真实探测。
+     * 目标目录是否可用（OCR low #67 的延续）：只读挂载/受保护目录能打开能浏览，
+     * 但 .coda 状态永远存不下。直接复用 [Workspaces.ensureState] 的同一套契约
+     * （建状态目录、校验存在且可写，失败抛错），不再另写一份探测逻辑——两份实现会漂移。
+     * 只捕获 [Exception]：OOM 等致命错误不该被当成「目录不可用」吞掉（与 Workspaces 约定一致）。
      */
     private fun writable(dir: File): Boolean =
-        runCatching {
-            val state = File(dir, Workspaces.STATE_DIR)
-            (state.isDirectory || state.mkdirs()) && state.canWrite()
-        }.getOrDefault(false)
+        try {
+            Workspaces.ensureState(dir)
+            true
+        } catch (_: Exception) {
+            false
+        }
 
     private fun currentDirOf(startAt: File): File = if (startAt.isDirectory) startAt else startAt.parentFile ?: File("/")
+
+    /**
+     * 确认动作（attachTo/bind 两个入口共用）：解析目标 → 可写校验 → 回调 → 清理并关闭。
+     * 之前两处各抄一份，任何后续调整都得改两遍、容易漏改。
+     */
+    private fun confirmAction(
+        sheet: CodaSheet,
+        activity: Activity,
+        startAt: File,
+        onPicked: (File) -> Unit,
+    ) {
+        val target = dirOf(sheet) ?: currentDirOf(startAt)
+        if (!writable(target)) {
+            Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
+            return
+        }
+        onPicked(target)
+        removeDir(sheet)
+        sheet.dismiss()
+    }
 
     private fun bind(
         sheet: CodaSheet,
@@ -163,16 +178,7 @@ object DirectoryPicker {
     ) {
         sheet.title(caption)
         sheet.content { column -> bindContent(sheet, activity, startAt, column) }
-        sheet.primaryAction("选择此目录") {
-            val target = dirOf(sheet) ?: currentDirOf(startAt)
-            if (!writable(target)) {
-                Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
-                return@primaryAction
-            }
-            onPicked(target)
-            removeDir(sheet)
-            sheet.dismiss()
-        }
+        sheet.primaryAction("选择此目录") { confirmAction(sheet, activity, startAt, onPicked) }
         sheet.onDismiss { removeDir(sheet) }
     }
 
@@ -185,40 +191,54 @@ object DirectoryPicker {
         if (dirOf(sheet) == null) track(sheet, currentDirOf(startAt), column)
         // OCR low #506：先赋空 lambda 再覆盖是死代码，直接声明局部渲染函数。
         fun render(col: LinearLayout) {
-            col.removeAllViews()
+            // 标题/副标题由 CodaSheet 注入同一列（show/navigate 先加标题再回调
+            // contentBlock），整列 removeAllViews 会连 caption 一起抹掉且不会补回。
+            // 选择器自己的行单独放一层容器、只清这层；宿主重建整列时容器随之重建。
+            val list =
+                col.findViewWithTag<LinearLayout>(ROWS_TAG)
+                    ?: LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        tag = ROWS_TAG
+                    }.also { col.addView(it) }
+            list.removeAllViews()
             val current = dirOf(sheet) ?: currentDirOf(startAt)
-            col.addView(pathLabel(activity, current))
+            list.addView(pathLabel(activity, current))
             val parent = current.parentFile
             if (parent != null) {
-                col.addView(
+                list.addView(
                     entry(activity, "上一级", true) {
                         setDir(sheet, parent)
-                        sheet.refreshContent { refreshed -> render(refreshed) }
+                        // 直接就地重画行容器：refreshContent 会整列清空且不回填
+                        // 标题/副标题（CodaSheet.kt refreshContent 只 removeAllViews +
+                        // 调 contentBlock），caption 会因此丢失。
+                        render(col)
                     },
                 )
             }
             // listFiles() 对「空目录」与「无权限/IO 错误」都返回 null，不能一律当空（#505）。
-            val listed = runCatching { current.listFiles() }.getOrNull()
+            // 目录/隐藏名过滤折进同一次遍历，不再为非目录条目物化 File 对象。
+            val listed =
+                runCatching {
+                    current.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
+                }.getOrNull()
             if (listed == null) {
-                col.addView(entry(activity, "无法读取此目录（权限不足或存储不可用）", false) {})
-                col.addView(
+                list.addView(entry(activity, "无法读取此目录（权限不足或存储不可用）", false) {})
+                list.addView(
                     entry(activity, "重试", true) {
-                        sheet.refreshContent { refreshed -> render(refreshed) }
+                        render(col)
                     },
                 )
             } else {
-                val children =
-                    listed
-                        .filter { it.isDirectory && !it.name.startsWith(".") }
-                        .sortedBy { it.name.lowercase() }
+                val children = listed.sortedBy { it.name.lowercase() }
                 if (children.isEmpty()) {
-                    col.addView(entry(activity, "此目录下没有子目录", false) {})
+                    list.addView(entry(activity, "此目录下没有子目录", false) {})
                 }
                 for (dir in children) {
-                    col.addView(
+                    list.addView(
                         entry(activity, dir.name, true) {
                             setDir(sheet, dir)
-                            sheet.refreshContent { refreshed -> render(refreshed) }
+                            // 同上：就地重画，caption/副标题保持不动。
+                            render(col)
                         },
                     )
                 }
@@ -226,6 +246,9 @@ object DirectoryPicker {
         }
         render(column)
     }
+
+    /** 选择器行容器的 tag：render 只清这一层，不动 CodaSheet 注入的标题/副标题。 */
+    private const val ROWS_TAG = "dir_picker_rows"
 
     private fun dp(
         activity: Activity,

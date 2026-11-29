@@ -43,6 +43,14 @@ TC="$NDK_PATH/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 # API 级别只在这一处：工具链二进制名、链接器与 fakelib 编译都从它派生，
 # 必须与 build-*-wheel.py 里的 wheel ABI tag（android_26_…）保持一致。
 API_LEVEL="${API_LEVEL:-26}"
+# 清理旧轮子用的 ABI 标签同样从这里派生。build-*-wheel.py 里的 wheel ABI
+# 标签目前写死 android_26：API_LEVEL 覆盖成别的值时，工具链按新 API 编译、
+# 轮子却仍标 android_26，会静默分叉（老设备缺符号）。直接报错阻止。
+ABI_TAG="android_${API_LEVEL}_arm64_v8a"
+if [ "$API_LEVEL" != "26" ]; then
+  echo "API_LEVEL=$API_LEVEL：build-*-wheel.py 的 wheel ABI 标签写死 android_26，暂不支持其它 API 级别" >&2
+  exit 1
+fi
 TARGET_CLANG="$TC/aarch64-linux-android${API_LEVEL}-clang"
 if [ ! -x "$TARGET_CLANG" ]; then
   echo "NDK 工具链缺少 aarch64-linux-android${API_LEVEL}-clang：$TC" >&2
@@ -69,12 +77,22 @@ mkdir -p "$WORK_DIR/fakelib"
 # 直接赋值会整条覆盖掉。
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$WORK_DIR/fakelib"
 
+# app/wheels 是仓库内的共享路径：同一份检出的并发运行（重试、本地并行）里，
+# 后启动者会在清理时删掉先启动者刚发布甚至正在写入的轮子，两边都 exit 0 而
+# 最终产物缺失。清理与发布整段用 flock 串行化，锁随进程退出自动释放；没有
+# flock 的环境（如 macOS）退化为不加锁，与原行为一致，不引入新的失败面。
+WHEELS_LOCK="${TMPDIR:-/tmp}/coda-android-wheels-$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1).lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$WHEELS_LOCK"
+  flock 9
+fi
+
 # OCR #819：wheel 文件名带版本，PYDANTIC_VERSION/JITER_VERSION 覆盖或版本升级后，
 # 旧版本轮子会留在 app/wheels 里——Chaquopy 的 --find-links 会让 pip 静默选中
 # 旧轮子而不是刚编出来的。构建前清掉本脚本产出的旧轮子（rpds 垫片随后重建）。
 mkdir -p app/wheels
-rm -f app/wheels/pydantic_core-*-android_26_arm64_v8a.whl \
-      app/wheels/jiter-*-android_26_arm64_v8a.whl
+rm -f app/wheels/pydantic_core-*-"$ABI_TAG".whl \
+      app/wheels/jiter-*-"$ABI_TAG".whl
 
 echo "==> pydantic-core $PYDANTIC_VERSION"
 mkdir -p "$WORK_DIR/pc"

@@ -8,6 +8,7 @@ import android.content.res.Resources
 import android.os.Build
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.OnApplyWindowInsetsListener
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -42,31 +43,101 @@ fun AppCompatActivity.setupEdgeToEdge() {
 
 /** 顶部组件内边距：系统栏与刘海/挖孔区域取并集（保证组件可达）。 */
 fun View.applyTopSystemBarInset() {
-    val base = basePad()
-    ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
-        val bars =
-            insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-        view.padRelative(base, topInset(bars.top), 0)
-        insets
-    }
-    // View 已 attached/laid out 时（onResume、复用项等）不会再有新的 inset 分发，
-    // 监听器装上后主动申请一次，否则 padding 一直空着直到下次系统栏变化。
-    ViewCompat.requestApplyInsets(this)
+    addInsetSpec(InsetSpec("applyTopSystemBarInset", basePad(), trackTop = true))
 }
 
 /** 顶部 + 底部组件内边距：系统栏与刘海/挖孔区域取并集。 */
 fun View.applySystemBarsInset() {
-    val base = basePad()
-    ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
-        val bars =
-            insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-        view.padRelative(base, topInset(bars.top), bars.bottom)
-        insets
+    addInsetSpec(
+        InsetSpec("applySystemBarsInset", basePad(), trackTop = true, trackBottom = true),
+    )
+}
+
+/**
+ * 一个 helper 在 View 上登记的 inset 需求：基线快照 + 自己关心哪些方向。
+ *
+ * 拆成登记而不是各装各的监听器，是因为 View 上只有一个 inset 监听器，
+ * 后装的会直接顶掉先装的：之前同一 View 先 applyTopSystemBarInset 再
+ * applyBottomInsetWithIme，顶部避让就被静默丢弃了。
+ *
+ * @param key 登记者的标识：同一 View 重复调用同一 helper 时按 key
+ *   替换而不是追加，重入（onResume/重绑定）天然幂等，也不需要封顶。
+ */
+private class InsetSpec(
+    val key: String,
+    val base: BasePad,
+    val trackTop: Boolean = false,
+    val trackBottom: Boolean = false,
+    /** 关心输入法高度时，底部取系统栏与键盘的较大者。 */
+    val trackIme: Boolean = false,
+    /** 顶部在系统栏/挖孔之外再垫的高度（抽屉用），仅 trackTop 时生效。 */
+    val topGapPx: Int = 0,
+)
+
+/** 每个 View 登记过的 inset 需求（按 helper 的 key）；首次登记时装上合成的监听器。 */
+private val insetSpecs = WeakHashMap<View, LinkedHashMap<String, InsetSpec>>()
+
+/**
+ * 登记一份 inset 需求；本文件所有 helper 都经由它装监听器。
+ *
+ * 监听器只有一个，每次分发按登记综合出各方向的避让值再一次性设 padding：
+ * 同一方向被多个 helper 关心时，以最后登记者为准——它们本来就是同方向的
+ * 两种用法（如顶部避让与抽屉），语义是覆盖而不是叠加，不会重复累加。
+ *
+ * 只统一本文件内的监听器。外部直接用 ViewCompat 装的监听器（如 CodaSheet
+ * 对自己 rootView 的处理）拿不到旧实例（androidx 没有读取旧监听器的 API），
+ * 仍会被这里覆盖——那类 View 只能约定与这几个 helper 互斥使用。
+ */
+private fun View.addInsetSpec(spec: InsetSpec) {
+    val first = !insetSpecs.containsKey(this)
+    val specs = insetSpecs.getOrPut(this) { LinkedHashMap() }
+    specs[spec.key] = spec
+    if (first) {
+        ViewCompat.setOnApplyWindowInsetsListener(
+            this,
+            object : OnApplyWindowInsetsListener {
+                override fun onApplyWindowInsets(
+                    view: View,
+                    insets: WindowInsetsCompat,
+                ): WindowInsetsCompat {
+                    val registered = insetSpecs[view] ?: return insets
+                    val bars =
+                        insets.getInsets(
+                            WindowInsetsCompat.Type.systemBars() or
+                                WindowInsetsCompat.Type.displayCutout(),
+                        )
+                    val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                    var base: BasePad? = null
+                    var wantTop = false
+                    var wantBottom = false
+                    var wantIme = false
+                    var topGap = 0
+                    for (entry in registered.values) {
+                        base = entry.base
+                        if (entry.trackTop) {
+                            wantTop = true
+                            topGap = entry.topGapPx
+                        }
+                        if (entry.trackBottom) wantBottom = true
+                        if (entry.trackIme) wantIme = true
+                    }
+                    val b = base ?: return insets
+                    val top = if (wantTop) view.topInset(bars.top) + topGap else 0
+                    val bottom =
+                        when {
+                            wantIme -> maxOf(view.bottomInset(bars.bottom), ime.bottom)
+                            wantBottom -> view.bottomInset(bars.bottom)
+                            else -> 0
+                        }
+                    view.padRelative(b, top, bottom)
+                    return insets
+                }
+            },
+        )
     }
+    // 每次登记都申请一次分发（首次之外补 requestApplyInsets）：View 已
+    // attached/laid out 时（onResume、复用项、抽屉后补 applyDrawerInset 等）
+    // 不会再有新的 inset 分发，后登记的需求（gap、新方向）不加这个就不会生效。
     ViewCompat.requestApplyInsets(this)
 }
 
@@ -75,8 +146,34 @@ fun View.applySystemBarsInset() {
  * 此时改用资源里的状态栏高度与挖孔比较（topSafeInsetPx 同一套口径），
  * 避免组件顶到屏幕最上面、被挖孔/胶囊压住。
  */
-private fun View.topInset(reported: Int): Int =
-    if (reported > 0) reported else context.topSafeInsetPx()
+private fun View.topInset(reported: Int): Int {
+    if (reported > 0) return reported
+    val activity = context.findHostActivity() ?: return context.topSafeInsetPx()
+    // 挖孔高度随方向变（顶部挖孔转横屏后 safeInsetTop 归 0），缓存键必须带上
+    // orientation；部分页面自己处理 configChanges（不重建 Activity），不键入方向
+    // 的话转屏后会一直沿用竖屏的兜底值，顶部多出一条空白。
+    val orientation = activity.resources.configuration.orientation
+    return topInsetFallbackCache.getOrPut(activity to orientation) { activity.topSafeInsetPx() }
+}
+
+/**
+ * 顶部避让兜底的解析缓存（键是宿主 Activity + 屏幕方向）。
+ *
+ * topSafeInsetPx 要沿 ContextWrapper 链找 Activity，API 28+ 还要读
+ * decorView.rootWindowInsets.displayCutout；沉浸式下 insets 报 0，这套兜底
+ * 在列表里逐项、每次 inset 分发都要走一遍，所以按（Activity, 方向）缓存。
+ * 方向进键的原因：挖孔是方向相关的（竖屏顶部挖孔转横屏后 safeInsetTop
+ * 归 0），而且有些 Activity 声明 configChanges 自己处理转屏、实例不重建。
+ */
+private val topInsetFallbackCache = WeakHashMap<Pair<Activity, Int>, Int>()
+
+/**
+ * 底部避让高度兜底：与 [topInset] 同一套口径。个别设备/过渡态下 WindowInsets
+ * 的导航栏高度会报 0，这时改用资源里的导航栏高度（bottomSafeInsetPx），
+ * 避免内容压到屏幕最下面、被导航栏遮住。
+ */
+private fun View.bottomInset(reported: Int): Int =
+    if (reported > 0) reported else context.bottomSafeInsetPx()
 
 /**
  * 顶部避让高度：系统状态栏与刘海/挖孔取较大者。
@@ -153,22 +250,27 @@ private object SystemBarDimens {
  *
  * 与 applyTopSystemBarInset 的区别是它不依赖 WindowInsets —— 沉浸式下那套会拿到 0，
  * 于是组件直接顶到屏幕最上面、被状态栏或挖孔压住。
+ *
+ * 与监听器那套 helper 共用 basePads 基线：同一 View 两套机制混用时，
+ * 后写入的一方（监听器分发或这里的覆盖计算）整体生效，避让值不会叠加。
+ * 重复调用天然幂等：基线不含已加的避让，直接叠加目标值即可。
  */
 fun View.padForTopSafeInset() {
     val extra = context.topSafeInsetPx()
-    val applied = topPads[this] ?: 0
-    val top = EdgeToEdge.toppedPadding(paddingTop, applied, extra)
-    topPads[this] = extra
-    setPaddingRelative(paddingStart, top, paddingEnd, paddingBottom)
+    val base = basePad()
+    setPaddingRelative(base.start, base.top + extra, base.end, paddingBottom)
 }
 
 /** 给一个底部组件加导航栏避让。 */
 fun View.padForBottomSafeInset() {
     val extra = context.bottomSafeInsetPx()
-    val applied = bottomPads[this] ?: 0
-    val bottom = paddingBottom - applied + extra
-    bottomPads[this] = extra
-    setPaddingRelative(paddingStart, paddingTop, paddingEnd, bottom)
+    val base = basePad()
+    setPaddingRelative(
+        base.start,
+        paddingTop,
+        base.end,
+        base.bottom + extra,
+    )
 }
 
 /**
@@ -186,20 +288,16 @@ internal object EdgeToEdge {
     ): Int = current - previouslyAdded + extra
 }
 
-/** 记录每个 View 上一次加了多少安全区，供下次调用时扣掉，避免重复累加。 */
-private val topPads = WeakHashMap<View, Int>()
-private val bottomPads = WeakHashMap<View, Int>()
-
 /**
  * 记录 View 的原始（XML 声明的）四向内边距，只在第一次见到该 View 时快照。
  * inset 监听器每次分发都在基线上叠加安全区，而不是覆盖当前 padding：
  * 直接 setPadding(bars.top) 会把 XML 的 paddingTop=12dp 静默丢掉，
  * 后续代码加的 padding 也会被下一次分发清掉。
  */
-private data class BasePad(val left: Int, val top: Int, val right: Int, val bottom: Int, val start: Int, val end: Int)
+private data class BasePad(val top: Int, val right: Int, val bottom: Int, val start: Int, val end: Int)
 private val basePads = WeakHashMap<View, BasePad>()
 private fun View.basePad(): BasePad =
-    basePads.getOrPut(this) { BasePad(paddingLeft, paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd) }
+    basePads.getOrPut(this) { BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd) }
 
 /** 在基线 padding 上叠加安全区；用相对方向 API 保住 RTL 解析。 */
 private fun View.padRelative(base: BasePad, top: Int, bottom: Int) {
@@ -208,30 +306,15 @@ private fun View.padRelative(base: BasePad, top: Int, bottom: Int) {
 
 /** 底部内边距：取系统栏与输入法（键盘）的较大者，并叠加原有底部间距。 */
 fun View.applyBottomInsetWithIme() {
-    val base = basePad()
-    ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
-        val bars =
-            insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-        val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-        view.padRelative(base, 0, maxOf(bars.bottom, ime.bottom))
-        insets
-    }
-    ViewCompat.requestApplyInsets(this)
+    addInsetSpec(
+        InsetSpec("applyBottomInsetWithIme", basePad(), trackBottom = true, trackIme = true),
+    )
 }
 
 /** 抽屉内边距：顶部在系统栏/挖孔区域之外再留出 gap，底部跟随系统栏。 */
 fun View.applyDrawerInset(topGapDp: Int) {
     val gap = (topGapDp * resources.displayMetrics.density).roundToInt()
-    val base = basePad()
-    ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
-        val bars =
-            insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-        view.padRelative(base, topInset(bars.top) + gap, bars.bottom)
-        insets
-    }
-    ViewCompat.requestApplyInsets(this)
+    addInsetSpec(
+        InsetSpec("applyDrawerInset", basePad(), trackTop = true, trackBottom = true, topGapPx = gap),
+    )
 }

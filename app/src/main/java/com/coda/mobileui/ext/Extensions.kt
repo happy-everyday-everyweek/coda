@@ -16,6 +16,10 @@ object Extensions {
     /** 当前开放的分类。顺序即装载与展示顺序。 */
     private val categories: List<ExtensionCategory> = listOf(TerminalCategory)
 
+    /** 分类是否已注册过（OCR medium）：分类是编译期固定集合，进程内注册一次就够。 */
+    @Volatile
+    private var registered = false
+
     /** 取引擎并确保分类已注册、拓展已装载。 */
     fun engine(context: Context): ExtensionEngine {
         val engine = ExtensionEngine.get(context)
@@ -26,7 +30,14 @@ object Extensions {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             AppLog.w(TAG, "在主线程触发扩展装载，可能造成卡顿")
         }
-        for (category in categories) engine.registerCategory(category)
+        // 只在首个调用注册一次（OCR medium）：引擎是进程级单例，重复的 engine()/
+        // terminal() 调用不必每次走 registerCategory 的引擎监视器；并发下两个线程
+        // 同时越过标志也只是幂等地重复注册（引擎内部按 id 判重）。ensureLoaded
+        // 必须保留每次调用：扫描失败时 loaded 保持 false，靠后续调用重试。
+        if (!registered) {
+            for (category in categories) engine.registerCategory(category)
+            registered = true
+        }
         engine.ensureLoaded()
         return engine
     }

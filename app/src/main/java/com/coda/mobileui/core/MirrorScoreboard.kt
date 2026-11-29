@@ -56,6 +56,8 @@ object MirrorScoreboard {
         /** 最近一次成功/失败的时间戳（epoch ms）。0 表示旧账本没记，评分退化为不衰减。 */
         val lastOkMs: Long = 0,
         val lastFailMs: Long = 0,
+        /** 最近一次哈希失败的时间戳。与 [lastFailMs] 分开记：两类失败的衰减年龄往往不同步。 */
+        val lastHashFailMs: Long = 0,
     ) {
         /** 平均速度（字节/秒）。样本不足或没成功过时为 0。 */
         val avgBps: Double
@@ -77,35 +79,20 @@ object MirrorScoreboard {
         runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return Net.OTHER
-            // VPN 的底层网络可以解析（API 29+）：VPN-over-Wi-Fi 归 WIFI、
-            // VPN-over-Cellular 归 CELLULAR，解析不到才落 OTHER。
-            // 不解析的话两种 VPN 会话混进同一个 OTHER 桶，分桶就白做了。
-            var underlyingWifi = false
-            var underlyingCellular = false
-            if (android.os.Build.VERSION.SDK_INT >= 29 &&
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
-                // getUnderlyingNetworks 是 @SystemApi，公开 SDK 编译不到；
-                // VPN 场景在运行期反射读取，失败就按底层不可知处理。
-                val underlying =
-                    runCatching {
-                        NetworkCapabilities::class.java
-                            .getMethod("getUnderlyingNetworks")
-                            .invoke(caps) as? Array<*>
-                    }.getOrNull()
-                underlying?.forEach { under ->
-                    val net = under as? android.net.Network ?: return@forEach
-                    val uc = cm.getNetworkCapabilities(net) ?: return@forEach
-                    if (uc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) underlyingWifi = true
-                    if (uc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) underlyingCellular = true
-                }
-            }
+            // VPN 的底层网络拿不到：getUnderlyingNetworks 是 @SystemApi（还要
+            // NETWORK_SETTINGS 权限），普通应用反射读取在 Android 9+ 的隐藏 API
+            // 限制下基本必失败。曾用 runCatching 反射试过，失败被静默吞掉后
+            // VPN 恒落 OTHER 桶——逻辑看起来生效、实际从不生效，这类问题
+            // 潜伏得比没有还糟。所以直面事实：VPN（含 VPN-over-Wi-Fi /
+            // VPN-over-Cellular）统一归 OTHER，两种会话共用一份「其他」历史，
+            // 等公开 API 可用后再区分。
+            // （netOf 仍保留 underlying 参数与对应分支，供单测和未来接入用。）
             netOf(
                 wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
                 cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
                 vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
-                underlyingWifi = underlyingWifi,
-                underlyingCellular = underlyingCellular,
+                underlyingWifi = false,
+                underlyingCellular = false,
             )
         }.getOrDefault(Net.OTHER)
 
@@ -168,6 +155,10 @@ object MirrorScoreboard {
                                     okMs = o.optLong("okMs", 0),
                                     lastOkMs = o.optLong("lastOkMs", 0),
                                     lastFailMs = o.optLong("lastFailMs", 0),
+                                    // 旧账本把哈希失败的时间也记在 lastFailMs 里（本键为新增），
+                                    // 缺失时回退过去：旧条目的哈希惩罚按原时间戳继续衰减，
+                                    // 否则 0 时间戳会让它变成永不衰减的固定惩罚。
+                                    lastHashFailMs = o.optLong("lastHashFailMs", o.optLong("lastFailMs", 0)),
                                 )
                         }
                         out
@@ -226,36 +217,46 @@ object MirrorScoreboard {
                 // OCR low #296：先在局部变量上算增量，再一次性写入——旧写法先整体
                 // 复制旧值、在 when 里覆盖同名字段，同一份 JSON 被重复解析，
                 // 「哪个计数器 +1」也被淹没在反复出现的 optInt 里。
-            val verifiedOld = old?.optInt("verified", 0) ?: 0
-            val hashFailedOld = old?.optInt("hashFailed", 0) ?: 0
-            val failedOld = old?.optInt("failed", 0) ?: 0
-            var okBytes = old?.optLong("okBytes", 0) ?: 0L
-            var okMs = old?.optLong("okMs", 0) ?: 0L
-            var lastOkMs = old?.optLong("lastOkMs", 0) ?: 0L
-            var lastFailMs = old?.optLong("lastFailMs", 0) ?: 0L
-            val verified = if (outcome == Outcome.VERIFIED) verifiedOld + 1 else verifiedOld
-            val hashFailed = if (outcome == Outcome.HASH_FAILED) hashFailedOld + 1 else hashFailedOld
-            val failed = if (outcome == Outcome.FAILED) failedOld + 1 else failedOld
-            when (outcome) {
-                Outcome.VERIFIED -> {
-                    lastOkMs = now
-                    // 只有成功样本才计入速度，失败的耗时不代表带宽。
-                    if (bytes > 0 && elapsedMs > 0) {
-                        okBytes += bytes
-                        okMs += elapsedMs
+                val verifiedOld = old?.optInt("verified", 0) ?: 0
+                val hashFailedOld = old?.optInt("hashFailed", 0) ?: 0
+                val failedOld = old?.optInt("failed", 0) ?: 0
+                var okBytes = old?.optLong("okBytes", 0) ?: 0L
+                var okMs = old?.optLong("okMs", 0) ?: 0L
+                var lastOkMs = old?.optLong("lastOkMs", 0) ?: 0L
+                var lastFailMs = old?.optLong("lastFailMs", 0) ?: 0L
+                // 与 load 同样的迁移回退：旧账本的哈希失败时间记在 lastFailMs。
+                // 不回退的话，升级后第一次 record 就会把 lastHashFailMs=0 显式
+                // 写进盘，此后 load 读到已存在的 0 键不再回退，惩罚变成永不
+                // 衰减的固定值。
+                var lastHashFailMs =
+                    old?.optLong("lastHashFailMs", old.optLong("lastFailMs", 0)) ?: 0L
+                val verified = if (outcome == Outcome.VERIFIED) verifiedOld + 1 else verifiedOld
+                val hashFailed = if (outcome == Outcome.HASH_FAILED) hashFailedOld + 1 else hashFailedOld
+                val failed = if (outcome == Outcome.FAILED) failedOld + 1 else failedOld
+                when (outcome) {
+                    Outcome.VERIFIED -> {
+                        lastOkMs = now
+                        // 只有成功样本才计入速度，失败的耗时不代表带宽。
+                        if (bytes > 0 && elapsedMs > 0) {
+                            okBytes += bytes
+                            okMs += elapsedMs
+                        }
                     }
+                    // 哈希失败与硬失败分开更新时间戳，两类计数器各自衰减，
+                    // 互不刷新对方的年龄。
+                    Outcome.HASH_FAILED -> lastHashFailMs = now
+                    Outcome.FAILED -> lastFailMs = now
                 }
-                Outcome.HASH_FAILED, Outcome.FAILED -> lastFailMs = now
-            }
-            val next =
-                JSONObject()
-                    .put("verified", verified)
-                    .put("hashFailed", hashFailed)
-                    .put("failed", failed)
-                    .put("okBytes", okBytes)
-                    .put("okMs", okMs)
-                    .put("lastOkMs", lastOkMs)
-                    .put("lastFailMs", lastFailMs)
+                val next =
+                    JSONObject()
+                        .put("verified", verified)
+                        .put("hashFailed", hashFailed)
+                        .put("failed", failed)
+                        .put("okBytes", okBytes)
+                        .put("okMs", okMs)
+                        .put("lastOkMs", lastOkMs)
+                        .put("lastFailMs", lastFailMs)
+                        .put("lastHashFailMs", lastHashFailMs)
                 bucket.put(id, next)
                 if (!writeAtomic(f, root.toString())) {
                     AppLog.w(TAG, "写镜像账本失败：替换未完成")
@@ -340,9 +341,9 @@ object MirrorScoreboard {
         var s = 0.0
         // 时间衰减（半衰期 7 天）：失败会随时间淡出，坏源有机会恢复；
         // 成功信用做对数压缩并同样衰减，避免早期镜像靠累计计数永久霸榜。
-        // 旧账本没有时间戳（=0）时不衰减，保持既有行为。
+        // 旧账本没有时间戳（=0）时不衰减，但仍做对数压缩，与有时间的账本同量纲。
         s += credit(stat.verified, stat.lastOkMs, nowMs) * 1000.0
-        s -= credit(stat.hashFailed, stat.lastFailMs, nowMs) * 1500.0
+        s -= credit(stat.hashFailed, stat.lastHashFailMs, nowMs) * 1500.0
         s -= credit(stat.failed, stat.lastFailMs, nowMs) * 200.0
         val bps = stat.avgBps
         if (bps > 0) {
@@ -360,7 +361,7 @@ object MirrorScoreboard {
      * 把累计次数折算成「当前有效信用」：
      *  · 对数压缩 ln(1+n)：3 次 ≈ 1.39，3000 次 ≈ 8.0，历史不再无限膨胀；
      *  · 距最近事件的年龄按 7 天半衰期指数衰减；
-     *  · 时间戳缺失（旧账本）时退回线性计数，行为与旧版一致。
+     *  · 时间戳缺失（旧账本）时只跳过衰减，仍做对数压缩，新旧账本同量纲。
      */
     private fun credit(
         count: Int,
@@ -368,7 +369,11 @@ object MirrorScoreboard {
         nowMs: Long,
     ): Double {
         if (count <= 0) return 0.0
-        if (lastEventMs <= 0) return count.toDouble()
+        // 旧账本没有时间戳时只跳过衰减，仍做对数压缩：退回线性计数会让
+        // verified=50 的旧条目拿 50000 分永久霸榜（恰好违背上面的设计目标），
+        // 且它一旦成功一次写入时间戳，得分骤降到 ~3900——奖励非单调，
+        // 还会触发不必要的换源。
+        if (lastEventMs <= 0) return Math.log1p(count.toDouble())
         val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)) / (24.0 * 3600 * 1000)
         val decay = Math.pow(0.5, ageDays / 7.0)
         return Math.log1p(count.toDouble()) * decay

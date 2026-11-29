@@ -53,7 +53,10 @@ object CodeLexer {
         // 块注释只在起止符成对配置时生效（OCR medium）：blockCommentEnd 为空的语言
         // 不进块注释模式，不再拿硬编码 "*/" 兜底——换成别的终止符的语言会永远找不到
         // 结束符，把注释一路扫到文末，把后面的代码全部染成注释色。
-        val blockEnd = rules.blockCommentEnd
+        // 空串与 null 同等对待（OCR medium）：只判 null 时空终止符会让 indexOf 恒返回 -1，
+        // 整个文件被判成一条注释；空起点则 startsWith 处处成立，后果相同。
+        val blockStart = rules.blockCommentStart?.takeIf { it.isNotEmpty() }
+        val blockEnd = rules.blockCommentEnd?.takeIf { it.isNotEmpty() }
         while (i < n) {
             val c = text[i]
             if (inBlockComment && blockEnd != null) {
@@ -71,7 +74,6 @@ object CodeLexer {
                 i = stop
                 continue
             }
-            val blockStart = rules.blockCommentStart
             if (blockStart != null && blockEnd != null && startsWith(text, blockStart, i)) {
                 // 块注释起点并入注释 token，避免起点符号裸露成代码色。
                 val end = indexOf(text, blockEnd, i + blockStart.length)

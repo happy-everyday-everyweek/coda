@@ -111,11 +111,20 @@ object AppIconManager {
                 // 回读实际状态确认启用真正落地，避免误判成功后把其余别名全禁用（#817）。
                 manager.getComponentEnabledSetting(component) == state
             }
-        if (allOk) {
+        // 槽位是否记账只看目标别名有没有真正启用落地：非目标别名禁用失败（清单缺失、
+        // 策略拦截）只留下一个重复入口，若因此永不记账，每次页面创建都会重跑 9 步计划、
+        // 反复刷新启动器图标，而且永远不可能成功。
+        val targetLanded =
+            runCatching { manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED }.getOrDefault(false)
+        if (targetLanded) {
             prefs.edit().putInt(KEY_APPLIED, target).apply()
+            if (!allOk) {
+                // 图标选择本身已生效，只是个别旧别名没禁掉：记日志即可，不回滚也不阻塞记账
+                AppLog.w(TAG, "图标切换已生效，部分别名禁用未落地（槽位 $target）")
+            }
         } else {
-            // 有别名没设置成功：不记为已应用，下次进入页面还会再试一次
-            AppLog.w(TAG, "图标切换未全部成功，槽位 $target 不记为已应用")
+            // 目标启用没落地：不记为已应用，下次进入页面还会再试一次
+            AppLog.w(TAG, "目标别名启用未落地，槽位 $target 不记为已应用")
         }
     }
 
@@ -134,7 +143,7 @@ object AppIconManager {
         when (manager.getComponentEnabledSetting(component)) {
             STATE_ENABLED -> true
             STATE_DISABLED -> false
-            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> component.className.endsWith(".LauncherAuto")
+            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> component.className.endsWith(".${ALIASES.first()}")
             else -> false // 3 = DISABLED_USER、4 = DISABLED_UNTIL_USED
         }
 }

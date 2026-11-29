@@ -269,6 +269,9 @@ class PromptEditorActivity : BaseActivity() {
      * 不能悄悄把用户刚打的字冲掉。
      */
     private fun confirmReload() {
+        // 在途写保护（与 saveAndFinish / confirmClear 同一套）：写操作已排队时，
+        // 这次重载的读结果会被 isFinishing/代际检查丢弃，重载意图静默丢失，直接忽略。
+        if (saving) return
         if (!userEdited || input.text.isEmpty()) {
             userEdited = false
             loadFromDisk()
@@ -281,6 +284,8 @@ class PromptEditorActivity : BaseActivity() {
             .secondaryAction("取消") { it.dismiss() }
             .primaryAction("替换并重载") { sheet ->
                 sheet.dismiss()
+                // 弹窗确认瞬间也要重查：等待确认期间保存/恢复默认可能已排队。
+                if (saving) return@primaryAction
                 applyingText = true
                 try {
                     input.setText("")
@@ -350,6 +355,10 @@ class PromptEditorActivity : BaseActivity() {
                     // 否则设置页会把它显示成「已清空」而不是「默认」（#403 的配套消费方）。
                     com.coda.mobileui.core.SystemPrompts.itemOf(file.name)?.let {
                         com.coda.mobileui.core.SystemPrompts.resetBaseline(this, it)
+                    } ?: run {
+                        // 基线条目缺失时至少留痕（#403 配套契约）：静默跳过会让设置页
+                        // 把默认状态显示成「已清空」而非「默认」。
+                        com.coda.mobileui.core.AppLog.w("PromptEditor", "恢复默认后找不到基线条目：${file.name}")
                     }
                     setResult(RESULT_OK)
                     finish()

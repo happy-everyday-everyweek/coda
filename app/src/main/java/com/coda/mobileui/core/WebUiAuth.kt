@@ -17,17 +17,19 @@ internal object WebUiAuth {
     /**
      * 常量时间比较。
      *
-     * 逐字节异或后统一比较，不按前缀提前返回：提前返回会把「前面几位对了」变成可观测的信号。
+     * 先把两边各摘要成定长（SHA-256）再用 [MessageDigest.isEqual] 比较：
+     * 既不因长度不同提前返回（长度本身也是可探测的信号），也不泄漏凭据长度。
+     * 旧实现的 `expected.length != provided.length` 早退正是这类可观测信号。
      */
     fun matches(
         expected: String,
         provided: String?,
     ): Boolean {
         if (expected.isEmpty() || provided.isNullOrEmpty()) return false
-        if (expected.length != provided.length) return false
-        var diff = 0
-        for (i in expected.indices) diff = diff or (expected[i].code xor provided[i].code)
-        return diff == 0
+        // 空入参之外没有数据依赖的提前返回：长度差异也走完整的摘要比较。
+        val a = java.security.MessageDigest.getInstance("SHA-256").digest(expected.toByteArray())
+        val b = java.security.MessageDigest.getInstance("SHA-256").digest(provided.toByteArray())
+        return java.security.MessageDigest.isEqual(a, b)
     }
 
     /** 从 Cookie 请求头里取指定名字的值。 */

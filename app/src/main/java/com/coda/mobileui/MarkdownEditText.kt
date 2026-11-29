@@ -107,16 +107,30 @@ class MarkdownEditText
 
         private fun rerenderNow() {
             val text = text ?: return
-            clearSpans(text)
-            if (!renderEnabled) return
+            if (!renderEnabled) {
+                clearSpans(text)
+                return
+            }
             if (isComposing(text)) {
                 skippedWhileComposing = true
                 return
             }
+            // 组词期间不动 span：SPAN_EXCLUSIVE_EXCLUSIVE 的 span 会随编辑自动平移，
+            // 这里清掉的话组词期间整篇样式消失，每敲一个拼音就闪一次。
+            // 真正要重铺的时机在下面的 MarkdownSpans.apply 里，铺之前 clearSpans。
             // 超过上限只保留纯文本：正则全文扫描与 span 数量都随长度线性增长，
-            // 粘贴几 KB 的 prompt 后每次按键都会卡一下。
-            if (text.length > MAX_RENDER_CHARS) return
+            // 粘贴几 KB 的 prompt 后每次按键都会卡一下。旧样式要清掉，
+            // 否则超限后残留上一次渲染的 span。
+            if (text.length > MAX_RENDER_CHARS) {
+                clearSpans(text)
+                return
+            }
+            clearSpans(text)
             MarkdownSpans.apply(text, markScale, markAlpha)
+            // 渲染真的完成了才清掉组词标记（OCR medium #2）：只挂在 onSelectionChanged
+            // 上时，组词结束后若没有光标变化（afterTextChanged 直接触发渲染），
+            // 这个标记会一直为 true，之后每次移动光标都整篇重扫。
+            skippedWhileComposing = false
         }
 
         /**
@@ -204,8 +218,19 @@ internal object MarkdownSpans {
     // 3) 强调区间与行内代码相交时整段跳过（旧实现只跳过「完全位于代码内」的，
     //    `*a `code` b*` 会把代码一起吞进斜体）。
     private val TRIPLE = Regex("(?<!\\\\)\\*\\*\\*([^*\\n]+)\\*\\*\\*")
-    private val BOLD = Regex("(?<!\\\\)\\*\\*([^*\\n]+)\\*\\*|(?<!\\\\)__([^_\\n]+)__")
-    private val ITALIC = Regex("(?<![*_])(?<!\\\\)\\*([^*\\n]+)\\*(?![*_])|(?<![*_])(?<!\\\\)_([^_\\n]+)_(?![*_])")
+    // OCR medium：强调标记两侧若紧贴单词字符，按 CommonMark 应保持字面量——
+    // 否则 snake_case_name / foo__bar__baz 这类技术词会被斜体/粗体吞掉中段。
+    // 星号路径不加尾部 (?!\*) 守卫：那会让「粗体紧邻斜体」（**粗体***斜体*，
+    // 中文正文常见）整段不渲染；***a*** 的重复匹配由 apply() 里的
+    // tripleRanges.any { m.range.first in it } 兜住。下划线路径两侧仍要求
+    // 非单词字符（或行首/行尾）。
+    private val BOLD =
+        Regex("(?<!\\\\)\\*\\*([^*\\n]+)\\*\\*|(?<!\\w)(?<!\\\\)__([^_\\n]+)__(?!\\w)")
+    private val ITALIC =
+        Regex(
+            "(?<![*_\\w])(?<!\\\\)\\*([^*\\n]+)\\*(?![_*\\w])|" +
+                "(?<![*_\\w])(?<!\\\\)_([^_\\n]+)_(?![_*\\w])",
+        )
     private val STRIKE = Regex("~~([^~\\n]+)~~")
     private val LINK = Regex("\\[([^\\]\\n]*)\\]\\(([^)\\n]*)\\)")
 

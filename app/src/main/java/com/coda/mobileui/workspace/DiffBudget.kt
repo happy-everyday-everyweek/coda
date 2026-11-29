@@ -36,7 +36,9 @@ internal object DiffBudget {
         // 逐码点数字节（OCR r10）：toByteArray 会在主线程渲染路径上
         // 为量尺寸复制整份 diff（几十 MB），数一遍就够了。
         // 字节与换行同趟计数（OCR r1）：主线程上不再为量行数单独全文扫描。
-        val measured = measureUtf8(text)
+        // 度量带上预算（OCR r1）：几十 MB 的生成文件不再先全文扫完才知道要截断，
+        // bytes 一超 MAX_DIFF_BYTES 立即返回；顺带杜绝 bytes 溢出 Int。
+        val measured = measureUtf8(text, MAX_DIFF_BYTES)
         if (measured.bytes <= MAX_DIFF_BYTES) {
             if (measured.newlines + 1 <= MAX_DIFF_LINES) return TrimmedText(text, false)
             return TrimmedText(text.lineSequence().take(MAX_DIFF_LINES).joinToString("\n"), true)
@@ -61,8 +63,15 @@ internal object DiffBudget {
         val newlines: Int,
     )
 
-    /** UTF-8 字节数与 `\n` 个数：同趟扫完，不物化字节数组，代理对按一个码点计。 */
-    private fun measureUtf8(text: String): Utf8Measure {
+    /**
+     * UTF-8 字节数与 `\n` 个数：同趟扫完，不物化字节数组，代理对按一个码点计。
+     * bytes 一超过 [budget] 立即返回（newlines 仅在 bytes 未超预算时才会被
+     * 消费，提前退出安全），几十 MB 文本不再为一趟度量而全文扫到底。
+     */
+    private fun measureUtf8(
+        text: String,
+        budget: Int,
+    ): Utf8Measure {
         var bytes = 0
         var newlines = 0
         var i = 0
@@ -77,6 +86,7 @@ internal object DiffBudget {
                 cp < 0x10000 -> 3
                 else -> 4
             }
+            if (bytes > budget) break
             i += Character.charCount(cp)
         }
         return Utf8Measure(bytes, newlines)
