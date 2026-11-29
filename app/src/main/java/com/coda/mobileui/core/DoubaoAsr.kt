@@ -154,7 +154,9 @@ object DoubaoAsr {
         return JSONObject().apply {
             put("api_app_key", APP_KEY)
             put("namespace", VoiceGenieProtocol.NAMESPACE)
-            put("version_code", "20800")
+            // version_code 与 pc_version/doubao_pc_version 必须出自同一个抓取值，
+            // 否则首页升版后会出现 21000 + 20800 的自相矛盾上下文。
+            put("version_code", version)
             put("language", "zh")
             put("device_platform", "web")
             put("pkg_type", "release_version")
@@ -310,7 +312,9 @@ object DoubaoAsr {
                         }
                     }
                 } catch (e: Exception) {
-                    throw AsrError("语音识别响应格式无效（${e.message}）")
+                    // 与 LiveSession.process() 保持一致：单个 ASRResponse 帧解析失败
+                    // （截断/乱码的中间帧）只丢这一帧的可选结果，不应终止整段转写。
+                    AppLog.w(TAG, "忽略无法解析的识别结果帧（${e.message}）")
                 }
             }
             return event
@@ -376,15 +380,35 @@ object DoubaoAsr {
 
             // 按实时速率喂，服务端对时序敏感；一次发完会被判为异常输入。
             val streamStart = System.currentTimeMillis()
+            // 整体截止时间：实时速率上传本身就要音频时长，再多留 timeoutSec 给握手与收尾。
+            // 没有这个上限时，调用方会被拖到「音频时长 + 5 * timeoutSec」（#OCR-6）。
+            val uploadDeadline =
+                streamStart + pcm.size.toLong() * 1000 / BYTES_PER_SECOND + timeoutSec * 1000
             var offset = 0
             var seq = 1L
             while (offset < pcm.size) {
+                // 边发边处理服务端已推来的帧（中间结果 / TaskFailed / 断连）：
+                // 否则服务端报错要等整段音频发完才被发现，无界队列也会一直堆积。
+                while (true) {
+                    val raw = incoming.poll() ?: break
+                    process(raw)
+                }
+                if (System.currentTimeMillis() > uploadDeadline) throw AsrError("上传音频超时")
                 val end = minOf(offset + CHUNK_BYTES, pcm.size)
                 send("TaskRequest", audio = pcm.copyOfRange(offset, end), seq = seq)
                 val sentBytes = end
                 val due = streamStart + sentBytes.toLong() * 1000 / BYTES_PER_SECOND
                 val sleep = due - System.currentTimeMillis()
-                if (sleep > 0) Thread.sleep(sleep)
+                if (sleep > 0) {
+                    if (System.currentTimeMillis() + sleep > uploadDeadline) throw AsrError("上传音频超时")
+                    try {
+                        Thread.sleep(sleep)
+                    } catch (e: InterruptedException) {
+                        // 中断要转成 AsrError，调用方只处理 AsrError（#OCR-6）。
+                        Thread.currentThread().interrupt()
+                        throw AsrError("上传音频被中断")
+                    }
+                }
                 offset = end
                 seq += 1
             }
@@ -462,17 +486,44 @@ object DoubaoAsr {
         private var closed = false
 
         private val closeLock = Any()
+
+        // OCR #OCR-5：下面这些状态在 finish()（AsrClient 的超时协程）里写、在
+        // cancel()（awaitClose）里读，必须可见。finals 是普通 MutableList，追加与
+        // 读取（joinToString）都用 synchronized 包住，避免定型文本被撕裂或丢失。
+        @Volatile
         private var taskId = ""
         private val incoming = LinkedBlockingQueue<Any>()
         private val finals = mutableListOf<String>()
+
+        @Volatile
         private var sessionStarted = false
+
+        @Volatile
         private var sessionFinished = false
+
+        @Volatile
         private var startedAt = 0L
+
+        @Volatile
         private var seq = 1L
+
+        @Volatile
         private var pending = ByteArray(0)
+
+        /** finish() 已接管收尾：cancel() 看到它就不要再拆 socket，交给 finish() 关。 */
+        @Volatile
+        private var finishing = false
+
+        /** cancel() 已接管拆除：finish() 看到它就直接失败，不再往里发帧。 */
+        @Volatile
+        private var cancelling = false
 
         /** 建游客身份、连 WebSocket、开任务与会话。 */
         fun start() {
+            // 本类按单次会话设计：closeSocket() 只置位 closed 不重置，复用会让第二次
+            // start() 之后的 closeSocket() 直接 return，新连接与 OkHttp 读线程永远关不掉。
+            // 因此显式拒绝复用，需要新会话请重新创建实例（#OCR-4）。
+            if (startedAt != 0L || closed) throw AsrError("实时会话不可复用，请重新创建实例")
             startedAt = System.currentTimeMillis()
             val context = bootstrapGuest()
             val query = gatewayQuery(context)
@@ -584,7 +635,9 @@ object DoubaoAsr {
          */
         fun feed(chunk: ByteArray) {
             if (chunk.isEmpty()) return
-            pending = if (pending.isEmpty()) chunk else pending + chunk
+            // 空缓冲时必须拷贝：调用方（AudioRecord.read 的循环）几乎总会复用同一块
+            // 录音缓冲，直接引用会在下次 feed() 之前被覆盖，静默破坏音频流。
+            pending = if (pending.isEmpty()) chunk.copyOf() else pending + chunk
             var offset = 0
             while (pending.size - offset >= CHUNK_BYTES) {
                 send("TaskRequest", audio = pending.copyOfRange(offset, offset + CHUNK_BYTES), sequence = seq)
@@ -597,8 +650,15 @@ object DoubaoAsr {
         }
 
         /** 收尾：发完尾巴、EndASR、等最终结果。返回拼好的全文。 */
-        fun finish(): String =
-            try {
+        fun finish(): String {
+            // 与 cancel() 在同一个锁下抢占：谁先拿到，谁负责拆连接。这样不会有
+            // 「finish() 正在等 ASREnded 时 cancel() 把 ws 抽走」的窗口（#OCR-5）。
+            synchronized(closeLock) {
+                // 已被 cancel() 或启动失败路径关闭：不在死连接上继续等。
+                if (closed || cancelling) throw AsrError("实时会话已关闭")
+                finishing = true
+            }
+            return try {
                 if (pending.isNotEmpty()) {
                     // 协议只吃 16-bit 采样：奇数长度尾帧（含 1 字节）会让服务端按错位采样解析。
                     // 与 transcribePcm 一致，补齐到偶数再发（#262）。
@@ -615,7 +675,7 @@ object DoubaoAsr {
                 send("FinishSession")
                 waitFor("SessionFinished")
                 sessionFinished = true
-                val text = finals.joinToString("")
+                val text = synchronized(finals) { finals.joinToString("") }
                 if (text.isEmpty()) throw AsrError("会话已结束，但没有最终识别结果")
                 AppLog.i(TAG, "实时转写完成：${text.length} 字，耗时 ${System.currentTimeMillis() - startedAt}ms")
                 text
@@ -623,9 +683,16 @@ object DoubaoAsr {
                 // 成功也要关：不关的话每条会话都留一条连接和 OkHttp 的读线程。
                 closeSocket("finish")
             }
+        }
 
         /** 中途放弃。 */
         fun cancel() {
+            // 与 finish() 在同一个锁下抢占：谁先拿到，谁负责拆连接。这样不会有
+            // 「finish() 正在等 ASREnded 时 cancel() 把 ws 抽走」的窗口（#OCR-5）。
+            synchronized(closeLock) {
+                if (finishing || cancelling) return
+                cancelling = true
+            }
             try {
                 if (sessionStarted && !sessionFinished) {
                     runCatching {
@@ -717,7 +784,7 @@ object DoubaoAsr {
                     // 中间态当成定稿拼进正文，出现重复字。
                     val isFinal = item.has("is_interim") && !item.optBoolean("is_interim")
                     if (isFinal) {
-                        finals += text
+                        synchronized(finals) { finals += text }
                         onText(text, true)
                     } else {
                         // 中间结果直接推给界面，不进入 finals。

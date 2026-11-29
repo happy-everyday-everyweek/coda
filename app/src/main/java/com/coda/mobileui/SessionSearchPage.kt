@@ -74,6 +74,12 @@ class SessionSearchPage(
     private var lastQuery: String? = null
     private var searchSeq = 0
     private var appliedSeq = 0
+
+    /** 结果列表一次最多渲染的行数（OCR medium）：「显示更多」按步长放大。 */
+    private var renderLimit = INITIAL_RESULT_LIMIT
+
+    /** [renderLimit] 对应的查询；换查询就回到首屏上限。 */
+    private var renderLimitQuery: String? = null
     private val searchPool =
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "session-search").apply { isDaemon = true }
@@ -171,6 +177,8 @@ class SessionSearchPage(
         // 重进必刷新（OCR #822）：上次查询也是空串时 shouldSkipRender("","")
         // 会跳过渲染，页面隐藏期间新建/改名的会话不出现。
         lastQuery = null
+        // 重进回到首屏行数上限（OCR medium）：不沿用上次点开的「显示更多」。
+        renderLimitQuery = null
         input.setText("")
         input.requestFocus()
         input.post {
@@ -191,6 +199,10 @@ class SessionSearchPage(
     /** 输入去抖（毫秒）：连打时合并成一次搜索。 */
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 180L
+        /** 首屏最多渲染的会话行数（OCR medium）：宽查询不再一次性 inflate 全部历史。 */
+        const val INITIAL_RESULT_LIMIT = 50
+        /** 每次点「显示更多」追加的行数。 */
+        const val RESULT_LIMIT_STEP = 50
     }
 
     private fun scheduleSearch(raw: String) {
@@ -206,15 +218,22 @@ class SessionSearchPage(
         lastQuery = q
         pendingSearch?.let { searchHandler.removeCallbacks(it) }
         val mine = ++searchSeq
-        // provider 里会遍历 zc.sessions（普通 MutableList，主线程随时在改）。
-        // 直接在搜索线程里调会抛 ConcurrentModificationException，
-        // 又被外层 runCatching 吞成空结果——表现为「搜索时好时坏」（#747）。
-        // 这里先在主线程取一份快照传下去，provider 只用快照，不再碰活列表。
-        val sessionSnapshot = runCatching { zcSessionSnapshot() }.getOrDefault(emptyList())
         val task =
             Runnable {
                 // 已销毁的池再 execute 会抛 RejectedExecutionException（OCR #822）。
                 if (released) return@Runnable
+                // provider 里会遍历 zc.sessions（普通 MutableList，主线程随时在改）。
+                // 直接在搜索线程里调会抛 ConcurrentModificationException，
+                // 又被 runCatching 吞成空结果——表现为「搜索时好时坏」（#747）。
+                // 快照仍由主线程取（本 Runnable 就跑在主线程），但挪到去抖之后：
+                // 连打 N 个键只拷一次会话列表，不再每次按键都拷一份（OCR medium）。
+                val sessionSnapshot =
+                    if (q.isEmpty()) {
+                        // 空查询不调 extras，不必拷快照。
+                        emptyList()
+                    } else {
+                        runCatching { zcSessionSnapshot() }.getOrDefault(emptyList())
+                    }
                 runCatching {
                     searchPool.execute {
                         // provider 可能读全部会话索引文件，绝不能在主线程跑。
@@ -223,7 +242,9 @@ class SessionSearchPage(
                         val all =
                             runCatching { sessions() }.getOrElse {
                                 AppLog.w("Search", "会话列表读取失败：${it.message}")
-                                searchHandler.post { if (!released) lastQuery = null }
+                                // 只在失败的仍是当前查询时才重置（OCR medium）：
+                                // 用户已改查新词时不能把它抹成 null，否则会白搜一遍。
+                                searchHandler.post { if (!released && lastQuery == q) lastQuery = null }
                                 emptyList()
                             }
                         val others =
@@ -232,7 +253,8 @@ class SessionSearchPage(
                             } else {
                                 runCatching { extras(q, sessionSnapshot) }.getOrElse {
                                     AppLog.w("Search", "扩展搜索失败：${it.message}")
-                                    searchHandler.post { if (!released) lastQuery = null }
+                                    // 同上：只有失败查询仍为当前查询时才重置。
+                                    searchHandler.post { if (!released && lastQuery == q) lastQuery = null }
                                     emptyList()
                                 }
                             }
@@ -245,6 +267,11 @@ class SessionSearchPage(
                             }
                         }
                     }
+                }.onFailure {
+                    // 提交失败（池已 shutdown 等）不能静默吞（OCR medium）：
+                    // 记日志并清掉当前查询，让重打同一查询能重试。
+                    AppLog.w("Search", "搜索任务提交失败：${it.message}")
+                    if (!released && lastQuery == q) lastQuery = null
                 }
             }
         pendingSearch = task
@@ -262,14 +289,15 @@ class SessionSearchPage(
     /**
      * 首次填充。
      *
+     * 走与按键相同的去抖/后台路径（OCR high）：build() 在主线程跑，同步
+     * sessions()（可能读全部会话索引文件）+ 全量 paint 会让首次打开卡顿甚至 ANR。
      * 按键处理早已交给 [scheduleSearch]，这里只可能是空查询，所以不再收参数、
      * 也不再走「非空查询要调 extras」的分支（OCR low #830）——留着那段等于
      * 允许一条同步取数的旁路重新长回来。
      */
     private fun renderInitial() {
         if (!::results.isInitialized) return
-        lastQuery = ""
-        paint("", sessions(), emptyList())
+        scheduleSearch("")
     }
 
     private fun paint(
@@ -288,8 +316,10 @@ class SessionSearchPage(
                     .sortedByDescending { it.updatedAt }
             }
         hint.visibility = if (matched.isEmpty() && q.isNotEmpty()) View.VISIBLE else View.GONE
-        matched.forEach { session ->
-            results.addView(row(session, q))
+        // 查询变化时回到首屏上限，避免上次点开的「显示更多」延续到新结果。
+        if (renderLimitQuery != q) {
+            renderLimitQuery = q
+            renderLimit = INITIAL_RESULT_LIMIT
         }
         // provider 已按全文匹配，这里只按 matched 原文判定，不再用标题/摘要二次过滤（#659）。
         val others =
@@ -300,8 +330,19 @@ class SessionSearchPage(
                     q,
                 )
             }
+        // 结果按页渲染（OCR medium）：ScrollView + LinearLayout 没有视图复用，
+        // 一次性 inflate 整段会话历史会让 measure/layout 正比于历史长度，
+        // 宽查询（单字符）下尤其明显。首屏只渲染上限行，其余点「显示更多」补一批。
+        val limit = renderLimit
+        val total = matched.size + others.size
+        var rendered = 0
+        matched.take(limit).forEach { session ->
+            results.addView(row(session, q))
+            rendered++
+        }
         // 按 section 聚拢后再渲染：provider 结果按文件/行交错，逐个比较会让分组头重复（#660）。
         SearchLogic.groupBySection(others) { it.section }.forEach { (section, group) ->
+            if (rendered >= limit) return@forEach
             results.addView(
                 TextView(host).apply {
                     text = section
@@ -310,7 +351,8 @@ class SessionSearchPage(
                     setPadding(dp(12f), dp(14f), dp(12f), dp(4f))
                 },
             )
-            group.forEach { extra ->
+            val room = limit - rendered
+            group.take(room).forEach { extra ->
                 results.addView(
                     LinearLayout(host).apply {
                         orientation = LinearLayout.VERTICAL
@@ -340,10 +382,37 @@ class SessionSearchPage(
                         }
                     },
                 )
+                rendered++
             }
+        }
+        if (rendered < total) {
+            results.addView(
+                moreRow(total - rendered) {
+                    // 只补当前查询的剩余行；已换查询或已销毁就不动。
+                    if (!released && lastQuery == q) {
+                        renderLimit += RESULT_LIMIT_STEP
+                        paint(q, all, rawExtras)
+                    }
+                },
+            )
         }
         if (others.isNotEmpty()) hint.visibility = View.GONE
     }
+
+    /** 「显示更多」：宽查询下分页补渲染，避免一次性 inflate 整段历史（OCR medium）。 */
+    private fun moreRow(
+        remaining: Int,
+        onClick: () -> Unit,
+    ): View =
+        TextView(host).apply {
+            text = "显示更多（还有 $remaining 条）"
+            gravity = Gravity.CENTER
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            setPadding(dp(12f), dp(14f), dp(12f), dp(14f))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
 
     private fun row(
         session: ZSessionInfo,

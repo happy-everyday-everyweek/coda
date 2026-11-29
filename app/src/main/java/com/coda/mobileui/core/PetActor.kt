@@ -41,6 +41,20 @@ data class ActorSnapshot(
 /** 四舍五入到整数格。粒子在类外，所以放成文件级函数。 */
 private fun round(v: Double): Int = v.roundToInt()
 
+/** 状态自带的目光姿态；某个方向没配置（空串）时返回 null，交给交互姿态兜底。 */
+private fun GazePoses.lookFor(zone: GazeZone?): String? {
+    val pose =
+        when (zone) {
+            GazeZone.LEFT -> left
+            GazeZone.RIGHT -> right
+            GazeZone.UP -> up
+            GazeZone.DOWN -> down
+            GazeZone.CENTER -> center
+            null -> return null
+        }
+    return pose.takeIf { it.isNotEmpty() }
+}
+
 /** 一个活着的粒子。坐标为基框格，y 向下，地面为第 rows 行；速度单位是格/秒。 */
 private class Particle(
     var glyph: String,
@@ -310,6 +324,10 @@ class PetActor(
             resumeLoop()
             return
         }
+        // 动画切换时徽标一律重新出现并重置跳动年龄：此前只有带进场片段的切换才恢复，
+        // 没有 enter 的动画切换会让 badgeVisible 一直停在 false，整段情绪的徽标都不画。
+        badgeVisible = true
+        badgeAge = 0
         val enter =
             if (next == PetMood.RUNNING) {
                 variantSpec(variant)?.enter ?: st.enter
@@ -317,8 +335,6 @@ class PetActor(
                 st.enter
             }
         if (enter != null) {
-            badgeVisible = true
-            badgeAge = 0
             play(enter)
         } else {
             onceActive = false
@@ -327,6 +343,10 @@ class PetActor(
             val seen = skin.state(PetMood.DONE).seen
             if (next == PetMood.IDLE && seen != null) {
                 play(seen)
+            } else {
+                // 没有进场片段时也要把 current 对齐到新状态的循环：setLoop 在一次性片段
+                // 仍在播时不会 start，只清 onceActive 会继续循环上一个状态的片段。
+                resumeLoop()
             }
         }
     }
@@ -434,7 +454,12 @@ class PetActor(
 
     private fun debounceVariant() {
         variantShownTicks++
-        if (desiredVariant == variant) return
+        if (desiredVariant == variant) {
+            // 目标变体就是当前变体：清掉攒到一半的防抖计数，
+            // 否则下一次真正要切换时会沿用这些 ticks，一 tick 就切走。
+            desiredTicks = 0
+            return
+        }
         desiredTicks++
         if (desiredTicks >= VARIANT_SETTLE_TICKS && variantShownTicks >= VARIANT_MIN_SHOW_TICKS) {
             switchVariant(desiredVariant)
@@ -509,7 +534,15 @@ class PetActor(
             dx = 0
             dy = st.stillDy
         } else {
-            pose = frame?.pose ?: skin.interactions.lookCenter
+            // 目光方向由外部按指针设置：没有当前帧、或当前帧正停在中性（看向中间）姿态时，
+            // 换成状态自带 / 交互的目光姿态，让眼睛跟着指针走，又不打断眨眼、挥手等帧。
+            val gazeCenter = st.gaze?.center ?: skin.interactions.lookCenter
+            pose =
+                if (gaze != null && (frame == null || frame.pose == gazeCenter)) {
+                    st.gaze?.lookFor(gaze) ?: skin.interactions.lookFor(gaze) ?: gazeCenter
+                } else {
+                    frame?.pose ?: skin.interactions.lookCenter
+                }
             dx = frame?.dx ?: 0
             dy = frame?.dy ?: 0
         }
@@ -521,7 +554,7 @@ class PetActor(
             } else {
                 particles.map { p ->
                     val d = p.draw()
-                    GlyphDraw(d.glyph, d.color, d.x + dx, d.y, d.alpha)
+                    GlyphDraw(d.glyph, d.color, d.x + dx, d.y + dy, d.alpha)
                 }
             }
         return ActorSnapshot(

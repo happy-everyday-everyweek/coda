@@ -16,18 +16,24 @@ object GatewayConfigText {
      * 按子串打码会把正常配置也糊掉，反而降低日志的排障价值。
      */
     private fun isSecretName(name: String): Boolean {
-        // 归一化（OCR #820）：camelCase 先拆词再 lowercase（顺序反了分不出
-        // 词界），连字符转下划线；secret-key / api-keys / apiKey / accessToken
-        // 都要能命中。复数只剥一个尾部 s。
+        // 归一化（OCR #820）：先去掉缩进空白和列表符，`\ttoken = ...`、`- token: ...`
+        // 这类写法同样要命中；再拆 camelCase（顺序反了分不出词界）、连字符转
+        // 下划线；secret-key / api-keys / apiKey / accessToken 都要能命中。
+        // 复数只剥一个尾部 s。
         val f =
             name
+                .trim()
+                .removePrefix("-")
+                .trim()
                 .trim('"', '\'', ' ')
                 .replace(Regex("([a-z0-9])([A-Z])"), "$1_$2")
                 .lowercase()
                 .replace('-', '_')
         val bare = f.removeSuffix("s")
         return listOf(f, bare).any { n ->
-            n == "token" || n == "secret" || n == "password" || n == "authorization" ||
+            // 整名等于 key/keys 也要命中：网关配置里 `"key": "sk-..."` 很常见，
+            // 整段匹配不会误伤 monkey / keyboard_layout。
+            n == "token" || n == "secret" || n == "password" || n == "authorization" || n == "key" ||
                 n.endsWith("_key") || n.endsWith("_token") || n.endsWith("_secret") || n.endsWith("_password")
         }
     }
@@ -59,9 +65,20 @@ object GatewayConfigText {
         if (secrets.isEmpty()) return text
         var out = text
         for (key in secrets) {
-            // 只替换 "key" 后面紧跟的那一个值，避免把文中同名字符串一起打码。
-            val pattern = Regex("(\"" + Regex.escape(key) + "\"\\s*:\\s*)(\"(?:[^\"\\\\]|\\\\.)*\"|[^,}\\s]+)")
-            out = pattern.replace(out) { m -> m.groupValues[1] + "\"***\"" }
+            // 只替换这个键后面紧跟的那一个值，避免把文中同名字符串一起打码。
+            // org.json 是宽松的：键/值可能用单引号甚至完全不加引号（{api_key: sk-1}），
+            // 这些写法同样要替换；两侧加边界，避免把 monkey 里的 key 认成同名键。
+            val k = Regex.escape(key)
+            val pattern =
+                Regex(
+                    "(?<![\\w-])([\"']?$k[\"']?\\s*:\\s*)" +
+                        "(\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|[^,}\\s]+)",
+                )
+            val next = pattern.replace(out) { m -> m.groupValues[1] + "\"***\"" }
+            // 一个都没命中说明文本写法超出上面的覆盖范围：用按行脱敏兜底，
+            // 不能把含凭证的原文原样返回（已替换的部分保留，只补漏）。
+            if (next == out) return redactLines(out)
+            out = next
         }
         return out
     }
@@ -98,16 +115,18 @@ object GatewayConfigText {
         limit: Int,
     ): String = redact(text).take(limit)
 
+    /** bootstrap 的候选端口：远离默认段，且不是 DEFAULT_PORT 的 +1/+2 候选。 */
+    private const val BOOTSTRAP_PORT = 45999
+
     /**
      * bootstrap 用的临时端口：必须与真实网关端口不同（#428）。
      *
-     * 选一个远离默认段的高位端口，避免与 DEFAULT_PORT 及其后两个候选（+1/+2）相撞。
+     * 候选值是常量且恒小于 65535，撞上时直接退到 +1 即可，不需要再判上限。
      */
     fun bootstrapPort(gatewayPort: Int): Int {
-        val candidate = 45999
-        if (candidate != gatewayPort) return candidate
+        if (BOOTSTRAP_PORT != gatewayPort) return BOOTSTRAP_PORT
         // 真实端口恰好等于候选值时退到相邻端口，仍然保证不相等且在合法范围内。
-        return if (candidate < 65535) candidate + 1 else candidate - 1
+        return BOOTSTRAP_PORT + 1
     }
 
     /**
@@ -115,15 +134,172 @@ object GatewayConfigText {
      *
      * 只传 `-config <tmp>` 不足以指定端口：程序会用自带默认端口，可能撞上真实网关。
      * 解析不了就原样返回，让调用方按「未能生成配置」处理，而不是写坏文件。
+     * 解析通过后也只做文本级替换：整份 `JSONObject.toString()` 会重新序列化所有数值
+     * （1e9 变成 1000000000.0，超过 2^53 的整数丢精度），其余字节必须原样保留。
      */
     fun seedListen(
         text: String,
         port: Int,
     ): String {
-        val root = runCatching { JSONObject(text) }.getOrNull() ?: return text
-        return runCatching {
-            root.put("listen", "127.0.0.1:$port")
-            root.toString(2)
-        }.getOrDefault(text)
+        val parsed = runCatching { JSONObject(text) }.getOrNull() ?: return text
+        val value = "127.0.0.1:$port"
+        if (parsed.has("listen")) {
+            replaceTopLevelValue(text, "listen", value)?.let { return it }
+        }
+        // 顶层没有 listen（或写法超出识别范围）时补一条，保证临时端口一定落地。
+        return appendTopLevelValue(text, "listen", value)
+    }
+
+    /** 跳过从 start（引号位置）开始的 JSON 字符串，返回收尾引号之后的下标。 */
+    private fun skipJsonString(
+        text: String,
+        start: Int,
+    ): Int {
+        val quote = text[start]
+        var i = start + 1
+        while (i < text.length) {
+            when (text[i]) {
+                '\\' -> i += 2
+                quote -> return i + 1
+                else -> i++
+            }
+        }
+        return text.length
+    }
+
+    /** 返回从 start 开始的值（字符串/对象/数组/裸值）结束后的下标。 */
+    private fun skipJsonValue(
+        text: String,
+        start: Int,
+    ): Int {
+        when (text[start]) {
+            '"', '\'' -> return skipJsonString(text, start)
+            '{', '[' -> {
+                var depth = 0
+                var i = start
+                while (i < text.length) {
+                    when (text[i]) {
+                        '"', '\'' -> i = skipJsonString(text, i)
+                        '{', '[' -> {
+                            depth++
+                            i++
+                        }
+                        '}', ']' -> {
+                            depth--
+                            i++
+                            if (depth == 0) return i
+                        }
+                        else -> i++
+                    }
+                }
+                return text.length
+            }
+            else -> {
+                var end = start + 1
+                while (end < text.length &&
+                    text[end] != ',' &&
+                    text[end] != '}' &&
+                    text[end] != ']' &&
+                    !text[end].isWhitespace()
+                ) {
+                    end++
+                }
+                return end
+            }
+        }
+    }
+
+    /**
+     * 顶层对象里 key 对应值（不含前导空白）的字符区间；找不到返回 null。
+     *
+     * 逐字符扫描而不是全文正则：嵌套对象里的同名键、字符串值里出现的
+     * `listen:` 都不能当成真正的 listen 字段。
+     */
+    private fun topLevelValueRange(
+        text: String,
+        key: String,
+    ): IntRange? {
+        var depth = 0
+        var pendingKey: String? = null
+        var i = 0
+        while (i < text.length) {
+            when (text[i]) {
+                '"', '\'' -> {
+                    val next = skipJsonString(text, i)
+                    // 第一层里的字符串不是键就是值，紧跟冒号的那个才是键。
+                    pendingKey = if (depth == 1 && next > i + 1) text.substring(i + 1, next - 1) else null
+                    i = next
+                }
+                '{', '[' -> {
+                    depth++
+                    pendingKey = null
+                    i++
+                }
+                '}', ']' -> {
+                    depth--
+                    pendingKey = null
+                    i++
+                }
+                ',' -> {
+                    pendingKey = null
+                    i++
+                }
+                ':' -> {
+                    // 键可能带引号（上面已记到 pendingKey），也可能像 {listen: ...}
+                    // 一样完全裸写，两种都要能认出字段名。
+                    if (depth == 1) {
+                        val found = pendingKey ?: bareKeyBefore(text, i)
+                        if (found == key) {
+                            var start = i + 1
+                            while (start < text.length && text[start].isWhitespace()) start++
+                            if (start < text.length) return start..(skipJsonValue(text, start) - 1)
+                        }
+                    }
+                    pendingKey = null
+                    i++
+                }
+                else -> i++
+            }
+        }
+        return null
+    }
+
+    /** 冒号左边紧邻的裸键（无引号）；没有则返回 null。 */
+    private fun bareKeyBefore(
+        text: String,
+        colon: Int,
+    ): String? {
+        var end = colon
+        while (end > 0 && text[end - 1].isWhitespace()) end--
+        var start = end
+        while (start > 0 && (text[start - 1].isLetterOrDigit() || text[start - 1] == '_' || text[start - 1] == '-')) {
+            start--
+        }
+        return if (start < end) text.substring(start, end) else null
+    }
+
+    /** 只替换顶层 key 的值；找不到该键返回 null。 */
+    private fun replaceTopLevelValue(
+        text: String,
+        key: String,
+        value: String,
+    ): String? {
+        val range = topLevelValueRange(text, key) ?: return null
+        return text.substring(0, range.first) + "\"" + value + "\"" + text.substring(range.last + 1)
+    }
+
+    /** 在顶层对象收尾的 `}` 前补一条键值；对象之外的字节与结尾空白保持原样。 */
+    private fun appendTopLevelValue(
+        text: String,
+        key: String,
+        value: String,
+    ): String {
+        val end = text.trimEnd()
+        val close = end.lastIndexOf('}')
+        if (close < 0) return text
+        val head = end.substring(0, close).trimEnd()
+        val sep = if (head.endsWith("{")) "" else ","
+        return head + sep + "\n  \"" + key + "\": \"" + value + "\"\n" +
+            end.substring(close) + text.substring(end.length)
     }
 }

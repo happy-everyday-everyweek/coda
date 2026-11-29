@@ -151,7 +151,9 @@ class OAuthAccountsSheet(
                         PlatformRow(p, if (authorized) OAuthAccounts.list(host, p) else emptyList())
                     }
                 main.post {
-                    if (closed) return@post
+                    // 子页 attachTo 复用同一个内容列：接管期间到达的渲染结果一律作废，
+                    // 否则会把账号详情页刷成列表（OCR #820）。
+                    if (closed || takenOver) return@post
                     target.removeAllViews()
                     // 指定了平台却一个都没匹配上：这是「平台不存在」，不是「没有账号」。
                     // 空列表上 rows.all { ... } 是空真，会误报成后者（#593）。
@@ -167,7 +169,7 @@ class OAuthAccountsSheet(
                 }
             } catch (e: Exception) {
                 main.post {
-                    if (closed) return@post
+                    if (closed || takenOver) return@post
                     target.removeAllViews()
                     target.addView(hint("读取账号失败：${e.message ?: "网络或网关异常"}"))
                     target.addView(
@@ -312,7 +314,9 @@ class OAuthAccountsSheet(
             bits += "连签 ${a.streakDays} 天"
         }
         if (a.region == "global") bits += "国际版"
-        if (bits.isEmpty()) bits += healthLabel(a.health)
+        // 健康度不是「正常」时必须写出来：只剩彩色圆点的话，
+        // 有额度或有连签的异常账号看起来和健康账号没区别（OCR medium）。
+        if (bits.isEmpty() || a.health != OAuthAccounts.Health.GOOD) bits += healthLabel(a.health)
         text.addView(
             TextView(host).apply {
                 this.text = bits.joinToString(" · ")
@@ -352,8 +356,18 @@ class OAuthAccountsSheet(
             OAuthSheet(host, provider) { refreshList() }.show()
             return
         }
-        // 上游列表用的是单选卡片，这里同样只用文字行，不需要额外组件。
-        val pool = OAuthProviders.all
+        // 与 render()/checkinAll() 同一份作用域：单平台模式下不能在这里
+        // 提供其它平台，否则授权出来的账号在本列表里看不见（#591 #593）。
+        val pool = scopedPlatforms()
+        if (pool.isEmpty()) {
+            Toast.makeText(host, "未找到该平台，可能已被移除或不再支持。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // 单平台模式下作用域里只会有这一个平台，不必再让用户选，直接进它的授权页。
+        if (onlyProviderId != null && pool.size == 1) {
+            OAuthSheet(host, pool.first()) { refreshList() }.show()
+            return
+        }
         val picker = CodaSheet(host).title("选择平台")
         picker.content { col ->
             pool.forEach { p ->
@@ -403,7 +417,9 @@ class OAuthAccountsSheet(
                     if (closed) return@post
                     val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
                     Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
-                    column?.let { render(it) }
+                    // 走 refreshList 的 takenOver/parent 守卫：批量签到跑完时
+                    // 用户可能已经在账号详情页里，不能直接重画列表把他顶回去（OCR medium）。
+                    refreshList()
                 }
             } catch (e: Exception) {
                 main.post {

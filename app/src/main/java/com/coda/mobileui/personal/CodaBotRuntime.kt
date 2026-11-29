@@ -33,6 +33,9 @@ class CodaBotRuntime(
 
     @Volatile
     private var bridge: PyObject? = null
+    /** 最近一次 send 的错误回调：桥只创建一次，异步错误要投递给当前调用方。 */
+    @Volatile
+    private var currentErrorCallback: ((String) -> Unit)? = null
     /** 串行化对 Python 桥的发送调用，避免同一实例并发重入。 */
     private val sendLock = Any()
     private val codingAgent by lazy { ZController.get(context) }
@@ -98,16 +101,35 @@ class CodaBotRuntime(
         codingAgent.addListener(hostListener)
     }
 
-    fun send(text: String, replyToId: String = "", messageId: String = "", onError: (String) -> Unit) {
+    fun send(text: String, replyToId: String = "", messageId: String = "", errorCallback: (String) -> Unit) {
         if (profile.plannerModel.isBlank() || profile.replyModel.isBlank()) {
-            onError("请先在 Coda Bot 设置中选择规划模型和回复模型")
+            errorCallback("请先在 Coda Bot 设置中选择规划模型和回复模型")
             return
         }
+        // 桥只创建一次，后续 send 的异步错误也要投递给当前调用方。
+        currentErrorCallback = errorCallback
         Bg.run {
-        try {
-            val module = ensurePython().getModule("src.lite_android_bridge")
-            val instance = synchronized(this) {
-                bridge ?: module.callAttr(
+            try {
+                synchronized(sendLock) {
+                    ensureBridgeLocked().callAttr("send", text, replyToId, messageId)
+                }
+            } catch (t: Throwable) {
+                errorCallback(t.message ?: t.javaClass.simpleName)
+            }
+        }
+    }
+
+    /**
+     * 取（必要时创建）Python 桥，必须持有 [sendLock] 调用。
+     *
+     * 宿主事件可能早于第一次 send 到达，按需创建可避免 notify_event 被静默丢弃；
+     * 与 close() 共用 [sendLock] 后，创建/赋值不会和关闭交错。
+     */
+    private fun ensureBridgeLocked(): PyObject {
+        bridge?.let { return it }
+        val module = ensurePython().getModule("src.lite_android_bridge")
+        val created =
+            module.callAttr(
                 "create_android_bridge",
                 File(context.filesDir, "coda-bot-kernel").absolutePath,
                 object : Listener {
@@ -116,7 +138,13 @@ class CodaBotRuntime(
                     }
 
                     override fun onError(message: String) {
-                        onError(message)
+                        // 不能写 onError(message)：那会递归到本方法自身（#critical）。
+                        val callback = currentErrorCallback
+                        if (callback != null) {
+                            callback(message)
+                        } else {
+                            com.coda.mobileui.core.AppLog.w("CodaBot", "Python 回调错误：$message")
+                        }
                     }
 
                     override fun controlSession(action: String, text: String, sessionId: String): String =
@@ -154,15 +182,9 @@ class CodaBotRuntime(
                 profile.userAbout,
                 providerConfig(profile.plannerProviderId, profile.plannerModel, "planner"),
                 providerConfig(profile.replyProviderId, profile.replyModel, "reply"),
-            ).also { bridge = it }
-            }
-            synchronized(sendLock) {
-                instance.callAttr("send", text, replyToId, messageId)
-            }
-        } catch (t: Throwable) {
-            onError(t.message ?: t.javaClass.simpleName)
-        }
-        }
+            )
+        bridge = created
+        return created
     }
 
     /**
@@ -412,7 +434,14 @@ class CodaBotRuntime(
         val pending = synchronized(pendingPermissions) { pendingPermissions.remove(requestKey) }
             ?: return result(false, "没有该请求标识对应的待审批请求")
         val allow = decision.trim().lowercase() in setOf("allow", "approve", "yes", "true")
-        codingAgent.respondPermission(pending.id, allow)
+        try {
+            codingAgent.respondPermission(pending.id, allow)
+        } catch (t: Throwable) {
+            // respondPermission 可能抛：把请求放回队列，交给 TTL 清理或后续重试，不能就此丢失。
+            synchronized(pendingPermissions) { pendingPermissions[requestKey] = pending }
+            scheduleExpiry()
+            throw t
+        }
         return result(true, if (allow) "已放行" else "已拒绝")
     }
 
@@ -447,7 +476,7 @@ class CodaBotRuntime(
             val last = lastEventAt[sessionId] ?: 0L
             // 同一会话在窗口内的连续事件合并成一条，避免一次连发多轮规划。
             if (now - last < eventWindowMs) {
-                mergedEvents[sessionId] = (mergedEvents[sessionId] ?: 1) + 1
+                mergedEvents[sessionId] = (mergedEvents[sessionId] ?: 0) + 1
                 // 窗口结束时补发：只计数不补发（旧行为）会丢事件。
                 if (mergedRunnables[sessionId] == null) {
                     val delayed = Runnable { flushMerged(sessionId) }
@@ -458,7 +487,7 @@ class CodaBotRuntime(
                 return
             }
             lastEventAt[sessionId] = now
-            mergedBefore = (mergedEvents.remove(sessionId) ?: 1) - 1
+            mergedBefore = mergedEvents.remove(sessionId) ?: 0
             pruneEventTablesLocked()
         }
         sendEvent(if (mergedBefore > 0) "$text（同一会话另有 $mergedBefore 次同类事件已合并）" else text)
@@ -473,7 +502,11 @@ class CodaBotRuntime(
                 mergedEvents.remove(sessionId) ?: 0
             }
         if (count <= 0) return
-        sendEvent("Coding Agent 会话在最近 ${eventWindowMs / 1000} 秒内另有 $count 次事件已合并，请复核该会话当前状态。")
+        // 摘要要带上是哪个会话，多个会话同时活跃时规划模型才能分辨。
+        val title =
+            runCatching { codingAgent.sessionSnapshot().firstOrNull { it.id == sessionId }?.title }
+                .getOrNull().orEmpty().ifBlank { sessionId }
+        sendEvent("Coding Agent 会话「$title」在最近 ${eventWindowMs / 1000} 秒内另有 $count 次事件已合并，请复核该会话当前状态。")
     }
 
     /** 会话很多时表只增不减：超过阈值清掉最久未更新的那批（含待补发任务）。 */
@@ -497,7 +530,8 @@ class CodaBotRuntime(
                 // 与 send 共用同一把锁（#118）：两者都会触发 Python 侧的 start()，
                 // 并发进去会撞 register_driver（Broker 已启动时直接 raise），
                 // 本次事件或消息就失败了。Bg 是共享线程池，不保证顺序。
-                synchronized(sendLock) { bridge?.callAttr("notify_event", body) }
+                // 宿主事件可能早于首次 send 到达：按需创建桥，别把事件（尤其审批）丢掉。
+                synchronized(sendLock) { ensureBridgeLocked().callAttr("notify_event", body) }
             }.onFailure { error ->
                 com.coda.mobileui.core.AppLog.w(
                     "CodaBot",

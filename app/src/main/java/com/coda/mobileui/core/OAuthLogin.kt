@@ -147,12 +147,12 @@ object OAuthLogin {
                     lastBeginError = "面板返回非 JSON：${raw.take(200)}"
                     return null
                 }
-            val state = body.optString("state")
+            val state = body.optStringOrEmpty("state")
             // 上游实际字段名是 url（不是 authUrl）：loginStart 里
             // writeJSON(..., {"ok":true,"url":st.AuthURL,"state":st.State,"realm":realm})。
             // 这里两种都收，优先 url——只认 authUrl 会永远拿不到地址，表现为
             // 「网关启动成功但无法发起授权」，而日志里看不出任何异常。
-            val url = body.optString("url").ifEmpty { body.optString("authUrl") }
+            val url = body.optStringOrEmpty("url").ifEmpty { body.optStringOrEmpty("authUrl") }
             if (state.isEmpty() || url.isEmpty()) {
                 lastBeginError = "面板响应缺少字段：${raw.take(300)}"
                 return null
@@ -194,16 +194,18 @@ object OAuthLogin {
                     return null
                 }
             val data = body.optJSONObject("data") ?: body
-            val state = data.optString("state")
-            val url = data.optString("auth_url").ifEmpty { data.optString("url") }
-            if (url.isEmpty()) {
+            val state = data.optStringOrEmpty("state")
+            val url = data.optStringOrEmpty("auth_url").ifEmpty { data.optStringOrEmpty("url") }
+            // state 与 url 都必须有：poll() 用 state 去读 /browser-login/result，
+            // 缺 state 的会话永远拿不到结果，界面会一直停在「等待授权」。
+            if (state.isEmpty() || url.isEmpty()) {
                 // 插件失败时会回 {"error": "..."}，原样带出来，别吞掉。
-                val err = data.optString("error").ifEmpty { body.optString("error") }
+                val err = data.optStringOrEmpty("error").ifEmpty { body.optStringOrEmpty("error") }
                 lastBeginError =
-                    if (err.isNotEmpty()) {
-                        "TRAE 授权地址获取失败：$err"
-                    } else {
-                        "TRAE 授权响应缺少 auth_url：${body.toString().take(300)}"
+                    when {
+                        err.isNotEmpty() -> "TRAE 授权地址获取失败：$err"
+                        url.isEmpty() -> "TRAE 授权响应缺少 auth_url：${body.toString().take(300)}"
+                        else -> "TRAE 授权响应缺少 state：${body.toString().take(300)}"
                     }
                 return null
             }
@@ -235,17 +237,20 @@ object OAuthLogin {
             }
         // 宿主的这层响应是扁平的，没有 data 包装，但兼容一层以防上游改形。
         val data = body.optJSONObject("data") ?: body
-        val state = data.optString("state").ifEmpty { data.optString("flow_id") }
+        val state = data.optStringOrEmpty("state").ifEmpty { data.optStringOrEmpty("flow_id") }
         val url =
             data
-                .optString("url")
-                .ifEmpty { data.optString("auth_url") }
-                .ifEmpty { data.optString("authUrl") }
-                .ifEmpty { data.optString("authorize_url") }
-                .ifEmpty { data.optString("verification_uri_complete") }
-                .ifEmpty { data.optString("verification_uri") }
-        val code = data.optString("user_code")
-        if (state.isEmpty() && url.isEmpty()) {
+                .optStringOrEmpty("url")
+                .ifEmpty { data.optStringOrEmpty("auth_url") }
+                .ifEmpty { data.optStringOrEmpty("authUrl") }
+                .ifEmpty { data.optStringOrEmpty("authorize_url") }
+                .ifEmpty { data.optStringOrEmpty("verification_uri_complete") }
+                .ifEmpty { data.optStringOrEmpty("verification_uri") }
+        val code = data.optStringOrEmpty("user_code")
+        // state 与 url 都必须有：poll() 所有分支都把 session.state 拼进请求
+        // （get-auth-status?state=、browser-login/result 的 state 字段），
+        // 空 state 的会话永远拿不到结果，界面会一直停在「等待授权」。
+        if (state.isEmpty() || url.isEmpty()) {
             // 同样不能静默返回：拿到响应但字段都不认识，说明插件返回的形状
             // 与预期不同，必须把原文片段带出来才定位得了。
             lastBeginError = "宿主管理面响应缺少 state/url 字段：${body.toString().take(300)}"
@@ -266,19 +271,30 @@ object OAuthLogin {
     ): Result {
         // CodeBuddy：workbuddy2api 用 done 布尔表示完成，错误通过 message 给。
         if (OAuthProviders.usesWorkBuddyGateway(session.providerId)) {
+            // 面板失败时把原因（HTTP 状态码或异常类型）记到局部变量：这里只用来区分
+            // 传输抖动与终态失败，不能写 lastBeginError（那是 begin 的诊断）。
+            var panelErr: String? = null
             val raw =
                 panelJson(
                     "/panel/api/login/poll?state=${android.net.Uri.encode(session.state)}",
                     method = "GET",
-                ) ?: return Result.Failed("无法连接网关")
+                    onError = { panelErr = it },
+                ) ?: return pollTransportFailure(panelErr)
             val body =
                 runCatching { org.json.JSONObject(raw) }.getOrNull()
                     ?: return Result.Failed("网关返回无法解析")
             // 先判 error：失败响应也可能带 done=true，先判 done 会把失败当成功落库。
-            // 显式 JSON null 时 optString 返回字面 "null"（OCR #820），先 isNull。
-            val err = if (body.isNull("error")) "" else body.optString("error")
+            // 显式 JSON null 时 optString 返回字面 "null"（OCR #820），先判 isNull。
+            val err = body.optStringOrEmpty("error")
             if (err.isNotEmpty()) return Result.Failed(err)
-            if (body.optBoolean("done", false)) return Result.Ready
+            if (body.optBoolean("done", false)) {
+                // 失败原因也可能只走 message（workbuddy2api 的失败响应就带 message）。
+                // done=true 时只判 error 会把一次失败的登录当成成功落库，写进一条
+                // 永远 401 的 provider。
+                val msg = body.optStringOrEmpty("message")
+                if (msg.isNotEmpty()) return Result.Failed(msg)
+                return Result.Ready
+            }
             // 设备流通常要用户在浏览器里点确认，未完成时正常返回 pending。
             return Result.Pending
         }
@@ -294,10 +310,7 @@ object OAuthLogin {
                     .toString()
             val raw =
                 ProxyHost.managementJson(ctx, path, method = "POST", body = payload)
-                    ?: return Result.Failed(
-                        ProxyHost.lastError?.takeIf { it.isNotEmpty() }?.let { "无法连接网关：$it" }
-                            ?: "无法连接网关",
-                    )
+                    ?: return pollTransportFailure(ProxyHost.lastError)
             val data = raw.optJSONObject("data") ?: raw
             // 未完成的会话返回 pending=true，这是正常状态，不是失败。
             if (data.optBoolean("pending", false)) return Result.Pending
@@ -307,7 +320,7 @@ object OAuthLogin {
             // 注意 result 是 read-once：读一次就把会话删了，所以这里必须一次判死，
             // 不能再返回 Pending 去等下一轮——那样第二轮只会拿到
             // 「授权结果不存在或已被读取」，真正的原因反而丢了。
-            val err = data.optString("error")
+            val err = data.optStringOrEmpty("error")
             return Result.Failed(
                 if (err.isNotEmpty()) err else "TRAE 授权未完成：${raw.toString().take(200)}",
             )
@@ -317,13 +330,32 @@ object OAuthLogin {
                 ctx,
                 "/v0/management/get-auth-status?state=${android.net.Uri.encode(session.state)}",
                 method = "GET",
-            ) ?: return Result.Failed("无法连接网关")
+            ) ?: return pollTransportFailure(ProxyHost.lastError)
         val data = body.optJSONObject("data") ?: body
-        return when (data.optString("status")) {
+        return when (data.optStringOrEmpty("status")) {
             "ok", "ready", "success" -> Result.Ready
-            "error", "failed" -> Result.Failed(data.optString("error", "授权失败"))
+            "error", "failed" -> Result.Failed(data.optStringOrEmpty("error").ifEmpty { "授权失败" })
             else -> Result.Pending
         }
+    }
+
+    /**
+     * 轮询拿不到可用响应时区分两类失败（OCR R1 medium）：
+     *
+     *  - 传输层失败（连不上 / 超时）：请求没到宿主、会话还没结算，返回 [Result.Pending]
+     *    让调用方下一轮再读。一次网络抖动就把本来有效的登录判死，代价太大；
+     *    TRAE 的 result 还是 read-once，误判更没得救。
+     *  - 宿主明确回了错误状态（HTTP 4xx/5xx）或其他异常：按原来的终态失败处理。
+     *
+     * 判定依据是 ProxyHost / panelJson 写进诊断的前缀（"…请求失败" 对 "…HTTP"）。
+     * 格式对不上时退回 Failed，和原来的行为一致，不会把轮询卡死。
+     */
+    private fun pollTransportFailure(detail: String?): Result {
+        if (detail != null && detail.contains("请求失败")) {
+            AppLog.w(TAG, "轮询暂时失败，按传输错误继续等待：$detail")
+            return Result.Pending
+        }
+        return Result.Failed(detail?.takeIf { it.isNotEmpty() }?.let { "无法连接网关：$it" } ?: "无法连接网关")
     }
 
     /**
@@ -336,35 +368,53 @@ object OAuthLogin {
         ctx: Context,
         provider: OAuthProviders.Provider,
         models: List<String>,
-    ) {
+    ): Boolean {
         val wb = OAuthProviders.usesWorkBuddyGateway(provider.id)
         // 去空、去重：网关偶尔把同一模型注册两次（多账号各注册一份），
         // 重复项会让内核的模型下拉出现两行一样的名字。
         val clean = models.filter { it.isNotBlank() }.distinct()
         // 读改写必须在同一把锁内：两次并发授权各自 load 再 save，
         // 后写的那次会把前一次整条覆盖，刚授权完的账号凭空消失。
-        ProviderStore.update(ctx) { list ->
-            ProviderStore.upsert(
-                list,
-                ProviderStore.Provider(
-                    id = provider.id,
-                    name = provider.name,
-                    apiType = "openai-chat-completions",
-                    // 指向本机网关，内核照旧走它原有的 OpenAI 兼容通路。
-                    baseUrl = if (wb) WorkBuddyGateway.baseUrl() + "/v1" else ProxyHost.baseUrl() + "/v1",
-                    // 网关对下游的密钥；宿主用同一个管理密钥即可，本机回环不外露。
-                    // 密钥按安装随机生成，取值前确保已就位（#19）。
-                    apiKey = if (wb) WorkBuddyGateway.apiKey() else { ProxyHost.initKeys(ctx); ProxyHost.clientKey() },
-                    models = clean.toMutableList(),
-                    // 关键：标成 OAuth 来源。列表页据此把它认作「OAuth 添加的供应商」，
-                    // 点进去直接回到对应平台的管理页，而不是甩一堆手填字段给它看。
-                    // 不标记的话，落库后就是一条普通 api-key 供应商，用户会觉得「我明明是授权登录的」。
-                    kind = ProviderStore.ProviderKind.LLM,
-                    origin = ProviderStore.ProviderOrigin.OAUTH,
-                ),
-            )
+        //
+        // update 会返回 false（配置损坏保护时拒绝落盘）：以前丢弃返回值、save 又是 Unit，
+        // 写盘被拒时界面照样提示「授权成功」，供应商却没进 provider_config.json，
+        // 重启后账号凭空消失。这里把结果原样返回，由调用方决定怎么提示。
+        val saved =
+            ProviderStore.update(ctx) { list ->
+                ProviderStore.upsert(
+                    list,
+                    ProviderStore.Provider(
+                        id = provider.id,
+                        name = provider.name,
+                        apiType = "openai-chat-completions",
+                        // 指向本机网关，内核照旧走它原有的 OpenAI 兼容通路。
+                        baseUrl = if (wb) WorkBuddyGateway.baseUrl() + "/v1" else ProxyHost.baseUrl() + "/v1",
+                        // 网关对下游的密钥；宿主用同一个管理密钥即可，本机回环不外露。
+                        // 密钥按安装随机生成，取值前确保已就位（#19）。
+                        apiKey = if (wb) WorkBuddyGateway.apiKey() else { ProxyHost.initKeys(ctx); ProxyHost.clientKey() },
+                        models = clean.toMutableList(),
+                        // 关键：标成 OAuth 来源。列表页据此把它认作「OAuth 添加的供应商」，
+                        // 点进去直接回到对应平台的管理页，而不是甩一堆手填字段给它看。
+                        // 不标记的话，落库后就是一条普通 api-key 供应商，用户会觉得「我明明是授权登录的」。
+                        kind = ProviderStore.ProviderKind.LLM,
+                        origin = ProviderStore.ProviderOrigin.OAUTH,
+                    ),
+                )
+            }
+        if (!saved) {
+            AppLog.w(TAG, "${provider.id} 落库失败（配置损坏保护拒绝了写盘），重启后该供应商会消失")
         }
+        return saved
     }
+
+    /**
+     * 取字符串字段，显式 JSON `null` 归一成空串。
+     *
+     * Android 的 `optString` 对显式 JSON `null` 返回字面量 `"null"`（非空），
+     * 会让后面的 `ifEmpty { … }` 把它当成有效值，结果是 `Session(authUrl = "null")`
+     * 或把 `"null"` 当错误信息抛给用户（OCR #820）。先判 `isNull` 再取。
+     */
+    private fun JSONObject.optStringOrEmpty(key: String): String = if (isNull(key)) "" else optString(key)
 
     /** 从 `/v1/models` 的两种形状里读出模型 id 列表。 */
     private fun readModelIds(body: JSONObject): List<String> {
@@ -373,7 +423,7 @@ object OAuthLogin {
         for (i in 0 until array.length()) {
             when (val item = array.opt(i)) {
                 is String -> out += item
-                is JSONObject -> item.optString("id").takeIf { it.isNotEmpty() }?.let { out += it }
+                is JSONObject -> item.optStringOrEmpty("id").takeIf { it.isNotEmpty() }?.let { out += it }
             }
         }
         return out
@@ -519,7 +569,24 @@ object OAuthLogin {
         if (needProxy && !ProxyHost.isRunning) {
             AppLog.i(TAG, "启动时拉起代理网关")
             if (ProxyHost.ensureRuntime(ctx, { AppLog.i(TAG, "代理网关：$it") })) {
-                if (!ProxyHost.start(ctx, { AppLog.i(TAG, "代理网关：$it") })) {
+                // 插件必须在宿主进程拉起之前放到位：宿主只在启动时扫描插件目录。
+                // rootfs 被重建（升级/重装/运行时重置）后插件目录可能是空的，不补装
+                // 就 start 会让宿主在没有插件的情况下起来，之后 begin() 必然 404，
+                // 日志里只有「插件未注册该路由」，用户看到的是「凭据在、授权点不动」。
+                var pluginsReady = true
+                for (p in oauth) {
+                    if (OAuthProviders.usesWorkBuddyGateway(p.id)) continue
+                    val provider = OAuthProviders.byId(p.id) ?: continue
+                    if (!ProxyHost.ensurePlugin(ctx, provider, { AppLog.i(TAG, "代理网关：$it") })) {
+                        AppLog.w(TAG, "${p.id} 插件未就位：${ProxyHost.lastError ?: "未知原因"}")
+                        pluginsReady = false
+                    }
+                }
+                // 任一家插件没就位都不启动：宿主起来后缺的那家永远拿不到路由，
+                // 用户只会看到授权点不动，比不启动更难排查。
+                if (!pluginsReady) {
+                    AppLog.w(TAG, "插件未就位，跳过代理网关启动")
+                } else if (!ProxyHost.start(ctx, { AppLog.i(TAG, "代理网关：$it") })) {
                     AppLog.w(TAG, "代理网关启动失败：${ProxyHost.lastError ?: "未知原因"}")
                 }
             } else {

@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.os.Build
 import android.util.TypedValue
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
@@ -47,7 +48,9 @@ private fun themeColor(
         }
 
         else -> {
-            tv.data
+            // 既不是颜色字面量也不是资源引用（比如 TYPE_NULL）：tv.data 通常是 0，
+            // 直接当颜色用会得到全透明，必须退回 fallback（OCR medium）。
+            fallback
         }
     }
 }
@@ -81,8 +84,6 @@ class ProgressLogView(
 
     private fun dp(v: Float): Int = (v * density + 0.5f).toInt()
 
-    private val onSurface: Int =
-        themeColor(ctx, com.google.android.material.R.attr.colorOnSurface, Color.WHITE)
     private val onSurfaceVariant: Int =
         themeColor(ctx, com.google.android.material.R.attr.colorOnSurfaceVariant, Color.GRAY)
     private val surfaceVariant: Int =
@@ -150,6 +151,9 @@ class ProgressLogView(
     /** 保留的最大行数。再多也不会让视图无限长。 */
     private val maxLines = 80
 
+    /** 自动滚底是否已排队：高频 append 只保留一个待执行的 runnable。 */
+    private var autoScrollPending = false
+
     init {
         view.addView(bar)
         view.addView(scroll)
@@ -170,7 +174,7 @@ class ProgressLogView(
             TextView(ctx).apply {
                 this.text = text
                 textSize = 12f
-                setTextColor(if (emphasis) onSurface else onSurfaceVariant)
+                setTextColor(if (emphasis) primary else onSurfaceVariant)
                 setPadding(0, dp(2f), 0, dp(2f))
                 // 长行（比如带 URL 的）要能折行，不能横向溢出。
                 setLineSpacing(0f, 1.15f)
@@ -180,12 +184,24 @@ class ProgressLogView(
         while (logColumn.childCount > maxLines) {
             logColumn.removeViewAt(0)
         }
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        // 只在用户本来就贴着底部时才跟随滚动：他往上翻看旧步骤时，新行不能
+        // 把视口拽回底部。下载进度一秒十几次回调，多个 append 共用一个待执行的
+        // runnable，避免每行都排一次 fullScroll（OCR medium）。
+        if (!scroll.canScrollVertically(1) && !autoScrollPending) {
+            autoScrollPending = true
+            scroll.post {
+                autoScrollPending = false
+                scroll.fullScroll(View.FOCUS_DOWN)
+            }
+        }
     }
 
     /** 过程结束：停掉进度条并移除它，只留日志。 */
     fun finish() {
-        bar.visibility = View.GONE
+        // 只置 GONE 的话位移动画还在跑、视图也一直挂在树上；
+        // 按注释的语义真正停掉并移除（OCR medium）。
+        bar.isIndeterminate = false
+        (bar.parent as? ViewGroup)?.removeView(bar)
     }
 
     /**

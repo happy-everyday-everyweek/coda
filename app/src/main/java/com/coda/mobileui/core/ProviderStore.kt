@@ -69,6 +69,9 @@ object ProviderStore {
         return File(base, "provider_config.json")
     }
 
+    /** 172.16.0.0/12 私网段（172.16-31.x）前缀；只用来给缺协议的局域网地址补 http://。 */
+    private val LAN_172 = Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.")
+
     /**
      * 把用户填的端点规范化成「版本根」。
      *
@@ -85,19 +88,25 @@ object ProviderStore {
         apiType: String = "",
     ): String {
         var v = raw.trim().trimEnd('/')
-        // 本地网关最常见的写法是 `127.0.0.1:8317/v1` 或 `localhost:7864/v1`，
-        // 缺协议。内核按 URL 校验 baseUrl，缺 http:// 会让整条供应商在注册阶段被跳过。
+        // 本地/局域网网关最常见的写法是 `127.0.0.1:8317/v1`、`localhost:7864/v1`，
+        // 或者 `192.168.1.5:8080/v1` 这类没写协议的地址。内核按 URL 校验 baseUrl，
+        // 缺 http:// 会让整条供应商在注册阶段被跳过（界面只表现为模型列表为空）。
+        // 带方括号的 IPv6 字面量由 "[" 覆盖，裸写的回环地址 ::1 单独列出。
         if (v.isNotEmpty() &&
             !v.startsWith("http://") &&
             !v.startsWith("https://") &&
-            (v.startsWith("127.") || v.startsWith("localhost") || v.startsWith("0.0.0.0") || v.startsWith("["))
+            (
+                v.startsWith("127.") ||
+                    v.startsWith("localhost") ||
+                    v.startsWith("0.0.0.0") ||
+                    v.startsWith("[") ||
+                    v.startsWith("10.") ||
+                    v.startsWith("192.168.") ||
+                    v.startsWith("::1") ||
+                    LAN_172.containsMatchIn(v)
+            )
         ) {
             v = "http://$v"
-        }
-        // OpenAI 官方端点的版本根是 /v1；用户常只填 https://api.openai.com。
-        // Anthropic 不能套这条规则：内核自己会给它补 /v1。
-        if (v == "https://api.openai.com" || v == "http://api.openai.com") {
-            v += "/v1"
         }
         val suffixes =
             listOf(
@@ -117,6 +126,14 @@ object ProviderStore {
                     changed = true
                 }
             }
+        }
+        // OpenAI 官方端点的版本根是 /v1；用户常只填 https://api.openai.com，
+        // 也可能贴整条 https://api.openai.com/chat/completions。这一步必须放在
+        // 后缀裁剪之后：先补 /v1 再裁剪会把 /chat/completions 剪掉、留下没有 /v1
+        // 的裸域名，内核再拼 /chat/completions 就打到错误地址。
+        // Anthropic 不能套这条规则：内核自己会给它补 /v1。
+        if (v == "https://api.openai.com" || v == "http://api.openai.com") {
+            v += "/v1"
         }
         // Anthropic 的版本段由内核补：这里再留一层 /v1，最终就是 /v1/v1/messages。
         if (apiType.startsWith("anthropic")) {
@@ -227,6 +244,10 @@ object ProviderStore {
                         // 先解析成功再判断旧字段：解析失败时若把 marker 置真，
                         // 下面的「重写干净格式」会把一份坏掉但可能可救的配置直接清空。
                         val root = JSONObject(text)
+                        // 结构校验（OCR r1 high）：语法合法但结构不认识的文件不能被
+                        // 当成「没有供应商」，否则之后的 update/save 会把它覆盖成空。
+                        // 抛异常走下面的损坏分支：备份原件并拒绝写盘。
+                        requireProviderConfigSchema(root)
                         val list = parse(root)
                         legacyMarker = text.contains("codaKind") || text.contains("codaOrigin")
                         list
@@ -245,14 +266,41 @@ object ProviderStore {
             if (combined.none { it.id == asr.id }) combined += asr
         }
         applyMeta(ctx, combined)
-        // 旧配置里已保存的端点/密钥也要修：用户当初可能贴了完整的
-        // `/v1/chat/completions`，或者本地地址没写 http://，或者密钥留空。
+        // 旧配置里已保存的端点/密钥也要修（见 repairProviders）：用户当初可能贴了
+        // 完整的 `/v1/chat/completions`，或者本地地址没写 http://，或者密钥留空。
         // 这些条目在内核里会被跳过；只修新输入的代码救不了已经存在的配置。
-        var repaired = false
+        val repaired = repairProviders(combined)
         // 旧 meta 没有多模态字段。缺这几个键时也要重写一次，否则内核里仍是
         // supportsImage=false 的旧模型规则，升级后视觉模型依旧收不到图片。
         val metaHasCapabilities = runCatching { metaFile(ctx).readText() }.getOrDefault("").contains("supportsImage")
-        for (p in combined) {
+        // 旧版本把 ASR 也写在内核文件里；检测到就迁移到独立文件，
+        // 否则内核仍会把 whisper 这类模型注册进聊天模型列表。
+        val kernelHasAsr = parsed.any { it.kind == ProviderKind.ASR }
+        // 任何一份文件坏掉都不做自动迁移：内存里此时只有「能解析出来的那部分」，
+        // 照常 save() 会把损坏文件连同旁路数据一起覆盖成空。
+        if (corrupt || sidecarCorrupt) {
+            mainCorrupt = corrupt
+            AppLog.w("ProviderStore", "供应商配置或其旁路文件解析失败，本次跳过自动迁移，保留磁盘原文件")
+            return mergeBuiltins(combined)
+        }
+        if (legacyMarker || kernelHasAsr || repaired || (combined.any { it.kind == ProviderKind.LLM } && !metaHasCapabilities)) {
+            AppLog.i("ProviderStore", "迁移旧供应商配置：清理 Coda 字段、修端点并把 ASR 移出内核文件")
+            // 已在写锁内且刚确认无损坏：直接 saveLocked，不再经 save 重复 load。
+            saveLocked(ctx, combined)
+        }
+        return mergeBuiltins(combined)
+    }
+
+    /**
+     * 就地修复旧配置里的端点、密钥与协议名，返回是否有改动。
+     *
+     * 也要给 [save] 复用：save 为了拿损坏状态会先 load 一次，那次 load 可能刚把
+     * 磁盘上的旧配置修好并落盘，而调用方手里的列表是修复前的副本；直接写盘
+     * 会把刚完成的迁移覆盖回去。写盘前对同一批规则再跑一遍，两边结果一致。
+     */
+    private fun repairProviders(list: List<Provider>): Boolean {
+        var repaired = false
+        for (p in list) {
             val normalized = normalizeBaseUrl(p.baseUrl, p.apiType)
             if (normalized != p.baseUrl) {
                 p.baseUrl = normalized
@@ -270,22 +318,7 @@ object ProviderStore {
                 repaired = true
             }
         }
-        // 旧版本把 ASR 也写在内核文件里；检测到就迁移到独立文件，
-        // 否则内核仍会把 whisper 这类模型注册进聊天模型列表。
-        val kernelHasAsr = parsed.any { it.kind == ProviderKind.ASR }
-        // 任何一份文件坏掉都不做自动迁移：内存里此时只有「能解析出来的那部分」，
-        // 照常 save() 会把损坏文件连同旁路数据一起覆盖成空。
-        if (corrupt || sidecarCorrupt) {
-            mainCorrupt = corrupt
-            AppLog.w("ProviderStore", "供应商配置或其旁路文件解析失败，本次跳过自动迁移，保留磁盘原文件")
-            return mergeBuiltins(combined)
-        }
-        if (legacyMarker || kernelHasAsr || repaired || (combined.any { it.kind == ProviderKind.LLM } && !metaHasCapabilities)) {
-            AppLog.i("ProviderStore", "迁移旧供应商配置：清理 Coda 字段、修端点并把 ASR 移出内核文件")
-            // 已在写锁内且刚确认无损坏：直接 saveLocked，不再经 save 重复 load。
-            saveLocked(ctx, combined)
-        }
-        return mergeBuiltins(combined)
+        return repaired
     }
 
     // ------------------------------------------------------------ Coda 侧元数据
@@ -353,11 +386,23 @@ object ProviderStore {
         return try {
             JSONObject(f.readText())
         } catch (t: Throwable) {
-            sidecarCorrupt = true
-            backupCorrupt(f)
-            AppLog.w("ProviderStore", "解析 ${f.name} 失败：${t.message ?: t.javaClass.simpleName}，已备份原件")
+            invalidSidecar(f, t.message ?: t.javaClass.simpleName)
             null
         }
+    }
+
+    /**
+     * 旁路文件结构校验失败（OCR r1 high）：语法合法但缺少约定的 `providers`
+     * 容器时，读出来是空表，和「没有数据」不可区分；放过去的下一次 update/save
+     * 会把用户的原件覆盖成空。按解析失败同等处理：备份原件、置位损坏、拒绝写盘。
+     */
+    private fun invalidSidecar(
+        f: File,
+        reason: String,
+    ) {
+        sidecarCorrupt = true
+        backupCorrupt(f)
+        AppLog.w("ProviderStore", "解析 ${f.name} 失败：$reason，已备份原件")
     }
 
     /** 旁路元数据：内核不认识的字段都放这里。 */
@@ -373,7 +418,15 @@ object ProviderStore {
     )
 
     private fun readMeta(ctx: Context): Map<String, Meta> {
-        val items = readJsonObject(metaFile(ctx))?.optJSONObject("providers") ?: return emptyMap()
+        val f = metaFile(ctx)
+        val root = readJsonObject(f) ?: return emptyMap()
+        // 结构校验（OCR r1 high）：语法合法但缺少 `providers` 对象时，空表会和
+        // 「没有元数据」不可区分；直接放行的话，后续 writeMeta 会把用户原件覆盖成空。
+        val items = root.optJSONObject("providers")
+        if (items == null) {
+            invalidSidecar(f, "缺少 providers 对象")
+            return emptyMap()
+        }
         return runCatching {
             val out = mutableMapOf<String, Meta>()
             val keys = items.keys()
@@ -467,9 +520,16 @@ object ProviderStore {
     fun asrFileFor(ctx: Context): File = asrFile(ctx)
 
     private fun readAsr(ctx: Context): List<Provider> {
-        val root = readJsonObject(asrFile(ctx)) ?: return emptyList()
+        val f = asrFile(ctx)
+        val root = readJsonObject(f) ?: return emptyList()
+        // 结构校验（OCR r1 high）：语法合法但缺少 `providers` 数组时，空表会和
+        // 「没有 ASR 供应商」不可区分；放行的话，后续 writeAsr 会把原件覆盖成空。
+        val arr = root.optJSONArray("providers")
+        if (arr == null) {
+            invalidSidecar(f, "缺少 providers 数组")
+            return emptyList()
+        }
         return runCatching {
-            val arr = root.optJSONArray("providers") ?: return emptyList()
             val out = mutableListOf<Provider>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -656,6 +716,30 @@ object ProviderStore {
     }
 
     /**
+     * 主文件结构校验（OCR r1 high）。
+     *
+     * [parse] 只对语法错误报错：结构是合法的 JSON、但缺 `config`、缺
+     * `providerConfigRules`、缺 `providerRules` 数组，或 `schemaVersion` 不是
+     * 当前支持的 1 时，它会静默返回空列表，调用方分不清「没有供应商」和「配置
+     * 不认识」。后者一旦放行，随后的 update/save 会把用户的原件覆盖成空。
+     * 内核的 strict schema 要求顶层 `schemaVersion:1`，`config` 里必须有
+     * `providerConfigRules.providerRules`；结构不符一律抛异常，交给 loadLocked
+     * 的 catch 按损坏处理（备份原件、拒绝写盘）。
+     */
+    private fun requireProviderConfigSchema(root: JSONObject) {
+        if (root.optInt("schemaVersion", -1) != 1) {
+            throw IllegalStateException("schemaVersion 不是当前支持的 1")
+        }
+        val config = root.optJSONObject("config") ?: throw IllegalStateException("缺少 config 对象")
+        val rules =
+            config.optJSONObject("providerConfigRules")
+                ?: throw IllegalStateException("缺少 config.providerConfigRules 对象")
+        if (rules.optJSONArray("providerRules") == null) {
+            throw IllegalStateException("缺少 config.providerConfigRules.providerRules 数组")
+        }
+    }
+
+    /**
      * 输出 token 上限：受模型上下文窗口约束。
      * 小窗口（8k/16k）留一半给输入；大窗口封顶 32768，保持既有行为。
      * 窗口非法（<=0）时按最小 1 处理，避免生成 max=0 的死规则。
@@ -718,6 +802,12 @@ object ProviderStore {
                 AppLog.w("ProviderStore", "配置处于损坏保护状态，save 拒绝落盘")
                 return@synchronized false
             }
+            // 上面这次 load 可能刚把磁盘上的旧配置修好（端点归一化、空密钥占位、
+            // 旧 Anthropic 类型名），而 providers 是调用方手里的副本：直接写会
+            // 把刚完成的迁移覆盖回旧值（OCR r1 high）。落盘前对同一批规则
+            // 再修一遍。注意 save 的语义是整表替换，调用方列表若早于别处完成的
+            // 一次保存，仍会覆盖那次改动；需要读-改-写的调用方应走 update。
+            repairProviders(providers)
             saveLocked(ctx, providers)
         }
 
@@ -818,19 +908,58 @@ object ProviderStore {
         // 触碰任何文件之前先作废缓存（OCR r9 medium）：下面任一分支失败早退时
         // 盘上状态已经变过，同 mtime tick 内等长重写会让快路径命中陈旧签名。
         readCache = null
+        // 主文件是提交点：旁路文件先写，但它们的新内容只在主文件换成之后才算生效。
+        // 记下两份旁路写前的状态，主文件写失败时回滚，否则下一次 load 会把新旁路
+        // 套到旧主配置上，等于一次返回 false 的保存被部分执行（OCR r1 high）。
+        val asrSnapshot = sidecarSnapshot(asrFile(ctx))
+        val metaSnapshot = sidecarSnapshot(metaFile(ctx))
         if (!writeAsr(ctx, asr)) {
             AppLog.w("ProviderStore", "写 ASR 供应商失败，保留原内核配置")
             return false
         }
         if (!writeMeta(ctx, all)) {
             AppLog.w("ProviderStore", "写供应商元数据失败，保留原内核配置")
+            // ASR 已写、元数据没写成，整份保存不提交：ASR 也要退回写前内容。
+            restoreSidecar(asrSnapshot)
             return false
         }
         // 原子替换：内核可能正好在这次写盘期间读取配置，直接 writeText 会让它读到
         // 半截 JSON，strict 解析失败后当作「没有任何供应商」，模型列表瞬间全空。
         val ok = writeTextAtomic(fileFor(ctx), root.toString(2))
+        if (!ok) {
+            // 主文件没换成：两份旁路一起回滚，保持「要么全提交、要么全不动」。
+            restoreSidecar(asrSnapshot)
+            restoreSidecar(metaSnapshot)
+        }
         // 写盘后签名已变，缓存自然失效；显式清掉避免 mtime 粒度粗时误命中。
         readCache = null
         return ok
+    }
+
+    /** 旁路文件写前快照：[existed] 记录写前是否存在，读不到原文时不能当不存在处理。 */
+    private data class SidecarSnapshot(
+        val file: File,
+        val existed: Boolean,
+        val text: String?,
+    )
+
+    private fun sidecarSnapshot(f: File): SidecarSnapshot {
+        val existed = f.isFile
+        return SidecarSnapshot(f, existed, if (existed) runCatching { f.readText() }.getOrNull() else null)
+    }
+
+    /** 把一份旁路文件退回写前状态；原文读不出来时只记日志，不删可能仍在的文件。 */
+    private fun restoreSidecar(snap: SidecarSnapshot) {
+        if (snap.existed && snap.text == null) {
+            AppLog.w("ProviderStore", "无法读取 ${snap.file.name} 写前内容，跳过回滚")
+            return
+        }
+        val ok =
+            if (snap.existed) {
+                writeTextAtomic(snap.file, snap.text)
+            } else {
+                runCatching { snap.file.delete() }.getOrDefault(false)
+            }
+        if (!ok) AppLog.w("ProviderStore", "回滚 ${snap.file.name} 失败")
     }
 }

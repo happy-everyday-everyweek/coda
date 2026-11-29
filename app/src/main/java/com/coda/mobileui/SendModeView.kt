@@ -30,8 +30,8 @@ class SendModeView
             val MODES = arrayOf("Yolo", "Build", "Chat")
         }
 
-        /** 当前选中项，-1 表示未激活。 */
-        var selectedIndex = -1
+        /** 当前选中项，默认选中 Build，与 animatedIndex / dragBaseIndex 保持一致。 */
+        var selectedIndex = 1
             private set
 
         var onSelectionChanged: ((Int) -> Unit)? = null
@@ -52,6 +52,8 @@ class SendModeView
         private val selectedDotRadius = dp(13f)
         private val pillWidth = dp(64f)
         private val pillPadding = dp(16f)
+        /** 标签区宽度，需与绘制时标签的可用宽度保持一致。 */
+        private val labelAreaWidth = dp(160f)
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val labelPaint =
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -123,9 +125,20 @@ class SendModeView
             heightMeasureSpec: Int,
         ) {
             setMeasuredDimension(
-                (pillWidth + dp(160f)).toInt(),
-                (rowHeight * MODES.size + pillPadding * 2).toInt(),
+                resolveSizeAndState((pillWidth + labelAreaWidth).toInt(), widthMeasureSpec, 0),
+                resolveSizeAndState((rowHeight * MODES.size + pillPadding * 2).toInt(), heightMeasureSpec, 0),
             )
+        }
+
+        override fun onDetachedFromWindow() {
+            // 视图移除时停掉所有动画，避免已分离的视图被动画继续驱动绘制
+            appearAnimator?.cancel()
+            selectionAnimator?.cancel()
+            appearAnimator = null
+            selectionAnimator = null
+            alpha = 0f
+            visibility = INVISIBLE
+            super.onDetachedFromWindow()
         }
 
         /** 点列中心相对左边缘的偏移，供外部把点列对齐到发送按钮中心。 */
@@ -175,6 +188,11 @@ class SendModeView
         ) {
             dragOriginY = y
             dragBaseIndex = if (selectedIndex >= 0) selectedIndex else dragBaseIndex
+            // 新一轮手势从「未取消」开始，避免上一轮的取消态泄漏进来
+            if (isCancelling) {
+                isCancelling = false
+                onCancelStateChanged?.invoke(false)
+            }
         }
 
         /** 手指移动：向上移即选上一项；拖动时高亮点立即跟手（与参考方向一致）。 */
@@ -188,11 +206,26 @@ class SendModeView
                 isCancelling = cancel
                 onCancelStateChanged?.invoke(cancel)
             }
-            if (cancel) return
+            if (cancel) {
+                // 取消态回到基准项，避免高亮停在上一档，与松手时的行为保持一致
+                if (selectedIndex != dragBaseIndex || animatedIndex != dragBaseIndex.toFloat()) {
+                    selectedIndex = dragBaseIndex
+                    // 直接设定高亮位置前先取消在跑的选中动画，否则动画会回写 animatedIndex
+                    selectionAnimator?.cancel()
+                    selectionAnimator = null
+                    animatedIndex = dragBaseIndex.toFloat()
+                    revealProgress = 1f
+                    invalidate()
+                }
+                return
+            }
             val steps = ((y - dragOriginY) / rowHeight).roundToInt()
             val index = (dragBaseIndex + steps).coerceIn(0, MODES.lastIndex)
             if (index != selectedIndex) {
                 selectedIndex = index
+                // 拖动时高亮立即跟手，先取消在跑的选中动画，否则动画会回写 animatedIndex
+                selectionAnimator?.cancel()
+                selectionAnimator = null
                 // 同步高亮位置插值，否则拖动时画面不更新（点的大小与颜色都以 animatedIndex 计算）
                 animatedIndex = index.toFloat()
                 revealProgress = 1f
@@ -208,6 +241,9 @@ class SendModeView
                 isCancelling = false
                 onCancelStateChanged?.invoke(false)
             }
+            // 高亮位置直接按当前选中项设定，先取消在跑的选中动画，避免动画回写覆盖
+            selectionAnimator?.cancel()
+            selectionAnimator = null
             animatedIndex = selectedIndex.coerceAtLeast(0).toFloat()
             appearAnimator?.cancel()
             appearAnimator =
@@ -227,6 +263,11 @@ class SendModeView
         }
 
         fun hide() {
+            // 收起时一并清掉取消态，避免发送按钮背景残留在红色取消态
+            if (isCancelling) {
+                isCancelling = false
+                onCancelStateChanged?.invoke(false)
+            }
             appearAnimator?.cancel()
             appearAnimator =
                 ValueAnimator.ofFloat(appearProgress, 0f).apply {

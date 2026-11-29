@@ -32,6 +32,7 @@ class PetView(
             field = value
             gridCache.clear()
             bitmapCache.clear()
+            colorCache.clear()
             actor = PetActor(value)
             actor.hidden = !isShown
             actor.reduceMotion = reduceMotion
@@ -39,6 +40,9 @@ class PetView(
             // 松手时那记 drop 会落在从没被拾起过的 actor 上。这里把模式补回去。
             if (holding) actor.setMode(value.interactions.held.takeIf { it.isNotEmpty() })
             lastSnapshot = null
+            // current 还指着旧 actor/skin 的快照：不刷新的话，下面这次 invalidate
+            // 会拿旧姿态配新皮肤画一帧，动画暂停时更会一直停在那帧上。
+            current = actor.snapshot()
             requestLayout()
             invalidate()
         }
@@ -66,6 +70,9 @@ class PetView(
     private var actor = PetActor(skin)
     private val gridCache = HashMap<String, PixelGrid?>()
     private val bitmapCache = HashMap<String, android.graphics.Bitmap?>()
+
+    /** 颜色串解析结果的缓存：粒子每帧、每个字形都要取色，不能每帧都 parseColor。 */
+    private val colorCache = HashMap<String, Int>()
     private var lastSnapshot: ActorSnapshot? = null
     private var current: ActorSnapshot? = null
 
@@ -133,6 +140,7 @@ class PetView(
     /** 换工作变体（laptop / think / read / bash / juggle）。 */
     fun setActivity(activity: String?) {
         actor.setActivity(activity)
+        pump()
     }
 
     /** 点一下逗它。 */
@@ -148,8 +156,16 @@ class PetView(
 
     /** 立即推进一帧（状态刚变时不必等下一个 tick）。 */
     private fun pump() {
-        lastSnapshot = null
-        onTick()
+        if (animating) {
+            lastSnapshot = null
+            onTick()
+        } else {
+            // 暂停时 onTick 在推进前就返回，快照不会刷新：切情绪、拎起、
+            // 逗一逗这些调用在暂停期间也必须立刻反映到画面上。
+            current = actor.snapshot()
+            lastSnapshot = current
+            invalidate()
+        }
     }
 
     // ------------------------------------------------------------ 时钟
@@ -169,7 +185,10 @@ class PetView(
 
     private fun scheduleTick() {
         removeCallbacks(ticker)
-        if (!animating) return
+        // hold(false) 会从 onDetachedFromWindow / onWindowVisibilityChanged 走到
+        // pump() -> onTick() -> 这里；只判 animating 的话，脱离窗口或窗口不可见时
+        // 仍会重新排上 ticker。窗口可见性另由 onWindowVisibilityChanged 负责。
+        if (!animating || !isAttachedToWindow || !isShown) return
         postDelayed(ticker, skin.tickMs.toLong().coerceAtLeast(16))
     }
 
@@ -188,7 +207,9 @@ class PetView(
         val snap = current ?: return
         if (!snap.visible) return
 
-        val groundY = paddingTop + skin.rows * u
+        // 基框上方要留出两格（头顶挂件、抬手道具都在负 y），
+        // onMeasure 预留的四格就是上下各两格，地面线必须把上面那两格算进来。
+        val groundY = paddingTop + (skin.rows + 2) * u
         val baseLeft = paddingLeft + ((width - paddingLeft - paddingRight) - skin.cols * u) / 2f
 
         // 影子：贴在脚下，宽度随离地高度变化
@@ -275,7 +296,11 @@ class PetView(
         val w = rows.first().length
         val h = rows.size
         if (w <= 0) return
-        paint.color = runCatching { android.graphics.Color.parseColor(d.color) }.getOrDefault(0xFFFFFFFF.toInt())
+        // 颜色串固定来自皮肤/特效配置，逐帧 parseColor 太贵；结果按串缓存。
+        val color = colorCache.getOrPut(d.color) {
+            runCatching { android.graphics.Color.parseColor(d.color) }.getOrDefault(0xFFFFFFFF.toInt())
+        }
+        paint.color = color
         paint.alpha = (d.alpha.coerceIn(0.0, 1.0) * 255).toInt()
         val left = baseLeft + d.x * u
         val top = groundY + (d.y - skin.rows) * u
@@ -306,17 +331,23 @@ class PetView(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        removeCallbacks(ticker)
         bitmapCache.clear()
+        colorCache.clear()
         // 触摸流可能没有 UP/CANCEL 就断（父容器拦截、窗口拆除，OCR #820）：
         // holding 卡 true 会让下次长按被幂等闸门吞掉，held 循环也停不下来。
         if (holding) hold(false)
+        // hold(false) -> pump() -> onTick() 会在末尾再 scheduleTick 一次，
+        // 所以真正脱离窗口后必须最后再取消一遍。
+        removeCallbacks(ticker)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         // 窗口整体不可见（Activity 停止）同样收不到 UP：拎着的状态就地放下。
         if (visibility != VISIBLE && holding) hold(false)
+        // 窗口不可见时停表、重新可见时恢复：isShown 只看视图自身的可见链，
+        // 挡不住「视图仍可见但窗口不可见」这一种情况。
+        if (visibility == VISIBLE) scheduleTick() else removeCallbacks(ticker)
     }
 
     override fun onVisibilityChanged(

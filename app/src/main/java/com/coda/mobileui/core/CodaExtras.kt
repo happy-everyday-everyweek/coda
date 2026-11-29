@@ -52,7 +52,7 @@ object CodaExtras {
                     status = s.optString("status"),
                     transport = s.optString("transport"),
                     toolCount = s.optInt("toolCount", 0),
-                    error = s.optString("error").takeIf { it.isNotEmpty() },
+                    error = s.optText("error"),
                 )
         }
         return out.sortedBy { it.name.lowercase() }
@@ -91,8 +91,8 @@ object CodaExtras {
                 PluginItem(
                     id = p.optString("id"),
                     name = p.optString("name").ifEmpty { p.optString("id") },
-                    description = p.optString("description"),
-                    version = p.optString("version").takeIf { it.isNotEmpty() },
+                    description = p.optText("description") ?: "",
+                    version = p.optText("version"),
                     enabled = p.optBoolean("enabled", false),
                     skillCount = p.optInt("skillCount", p.optInt("skillRootCount", 0)),
                     commandCount = p.optInt("commandRootCount", 0),
@@ -159,8 +159,8 @@ object CodaExtras {
             id = p.optString("id"),
             name = p.optString("name").ifEmpty { p.optString("id") },
             marketplace = p.optString("marketplace"),
-            description = p.optString("description").takeIf { it.isNotEmpty() },
-            version = p.optString("version").takeIf { it.isNotEmpty() },
+            description = p.optText("description"),
+            version = p.optText("version"),
             installed = p.optBoolean("installed", false),
             componentTypes = readStringList(p.optJSONArray("componentTypes")),
         )
@@ -176,15 +176,14 @@ object CodaExtras {
                     PluginMarketplace(
                         id = m.optString("id"),
                         name = m.optString("name").ifEmpty { m.optString("id") },
-                        description = m.optString("description").takeIf { it.isNotEmpty() },
+                        description = m.optText("description"),
                         pluginCount = m.optInt("pluginCount", 0),
                         isOfficial = m.optBoolean("isOfficial", false),
-                        lastUpdated = m.optString("lastUpdated").takeIf { it.isNotEmpty() },
+                        lastUpdated = m.optText("lastUpdated"),
                         refreshFailure =
                             m
                                 .optJSONObject("refreshFailure")
-                                ?.optString("message")
-                                ?.takeIf { it.isNotEmpty() },
+                                ?.optText("message"),
                     )
             }
         }
@@ -206,11 +205,11 @@ object CodaExtras {
                         id = p.optString("id"),
                         name = p.optString("name").ifEmpty { p.optString("id") },
                         marketplace = p.optString("marketplace"),
-                        description = p.optString("description").takeIf { it.isNotEmpty() },
-                        version = p.optString("version").takeIf { it.isNotEmpty() },
+                        description = p.optText("description"),
+                        version = p.optText("version"),
                         enabled = p.optBoolean("enabled", false),
-                        updateStatus = p.optString("updateStatus").takeIf { it.isNotEmpty() && it != "none" },
-                        latestVersion = p.optString("latestVersion").takeIf { it.isNotEmpty() },
+                        updateStatus = p.optText("updateStatus")?.takeIf { it != "none" },
+                        latestVersion = p.optText("latestVersion"),
                         componentTypes = readStringList(p.optJSONArray("componentTypes")),
                     )
             }
@@ -230,7 +229,7 @@ object CodaExtras {
             installed = installed,
             restorable = restorable,
             capabilitySupported = cap?.optBoolean("supported", true) ?: true,
-            capabilityReason = cap?.optString("reason")?.takeIf { it.isNotEmpty() },
+            capabilityReason = cap?.optText("reason"),
         )
     }
 
@@ -281,6 +280,10 @@ object CodaExtras {
 
     /** JSONObject.NULL 要当成「没有值」，否则界面会显示字面串 "null"（#239）。 */
     private fun jsonValueOrNull(v: Any?): Any? = if (v == null || v == JSONObject.NULL) null else v
+
+    /** optString 遇到 JSON null 会返回字面串 "null"，这里统一过滤成 null（#239）。 */
+    private fun JSONObject.optText(name: String): String? =
+        if (isNull(name)) null else optString(name).takeIf { it.isNotEmpty() }
 
     fun anyToText(v: Any?): String =
         when (v) {
@@ -350,8 +353,8 @@ object CodaExtras {
         if (hkArr != null) {
             for (i in 0 until hkArr.length()) {
                 val h = hkArr.optJSONObject(i) ?: continue
-                val ev = h.optString("event")
-                val cmd = h.optString("command")
+                val ev = h.optText("event") ?: ""
+                val cmd = h.optText("command") ?: ""
                 if (ev.isNotEmpty()) hooks += if (cmd.isNotEmpty()) "$ev → $cmd" else ev
             }
         }
@@ -383,12 +386,12 @@ object CodaExtras {
                 options +=
                     PluginConfigOption(
                         key = key,
-                        title = o?.optString("title")?.takeIf { it.isNotEmpty() },
-                        description = o?.optString("description")?.takeIf { it.isNotEmpty() },
+                        title = o?.optText("title"),
+                        description = o?.optText("description"),
                         type = o?.optString("type", "string")?.ifEmpty { "string" } ?: scalarType,
                         default = if (o != null && o.has("default")) jsonValueOrNull(o.get("default")) else null,
                         required = o?.optBoolean("required", false) ?: false,
-                        sensitive = o?.optBoolean("sensitive", false) ?: (scalar is String && keyLooksSecret),
+                        sensitive = o?.optBoolean("sensitive", keyLooksSecret) ?: (scalar is String && keyLooksSecret),
                         // 标量简写时，那个值本身就是当前值。
                         current =
                             when {
@@ -402,13 +405,13 @@ object CodaExtras {
         return PluginDetail(
             id = p.optString("id"),
             name = p.optString("name").ifEmpty { p.optString("id") },
-            description = p.optString("description").takeIf { it.isNotEmpty() },
-            version = p.optString("version").takeIf { it.isNotEmpty() },
+            description = p.optText("description"),
+            version = p.optText("version"),
             enabled = p.optBoolean("enabled", false),
             marketplace = p.optString("marketplace"),
             source = p.optString("source"),
-            author = p.optString("author").takeIf { it.isNotEmpty() },
-            homepage = p.optString("homepage").takeIf { it.isNotEmpty() },
+            author = p.optText("author"),
+            homepage = p.optText("homepage"),
             skillRootCount = p.optInt("skillRootCount", 0),
             commandRootCount = p.optInt("commandRootCount", 0),
             mcpServerNames = readStringList(p.optJSONArray("mcpServerNames")),
@@ -463,7 +466,7 @@ object CodaExtras {
                     val matchers = events.optJSONArray(event) ?: continue
                     for (i in 0 until matchers.length()) {
                         val m = matchers.optJSONObject(i) ?: continue
-                        val matcher = m.optString("matcher")
+                        val matcher = m.optText("matcher") ?: ""
                         val inner = m.optJSONArray("hooks") ?: continue
                         for (j in 0 until inner.length()) {
                             val h = inner.optJSONObject(j) ?: continue
@@ -471,7 +474,7 @@ object CodaExtras {
                                 HookItem(
                                     event = event,
                                     matcher = matcher,
-                                    command = h.optString("command"),
+                                    command = h.optText("command") ?: "",
                                     source = label,
                                 )
                         }
@@ -523,7 +526,10 @@ object CodaExtras {
                 .rawQuery(
                     // 投影由列清单生成（OCR low #827）：手写的 SQL 与 AUTOMATION_COLUMNS
                     // 是两份必须同步的副本，漏改一处就会让 getColumnIndex 拿到 -1。
-                    "SELECT ${AUTOMATION_COLUMNS.joinToString(", ")} FROM automations ORDER BY created_at DESC",
+                    // 排序用 rowid 而不是 created_at：后者不在 AUTOMATION_COLUMNS 里，
+                    // 表结构漂移时缺列检查挡不住它，rawQuery 会直接抛错。rowid 是
+                    // 普通表的固有列，取不到也不影响这个只读查询的可用性。
+                    "SELECT ${AUTOMATION_COLUMNS.joinToString(", ")} FROM automations ORDER BY rowid DESC",
                     null,
                 ).use { c ->
                     val index = AUTOMATION_COLUMNS.associateWith { c.getColumnIndex(it) }

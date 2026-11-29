@@ -71,16 +71,23 @@ export function nextDelay({ running, hidden }) {
 }
 
 /**
- * 单飞轮询器。in-flight 期间的重复调用直接丢弃并返回 `{ skipped: true }`
- * （send()/stop() 触发的立即刷新若已在途，就复用那次结果）。
+ * 单飞轮询器。in-flight 期间的重复调用直接丢弃并返回 `{ skipped: true }`，
+ * 但会记下这次被丢弃的刷新（send()/stop() 触发的立即刷新就落在这条路径上）：
+ * 那次请求发出在写入之前，它的快照并不包含新状态（刚发出的消息 / 刚翻回
+ * false 的运行态），直接丢掉要等下一个定时 tick（1.5s 运行 / 3s 空闲）才补上。
+ * 在途请求落地后用微任务立即补刷一次，让立即刷新真正生效。
  *
  * 因为同一时刻最多只有一个请求在飞，响应必然按发出顺序落地，
  * 不需要再记序号做乱序保护（旧代码里的 `mine < applied` 分支不可达）。
  */
 export function createPoller({ fetchState, render, onError }) {
   let inFlight = false;
+  let pending = false;
   async function poll() {
-    if (inFlight) return { skipped: true };
+    if (inFlight) {
+      pending = true;
+      return { skipped: true };
+    }
     inFlight = true;
     try {
       const r = await fetchState();
@@ -96,9 +103,56 @@ export function createPoller({ fetchState, render, onError }) {
       return { ok: false, error: e };
     } finally {
       inFlight = false;
+      if (pending) {
+        pending = false;
+        // onError 由调用方注入，若其抛出，这个未被 await 的 promise 会变成
+        // unhandled rejection；且 index.html 的定时链是 await poll() 后再
+        // schedule()，poll 一旦 reject 轮询链会永久停掉。显式吞掉，把失败
+        // 限死在 onError 内。
+        queueMicrotask(() => { poll().catch(() => {}); });
+      }
     }
   }
   return { poll, inFlight: () => inFlight };
+}
+
+/**
+ * 读响应体的 JSON，容忍非 JSON（解析失败或空响应）：一律退化成空对象 {}。
+ * 发送、停止失败判定与停止请求共用这条容忍策略，避免各调用点各自
+ * `r.json().catch(() => ({}))` / `j && j.error` 分散后对契约理解不一致。
+ *
+ * 注意 `Response.json()` 对 `null` 这样的合法 JSON 体是成功返回 `null`（不抛错），
+ * 所以这里也要兜住 null，否则调用方的 `j.error` 会抛 TypeError，把可诊断的
+ * HTTP 失败盖成一条笼统的「网络错误」。
+ */
+export async function readJson(r) {
+  try {
+    return (await r.json()) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 网络层失败的提示文案：收、发两侧（createSender 的 catch 与 index.html 的 stop()）
+ * 共用，避免「发送失败」「停止失败」两处各写一份、改文案时只改到一处。
+ * HTTP 层失败（带状态码或服务端 error 字段）仍走 stopErrorMessage / sender 的分支。
+ */
+export function failureMessage(prefix, e) {
+  return prefix + '：' + (e && e.message ? e.message : '网络错误');
+}
+
+/**
+ * HTTP 层失败的提示文案：HTTP 非 2xx 或服务端带 error 字段时给出可诊断的原因，
+ * 无需提示（成功）时返回空串。createSender 与 stopErrorMessage 共用，避免
+ * 「发送失败（HTTP …）」「停止失败（HTTP …）」两处各自拼装、改格式时只改到一处。
+ */
+export function httpFailureMessage(prefix, r, j) {
+  const err = (j && j.error) || '';
+  if (!r || !r.ok || err) {
+    return err || prefix + '（HTTP ' + (r ? r.status : '?') + '）';
+  }
+  return '';
 }
 
 /**
@@ -119,20 +173,63 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
     busyTo(true);
     try {
       const r = await post(text);
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok || j.error) {
-        alert(j.error || '发送失败（HTTP ' + r.status + '）');
+      const j = await readJson(r);
+      // HTTP 层失败文案与停止侧共用同一套拼装（服务端 error 优先，其次状态码）。
+      const msg = httpFailureMessage('发送失败', r, j);
+      if (msg) {
+        alert(msg);
         return { sent: false, reason: 'error' };
       }
       clearInput();
       refresh();
       return { sent: true };
     } catch (e) {
-      alert('发送失败：' + (e && e.message ? e.message : '网络错误'));
+      alert(failureMessage('发送失败', e));
       return { sent: false, reason: 'network' };
     } finally {
       busyTo(false);
     }
   }
   return { send, busy: () => busy };
+}
+
+/**
+ * 停止请求的失败提示：HTTP 非 2xx、服务端带 error 字段时给出可诊断的原因，
+ * 正常停止返回空串表示不需要提示。保留为独立导出（既有测试直接驱动它）。
+ */
+export function stopErrorMessage(r, j) {
+  return httpFailureMessage('停止失败', r, j);
+}
+
+/**
+ * 停止器：把停止请求的编排（发请求、读 JSON、区分 HTTP 失败与网络异常、
+ * 结束后刷新运行态）从 DOM 层抽出来，index.html 只注入依赖，node --test
+ * 可覆盖整条停止路径（失败时是否 notify、网络异常时是否置断线态、是否刷新）。
+ */
+export function createStopper({ request, notify, onNetworkError, refresh }) {
+  async function stop() {
+    let ok = false;
+    let j = {};
+    let message = '';
+    try {
+      const r = await request();
+      j = await readJson(r);
+      message = stopErrorMessage(r, j);
+      ok = !message;
+    } catch (e) {
+      // 这里只兜请求/网络异常。notify 不放在 try 内（见下），否则它抛错会被
+      // 当成网络异常、把一次正常/已拿到 HTTP 失败的停止翻成断线态。
+      if (onNetworkError) onNetworkError();
+      message = failureMessage('停止失败', e);
+    } finally {
+      // 不论成败都刷新一次，让运行态/按钮跟随服务端真实状态。
+      if (refresh) refresh();
+    }
+    // 提示放到 try/catch 之外：注入的 notifier 若抛错，不再影响失败分类。
+    if (message) notify(message);
+    // 与服务端契约对齐：ok 表示请求本身成功；stopped 取服务端的 stopped 字段
+    // （无事可停时服务端回 ok:true / stopped:false），不要用「无 error」冒充已停。
+    return { ok, stopped: j.stopped === true };
+  }
+  return { stop };
 }

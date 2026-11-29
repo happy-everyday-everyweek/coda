@@ -246,6 +246,8 @@ data class PetSkin(
     val declaredInteractionClips: Map<String, String> = emptyMap(),
     /** manifest 里显式声明的 interactions pose 引用（path -> name）。 */
     val declaredInteractionPoses: Map<String, String> = emptyMap(),
+    /** manifest 里显式声明的 interactions effect 引用（path -> name，目前只有 landDust）。 */
+    val declaredInteractionEffects: Map<String, String> = emptyMap(),
     /** manifest 里显式声明的 sleep 字段引用（path -> name）；默认名不参与校验（OCR #820）。 */
     val declaredSleepClips: Map<String, String> = emptyMap(),
     /** manifest 里显式声明的 sleep pose 引用（path -> name）。 */
@@ -274,22 +276,91 @@ data class PetSkin(
         fun needClip(path: String, name: String?) {
             if (!name.isNullOrEmpty() && name !in clips) problems.add("$path -> clip '$name'")
         }
+        // 必填引用：字段缺失时解析器留下的是空串，运行期会退化成「永远空白」，
+        // 所以空值本身也要报，而不像 needClip/needPose 那样把空值当未声明。
+        fun requireClip(path: String, name: String?) {
+            if (name.isNullOrEmpty()) problems.add("$path 缺少必填 clip") else needClip(path, name)
+        }
+        fun requirePose(path: String, name: String?) {
+            if (name.isNullOrEmpty()) problems.add("$path 缺少必填 pose") else needPose(path, name)
+        }
+        // @ 前缀是引擎内部事件（PetActor.emit），不是皮肤声明的引用，不参与校验。
+        fun needEffect(path: String, name: String?) {
+            if (!name.isNullOrEmpty() && !name.startsWith("@") && name !in effects) {
+                problems.add("$path -> effect '$name'")
+            }
+        }
+        // 没有任何 glyphs 的皮肤（例如测试用的最小 manifest）本来就不走字形渲染，
+        // 此时所有字形引用都无从校验，跳过而不是把每个引用都报成缺失。
+        fun needGlyph(path: String, name: String?) {
+            if (glyphs.isEmpty() || name.isNullOrEmpty() || name.startsWith("@")) return
+            if (name !in glyphs) problems.add("$path -> glyph '$name'")
+        }
+        fun checkParticles(
+            path: String,
+            list: List<ParticleSpec>,
+        ) {
+            list.forEachIndexed { i, p ->
+                needGlyph("$path[$i]", p.glyph)
+                needGlyph("$path[$i].shrinkTo", p.shrinkTo)
+            }
+        }
         clips.forEach { (cname, frames) ->
-            frames.forEachIndexed { i, fr -> needPose("clips.$cname[$i]", fr.pose) }
+            frames.forEachIndexed { i, fr ->
+                needPose("clips.$cname[$i]", fr.pose)
+                // effect 打错名字时 PetActor.emit() 直接 return，特效永远不会播且没有诊断。
+                needEffect("clips.$cname[$i]", fr.effect)
+            }
+        }
+        effects.forEach { (ename, spec) ->
+            checkParticles("effects.$ename.particles", spec.particles)
+            spec.cycle.forEachIndexed { ci, group -> checkParticles("effects.$ename.cycle[$ci]", group) }
+        }
+        // 配件的字形（frames/reduced）与闪烁特效、道具与徽章的字形同样会静默失效。
+        accessories.forEach { (aname, a) ->
+            needGlyph("accessories.$aname.glyph", a.glyph)
+            a.frames?.forEachIndexed { i, g -> needGlyph("accessories.$aname.frames[$i]", g) }
+            needGlyph("accessories.$aname.reduced", a.reduced)
+            // twinkle 是 emit() 的特效名，不是字形。
+            needEffect("accessories.$aname.twinkle", a.twinkle)
+        }
+        props.forEach { (pname, p) ->
+            needGlyph("props.$pname.glyph", p.glyph)
+            // PetActor.propDraws 按 colors 逐个绘制：颜色为空等于道具不可见。
+            if (p.colors.isEmpty()) problems.add("props.$pname.colors 为空")
         }
         states.forEach { (sname, st) ->
             needClip("states.$sname.enter", st.enter)
             needClip("states.$sname.loop", st.loop)
             needClip("states.$sname.seen", st.seen)
+            // accessorySpec 查不到就返回 null，头顶挂件会静默消失。
+            if (!st.accessory.isNullOrEmpty() && st.accessory !in accessories) {
+                problems.add("states.$sname.accessory -> accessory '${st.accessory}'")
+            }
+            // defaultVariant 指向不存在的变体时，渲染会静默回退到默认循环。
+            if (!st.defaultVariant.isNullOrEmpty() && st.defaultVariant !in st.variants) {
+                problems.add("states.$sname.defaultVariant -> variant '${st.defaultVariant}'")
+            }
+            // gaze 的五个方向都是必填 pose：空串会让目光永远停在原地。
+            st.gaze?.let { g ->
+                requirePose("states.$sname.gaze.left", g.left)
+                requirePose("states.$sname.gaze.right", g.right)
+                requirePose("states.$sname.gaze.up", g.up)
+                requirePose("states.$sname.gaze.down", g.down)
+                requirePose("states.$sname.gaze.center", g.center)
+            }
+            st.badge?.let { needGlyph("states.$sname.badge.glyph", it.glyph) }
             // still/sleep 的默认名是解析器兜底，不是作者声明（OCR #820）：
             // 只校验显式声明的引用，与 interactions 同一套口径，
             // 否则只写 {"sleep":{"after":100}} 的旧皮肤会被加载期误杀。
             st.variants.forEach { (vname, v) ->
-                needClip("states.$sname.variants.$vname.loop", v.loop)
+                // loop 没有解析器默认值，空串会让 setLoop("") 落到空片段。
+                requireClip("states.$sname.variants.$vname.loop", v.loop)
                 needClip("states.$sname.variants.$vname.enter", v.enter)
                 needClip("states.$sname.variants.$vname.exit", v.exit)
             }
-            st.impatient?.let { needClip("states.$sname.impatient.loop", it.loop) }
+            // impatient.loop 同样没有解析器默认值。
+            st.impatient?.let { requireClip("states.$sname.impatient.loop", it.loop) }
             st.fidget?.pick?.forEachIndexed { i, w -> needClip("states.$sname.fidget.pick[$i]", w.clip) }
         }
         // interactions 只校验显式声明的引用：解析器给未声明字段填了通用默认名
@@ -297,6 +368,8 @@ data class PetSkin(
         // 运行期由 clip() 的空列表兜底。把默认名也当硬引用会误杀合法皮肤。
         declaredInteractionClips.forEach { (path, name) -> needClip(path, name) }
         declaredInteractionPoses.forEach { (path, name) -> needPose(path, name) }
+        // landDust 是 effect 引用（内置皮肤都指向 dust_small），不是字形。
+        declaredInteractionEffects.forEach { (path, name) -> needEffect(path, name) }
         declaredSleepClips.forEach { (path, name) -> needClip(path, name) }
         declaredSleepPoses.forEach { (path, name) -> needPose(path, name) }
         declaredStatePoses.forEach { (path, name) -> needPose(path, name) }
@@ -344,6 +417,8 @@ data class PetSkin(
             // 坐标来自 manifest：损坏或被改过时可能是 Int.MIN_VALUE，
             // 直接参与包围盒计算会溢出成负宽度，进而按负长度分配缓冲区。
             if (!isPlausiblePartOrigin(part.x, part.y)) continue
+            // rows 数量同样来自 manifest：不封顶时 minY..maxY 可以大到把内存撑爆。
+            if (part.rows.size > PET_PART_MAX_ROWS) continue
             part.rows.forEachIndexed { r, line ->
                 if (!isPlausiblePartLine(line)) return@forEachIndexed
                 line.forEachIndexed { c, ch ->
@@ -420,14 +495,16 @@ data class PetSkin(
                 val a = raw.optDouble(0)
                 val b = raw.optDouble(1)
                 return when {
-                    a.isFinite() && b.isFinite() -> Span.of(a, b)
-                    a.isFinite() -> Span.of(a)
-                    b.isFinite() -> Span.of(b)
+                    a.isFinite() && b.isFinite() -> Span.of(a.coerceIn(-SPAN_MAX, SPAN_MAX), b.coerceIn(-SPAN_MAX, SPAN_MAX))
+                    a.isFinite() -> Span.of(a.coerceIn(-SPAN_MAX, SPAN_MAX))
+                    b.isFinite() -> Span.of(b.coerceIn(-SPAN_MAX, SPAN_MAX))
                     else -> null
                 }
             }
             val d = (raw as? Number)?.toDouble() ?: return null
-            return if (d.isFinite()) Span.of(d) else null
+            // 只判 isFinite 仍会放过 1e300 这类巨大有限值：sampleInt() 的 roundToInt 会饱和到
+            // Int 边界，粒子坐标/寿命随之失真。这里把量级也夹到可信范围。
+            return if (d.isFinite()) Span.of(d.coerceIn(-SPAN_MAX, SPAN_MAX)) else null
         }
 
         /** 读一份 manifest。字段缺失时退回原项目验证器允许的安全默认值。 */
@@ -442,11 +519,14 @@ data class PetSkin(
                 o.keys().forEach { k ->
                     val item = o.optJSONObject(k) ?: return@forEach
                     val at = item.optJSONArray("at")
+                    // 行数上限在解析期就卡住：超限的 rows 直接丢弃，别先把巨量字符串读进内存，
+                    // 再等到 gridOf 渲染时才设防。
+                    val rowsArr = item.optJSONArray("rows")
                     parts[k] =
                         PetPart(
                             at?.optInt(0) ?: 0,
                             at?.optInt(1) ?: 0,
-                            item.optJSONArray("rows").strList(),
+                            rowsArr?.takeIf { it.length() <= PET_PART_MAX_ROWS }?.strList().orEmpty(),
                         )
                 }
             }
@@ -635,6 +715,7 @@ data class PetSkin(
             // 不是皮肤作者的声明，缺了不该在加载期报错。
             val declaredClips = LinkedHashMap<String, String>()
             val declaredPoses = LinkedHashMap<String, String>()
+            val declaredEffects = LinkedHashMap<String, String>()
             listOf(
                 "notice", "pet", "petEnd", "press", "boopEnd", "held",
                 "drop", "blink", "join", "leave", "appear", "vanish",
@@ -651,6 +732,10 @@ data class PetSkin(
                 ix?.optJSONArray(k)?.strList()?.forEachIndexed { i, p ->
                     if (p.isNotEmpty()) declaredPoses["interactions.$k[$i]"] = p
                 }
+            }
+            // landDust 是 effect 引用，只在显式声明时参与校验。
+            ix?.optString("landDust")?.takeIf { it.isNotEmpty() }?.let {
+                declaredEffects["interactions.landDust"] = it
             }
             val interactions =
                 PetInteractions(
@@ -717,6 +802,7 @@ data class PetSkin(
                 props = props,
                 declaredInteractionClips = declaredClips,
                 declaredInteractionPoses = declaredPoses,
+                declaredInteractionEffects = declaredEffects,
                 declaredSleepClips = declaredSleepClips,
                 declaredSleepPoses = declaredSleepPoses,
                 declaredStatePoses = declaredStatePoses,
@@ -724,6 +810,9 @@ data class PetSkin(
             skin.validateReferences()
             return skin
         }
+
+        /** optDouble 可能给出 NaN/±Infinity，这里换成有界有限值，与 span() 的口径一致。 */
+        private fun Double.finiteOr(fallback: Double): Double = if (isFinite()) coerceIn(-SPAN_MAX, SPAN_MAX) else fallback
 
         private fun parseParticles(arr: JSONArray?): List<ParticleSpec> {
             if (arr == null) return emptyList()
@@ -741,9 +830,15 @@ data class PetSkin(
                         y = p.span("y") ?: Span.of(5.0),
                         vx = p.span("vx"),
                         vy = p.span("vy"),
-                        ay = p.optDouble("ay", 0.0),
-                        life = p.span("life") ?: Span.of(10.0),
-                        sway = p.optDouble("sway", 0.0),
+                        // optDouble 对「存在但不是数字」的字段返回 NaN，直接参与 vy += ay * dt
+                        // 会把粒子坐标污染成 NaN，最后 roundToInt 全部塌到 (0,0)。
+                        ay = p.optDouble("ay", 0.0).finiteOr(0.0),
+                        // 负寿命会让粒子立刻消失或倒扣 age，解析期就夹成非负。
+                        life =
+                            (p.span("life") ?: Span.of(10.0)).let {
+                                Span.of(it.min.coerceAtLeast(0.0), it.max.coerceAtLeast(0.0))
+                            },
+                        sway = p.optDouble("sway", 0.0).finiteOr(0.0),
                         pop = p.optBoolean("pop", false),
                         shrinkTo = p.optString("shrinkTo").takeIf { it.isNotEmpty() },
                     ),
@@ -760,9 +855,15 @@ internal const val PET_PART_MAX_ORIGIN = 64
 /** 一行像素的最大长度。基框 18×10 用不到这么宽，超了说明 manifest 被改过或损坏。 */
 internal const val PET_PART_MAX_LINE = 256
 
+/** 一个部件的最大行数。基框 18×10 远用不到这么多，不封顶时包围盒可以大到把内存撑爆。 */
+internal const val PET_PART_MAX_ROWS = 256
+
 /** 部件原点是可信的：坐标有界，包围盒就不会溢出成负宽度。 */
 /** 网格单维上限：远大于任何真实皮肤，又不会让 onMeasure 的乘法溢出或把 unit() 压成 0。 */
 private const val MAX_GRID = 512
+
+/** Span 数值的绝对值上限：损坏 manifest 的 1e300 会让 sampleInt() 的 roundToInt 饱和到 Int 边界。 */
+private const val SPAN_MAX = 1e6
 
 internal fun isPlausiblePartOrigin(
     x: Int,
