@@ -84,7 +84,7 @@ sealed class PrepareResult {
 
     val isOk: Boolean get() = this is Ok
 
-    /** 失败原因；成功时为空串。 */
+    /** 失败原因；成功时为 null。 */
     val reasonOrNull: String? get() = (this as? Failed)?.reason
 }
 

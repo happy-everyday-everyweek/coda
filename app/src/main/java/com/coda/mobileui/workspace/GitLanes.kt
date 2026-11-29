@@ -39,7 +39,11 @@ object GitLanes {
                 }
             }
             result[index] = lane
-            active[lane] = parents.firstOrNull()
+            // 首父若已被别的泳道占用（上游合并把它当作第二父），再写入会造成同一提交
+            // 占两条泳道，多出的槽位直到该提交那一行才释放（#527 同类泄漏）；
+            // 此时应释放当前泳道，父提交仍由原泳道继续追踪。
+            val firstParent = parents.firstOrNull()
+            active[lane] = if (firstParent != null && active.indexOfFirst { it == firstParent } >= 0) null else firstParent
             for (parent in parents.drop(1)) {
                 if (active.none { it == parent }) {
                     val free = active.indexOfFirst { it == null }

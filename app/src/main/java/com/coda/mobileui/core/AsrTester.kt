@@ -64,6 +64,12 @@ object AsrTester {
         @Volatile
         private var worker: Thread? = null
 
+        /** teardown 的多路径并发保护：快照并清空三个句柄必须原子。 */
+        private val teardownLock = Any()
+
+        /** 等读线程退出的上限；超时只是丢尾部音频，不能把调用方永久挂住。 */
+        private val joinTimeoutMs = 5_000L
+
         /** 目标采样率。8k 在部分机型不支持，16k 是转写端点的通用输入。 */
         private val sampleRate = 16_000
         private val channelMask = android.media.AudioFormat.CHANNEL_IN_MONO
@@ -207,12 +213,19 @@ object AsrTester {
          * 返回值是这一轮登记的文件（可能为 null），供 [stop] 回填头。
          */
         private fun teardown(deleteFile: Boolean): File? {
-            val rec = record
-            val f = file
-            val w = worker
-            record = null
-            file = null
-            worker = null
+            // 快照与清空必须原子：teardown 会被 stop/cancel/close/超时任务等多条路径调用，
+            // 两个线程都可能在另一方置空之前读到同一个 handle，进而重复 stop/release。
+            val rec: android.media.AudioRecord?
+            val f: File?
+            val w: Thread?
+            synchronized(teardownLock) {
+                rec = record
+                f = file
+                w = worker
+                record = null
+                file = null
+                worker = null
+            }
             // 先 stop 再 join：读线程阻塞在 read() 里，只有 stop 才能让它返回。
             // 先 join 只能干等到超时，随后 release 时线程还在读，属于资源竞争。
             runCatching { rec?.stop() }
@@ -232,7 +245,13 @@ object AsrTester {
          */
         private fun joinWorker(w: Thread?) {
             if (w != null && w !== Thread.currentThread()) {
-                runCatching { w.join() }
+                // 有界等待兜底：stop() 被平台拒绝或读线程卡死时，无界 join 会把调用方
+                // （stop/cancel/close 都走这里）永久挂住，麦克风也一直不释放。
+                // 句柄已经在本轮 teardown 里接管，超时最多丢尾部音频，好过卡死。
+                runCatching { w.join(joinTimeoutMs) }
+                if (w.isAlive) {
+                    AppLog.w(TAG, "读线程 ${joinTimeoutMs}ms 内未退出，继续释放（尾部音频可能被截断）")
+                }
             }
         }
 

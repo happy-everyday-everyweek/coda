@@ -19,12 +19,14 @@ object Extensions {
     /** 取引擎并确保分类已注册、拓展已装载。 */
     fun engine(context: Context): ExtensionEngine {
         val engine = ExtensionEngine.get(context)
-        for (category in categories) engine.registerCategory(category)
-        // 首次装载要扫磁盘、释放内置二进制，是阻塞 IO。启动路径已经放到后台线程
-        // （见 CodaApp），这里只留一条日志，便于发现漏网的主线程调用点。
-        if (!engine.isLoaded() && Looper.myLooper() == Looper.getMainLooper()) {
+        // 主线程判断放在注册之前：分类注册在引擎已装载时会立刻补装载（文件 IO +
+        // prepare），此时 isLoaded() 已为 true，装载后再判断会漏报；且 ensureLoaded
+        // 持有引擎监视器，后台扫描未完成时主线程会整体阻塞。这里只留日志便于发现
+        // 漏网的主线程调用点，启动路径仍走后台线程（见 CodaApp）。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             AppLog.w(TAG, "在主线程触发扩展装载，可能造成卡顿")
         }
+        for (category in categories) engine.registerCategory(category)
         engine.ensureLoaded()
         return engine
     }

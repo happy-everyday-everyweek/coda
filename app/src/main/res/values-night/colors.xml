@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- diff 增删行色：随深浅色各自取值，不再在代码里写死 ARGB（#501）。 -->
-    <color name="diff_added">#35B37E</color>
-    <color name="diff_removed">#E0574C</color>
+    <color name="diff_added">#7FD3A2</color>
+    <color name="diff_removed">#F2B8B5</color>
 
     <!-- MD3 静态回退色板（深色，黑白中性） -->
     <color name="md3_primary">#E6E6E6</color>
@@ -30,6 +30,9 @@
     <color name="md3_on_error_container">#F9DEDC</color>
 
     <!-- 会话状态与 PR 状态（深色） -->
+    <!-- 工具状态色：浅色板数值对比不足，深色板单独给亮色覆盖 -->
+    <color name="tool_state_done">#7FD3A2</color>
+    <color name="tool_state_failed">#F2B8B5</color>
     <color name="status_working">#B0B0B0</color>
     <color name="status_waiting">#E8C069</color>
     <color name="status_done">#7FD3A2</color>

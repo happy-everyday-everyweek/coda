@@ -24,6 +24,9 @@ object DiffLines {
                 when {
                     line.startsWith("<<<<<<<") -> DiffLineKind.CONFLICT_OURS
                     line.startsWith("=======") -> DiffLineKind.CONFLICT_SEPARATOR
+                    // diff3/zdiff3（merge.conflictStyle）的 base 侧标记：不认会掉进
+                    // CONTEXT，冲突块被普通行染色。样式沿用分隔行，视图无需新增类别。
+                    line.startsWith("|||||||") -> DiffLineKind.CONFLICT_SEPARATOR
                     line.startsWith(">>>>>>>") -> DiffLineKind.CONFLICT_THEIRS
                     else -> DiffLineKind.CONTEXT
                 }
@@ -54,8 +57,12 @@ object DiffLines {
     }
 
     /** 文件数按名字去重（拼接两段 diff 时同一文件会出现两条 diff --git）。 */
-    fun stat(lines: List<String>): Stat {
-        val kinds = classify(lines)
+    // kinds 允许调用方传入已算好的分类结果（如渲染路径先 classify 再 stat），
+    // 避免主线程对整段 diff 再跑一遍完整分类并多分配一个 List。
+    fun stat(
+        lines: List<String>,
+        kinds: List<DiffLineKind> = classify(lines),
+    ): Stat {
         val seen = HashSet<String>()
         var files = 0
         var added = 0

@@ -107,7 +107,9 @@ object AppIconManager {
             applyWith(target) { alias, state ->
                 val component = ComponentName(packageName, "$packageName.$alias")
                 manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
-                true
+                // setComponentEnabledSetting 返回 void，对未声明或被策略拦截的组件可能静默失败；
+                // 回读实际状态确认启用真正落地，避免误判成功后把其余别名全禁用（#817）。
+                manager.getComponentEnabledSetting(component) == state
             }
         if (allOk) {
             prefs.edit().putInt(KEY_APPLIED, target).apply()
@@ -122,6 +124,8 @@ object AppIconManager {
      *
      * 从未设置过的组件处于 COMPONENT_ENABLED_STATE_DEFAULT，此时以清单声明为准：
      * 只有 LauncherAuto 是 enabled="true"。
+     * DISABLED_USER/DISABLED_UNTIL_USED 同样是禁用（用户或系统按住不放），
+     * 不能落进 DEFAULT 分支被当成启用。
      */
     private fun isEnabled(
         manager: PackageManager,
@@ -130,6 +134,7 @@ object AppIconManager {
         when (manager.getComponentEnabledSetting(component)) {
             STATE_ENABLED -> true
             STATE_DISABLED -> false
-            else -> component.className.endsWith(".LauncherAuto")
+            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> component.className.endsWith(".LauncherAuto")
+            else -> false // 3 = DISABLED_USER、4 = DISABLED_UNTIL_USED
         }
 }

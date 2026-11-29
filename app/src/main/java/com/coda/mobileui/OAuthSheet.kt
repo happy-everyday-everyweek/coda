@@ -244,6 +244,15 @@ class OAuthSheet(
     private fun renderAuthorize(column: LinearLayout) {
         // 重试先清列（OCR #820）：只追加会让每次重试都叠一块进度面板和一个
         // 「重新准备网关」按钮，失败输出越堆越高。
+        // 旧授权页 WebView 只被 removeAllViews 移出视图树的话，渲染进程与 Activity
+        // 引用还挂在它身上，反复重试会越积越多——移出前先销毁。
+        webView?.let { view ->
+            runCatching {
+                view.stopLoading()
+                view.destroy()
+            }
+        }
+        webView = null
         column.removeAllViews()
         // 网关准备过程会连续报很多步（装配环境 → 释放二进制 → 校验 → 启动 → 探活），
         // 之前只用一个 TextView 覆盖显示最新一行，用户看不到前面发生过什么——
@@ -382,10 +391,19 @@ class OAuthSheet(
         column: LinearLayout,
         url: String,
     ) {
+        // 重试要严格串行化：进入新一轮前先摘掉上一轮的兜底、并让轮次号前进——
+        // 上一轮挂着的 removeAllCookies 回调没法取消，回来时对照轮次号就会空转，
+        // 不会再用自己的 build() 抢界面（否则同一张卡片里会同时出现两个 WebView）。
+        // cookiesCleared 是实例字段且只被置 true：不复位的话，新一轮的兜底会被
+        // 上一轮残留的 true 短路，清理回调再不来就成了无提示的静默挂起。
+        cookieFallback?.let { main.removeCallbacks(it) }
+        cookieFallback = null
+        cookiesCleared = false
+        val epoch = ++webViewEpoch
         var built = false
 
         fun build() {
-            if (built || closed) return
+            if (built || closed || epoch != webViewEpoch) return
             built = true
             column.removeAllViews()
             column.addView(hint("完成授权后返回，这一步会自动继续"))
@@ -398,8 +416,10 @@ class OAuthSheet(
         cookies.removeAllCookies {
             runCatching { WebStorage.getInstance().deleteAllData() }
             main.post {
+                if (epoch != webViewEpoch) return@post
                 cookiesCleared = true
                 cookieFallback?.let { main.removeCallbacks(it) }
+                cookieFallback = null
                 build()
             }
         }
@@ -407,7 +427,7 @@ class OAuthSheet(
         // 直接建页加载——那正是这次重写要防的串号。Runnable 记下来供 teardown 摘除。
         val fallback =
             Runnable {
-                if (closed || cookiesCleared || built) return@Runnable
+                if (closed || epoch != webViewEpoch || cookiesCleared || built) return@Runnable
                 column.removeAllViews()
                 column.addView(hint("清理浏览器数据超时，为避免登录到上一个账号，未加载授权页。"))
                 column.addView(button("重试") { openInWebView(column, url) })
@@ -418,6 +438,9 @@ class OAuthSheet(
 
     private var cookiesCleared = false
     private var cookieFallback: Runnable? = null
+
+    /** openInWebView 的轮次号：重试时前进，旧一轮的清理回调/兜底据此全部失效。 */
+    private var webViewEpoch = 0
 
     private fun buildWebView(
         column: LinearLayout,
@@ -559,6 +582,14 @@ class OAuthSheet(
                 AppLog.i("OAuthSheet", "授权页加载：$full")
                 loadUrl(full)
             }
+        // 兜底 openInWebView 的重试路径：build() 只做了 removeAllViews，这里换引用
+        // 前把旧 WebView 销毁，否则每次重试都漏一个活的 WebView。
+        webView?.let { view ->
+            runCatching {
+                view.stopLoading()
+                view.destroy()
+            }
+        }
         webView = view
         column.addView(view)
     }
@@ -633,13 +664,17 @@ class OAuthSheet(
      *
      * 规则：
      *   · 已经是 http:// 或 https:// 的原样返回，避免重复拼前缀；
+     *   · 带 scheme 的（about:/data:/javascript:/blob:/各家自定义 scheme）原样返回，
+     *     不能当成网关路径补全——`<网关>/about:blank` 这类地址网关没法服务，
+     *     在 shouldOverrideUrlLoading 里还会被强行 loadUrl 回 WebView，把页面搞坏；
      *   · 以 / 开头的补网关地址；
-     *   · 其余（像是裸主机名或别的 scheme）也按相对路径处理，
-     *     交由网关转发——插件的所有路由都挂在网关下。
+     *   · 其余（像是裸主机名）也按相对路径处理，交由网关转发——
+     *     插件的所有路由都挂在网关下。
      */
     private fun resolveAuthUrl(url: String): String {
         val trimmed = url.trim()
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+        if (trimmed.contains(":") && !trimmed.startsWith("/")) return trimmed
         val base = ProxyHost.baseUrl().trimEnd('/')
         val path = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
         return base + path
@@ -661,6 +696,9 @@ class OAuthSheet(
         Thread {
             val list = OAuthLogin.modelsFor(host, provider)
             main.post {
+                // 卡片已关闭/拆除：迟到的结果不能再写 models（会污染之后的 commit）
+                // 或往已脱离的 column 里加视图，与 renderAuthorize 的收口保持一致。
+                if (closed) return@post
                 models = list
                 status.text =
                     if (list.isEmpty()) {
@@ -791,8 +829,16 @@ class OAuthSheet(
             progressPanel != null -> progressPanel?.append(text, emphasis = true)
             else -> Toast.makeText(host, text, Toast.LENGTH_LONG).show()
         }
-        // 给重新发起的入口：主按钮变「重试」，重跑 prepare/begin。
-        hostSheet.primaryAction("重试") { hostSheet.navigate { content { col -> renderAuthorize(col) } } }
+        // 给重新发起的入口：重跑 prepare/begin。navigate 会把整页描述清空后按
+        // 新描述重建（只带 content 的话标题/副标题/底栏按钮全被清掉，用户连
+        // 「取消」都没有了），所以这里像 show/rebuild 一样四件套配齐。
+        hostSheet.navigate {
+            title("添加 ${provider.name}")
+            subtitle(provider.vendor)
+            content { col -> renderAuthorize(col) }
+            primaryAction("继续") { self -> onPrimary(self) }
+            secondaryAction("取消") { self -> self.dismiss() }
+        }
     }
 
     /** 收尾：把账号落成一条普通 provider（baseUrl 指向本机网关）。 */
@@ -811,9 +857,15 @@ class OAuthSheet(
     }
 
     private fun finishCommit(list: List<String>) {
-        OAuthLogin.save(host, provider, list)
+        val saved = OAuthLogin.save(host, provider, list)
         // 供应商落库后作废设置页快照，否则模型设置里看不到刚加的这条（#615）。
         SettingsData.invalidateSnapshots("providers")
+        if (!saved) {
+            // 落库被拒（配置损坏保护）时不能提示「已添加」：重启后这条供应商会消失，
+            // 用户会以为加成功了。如实报失败，且不触发后续重启/刷新。
+            Toast.makeText(host, "${provider.name} 保存失败，请检查配置后重试", Toast.LENGTH_LONG).show()
+            return
+        }
         Toast.makeText(host, "${provider.name} 已添加", Toast.LENGTH_SHORT).show()
         // 列表那层要重新拉一次账号，否则新号不会出现。
         onAdded?.invoke()

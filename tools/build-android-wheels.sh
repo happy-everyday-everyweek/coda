@@ -40,14 +40,22 @@ esac
 HOST_TAG="${NDK_HOST_TAG:-$DEFAULT_HOST_TAG}"
 
 TC="$NDK_PATH/toolchains/llvm/prebuilt/$HOST_TAG/bin"
-if [ ! -x "$TC/aarch64-linux-android26-clang" ]; then
-  echo "NDK 工具链缺少 aarch64-linux-android26-clang：$TC" >&2
+# API 级别只在这一处：工具链二进制名、链接器与 fakelib 编译都从它派生，
+# 必须与 build-*-wheel.py 里的 wheel ABI tag（android_26_…）保持一致。
+API_LEVEL="${API_LEVEL:-26}"
+TARGET_CLANG="$TC/aarch64-linux-android${API_LEVEL}-clang"
+if [ ! -x "$TARGET_CLANG" ]; then
+  echo "NDK 工具链缺少 aarch64-linux-android${API_LEVEL}-clang：$TC" >&2
   exit 1
 fi
 
 export CC_aarch64_linux_android="$TC/aarch64-linux-android26-clang"
 export AR_aarch64_linux_android="$TC/llvm-ar"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android26-clang"
+if [ ! -x "$TC/llvm-ar" ]; then
+  echo "NDK 工具链缺少 llvm-ar：$TC" >&2
+  exit 1
+fi
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TARGET_CLANG"
 
 # 工作目录按本次运行隔离：固定 /tmp 路径会被并发构建（矩阵任务、重试、本地并行）
 # 互相 rm -rf 掉，还会静默复用上次失败留下的旧树。退出时统一清理。
@@ -56,7 +64,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 # pyo3 的交叉编译需要一个 libpython 占位；实际符号在设备上由 Chaquopy 运行时提供。
 mkdir -p "$WORK_DIR/fakelib"
-"$TC/aarch64-linux-android26-clang" -shared -fPIC -o "$WORK_DIR/fakelib/libpython3.12.so" -x c /dev/null
+"$TARGET_CLANG" -shared -fPIC -o "$WORK_DIR/fakelib/libpython3.12.so" -x c /dev/null
 # RUSTFLAGS 只追加：CI 里可能已经设了 -C target-feature 之类的参数，
 # 直接赋值会整条覆盖掉。
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$WORK_DIR/fakelib"

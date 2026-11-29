@@ -41,9 +41,9 @@ internal object GitPushPolicy {
             return Decision(null, shown, "配置了多个远端（${names.joinToString("、")}），请自行选择推送目标")
         }
         val remote = names[0]
-        if (!safeRef(remote)) return Decision(null, shown, "远端名不合法：$remote")
+        if (!safeRef(remote)) return Decision(null, shown, "远端名不合法：${sanitizeForDisplay(remote)}")
         if (branch.isNullOrEmpty()) return Decision(null, shown, "当前不在具名分支上（detached HEAD）")
-        if (!safeRef(branch)) return Decision(null, shown, "分支名不合法：$branch")
+        if (!safeRef(branch)) return Decision(null, shown, "分支名不合法：${sanitizeForDisplay(branch)}")
         return Decision(remote, branch, "")
     }
 
@@ -54,4 +54,11 @@ internal object GitPushPolicy {
      * 而重构前的 push 路径用的就是 isSafeRef——那是一次校验退化。
      */
     private fun safeRef(name: String): Boolean = Git.isSafeRef(name)
+
+    /**
+     * 校验未通过的名字不原样回显：控制字符（\u0000、\u001f、ESC 等）在终端或日志里
+     * 会被当成转义序列，构成注入向量。这里剥掉所有 ISO 控制字符后再回显。
+     */
+    private fun sanitizeForDisplay(name: String): String =
+        name.filter { !it.isISOControl() }.ifEmpty { "(不可见字符)" }
 }

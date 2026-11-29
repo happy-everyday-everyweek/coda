@@ -656,6 +656,10 @@ object DoubaoAsr {
             synchronized(closeLock) {
                 // 已被 cancel() 或启动失败路径关闭：不在死连接上继续等。
                 if (closed || cancelling) throw AsrError("实时会话已关闭")
+                // 与并发 finish() 抢占：超时任务与用户停止两条路径都会进来，
+                // 后者若也跑到这里，两边会各发一遍 EndASR/FinishSession 并互相偷帧，
+                // 最终一方超时、最终文本丢失。已在收尾的直接拒绝。
+                if (finishing) throw AsrError("实时会话已在收尾")
                 finishing = true
             }
             return try {

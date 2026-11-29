@@ -150,20 +150,25 @@ def main(path):
             problems.append("fuse 没有打开，node 不会进入单文件模式")
 
     # 安卓 bionic 兼容修复：跳板与修复代码必须就位，缺了内核在 Android 上启动即被信号杀死。
-    if size > BIONIC_PATCH_CAVE + 4:
-        anchor = struct.unpack_from("<I", data, BIONIC_PATCH_ANCHOR)[0]
-        patch = struct.unpack_from("<I", data, BIONIC_PATCH_PC)[0]
-        cave_head = struct.unpack_from("<I", data, BIONIC_PATCH_CAVE)[0]
-        if anchor != BTI_C:
-            problems.append("回调入口不是 bti c，补丁定位与基础镜像不符")
-        elif patch != branch_encoding(BIONIC_PATCH_PC, BIONIC_PATCH_CAVE):
-            problems.append("回调里没有跳板，内核在 Android 上会以 139 退出")
-        elif cave_head != BTI_C:
-            problems.append("修复代码没有写入代码洞")
+    # 落点偏移与 bti c 编码都是 aarch64 专有的（注入器 sea-android-bionic-fix.mjs
+    # 也只接受 ARM64），其它机型跑这套只会产出假失败，因此仅在 aarch64 上核对。
+    if e_machine == MACHINE_AARCH64:
+        if size > BIONIC_PATCH_CAVE + 4:
+            anchor = struct.unpack_from("<I", data, BIONIC_PATCH_ANCHOR)[0]
+            patch = struct.unpack_from("<I", data, BIONIC_PATCH_PC)[0]
+            cave_head = struct.unpack_from("<I", data, BIONIC_PATCH_CAVE)[0]
+            if anchor != BTI_C:
+                problems.append("回调入口不是 bti c，补丁定位与基础镜像不符")
+            elif patch != branch_encoding(BIONIC_PATCH_PC, BIONIC_PATCH_CAVE):
+                problems.append("回调里没有跳板，内核在 Android 上会以 139 退出")
+            elif cave_head != BTI_C:
+                problems.append("修复代码没有写入代码洞")
+            else:
+                print("   bionic 修复：跳板与修复代码就位")
         else:
-            print("   bionic 修复：跳板与修复代码就位")
+            problems.append("文件太短，读不到 bionic 修复的落点")
     else:
-        problems.append("文件太短，读不到 bionic 修复的落点")
+        print("   提示：非 aarch64 载荷，跳过 bionic 修复核对")
 
     return report(problems)
 

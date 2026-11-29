@@ -52,11 +52,14 @@ def verify(data, expected):
 
 
 def sdist_url(name, version):
-    """PyPI 官方 sdist 地址；文件名里的连字符按 PEP 503 归一为下划线。"""
-    stem = name.replace("-", "_")
+    """PyPI 官方 sdist 地址；目录段按 PEP 503 归一化，文件名归一为下划线。"""
+    # 目录段必须用归一化名（OCR medium #827 同类）：调用方传 pydantic_core 时，
+    # legacy /packages/source/<首字母>/<归一化名>/ 路径用下划线写法会 404。
+    norm = normalize_name(name)
+    stem = norm.replace("-", "_")
     return (
         "https://files.pythonhosted.org/packages/source/"
-        f"{name[0]}/{name}/{stem}-{version}.tar.gz"
+        f"{norm[0]}/{norm}/{stem}-{version}.tar.gz"
     )
 
 

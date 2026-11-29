@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import com.coda.mobileui.core.AppLog
 import org.json.JSONObject
 
 /**
@@ -35,12 +36,17 @@ class EditorPage(
         pinned = host.promotePage(this) || host.isPagePinned(this)
     }
 
-    override fun menuItems(): List<String> = listOf("保存", "关闭标签")
+    /** 菜单项标签，[menuItems] 与 [onMenuItem] 共用一份，避免两处硬编码不一致。 */
+    private const val MENU_SAVE = "保存"
+    private const val MENU_CLOSE_TAB = "关闭标签"
+
+    override fun menuItems(): List<String> = listOf(MENU_SAVE, MENU_CLOSE_TAB)
 
     override fun onMenuItem(label: String) {
         when (label) {
-            "保存" -> saveCurrentFile()
-            "关闭标签" -> closeCurrentEditor()
+            MENU_SAVE -> saveCurrentFile()
+            MENU_CLOSE_TAB -> closeCurrentEditor()
+            else -> AppLog.w("EditorPage", "收到未定义的菜单项：$label")
         }
     }
 }

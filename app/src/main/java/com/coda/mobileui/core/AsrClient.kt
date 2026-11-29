@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * ASR 的统一入口。
@@ -276,6 +277,15 @@ class AsrClient(
             if (!acquire()) {
                 AppLog.i(TAG, "transcribeStream 被拒：已有一次识别在进行")
                 close(IllegalStateException("已有一次识别在进行"))
+                return@callbackFlow
+            }
+            // acquire 之后再查一次：close() 可能恰好落在上面那次检查与这里之间。
+            // 此后再建 WebSocket / 开麦，这些资源不属于 scope，close() 取消不到，
+            // 麦克风与连接会一直占着。还回门闩再终止流。
+            if (closed) {
+                release()
+                AppLog.w(TAG, "transcribeStream 被拒：客户端在启动前已关闭，请新建实例")
+                close(IllegalStateException("语音客户端已关闭，请重新进入页面"))
                 return@callbackFlow
             }
             val startedAt = System.currentTimeMillis()

@@ -50,11 +50,15 @@ object CodeLexer {
         val out = ArrayList<Token>(64)
         var i = 0
         var inBlockComment = false
+        // 块注释只在起止符成对配置时生效（OCR medium）：blockCommentEnd 为空的语言
+        // 不进块注释模式，不再拿硬编码 "*/" 兜底——换成别的终止符的语言会永远找不到
+        // 结束符，把注释一路扫到文末，把后面的代码全部染成注释色。
+        val blockEnd = rules.blockCommentEnd
         while (i < n) {
             val c = text[i]
-            if (inBlockComment) {
-                val end = indexOf(text, rules.blockCommentEnd ?: "*/", i)
-                val stop = if (end < 0) n else end + (rules.blockCommentEnd?.length ?: 2)
+            if (inBlockComment && blockEnd != null) {
+                val end = indexOf(text, blockEnd, i)
+                val stop = if (end < 0) n else end + blockEnd.length
                 out.add(Token(i, stop, TokenKind.COMMENT))
                 inBlockComment = end < 0
                 i = stop
@@ -68,10 +72,10 @@ object CodeLexer {
                 continue
             }
             val blockStart = rules.blockCommentStart
-            if (blockStart != null && startsWith(text, blockStart, i)) {
+            if (blockStart != null && blockEnd != null && startsWith(text, blockStart, i)) {
                 // 块注释起点并入注释 token，避免起点符号裸露成代码色。
-                val end = indexOf(text, rules.blockCommentEnd ?: "*/", i + blockStart.length)
-                val stop = if (end < 0) n else end + (rules.blockCommentEnd?.length ?: 2)
+                val end = indexOf(text, blockEnd, i + blockStart.length)
+                val stop = if (end < 0) n else end + blockEnd.length
                 out.add(Token(i, stop, TokenKind.COMMENT))
                 inBlockComment = end < 0
                 i = stop

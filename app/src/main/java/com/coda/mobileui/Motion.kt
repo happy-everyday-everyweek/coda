@@ -20,7 +20,7 @@ object Motion {
     /** 抽屉落位、胶囊变形。 */
     const val EMPHASIZED = 340L
 
-    /** M3 standard：cubic-bezier(.4, 0, .2, 1)。 */
+    /** 旧版 Material(M2) fast-out-slow-in：cubic-bezier(.4, 0, .2, 1)；M3 standard 实为 (.2, 0, 0, 1)。 */
     val STD: Interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
 
     /** 跟手后落位：cubic-bezier(.32, .72, 0, 1)，长尾减速。 */

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Build
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
@@ -47,9 +48,12 @@ fun View.applyTopSystemBarInset() {
             insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-        view.padRelative(base, bars.top, 0)
+        view.padRelative(base, topInset(bars.top), 0)
         insets
     }
+    // View 已 attached/laid out 时（onResume、复用项等）不会再有新的 inset 分发，
+    // 监听器装上后主动申请一次，否则 padding 一直空着直到下次系统栏变化。
+    ViewCompat.requestApplyInsets(this)
 }
 
 /** 顶部 + 底部组件内边距：系统栏与刘海/挖孔区域取并集。 */
@@ -60,10 +64,19 @@ fun View.applySystemBarsInset() {
             insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-        view.padRelative(base, bars.top, bars.bottom)
+        view.padRelative(base, topInset(bars.top), bars.bottom)
         insets
     }
+    ViewCompat.requestApplyInsets(this)
 }
+
+/**
+ * 顶部避让高度兜底：沉浸式下（setupEdgeToEdge 隐藏了状态栏） insets 常返回 0，
+ * 此时改用资源里的状态栏高度与挖孔比较（topSafeInsetPx 同一套口径），
+ * 避免组件顶到屏幕最上面、被挖孔/胶囊压住。
+ */
+private fun View.topInset(reported: Int): Int =
+    if (reported > 0) reported else context.topSafeInsetPx()
 
 /**
  * 顶部避让高度：系统状态栏与刘海/挖孔取较大者。
@@ -72,8 +85,10 @@ fun View.applySystemBarsInset() {
  * 直接用资源里的状态栏高度再和挖孔比较，与聊天页顶栏用的是同一套口径。
  */
 fun Context.topSafeInsetPx(): Int {
-    val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-    val statusBar = if (id > 0) resources.getDimensionPixelSize(id) else dpPx(26)
+    val statusBar =
+        SystemBarDimens.statusBarHeight?.let {
+            resources.getDimensionPixelSize(it)
+        } ?: dpPx(26)
     val cutout =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // 页面拿到的 Context 常被主题包装过（ContextThemeWrapper 等），
@@ -101,12 +116,37 @@ internal fun Context.findHostActivity(): Activity? {
 }
 
 /** 底部避让高度：系统导航栏高度；取不到时用 24dp 兜底。 */
-fun Context.bottomSafeInsetPx(): Int {
-    val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
-    return if (id > 0) resources.getDimensionPixelSize(id) else dpPx(24)
-}
+fun Context.bottomSafeInsetPx(): Int =
+    SystemBarDimens.navigationBarHeight?.let {
+        resources.getDimensionPixelSize(it)
+    } ?: dpPx(24)
 
 private fun Context.dpPx(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+/**
+ * 系统栏尺寸资源 id 的解析结果缓存。
+ *
+ * `Resources.getIdentifier()` 是反射查找，比常规资源访问慢一个量级；
+ * 而避让高度在每个 View 应用内边距时都要取一次（列表项里就是逐项取），
+ * 所以 id 只解析一次，之后全走普通的 getDimensionPixelSize。
+ */
+private object SystemBarDimens {
+    val statusBarHeight: Int? =
+        try {
+            val id = Resources.getSystem().getIdentifier("status_bar_height", "dimen", "android")
+            if (id > 0) id else null
+        } catch (t: Throwable) {
+            null
+        }
+
+    val navigationBarHeight: Int? =
+        try {
+            val id = Resources.getSystem().getIdentifier("navigation_bar_height", "dimen", "android")
+            if (id > 0) id else null
+        } catch (t: Throwable) {
+            null
+        }
+}
 
 /**
  * 给一个顶部组件加状态栏避让：把原有内边距整体下移一个安全区高度。
@@ -178,6 +218,7 @@ fun View.applyBottomInsetWithIme() {
         view.padRelative(base, 0, maxOf(bars.bottom, ime.bottom))
         insets
     }
+    ViewCompat.requestApplyInsets(this)
 }
 
 /** 抽屉内边距：顶部在系统栏/挖孔区域之外再留出 gap，底部跟随系统栏。 */
@@ -189,7 +230,8 @@ fun View.applyDrawerInset(topGapDp: Int) {
             insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
-        view.padRelative(base, bars.top + gap, bars.bottom)
+        view.padRelative(base, topInset(bars.top) + gap, bars.bottom)
         insets
     }
+    ViewCompat.requestApplyInsets(this)
 }

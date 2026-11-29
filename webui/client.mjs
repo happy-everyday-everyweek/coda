@@ -12,7 +12,7 @@
  * 快照指纹。必须覆盖四种变化：条数变、窗口滑动（条数不变但首条换了）、
  * 末条文本原地增长（流式输出）、以及任意位置消息的原地更新（OCR #819：
  * planRender 支持 update 任意下标，早先的工具结果消息补齐时末条可能没变，
- * 只看首末会让 UI 停在旧内容）。对全部消息的文本长度做一遍廉价折叠摘要。
+ * 只看首末会让 UI 停在旧内容）。对全部消息的文本逐字符做一遍折叠摘要。
  */
 export function snapshotSig(msgs) {
   const list = msgs || [];
@@ -23,8 +23,12 @@ export function snapshotSig(msgs) {
   let digest = 0;
   for (let i = 0; i < list.length; i++) {
     const t = list[i].text || '';
-    // 长度 + 末字符足以捕获绝大多数原地更新，且 O(总条数) 不复制文本。
-    digest = (digest * 31 + t.length + (t.length ? t.charCodeAt(t.length - 1) : 0)) | 0;
+    // 逐字符折叠：只看长度+末字符会漏掉保长改中部的原地更新（#819 的
+    // 工具结果补齐恰好就是这种形态）；逐字符覆盖任意位置的改动与 id 无关的
+    // 文本差异，仍是纯整数运算且不复制文本。
+    for (let k = 0; k < t.length; k++) {
+      digest = (digest * 31 + t.charCodeAt(k)) | 0;
+    }
   }
   return [
     list.length,
@@ -92,14 +96,18 @@ export function createPoller({ fetchState, render, onError }) {
     try {
       const r = await fetchState();
       if (!r || !r.ok) {
-        onError(new Error('状态请求失败（HTTP ' + (r ? r.status : '?') + '）'));
+        // onError 由调用方注入：若它抛错，会被下面的 catch 再调一次并可能
+        // 让 poll() reject，打断「await poll() 后再 schedule()」的定时链。
+        // 与 finally 里的补刷一样显式吞掉，把失败限死在 onError 内。
+        try { onError(new Error('状态请求失败（HTTP ' + (r ? r.status : '?') + '）')); } catch (_) {}
         return { ok: false };
       }
       const state = await r.json();
       render(state);
       return { ok: true, state };
     } catch (e) {
-      onError(e);
+      // 同上：onError 自身抛错不能让 poll() reject。
+      try { onError(e); } catch (_) {}
       return { ok: false, error: e };
     } finally {
       inFlight = false;
@@ -180,8 +188,9 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
         alert(msg);
         return { sent: false, reason: 'error' };
       }
-      clearInput();
-      refresh();
+      // 成功路径的本地回调：若在这里抛错，会被下面的 catch 重新分类成
+      // 「网络失败」并提示发送失败——而服务端其实已收到消息，会误导重发。
+      try { clearInput(); refresh(); } catch (_) {}
       return { sent: true };
     } catch (e) {
       alert(failureMessage('发送失败', e));
@@ -223,7 +232,9 @@ export function createStopper({ request, notify, onNetworkError, refresh }) {
       message = failureMessage('停止失败', e);
     } finally {
       // 不论成败都刷新一次，让运行态/按钮跟随服务端真实状态。
-      if (refresh) refresh();
+      // refresh 同样由调用方注入：若在 finally 里抛错，会盖掉返回值并跳过
+      // 下面的 notify，所以也兜住。
+      try { if (refresh) refresh(); } catch (_) {}
     }
     // 提示放到 try/catch 之外：注入的 notifier 若抛错，不再影响失败分类。
     if (message) notify(message);

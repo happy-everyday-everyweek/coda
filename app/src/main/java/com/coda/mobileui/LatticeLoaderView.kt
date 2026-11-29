@@ -83,13 +83,40 @@ class LatticeLoaderView
                         lastTickDs = ds
                         onTick?.invoke(t)
                     }
-                    Choreographer.getInstance().postFrameCallback(this)
+                    // onTick 里可能触发 stop()（或 stop+start 成对）：无条件重挂会让回调
+                    // 在停止后复活；stop+start 时 start 已重新投递，这里再挂会同一帧
+                    // 排队两份、每帧跑两次。必须按动画状态守卫。
+                    if (animating) Choreographer.getInstance().postFrameCallback(this)
                 }
             }
 
         override fun onDetachedFromWindow() {
             super.onDetachedFromWindow()
             stop()
+        }
+
+        // 自身/祖先 GONE 或 INVISIBLE 时停帧循环：纯装饰动画没人看得见还在
+        // 每帧 invalidate 是白耗 CPU。恢复可见时从 stop() 冻结的相位续播。
+        override fun onVisibilityChanged(
+            changedView: View,
+            visibility: Int,
+        ) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility != VISIBLE) {
+                stop()
+            } else if (!animating && isAttachedToWindow) {
+                start(offsetMs)
+            }
+        }
+
+        // 窗口整体不可见（熄屏、activity 退后台但视图仍持有）同样暂停。
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility != VISIBLE) {
+                stop()
+            } else if (!animating && isAttachedToWindow) {
+                start(offsetMs)
+            }
         }
 
         override fun onMeasure(
@@ -105,7 +132,8 @@ class LatticeLoaderView
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val t = elapsed().toFloat()
+            // Long 域传参：Float 在 >2^24ms 后 ms 级量化，长驻 loader 的脉冲会抖。
+            val t = elapsed()
             val ox = paddingLeft.toFloat()
             val oy = paddingTop.toFloat()
             var idx = 0
@@ -126,12 +154,15 @@ class LatticeLoaderView
         }
 
         private fun cellAlpha(
-            t: Float,
+            t: Long,
             unit: Int,
         ): Float {
-            val ti = t - unit * dMs
-            if (ti < 0f) return idle
-            return pulse(ti % cycleMs / cycleMs)
+            // 相位全程留在 Long 域：Float 只有 24 位尾数，运行超过 ~4.6h 后
+            // ms 级量化（一天后 ≈16ms）会占掉 864ms 周期的一大截，长时
+            // 常驻的脉冲会肉眼可见地抖动。回卷后再转 Float。
+            val ti = t - unit * dMs.toLong()
+            if (ti < 0L) return idle
+            return pulse((ti % cycleMs.toLong()).toFloat() / cycleMs)
         }
 
         /** 关键帧 0/100% idle、18/42% peak、62% idle。 */

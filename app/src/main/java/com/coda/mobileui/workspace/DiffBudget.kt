@@ -32,52 +32,71 @@ internal object DiffBudget {
     /** 把文本截到预算内：先看字节，再看行数，两者任一超限都算截断。 */
     fun trimText(text: String): TrimmedText {
         // 按 UTF-8 字节而不是 UTF-16 码元（OCR #821）：CJK/emoji 下 length
-        // 只有实际字节的 1/3~1/4，内存上界形同虚设。ASCII 快速路径保留。
+        // 只有实际字节的 1/3~1/4，内存上界形同虚设。
         // 逐码点数字节（OCR r10）：toByteArray 会在主线程渲染路径上
         // 为量尺寸复制整份 diff（几十 MB），数一遍就够了。
-        val byteLen = utf8Length(text)
-        if (byteLen <= MAX_DIFF_BYTES) {
-            val lineCount = text.count { it == '\n' } + 1
-            if (lineCount <= MAX_DIFF_LINES) return TrimmedText(text, false)
+        // 字节与换行同趟计数（OCR r1）：主线程上不再为量行数单独全文扫描。
+        val measured = measureUtf8(text)
+        if (measured.bytes <= MAX_DIFF_BYTES) {
+            if (measured.newlines + 1 <= MAX_DIFF_LINES) return TrimmedText(text, false)
             return TrimmedText(text.lineSequence().take(MAX_DIFF_LINES).joinToString("\n"), true)
         }
         val capped = capUtf8(text, MAX_DIFF_BYTES)
         // 与上面分支保持一致，用惰性序列（OCR low #828）：split('\n') 会先把
         // 整个 cap 结果物化成一串 String，1.5M 字符的短行文本就是几十万个对象，
         // 而这里本来就是为了限制主线程上的这部分开销。
-        val lineCount = capped.count { it == '\n' } + 1
-        if (lineCount <= MAX_DIFF_LINES) return TrimmedText(capped, true)
-        return TrimmedText(capped.lineSequence().take(MAX_DIFF_LINES).joinToString("\n"), true)
+        if (capped.newlines + 1 <= MAX_DIFF_LINES) return TrimmedText(capped.text, true)
+        return TrimmedText(capped.text.lineSequence().take(MAX_DIFF_LINES).joinToString("\n"), true)
     }
 
-    /** UTF-8 字节数：不物化字节数组，代理对按一个码点计。 */
-    private fun utf8Length(text: String): Int {
+    /** 一趟扫描的度量结果：UTF-8 字节数与 `\n` 个数。 */
+    private data class Utf8Measure(
+        val bytes: Int,
+        val newlines: Int,
+    )
+
+    /** capUtf8 的结果：截断后的文本与其中 `\n` 个数。 */
+    private data class Utf8Cap(
+        val text: String,
+        val newlines: Int,
+    )
+
+    /** UTF-8 字节数与 `\n` 个数：同趟扫完，不物化字节数组，代理对按一个码点计。 */
+    private fun measureUtf8(text: String): Utf8Measure {
         var bytes = 0
+        var newlines = 0
         var i = 0
         while (i < text.length) {
             val cp = text.codePointAt(i)
             bytes += when {
-                cp < 0x80 -> 1
+                cp < 0x80 -> {
+                    if (cp == '\n'.code) newlines++
+                    1
+                }
                 cp < 0x800 -> 2
                 cp < 0x10000 -> 3
                 else -> 4
             }
             i += Character.charCount(cp)
         }
-        return bytes
+        return Utf8Measure(bytes, newlines)
     }
 
-    /** 截到字节预算内：逐码点累计，不切代理对、不切多字节字符。 */
+    /** 截到字节预算内，顺带数出截断部分的 `\n` 个数：不切代理对、不切多字节字符。 */
     private fun capUtf8(
         text: String,
         maxBytes: Int,
-    ): String {
+    ): Utf8Cap {
         var bytes = 0
+        var newlines = 0
         var i = 0
         while (i < text.length) {
             val cp = text.codePointAt(i)
             val size = when {
-                cp < 0x80 -> 1
+                cp < 0x80 -> {
+                    if (cp == '\n'.code) newlines++
+                    1
+                }
                 cp < 0x800 -> 2
                 cp < 0x10000 -> 3
                 else -> 4
@@ -86,7 +105,7 @@ internal object DiffBudget {
             bytes += size
             i += Character.charCount(cp)
         }
-        return text.substring(0, i)
+        return Utf8Cap(text.substring(0, i), newlines)
     }
 
     /** 卡片数量上限：超出的文件不建视图，只报个数。 */

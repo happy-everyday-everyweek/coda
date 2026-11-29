@@ -100,6 +100,8 @@ class OverviewPage(
             if (!ready) {
                 loading = false
                 loadError = "Linux 环境未就绪，无法读取仓库信息"
+                // 同 Git 失败路径：出错时不再保留上一个仓库的旧提交列表。
+                snapshot = null
                 render()
                 return@ensureEnv
             }
@@ -129,9 +131,17 @@ class OverviewPage(
                 // 不传 onError 的话，任何 Git 异常都会让 loading 永远为 true，
                 // refresh 的守卫把刷新能力锁死，页面永久停在「读取中」（#547）。
                 onError = {
-                    loading = false
-                    loadError = "读取仓库信息失败，可从右上角菜单重试"
-                    render()
+                    // 目录已被切换：过期仓库的报错不能盖到当前页（与 then 同样的守卫）。
+                    if (root == host.root) {
+                        loading = false
+                        loadError = "读取仓库信息失败，可从右上角菜单重试"
+                        // 失败时清掉旧快照：否则错误卡片旁边仍渲染上一个仓库
+                        // 的提交列表，报错与陈旧数据同屏互相矛盾。
+                        snapshot = null
+                        render()
+                    } else {
+                        loading = false
+                    }
                 },
             )
         }
