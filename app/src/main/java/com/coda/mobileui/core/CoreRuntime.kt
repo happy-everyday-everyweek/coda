@@ -380,7 +380,6 @@ class CoreRuntime(
                     pb.directory(workDir)
                     pb.redirectErrorStream(false)
                     val env = pb.environment()
-                    env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
                     env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
                     env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
                     env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
@@ -422,6 +421,12 @@ class CoreRuntime(
                             }
                         }
                     }
+                    // 必须在终端环境合并之后设置：LinuxEnv.env() 会显式把 LD_LIBRARY_PATH
+                    // 置空（防止 proot/终端继承内核库目录），先设置会被这份空值覆盖。内核
+                    // 自己要用 core/lib 解析 libz.so.1 等随包 .so，空掉会让它启动即
+                    // "CANNOT LINK EXECUTABLE ... library libz.so.1 not found" 退出（#880）。
+                    // 终端进程的清理由 LinuxEnv.builder()/probe() 各自负责，不依赖这里。
+                    env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
                     val p = pb.start()
                     launched = p
                     // 发布进程与 stopCore 互斥：否则本线程可能在 stopCore 清掉引用之后
