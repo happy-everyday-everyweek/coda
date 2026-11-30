@@ -70,27 +70,23 @@ internal object WorkspaceGesturePolicy {
             return if (dx >= 0f) WorkspaceGestureAction.CancelWorkspace else WorkspaceGestureAction.DragWorkspace
         }
         if (context.outsideSessionPage) {
-            return if (rightSwipe(dx, dy, context)) WorkspaceGestureAction.OpenDrawer else WorkspaceGestureAction.None
+            // 与 decideUp 同一把 drawerOpen 守卫（OCR medium）：抽屉已开就不再发
+            // OpenDrawer，否则 MOVE 阶段每次判定都重复走开抽屉路径。
+            return if (rightSwipe(dx, dy, context) && !context.drawerOpen) {
+                WorkspaceGestureAction.OpenDrawer
+            } else {
+                WorkspaceGestureAction.None
+            }
         }
         if (context.fullDrawerVisible) {
             return if (leftSwipe(dx, dy, context)) WorkspaceGestureAction.HideFullDrawer else WorkspaceGestureAction.None
         }
-        return when {
-            rightSwipe(dx, dy, context) -> {
-                if (context.drawerOpen) WorkspaceGestureAction.ShowFullDrawer else WorkspaceGestureAction.OpenDrawer
-            }
-
-            leftSwipe(dx, dy, context) && context.drawerOpen -> {
-                WorkspaceGestureAction.CloseDrawer
-            }
-
-            dx <= -context.dragStartPx.toFloat() && -dx > dy && !context.drawerOpen -> {
-                WorkspaceGestureAction.DragWorkspace
-            }
-
-            else -> {
-                WorkspaceGestureAction.None
-            }
+        val drawerAction = swipeAction(dx, dy, context)
+        if (drawerAction != null) return drawerAction
+        return if (dx <= -context.dragStartPx.toFloat() && -dx > dy && !context.drawerOpen) {
+            WorkspaceGestureAction.DragWorkspace
+        } else {
+            WorkspaceGestureAction.None
         }
     }
 
@@ -131,19 +127,8 @@ internal object WorkspaceGesturePolicy {
                 WorkspaceGestureAction.CancelWorkspace
             }
         }
-        return when {
-            rightSwipe(dx, dy, context) -> {
-                if (context.drawerOpen) WorkspaceGestureAction.ShowFullDrawer else WorkspaceGestureAction.OpenDrawer
-            }
-
-            leftSwipe(dx, dy, context) && context.drawerOpen -> {
-                WorkspaceGestureAction.CloseDrawer
-            }
-
-            else -> {
-                WorkspaceGestureAction.CancelWorkspace
-            }
-        }
+        // 与 decideMove 共用同一段抽屉分支（OCR medium）：阈值或状态变化只改一处。
+        return swipeAction(dx, dy, context) ?: WorkspaceGestureAction.CancelWorkspace
     }
 
     /** 左滑位移换算成展开比例，越界一律夹到 0..1。 */
@@ -165,6 +150,28 @@ internal object WorkspaceGesturePolicy {
         previousFraction: Float,
         newFraction: Float,
     ): Boolean = previousFraction < COMMIT_FRACTION && newFraction >= COMMIT_FRACTION
+
+    /**
+     * 抽屉方向的分支判定，decideMove 与 decideUp 共用（OCR medium）：
+     * 右滑把抽屉开出来/加宽，抽屉已开时左滑收起；都不命中返回 null，
+     * 由调用方决定后续（MOVE 进拖拽预览，UP 回弹）。
+     */
+    private fun swipeAction(
+        dx: Float,
+        dy: Float,
+        context: Context,
+    ): WorkspaceGestureAction? =
+        when {
+            rightSwipe(dx, dy, context) -> {
+                if (context.drawerOpen) WorkspaceGestureAction.ShowFullDrawer else WorkspaceGestureAction.OpenDrawer
+            }
+
+            leftSwipe(dx, dy, context) && context.drawerOpen -> {
+                WorkspaceGestureAction.CloseDrawer
+            }
+
+            else -> null
+        }
 
     private fun rightSwipe(
         dx: Float,

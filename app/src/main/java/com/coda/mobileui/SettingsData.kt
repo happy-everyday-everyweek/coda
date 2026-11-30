@@ -260,7 +260,19 @@ object SettingsData {
 
     private fun cachedAutomations(): List<CodaExtras.AutomationItem>? = snapshots.get("automations", now())
 
-    private fun cachedHooks(workspacePath: String): HooksCore.Snapshot? = snapshots.get("hooks:$workspacePath", now())
+    /**
+     * 钩子页快照：发现结果 + 已信任摘要（OCR medium）。
+     *
+     * readTrustedDigests 要读 trust store JSON 并规范化路径，之前 hooks() 每次渲染
+     * 都在主线程跑一遍。现在与 discover 一起在 [prewarm] 的后台线程算好，
+     * 渲染只读内存。
+     */
+    private data class HooksSnapshot(
+        val snapshot: HooksCore.Snapshot,
+        val trusted: Set<String>,
+    )
+
+    private fun cachedHooks(workspacePath: String): HooksSnapshot? = snapshots.get("hooks:$workspacePath", now())
 
     /** 系统提示词状态表（#743）：14 份文件的读盘与摘要只在后台算一次。 */
     private fun cachedPromptStatus(): Map<String, String>? = snapshots.get("sysprompts", now())
@@ -296,7 +308,16 @@ object SettingsData {
 
                     key.startsWith("assets:") -> {
                         val kind = runCatching { AgentAssets.Kind.valueOf(key.removePrefix("assets:")) }.getOrNull()
-                        if (kind != null) snapshots.put(key, AgentAssets.list(app, kind), now())
+                        if (kind != null) {
+                            snapshots.put(key, AgentAssets.list(app, kind), now())
+                        } else {
+                            // 后缀解析不出类型时也要落一份空快照：什么都不存的话
+                            // hasSnapshot 永远为 false，又会退回
+                            // ensureSnapshot → prewarm → onDone → renderPage 的死循环（OCR medium）。
+                            SnapshotFallback.emptyFor(key, null, "未知资产类型")?.let { (k, v) ->
+                                snapshots.put(k, v, now())
+                            }
+                        }
                     }
 
                     key == "automations" -> {
@@ -313,7 +334,14 @@ object SettingsData {
                         // workspacePath() 是非空返回值，Elvis 之后 wp 一定非空（OCR low #829）：
                         // 原来的 if (wp != null) 恒真，编译器也会报冗余判断。
                         val wp = workspacePath ?: ZController.get(app).workspacePath()
-                        snapshots.put("hooks:$wp", HooksCore.discover(wp, File(app.filesDir, "home")), now())
+                        val home = File(app.filesDir, "home")
+                        // 信任摘要与发现结果一起在后台读好（OCR medium）：
+                        // 渲染时不再同步读 trust store 的 JSON。
+                        snapshots.put(
+                            "hooks:$wp",
+                            HooksSnapshot(HooksCore.discover(wp, home), HooksCore.readTrustedDigests(wp, home)),
+                            now(),
+                        )
                     }
                 }
             }.onFailure {
@@ -333,7 +361,10 @@ object SettingsData {
                         workspacePath
                     }
                 SnapshotFallback.emptyFor(key, wpForFallback, it.message ?: "读取失败")?.let { (k, v) ->
-                    snapshots.put(k, v, now())
+                    // 失败路径落的是裸 Snapshot：与成功路径统一成 HooksSnapshot，
+                    // 否则 cachedHooks 取到后类型不符，渲染时抛 ClassCastException。
+                    val value = if (v is HooksCore.Snapshot) HooksSnapshot(v, emptySet()) else v
+                    snapshots.put(k, value, now())
                 }
             }
             onDone()
@@ -939,15 +970,16 @@ object SettingsData {
         ctx: Context,
         workspacePath: String?,
     ): SettingsPage {
-        val home = File(ctx.filesDir, "home")
         val rows = mutableListOf<SettingRow>()
         val wp = workspacePath
         if (wp == null) {
             rows += SettingRow.Value("无法确定工作区路径", "核心尚未启动")
             return SettingsPage("钩子", rows)
         }
-        val snap = cachedHooks(wp) ?: return loadingPage("钩子", "hooks")
-        val trusted = HooksCore.readTrustedDigests(wp, home)
+        // 快照里一次带齐发现结果与已信任摘要，渲染只读内存（OCR medium）。
+        val cached = cachedHooks(wp) ?: return loadingPage("钩子", "hooks")
+        val snap = cached.snapshot
+        val trusted = cached.trusted
         // discover 已经把读取/解析失败收进 errors，但页面此前从不显示：
         // 「读取失败」与「确实没配钩子」在界面上长得一样（#237）。
         if (snap.errors.isNotEmpty()) {
@@ -1515,18 +1547,25 @@ object SettingsData {
             com.coda.mobileui.core.AppLog
                 .currentFile()
         val size = file?.let { if (it.isFile) it.length() else 0L } ?: 0L
-        // 只数行数，不把整份日志读成 List：4MB 的日志会有上万行对象。
+        // 行数统计要有上限（OCR high）：日志单文件 4MB，整份 useLines 会把
+        // 上万行解码成 String，在 currentPage() 的主线程上做有 ANR 风险。
+        // 小文件照旧精确统计；超过阈值只按字节扫尾部，并标明是「最近」的行数。
+        val tailBytes = 256L * 1024
+        val partial = size > tailBytes
         val lines =
-            file?.takeIf { it.isFile }?.let {
-                runCatching { it.useLines { seq -> seq.count() } }.getOrDefault(0)
+            file?.takeIf { it.isFile }?.let { f ->
+                runCatching {
+                    if (partial) countTailLines(f, tailBytes) else f.useLines { seq -> seq.count() }
+                }.getOrDefault(0)
             } ?: 0
+        val lineText = if (partial) "最近 ${readable(tailBytes)} 共 $lines 行" else "$lines 行"
         return SettingsPage(
             "日志",
             listOf(
                 SettingRow.Header("存储位置"),
                 SettingRow.Value("日志目录", dir?.absolutePath ?: "不可用"),
                 SettingRow.Value("当前文件", file?.name ?: "尚未生成"),
-                SettingRow.Value("大小与行数", "${readable(size)} · $lines 行"),
+                SettingRow.Value("大小与行数", "${readable(size)} · $lineText"),
                 SettingRow.Header("操作"),
                 // Value 带 key 即可点击：这两个 key 由 SettingsDetailActivity 接。
                 SettingRow.Value("查看与导出", "在卡片里查看日志并复制或导出", "logs_view"),
@@ -1540,6 +1579,25 @@ object SettingsData {
             ),
         )
     }
+
+    /** 按字节数换行，只扫尾部一段，不把日志解码成 String（OCR high）。 */
+    private fun countTailLines(
+        file: File,
+        tailBytes: Long,
+    ): Int =
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek((file.length() - tailBytes).coerceAtLeast(0L))
+            var count = 0
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = raf.read(buf)
+                if (read <= 0) break
+                for (i in 0 until read) {
+                    if (buf[i] == '\n'.code.toByte()) count++
+                }
+            }
+            count
+        }
 
     private fun readable(bytes: Long): String =
         when {

@@ -26,6 +26,19 @@
         <item name="colorErrorContainer">@color/md3_error_container</item>
         <item name="colorOnErrorContainer">@color/md3_on_error_container</item>
         <item name="android:colorBackground">@color/md3_surface</item>
+        <!-- 窗口背景必须显式声明为不透明色：继承来的 windowBackground 有可能被
+             部分 OEM 解析成透明，转场动画期间露黑边（理由同下方
+             Theme.Coda.SettingsDetail）。manifest 里所有 activity 都挂在本主题
+             上，包括不走 BaseActivity 运行时同步的 :crash 进程 CrashActivity，
+             这里不定死就没有别的兜底。@color/md3_surface 有 values-night 变体，
+             日夜由资源系统选色。 -->
+        <item name="android:windowBackground">@color/md3_surface</item>
+        <!-- 已知局限：这里绑的是静态色板。自动取色开启时 DynamicColors 只替换
+             主题属性，且 BaseActivity 只在运行时同步 windowBackground、不碰
+             statusBarColor——Android 12+ 取色生效后状态栏仍是 #FAFAFA/#131313，
+             会与内容表面形成一条色带。彻底修复需在 BaseActivity 里把
+             window.statusBarColor 一并同步到解析后的 colorSurface（跨文件，
+             另行处理）。 -->
         <item name="android:statusBarColor">@color/md3_surface</item>
         <item name="android:windowLightStatusBar">@bool/window_light_system_bars</item>
     </style>

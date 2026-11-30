@@ -1,6 +1,8 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
 import java.util.zip.ZipFile
 
 /**
@@ -120,10 +122,72 @@ object ArchiveKit {
     }
 
     /**
+     * 实际读取时采用哪种类型。
+     *
+     * 调用方显式传 [kind] 时原样返回；否则先按后缀，后缀认不出但文件头是 ZIP 的
+     * （[Route.ARCHIVE_BY_CONTENT] 放进来的「apk 改名 .bin」）按 ZIP 读——与
+     * [looksLikeZip] 的内容嗅探口径一致。之前 list/readText 只按后缀解析，
+     * 内容路由的调用方若按默认 kind=null 进来会拿到 UNKNOWN，列表静默变空，
+     * 与「包是空的」无法区分。
+     */
+    private fun resolveKind(
+        file: File,
+        kind: Kind?,
+    ): Kind =
+        kind ?: kindOf(file).let {
+            if (it == Kind.UNKNOWN && looksLikeZip(file)) Kind.ZIP else it
+        }
+
+    /**
+     * 最近一次整包读取失败的指纹。
+     *
+     * listZip / loadTarMembers 失败时统一折叠成空列表，「读不出来」与「包真的是空的」
+     * 在界面上无从区分——[unavailableReason] 只看得到文件存在与否，损坏的包照样
+     * 通过预检。这里记下「路径 + 长度 + 修改时间 → 失败时刻」，读取成功即清除，
+     * [unavailableReason] 据此报「读取失败」而不是「没有条目」。
+     */
+    private data class ReadFailureKey(
+        val path: String,
+        val length: Long,
+        val modified: Long,
+    )
+
+    private val readFailures = java.util.concurrent.ConcurrentHashMap<ReadFailureKey, Long>()
+
+    /** 失败指纹有效期：超时的指纹视为不存在，瞬时故障（短暂锁文件、IO 抖动）可自愈。 */
+    private const val READ_FAILURE_TTL_MS = 60_000L
+
+    private fun readFailureKey(file: File): ReadFailureKey =
+        ReadFailureKey(file.absolutePath, file.length(), file.lastModified())
+
+    private fun markReadFailure(file: File) {
+        // 只在读取失败这条罕见路径上写：条目数按失败过的包计，超过上限整体清空
+        // 即可，不必做 LRU。
+        if (readFailures.size >= 16) readFailures.clear()
+        readFailures[readFailureKey(file)] = System.currentTimeMillis()
+    }
+
+    private fun clearReadFailure(file: File) {
+        readFailures.remove(readFailureKey(file))
+    }
+
+    private fun hadReadFailure(file: File): Boolean {
+        val markedAt = readFailures[readFailureKey(file)] ?: return false
+        if (System.currentTimeMillis() - markedAt > READ_FAILURE_TTL_MS) {
+            // 过期即摘除：否则一次瞬时失败会永久压住这个包——调用方若按
+            // unavailableReason 短路，就再没有成功的读取来清掉指纹了。
+            readFailures.remove(readFailureKey(file))
+            return false
+        }
+        return true
+    }
+
+    /**
      * 现在能不能读这个压缩包。
      *
      * tar 系要靠容器里的 tar，容器没就绪时 [list] 只能返回空列表——那与「包确实是空的」
      * 在界面上长得一模一样。调用方先用这个判断，不可读就提示「暂时无法读取」而不是「没有条目」。
+     * 损坏/截断/超限的包同样走这里：最近一次列举失败会留有指纹（见 [readFailures]）。
      *
      * @return null 表示可读；否则是可直接展示的原因。
      */
@@ -132,18 +196,24 @@ object ArchiveKit {
         env: LinuxEnv?,
         kind: Kind? = null,
     ): String? =
-        when (kind ?: kindOf(file)) {
+        when (resolveKind(file, kind)) {
             // 先判文件还在不在（OCR low #834）：tar 分支原来只要容器就绪就直接报可读，
             // 列目录时会走到失败的 tar -tvf 再返回空列表，界面表现成「包是空的」。
             Kind.TAR, Kind.TAR_GZ ->
                 when {
                     !file.isFile -> "压缩包文件不存在"
                     env == null -> "运行环境尚未就绪，暂时无法读取该压缩包"
+                    hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
                     else -> null
                 }
             Kind.UNKNOWN -> "不支持的压缩包格式"
             Kind.GZ -> "单个 gzip 文件不支持按目录浏览"
-            else -> if (!file.isFile) "压缩包文件不存在" else null
+            else ->
+                when {
+                    !file.isFile -> "压缩包文件不存在"
+                    hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
+                    else -> null
+                }
         }
 
     /**
@@ -158,7 +228,7 @@ object ArchiveKit {
         env: LinuxEnv?,
         kind: Kind? = null,
     ): List<Entry> =
-        when (kind ?: kindOf(file)) {
+        when (resolveKind(file, kind)) {
             Kind.ZIP -> listZip(file, dirPath)
             Kind.TAR, Kind.TAR_GZ -> if (env == null) emptyList() else listTar(file, dirPath, env)
             else -> emptyList()
@@ -177,7 +247,7 @@ object ArchiveKit {
         maxBytes: Long = 2L * 1024 * 1024,
         kind: Kind? = null,
     ): String? =
-        when (kind ?: kindOf(file)) {
+        when (resolveKind(file, kind)) {
             Kind.ZIP -> readZipText(file, path, maxBytes)
             Kind.TAR, Kind.TAR_GZ -> if (env == null) null else readTarText(file, path, env, maxBytes)
             else -> null
@@ -203,12 +273,17 @@ object ArchiveKit {
         val base = normalizeDir(dirPath)
         return runCatching {
             ZipFile(file).use { zf ->
+                // 能开包说明这次读取成功：清掉上次留下的失败指纹，否则修复过的包
+                // （或被复用的同 key 临时文件）会一直报「读取失败」。
+                clearReadFailure(file)
                 val seenDirs = LinkedHashMap<String, Entry>()
                 val out = ArrayList<Entry>()
                 val entries = zf.entries()
                 while (entries.hasMoreElements()) {
                     val e = entries.nextElement()
-                    val full = e.name
+                    // 与成员路径用同一种形式：`zip -r x.zip .` 生成的条目带 ./ 前缀，
+                    // 不剥掉的话根层会合成一个假的「.」目录，把真实顶层条目藏进去。
+                    val full = TarListing.normalizePath(e.name)
                     if (base.isNotEmpty() && !full.startsWith(base)) continue
                     var rest = full.removePrefix(base)
                     if (rest.isEmpty()) continue
@@ -259,7 +334,12 @@ object ArchiveKit {
                     compareBy({ !it.isDir }, { it.name.lowercase() }),
                 )
             }
-        }.getOrElse { emptyList() }
+        }.getOrElse {
+            // 区分「读不出来」与「包真的是空的」：失败留下指纹，unavailableReason
+            // 据此让界面提示「读取失败」而不是「没有条目」。
+            markReadFailure(file)
+            emptyList()
+        }
     }
 
     internal fun readZipText(
@@ -267,9 +347,12 @@ object ArchiveKit {
         path: String,
         maxBytes: Long,
     ): String? =
-        runCatching {
+        try {
             ZipFile(file).use { zf ->
-                val e = zf.getEntry(path) ?: return null
+                // 能开包就说明压缩包本身可读（成员缺失/超上限与包损坏无关）：
+                // 清掉旧失败指纹，否则 stale 的指纹会让 unavailableReason 一直报「读取失败」。
+                clearReadFailure(file)
+                val e = findEntry(zf, path) ?: return null
                 if (e.size > maxBytes) return null
                 zf.getInputStream(e).use { input ->
                     // 按字节计上限：原来数的是字符数，UTF-8 中文一个字符占三字节，
@@ -287,7 +370,19 @@ object ArchiveKit {
                     out.toByteArray().toString(Charsets.UTF_8)
                 }
             }
-        }.getOrNull()
+        } catch (e: IOException) {
+            // 包本身打不开（损坏/截断）：与 listZip 同口径记指纹，让
+            // unavailableReason 报「读取失败」而不是继续当可读包。
+            // 成员缺失/超上限的 null 在上面按定向 return 抛出，不落到这里。
+            markReadFailure(file)
+            null
+        }
+
+    /** 包内定位成员：按列表剥掉 `./` 的形式找不到时，退回带前缀的字面名再试一遍。 */
+    private fun findEntry(
+        zf: ZipFile,
+        path: String,
+    ): java.util.zip.ZipEntry? = zf.getEntry(path) ?: zf.getEntry("./$path")
 
     // ------------------------------------------------------------------ tar
 
@@ -311,11 +406,74 @@ object ArchiveKit {
     /** tar -tvf 输出上限：约 16MB 详细列表，足够几十万条目；超出按无法浏览。 */
     private const val TAR_LISTING_MAX_BYTES = 16 * 1024 * 1024
 
+    /**
+     * 在途任务表：key → 占位任务，赢家执行完成后回填并摘除。
+     *
+     * 之前探测在锁内、`tar -tvf` 与解析在锁外，两个线程同时浏览同一个大包会各起
+     * 一遍子进程、各解析几十万行（成员对象也各分配一份），与这块缓存的本意相悖。
+     * 注册必须先于执行：若任务先在公共池上起跑再注册，并发方照样各跑一遍，
+     * 落败任务还会与赢家并发写缓存。
+     */
+    private val inFlight = java.util.concurrent.ConcurrentHashMap<TarCacheKey, CompletableFuture<List<TarListing.Member>?>>()
+
     private fun tarMembers(
         file: File,
         env: LinuxEnv,
     ): List<TarListing.Member>? {
         val key = TarCacheKey(file.absolutePath, file.length(), file.lastModified())
+        // 缓存快路径：纯命中时不开任务、不排队，一次锁内查找直接返回。
+        synchronized(tarCache) {
+            tarCache[key]?.let { return it }
+        }
+        // 先注册占位任务，再让 putIfAbsent 的赢家执行；赢家就在当前线程同步跑
+        // （本就马上要阻塞在 get 上），不派给 commonPool——阻塞型子进程调用
+        // 不该占住其他代码也在用的共享池。
+        val task = CompletableFuture<List<TarListing.Member>?>()
+        val winner = inFlight.putIfAbsent(key, task) == null
+        if (winner) {
+            return try {
+                val members =
+                    try {
+                        loadTarMembers(file, env, key)
+                    } catch (t: Throwable) {
+                        // 执行方异常退出必须放行等待者，否则它们会永远卡在 get() 上。
+                        task.completeExceptionally(t)
+                        throw t
+                    }
+                task.complete(members)
+                members
+            } finally {
+                inFlight.remove(key, task)
+            }
+        }
+        // 输家等先来者的同一份结果；被中断或先来者异常退出时按「列不出来」处理。
+        val shared = inFlight[key]
+        if (shared != null) {
+            return try {
+                shared.get()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                null
+            } catch (e: Exception) {
+                null
+            }
+        }
+        // 输家来晚了：赢家已跑完并摘掉 key。成员表大概率已进缓存，
+        // loadTarMembers 开头会先复查；取不到再自己完整跑一遍。
+        return loadTarMembers(file, env, key)
+    }
+
+    /**
+     * 真正执行 `tar -tvf` 并解析成员表；失败（进程出错、输出超限）返回 null，
+     * 且不写缓存。成功/失败分别清写 [readFailures] 指纹，供 unavailableReason
+     * 区分「读不出来」与「包是空的」。
+     */
+    private fun loadTarMembers(
+        file: File,
+        env: LinuxEnv,
+        key: TarCacheKey,
+    ): List<TarListing.Member>? {
+        // 拿到执行权后再查一次缓存：注册与执行的交接空档里，先到的任务可能已经回填。
         synchronized(tarCache) {
             tarCache[key]?.let { return it }
         }
@@ -326,10 +484,19 @@ object ArchiveKit {
         val raw =
             runCatching {
                 val result = env.exec(listOf("tar", "-tvf", file.absolutePath), maxOutputBytes = TAR_LISTING_MAX_BYTES)
-                if (!result.ok) return null
-                if (result.output.toByteArray(Charsets.UTF_8).size >= TAR_LISTING_MAX_BYTES) return null
+                // 必须用 lambda 内的定向返回：runCatching 的 block 是 inline 的，
+                // 裸 return 会非本地退出本函数，绕过下面的失败指纹——最常见的
+                // 「进程退出非零」（损坏的包）就会不打指纹，unavailableReason
+                // 照旧报可读、界面表现成「包是空的」。
+                if (!result.ok) return@runCatching null
+                if (result.output.toByteArray(Charsets.UTF_8).size >= TAR_LISTING_MAX_BYTES) return@runCatching null
                 result.output
-            }.getOrNull() ?: return null
+            }.getOrNull()
+        if (raw == null) {
+            markReadFailure(file)
+            return null
+        }
+        clearReadFailure(file)
         val members = raw.split('\n').mapNotNull { TarListing.parseLine(it) }
         synchronized(tarCache) {
             if (tarCache.size >= TAR_CACHE_MAX) {
@@ -358,6 +525,8 @@ object ArchiveKit {
                 val dirName = rest.substring(0, slash)
                 if (dirName.isNotEmpty() && !dirs.containsKey(dirName)) {
                     // 中间目录：tar 里不一定有对应条目，先按占位建，遇到真条目再覆盖。
+                    // 时间退回包自身的修改时间（与 zip 隐式目录及真实 tar 目录的
+                    // 口径一致）：0L 会被渲染成 1970-01-01，与「无时间戳」无从区分。
                     dirs[dirName] =
                         Entry(
                             path = base + dirName,
@@ -365,7 +534,7 @@ object ArchiveKit {
                             isDir = true,
                             size = 0,
                             compressedSize = 0,
-                            modifiedAt = 0L,
+                            modifiedAt = file.lastModified(),
                         )
                 }
             } else if (m.isDir) {

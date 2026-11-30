@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- API 27+ 才支持浅色导航栏图标与刘海屏延伸布局 -->
+    <!--
+        API 27+ 才支持浅色导航栏图标（navigationBarColor / windowLightNavigationBar）。
+        windowLayoutInDisplayCutoutMode 实际是 API 28+ 才引入的属性：API 27 设备
+        不认识这个 ID、会静默忽略；保留在本目录只对 28+ 生效（28+ 设备同样命中
+        -v27 目录），无需为此另建 values-v28。
+    -->
+    <!--
+        【覆盖警告】-v27 目录里的同名 style 会整体替换 values/themes.xml 中的
+        Theme.Coda，不是逐项合并：API 27+ 设备只用下面这份定义（基座当前是
+        空壳，暂时无实际损失）。以后给基座 Theme.Coda 新增 item 时，凡是想在
+        27+ 上生效的都必须在这里同步一份，否则会出现「API 26- 生效、
+        27+ 静默丢失」的回归。
+    -->
     <style name="Theme.Coda" parent="Theme.Coda.Base">
         <item name="android:navigationBarColor">@color/md3_surface</item>
         <item name="android:windowLightNavigationBar">@bool/window_light_system_bars</item>

@@ -124,7 +124,11 @@ enum class BackupCategory(
             exported: Set<String>,
         ): List<String> =
             entries.filter { e ->
-                e in exported || exported.any { it.startsWith("$e/") }
+                // 精确命中先短路；前缀只构造一次——清单条目数与导出集合相乘，
+                // 原来每次 startsWith 比较都要新建一个 "$e/" 字符串。
+                if (e in exported) return@filter true
+                val prefix = "$e/"
+                exported.any { it.startsWith(prefix) }
             }
 
         /** 写进 manifest 的分类清单。 */

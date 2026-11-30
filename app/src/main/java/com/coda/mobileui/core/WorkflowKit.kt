@@ -28,8 +28,11 @@ data class ZWorkflowRun(
     val toolCallId: String?,
     val parentSessionId: String?,
 ) {
+    // 终态白名单：内核动态工作流的状态词只有 completed/errored/pending/running/stopped
+    // （见 contracts 的 DynamicWorkflowRunLifecycleStatus），终态恰是前三个。
+    // 未知/缺失状态（""、"null"）一律按非终态处理，不再把畸形 run 误报成已结束。
     val isTerminal: Boolean
-        get() = status != "pending" && status != "running"
+        get() = status == "completed" || status == "errored" || status == "stopped"
 }
 
 /** 工作流阶段（GetWorkflowRun 模型面的 <phases> 块）。 */
@@ -255,16 +258,19 @@ object ZWorkflowKit {
             if (arr == null) return
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val child = o.optString("childSessionId")
+                // optString 对显式 null 会还回字面量 "null"：isEmpty() 拦不住，
+                // 会拼出 childSessionId == "null" 的幻影子代理。子代理的字符串
+                // 字段统一走 stringOrNull（OCR r1 high），显式 null 当缺席。
+                val child = stringOrNull(o, "childSessionId")
                 if (child.isEmpty()) continue
                 out +=
                     ZSubagent(
                         childSessionId = child,
-                        toolCallId = o.optString("toolCallId").takeIf { it.isNotEmpty() },
+                        toolCallId = stringOrNull(o, "toolCallId").takeIf { it.isNotEmpty() },
                         subagentType = o.optString("subagentType"),
-                        title = o.optString("title"),
-                        summary = o.optString("summary").takeIf { it.isNotEmpty() },
-                        status = o.optString("status"),
+                        title = stringOrNull(o, "title"),
+                        summary = stringOrNull(o, "summary").takeIf { it.isNotEmpty() },
+                        status = stringOrNull(o, "status"),
                         startedAt = o.optLong("startedAt", 0L),
                         endedAt = o.optLong("endedAt", 0L),
                     )
@@ -281,17 +287,20 @@ object ZWorkflowKit {
         val out = ArrayList<ZWorkflowRun>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("runId")
+            // runId/name/status 等同走 stringOrNull（OCR r1 high）：显式 null 的
+            // name 会变成 "null" 字符串、绕过 id.take(12) 回落；null 的 status
+            // 会让 isTerminal 误判成已结束。
+            val id = stringOrNull(o, "runId")
             if (id.isEmpty()) continue
             out +=
                 ZWorkflowRun(
                     runId = id,
-                    name = o.optString("name").takeIf { it.isNotEmpty() } ?: id.take(12),
-                    status = o.optString("status"),
+                    name = stringOrNull(o, "name").takeIf { it.isNotEmpty() } ?: id.take(12),
+                    status = stringOrNull(o, "status"),
                     updatedAt = o.optLong("updatedAt", 0L),
                     spentTokens = o.optLong("spentTokens", 0L),
-                    toolCallId = o.optString("toolCallId").takeIf { it.isNotEmpty() },
-                    parentSessionId = o.optString("parentSessionId").takeIf { it.isNotEmpty() },
+                    toolCallId = stringOrNull(o, "toolCallId").takeIf { it.isNotEmpty() },
+                    parentSessionId = stringOrNull(o, "parentSessionId").takeIf { it.isNotEmpty() },
                 )
         }
         return out
@@ -373,7 +382,13 @@ object ZWorkflowKit {
 
                     runningMatch != null -> {
                         settled = runningMatch.groupValues[1].toIntOrNull() ?: 0
-                        running = runningMatch.groupValues[2].toIntOrNull() ?: 0
+                        // 内核 roster：终局阶段的计数列是 "N settled, M unfinished"——
+                        // unfinished 是进程死掉留下的残留（roster 的 terminal 分支），
+                        // 不是在跑。只有单词是 "running" 才计入 stepsRunning，
+                        // 否则 "3 settled, 2 unfinished" 会被当成 2 步在跑、进度虚高。
+                        if (runningMatch.groupValues[3] == "running") {
+                            running = runningMatch.groupValues[2].toIntOrNull() ?: 0
+                        }
                     }
 
                     settledMatch != null -> {
@@ -557,8 +572,10 @@ object ZWorkflowKit {
         actorAddress: String,
         actorSessionId: String?,
     ): ZWorkflowLive? {
-        val phase = payload.optString("phaseName").takeIf { it.isNotEmpty() }
-        val actorName = payload.optString("actorName").takeIf { it.isNotEmpty() }
+        // phaseName/actorName 的显式 null 同样走 stringOrNull（OCR r1 high）：
+        // optString 的字面量 "null" 会渲染成「进入 null」并写进 UI 状态。
+        val phase = stringOrNull(payload, "phaseName").takeIf { it.isNotEmpty() }
+        val actorName = stringOrNull(payload, "actorName").takeIf { it.isNotEmpty() }
         val settled = eventType == "run-settled"
         val line =
             when (eventType) {

@@ -94,7 +94,9 @@ object GhMirrors {
         // 「该源本身就指向目标」用 startsWith 判定：contains 会把
         // `https://p.example/?u=https://github.com/` 这类代理参数、
         // `https://cdn.github.com.example.net/` 这类主机误判成直连并静默跳过镜像。
-        if (rawUrl.startsWith(prefix)) {
+        // 只有以 '/' 结尾的前缀才构成主机边界；以 '?'/'=' 结尾的前缀没有边界，
+        // 裸主机（无尾斜杠）也不 startsWith 带斜杠的前缀，会拼出双前缀。
+        if (prefix.endsWith("/") && (rawUrl == prefix.dropLast(1) || rawUrl.startsWith(prefix))) {
             rawUrl
         } else {
             prefix + rawUrl
@@ -152,7 +154,15 @@ object GhMirrors {
             return rankOffline(mirrors, history)
         }
         onLog("探测镜像连通性…")
-        val pinged = MirrorSpeedTester.pingAll(mirrors, cancel = cancel)
+        val pinged =
+            runCatching { MirrorSpeedTester.pingAll(mirrors, cancel = cancel) }
+                .getOrElse { e ->
+                    // 线程池创建失败 / 拒绝执行等异常不能被当成「有源可用」继续，
+                    // 也不能直接抛给调用方：退化成历史成绩或清单顺序仍然可以试着下载。
+                    AppLog.w(TAG, "pingAll 异常，退化为历史排序：${e.javaClass.simpleName}: ${e.message}")
+                    onLog("镜像探测异常，按历史成绩排序后盲试")
+                    return rankOffline(mirrors, history)
+                }
         // OCR r12：pingAll 取消时返回部分/空结果而不是抛异常——不复查会把取消
         // 伪装成「没有镜像能 ping 通」，小文件分支还会拿半份数据排序。
         if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
@@ -202,9 +212,16 @@ object GhMirrors {
         onLog("测速挑选镜像…")
         if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
         val usable =
-            MirrorSpeedTester
-                .testAll(alive, probeUrl, cancel = cancel)
-                .filter { it.ok && it.sustainedBps > 0 }
+            runCatching {
+                MirrorSpeedTester
+                    .testAll(alive, probeUrl, cancel = cancel)
+                    .filter { it.ok && it.sustainedBps > 0 }
+            }.getOrElse { e ->
+                // 测速阶段整体异常（线程池/OOM 等）同样降级，不让排序把下载流程打断。
+                AppLog.w(TAG, "testAll 异常，退化为历史排序：${e.javaClass.simpleName}: ${e.message}")
+                onLog("镜像测速异常，按历史成绩排序后盲试")
+                return rankOffline(mirrors, history)
+            }
         // OCR r12：testAll 取消同样静默返回截断结果，事后复查保证契约一致，
         // 不再基于半份测速数据打「选定 X」的误导日志。
         if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
@@ -217,14 +234,20 @@ object GhMirrors {
         val ranked =
             usable
                 .map { r ->
-                    val bonus = MirrorScoreboard.scoreOf(history[r.mirror.id]).coerceIn(-400.0, 400.0)
-                    r to (r.score + bonus)
+                    // bonus 与 score 同量纲：按百分比折算（score 是 bytes/s），
+                    // 否则 ±400 B/s 相对几 MB/s 完全不可见，历史永远不参与排序。
+                    val bonus = (MirrorScoreboard.scoreOf(history[r.mirror.id]) / 1000.0).coerceIn(-0.15, 0.15)
+                    r to (r.score * (1.0 + bonus))
                 }.sortedByDescending { it.second }
         val best = ranked.first().first
         onLog("选定 ${best.mirror.id}（${"%.1f MB/s".format(best.sustainedBps / 1024.0 / 1024.0)}）")
         // 测出速度的排前面，剩下的活源接在后面：前者优先，但一个都不丢。
         // OCR low #246：差集用 id 集合一次完成，不再对每个存活镜像扫一遍 usable。
         val scoredIds = usable.map { it.mirror.id }.toHashSet()
-        return ranked.map { it.first.mirror } + alive.filter { it.id !in scoredIds }
+        // 兑现「不会丢源」：ping 失败的源接在最后，仍然给它一次 GET 的机会。
+        val aliveIds = alive.map { it.id }.toHashSet()
+        return ranked.map { it.first.mirror } +
+            alive.filter { it.id !in scoredIds } +
+            mirrors.filter { it.id !in aliveIds }
     }
 }

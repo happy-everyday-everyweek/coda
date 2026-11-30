@@ -161,7 +161,9 @@ run_lint() {
         return 1
     fi
     local n
-    n=$(grep -cE '^[^ ].*: (Error|Warning):' "$out" || true)
+    # AGP 文本报告的级别不止 Error/Warning：Fatal 恰恰是会中止构建的那类，
+    # Information 也是真实发现，全都计入，问题数才和 lint 实际报告的对得上。
+    n=$(grep -cE '^[^ ].*: (Fatal|Error|Warning|Information):' "$out" || true)
     echo "问题数：$n（报告 $out）"
 }
 

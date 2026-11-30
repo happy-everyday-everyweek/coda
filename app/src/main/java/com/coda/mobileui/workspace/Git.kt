@@ -31,6 +31,13 @@ object Git {
     data class Diff(
         val text: String,
         val truncated: Boolean,
+        /**
+         * 读取失败（index.lock、属主 fatal、参数不合法等）。
+         *
+         * 此时 [text] 为空，但不代表「没有改动」——调用方据此把失败如实展示，而不是
+         * 显示成干净工作区（OCR high）。默认 false，保持既有构造点兼容。
+         */
+        val failed: Boolean = false,
     )
 
     private val FIELD = "\u001f"
@@ -95,9 +102,17 @@ object Git {
     /** 已探测到的 toplevel/commondir，按工作区路径缓存：每次 git 调用都探一遍太贵。 */
     private val discovered = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
 
-    /** 环境里 git 是否支持 --path-format（2.31+）；null=未探明。进程级缓存。 */
-    @Volatile
-    private var pathFormatSupported: Boolean? = null
+    /**
+     * 环境里 git 是否支持 --path-format（2.31+）。
+     *
+     * 能力属于某个具体的 git 二进制，缓存必须按环境区分（OCR medium）：进程级共享会让
+     * 旧 env 学到的 false 波及新 env，反之也会让旧 env 跑不认识的选项。
+     * 键里带上 rootfs 的路径与目录 mtime，重新装配（换 rootfs）后自然重新探测。
+     */
+    private val pathFormatSupported = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** 能力缓存的键：rootfs 路径 + 目录 mtime（重新装配后 mtime 变化）。 */
+    private fun rootfsKey(env: LinuxEnv): String = env.rootfs.absolutePath + "@" + env.rootfs.lastModified()
 
     /**
      * 探测真实仓库根。
@@ -119,17 +134,18 @@ object Git {
         val base = listOf("git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-C", guest, "rev-parse")
         // --path-format=absolute 需要 git 2.31+；老版本上先试带它的，
         // 失败再退回不带（输出可能是相对路径，下面按 guest 拼绝对）。
-        // 能力判定按环境缓存：不缓存的话老 git 上非仓库工作区每次刷新都要
-        // 白跑两条最长 15s 的失败探测（OCR medium）。null=还没探明。
+        // 能力判定按环境（rootfs）缓存：不缓存的话老 git 上非仓库工作区每次刷新都要
+        // 白跑两条最长 15s 的失败探测（OCR medium）。
+        val envKey = rootfsKey(env)
         var probe: LinuxEnv.ShellResult? = null
-        if (pathFormatSupported != false) {
+        if (pathFormatSupported[envKey] != false) {
             probe = env.exec(base + listOf("--path-format=absolute", "--show-toplevel", "--git-common-dir"), 15_000L)
             if (probe.ok) {
-                pathFormatSupported = true
+                pathFormatSupported[envKey] = true
             } else if (probe.output.contains("unknown option") || probe.output.contains("unknown non-dashed option")) {
                 // 明确的「不认识这个选项」才判老 git；其他失败（不是仓库等）
                 // 不能据此下结论，下次仍先试新写法。
-                pathFormatSupported = false
+                pathFormatSupported[envKey] = false
                 probe = null
             }
         }
@@ -143,15 +159,19 @@ object Git {
         // exec 把 stderr 并进 stdout：git/proot 在退出码 0 时也可能带
         // warning:/hint:/proot 诊断行。只排除 fatal 不够，诊断文本会被拼成
         // safe.directory=$guest/<诊断> 白名单进每条后续 argv（OCR 复审 high）。
-        // 保留正向路径形状检查：绝对路径，或不含空白与冒号的相对路径。
+        // 正向路径形状检查：绝对路径，或相对路径（`.`/`..`/`../…`）。
+        // 路径允许含空格（Android 上 `/sdcard/My Files/…` 很常见），不能再用
+        // 「不含空格」当筛子（OCR medium）；改为排除诊断行前缀 + 形状判断。
         val kept =
             probe.output
                 .lines()
                 .map { it.trim() }
                 .filter { line ->
                     line.isNotEmpty() &&
-                        !line.contains(' ') &&
-                        !line.contains(':') &&
+                        !line.startsWith("fatal:", ignoreCase = true) &&
+                        !line.startsWith("warning:", ignoreCase = true) &&
+                        !line.startsWith("hint:", ignoreCase = true) &&
+                        !line.startsWith("error:", ignoreCase = true) &&
                         !line.contains('\t') &&
                         // 不带 --path-format 的老 git 输出相对路径：`.`（commondir 即 .git 在 cwd）
                         // 与 `../…`（linked worktree）都合法。
@@ -162,7 +182,9 @@ object Git {
         // 符号链接解析后的 toplevel（/sdcard → /storage/self/primary）与
         // linked worktree 的 commondir（指向主仓库，是工作区的兄弟目录）。
         // 这些路径都是 git 自己报出来的、与当前仓库确有关联，放开它们是安全的。
-        discovered[key] = kept
+        // 空结果不缓存（OCR medium）：15s 超时或探测输出被过滤时拿到的空表若被缓存，
+        // 之后这个工作区的每次调用都拿不到额外 safe.directory，读操作会一直失败到进程重启。
+        if (kept.isNotEmpty()) discovered[key] = kept
         return kept
     }
 
@@ -182,6 +204,16 @@ object Git {
         val subject: String,
     )
 
+    /** URL 里的 userinfo（含 token/密码）；日志脱敏用，见 [redactCredentials]。 */
+    private val URL_USERINFO = Regex("""([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@""")
+
+    /**
+     * 日志脱敏（OCR medium）：`remote get-url`、`remote set-url`、`clone` 的输出里
+     * 常带 URL 凭据（`https://user:ghp_xxx@host/repo.git`），直接落日志会长期留在
+     * 应用日志里。只用于日志，不改返回值。
+     */
+    private fun redactCredentials(text: String): String = URL_USERINFO.replace(text) { "${it.groupValues[1]}***@" }
+
     private fun run(
         env: LinuxEnv,
         root: File,
@@ -197,9 +229,9 @@ object Git {
         // 不记下来，用户关掉结果卡片后就无从排查。
         val head = args.firstOrNull() ?: "?"
         if (result.ok) {
-            AppLog.d("Git", "$head 完成：${result.output.take(200)}")
+            AppLog.d("Git", "$head 完成：${redactCredentials(result.output).take(200)}")
         } else {
-            AppLog.w("Git", "$head 失败（码 ${result.code}）：${result.output.take(400)}")
+            AppLog.w("Git", "$head 失败（码 ${result.code}）：${redactCredentials(result.output).take(400)}")
         }
         return Result(result.ok, result.output.trimEnd())
     }
@@ -607,7 +639,7 @@ object Git {
         env: LinuxEnv,
         root: File,
     ): String {
-        val changes = changes(env, root)
+        val changes = changesOrNull(env, root) ?: return "变更读取失败"
         return if (changes.isEmpty()) "无未提交变更" else "${changes.size} 个未提交变更"
     }
 
@@ -622,7 +654,8 @@ object Git {
      *
      * 优先 `git diff HEAD` 一次拿到全部；仓库还没有任何提交时 HEAD 不存在，这条命令
      * 会失败，退回到分别取未暂存与已暂存两段再拼起来。未跟踪文件不在 diff 里，
-     * 界面另有提示。
+     * 界面另有提示。读取失败时置 [Diff.failed]，不能把 fatal 文本当 diff 内容，
+     * 也不能折叠成「没有改动」（OCR high）。
      */
     fun diffUncommitted(
         env: LinuxEnv,
@@ -630,13 +663,18 @@ object Git {
         limit: Int = 160_000,
     ): Diff {
         val head = run(env, root, listOf("diff", "HEAD"), timeoutMs = 120_000L)
-        var text = if (head.ok) head.output else ""
-        if (text.isBlank()) {
+        var text = head.data()
+        var failed = false
+        if (!head.ok) {
             val unstaged = run(env, root, listOf("diff"), timeoutMs = 120_000L)
             val staged = run(env, root, listOf("diff", "--cached"), timeoutMs = 120_000L)
-            text = listOf(unstaged.output, staged.output).filter { it.isNotBlank() }.joinToString("\n")
+            // exec 把 stderr 并进 stdout：失败输出不能当 diff 内容，用 data() 过滤。
+            text = listOf(unstaged.data(), staged.data()).filter { it.isNotBlank() }.joinToString("\n")
+            // HEAD 不存在时 head 失败属于正常；但分段命令自己也失败（index.lock、
+            // 属主 fatal）就说明读不到，如实标记而不是当成干净工作区。
+            failed = !unstaged.ok || !staged.ok
         }
-        return if (text.length > limit) Diff(text.take(limit), true) else Diff(text, false)
+        return if (text.length > limit) Diff(text.take(limit), true, failed) else Diff(text, false, failed)
     }
 
     /**
@@ -750,13 +788,15 @@ object Git {
         // 公共目录只认 gitdir 自身或其后代（OCR #825）：旧谓词接受任意祖先，
         // 仓库给的 commondir=../../../.. 会解析到 /sdcard/Download 之类的
         // 公共位置，256 个分片目录与 info/exclude 全建到任何 .git 之外。
-        // linked worktree 的合法 commondir 是主仓库 .git（gitdir 的兄弟），
-        // 以 .git 结尾且与 gitdir 同属一个父树才放行。
+        // linked worktree 的合法 commondir 是主仓库 .git，它恰好是 gitdir 的上两级
+        // （gitdir = <main>/.git/worktrees/<name>，<main>/.git 即 commondir）。
+        // 原来比较「父树的父级」永远对不上，会把修复写进 worktree 私有 gitdir
+        // （那里没有对象库），静默回退 #520（OCR medium）。
         val acceptable =
             target == base ||
                 target.path.startsWith(base.path + File.separator) ||
                 (target.name == ".git" &&
-                    target.parentFile?.parentFile == base.parentFile?.parentFile)
+                    target == base.parentFile?.parentFile)
         return if (acceptable) target else gitDir
     }
 
@@ -779,13 +819,21 @@ object Git {
                 // 只认工作区树内的目标（OCR #825）：path.contains("/.git/")
                 // 会放行 /sdcard/Download/evil/.git/x 这类任意位置。
                 // worktree 的 gitdir 在主仓库 .git/worktrees/<name> 下，
-                // 允许相邻 .git 目录（同一父树）覆盖该布局。
+                // 允许主仓库与工作区互为兄弟（同一父树）覆盖该布局。
                 val inside =
                     target == base ||
                         target.path.startsWith(base.path + File.separator) ||
+                        // 嵌套在主仓库里的 worktree/子模块
                         ((target.name == ".git" || target.parentFile?.name == ".git" ||
                             target.parentFile?.parentFile?.name == ".git") &&
-                            target.parentFile?.parentFile?.parentFile == base.parentFile)
+                            target.parentFile?.parentFile?.parentFile == base.parentFile) ||
+                        // linked worktree：gitdir 形如 <main>/.git/worktrees/<name>。
+                        // 原来比较的是 worktrees 目录的父级与 base 的父级，永远对不上，
+                        // 主仓库与工作区为兄弟目录时修复路径不可达（OCR medium）。
+                        // 这里改为比较主仓库目录与工作区目录（二者同父）。
+                        (target.parentFile?.name == "worktrees" &&
+                            target.parentFile?.parentFile?.name == ".git" &&
+                            target.parentFile?.parentFile?.parentFile?.parentFile == base.parentFile)
                 if (!inside) return null
                 return target
             }
@@ -865,9 +913,14 @@ object Git {
         to: String,
         limit: Int = 160_000,
     ): Diff {
+        // from/to 直接拼进同一个 argv 元素。以 `-` 开头会被 git 当成选项
+        // （例如 `--output=/sdcard/x..HEAD` 可让 git 以伪造 root 写任意文件），
+        // 与其他 rev/分支参数一样必须先过 isSafeRef（OCR high）。
+        if (!isSafeRef(from) || !isSafeRef(to)) return Diff("", false, true)
         val result = run(env, root, listOf("diff", "$from..$to"), timeoutMs = 120_000L)
-        val text = result.output
-        return if (text.length > limit) Diff(text.take(limit), true) else Diff(text, false)
+        // 失败输出是 fatal 文本，不能当 diff 内容（OCR high）。
+        val text = result.data()
+        return if (text.length > limit) Diff(text.take(limit), true) else Diff(text, false, !result.ok)
     }
 
     /** 状态目录是否被忽略，用于提示用户把元数据目录排除在版本控制外。 */

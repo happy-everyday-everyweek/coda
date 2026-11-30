@@ -195,8 +195,10 @@ object OAuthActions {
         if (caps.checkin) byId["checkin"]?.let { out += it }
         if (caps.growth) {
             // growth 在 capabilities 里表示"有 /growth 或 /claim"，这里要按具体路由再分。
-            byId["growth"]?.takeIf { caps.growthRoutes.contains("growth") }?.let { out += it }
-            byId["claim"]?.takeIf { caps.growthRoutes.contains("claim") }?.let { out += it }
+            // 统一按 caps.routes 的斜杠路由判，不再用 growthRoutes 里的裸 id，
+            // 避免同一函数里两套键约定并存（OCR medium）。
+            byId["growth"]?.takeIf { caps.routes.contains("/growth") }?.let { out += it }
+            byId["claim"]?.takeIf { caps.routes.contains("/claim") }?.let { out += it }
         }
         if (caps.claimPro) byId["claim-pro"]?.let { out += it }
         if (caps.trial) byId["trial"]?.let { out += it }
@@ -223,7 +225,8 @@ object OAuthActions {
     /**
      * 执行一个动作。
      *
-     * 插件的返回格式各家不一，这里只取"有没有 error 字段"作为成败，并尽量把插件的话带出来；
+     * 插件的返回格式各家不一，这里先看信封顶层与展开后的 payload 有没有 error，
+     * 再把 success/ok 明确为 false 的响应也算失败，并尽量把插件的话带出来；
      * 具体业务语义（今天已签、额度耗尽之类）由调用方按需再解释。
      */
     fun run(
@@ -247,21 +250,49 @@ object OAuthActions {
         // 那段永远进不去、也测不到。将来真需要只读查询时再连同注册项一起加回来。
         val raw =
             ProxyHost.managementJson(ctx, path, "POST", body.toString())
-                ?: return OAuthAccounts.Outcome(false, "无法连接网关")
+                ?: return OAuthAccounts.Outcome(
+                    false,
+                    // managementJson 对非 2xx 与网络失败都返回 null，具体原因记在
+                    // ProxyHost.lastError（含 HTTP 码与响应片段）。硬编码「无法连接网关」
+                    // 会把 404 / 401 / 502 都说成连不上，用户无从下手。
+                    ProxyHost.lastError?.takeIf { it.isNotBlank() } ?: "无法连接网关",
+                )
 
         val payload = raw.optJSONObject("data") ?: raw
-        // org.json 里显式 null 的字段，optString 返回的是字面量 "null" 而不是空串。
-        // 不先判 isNull 的话，{"error": null} 会被当成一次失败，文案还写着 "null"。
-        if (!payload.isNull("error")) {
-            payload.optString("error").takeIf { it.isNotEmpty() }?.let {
-                return OAuthAccounts.Outcome(false, describe(it))
-            }
+        // 成败先看信封顶层，再看展开后的 payload：响应带 data 包装时
+        // （{"error": "...", "data": {...}}）payload 会变成 data，
+        // 只查它会把顶层错误丢掉（OCR medium）。
+        (envelopeError(raw) ?: envelopeError(payload))?.let {
+            return OAuthAccounts.Outcome(false, describe(it))
         }
         // results / summary 是批量签到那套结构，单账号也走这里，统一交给签到的解析器。
         if (action.id == "checkin") return OAuthAccounts.checkinOutcome(raw)
+        // 有的插件不填 error，只用 success:false / ok:false 表达失败（OCR medium）：
+        // 不认这两个字段就会把失败报成「<动作>完成」。签到交给上面的解析器，不受影响。
+        if (explicitlyFailed(raw) || explicitlyFailed(payload)) {
+            val why = if (payload.isNull("message")) "" else payload.optString("message")
+            return OAuthAccounts.Outcome(false, why.ifEmpty { "${action.title}失败" })
+        }
         val message = if (payload.isNull("message")) "" else payload.optString("message")
         return OAuthAccounts.Outcome(true, message.ifEmpty { "${action.title}完成" })
     }
+
+    /** 取 [json] 顶层的 `error` 文案；没有该字段或显式 null 都返回 null。 */
+    private fun envelopeError(json: JSONObject): String? {
+        // org.json 里显式 null 的字段，optString 返回的是字面量 "null" 而不是空串。
+        // 不先判 isNull 的话，{"error": null} 会被当成一次失败，文案还写着 "null"。
+        if (json.isNull("error")) return null
+        return json.optString("error").takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * 插件是否用 `success:false` / `ok:false` 明确表达了失败。
+     *
+     * 两个字段都可能是布尔或字符串，[JSONObject.optBoolean] 两者都能解析；
+     * 字段缺失或为显式 null 时取默认 true，不会被误判成失败。
+     */
+    private fun explicitlyFailed(json: JSONObject): Boolean =
+        !json.optBoolean("success", true) || !json.optBoolean("ok", true)
 
     /**
      * 把插件返回的英文说明压成中文；认不出的原样带出，至少不丢信息。
@@ -273,13 +304,21 @@ object OAuthActions {
     internal fun describe(raw: String): String {
         val text = raw.lowercase()
         return when {
-            text.contains("no matching account") -> "没有找到该账号，可能已失效"
-            text.contains("not found") -> "该动作在当前插件版本里不可用"
+            // 凭据类判断要放在泛化的 not found 之前：`token not found`、
+            // `credential not found` 是凭据失效，不是「插件没这条路由」，
+            // 先匹配才不会把用户引到错误的补救方向（OCR medium）。
             text.contains("unauthorized") ||
                 text.contains("invalid token") ||
                 text.contains("token expired") ||
                 text.contains("invalid credential") ||
-                text.contains("invalid_grant") -> "凭据已失效，需要重新授权"
+                text.contains("invalid_grant") ||
+                text.contains("token not found") ||
+                text.contains("credential not found") -> "凭据已失效，需要重新授权"
+            // 账号不存在与「插件没实现」是两类问题，同样要在泛化分支之前。
+            text.contains("no matching account") || text.contains("account not found") ->
+                "没有找到该账号，可能已失效"
+            // 剩下的 not found 才按路由/端点不存在解释。
+            text.contains("not found") -> "该动作在当前插件版本里不可用"
             // 参数类错误单独说明，不要混进「重新授权」那条。
             text.contains("invalid parameter") || text.contains("invalid request") ->
                 "请求参数不被接受：$raw"

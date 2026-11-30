@@ -53,19 +53,42 @@ object Workspaces {
         private set
 
     /**
+     * 上次成功解析出的非回落根目录（性能）。
+     *
+     * root() 在主线程热路径上被反复调用（ZController.workspacePath、MainActivity 文件入口、
+     * AgentPrompt.workspaceFile），每次都重走 SettingsStore + 多轮 exists/mkdirs/canonicalPath，
+     * 既慢又把所有调用方串在同一把锁后。命中时只做一次无副作用的 isDirectory + canWrite 复核，
+     * 目录被删或存储被拔掉就重新完整解析。回落到私有目录、选定目录暂不可用、迁移失败这三种
+     * 结果都不缓存，必须每次重新探测，恢复后才能自动纠正。[select] 切换工作区时整体失效。
+     * 只在 [rootOrNull] 的 monitor 内读写。
+     */
+    private var cachedRoot: File? = null
+
+    /**
      * 解析根目录；三处候选都不可写时返回 null 并记下 [storageError]。
      *
      * OCR #819：主线程（onCreate）与后台（WorkspaceTabs.save、ZController）会并发进来，
      * 迁移段必须互斥，否则两个线程同时对同一棵树 rename/copy，产出交错的半份拷贝。
      */
-    fun rootOrNull(ctx: Context): File? = synchronized(this) { resolveRootLocked(ctx) }
+    fun rootOrNull(ctx: Context): File? =
+        synchronized(this) {
+            val cached = cachedRoot
+            // 命中也要复核：目录可能已被删除、存储已卸载或变成只读。用 existsUsable
+            // （无 mkdirs 副作用）而不是 usable，避免把被删除的 brand 空建出来。
+            if (cached != null && WorkspaceRoots.existsUsable(cached)) cached else resolveRootLocked(ctx)
+        }
 
     private fun resolveRootLocked(ctx: Context): File? {
+        // 走到完整解析说明缓存缺失或复核失败，先清掉，避免不缓存的分支把过期值留下。
+        cachedRoot = null
         val chosen = SettingsStore.get(ctx).workspaceRoot
         if (chosen.isNotEmpty() && usable(File(chosen))) {
             fallbackReason = null
+            // 选定目录直接可用时不会进入 brandDir()，必须在这里清掉上一轮的迁移警告，
+            // 否则切换工作区后界面仍展示过期的「旧工作区未能迁移」。
+            migrationWarning = null
             storageError = null
-            return File(chosen)
+            return File(chosen).also { cachedRoot = it }
         }
         val brand = brandDir()
         if (brand != null) {
@@ -73,6 +96,10 @@ object Workspaces {
             if (usable(dir)) {
                 fallbackReason = null
                 storageError = null
+                // 只有没有选定目录、且本轮没有迁移失败时才缓存品牌目录：
+                // 选定目录若暂时不可用（如 SD 卡被拔），或迁移失败要保留重试机会，
+                // 都必须每次重新探测，条件恢复后才能自动纠正。
+                if (chosen.isEmpty() && migrationWarning == null) cachedRoot = dir
                 return dir
             }
         }
@@ -103,19 +130,27 @@ object Workspaces {
         ctx: Context,
         path: String,
     ) {
-        SettingsStore.get(ctx).workspaceRoot = File(path).absolutePath
+        // 与解析共用同一把锁：先落设置再清缓存，避免并发解析用旧设置把旧目录
+        // 重新写回缓存（反过来的顺序会留下过期缓存）。
+        synchronized(this) {
+            SettingsStore.get(ctx).workspaceRoot = File(path).absolutePath
+            cachedRoot = null
+        }
     }
 
     fun stateDir(root: File): File = File(root, STATE_DIR)
 
     fun stateFile(root: File): File = File(stateDir(root), STATE_FILE)
 
-    /** 确保元数据目录存在；创建失败立即报错，不把失败拖到写文件时才暴露。 */
+    /** 确保元数据目录存在且可写；失败立即报错，不把失败拖到写文件时才暴露。 */
     fun ensureState(root: File): File {
         val dir = stateDir(root)
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
             error("无法创建工作区状态目录：$dir")
         }
+        // isDirectory 为真不代表能写：只读挂载的 .coda 会一路通过，直到首次写元数据
+        // 才在调用点抛 IOException。这里把「可写」一并校验，与 usable/ensureUsable 对齐。
+        if (!dir.canWrite()) error("工作区状态目录不可写：$dir")
         return dir
     }
 
@@ -145,7 +180,11 @@ object Workspaces {
         // 移走）时不能继续展示上一轮的迁移失败警告。调用方持有 this 锁。
         migrationWarning = null
         for ((brand, legacy) in brandCandidates()) {
-            val step = WorkspaceRoots.migrationStep(brandExists = brand.exists(), legacyExists = legacy.exists())
+            // 只探测一次 exists()：迁移判定与下面的分支必须用同一个快照。若第二次探测
+            // 在介质短暂不可用（卸载、权限抖动）时返回 false，会走 ensureUsable(brand)
+            // 建出空目录，下次解析看到 brand 存在就再也不会迁移，旧数据被永久孤立。
+            val legacyExists = legacy.exists()
+            val step = WorkspaceRoots.migrationStep(brandExists = brand.exists(), legacyExists = legacyExists)
             if (step == WorkspaceRoots.Migration.MOVE) {
                 // 迁移失败不能静默（#93）：老工作区的标签与文件会留在原地不再被读取，
                 // 用户看到的是「文件全没了」。rename 失败先试拷贝，仍失败就留下可读警告。
@@ -156,13 +195,27 @@ object Workspaces {
                     migrationWarning = null
                 }
                 if (!renamed) {
-                    val copied = runCatching { legacy.copyRecursively(brand, overwrite = false) }.getOrDefault(false)
+                    // 拷贝前再确认目标仍不存在（TOCTOU）：从 migrationStep 判定到这里，
+                    // 别的进程或用户可能已在文件管理器里建出 brand。此时不能往里拷，
+                    // 失败后更不能删它——那不是本次迁移创建的数据。
+                    val targetAppeared = brand.exists()
+                    val copyResult =
+                        if (targetAppeared) {
+                            null
+                        } else {
+                            runCatching { legacy.copyRecursively(brand, overwrite = false) }
+                        }
+                    val copied = copyResult?.getOrDefault(false) == true
                     if (copied) migrationWarning = null
                     if (!copied) {
                         // 半份拷贝必须清掉（#765）：留着它，下次 `!brand.exists()` 为假
                         // 就再也不会重试迁移，工作区静默指向不完整的副本。
-                        // 这里 brand 在迁移前确认过不存在，删它不会碰到用户已有数据。
-                        WorkspaceRoots.discardPartial(brand)
+                        // 但只有确认 brand 由本次拷贝创建、且失败不是「目标已有文件」时才删：
+                        // overwrite=false 下目标出现文件会以 FileAlreadyExistsException 失败，
+                        // 那种情况说明有并发写入，删了会丢别人的数据。
+                        val destConflict =
+                            targetAppeared || copyResult?.exceptionOrNull() is FileAlreadyExistsException
+                        if (!destConflict) WorkspaceRoots.discardPartial(brand)
                         migrationWarning =
                             "旧工作区未能迁移：${legacy.absolutePath} → ${brand.absolutePath}。" +
                             "旧文件仍在原位置，可在文件页手动移动。"
@@ -177,7 +230,7 @@ object Workspaces {
             // 空 brand，让下次 root() 认为「已迁移」而把完整的旧数据永久孤立。
             // 但没有旧目录时（全新安装的常态）必须照常创建，否则品牌目录永远建不出来，
             // 每台设备都静默落到应用私有目录——那里的内容会随卸载一起清空。
-            if (legacy.exists()) {
+            if (legacyExists) {
                 if (WorkspaceRoots.existsUsable(brand)) return brand
             } else if (WorkspaceRoots.ensureUsable(brand)) {
                 return brand

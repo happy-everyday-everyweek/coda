@@ -43,7 +43,9 @@ object SearchLogic {
     ): Boolean {
         val q = query.trim()
         if (q.isEmpty()) return true
-        hit.matched?.let { return it.contains(q, ignoreCase = true) }
+        // provider 已按全文命中：matched 非空即保留，不再做二次子串过滤，
+        // 避免 provider 的归一化/分词命中被误删（与 #659 的初衷一致）。
+        if (hit.matched != null) return true
         return hit.title.contains(q, ignoreCase = true) || hit.subtitle.contains(q, ignoreCase = true)
     }
 

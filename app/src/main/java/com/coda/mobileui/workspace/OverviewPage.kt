@@ -3,6 +3,8 @@ package com.coda.mobileui.workspace
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import com.coda.mobileui.R
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZParse
@@ -39,8 +41,19 @@ class OverviewPage(
     private var snapshot: Snapshot? = null
     private var loading = false
 
+    /** loading 期间到来的刷新请求不静默丢弃：记一笔，在途请求结束后补跑一次（见 refresh）。 */
+    private var refreshPending = false
+
     /** 加载失败的原因；非空时页面显示错误而不是永远「读取中」（#547）。 */
     private var loadError: String? = null
+
+    /**
+     * 页面是否已关闭（容器调过 [onClosed]）。
+     *
+     * 切根时容器会在 Activity 存活时逐页调 onClosed 并拆掉视图，但已提交的后台任务
+     * 仍会回到本页回调；不设这道闸，关闭后的回调会重建游离视图并补跑整条刷新链。
+     */
+    private var closed = false
 
     /** 提交时间格式化器复用：只在主线程使用，不必每次重建 30 个实例。 */
     private val commitTime = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
@@ -66,6 +79,16 @@ class OverviewPage(
     override fun onShown() {
         controller.addListener(stateListener)
         refresh()
+        // 兜底：WorkspaceActivity.onDestroy 不会调 onClosed()，而 ZController 是应用级
+        // 单例，不注销会让本页与 Activity 在退出后仍被控制器持有（泄漏 + 离屏重渲染）。
+        host.lifecycle.addObserver(
+            object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    controller.removeListener(stateListener)
+                    owner.lifecycle.removeObserver(this)
+                }
+            },
+        )
     }
 
     override fun onHidden() {
@@ -73,6 +96,8 @@ class OverviewPage(
     }
 
     override fun onClosed() {
+        // 置闸：本页不再接收任何后台回调（见 refresh 的 then/onError 守卫）。
+        closed = true
         controller.removeListener(stateListener)
     }
 
@@ -92,7 +117,12 @@ class OverviewPage(
     }
 
     private fun refresh() {
-        if (loading) return
+        if (loading) {
+            // 记录一次挂起刷新：在途请求结束（含结果被丢弃的守卫分支）后再补跑一遍，
+            // 避免这次请求静默丢失、页面停在旧数据上。
+            refreshPending = true
+            return
+        }
         loading = true
         loadError = null
         render()
@@ -100,7 +130,10 @@ class OverviewPage(
             if (!ready) {
                 loading = false
                 loadError = "Linux 环境未就绪，无法读取仓库信息"
+                // 同 Git 失败路径：出错时不再保留上一个仓库的旧提交列表。
+                snapshot = null
                 render()
+                runPendingRefresh()
                 return@ensureEnv
             }
             // 在主线程先钉住本次要读的目录：任务执行期间用户可能切换根目录，
@@ -115,26 +148,50 @@ class OverviewPage(
                         Snapshot(true, Git.branch(env, root), Git.summarize(env, root), Git.graph(env, root, 30))
                     }
                 },
-                then = { result ->
+                then = then@{ result ->
+                    // 页面已关闭（切根时容器已调 onClosed）：结果属于已拆掉的页，
+                    // 不再重建视图、也不补跑刷新，避免在游离容器上做无用功。
+                    if (closed) return@then
                     // 目录已被切换：这次结果属于另一个仓库，丢弃而不是渲染到当前页。
                     if (root == host.root) {
                         loading = false
                         loadError = null
                         snapshot = result
                         render()
+                        runPendingRefresh()
                     } else {
                         loading = false
+                        runPendingRefresh()
                     }
                 },
                 // 不传 onError 的话，任何 Git 异常都会让 loading 永远为 true，
                 // refresh 的守卫把刷新能力锁死，页面永久停在「读取中」（#547）。
-                onError = {
-                    loading = false
-                    loadError = "读取仓库信息失败，可从右上角菜单重试"
-                    render()
+                onError = onError@{
+                    // 页面已关闭：过期回调不再弹错误、也不补跑刷新。
+                    if (closed) return@onError
+                    // 目录已被切换：过期仓库的报错不能盖到当前页（与 then 同样的守卫）。
+                    if (root == host.root) {
+                        loading = false
+                        loadError = "读取仓库信息失败，可从右上角菜单重试"
+                        // 失败时清掉旧快照：否则错误卡片旁边仍渲染上一个仓库
+                        // 的提交列表，报错与陈旧数据同屏互相矛盾。
+                        snapshot = null
+                        render()
+                        runPendingRefresh()
+                    } else {
+                        loading = false
+                        runPendingRefresh()
+                    }
                 },
             )
         }
+    }
+
+    /** 在途请求收尾后补跑挂起的刷新；此刻 loading 已为 false，不会形成排队链。 */
+    private fun runPendingRefresh() {
+        if (!refreshPending) return
+        refreshPending = false
+        refresh()
     }
 
     private fun render() {
@@ -194,7 +251,9 @@ class OverviewPage(
 
     /** 只重建任务区块；其余部分与 controller 状态无关，保持原样以免滚动位置被重置。 */
     private fun renderTasksOnly(todos: List<ZParse.ZTodo>) {
-        lastTodos = todos
+        // 存内容快照而不是同一个可变 list 的引用（OCR high）：controller 原地增删时
+        // 下面的 == 会因同一实例直接判定相等，任务区块永远不再刷新。
+        lastTodos = todos.toList()
         val box = taskBox ?: return
         box.removeAllViews()
         if (todos.isEmpty()) {
@@ -250,21 +309,31 @@ class OverviewPage(
         val env = host.env
         val root = host.root
         host.background(
-            work = { Git.show(env, root, commit.hash).output },
-            then = { text ->
+            work = { Git.show(env, root, commit.hash) },
+            then = then@{ result ->
                 // 目录已切换：不要把另一个仓库的提交详情弹到当前页。
-                if (root == host.root) {
-                    val sheet = sheet().title(commit.hash.take(8)).subtitle(commit.subject)
-                    sheet.content { col ->
-                        col.addView(monoLabel(text.ifEmpty { "没有内容" }, 12f, onSurfaceVariant))
-                    }
-                    sheet.show()
+                if (root != host.root) return@then
+                // Git.run 把 stderr 并进 stdout，非 0 退出时输出是 `fatal: ...`，
+                // 不能当提交内容渲染；未成功就报错，与 diffUncommitted 的 data() 口径一致。
+                if (!result.ok) {
+                    android.widget.Toast
+                        .makeText(host, "读取提交详情失败", android.widget.Toast.LENGTH_SHORT)
+                        .show()
+                    return@then
                 }
+                val sheet = sheet().title(commit.hash.take(8)).subtitle(commit.subject)
+                sheet.content { col ->
+                    col.addView(monoLabel(result.output.ifEmpty { "没有内容" }, 12f, onSurfaceVariant))
+                }
+                sheet.show()
             },
             onError = {
-                android.widget.Toast
-                    .makeText(host, "读取提交详情失败", android.widget.Toast.LENGTH_SHORT)
-                    .show()
+                // 与 then 同样的守卫：目录已切换时，过期仓库的失败不该在当前页弹提示。
+                if (root == host.root) {
+                    android.widget.Toast
+                        .makeText(host, "读取提交详情失败", android.widget.Toast.LENGTH_SHORT)
+                        .show()
+                }
             },
         )
     }

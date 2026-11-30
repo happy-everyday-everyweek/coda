@@ -41,7 +41,7 @@
   <button id="btnSend">发送</button>
 </footer>
 <script type="module">
-import { snapshotSig, planRender, createPoller, createSender, dotOn, nextDelay } from './client.mjs';
+import { snapshotSig, planRender, createPoller, createSender, createStopper, dotOn, nextDelay } from './client.mjs';
 const $ = (id) => document.getElementById(id);
 const list = $('list'), input = $('input');
 // 逻辑都在 client.mjs（有 node --test 覆盖），这里只做 DOM 搬运。
@@ -81,10 +81,14 @@ function render(state) {
     for (const m of msgs) list.appendChild(nodeFor(m));
   } else {
     // 增量：只追加新节点、只改变化节点的文本，选中文字与滚动位置得以保留。
+    // 改文本按下标定位节点，不能按 data-id 查：缺 id 时 data-id 全是空串，
+    // 查询只会命中第一个空 id 节点，把更新写错气泡。
     const empty = list.querySelector('.empty');
     if (empty) empty.remove();
+    const nodes = Array.from(list.querySelectorAll('.msg'));
     for (const m of plan.update) {
-      const el = list.querySelector('[data-id="' + CSS.escape(String(m.id ?? '')) + '"]');
+      const i = msgs.indexOf(m);
+      const el = i >= 0 ? nodes[i] : null;
       if (el) el.textContent = m.text || '';
     }
     for (const m of plan.append) list.appendChild(nodeFor(m));
@@ -98,21 +102,29 @@ function onPollError() {
   $('state').textContent = '连接断开，重试中…';
 }
 
-// 单飞 + 序号：send()/stop() 的立即刷新与定时链不会并发，迟到响应不覆盖新状态。
+// 单飞：send()/stop() 的立即刷新与定时链不会并发，在途期间的重复调用被丢弃。
+// 三个请求都带超时：半开连接会把单飞的 inFlight 永久卡死（UI 假死绿灯、按钮失灵）。
+// 时长取 35s：/api/send 与 /api/stop 服务端兜底超时是 30s（WebUiHost 的
+// DEFERRED_RESPONSE_TIMEOUT_SECONDS），客户端必须比它晚，否则会掐断仍在合理处理中的请求。
+const REQ_TIMEOUT_MS = 35000;
 const poller = createPoller({
-  fetchState: () => fetch('/api/state', { cache: 'no-store' }),
+  fetchState: () => fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(REQ_TIMEOUT_MS) }),
   render,
   onError: onPollError,
 });
 const poll = () => poller.poll();
+
+// 用户可见提示统一走这个入口：与 createSender 的 alert 注入保持一致，便于替换与测试。
+const notify = (m) => window.alert(m);
 
 const sender = createSender({
   post: (text) => fetch('/api/send', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
+    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   }),
-  alert: (m) => window.alert(m),
+  alert: notify,
   clearInput: () => { input.value = ''; },
   refresh: () => { lastSig = ''; poll(); },
   // 在途时禁用按钮：连按 Enter 不再产生第二个必被服务端拒绝的请求。
@@ -120,23 +132,22 @@ const sender = createSender({
   isRunning: () => running,
 });
 
+// 停止流程的编排在 client.mjs（可测）；这里只注入 DOM 侧依赖：请求、提示、
+// 断线态与结束后的刷新。按钮禁用是纯 DOM 行为，留在本层。
+const stopper = createStopper({
+  request: () => fetch('/api/stop', { method: 'POST', signal: AbortSignal.timeout(REQ_TIMEOUT_MS) }),
+  notify,
+  onNetworkError: onPollError,
+  refresh: poll,
+});
+
 async function stop() {
   $('btnStop').disabled = true;
   try {
-    const r = await fetch('/api/stop', { method: 'POST' });
-    const j = await r.json().catch(() => ({}));
-    // 停止失败必须让人看见：按钮恢复原样时，用户会以为 agent 已经停了。
-    // 401/403/503 服务端都带 error 字段（见 WebUiHost 的鉴权与停止分支）。
-    if (!r.ok || j.error) {
-      window.alert(j.error || '停止失败（HTTP ' + r.status + '）');
-    }
-  } catch (e) {
-    onPollError();
-    window.alert('停止失败：' + (e && e.message ? e.message : '网络错误'));
+    await stopper.stop();
   } finally {
     $('btnStop').disabled = false;
   }
-  poll();
 }
 
 $('btnSend').onclick = () => sender.send(input.value);
@@ -160,6 +171,9 @@ function schedule() {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { schedule(); poll(); }
 });
+// 启动即拉一次状态：只挂定时器的话首拍要等 nextDelay（空闲 3s），
+// 期间头部一直「连接中…」、线程列表空白，服务端明明已有消息。
+poll();
 schedule();
 </script>
 </body>

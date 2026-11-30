@@ -55,15 +55,15 @@ class PetStageView(
         val store = SettingsStore.get(ctx)
         // 先按页面判断该不该出现：总开关、该页场景开关、以及"只显示气泡"三者都得成立
         if (!store.petSettingsVisible(pageKey) || store.petBubbleOnly) {
+            // GONE 本身已让本视图不占高度，再改 layoutParams 会在下次可见时留下高度 0 的残留
             visibility = View.GONE
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0)
             return
         }
         visibility = View.VISIBLE
         pet.skin = PetSkins.resolve(ctx, store.petSkinId)
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 
-        hint.text = hintFor(store.petSkinId)
+        hint.text = hintFor()
         // 设置页里它只是趴在旁边看着，不占用运行状态
         pet.setMood(PetMood.IDLE, animate = false)
         pet.setOnClickListener {
@@ -72,7 +72,7 @@ class PetStageView(
         }
     }
 
-    private fun hintFor(skinId: String): String = "点一下，它会动一动"
+    private fun hintFor(): String = "点一下，它会动一动"
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()

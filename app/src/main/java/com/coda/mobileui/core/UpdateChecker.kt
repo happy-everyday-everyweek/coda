@@ -123,8 +123,13 @@ internal object UpdateChecker {
         val net = ctx?.let { MirrorScoreboard.currentNet(it) } ?: MirrorScoreboard.Net.OTHER
 
         // 两个渠道都取。任一拿不到都不影响另一个——单渠道坏掉时仍能更新。
-        // 取消是正常退出（OCR r9 medium）：归一成失败结果，不让异常炸掉调用方 Bg 块。
         onLog("查询版本清单（dev 与 release 两个渠道）")
+        // 取消是正常退出（OCR r9 medium）：归一成失败结果，不让异常炸掉调用方 Bg 块。
+        // OCR r1 medium：吞掉 CancellationException 后只靠事后观察 Cancel 标志位，
+        // 无法区分「用户取消」和「网络失败」——标志位之外的取消（协程域取消、
+        // 别处重抛、标志位复位竞态）会被误报成网络受限。捕获点直接记下取消事实，
+        // 结论层据此归一成取消结果，不再依赖标志位还原这次失败的原因。
+        var cancelledByException = false
         fun fetchCancellable(
             url: String,
             channel: String,
@@ -132,13 +137,19 @@ internal object UpdateChecker {
             try {
                 httpGet(ctx, url, headers, net, onLog, cancel)?.let { parseManifest(it, channel) }
             } catch (e: java.util.concurrent.CancellationException) {
+                onLog("清单获取被取消（$url）")
+                cancelledByException = true
                 null
             }
         val dev = fetchCancellable(DEV_MANIFEST_URL, "dev")
         onLog(if (dev != null) "dev 清单：${dev.versionCode}" else "dev 清单不可用")
         val rel = fetchCancellable(RELEASE_MANIFEST_URL, "release")
         onLog(if (rel != null) "release 清单：${rel.versionCode}" else "release 清单不可用")
-        if (cancel?.isCancelled == true) {
+        // OCR r1 medium：取消归一要对称——Exception 型取消不能只在「两条渠道都失败」
+        // 时才被看见。任一渠道被取消、另一条成功时，同样归一成取消结果；
+        // 否则用户/协程域取消的检查会继续产出成功结论，弹出「有更新」提示，
+        // 与上方 Cancel 标志位分支（同样可能只取消了一条渠道）的行为保持一致。
+        if (cancel?.isCancelled == true || cancelledByException) {
             return Result(false, error = "检查已取消")
         }
         val candidates = listOfNotNull(dev, rel)
@@ -158,7 +169,7 @@ internal object UpdateChecker {
         AppLog.i(
             TAG,
             "清单汇总：dev=${dev?.versionCode ?: "-"} release=${rel?.versionCode ?: "-"} " +
-                "取=$best.versionCode(${best.versionName}) 本地=$currentVersionCode" +
+                "取=${best.versionCode}(${best.versionName}) 本地=$currentVersionCode" +
                 " => ${if (hasUpdate) "有更新" else "已最新"}",
         )
         return best.copy(ok = true, hasUpdate = hasUpdate)
@@ -179,8 +190,16 @@ internal object UpdateChecker {
         expectedChannel: String,
     ): Result? {
         val versionCode = json.optInt("versionCode", 0)
-        val apkUrl = json.optString("apkUrl")
+        val apkUrl = json.optString("apkUrl").trim()
         if (versionCode <= 0 || apkUrl.isEmpty()) return null
+        // 防御纵深（OCR r1 medium）：apkUrl 才是真正被下载/安装的地址，信任面不能只
+        // 覆盖清单 URL——清单一旦被误发或篡改，非官方域的 apkUrl 会直通下载路径。
+        // CI 写入的形态固定是官方 Release 下载地址，这里要求 apkUrl 与清单同一
+        // 可信域（https + 官方域名），非 GitHub 域（如钓鱼 host）一律丢弃。
+        if (!UpdateTrust.trustedManifestUrl(apkUrl)) {
+            AppLog.w(TAG, "清单 apkUrl 不在官方可信域，丢弃该清单：$apkUrl")
+            return null
+        }
 
         val declared = json.optString("channel")
         if (declared.isNotEmpty() && declared != expectedChannel) return null
@@ -189,9 +208,19 @@ internal object UpdateChecker {
 
         // 字段格式校验：畸形 size/sha256 会一路带进下载与安装校验，
         // 表现为「永远校验不过」或进度/空间判断异常，必须在解析层拦下。
-        val size = json.optLong("size", 0)
-        if (size < 0) {
-            AppLog.w(TAG, "清单 size 为负（$size），丢弃该清单")
+        // optLong 会把非法值悄悄归一成 0，而 0 在下游等于「不校验长度」，
+        // 正是这段校验要拦的失败形态；所以键存在就必须是可解析的非负数，
+        // 否则整份清单丢弃。
+        val sizeRaw = json.opt("size")
+        val size: Long? =
+            when {
+                sizeRaw == null -> 0L // 键缺席：API 兜底清单没有 size，按未知处理
+                sizeRaw is Number -> sizeRaw.toLong()
+                sizeRaw is String -> sizeRaw.trim().toLongOrNull()
+                else -> null // 显式 null / 嵌套对象等非法形态
+            }
+        if (size == null || size < 0) {
+            AppLog.w(TAG, "清单 size 非法（$sizeRaw），丢弃该清单")
             return null
         }
         val rawSha = json.optString("sha256").trim().lowercase()

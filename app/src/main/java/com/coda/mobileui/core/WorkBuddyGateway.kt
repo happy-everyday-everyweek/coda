@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import androidx.annotation.WorkerThread
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -37,8 +38,19 @@ object WorkBuddyGateway {
     /** 网关日志上限：超限后不再追加，避免长期运行把磁盘写满。 */
     private const val MAX_LOG_BYTES = 2L * 1024 * 1024
 
-    /** 网关对下游的密钥；只在本机回环使用。 */
-    private const val API_KEY = "coda-workbuddy-key"
+    /** 网关密钥的持久化偏好与键名；口径与 ProxyHost 的 KEY_PREFS 一致（同一个 prefs 文件）。 */
+    private const val KEY_PREFS = "proxy_keys"
+    private const val KEY_GATEWAY = "workbuddy"
+
+    /**
+     * 网关对下游的密钥；只在本机回环使用。
+     *
+     * 按安装随机生成并落在 App 私有偏好里（OCR r1 #3）：写死常量会随 APK 分发到每一台
+     * 设备，而 Android 上所有 App 共享回环接口——任何拿到这个字符串的 App 都能直接驱动
+     * 网关（账号池、积分）。与 ProxyHost.initKeys 同一套做法。
+     */
+    @Volatile
+    private var apiKeyValue: String = ""
 
     // ---- 资产来源 ----
     //
@@ -55,6 +67,11 @@ object WorkBuddyGateway {
     private const val SHA256 = "ce2be67c02a228469820241d0fc7e0a7c8af13aceba2c815da3bbe8873ff7c19"
     private const val SIZE = 8_388_760L
 
+    // @Volatile 必须有（OCR r1 #8）：isRunning / awaitReady 在锁外读它，start() 在
+    // 锁外写它，stateLock 对这些访问不提供 happens-before；不加的话启动线程写完
+    // process 后，其他线程可能一直读到 null（isRunning 恒 false、第二个 start
+    // 只被 booting 挡住），也可能读到 stop() 清空前的旧值。
+    @Volatile
     private var process: Process? = null
 
     @Volatile
@@ -75,8 +92,22 @@ object WorkBuddyGateway {
     var lastError: String? = null
         private set
 
+    /**
+     * 就绪标志：只在 awaitReady 探针通过后置位，stop()/start 清理路径一律清除。
+     *
+     * isRunning 的调用方拿它判断「能不能发请求」，所以它必须是显式的就绪语义，
+     * 不能用 process?.isAlive 代替（进程拉起到探针通过之间有最长 30 秒的空窗）。
+     */
+    @Volatile
+    private var ready = false
+
     val isRunning: Boolean
-        get() = process?.isAlive == true
+        // OCR r1 #4：拉起进程 ≠ 可服务。就绪前 isRunning 必须为 false，否则
+        // OAuthLogin / MainActivity 会把请求路由到一个还没监听的端口上。
+        // 与 ProxyHost 不同（那边 isRunning 仍指进程存活），这里的调用方都拿它
+        // 当「能不能发请求」用（ensureStoredGateways 只对 isRunning 的网关改写
+        // baseUrl/apiKey，modelsFor 直接拒答），所以口径必须是「进程活着且探针通过」。
+        get() = ready && process?.isAlive == true
 
     // ---------- 路径 ----------
 
@@ -158,6 +189,7 @@ object WorkBuddyGateway {
     private fun ensureConfig(
         ctx: Context,
         port: Int,
+        apiKey: String,
     ): Boolean {
         val file = configFor(ctx)
         // 文件存在但内容损坏时也必须能自愈：只看长度会让坏配置永久卡住启动。
@@ -165,9 +197,11 @@ object WorkBuddyGateway {
             runCatching { if (file.isFile && file.length() > 0L) org.json.JSONObject(file.readText()) else null }
                 .getOrNull()
         if (root == null) {
-            if (!generateDefaultConfig(ctx, port)) return false
+            // 拿生成器返回的内容直接解析（OCR r1 #1）：不再先落盘再回读——
+            // 内容交给下面统一的 tmp + renameTo 原子写入 config.json。
+            val generated = generateDefaultConfig(ctx, port) ?: return false
             root =
-                runCatching { org.json.JSONObject(file.readText()) }.getOrNull()
+                runCatching { org.json.JSONObject(generated) }.getOrNull()
                     ?: run {
                         lastError = "写配置失败：默认配置不可解析"
                         return false
@@ -175,7 +209,7 @@ object WorkBuddyGateway {
         }
         return try {
             root.put("listen", "127.0.0.1:$port")
-            root.put("api_key", API_KEY)
+            root.put("api_key", apiKey)
             root.put("auth_dir", guestPath(ctx, authDirFor(ctx)))
             root.put("state_file", guestPath(ctx, File(guestRoot(ctx), "data/state.json")))
             // state_file 的父目录必须先存在，否则首次运行写状态会失败。
@@ -196,18 +230,21 @@ object WorkBuddyGateway {
     }
 
     /**
-     * 让网关自己生成一份推荐配置。
+     * 让网关自己生成一份推荐配置，返回生成的内容（listen 已换成 bootstrap 端口）。
      *
      * 它的行为是「-config 指向的文件不存在时生成推荐配置并退出/继续」，实测会
      * 先打印 api_key 再尝试监听。这里换一个不会被占用的临时端口，让它把文件写出来
      * 后立刻停掉，避免和真正的启动打架。
+     *
+     * 就绪判据是「能解析成完整 JSON」（OCR r1 #1）：原来只看「文件超过 100 字节」，
+     * 半截刷盘的文件也能通过并被持久化，失败要拖到很久之后才以「config.json
+     * 不可解析」的形式出现。生成的内容也不再用非原子的 copyTo 直接盖 config.json，
+     * 而是交回 [ensureConfig] 走临时文件 + renameTo 原子落盘。
      */
     private fun generateDefaultConfig(
         ctx: Context,
         port: Int,
-    ): Boolean {
-        val file = configFor(ctx)
-        file.parentFile?.mkdirs()
+    ): String? {
         val tmp = File(guestRoot(ctx), "config.bootstrap.json")
         runCatching { if (tmp.exists()) tmp.delete() }
         val env = LinuxEnv(ctx)
@@ -225,39 +262,41 @@ object WorkBuddyGateway {
             // 它生成配置后会立刻尝试监听；给它一点时间拿到文件即可。
             val deadline = System.currentTimeMillis() + 8_000
             while (System.currentTimeMillis() < deadline) {
-                if (tmp.isFile && tmp.length() > 100) break
+                if (parseJsonFile(tmp) != null) break
                 if (!proc.isAlive) break
                 Thread.sleep(200)
             }
             runCatching { terminate(proc) }
-            if (!tmp.isFile || tmp.length() < 100) {
-                lastError = "网关未能生成默认配置"
-                return false
-            }
+            // 读失败/生成中断都表现为「解析不出」：空内容或半截内容一旦被当成配置
+            // 写下去，原始文件就没了，错误只会拖到以后才出现。
+            val generated =
+                parseJsonFile(tmp)
+                    ?: run {
+                        lastError = "网关未能生成可解析的默认配置"
+                        return null
+                    }
             // 保留程序生成的全部推荐值，只把 listen 改成错开真实端口的临时端口。
             // 注意：生成阶段它仍会短暂监听自带默认端口，这一段无法通过配置文件消除。
-            val generated = runCatching { tmp.readText() }.getOrDefault("")
-            // 读失败得到空串时不能继续（OCR low #827）：把它写回去等于用空内容覆盖
-            // 程序刚生成的 100+ 字节配置，再 copy 过去、报成功；错误要到很久以后
-            // 才以「默认配置不可解析」的形式出现，原始文件也已经没了。
-            if (generated.isBlank()) {
-                lastError = "网关生成的默认配置为空，未覆盖"
-                return false
-            }
             val seeded = GatewayConfigText.seedListen(generated, bootstrapPort)
             if (seeded.isBlank()) {
                 lastError = "网关默认配置缺少可用的 listen 段，未覆盖"
-                return false
+                return null
             }
-            tmp.writeText(seeded)
-            tmp.copyTo(file, overwrite = true)
+            // bootstrap 临时文件使命完成，立即清掉，不在 rootfs 里留副本。
             runCatching { tmp.delete() }
-            true
+            seeded
         } catch (t: Throwable) {
             lastError = "生成默认配置失败：${t.message ?: t.javaClass.simpleName}"
-            false
+            null
         }
     }
+
+    /** 读文件并解析成 JSON；文件不存在、读失败或内容不是完整 JSON 时返回 null。 */
+    private fun parseJsonFile(file: File): String? =
+        runCatching {
+            if (!file.isFile) return null
+            org.json.JSONObject(file.readText()).toString()
+        }.getOrNull()
 
     // ---------- 启动 ----------
 
@@ -267,7 +306,15 @@ object WorkBuddyGateway {
      * 就绪判据用 `/v1/models` 而不是 `/healthz`：没有账号时 `/healthz` 会返回 503
      * （它把「池里没号」也算作不健康），而 `/v1/models` 会正常返回空列表。
      * 用 503 那个会让「刚装好还没授权」这个合法状态被误判成启动失败。
+     *
+     * 【调用线程约束】必须放在后台线程调用（OCR r1 #6）：全程同步阻塞——
+     * generateDefaultConfig 最多 8 秒（轮询 sleep）、探针 READY_TIMEOUT_MS 最多
+     * 30 秒（阻塞 HTTP + sleep）、terminate 还可能再加 ~1.5 秒，主线程直接调用
+     * 必然越过 5 秒 ANR 线。两个现有调用方都满足：OAuthLogin.prepare 跑在
+     * OAuthSheet 的后台 Thread 里，ensureStoredGateways 跑在 MainActivity 的
+     * Bg 线程池里。不做 suspend 改造：会连锁波及 prepare 的全部调用方。
      */
+    @WorkerThread
     fun start(
         ctx: Context,
         onProgress: (String) -> Unit = {},
@@ -281,6 +328,7 @@ object WorkBuddyGateway {
             }
             booting = true
             stopRequested = false
+            ready = false
             lastError = null
         }
         // 网关（重）启动后插件加载状态可能变化，能力探测缓存失效（#748）。
@@ -289,19 +337,19 @@ object WorkBuddyGateway {
             if (!ensureInstalled(ctx, onProgress)) return false
             // 安装/配置期间用户可能已经点了停止：这里必须放弃启动。
             if (stopRequested) return false
+            val apiKey = ensureApiKey(ctx)
             val port =
                 pickPort() ?: run {
-                    val msg = "端口被占用（$DEFAULT_PORT）"
+                    val msg = "端口被占用（$DEFAULT_PORT ~ $DEFAULT_PORT+2）"
                     lastError = msg
                     onProgress(msg)
                     return false
                 }
-            if (!ensureConfig(ctx, port)) {
+            if (!ensureConfig(ctx, port, apiKey)) {
                 lastError?.let(onProgress)
                 return false
             }
             if (stopRequested) return false
-            activePort = port
             onProgress("启动 WorkBuddy 网关…")
             val env = LinuxEnv(ctx)
             val argv =
@@ -328,22 +376,28 @@ object WorkBuddyGateway {
             log.writeText("")
             val started = System.currentTimeMillis()
             val proc = env.builder(argv, mapOf("HOME" to "/root")).start()
-            process = proc
+            // 发布进锁（OCR r1 #5）：锁外的裸赋值与 stop() 竞争——stop 可能在赋值
+            // 前一刻读到 null、记下停止意图就返回，留下没人能停的孤儿进程；也可能
+            // 在赋值后立刻清掉字段，让下一次 start 误以为没有进程在跑。
+            synchronized(stateLock) { process = proc }
             AppLog.i("WorkBuddyGateway", "进程已拉起")
-            pump(proc, log)
-            // 拉起后立刻检查停止请求：避免用户已关闭却继续等待 30 秒探针。
+            // 发布后立即复查：发布窗口里进来的 stop() 已置位 stopRequested，再等
+            // 30 秒探针只会让孤儿进程活得更久。
+            // stop() 必须在锁外调（复核 r1-1 #2）：它内部 destroy + waitFor(1.5s)，
+            // 持锁执行会把并发的 stop()（主线程备份路径）/start() 卡在监视器上。
             if (stopRequested) {
-                terminate(proc)
-                process = null
+                stop()
                 return false
             }
-            val ready = awaitReady(port)
+            pump(proc, log)
+            val readyOk = awaitReady(port)
             val elapsed = System.currentTimeMillis() - started
-            if (!ready) {
+            if (!readyOk) {
                 val tail = logTail(log)
                 val alive = proc.isAlive
                 terminate(proc)
                 process = null
+                ready = false
                 val msg = (if (alive) "网关启动超时（30 秒内未应答）" else "网关进程退出") + tail
                 lastError = msg
                 AppLog.i(
@@ -354,11 +408,21 @@ object WorkBuddyGateway {
                 onProgress(msg)
                 return false
             }
+            // 发布顺序与竞争（复核 r1-1 #1）：端口先于就绪——调用方以 isRunning 为
+            // 门控读 baseUrl()/port()，先置 ready 会让人拿到旧端口；整段进锁是为了
+            // 与 stop() 竞争时原子发布：探针通过后 stop 若已杀进程并置位
+            // stopRequested，这里不能再报告成功。
+            synchronized(stateLock) {
+                if (stopRequested) return false
+                activePort = port
+                ready = true
+            }
             AppLog.i("WorkBuddyGateway", "就绪：port=$port 耗时 ${elapsed}ms")
             return true
         } catch (t: Throwable) {
             process?.let { terminate(it) }
             process = null
+            ready = false
             val msg = "网关启动失败：${t.message ?: t.javaClass.simpleName}"
             lastError = msg
             AppLog.e("WorkBuddyGateway", "启动抛异常：$msg", t)
@@ -403,9 +467,42 @@ object WorkBuddyGateway {
 
     fun baseUrl(): String = "http://127.0.0.1:$activePort"
 
-    fun apiKey(): String = API_KEY
+    /**
+     * 网关对下游的密钥。
+     *
+     * 取值前须已通过 [ensureApiKey] 就位（start() 的启动路径会做）。调用方都在
+     * isRunning 为 true 之后才取值，此时密钥必然就位；未就位时返回空串，请求
+     * 会被网关按无凭证拒绝。
+     */
+    fun apiKey(): String = apiKeyValue
 
     // ---------- 内部 ----------
+
+    /**
+     * 就位网关对下游的密钥。幂等：已生成过就复用，不会每次启动换一把
+     * （换掉会让已写进 config.json 的密钥失效）。
+     */
+    @Synchronized
+    private fun ensureApiKey(ctx: Context): String {
+        if (apiKeyValue.isNotEmpty()) return apiKeyValue
+        val prefs = ctx.applicationContext.getSharedPreferences(KEY_PREFS, android.content.Context.MODE_PRIVATE)
+        var key = prefs.getString(KEY_GATEWAY, "").orEmpty()
+        if (key.isEmpty()) {
+            key = randomApiKey()
+            prefs.edit().putString(KEY_GATEWAY, key).apply()
+        }
+        apiKeyValue = key
+        return key
+    }
+
+    private fun randomApiKey(): String {
+        val bytes = ByteArray(24)
+        java.security.SecureRandom().nextBytes(bytes)
+        return android.util.Base64.encodeToString(
+            bytes,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
+        )
+    }
 
     private fun pickPort(): Int? {
         for (p in intArrayOf(DEFAULT_PORT, DEFAULT_PORT + 1, DEFAULT_PORT + 2)) {
@@ -461,7 +558,7 @@ object WorkBuddyGateway {
                     requestMethod = "GET"
                     connectTimeout = PROBE_TIMEOUT_MS
                     readTimeout = PROBE_TIMEOUT_MS
-                    setRequestProperty("Authorization", "Bearer $API_KEY")
+                    setRequestProperty("Authorization", "Bearer $apiKeyValue")
                 }
             val code = conn.responseCode
             if (code in 200..299) {
@@ -492,7 +589,10 @@ object WorkBuddyGateway {
                     // 逐行写盘：整段 joinToString 会等到进程结束才落盘，失败时日志永远是空的。
                     run().bufferedReader().forEachLine { line ->
                         synchronized(log) {
-                            if (log.length() < MAX_LOG_BYTES) log.appendText(line + "\n")
+                            // 先脱敏再落盘（OCR r1 #7）：网关 bootstrap 会把 api_key 明文
+                            // 打到 stdout，这份日志会经 logTail() 流进 lastError、
+                            // logcat 和 onProgress，等于把凭证直接亮到 UI。
+                            if (log.length() < MAX_LOG_BYTES) log.appendText(redactSecrets(line) + "\n")
                         }
                     }
                 }
@@ -505,6 +605,28 @@ object WorkBuddyGateway {
         drain("wb-gw-err") { proc.errorStream }
     }
 
+    // 密钥本体之外的形态兜底：`api_key: ...`（带/不带引号、JSON 或 ini 写法）、
+    // `Authorization: ...`（整段值都算凭证）、`Bearer <token>`。
+    private val apiKeyFieldPattern =
+        Regex(
+            "(?i)([\"']?api[-_]?key[\"']?\\s*[:=]\\s*)" +
+                "(\"[^\"\\n]*\"|'[^'\\n]*'|[^\\s,;}\\n]+)",
+        )
+    private val authHeaderPattern = Regex("(?i)(\\bauthorization\\b\\s*[:=]\\s*)(.*)")
+    private val bearerPattern = Regex("(?i)(\\bbearer\\s+)([^\\s\"']+)")
+
+    /**
+     * 把一行输出里的密钥类内容换成 ***：先抹掉密钥字面量本身，再按字段形态兜底。
+     * 只动值不动字段名与行内其余字节，日志的排障价值不受影响。
+     */
+    private fun redactSecrets(line: String): String {
+        var out = line
+        if (apiKeyValue.isNotEmpty()) out = out.replace(apiKeyValue, "***")
+        out = apiKeyFieldPattern.replace(out) { it.groupValues[1] + "\"***\"" }
+        out = authHeaderPattern.replace(out) { it.groupValues[1] + "\"***\"" }
+        return bearerPattern.replace(out) { it.groupValues[1] + "***" }
+    }
+
     private fun logTail(
         log: File,
         lines: Int = 25,
@@ -514,7 +636,8 @@ object WorkBuddyGateway {
             if (text.isEmpty()) {
                 "（网关没有任何输出）"
             } else {
-                "：\n" + text.takeLast(lines).joinToString("\n").take(2500)
+                // 再脱敏一次作为兜底：日志文件可能来自旧版本（未脱敏落盘）。
+                "：\n" + text.takeLast(lines).map(::redactSecrets).joinToString("\n").take(2500)
             }
         }.getOrDefault("")
 }

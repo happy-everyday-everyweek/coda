@@ -6,8 +6,8 @@
     android:layout_height="wrap_content"
     android:layout_marginStart="@dimen/settings_card_margin"
     android:layout_marginEnd="@dimen/settings_card_margin"
-    android:clickable="true"
-    android:focusable="true"
+    android:clickable="false"
+    android:focusable="false"
     app:cardBackgroundColor="?attr/colorSurfaceContainerLow"
     app:cardCornerRadius="@dimen/settings_card_corner"
     app:cardElevation="0dp"
@@ -55,6 +55,9 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginStart="16dp"
+            android:clickable="false"
+            android:focusable="false"
+            android:importantForAccessibility="no"
             android:visibility="gone" />
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

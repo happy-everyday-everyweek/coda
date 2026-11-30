@@ -49,8 +49,15 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
                         window.decorView,
                         com.google.android.material.R.attr.colorSurface,
                     )
-                window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(surface))
-            }
+                if (surface != 0) {
+                    window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(surface))
+                } else {
+                    // colorSurface 解析失败（如子类套了非 Material 主题）时返回 0，
+                    // ColorDrawable(0) 全透明，等于把窗口底色设没了；此时保持原背景。
+                    android.util.Log.w("BaseActivity", "colorSurface 未能解析，跳过窗口底色同步")
+                }
+                // 静默吞掉异常会让真正的错误（窗口未附着等）毫无线索，这里记录日志。
+            }.onFailure { android.util.Log.w("BaseActivity", "同步窗口底色失败", it) }
         }
         // 图标颜色跟随主色，每次进入页面同步一次，保证与设置一致。
         AppIconManager.apply(this, store.iconSlot)

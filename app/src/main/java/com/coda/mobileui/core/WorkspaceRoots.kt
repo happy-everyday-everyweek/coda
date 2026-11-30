@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 工作区根目录的选择与旧目录迁移决策（#764、#765、#769）。
@@ -71,6 +72,13 @@ internal object WorkspaceRoots {
      *
      * 优先 legacy（数据完整可用），其次 brand（可能已部分可用），都没有才返回 null。
      * 绝不能返回一个刚被 mkdirs 建出来的空 brand：那会让完整的旧数据永久不可见。
+     *
+     * 残留限制（OCR medium）：判据只有 [existsUsable]（isDirectory + canWrite），
+     * 分不清「空但可写」的 brand 是用户数据还是早前 mkdirs 的产物，所以这类目录
+     * 在 legacy 不可用时同样会被返回——WorkspaceRootsTest
+     * 「旧目录不可用而新目录可用时用新目录」已把该行为固化成契约，这里不能加
+     * 非空校验。#769 的实际防线在调用方：迁移前探测目标是否已存在、失败后
+     * discardPartial 清残留，保证进来时 brand 不是本次误建的空目录。
      */
     fun afterFailedMigration(
         legacy: File,
@@ -85,8 +93,33 @@ internal object WorkspaceRoots {
     /**
      * 拷贝失败后清理残留（#765）。
      *
-     * 只在「拷贝失败且 brand 是我们这次建出来的」时删。调用方必须先确认
-     * brand 在迁移前不存在，否则会把用户已有的目录删掉。
+     * 递归删除不可逆：只在「拷贝失败且 brand 是我们本次创建」时才准调用，
+     * 调用方必须先确认 brand 在迁移前不存在，否则会把用户已有的目录删掉。
+     *
+     * 这个前提在函数内无法自证（OCR medium）：创建时刻没有可靠来源，分不清
+     * 「本次误建」与「用户早已存在」。防线在调用方——迁移前探测目标是否出现
+     * （TOCTOU），拷贝失败后核对 FileAlreadyExistsException，确认不是并发写入
+     * 才允许走到这里。新增调用方时必须复刻同样的前置检查。
      */
-    fun discardPartial(brand: File): Boolean = runCatching { brand.deleteRecursively() }.getOrDefault(false)
+    fun discardPartial(brand: File): Boolean = runCatching { deleteTree(brand) }.getOrDefault(false)
+
+    /**
+     * 不跟随目录符号链接的递归删除（OCR medium）。
+     *
+     * 实测本项目所用 kotlin-stdlib 2.2.20 的 [File.deleteRecursively] 会顺着目录符号
+     * 链接下钻：链接条目经 listFiles 拿到后 isDirectory 为 true，walk 便进入链接目标
+     * 删其内容。brand 里若混入指向工作区之外的链接，会把链接目标里的用户数据一并
+     * 删掉。这里先用 [Files.isSymbolicLink] 挡住链接：链接本体按文件删（delete 只删
+     * 链接、不碰目标），只有真实目录才下钻，删到哪一步都越不出 brand 这棵树。
+     */
+    private fun deleteTree(file: File): Boolean {
+        if (Files.isSymbolicLink(file.toPath())) return file.delete() || !file.exists()
+        var ok = true
+        if (file.isDirectory) {
+            file.listFiles()?.forEach { child ->
+                if (!deleteTree(child)) ok = false
+            }
+        }
+        return (file.delete() || !file.exists()) && ok
+    }
 }

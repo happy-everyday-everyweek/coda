@@ -3,6 +3,7 @@ package com.coda.mobileui.workspace
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Workspaces
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -78,7 +79,10 @@ object WorkspaceTabs {
                 AppLog.w("WorkspaceTabs", "标签状态版本 ${saved.optInt("version")} 高于本构建 $VERSION，已留证并跳过")
                 // 留证文件必须唯一（OCR low #828）：固定名会被下一次坏文件覆盖，
                 // 反而丢掉「当时那份」的现场。
-                runCatching { file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis())) }
+                val renamed = runCatching {
+                    file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis()))
+                }.getOrDefault(false)
+                if (!renamed) AppLog.w("WorkspaceTabs", "新版本状态文件留证失败，后续 save 可能覆盖新格式数据")
                 return mutableListOf<WorkspaceTab>() to null
             }
             val array = saved.optJSONArray("tabs") ?: JSONArray()
@@ -92,13 +96,21 @@ object WorkspaceTabs {
                 if (id.isEmpty() || kind.isEmpty() || !seenIds.add(id)) continue
                 tabs += WorkspaceTab(id, kind, item.optJSONObject("state") ?: JSONObject(), item.optBoolean("preview"))
             }
-            val active = saved.optString("active").ifEmpty { null }
+            // active 必须落在去重后的 tabs 里（OCR medium）：磁盘上的 active 可能指向
+            // 已被丢弃（id/kind 为空或重复）或压根不存在的条目，直接返回会让调用方按 id
+            // 取下标拿到 -1，选中标签与内容错位。
+            val active = saved.optString("active").takeIf { id -> tabs.any { it.id == id } }
             tabs to active
-        } catch (e: Throwable) {
-            // 解析失败（多半是上次写入被中断，留下半个 JSON）。
+        } catch (e: JSONException) {
+            // 内容损坏（多半是上次写入被中断，留下半个 JSON）。
             // 把坏文件改名留证，不要让它挡住后续写入，也别悄悄删掉。
-            AppLog.w("WorkspaceTabs", "读取标签状态失败：${e.javaClass.simpleName}: ${e.message}")
+            AppLog.w("WorkspaceTabs", "标签状态已损坏：${e.message}")
             runCatching { file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis())) }
+            mutableListOf<WorkspaceTab>() to null
+        } catch (e: Exception) {
+            // 读取失败（存储抖动/权限等）：文件可能还是好的，保留原文件下次再试，
+            // 不改名留证（OCR high）——只有解析损坏才动原文件。
+            AppLog.w("WorkspaceTabs", "读取标签状态失败：${e.javaClass.simpleName}: ${e.message}")
             mutableListOf<WorkspaceTab>() to null
         }
     }
@@ -145,18 +157,27 @@ object WorkspaceTabs {
         try {
             Workspaces.ensureState(root)
             val target = Workspaces.stateFile(root)
-            val temp = File(target.parentFile, target.name + ".tmp")
-            // OCR low #573：序列化一次复用，避免 rename 失败路径重复计算；
-            // 失败分支同样删掉临时文件，不留 .tmp 残留。
             val text = payload.toString(2)
-            temp.writeText(text)
-            if (!temp.renameTo(target)) {
-                // 某些文件系统上 rename 到已存在的目标会失败，退回覆盖写。
-                target.writeText(text)
-                temp.delete()
+            // OCR medium：save 会从多个后台触发点并发进来，固定 .tmp 名会让两个线程
+            // 互相覆盖临时内容、写出交错的半份 JSON。临时名带唯一后缀，各自写各自的。
+            var temp: File? = null
+            try {
+                temp = File.createTempFile(target.name, ".tmp", target.parentFile)
+                temp.writeText(text)
+                // minSdk 26，renameTo 对已存在目标具备 POSIX 原子替换语义。
+                if (!temp.renameTo(target)) {
+                    // rename 失败时不退回覆盖写：覆盖写不是原子操作，写到一半被杀进程
+                    // 会留下半个 JSON，反而破坏上面的原子改名保证。放弃本次写入并留痕。
+                    AppLog.w("WorkspaceTabs", "rename 到目标失败，本次放弃写入以保持原子性")
+                }
+            } finally {
+                // 成功时 temp 已改名成 target，删的是不存在文件（delete 返回 false，
+                // 无副作用）；rename 失败时把临时文件删掉，不留 .tmp 残留。
+                temp?.delete()
             }
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             // 空 catch 会让「标签全没了」变成没有任何线索的静默故障（#571）。
+            // 捕 Exception 而不是 Throwable：OOM/StackOverflowError 不该被吞掉（OCR high）。
             AppLog.w("WorkspaceTabs", "保存标签状态失败：${e.javaClass.simpleName}: ${e.message}")
         }
     }

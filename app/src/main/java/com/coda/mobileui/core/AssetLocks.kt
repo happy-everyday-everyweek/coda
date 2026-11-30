@@ -20,7 +20,13 @@ internal object AssetLocks {
     private val locks = java.util.concurrent.ConcurrentHashMap<String, ReentrantLock>()
 
     /** 锁的 key：用绝对路径，相对路径与符号链接写法不同也要落到同一把锁上。 */
-    fun keyOf(target: File): String = runCatching { target.canonicalPath }.getOrElse { target.absolutePath }
+    fun keyOf(target: File): String =
+        try {
+            target.canonicalPath
+        } catch (e: java.io.IOException) {
+            // 归一化后再退化为绝对路径，避免同一文件的两种写法落到不同的锁上
+            target.absoluteFile.normalize().path
+        }
 
     /** 在 [target] 对应的锁内执行 [block]。同一路径的并发调用会串行。 */
     fun <T> withLock(
@@ -42,7 +48,16 @@ internal object AssetLocks {
         if (cancel == null) {
             lock.lock()
         } else {
-            while (!lock.tryLock(200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            while (true) {
+                val acquired =
+                    try {
+                        lock.tryLock(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    } catch (e: InterruptedException) {
+                        // tryLock 抛出时中断标志已被清掉：恢复标志位，再以统一的取消语义退出等待
+                        Thread.currentThread().interrupt()
+                        throw java.util.concurrent.CancellationException("等待资产锁时被中断：${target.name}")
+                    }
+                if (acquired) break
                 if (cancel.isCancelled) {
                     throw java.util.concurrent.CancellationException("等待资产锁时已取消：${target.name}")
                 }

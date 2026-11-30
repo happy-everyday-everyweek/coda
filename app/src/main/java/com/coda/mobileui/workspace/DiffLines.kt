@@ -24,13 +24,16 @@ object DiffLines {
                 when {
                     line.startsWith("<<<<<<<") -> DiffLineKind.CONFLICT_OURS
                     line.startsWith("=======") -> DiffLineKind.CONFLICT_SEPARATOR
+                    // diff3/zdiff3（merge.conflictStyle）的 base 侧标记：不认会掉进
+                    // CONTEXT，冲突块被普通行染色。样式沿用分隔行，视图无需新增类别。
+                    line.startsWith("|||||||") -> DiffLineKind.CONFLICT_SEPARATOR
                     line.startsWith(">>>>>>>") -> DiffLineKind.CONFLICT_THEIRS
                     else -> DiffLineKind.CONTEXT
                 }
             }
         }
         var inHunk = false
-        return lines.map { line ->
+        return lines.mapIndexed { idx, line ->
             when {
                 line.startsWith("diff --git") -> {
                     // 新文件开始：退出上一个 hunk，后面的 ---/+++ 才是文件头。
@@ -45,6 +48,14 @@ object DiffLines {
                     inHunk = true
                     DiffLineKind.HUNK_HEADER
                 }
+                // 纯 unified diff 没有 `diff --git` 前导行，`--- a/x` 紧跟 `+++ b/x`
+                // 同样是文件分隔：hunk 结束后 inHunk 仍为 true，下面的 `-`/`+` 分支
+                // 会把文件头误计成增删行。这里识别并复位状态（hunk 正文里恰为
+                // "-- a/x" 的删除行随后紧跟恰为 "++ b/x" 的内容行才算碰撞，可忽略）。
+                line.startsWith("--- ") && lines.getOrNull(idx + 1)?.startsWith("+++ ") == true -> {
+                    inHunk = false
+                    DiffLineKind.FILE_HEADER
+                }
                 !inHunk && (line.startsWith("+++") || line.startsWith("---")) -> DiffLineKind.FILE_HEADER
                 line.startsWith("+") -> DiffLineKind.ADDED
                 line.startsWith("-") -> DiffLineKind.REMOVED
@@ -54,12 +65,21 @@ object DiffLines {
     }
 
     /** 文件数按名字去重（拼接两段 diff 时同一文件会出现两条 diff --git）。 */
-    fun stat(lines: List<String>): Stat {
-        val kinds = classify(lines)
+    // kinds 允许调用方传入已算好的分类结果（如渲染路径先 classify 再 stat），
+    // 避免主线程对整段 diff 再跑一遍完整分类并多分配一个 List。
+    fun stat(
+        lines: List<String>,
+        kinds: List<DiffLineKind> = classify(lines),
+    ): Stat {
         val seen = HashSet<String>()
         var files = 0
         var added = 0
         var removed = 0
+        // kinds 可由调用方传入（OCR r1）：长度不一致说明传了过期/错位的分类结果，
+        // 与其让 kinds[i] 抛出含糊的下标越界，不如在入口处给出可定位的契约错误。
+        require(kinds.size == lines.size) {
+            "kinds(${kinds.size}) 与 lines(${lines.size}) 长度必须一致"
+        }
         lines.forEachIndexed { i, line ->
             when (kinds[i]) {
                 DiffLineKind.FILE_HEADER ->

@@ -31,12 +31,19 @@ internal object ChunkPlan {
         val from: Long,
         val to: Long,
     ) {
+        init {
+            // 非法区间构造时直接拒绝：remaining/resumeFrom/totalDone 都默认 length
+            // 非负，from > to 的坏块留到用时只会变成 coerceIn 的 IllegalArgumentException，
+            // 报错点离病灶更远。
+            require(from >= 0 && to >= from) { "invalid chunk range: $from..$to" }
+        }
+
         val length: Long get() = to - from + 1
 
         fun rangeHeader(): String = "bytes=$from-$to"
 
-        /** 这块还差多少字节。记录超量时夹到 0，不返回负数。 */
-        fun remaining(done: Long): Long = (length - done).coerceAtLeast(0)
+        /** 这块还差多少字节。done 先夹进 [0, length]（负数与超量都是并发上报的中间态），结果不越出 [0, length]。 */
+        fun remaining(done: Long): Long = (length - done.coerceIn(0, length)).coerceAtLeast(0)
 
         /** 块内续传的起点：块起点 + 已完成。 */
         fun resumeFrom(done: Long): Long = from + done.coerceIn(0, length)

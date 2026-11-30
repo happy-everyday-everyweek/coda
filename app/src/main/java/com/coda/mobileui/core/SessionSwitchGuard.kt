@@ -10,7 +10,12 @@ package com.coda.mobileui.core
  * 这里只维护一件事：每次打开都拿一个单调递增的代际号，回调只有在「仍是最新意图」时才允许落地。
  */
 internal class SessionSwitchGuard {
+    // 回调可能换线程读这两个字段（见类注释），@Volatile 保证可见性；
+    // generation++ 仍是读改写，依赖 begin 由同一线程发起打开来保证递增语义。
+    @Volatile
     private var generation = 0L
+
+    @Volatile
     private var target: String? = null
 
     /** 记录一次新的打开意图，返回这次意图的代际号。 */

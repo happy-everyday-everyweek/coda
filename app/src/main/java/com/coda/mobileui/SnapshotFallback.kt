@@ -61,7 +61,14 @@ internal object SnapshotFallback {
     ): Pair<String, Any>? =
         when {
             key == "providers" -> "providers" to emptyList<Any>()
-            key.startsWith("assets:") -> key to emptyList<Any>()
+            key.startsWith("assets:") -> {
+                val kind =
+                    runCatching {
+                        com.coda.mobileui.core.AgentAssets.Kind.valueOf(key.removePrefix("assets:"))
+                    }.getOrNull()
+                // 键必须与 hasSnapshot / cachedAssets 用的一致，否则落了也没人读
+                kind?.let { "assets:${it.name}" to emptyList<Any>() }
+            }
             key == "automations" -> "automations" to emptyList<Any>()
             key == "sysprompts" -> "sysprompts" to emptyMap<String, String>()
             key.startsWith("hooks:") -> key to emptyHooks(key.removePrefix("hooks:"), reason)

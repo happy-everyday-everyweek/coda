@@ -1,7 +1,7 @@
 name: CodeQL
 
 # 免费（public 仓库）的语义级静态分析，能量出数据流问题（注入、路径穿越等），
-# 与 ktlint/detekt 的规则检查互补。只在 push 与每周跑，不阻塞 PR。
+# 与 ktlint/detekt 的规则检查互补。只在 push、每周定时与手动触发时跑，不阻塞 PR。
 #
 # 注意：Java/Kotlin 不支持 build-mode: none——CodeQL 会以
 # 「detected code written in Java/Kotlin but could not process any of it」失败。
@@ -12,15 +12,30 @@ on:
     branches: [dev, main]
   schedule:
     - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   actions: read
   contents: read
   security-events: write
 
+# 连续 push 时只跑一份：SDK 安装 + Gradle 编译 + CodeQL 建库都很重，
+# 且同一次 run 的 analyze 结果会被后来的 run 覆盖，没有必要重复烧 runner。
+# 分组带上事件名：schedule 触发的 ref 就是默认分支，只按 ref 分组时定时 run 会
+# 与 push 到 main 的 run 挤进同一组；cancel-in-progress 下后启动的一方会取消先
+# 启动的一方，若取消正落在 SARIF 已生成、尚未上传的窗口里，该提交的分析就被
+# 静默丢掉了。只在 push 时取消在途 run，schedule 与手动触发之间不互相取消。
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
+    # manual build 要比常规检查多跑一次完整的 Gradle 编译（依赖下载 + 编译），
+    # 之后还要做 CodeQL 建库与查询求值，给到与 build.yml 相当的上限，
+    # 避免超时被误读成「分析失败」（实际是冷缓存下编译没跑完）。
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -35,11 +50,11 @@ jobs:
           cache: gradle
 
       - name: 准备 Android SDK
-        run: |
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
-          ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          "$SDKMANAGER" "build-tools;36.0.0" > /dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-36" > /dev/null 2>&1 || true
+        id: sdk
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          build-tools: "36.0.0"
+          platforms: "36"
 
       - uses: github/codeql-action/init@v3
         with:
@@ -47,7 +62,24 @@ jobs:
           build-mode: manual
 
       - name: 编译 Kotlin（供 CodeQL 建库）
-        run: ./gradlew :app:compileDebugKotlin -x installDebugPythonRequirements --console=plain
+        # 只有 java-kotlin 这条腿需要编译 Kotlin；将来矩阵加入别的语言时，
+        # 那条腿不该再跑一次完整的 Android Gradle 构建。
+        if: matrix.language == 'java-kotlin'
+        # 与 build.yml 用同一套 aapt2 参数：缺了 override，AGP 会去 Maven 解析 aapt2，
+        # Maven 拉取受限或版本不一致时会在建库阶段以难懂的 Gradle 错误失败。
+        # aapt2 路径由上面的 composite action 解析并作为输出提供（去重各处拷贝）。
+        # --no-daemon 只关掉 Gradle 守护进程；Kotlin 编译默认跑在独立的 Kotlin
+        # 编译守护进程里（kotlin.compiler.execution.strategy=daemon），而 CodeQL 的
+        # Kotlin 抽取器实际就工作在那个进程——只关 Gradle 守护进程，编译（与抽取）
+        # 仍发生在未被 trace 的 JVM 上，正是注释里描述的「检测到 Java/Kotlin 却
+        # 处理不了」失败。加 in-process 让 Kotlin 编译回到被 trace 的 Gradle JVM，
+        # 抽取才能真正命中源码。
+        run: |
+          ./gradlew :app:compileDebugKotlin \
+            -x installDebugPythonRequirements \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            --console=plain --stacktrace --no-daemon
 
       - uses: github/codeql-action/analyze@v3
         with:

@@ -16,10 +16,10 @@ class SettingsStore private constructor(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    /** 主题模式：随系统 / 浅色 / 深色。 */
+    /** 主题模式：随系统 / 浅色 / 深色。读写都收口到合法范围（OCR R1）。 */
     var themeMode: Int
-        get() = prefs.getInt(KEY_THEME_MODE, MODE_SYSTEM)
-        set(value) = prefs.edit().putInt(KEY_THEME_MODE, value).apply()
+        get() = prefs.getInt(KEY_THEME_MODE, MODE_SYSTEM).coerceIn(MODE_SYSTEM, MODE_DARK)
+        set(value) = prefs.edit().putInt(KEY_THEME_MODE, value.coerceIn(MODE_SYSTEM, MODE_DARK)).apply()
 
     /** 自动取色：开启且系统支持时跟随壁纸取色，否则使用自定义主色。 */
     var autoColor: Boolean
@@ -95,9 +95,13 @@ class SettingsStore private constructor(
             return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
         }
         set(value) {
-            val arr = org.json.JSONArray()
-            value.distinct().take(5).forEach { arr.put(it) }
-            prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+            // 与 addSlashRecent 共用 slashLock：两条写路径互斥，读-改-写不被覆盖（OCR R1）。
+            // addSlashRecent 在持锁状态下走本 setter，synchronized 可重入，不会自锁。
+            synchronized(slashLock) {
+                val arr = org.json.JSONArray()
+                value.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5).forEach { arr.put(it) }
+                prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+            }
         }
     /** 记录一次斜杠命令使用。读-改-写加锁，并发调用不互相覆盖。 */
     fun addSlashRecent(name: String) {
@@ -120,10 +124,10 @@ class SettingsStore private constructor(
                 else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
             }
 
-    /** 自定义主色的十六进制文本（仅用于回显）。 */
+    /** 自定义主色的十六进制文本（仅用于回显）。非法格式一律当空串收口（OCR R1）。 */
     var customAccentHex: String
-        get() = prefs.getString(KEY_ACCENT_HEX, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, value).apply()
+        get() = prefs.getString(KEY_ACCENT_HEX, "")?.takeIf { it.matches(HEX_REGEX) } ?: ""
+        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, value.takeIf { it.matches(HEX_REGEX) } ?: "").apply()
 
     // ---------------------------------------------------------------- 宠物
 
@@ -251,7 +255,7 @@ class SettingsStore private constructor(
             val due = nowMs - lastSeenPruneAt > SEEN_PRUNE_INTERVAL_MS
             if (previous == 0L || due) {
                 lastSeenPruneAt = nowMs
-                pruneSessionSeen(editor, liveSessionIds)
+                pruneSessionSeen(editor, liveSessionIds, sessionId)
             }
             editor.apply()
         }
@@ -260,25 +264,34 @@ class SettingsStore private constructor(
     /** 已读标记的最近一次修剪时间（见 markSessionSeen 的节流说明）。 */
     private var lastSeenPruneAt = 0L
 
-    /** 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。 */
+    /**
+     * 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。
+     *
+     * [currentSessionId] 永不修剪（OCR R1）：传入的 [liveSessionIds] 可能是过期快照
+     * （新会话刚创建、列表还没回填），按集合修剪会把刚写下的当前会话标记删掉；
+     * 按数量修剪同理——[seenKeys]/[prefs] 读的是已落盘的旧时间戳，当前 key 一旦
+     * 排进最旧一档，remove 会覆盖调用方刚 putLong 的值。两个分支都排除它。
+     */
     private fun pruneSessionSeen(
         editor: android.content.SharedPreferences.Editor,
         liveSessionIds: Collection<String>?,
+        currentSessionId: String,
     ) {
         val seenKeys = prefs.all.keys.filter { it.startsWith(KEY_SESSION_SEEN) }
+        val currentKey = KEY_SESSION_SEEN + currentSessionId
         // 空列表当「未知」处理（OCR #820）：内核刚重启时 zc.sessions 还没
         // 回填，按空集修剪会把所有现存会话的已读标记一次清光，
         // 未读/已完成徽标全部复活。退化为按数量修剪。
         val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet()
         if (live != null) {
             seenKeys.forEach { k ->
-                if (k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
+                if (k != currentKey && k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
             }
         } else if (seenKeys.size > MAX_SEEN_MARKS) {
             seenKeys
                 .sortedBy { prefs.getLong(it, 0L) }
                 .take(seenKeys.size - MAX_SEEN_MARKS)
-                .forEach { editor.remove(it) }
+                .forEach { if (it != currentKey) editor.remove(it) }
         }
     }
 
@@ -298,6 +311,8 @@ class SettingsStore private constructor(
         private const val KEY_AUTO_COLOR = "auto_color"
         private const val KEY_ACCENT = "accent"
         private const val KEY_ACCENT_HEX = "accent_hex"
+        /** 合法的自定义主色：#RRGGBB（# 可省）。存非法文本会让回显与实际主题不一致（OCR R1）。 */
+        private val HEX_REGEX = Regex("^#?[0-9a-fA-F]{6}$")
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"

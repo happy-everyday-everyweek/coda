@@ -41,20 +41,13 @@ internal object ChunkResume {
         // （或反过来）时，两个相等分支都不会触发，于是无从比对却照样采纳。
         // 镜像/CDN 各边缘节点返回的头部并不一致，这种错位是现实场景，
         // 而 sha256 是可选的——错位的字节会被静默拼成成品。
-        val etagMatch =
-            !saved.etag.isNullOrBlank() && !etag.isNullOrBlank() && saved.etag == etag
-        val mtimeMatch =
-            !saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank() &&
-                saved.lastModified == lastModified
-        if (!etagMatch && !mtimeMatch) return false
-        // 有可比项但其中某一项明确不一致：远端变过，同样不能续。
-        if (!saved.etag.isNullOrBlank() && !etag.isNullOrBlank() && saved.etag != etag) return false
-        if (!saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank() &&
-            saved.lastModified != lastModified
-        ) {
-            return false
-        }
-        return true
+        val etagComparable = !saved.etag.isNullOrBlank() && !etag.isNullOrBlank()
+        val mtimeComparable = !saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank()
+        if (!etagComparable && !mtimeComparable) return false
+        // 强校验优先：ETag 可比时以它为准（RFC 7232 里它是强校验器），
+        // Last-Modified 允许因镜像/边缘节点而异；ETag 无从比对时才退回 Last-Modified。
+        if (etagComparable) return saved.etag == etag
+        return saved.lastModified == lastModified
     }
 
     /**

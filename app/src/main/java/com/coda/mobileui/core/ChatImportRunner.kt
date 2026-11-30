@@ -33,8 +33,6 @@ internal object ChatImportRunner {
         val reasons: List<String>,
         val reject: DeepSeekImport.Reject? = null,
     ) {
-        val ok: Boolean get() = reject == null && imported > 0
-
         fun summary(): String =
             if (reject != null) {
                 // 半途失败不能报「未开始」（OCR #822）：已导入的会话要如实计数。
@@ -60,78 +58,7 @@ internal object ChatImportRunner {
         UNKNOWN,
     }
 
-    /**
-     * 识别包的来源。
-     *
-     * 只读 manifest 与条目名，不解压任何会话内容。读不出时返回 UNKNOWN，
-     * 调用方维持现有报错，不改动任何数据。
-     */
-    fun detect(
-        ctx: Context,
-        uri: Uri,
-    ): Source =
-        runCatching {
-            withTempPackage(ctx, uri) { file ->
-                ZipFile(file).use { zip ->
-                    // detect 也要过条目闸门（OCR #822）：百万级中央目录先物化会 OOM。
-                    if (zip.size() > DeepSeekImport.MAX_ENTRIES) return@use Source.UNKNOWN
-                    val names =
-                        zip
-                            .entries()
-                            .asSequence()
-                            .map { it.name }
-                            .toList()
-                    val manifestEntry = zip.getEntry("manifest.json") ?: return@use Source.UNKNOWN
-                    val manifest =
-                        runCatching {
-                            JSONObject(zip.readMetaLimited(manifestEntry) ?: return@use Source.UNKNOWN)
-                        }.getOrNull() ?: return@use Source.UNKNOWN
-                    when {
-                        manifest.optString("app") == "coda" -> Source.CODA_BACKUP
-                        DeepSeekImport.looksLikeDeepSeek(names, manifest) -> Source.DEEPSEEK
-                        else -> Source.UNKNOWN
-                    }
-                }
-            }
-        }.getOrDefault(Source.UNKNOWN)
-
-    /** 包里有多少个会话（供导入前确认展示）。 */
-    fun countSessions(
-        ctx: Context,
-        uri: Uri,
-        limit: Int = DeepSeekImport.DEFAULT_SESSION_LIMIT,
-    ): Int =
-        runCatching {
-            withTempPackage(ctx, uri) { file ->
-                ZipFile(file).use { zip ->
-                    if (zip.size() > DeepSeekImport.MAX_ENTRIES) return@use 0
-                    val index = readIndex(zip) ?: return@use 0
-                    DeepSeekImport.pickRecent(index, limit).size
-                }
-            }
-        }.getOrDefault(0)
-
-    /**
-     * 执行导入。
-     *
-     * [createSession] 由调用方提供「用这份 importedHistory 建一个会话」的同步实现，
-     * 这样本类不依赖 ZController 的异步回调形态，也能在单测里替换成假实现。
-     * 单个会话失败只计数并继续，不中断整批。
-     */
-    fun importDeepSeek(
-        ctx: Context,
-        uri: Uri,
-        limit: Int = DeepSeekImport.DEFAULT_SESSION_LIMIT,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
-        isCancelled: () -> Boolean = { false },
-        createSession: (JSONObject) -> Boolean,
-    ): Report =
-        // 确认页已物化过一次包（OCR #820）：复用同一份临时文件，不再整包重拷。
-        withTempPackage(ctx, uri) { file ->
-            importPrepared(file, limit, onProgress, isCancelled, createSession)
-        }
-
-    /** 一次物化后的探测结果（OCR #820）：detect 与计数共用同一份临时文件。 */
+    /** 一次物化后的探测结果（OCR #820）：来源识别与计数共用同一份临时文件。 */
     class Probe(
         val source: Source,
         /** 按 limit 截断后可导入的会话数；索引读不出为 0。 */
@@ -140,7 +67,7 @@ internal object ChatImportRunner {
         val totalInIndex: Int,
     )
 
-    /** detect + countSessions 合并为一次落盘（原先各拷一遍整包，共三次 IO）。 */
+    /** 来源识别 + 计数合并为一次落盘（原先各拷一遍整包，共三次 IO）。 */
     fun probe(
         ctx: Context,
         uri: Uri,
@@ -168,8 +95,9 @@ internal object ChatImportRunner {
                     return@run Report(0, 0, emptyList(), DeepSeekImport.Reject.TOO_LARGE)
                 }
                 ZipFile(file).use { zip ->
-                    val entries = zip.entries().asSequence().toList()
-                    if (entries.size > DeepSeekImport.MAX_ENTRIES) {
+                    // 直接读中央目录里的条目数（OCR #822）：先 entries().toList()
+                    // 会为百万级条目逐个分配对象，恰是这道闸门要挡的 OOM。
+                    if (zip.size() > DeepSeekImport.MAX_ENTRIES) {
                         return@use Report(0, 0, emptyList(), DeepSeekImport.Reject.TOO_LARGE)
                     }
                     val manifestEntry =
@@ -195,11 +123,13 @@ internal object ChatImportRunner {
                     // 解压、继续追加重复的「已取消」理由，最后还报完成（#810）。
                     loop@ for (i in picked.indices) {
                         val meta = picked[i]
-                        if (isCancelled()) {
+                        // 回调异常不能算包损坏：isCancelled 抛错按「已取消」处理，
+                        // onProgress 抛错只丢一次进度刷新，不让整批以「压缩包损坏」中断。
+                        if (runCatching { isCancelled() }.getOrDefault(true)) {
                             reasons.add("已取消，剩余 ${picked.size - i} 个未导入")
                             break@loop
                         }
-                        onProgress(i, picked.size)
+                        runCatching { onProgress(i, picked.size) }
                         done = i + 1
                         val id = meta.optString("id")
                         val title = DeepSeekImport.trimTitle(meta.optString("title"))
@@ -258,7 +188,7 @@ internal object ChatImportRunner {
                         }
                     }
                     // 取消/超限时不再报「全部完成」：进度停在真正处理到的位置。
-                    onProgress(done, picked.size)
+                    runCatching { onProgress(done, picked.size) }
                     Report(imported, skipped, reasons)
                 }
             }
@@ -274,8 +204,12 @@ internal object ChatImportRunner {
         return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
     }
 
-    /** 元数据条目限长读（OCR #822）：高压缩比索引可膨胀到数百 MB 堆。 */
-    private const val MAX_META_BYTES = 8 * 1024 * 1024
+    /**
+     * 元数据条目限长读（OCR #822）：高压缩比索引可膨胀到数百 MB 堆。
+     * manifest/索引远小于会话正文，独立用远低于 [DeepSeekImport.MAX_HEAP_ENTRY_BYTES]
+     * 的预算，避免与会话单条上限重复占用堆。
+     */
+    private const val MAX_META_BYTES = 2 * 1024 * 1024
     private fun ZipFile.readMetaLimited(entry: java.util.zip.ZipEntry): String? =
         runCatching {
             getInputStream(entry).use { input ->
@@ -331,7 +265,7 @@ internal object ChatImportRunner {
     /**
      * 有界拷贝到临时文件（#811）：边拷边判，超过 [limit] 立即抛错并删除半成品。
      * 旧实现 input.copyTo 无上限，512MB 检查在拷贝之后，多 GB 文件会先填满
-     * 数据分区；detect/countSessions 甚至完全不查大小。
+     * 数据分区；早先的探测路径甚至完全不查大小。
      */
     internal fun copyBounded(
         input: java.io.InputStream,
@@ -357,7 +291,7 @@ internal object ChatImportRunner {
 
     /**
      * 物化一份可复用的包文件（OCR #820）：确认页探测一次、导入直接用同一份，
-     * 不再 detect/count/import 各拷一遍。调用方用完必须 [File.delete]。
+     * 不再为探测/计数/导入各拷一遍整包。调用方用完必须 [File.delete]。
      * 失败返回 null（半成品已删）。
      */
     fun materialize(

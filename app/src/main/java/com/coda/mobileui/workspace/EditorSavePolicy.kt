@@ -1,6 +1,7 @@
 package com.coda.mobileui.workspace
 
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
@@ -45,7 +46,9 @@ internal object EditorSavePolicy {
         when {
             s.readOnlyPreview -> Verdict.BLOCKED_ARCHIVE
 
-            !s.hasTarget -> Verdict.BLOCKED_DETACHED
+            // detached 单独成立也要拦住：文件被删后 editing 可能仍非空，
+            // 只看 hasTarget 会放行，写盘又把已删的文件重新建出来（OCR medium）。
+            s.detached || !s.hasTarget -> Verdict.BLOCKED_DETACHED
 
             // 只要有未处理的外部冲突就要确认，不看当前是否脏：
             // 用户可能改过之后又撤销回原文，dirty 变回 false 而冲突仍在，
@@ -115,19 +118,44 @@ internal object EditorSavePolicy {
      * 不用原地 writeBytes：它先截断再写，中途进程被杀或 IO 失败，
      * 原文已经没了而新内容只写了一半。改名在同一文件系统上是原子的，
      * 任何时刻读到的要么是旧全文要么是新全文。
+     *
+     * 临时文件用 createTempFile 排他创建：可预测的 nanoTime 名字 + 非排他创建
+     * 会被路径上预置的文件/符号链接劫持（OCR high）。内容写完先 fsync 临时文件、
+     * 改名后再 fsync 父目录，目录项与内容都真正落盘才敢说「已保存」（OCR high）。
      */
     fun writeAtomic(
         target: File,
         bytes: ByteArray,
     ): Boolean {
-        val tmp = File(target.parentFile, target.name + "." + System.nanoTime() + ".save")
+        // 目标若是符号链接，renameTo 换掉的是目录项本身：链接被换成普通文件、
+        // 真实目标一字未改，用户却看到「已保存」（OCR medium）。先解析到链接
+        // 指向的真实文件，写盘与改名都落在真实路径上，链接本身得以保留。
+        val real = resolveRealTarget(target) ?: return false
+        var tmp: File? = null
         return try {
-            tmp.writeBytes(bytes)
+            val prefix = real.name + "."
+            val tmpFile =
+                File.createTempFile(
+                    // createTempFile 要求前缀至少 3 个字符。
+                    if (prefix.length >= 3) prefix else prefix.padEnd(3, '_'),
+                    ".save",
+                    real.absoluteFile.parentFile,
+                )
+            tmp = tmpFile
+            // File.writeBytes 只把内容写进页缓存，进程被杀/掉电时目录项可能
+            // 指向零长度或半截 inode（OCR high）。显式 fsync 后才改名。
+            FileOutputStream(tmpFile).use { out ->
+                out.write(bytes)
+                out.fd.sync()
+            }
             // 临时文件是默认权限：直接改名会把可执行脚本的执行位抹掉、
             // 把 0600 的私有文件放宽。先把原文件的权限位原样搬过去；
             // 搬不动就放弃这次保存，不能以放宽的权限落盘。
-            if (!copyMode(target, tmp)) return false
-            if (tmp.renameTo(target)) {
+            if (!copyMode(real, tmpFile)) return false
+            if (tmpFile.renameTo(real)) {
+                // 改名后 fsync 父目录，目录项也落盘，掉电后不会出现
+                // 「内容已写、目录项仍指向旧文件」的半完成态（OCR high）。
+                syncDir(real.absoluteFile.parentFile)
                 true
             } else {
                 // 目标被目录占用等情况：改名失败，原文未被动过。
@@ -136,7 +164,30 @@ internal object EditorSavePolicy {
         } catch (e: Exception) {
             false
         } finally {
-            if (tmp.exists()) runCatching { tmp.delete() }
+            tmp?.let { if (it.exists()) runCatching { it.delete() } }
+        }
+    }
+
+    /**
+     * 解析 [target] 指向的真实文件：只有最后一段是符号链接时才解析，
+     * 避免连父目录里的链接一起归一、扩大行为变化。解析不了（链接成环、
+     * 目标不存在等）返回 null：宁可保存失败，也不能退回链接路径让 renameTo
+     * 把链接本身换掉（OCR medium）。
+     */
+    private fun resolveRealTarget(target: File): File? =
+        if (runCatching { java.nio.file.Files.isSymbolicLink(target.toPath()) }.getOrDefault(false)) {
+            runCatching { target.canonicalFile }.getOrNull()
+        } else {
+            target
+        }
+
+    /** fsync 目录；不支持或失败时只放弃这层保证，不影响保存结果。 */
+    private fun syncDir(dir: File?) {
+        if (dir == null) return
+        runCatching {
+            java.nio.channels.FileChannel
+                .open(dir.toPath(), java.nio.file.StandardOpenOption.READ)
+                .use { it.force(true) }
         }
     }
 

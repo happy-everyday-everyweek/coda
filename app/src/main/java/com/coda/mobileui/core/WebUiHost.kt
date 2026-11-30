@@ -50,6 +50,9 @@ object WebUiHost {
     fun downloadedVersion(ctx: Context): String? =
         runCatching { versionFile(ctx).readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 
+    // 由 start()/stop() 与 acceptLoop 写、连接 worker 与回调线程读，
+    // 没有锁建立 happens-before，必须 volatile，否则会读到陈旧的 socket/池。
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private var running = AtomicBoolean(false)
     @Volatile
@@ -60,6 +63,7 @@ object WebUiHost {
     private var lastStatus: String = "未启动"
 
     /** 连接处理池：固定 worker + 有界队列，拒绝时回 503，避免局域网把线程打爆。 */
+    @Volatile
     private var connPool: ThreadPoolExecutor? = null
 
     /** /api/send 的共享超时调度器：单线程守护，取消即出队（OCR r9 medium）。 */
@@ -224,9 +228,15 @@ object WebUiHost {
             return "更新失败：无法备份旧 dist"
         }
         if (!realRoot.renameTo(finalDir)) {
-            val rolledBack = if (backup.exists()) backup.renameTo(finalDir) else true
+            // 首次安装时根本没有旧 dist 可回滚，别报「已回滚旧版本」误导用户。
+            val hadBackup = backup.exists()
+            val rolledBack = if (hadBackup) backup.renameTo(finalDir) else true
             deleteRecursive(staging)
-            return if (rolledBack) "更新失败：无法写入 dist，已回滚旧版本" else "更新失败：写入与回滚都失败，需重新下载"
+            return when {
+                !hadBackup -> "更新失败：无法写入 dist（无旧版本可回滚）"
+                rolledBack -> "更新失败：无法写入 dist，已回滚旧版本"
+                else -> "更新失败：写入与回滚都失败，需重新下载"
+            }
         }
         // 版本戳先写进新目录（OCR #819）：换入后再写失败会留下
         // 「报错但新版已上线」的分裂状态。写不进就回滚旧版。
@@ -394,16 +404,20 @@ object WebUiHost {
         }
         // 退出必须收干净（OCR #819）：accept 瞬时失败而 socket 还开着时，
         // 只翻 running 会让下次 start 再建一套池与端口，旧的线程/端口全泄漏。
-        running.set(false)
         runCatching { ss.close() }
         pool.shutdownNow()
         synchronized(this) {
-            if (serverSocket === ss) serverSocket = null
-            if (connPool === pool) connPool = null
-            boundPort = 0
-            accessToken = ""
+            // 只有仍持有共享状态时才复位：stop() 后紧接着的新 start() 若已装好
+            // 新的 socket/池/凭据，这里无条件清零会留下「运行中却报已停止」的死服务。
+            if (serverSocket === ss) {
+                running.set(false)
+                serverSocket = null
+                connPool = null
+                boundPort = 0
+                accessToken = ""
+                lastStatus = "已停止"
+            }
         }
-        lastStatus = "已停止"
     }
 
     // ---------------------------------------------------------------- 请求处理
@@ -524,6 +538,12 @@ object WebUiHost {
                         if (n <= 0) break
                         read += n
                     }
+                    // 提前 EOF（上传被截断）时不能拿半截 body 继续处理：
+                    // /api/send 会把截断的 JSON 解析成空 text，客户端还误以为请求成功。
+                    if (read != contentLength) {
+                        respondJson(output, JSONObject().put("error", "请求体不完整"), 400)
+                        return
+                    }
                     String(buf, 0, read, Charsets.UTF_8)
                 } else {
                     ""
@@ -565,55 +585,25 @@ object WebUiHost {
                         respondJson(output, JSONObject().put("error", "服务已停止"), 503)
                         return
                     }
-                    // 发送结果异步写回（#774）：latch.await 会把连接 worker 占住
-                    // 最长 30s，4核/8max 的池被几个卡顿发送占满后 /api/state
-                    // 与静态资源全被 503。改成回调里直接写响应，worker 立即归还；
-                    // 超时由独立定时器兜底，同样不占 worker。respondOnce 保证
-                    // 超时与回调竞态时只写一次响应。
-                    val responded = java.util.concurrent.atomic.AtomicBoolean(false)
-                    // 共享超时调度器（OCR r9 medium）：每请求新建 executor 且只
-                    // shutdown 的话，已排定的 30s 任务仍会跑完，突发发送时线程
-                    // 堆积。共享单线程 + removeOnCancel，完成即取消未到期任务。
-                    val timeout = sendTimeoutScheduler()
-                    var timeoutFuture: java.util.concurrent.ScheduledFuture<*>? = null
-                    fun respondOnce(block: () -> Unit) {
-                        if (responded.compareAndSet(false, true)) {
-                            timeoutFuture?.cancel(false)
-                            // 发送回调经 mainHandler.post 派发（OCR r9 critical）：
-                            // 直接写 socket 会抛 NetworkOnMainThreadException，
-                            // 客户端只见断连不见响应。写回一律回连接池执行；
-                            // 池满/已停时退到独立线程，保证响应必达。
-                            val write = Runnable {
-                                runCatching(block).onFailure {
-                                    AppLog.w("WebUi", "发送响应写回失败：${it.message}")
-                                }
-                                deferredSockets.remove(s)
-                                runCatching { s.close() }
-                            }
-                            val dispatched =
-                                runCatching { connPool?.execute(write) ?: throw IllegalStateException("no pool") }
-                            if (dispatched.isFailure) Thread(write, "coda-webui-send-write").start()
-                        }
-                    }
+                    // 发送结果异步写回（#774）：latch.await 会把连接 worker 占住最长 30s，
+                    // 4核/8max 的池被几个卡顿发送占满后 /api/state 与静态资源全被 503。
+                    // 改成回调里写响应，worker 立即归还；超时由共享调度器兜底，同样不占
+                    // worker。一次性旗标、超时与写回细节统一在 DeferredResponder。
+                    val responder =
+                        DeferredResponder(this, s, output, "coda-webui-send-write", "发送响应写回失败")
                     // 校验全部通过，所有权此刻移交给回调/定时器。
                     deferredSocket = true
-                    deferredSockets.add(s)
-                    // stop() 可能恰好在此刻关掉调度器（OCR r11）：schedule 抛
-                    // RejectedExecutionException 时不能把连接晾着，直接回 503。
-                    timeoutFuture =
-                        runCatching {
-                            timeout.schedule(
-                                { respondOnce { respondJson(output, JSONObject().put("error", "发送超时"), 504) } },
-                                30,
-                                TimeUnit.SECONDS,
-                            )
-                        }.getOrElse {
-                            respondOnce { respondJson(output, JSONObject().put("error", "服务已停止"), 503) }
-                            return
-                        }
+                    responder.begin()
+                    // stop() 可能恰好在此刻关掉调度器（OCR r11）：无法安排超时就直接回
+                    // 503（responder 已写回）并结束，别把连接晾着。
+                    val armed =
+                        responder.armTimeout(
+                            { respondJson(output, JSONObject().put("error", "发送超时"), 504) },
+                        )
+                    if (!armed) return
                     try {
                         zc.send(msg) { ok, err ->
-                            respondOnce {
+                            responder.respond {
                                 if (ok) {
                                     respondJson(output, JSONObject().put("ok", true))
                                 } else {
@@ -622,26 +612,115 @@ object WebUiHost {
                             }
                         }
                     } catch (t: Throwable) {
-                        respondOnce {
+                        responder.respond {
                             respondJson(output, JSONObject().put("error", t.message ?: "发送失败"), 502)
                         }
                     }
                 }
 
                 method == "POST" && path == "/api/stop" -> {
-                    withKernel(appCtx) { ZController.get(appCtx).stop { _, _ -> } }
-                    respondJson(output, JSONObject().put("ok", true))
+                    val zc = ZController.get(appCtx)
+                    // 内核没起、或本来没有进行中的回合：终态已满足，按成功回（stopped=false），
+                    // 别让界面把「无事可做」当成失败。zc.running 才是「有没有可停的东西」的
+                    // 权威标志（与 /api/send 的早退判断一致）。
+                    if (!zc.runtime.isRunning || !zc.running) {
+                        respondJson(output, JSONObject().put("ok", true).put("stopped", false))
+                        return
+                    }
+                    // 停止结果异步回写：stop 回调（经 mainHandler 派发）带回 ok=false
+                    // 与原因，必须直接回传，否则客户端拿不到失败、界面会以为已经停了
+                    // （此前丢弃回调、恒回 ok，正是本分支被审查指出的问题）。
+                    val responder =
+                        DeferredResponder(this, s, output, "coda-webui-stop-write", "停止响应写回失败")
+                    // 校验通过，所有权移交给回调/超时：finally 不再关这个 socket。
+                    deferredSocket = true
+                    responder.begin()
+                    // 回调迟迟不回时兜底，别把连接 worker 占死（同 /api/send 的超时策略）。
+                    val armed =
+                        responder.armTimeout(
+                            { respondJson(output, JSONObject().put("error", "停止超时"), 504) },
+                        )
+                    if (!armed) return
+                    try {
+                        zc.stop { ok, err ->
+                            responder.respond {
+                                when {
+                                    ok ->
+                                        respondJson(
+                                            output,
+                                            JSONObject().put("ok", true).put("stopped", true),
+                                        )
+                                    // 内核已退出 / 本就没有会话：终态已满足，按成功回，
+                                    // 不弹「停止失败」（停止应当是幂等的）。
+                                    isNothingToStop(err) ->
+                                        respondJson(
+                                            output,
+                                            JSONObject().put("ok", true).put("stopped", false),
+                                        )
+                                    else ->
+                                        respondJson(
+                                            output,
+                                            JSONObject().put("error", err.ifEmpty { "停止失败" }),
+                                            503,
+                                        )
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        responder.respond {
+                            respondJson(output, JSONObject().put("error", t.message ?: "停止失败"), 502)
+                        }
+                    }
                 }
 
                 method == "POST" && path == "/api/session/new" -> {
-                    withKernel(appCtx) { ZController.get(appCtx).newSession() }
-                    respondJson(output, JSONObject().put("ok", true))
+                    // newSession/openSession 都是异步回调（回调在主线程），原先直接回
+                    // ok:true 会把内核侧的失败伪装成成功；改走 DeferredResponder 回传结果。
+                    val responder =
+                        DeferredResponder(this, s, output, "coda-webui-session-write", "会话响应写回失败")
+                    deferredSocket = true
+                    responder.begin()
+                    val armed =
+                        responder.armTimeout(
+                            { respondJson(output, JSONObject().put("error", "操作超时"), 504) },
+                        )
+                    if (!armed) return
+                    withKernel(appCtx) {
+                        ZController.get(appCtx).newSession { ok, err ->
+                            responder.respond {
+                                if (ok) {
+                                    respondJson(output, JSONObject().put("ok", true))
+                                } else {
+                                    respondJson(output, JSONObject().put("error", err.ifEmpty { "新建会话失败" }), 502)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 method == "POST" && path.startsWith("/api/session/open/") -> {
                     val sid = path.removePrefix("/api/session/open/")
-                    withKernel(appCtx) { ZController.get(appCtx).openSession(sid) { _ -> } }
-                    respondJson(output, JSONObject().put("ok", true))
+                    // openSession 同为异步回调，失败（内核未就绪/订阅失败）必须回传。
+                    val responder =
+                        DeferredResponder(this, s, output, "coda-webui-session-write", "会话响应写回失败")
+                    deferredSocket = true
+                    responder.begin()
+                    val armed =
+                        responder.armTimeout(
+                            { respondJson(output, JSONObject().put("error", "操作超时"), 504) },
+                        )
+                    if (!armed) return
+                    withKernel(appCtx) {
+                        ZController.get(appCtx).openSession(sid) { ok ->
+                            responder.respond {
+                                if (ok) {
+                                    respondJson(output, JSONObject().put("ok", true))
+                                } else {
+                                    respondJson(output, JSONObject().put("error", "打开会话失败"), 502)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 method == "GET" && path == "/api/sessions" -> {
@@ -852,6 +931,85 @@ object WebUiHost {
         code: Int = 200,
     ) {
         respond(output, json.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8", code)
+    }
+
+    /** 一次异步响应的统一超时时长（/api/send 与 /api/stop 共用，避免两处硬编码漂移）。 */
+    private const val DEFERRED_RESPONSE_TIMEOUT_SECONDS = 30L
+
+    /** 停止时这些原因代表「本来就没有可停的东西」，终态已满足，按成功处理（幂等）。 */
+    private const val ERR_CORE_NOT_RUNNING = "核心未运行"
+
+    private const val ERR_NO_SESSION = "无会话"
+
+    // 提到常量，避免行为被内核/控制器侧的中文文案悄悄改掉。
+    private fun isNothingToStop(err: String): Boolean =
+        err.contains(ERR_CORE_NOT_RUNNING) || err.contains(ERR_NO_SESSION)
+
+    /**
+     * 一次异步响应的写回句柄（/api/send 与 /api/stop 共用）。
+     *
+     * 内部持有 responded 一次性旗标与 timeoutFuture，调用方无需关心「先 schedule
+     * 再 respond」的顺序约束，超时时长也只有 DEFERRED_RESPONSE_TIMEOUT_SECONDS 一处。
+     * respond 保证回调与超时竞态时只写一次，取消未到期的超时任务，并在写完后移除、
+     * 关闭 socket。回调经 mainHandler.post 派发到主线程，直接写 socket 会抛
+     * NetworkOnMainThreadException（客户端只见断连不见响应），所以写回一律回连接池
+     * 执行；池满/已停时退到 daemon 线程，保证响应必达且不拖住进程退出。
+     *
+     * 注：这是 object 里的嵌套类（object 不允许 inner class），因此显式持有 host 引用
+     * 来访问 deferredSockets / connPool / sendTimeoutScheduler 等宿主成员。
+     */
+    private class DeferredResponder(
+        private val host: WebUiHost,
+        private val socket: java.net.Socket,
+        private val output: java.io.OutputStream,
+        private val threadName: String,
+        private val logPrefix: String,
+    ) {
+        private val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        // armTimeout 在 HTTP worker 线程写、respond 可能在 OkHttp 回调/主线程/调度器
+        // 线程读；没有内存屏障时可能读到陈旧的 null，导致漏掉 cancel(false)。
+        // 影响有限（responded 保证超时最终只是空转），但会白白占着单线程调度器 30s。
+        @Volatile
+        private var timeoutFuture: java.util.concurrent.ScheduledFuture<*>? = null
+
+        /** 所有权移交：加入待关闭集合（调用方同时把局部 deferredSocket 置 true）。 */
+        fun begin() {
+            host.deferredSockets.add(socket)
+        }
+
+        /**
+         * 安排超时兜底：到点按 [onTimeout] 写回。调度器不可用（宿主正在停）时直接
+         * 回 503；返回 false 时调用方应立即结束、不要再发起真正的动作。
+         */
+        fun armTimeout(onTimeout: () -> Unit): Boolean {
+            timeoutFuture =
+                runCatching {
+                    host.sendTimeoutScheduler().schedule(
+                        { respond(onTimeout) },
+                        WebUiHost.DEFERRED_RESPONSE_TIMEOUT_SECONDS,
+                        TimeUnit.SECONDS,
+                    )
+                }.getOrElse {
+                    respond { host.respondJson(output, JSONObject().put("error", "服务已停止"), 503) }
+                    return false
+                }
+            return true
+        }
+
+        /** 独占一次写回：与超时竞态时只生效一次。 */
+        fun respond(block: () -> Unit) {
+            if (!responded.compareAndSet(false, true)) return
+            timeoutFuture?.cancel(false)
+            val write = Runnable {
+                runCatching(block).onFailure { AppLog.w("WebUi", "$logPrefix：${it.message}") }
+                host.deferredSockets.remove(socket)
+                runCatching { socket.close() }
+            }
+            val dispatched =
+                runCatching { host.connPool?.execute(write) ?: throw IllegalStateException("no pool") }
+            if (dispatched.isFailure) Thread(write, threadName).apply { isDaemon = true }.start()
+        }
     }
 
     /** 请求头超限：由 handle 转成 431 并断开，不再继续读。 */

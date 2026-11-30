@@ -63,6 +63,8 @@ class ScriptTest(unittest.TestCase):
         harness = (
             "set -euo pipefail\n"
             'ROOT="$1"; ASSETS="$ROOT/app/src/main/assets/core"; NODE_BASE="$ASSETS/node"\n'
+            "# 与脚本主流程一致：指纹里用到 SEA_TARGET，抽取出的函数体要能拿到它。\n"
+            'SEA_TARGET="${CODA_SEA_TARGET:-linux-arm64}"\n'
             "file_digest() {" + digest + "\n}\n"
             "stream_digest() {" + stream + "\n}\n"
             + fn + "\nkernel_inputs_fingerprint\n"

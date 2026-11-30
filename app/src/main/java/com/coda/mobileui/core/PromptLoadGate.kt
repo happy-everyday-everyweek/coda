@@ -23,12 +23,18 @@ data class PromptRead(
  */
 class PromptLoadGate {
     /** 进入页面时的磁盘内容，用于判断有没有未保存的修改。 */
+    @Volatile
     var initial: String = ""
         private set
 
     /** 是否允许保存。 */
+    @Volatile
     var canSave: Boolean = false
         private set
+
+    /** 磁盘基线（[initial]）是否已建立：读盘成功或保存过才算；未建立时 [initial] 是默认空串。 */
+    @Volatile
+    private var hasBaseline: Boolean = false
 
     /** 加载结果的处理决定。 */
     data class Decision(
@@ -38,6 +44,37 @@ class PromptLoadGate {
         val needsReload: Boolean,
         val error: String?,
     )
+
+    /**
+     * 每次读取前必须先调用：立即关闸。
+     *
+     * 没有它，重新加载（重试、回到页面刷新）在「已开闸 → 新读取完成」的窗口里
+     * 仍允许保存，用户此刻按保存就会把旧编辑器内容整个写盘——正是本类要拦的覆盖。
+     * 读盘结束前的任何窗口都不应开着保存。
+     */
+    fun onLoadStarted() {
+        canSave = false
+    }
+
+    /**
+     * 放弃输入框里与磁盘冲突的内容，交出磁盘文本让界面回填。
+     *
+     * 专配 [Decision.needsReload]：needsReload 只是提示，用户若选择「放弃我的输入、
+     * 用磁盘内容」，调它拿 [Decision.applyText] 回填即可，不必重新读盘。
+     * 重新读盘救不了这个场景——只要输入框还有字，[onLoaded] 永远拒绝回填。
+     *
+     * 磁盘基线尚未建立（从未读盘成功、也没保存过）时不开闸：此时 [initial] 还是
+     * 默认空串，回填空串再开闸，用户一保存就把磁盘上整份提示词删成空——
+     * 保持关闸、要求重读。
+     */
+    fun discardTyped(): Decision {
+        if (!hasBaseline) {
+            canSave = false
+            return Decision(applyText = null, needsReload = true, error = null)
+        }
+        canSave = true
+        return Decision(applyText = initial, needsReload = false, error = null)
+    }
 
     /**
      * 处理一次读取结果。
@@ -58,6 +95,7 @@ class PromptLoadGate {
         // 基线无论如何都记下磁盘内容：否则「放弃修改」会拿空串比对，
         // 用户加载期间打的字会被当成未修改而静默丢掉。
         initial = text
+        hasBaseline = true
         if (typed.isNotEmpty()) {
             canSave = false
             return Decision(applyText = null, needsReload = true, error = null)
@@ -69,6 +107,7 @@ class PromptLoadGate {
     /** 保存成功：新内容成为新的基线。 */
     fun onSaved(text: String) {
         initial = text
+        hasBaseline = true
         canSave = true
     }
 

@@ -219,6 +219,9 @@ object OAuthAccounts {
             // 别的线程刚插入的新鲜结果不能被顺手清掉。
             capabilityCache.remove(cacheKey, entry)
         }
+        // 时间戳取探测**开始**时刻而不是写入时刻（OCR r1）：两个线程同时未命中、各自探测时，
+        // 先开始的那次可能后写完；按写入时刻计时会让更旧的结果再多活一个完整 TTL。
+        val probedAt = System.currentTimeMillis()
         val html = ProxyHost.resourceText(ctx, "/v0/resource/plugins/${provider.pluginId}/panel")
         val panelRoutes = if (html == null) emptySet() else parseRoutes(html)
 
@@ -262,9 +265,15 @@ object OAuthAccounts {
             if (exists(path)) routes += path
         }
 
-        return capabilitiesFrom(routes).also {
-            if (cacheable(reachable, it)) capabilityCache[cacheKey] = System.currentTimeMillis() to it
+        val probed = capabilitiesFrom(routes)
+        if (cacheable(reachable, probed)) {
+            // 并发刷新时两边都会未命中、各自探测；只在新结果不比已有条目旧时写入，
+            // 先开始的慢线程不能把后开始的新结果覆盖成旧数据（OCR r1）。
+            capabilityCache.compute(cacheKey) { _, old ->
+                if (old != null && old.first > probedAt) old else probedAt to probed
+            }
         }
+        return probed
     }
 
     /**
@@ -296,7 +305,11 @@ object OAuthAccounts {
                     if (routes.contains("/claim-pro")) add("claim-pro")
                 },
             unfreeze = routes.contains("/unfreeze"),
-            routes = routes,
+            // 快照一份：传进来的往往是探测用的 MutableSet，直接存引用会让缓存里的
+            // 能力对象随外部集合一起变，Capabilities 就不再是不可变值（OCR r1）。
+            // 注意不能用 toSet()：stdlib 对已经是 Set 的接收者原样返回，对 MutableSet
+            // 是空操作；LinkedHashSet(...) 才会真正复制一份。
+            routes = LinkedHashSet(routes),
         )
 
     /**
@@ -340,19 +353,31 @@ object OAuthAccounts {
         val body = ProxyHost.managementJson(ctx, "/v0/management/auth-files") ?: return emptyList()
         val array: JSONArray = (body.optJSONObject("data") ?: body).optJSONArray("files") ?: return emptyList()
         val wanted = mutableSetOf(provider.pluginId, provider.pluginId.removeSuffix("-provider"), provider.id)
+        // 文件名归属按最长前缀算：插件前缀之间有包含关系（workbuddy 是 workbuddy-ai 的前缀），
+        // 只判 startsWith 会让 workbuddy 认领 workbuddy-ai-<uid>.json，签到/删除/启停就全打到
+        // 别家账号上。候选集取注册表里全部插件前缀，命中最长的那家才算主人（OCR r1）。
+        val prefixes =
+            buildSet {
+                addAll(wanted)
+                OAuthProviders.all.forEach {
+                    add(it.pluginId)
+                    add(it.pluginId.removeSuffix("-provider"))
+                    add(it.id)
+                }
+                remove("")
+            }
         val out = mutableListOf<Account>()
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: continue
             val type = item.optString("provider").ifEmpty { item.optString("type") }
             val name = item.optString("name")
             // provider 字段匹配不上时，再看文件名是否以插件名加分隔符开头（workbuddy-<uid>.json）。
-            // 只比较纯前缀会让 workbuddy 命中 workbuddy-ai-<uid>.json，造成跨平台串台。
-            val matches =
-                type in wanted ||
-                    wanted.any { w ->
-                        w.isNotEmpty() &&
-                            (name == w || name.startsWith("$w-") || name.startsWith("$w."))
-                    }
+            // 归属取最长命中的前缀，短前缀因此不会跨到别家（OCR r1）。
+            val owner =
+                prefixes
+                    .filter { name == it || name.startsWith("$it-") || name.startsWith("$it.") }
+                    .maxByOrNull { it.length }
+            val matches = type in wanted || (owner != null && owner in wanted)
             if (!matches) continue
             val authIndex = item.optString("auth_index")
             // 空 authIndex 的账号无法定位：所有操作都会被插件理解为“整个平台”。
@@ -370,7 +395,10 @@ object OAuthAccounts {
                     exhausted = false,
                     lowCredits = false,
                     selected = false,
-                    testFailed = false,
+                    // 宿主的 unavailable 只是「当前不可用」的开关，没有截止时间。不能拿它冒充
+                    // 带期限的冷却：coolUntil 只能是 0，界面会把这种行一直显示成「冷却即将结束」。
+                    // 改按探活失败（SUSPECT）呈现，与真正有期限的冷却区分开（OCR r1）。
+                    testFailed = item.optBoolean("unavailable"),
                     creditsRemain = 0,
                     creditsUsed = 0,
                     creditsSize = 0,
@@ -379,7 +407,9 @@ object OAuthAccounts {
                     todayCredit = 0,
                     totalCheckinCredit = 0,
                     weekCheckinDays = 0,
-                    cooling = item.optBoolean("unavailable"),
+                    // 宿主没有冷却截止时间，这里一律不置冷却；不可用改由上面的 testFailed 表达，
+                    // 保持 coolUntil == 0 就是「没在冷却」的字段语义（OCR r1）。
+                    cooling = false,
                     coolUntil = 0,
                     success = item.optLong("success"),
                     failed = item.optLong("failed"),

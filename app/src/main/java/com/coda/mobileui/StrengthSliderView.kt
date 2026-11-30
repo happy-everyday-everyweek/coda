@@ -1,5 +1,7 @@
 package com.coda.mobileui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -9,9 +11,11 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Bundle
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.PathInterpolator
 import com.google.android.material.color.MaterialColors
 import kotlin.math.cos
@@ -60,13 +64,15 @@ class StrengthSliderView
         private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+        /** 轨道填充渐变：只在尺寸变化时重建，避免每帧 new。 */
+        private var fillShader: LinearGradient? = null
+
+        /** onDraw 复用的矩形，用 set() 改尺寸，避免每帧分配。 */
+        private val rect = RectF()
+
         /** 星点整体透明度：只在 Max 档显示。 */
         private var starsAlpha = 0f
         private var starsAnimator: ValueAnimator? = null
-
-        /** Max 档的紫色波浪流光位置，副值表示当前没有波浪。 */
-        private var waveProgress = -1f
-        private var waveAnimator: ValueAnimator? = null
 
         /** 轨道上缓慢闪烁的星点。 */
         private class Star(
@@ -117,7 +123,24 @@ class StrengthSliderView
             oldh: Int,
         ) {
             super.onSizeChanged(w, h, oldw, oldh)
-            if (stars.isEmpty()) buildStars(w, h)
+            // 旋转/尺寸变化后按新尺寸重建，否则星点会画到新轨道外面或挤在某一端。
+            if (w > 0 && h > 0 && (stars.isEmpty() || w != oldw || h != oldh)) {
+                stars.clear()
+                buildStars(w, h)
+            }
+            // 填充渐变依赖宽度，尺寸变化时一并重建；w == 0 时留到下次。
+            if (w > 0) {
+                fillShader =
+                    LinearGradient(
+                        knobRadius,
+                        0f,
+                        w - knobRadius,
+                        0f,
+                        fillStart,
+                        primaryColor,
+                        Shader.TileMode.CLAMP,
+                    )
+            }
         }
 
         /** 沿轨道铺一层星点，动画里缓慢闪烁。 */
@@ -144,6 +167,10 @@ class StrengthSliderView
 
         /** 只在附着窗口时跑星点动画：脱离后必须停，否则每开一次面板就多一个常驻动画。 */
         private fun ensureStarAnimator() {
+            // 只在附着窗口时跑，脱离后不能再拉起常驻循环。
+            if (!isAttachedToWindow) return
+            // 非 Max 档且星点已完全淡出时没有任何可画内容，别空转整屏重绘。
+            if (starsAlpha <= 0f && level != LEVELS.size - 1) return
             if (starAnimator?.isRunning == true) return
             starAnimator =
                 ValueAnimator.ofFloat(0f, 1f).apply {
@@ -167,14 +194,56 @@ class StrengthSliderView
         override fun onDetachedFromWindow() {
             starAnimator?.cancel()
             starAnimator = null
-            waveAnimator?.cancel()
-            waveAnimator = null
+            starsAnimator?.cancel()
+            starsAnimator = null
+            // 若在淡入淡出中途脱离，把透明度定到目标档位，重挂载后状态一致。
+            starsAlpha = if (level == LEVELS.size - 1) 1f else 0f
+            levelAnimator?.cancel()
+            levelAnimator = null
+            particleAnimator?.cancel()
+            particleAnimator = null
             super.onDetachedFromWindow()
         }
 
         init {
             isClickable = true
+            contentDescription = "模型强度，${LEVELS[level]}"
         }
+
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.className = StrengthSliderView::class.java.name
+            // 把当前档位作为范围信息暴露给 TalkBack（RangeInfo 自 API 19 起可用）。
+            info.rangeInfo =
+                AccessibilityNodeInfo.RangeInfo(
+                    AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT,
+                    0f,
+                    (LEVELS.size - 1).toFloat(),
+                    level.toFloat(),
+                )
+            info.isScrollable = true
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+        }
+
+        override fun performAccessibilityAction(
+            action: Int,
+            arguments: Bundle?,
+        ): Boolean =
+            when (action) {
+                // 无障碍上/下滚动切换档位，走 setLevel 保证粒子/星点/回调一致。
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
+                    setLevel((level + 1).coerceAtMost(LEVELS.size - 1))
+                    true
+                }
+
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
+                    setLevel((level - 1).coerceAtLeast(0))
+                    true
+                }
+
+                else -> super.performAccessibilityAction(action, arguments)
+            }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -186,17 +255,14 @@ class StrengthSliderView
             val radius = trackHeight / 2f
 
             trackPaint.color = trackColor
-            canvas.drawRoundRect(
-                RectF(left, centerY - radius, right, centerY + radius),
-                radius,
-                radius,
-                trackPaint,
-            )
+            rect.set(left, centerY - radius, right, centerY + radius)
+            canvas.drawRoundRect(rect, radius, radius, trackPaint)
 
             val knobX = left + (right - left) * fraction
             if (knobX > left + 1f) {
+                // 复用 onSizeChanged 里建好的渐变；极少数未走 onSizeChanged 的情况再兜底建一次。
                 fillPaint.shader =
-                    LinearGradient(
+                    fillShader ?: LinearGradient(
                         left,
                         0f,
                         right,
@@ -204,13 +270,9 @@ class StrengthSliderView
                         fillStart,
                         primaryColor,
                         Shader.TileMode.CLAMP,
-                    )
-                canvas.drawRoundRect(
-                    RectF(left, centerY - radius, knobX, centerY + radius),
-                    radius,
-                    radius,
-                    fillPaint,
-                )
+                    ).also { fillShader = it }
+                rect.set(left, centerY - radius, knobX, centerY + radius)
+                canvas.drawRoundRect(rect, radius, radius, fillPaint)
                 fillPaint.shader = null
             }
 
@@ -284,11 +346,12 @@ class StrengthSliderView
             if (width == 0) return false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 只记录起点，等过了 slop 锁定手势或 UP 时才真正改档，
+                    // 否则从滑杆起步的纵向滚动/普通点击都会先改一次值。
                     dragDownX = event.x
                     dragDownY = event.y
                     dragStartLevel = level
                     dragLocked = false
-                    applyDrag(event.x)
                     return true
                 }
 
@@ -307,6 +370,8 @@ class StrengthSliderView
 
                 MotionEvent.ACTION_UP -> {
                     parent?.requestDisallowInterceptTouchEvent(false)
+                    // 没锁定手势说明是点击：在抬起处定位（tap-to-seek）。
+                    if (!dragLocked) applyDrag(event.x)
                     setLevel(level, animate = true)
                     performClick()
                     return true
@@ -328,12 +393,19 @@ class StrengthSliderView
             val right = width - knobRadius
             val raw = ((x - left) / (right - left)).coerceIn(0f, 1f)
             val snapped = Math.round(raw * (LEVELS.size - 1))
+            // 拖动中 fraction 始终跟随手指，只有对外报告的 level 吸附到刻度；
+            // 否则每越过一个刻度滑块就跳一下再被 MOVE 拉回，来回抖动。
+            levelAnimator?.cancel()
+            levelAnimator = null
+            fraction = raw
             if (snapped != level) {
-                setLevel(snapped, animate = false)
-            } else {
-                fraction = raw
-                invalidate()
+                level = snapped
+                contentDescription = "模型强度，${LEVELS[snapped]}"
+                onLevelChanged?.invoke(snapped)
+                setStarsVisible(snapped == LEVELS.size - 1)
+                if (snapped == LEVELS.size - 1) spawnParticles() else particles.clear()
             }
+            invalidate()
         }
 
 
@@ -370,10 +442,9 @@ class StrengthSliderView
                 spawnParticles()
             } else {
                 particles.clear()
-                waveAnimator?.cancel()
-                waveProgress = -1f
                 invalidate()
             }
+            contentDescription = "模型强度，${LEVELS[target]}"
             if (changed) onLevelChanged?.invoke(target)
         }
 
@@ -385,13 +456,27 @@ class StrengthSliderView
         private fun setStarsVisible(visible: Boolean) {
             val target = if (visible) 1f else 0f
             if (starsAlpha == target) return
+            // 先停掉上一段淡入淡出（其 onEnd 会顺手停掉常驻循环），再按需重启循环。
             starsAnimator?.cancel()
+            starsAnimator = null
+            // 进入 Max 档时把常驻循环拉起来；淡出结束后再停掉，避免空转重绘。
+            if (visible) ensureStarAnimator()
             starsAnimator =
                 ValueAnimator.ofFloat(starsAlpha, target).apply {
                     duration = Motion.EMPHASIZED
                     addUpdateListener {
                         starsAlpha = it.animatedValue as Float
                         invalidate()
+                    }
+                    if (!visible) {
+                        addListener(
+                            object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: Animator) {
+                                    starAnimator?.cancel()
+                                    starAnimator = null
+                                }
+                            },
+                        )
                     }
                     start()
                 }
@@ -422,11 +507,15 @@ class StrengthSliderView
             if (particleAnimator?.isRunning != true) {
                 particleAnimator =
                     ValueAnimator.ofFloat(0f, 1f).apply {
-                        // 粒子循环不入 Motion 三档：它按固定 dt 推进位置，
-                        // 改时长等于改粒子速度。
+                        // 粒子循环不入 Motion 三档；位移按真实经过时间推进，
+                        // 高刷屏上不会比 60Hz 跑得更快。
                         duration = PARTICLE_LOOP_MS
+                        var lastPlayTime = 0L
                         addUpdateListener { anim ->
-                            val dt = 0.033f
+                            val now = anim.currentPlayTime
+                            // 首帧没有上一帧时间，dt 记 0，避免一次跳变。
+                            val dt = if (lastPlayTime == 0L) 0f else (now - lastPlayTime) / 1000f
+                            lastPlayTime = now
                             particles.forEach { p ->
                                 p.x += p.dx * dt
                                 p.y += p.dy * dt
@@ -438,6 +527,14 @@ class StrengthSliderView
                             }
                             invalidate()
                         }
+                        // 动画结束（含取消）时清掉残留粒子，避免停在极小 life 上继续画。
+                        addListener(
+                            object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: Animator) {
+                                    particles.clear()
+                                }
+                            },
+                        )
                         start()
                     }
             }
@@ -458,7 +555,7 @@ class StrengthSliderView
             /** 星点呼吸循环时长：常驻动画，不属于 Motion 的一次性过渡三档。 */
             private const val STAR_LOOP_MS = 2200L
 
-            /** 粒子推进循环时长：与固定 dt 配套，改动会直接改变粒子速度。 */
+            /** 粒子动画时长：按真实经过时间推进，需覆盖粒子寿命（约 1/1.1 秒）。 */
             private const val PARTICLE_LOOP_MS = 900L
 
             /** 五档：轻度 / 中 / 高 / 极高 / Max。 */

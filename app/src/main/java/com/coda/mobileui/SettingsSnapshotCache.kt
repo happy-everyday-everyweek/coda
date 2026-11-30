@@ -29,9 +29,15 @@ internal class SettingsSnapshotCache(
         key: String,
         now: Long,
     ): T? {
-        val (at, value) = entries[key] ?: return null
-        if (now - at > ttlMs) return null
-        return value as T?
+        val entry = entries[key] ?: return null
+        // 过期即驱逐（OCR medium）：键不全是静态的（如 hooks:$workspacePath），
+        // 只返回 null 会把过期快照连同其整块对象图永久留在无上限的缓存里。
+        // remove(key, entry) 按引用比较，与并发 put 互不误伤。
+        if (now - entry.first > ttlMs) {
+            entries.remove(key, entry)
+            return null
+        }
+        return entry.second as T?
     }
 
     fun put(
@@ -40,6 +46,20 @@ internal class SettingsSnapshotCache(
         now: Long,
     ) {
         entries[key] = now to value
+        // 兜底清扫（OCR 复核）：get 上的过期驱逐只在键仍被读时生效，
+        // 键不再被读（例如换过的 hooks:$workspacePath）过期条目就永远留着。
+        // put 都在 Bg 线程执行（SettingsData.prewarm），正好在这里做清扫，
+        // 不占渲染路径；超过上限时只清「已过期」的最旧条目——未过期的
+        // 快照删了会让页面退回加载态，绝不能被这条路径误删。
+        // remove(key, value) 按引用比较，与并发的 put/invalidate 互不误伤。
+        if (entries.size > MAX_ENTRIES) {
+            entries.entries
+                .asSequence()
+                .filter { now - it.value.first > ttlMs }
+                .sortedBy { it.value.first }
+                .take(entries.size - MAX_ENTRIES)
+                .forEach { entries.remove(it.key, it.value) }
+        }
     }
 
     /** 写操作后作废：下一次渲染会重新预热，而不是继续用旧数据。 */
@@ -64,5 +84,13 @@ internal class SettingsSnapshotCache(
          * 内核或别的入口在背后改了文件时，最多这么久就会重读。
          */
         const val DEFAULT_TTL_MS = 5_000L
+
+        /**
+         * 兜底清扫的软上限（OCR 复核）。
+         *
+         * 正常使用远到不了这个量级（键是几个固定页 + hooks:$workspacePath 一键一工作区），
+         * 只在键持续增长且不再被读时触发：清的是已过期条目，未过期数据不受影响。
+         */
+        const val MAX_ENTRIES = 64
     }
 }

@@ -6,7 +6,7 @@
     <string name="crash_close">关闭</string>
     <string name="crash_no_log">(无日志)</string>
     <string name="crash_not_saved">(未保存)</string>
-    <string name="default_model">GLM-4.6</string>
+    <string name="default_model" translatable="false">GLM-4.6</string>
     <string name="deferred_requests_waiting">已暂缓的请求</string>
     <string name="deferred_requests_snackbar">有 %1$d 个请求已暂缓</string>
     <string name="composer_hint">输入消息…</string>
@@ -29,7 +29,7 @@
     <string name="history_conversation_6">设计移动端布局方案</string>
 
     <!-- 会话状态（抽屉第一行） -->
-    <string name="conv_status_working">Working</string>
+    <string name="conv_status_working">进行中</string>
     <string name="conv_status_waiting">待您操作</string>
     <string name="conv_status_done">已完成</string>
 
@@ -74,7 +74,7 @@
     <string name="settings_storage">数据与存储</string>
     <string name="settings_storage_value">默认</string>
     <string name="settings_version">版本</string>
-    <string name="settings_version_value">0.1.0-ui</string>
+    <string name="settings_version_value" translatable="false">0.1.0-ui</string>
 
     <!-- 外观页（真实设置） -->
     <string name="appearance_accent">主色</string>

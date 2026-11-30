@@ -43,6 +43,25 @@ object VoiceGenieProtocol {
         message: String,
     ) : Exception(message)
 
+    /**
+     * 严格 UTF-8 解码：`ByteArray.toString(Charset)` 是宽容模式，非法字节会被静默
+     * 替换成 U+FFFD，违背「字符串不是 UTF-8 报 ProtocolError」的约定。
+     * 这里用 REPORT 模式直接从 ByteBuffer 解（免一次数组拷贝），坏序列抛协议错误。
+     */
+    private fun strictUtf8(
+        bytes: ByteArray,
+    ): String {
+        val decoder =
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        } catch (e: java.nio.charset.CharacterCodingException) {
+            throw ProtocolError("响应字符串不是合法的 UTF-8：${e.message}")
+        }
+    }
+
     fun varint(value: Long): ByteArray {
         if (value < 0) throw ProtocolError("varint 只能编码非负整数")
         val out = java.io.ByteArrayOutputStream()
@@ -112,7 +131,7 @@ object VoiceGenieProtocol {
         isText: Boolean,
     ): JSONObject {
         if (isText) {
-            val text = data.toString(Charsets.UTF_8)
+            val text = strictUtf8(data)
             return try {
                 JSONObject(text)
             } catch (e: JSONException) {
@@ -138,9 +157,13 @@ object VoiceGenieProtocol {
 
         while (offset < data.size) {
             val tag = readVarint()
-            val number = (tag ushr 3).toInt()
+            val numberLong = tag ushr 3
+            // protobuf 字段号上限 2^29-1；超限既不合法，也绝不能被 toInt 截断别名到已知字段
+            if (numberLong == 0L || numberLong > 0x1FFF_FFFFL) {
+                throw ProtocolError("无效 protobuf 字段编号：$numberLong")
+            }
+            val number = numberLong.toInt()
             val wire = (tag and 7L).toInt()
-            if (number == 0) throw ProtocolError("无效 protobuf 字段编号")
             // wire 0 是 varint，其余是可跳过的定长/长度前缀块。
             var intValue = 0L
             var bytesValue: ByteArray? = null
@@ -194,7 +217,7 @@ object VoiceGenieProtocol {
                     result.put(name, java.util.Base64.getEncoder().encodeToString(bytes))
                     result.put("data_length", bytes.size)
                 } else {
-                    result.put(name, bytes.toString(Charsets.UTF_8))
+                    result.put(name, strictUtf8(bytes))
                 }
             }
         }

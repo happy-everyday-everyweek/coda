@@ -27,6 +27,10 @@ object CrashGuard {
     private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun install(app: Application) {
+        // :crash 进程不安装：崩溃页自身抛异常时（坏主题、渲染超大日志 OOM、OEM Activity
+        // 问题等），这里再起一个 CrashActivity 会陷入同进程崩溃循环，只会不断写新崩溃
+        // 文件、永远显示不出页面。交给平台默认处理器结束该进程。
+        if (isCrashProcess()) return
         if (!installed.compareAndSet(false, true)) return
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -36,6 +40,23 @@ object CrashGuard {
             // 不再转发给系统默认处理器：它会在崩溃页展示前就把进程杀掉，
             // 延迟 kill 与自绘崩溃页都会失效（用户只看到闪退）。
         }
+    }
+
+    /**
+     * 当前是否 :crash 进程（崩溃页自己的进程）。
+     * API 28+ 用 Application.getProcessName；更低版本读 /proc/self/cmdline。
+     * 读不出时按非 :crash 处理：宁可多装一次处理器，不能让主进程漏掉防护。
+     */
+    private fun isCrashProcess(): Boolean {
+        val name =
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                runCatching { Application.getProcessName() }.getOrNull()
+            } else {
+                runCatching {
+                    File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n')
+                }.getOrNull()
+            }
+        return name != null && name.endsWith(":crash")
     }
 
     /** Intent 里的日志摘要上限：远低于 Binder 1MB 事务限制，字符数按 UTF-16 计。 */
@@ -94,9 +115,9 @@ object CrashGuard {
         // 同时写进运行日志：崩溃之后用户翻日志也能直接看到这一段，不必去找崩溃文件。
         AppLog.e("Crash", "未捕获异常（${thread.name}）：$throwable", throwable)
         val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        // 复用资源里的「未保存」文案（OCR low #827）：原来这里与 strings.xml 各写一份，
-        // 英文环境下同一状态会出现两种说法。
-        var saved = app.getString(R.string.crash_not_saved)
+        // 只在真正落盘成功后才记路径；失败时保持 null，由崩溃页自己显示「未保存」。
+        // 原来这里预填展示文案再塞进 EXTRA_PATH，会让崩溃页把一句人话当路径用。
+        var saved: String? = null
         // 外部媒体目录不可写（未挂载、权限被回收）时回退应用私有目录：
         // 只试一次外部路径会让崩溃日志彻底丢失，而这正是排查问题唯一的一手材料。
         val candidates =
@@ -109,7 +130,16 @@ object CrashGuard {
                 try {
                     dir.mkdirs()
                     val f = File(dir, "crash-$ts.txt")
-                    f.writeText(body)
+                    // 先写 .tmp 再改名：写到一半失败（磁盘满、FUSE 错误）时不会留下
+                    // 截断的 crash 文件，读的一方也就不会看到缺失尾部的假现场。
+                    val tmp = File(dir, "crash-$ts.txt.tmp")
+                    try {
+                        tmp.writeText(body)
+                        if (!tmp.renameTo(f)) throw java.io.IOException("rename 失败: $tmp")
+                    } catch (e: Throwable) {
+                        tmp.delete()
+                        throw e
+                    }
                     saved = f.absolutePath
                     true
                 } catch (_: Throwable) {
@@ -123,7 +153,8 @@ object CrashGuard {
         // startActivity 抛 TransactionTooLargeException。只带尾部摘要，
         // 崩溃页按 EXTRA_PATH 从文件读全文（跨进程可读同一文件）。
         intent.putExtra(CrashActivity.EXTRA_LOG, tailForIntent(app, body))
-        intent.putExtra(CrashActivity.EXTRA_PATH, saved)
+        // 没有落盘成功就不带路径：让崩溃页自己显示「未保存」，而不是拿它当文件路径。
+        saved?.let { intent.putExtra(CrashActivity.EXTRA_PATH, it) }
         try {
             app.startActivity(intent)
         } catch (e: Throwable) {
@@ -182,28 +213,11 @@ object CrashGuard {
 class CrashActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val path = intent.getStringExtra(EXTRA_PATH) ?: getString(R.string.crash_not_saved)
+        // 没有落盘成功时 Intent 里不带路径：不把「未保存」这种展示文案当路径用。
+        val path = intent.getStringExtra(EXTRA_PATH)
         // 优先从文件读全文：Intent 只带尾部摘要（Binder 事务上限），
         // 文件读失败（未写入/被清理）才退回摘要。上限防异常大文件撑爆内存。
         val fallback = intent.getStringExtra(EXTRA_LOG) ?: getString(R.string.crash_no_log)
-        val log =
-            runCatching {
-                val f = File(path)
-                if (!f.isFile || f.length() <= 0) return@runCatching fallback
-                // OCR #819：整读 8MB 会变成 ~16MB String 喂给可选中的 TextView，
-                // 布局/测量足以让这个「必须活下来」的页面卡死或 OOM。
-                // 超过 UI 安全上限只读尾部（与 tailForIntent 同思路），保留最新现场。
-                if (f.length() <= MAX_CRASH_FILE_BYTES) {
-                    f.readText()
-                } else {
-                    java.io.RandomAccessFile(f, "r").use { raf ->
-                        raf.seek(f.length() - MAX_CRASH_FILE_BYTES)
-                        val tail = ByteArray(MAX_CRASH_FILE_BYTES.toInt())
-                        raf.readFully(tail)
-                        "(日志过大，仅显示最后 256KB)\n" + String(tail, Charsets.UTF_8)
-                    }
-                }
-            }.getOrDefault(fallback)
         val pad = (16 * resources.displayMetrics.density).toInt()
 
         val root =
@@ -218,14 +232,20 @@ class CrashActivity : Activity() {
             }
         val pathView =
             TextView(this).apply {
-                text = getString(R.string.crash_log_path, path)
+                text =
+                    if (path == null) {
+                        getString(R.string.crash_not_saved)
+                    } else {
+                        getString(R.string.crash_log_path, path)
+                    }
                 textSize = 12f
                 setPadding(0, pad / 2, 0, pad / 2)
             }
         val scroll = ScrollView(this)
         val content =
             TextView(this).apply {
-                text = log
+                // 先显示 Intent 摘要：崩溃页必须尽快出首帧，文件全文随后异步补上。
+                text = fallback
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
                 setTextIsSelectable(true)
@@ -244,7 +264,52 @@ class CrashActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(btn)
         setContentView(root)
+        // 文件全文放到后台线程读：最多 256KB，外部/FUSE 存储可能很慢，同步读会拖住
+        // 首帧，甚至在这个「必须出画面」的页面上弹 ANR。读完再替换文本。
+        // 连线程都起不来（OOM）时保持摘要显示，不能让崩溃页自己再崩一次。
+        if (path != null) {
+            runCatching {
+                Thread({
+                    val log = readLog(path)
+                    if (log != null) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) content.text = log
+                        }
+                    }
+                }, "coda-crash-read").apply { isDaemon = true }.start()
+            }
+        }
     }
+
+    /**
+     * 读崩溃文件全文；超过单屏上限只读尾部。
+     * 返回 null 表示文件不可用或读失败，调用方保留 Intent 摘要。
+     */
+    private fun readLog(path: String): String? =
+        runCatching {
+            val f = File(path)
+            if (!f.isFile || f.length() <= 0) return@runCatching null
+            // OCR #819：整读 8MB 会变成 ~16MB String 喂给可选中的 TextView，
+            // 布局/测量足以让这个「必须活下来」的页面卡死或 OOM。
+            // 超过 UI 安全上限只读尾部（与 tailForIntent 同思路），保留最新现场。
+            if (f.length() <= MAX_CRASH_FILE_BYTES) {
+                f.readText()
+            } else {
+                java.io.RandomAccessFile(f, "r").use { raf ->
+                    // 按字节 seek 可能落在 UTF-8 多字节序列中间：先丢弃被截断的
+                    // 首行（读到第一个换行），从整行处开始解码，避免开头乱码。
+                    val startByte = (raf.length() - MAX_CRASH_FILE_BYTES).coerceAtLeast(0)
+                    raf.seek(startByte)
+                    raf.readLine()
+                    // 用 seek 之后的剩余字节数读取：文件长度在期间变化也不会
+                    // readFully 抛 EOFException，导致整段日志退回更短的摘要。
+                    val size = (raf.length() - raf.filePointer).coerceIn(0L, MAX_CRASH_FILE_BYTES).toInt()
+                    val tail = ByteArray(size)
+                    raf.readFully(tail)
+                    "(日志过大，仅显示最后 256KB)\n" + String(tail, Charsets.UTF_8)
+                }
+            }
+        }.getOrNull()
 
     companion object {
         const val EXTRA_LOG = "log"

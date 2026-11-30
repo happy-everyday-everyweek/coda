@@ -69,6 +69,15 @@ class TerminalPage(
     private var process: Process? = null
     private var writer: OutputStream? = null
     private var started = false
+
+    /**
+     * 启动代次：start() 与 stop() 都会自增。
+     *
+     * ensureEnv/background 都是异步的，回调可能晚于 stop() 才回来。发起时记下
+     * 代次，回调开头比对，不一致就丢弃，避免页面已关或已换新会话时还去
+     * attach 一个没人管的 shell（OCR r1 high）。
+     */
+    private var generation = 0
     private var refreshScheduled = false
     private var follow = true
     private var ctrlArmed = false
@@ -343,12 +352,20 @@ class TerminalPage(
         // 输入法就会跟着走，键盘看起来像被莫名收起。
         refocusInput()
         var out = bytes
-        val plain = !ctrlArmed && !altArmed
-        if (ctrlArmed && out.length == 1) out = controlCode(out[0]).toString()
-        if (altArmed) out = "\u001b$out"
+        // 只有 Ctrl 真的映射出控制码才算组合键（OCR r1 high）：按控制码生成前的状态
+        // 判断，会把 Ctrl+/、Ctrl+1 这类未映射组合也直发，字节进了 shell 却不进本地
+        // echo，随后退格因为 echo 为空而删不掉（sendKeyEvent 已按 realCtrl 修正）。
+        var ctrlMapped = false
+        if (ctrlArmed && out.length == 1) {
+            val mapped = controlCode(out[0])
+            ctrlMapped = mapped != out[0]
+            out = mapped.toString()
+        }
+        val escPrefix = altArmed
+        if (escPrefix) out = "\u001b$out"
         // 无修饰键的可打印字符要走 typeText：直接 writeRaw 时字符进了 shell 却不进本地
         // echo，随后退格因为 echo 为空而不发 DEL，那个字符就删不掉了（#566）。
-        if (plain && out.length == 1 && out[0] >= ' ' && out[0] != '\u007f') {
+        if (!ctrlMapped && !escPrefix && out.length == 1 && out[0] >= ' ' && out[0] != '\u007f') {
             typeText(out)
         } else {
             writeRaw(out)
@@ -423,9 +440,13 @@ class TerminalPage(
                         setModifiers(false, false)
                         if (body.length == 1) {
                             val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
-                            val out = if (hadAlt) "\u001b$mapped" else mapped.toString()
-                            writeRaw(out)
-                            return true
+                            // 未映射的 Ctrl 组合按普通字符走 typeText（OCR r1 high）：
+                            // 直发会绕过本地回显，退格 DEL 与转录对不上。
+                            if (hadAlt || mapped != body[0]) {
+                                val out = if (hadAlt) "\u001b$mapped" else mapped.toString()
+                                writeRaw(out)
+                                return true
+                            }
                         }
                     }
                     typeText(body)
@@ -537,7 +558,9 @@ class TerminalPage(
                 else -> {
                     // 送达失败不进回显（OCR #821）：否则转录显示打过的字，
                     // 实际没人收，退格还会按错误的长度发 DEL。
-                    if (writeRaw(char.toString())) echo.append(char)
+                    // 控制字符只送会话、不进回显（OCR r1 high）：typeText 是本地回显
+                    // API，把 TAB/ESC 追进 echo 后，退格 DEL 数量与转录就对不上。
+                    if (writeRaw(char.toString()) && char >= ' ') echo.append(char)
                 }
             }
         }
@@ -575,7 +598,11 @@ class TerminalPage(
         started = true
         status.text = "正在启动会话"
         status.visibility = View.VISIBLE
+        // 记下本次启动的代次（OCR r1 high）：stop() 自增后，这里迟到的回调
+        // 一律作废，不会在页面已关或已重启后仍去 attach 旧会话。
+        val token = ++generation
         host.ensureEnv { ready ->
+            if (token != generation) return@ensureEnv
             if (!ready) {
                 status.text = "环境未就绪"
                 appendNote("环境未就绪，无法启动会话。")
@@ -595,8 +622,16 @@ class TerminalPage(
                     builder.redirectErrorStream(true)
                     builder.start()
                 },
-                then = { session -> attach(session) },
+                then = { session ->
+                    if (token != generation) {
+                        // 页面已关/已重启：这个会话没人要了，收掉它（OCR r1 high）。
+                        runCatching { session.destroy() }
+                        return@background
+                    }
+                    attach(session, token)
+                },
                 onError = {
+                    if (token != generation) return@background
                     status.text = "会话启动失败"
                     appendNote("会话启动失败。")
                 },
@@ -604,7 +639,16 @@ class TerminalPage(
         }
     }
 
-    private fun attach(session: Process) {
+    private fun attach(
+        session: Process,
+        token: Int,
+    ) {
+        // 回调到达时页面已关或已重开（OCR r1 high）：不能再挂会话，否则会把
+        // 新会话当成 stale 销毁。这次起出来的进程没人要，直接收掉。
+        if (token != generation) {
+            runCatching { session.destroy() }
+            return
+        }
         // 上一个会话如果还没退干净，先把它的引用换下来并收尾，避免重启时泄漏。
         val stale = process
         if (stale != null && stale !== session) {
@@ -686,16 +730,20 @@ class TerminalPage(
 
     private fun stop() {
         started = false
-        // 清掉在途输出缓冲（OCR #821）：旧 reader 可能已缓冲数据且 pump
-        // 已排队，不清会把上一会话的输出渲染进新会话。
+        // 递增启动代次（OCR r1 high）：在途的 ensureEnv/background 回调据此作废，
+        // 页面关闭或重开会话后不会再 attach 一个没人管的 shell。
+        generation++
+        // 先作废旧会话身份，再在同一把锁里清空缓冲（OCR r1 high）：顺序反了时，
+        // 已通过外层身份检查的 reader 会抢在清空与置 null 之间拿到锁，把迟到块
+        // 留在 incoming 里，被新会话的 pump 渲染出来。
+        // 先取出引用再置 null：顺序反了（先置 null 再读）会让 destroy 永远走不到。
+        val alive = process
+        process = null
+        writer = null
         synchronized(incomingLock) { incoming.setLength(0) }
         // 复位调度旗标（OCR r10 high）：旧 pump 还占着 true 时，新 reader 的
         // compareAndSet 会失败，新会话的首批输出永远没人排泵。
         pumpScheduled.set(false)
-        // 先把引用取下来再清空：顺序反了（先置 null 再读）会让 destroy 永远走不到。
-        val alive = process
-        process = null
-        writer = null
         if (alive == null) return
         // 关流 + destroy + destroyForcibly：bash 卡在读写上时，单靠 destroy 不一定
         // 能让它退出，留着会一直占着一个进程和一条 pipe。
@@ -746,7 +794,11 @@ class TerminalPage(
         pending.append(chunk)
         // 一直不出现换行（例如二进制输出）时 pending 会无限长，先截断再继续。
         if (pending.length > MAX_PENDING) {
-            pending.delete(0, pending.length - MAX_PENDING)
+            var cut = pending.length - MAX_PENDING
+            // 不切代理对（OCR r1）：截断点落在高代理后会让保留区以孤儿低代理开头，
+            // 与 reader 侧清 incoming 时的截断口径保持一致。
+            if (cut > 0 && cut < pending.length && Character.isHighSurrogate(pending[cut - 1])) cut++
+            pending.delete(0, cut)
             // 提示只加一次（OCR low #828）：二进制输出每泵一次都会超限，逐次追加会把
             // 转录刷满同一句话。等有正常行流过（消费到换行）再允许下一次提示。
             if (!truncatedNoticeShown) {

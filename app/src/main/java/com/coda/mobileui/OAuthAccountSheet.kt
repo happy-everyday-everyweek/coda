@@ -60,6 +60,10 @@ class OAuthAccountSheet(
     private var caps: OAuthAccounts.Capabilities? = null
     private var working = false
 
+    /** 卡片已关闭：在途请求回到主线程后不能再碰视图、弹提示或回调上一级。 */
+    @Volatile
+    private var closed = false
+
     private fun dp(v: Float): Int = (v * host.resources.displayMetrics.density + 0.5f).toInt()
 
     private fun color(
@@ -113,7 +117,13 @@ class OAuthAccountSheet(
         }
         primaryAction("签到") { checkin() }
         secondaryAction("关闭") { self -> self.dismiss() }
-        onDismiss { io.shutdown() }
+        onDismiss {
+            // shutdown() 只拒绝新任务，已在排队/执行的请求仍会把回调投回主线程。
+            // 关闭后统一作废：丢弃还没跑的回调，并让新投回来的回调看到 closed。
+            closed = true
+            main.removeCallbacksAndMessages(null)
+            io.shutdown()
+        }
     }
 
     fun show() {
@@ -140,8 +150,9 @@ class OAuthAccountSheet(
         submit {
             // 读接口在后台线程，异常不接住会直接杀死进程；接住后要在界面上给出结果，
             // 不能把界面留在“正在读取账号状态…”。
+            // 只接 Exception：OOM 这类致命 Error 不能被盖成一次普通的读取失败。
             val loaded =
-                runCatching {
+                try {
                     val c = OAuthAccounts.capabilities(host, provider)
                     // 列表里找不到它，说明账号已经在插件侧被删掉了。这时不能拿旧快照当最新，
                     // 否则界面会继续显示健康度、额度并放行签到/删除（#583）。
@@ -150,58 +161,67 @@ class OAuthAccountSheet(
                             .list(host, provider)
                             .firstOrNull { it.authIndex == account.authIndex }
                     Triple(c, found ?: account, found == null)
-                }
-            main.post {
-                loaded
-                    .onSuccess { (c, fresh, removed) ->
-                        caps = c
-                        account = fresh
-                        accountRemoved = removed
-                        render()
-                    }.onFailure { e ->
+                } catch (e: Exception) {
+                    main.post {
+                        // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，不再碰视图与回调。
+                        if (closed || !hostSheet.isShowing) return@post
                         renderLoadFailure(e)
                     }
+                    return@submit
+                }
+            main.post {
+                // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，不再碰视图与回调。
+                if (closed || !hostSheet.isShowing) return@post
+                val (c, fresh, removed) = loaded
+                caps = c
+                account = fresh
+                accountRemoved = removed
+                render()
             }
         }
     }
 
     /**
-     * 提交一个后台任务。
+     * 提交一个后台任务，返回是否真的提交成功。
      *
      * 面板关闭时 onDismiss 已经 shutdown 线程池，此后任何延迟提交都会抛
      * RejectedExecutionException——它发生在主线程，等于直接崩溃。关闭后的回调直接丢弃。
+     * 调用方据此复位 working 这类“已占用”标记，否则之后每次动作都会静默空转。
      */
-    private fun submit(block: () -> Unit) {
+    private fun submit(block: () -> Unit): Boolean =
         try {
             io.execute(block)
+            true
         } catch (e: RuntimeException) {
             if (!OAuthSheetErrors.isPoolClosed(e)) throw e
+            false
         }
-    }
 
     /** 读取失败也要有可见结果，否则卡片会一直停在加载态。 */
     private fun renderLoadFailure(e: Throwable) {
-        val col = column ?: return
-        col.removeAllViews()
-        col.addView(hint(OAuthSheetErrors.reloadMessage(e)))
         // 失败不能是死路（OCR #820）：caps 停在 null 时签到只会一直提示
         // 「正在读取平台能力」，必须给重试入口；主按钮也换成重试。
-        col.addView(
-            android.widget.TextView(host).apply {
-                text = "重试"
-                textSize = 15f
-                setTextColor(primary)
-                setPadding(0, dp(12f), 0, dp(12f))
-                isClickable = true
-                setOnClickListener {
-                    renderLoading()
-                    reload()
-                }
-            },
-        )
+        // primaryAction() 只改字段，卡片已经显示，必须走 refreshContent 才会重建可见页脚。
         hostSheet.primaryAction("重试") {
             renderLoading()
             reload()
+        }
+        hostSheet.refreshContent { col ->
+            column = col
+            col.addView(hint(OAuthSheetErrors.reloadMessage(e)))
+            col.addView(
+                android.widget.TextView(host).apply {
+                    text = "重试"
+                    textSize = 15f
+                    setTextColor(primary)
+                    setPadding(0, dp(12f), 0, dp(12f))
+                    isClickable = true
+                    setOnClickListener {
+                        renderLoading()
+                        reload()
+                    }
+                },
+            )
         }
     }
 
@@ -213,21 +233,28 @@ class OAuthAccountSheet(
     }
 
     private fun render() {
-        val col = column ?: return
-        col.removeAllViews()
+        // 页脚主按钮属于卡片而不是内容区，重画内容时要一起还原：
+        // 读取失败时它被换成了「重试」，成功重读后必须回到「签到」；账号被删则换成「关闭」。
+        // primaryAction() 只改字段，卡片已经显示，必须配合 refreshContent 才会重建可见页脚。
         if (accountRemoved) {
-            // 账号已不存在：只说明状态，不再渲染健康度、额度与任何动作入口（#583）。
-            // 卡片底部的主按钮是配置在卡片上的，不跟着内容区走，这里一并换成关闭。
             hostSheet.primaryAction("关闭") { self -> self.dismiss() }
-            col.addView(hint("该账号已不存在，可能已在插件面板中被删除。"))
-            col.addView(hint("关闭这张卡片后重新打开列表即可看到最新账号。"))
-            return
+        } else {
+            hostSheet.primaryAction("签到") { checkin() }
         }
-        col.addView(healthCard())
-        col.addView(creditsCard())
-        col.addView(checkinCard())
-        col.addView(actionRow())
-        col.addView(deleteRow())
+        hostSheet.refreshContent { col ->
+            column = col
+            if (accountRemoved) {
+                // 账号已不存在：只说明状态，不再渲染健康度、额度与任何动作入口（#583）。
+                col.addView(hint("该账号已不存在，可能已在插件面板中被删除。"))
+                col.addView(hint("关闭这张卡片后重新打开列表即可看到最新账号。"))
+                return@refreshContent
+            }
+            col.addView(healthCard())
+            col.addView(creditsCard())
+            col.addView(checkinCard())
+            col.addView(actionRow())
+            col.addView(deleteRow())
+        }
     }
 
     /** 健康度卡：大字状态 + 一句解释，颜色跟着状态走。 */
@@ -664,26 +691,35 @@ class OAuthAccountSheet(
     ) {
         if (working) return
         working = true
-        submit {
-            val result =
-                runCatching(block).getOrElse {
-                    OAuthAccounts.Outcome(false, it.message ?: "操作失败")
-                }
-            main.post {
-                working = false
-                Toast.makeText(host, result.message, Toast.LENGTH_LONG).show()
-                if (result.ok) {
-                    onChanged()
-                    if (onSuccess != null) {
-                        onSuccess()
-                        // 页面已经关掉或换走：不再刷新，避免操作已移除的视图
-                        return@post
+        // 线程池已关闭时提交会失败：复位 working，否则之后每次动作都成了静默空操作。
+        val submitted =
+            submit {
+                // 只接 Exception：OOM 这类致命 Error 不能被盖成一次普通的操作失败。
+                val result =
+                    try {
+                        block()
+                    } catch (e: Exception) {
+                        OAuthAccounts.Outcome(false, e.message ?: "操作失败")
                     }
+                main.post {
+                    working = false
+                    // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，别再弹提示、
+                    // 回调上一级或刷新视图。
+                    if (closed || !hostSheet.isShowing) return@post
+                    Toast.makeText(host, result.message, Toast.LENGTH_LONG).show()
+                    if (result.ok) {
+                        onChanged()
+                        if (onSuccess != null) {
+                            onSuccess()
+                            // 页面已经关掉或换走：不再刷新，避免操作已移除的视图
+                            return@post
+                        }
+                    }
+                    // 无论成败都重读一次，避免界面停在旧状态。
+                    reload()
                 }
-                // 无论成败都重读一次，避免界面停在旧状态。
-                reload()
             }
-        }
+        if (!submitted) working = false
     }
 
     private fun checkin() {

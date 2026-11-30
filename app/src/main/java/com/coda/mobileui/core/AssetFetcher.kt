@@ -92,9 +92,9 @@ internal object AssetFetcher {
         if (cancel?.isCancelled == true) throw CancellationException("资产获取已取消：${target.name}")
         // 1. 已经就位：先校验，避免把上次写坏的半截文件当成好的。
         // 只判 isFile，不额外要求非空：合法的空资源（spec.size == 0）也该能复用，
-        // 有效性交给 verify 判断——它在没给 size 与 sha256 时才退化为「文件非空」。
+        // 有效性交给 verify 判断——size == 0 且无 sha256 时不限制长度，空文件也合法。
         if (target.isFile) {
-            if (verify(target, spec)) {
+            if (verify(target, spec, cancel)) {
                 onLog("已就位：${target.name}")
                 return true
             }
@@ -112,7 +112,23 @@ internal object AssetFetcher {
 
         // 2. 先看 APK 内有没有。
         if (assetExists(ctx, spec.assetPath)) {
-            if (extractAsset(ctx, spec.assetPath, tmp) && verify(tmp, spec)) {
+            // 释放可能拷贝上百 MB：开始前先查取消（#776），别让用户退出页面后还白等一次解压。
+            if (cancel?.isCancelled == true) throw CancellationException("资产获取已取消：${target.name}")
+            val extracted = extractAsset(ctx, spec.assetPath, tmp, cancel)
+            if (cancel?.isCancelled == true) {
+                runCatching { tmp.delete() }
+                throw CancellationException("资产获取已取消：${target.name}")
+            }
+            // OCR：解压本身失败（磁盘满/权限/其他本地 I/O）与「内容校验不过」不是一回事。
+            // 前者转下载会撞上同一个本地写错误、白烧带宽，按写入失败快速失败
+            // （与下面就位失败的处理一致）；只有解压成功但内容对不上才换下载源。
+            if (!extracted) {
+                AppLog.w(TAG, "释放资产失败（本地 I/O） ${target.name}")
+                onLog("释放资产失败（写入）：${target.name}")
+                runCatching { tmp.delete() }
+                return false
+            }
+            if (verify(tmp, spec, cancel)) {
                 when (val placed = AssetPlacement.place(tmp, target)) {
                     is AssetPlacement.Result.Placed -> {
                         onLog("从安装包释放：${target.name}")
@@ -166,7 +182,7 @@ internal object AssetFetcher {
             // 每个源开试前查取消（#776）：用户退出页面后镜像循环不得继续跑。
             if (cancel?.isCancelled == true) {
                 // 这里原先删 tmp，但 tmp 是解压用的临时文件（上面各分支已删或从未创建），
-                // 下载分片由 Downloader 自己清理（OCR low #860）。
+                // 下载分片按续传契约由 Downloader 保留，残留由 sweepStaleParts 清扫（OCR low #860）。
                 throw CancellationException("资产获取已取消：${target.name}")
             }
             val url = GhMirrors.wrap(m.prefix, spec.remoteUrl)
@@ -208,6 +224,17 @@ internal object AssetFetcher {
                 }
 
                 DownloadOutcome.Kind.PLACE_FAILED -> {
+                    // OCR：Downloader.fetch 也可能在联网之前就返回 PLACE_FAILED
+                    // （目标父目录建不出来，见 Downloader 的「无法创建下载目录」分支），
+                    // 此时 res.bytes == 0 且 res.partial == null。既没下也没校验，
+                    // 记成 VERIFIED 会把账本记脏、日志还谎称「下载成功」。这种本地失败
+                    // 换源也必撞同一堵墙，如实报错并终止，不再试后面的镜像。
+                    if (res.bytes <= 0 && res.partial == null) {
+                        AppLog.w(TAG, "资产落盘位置不可用 ${target.name} 来源=${m.id}：${res.detail}")
+                        onLog("${m.id} 写入位置不可用：${res.detail}")
+                        errors.append(m.id).append(":place ")
+                        break
+                    }
                     // 下载与校验都成功了，失败在写入。不能不记分也不能不记错误，
                     // 否则最后只剩一句「所有源都失败：」而详情是空的。
                     MirrorScoreboard.record(
@@ -230,7 +257,10 @@ internal object AssetFetcher {
                 DownloadOutcome.Kind.CANCELLED -> {
                     // 取消不是「这次失败，换下一个源」：吞掉它会让协程取消失效，
                     // 循环继续跑下去，用户已经退出页面了下载还在继续。
-                    // 分片由 Downloader 内部删除，这里不再做一次空操作（OCR low #860）。
+                    // 分片按续传契约由 Downloader 保留：resume=true 时取消不清半成品
+                    // 与 sidecar，下次入口接着下；残留靠下次 sweepStaleParts 清扫
+                    // 24h 前的孤儿。这里原先还删过解压用的 tmp，但该临时文件早已删除
+                    // 或从未创建，是空操作，去掉（OCR low #860）。
                     throw CancellationException("资产获取已取消：${target.name}")
                 }
 
@@ -260,19 +290,29 @@ internal object AssetFetcher {
                     errors.append(m.id).append(":fail ")
                 }
             }
-            runCatching { tmp.delete() }
         }
         // 已经下载并校验通过、只是没写进去：再试一次就位（比如目标是目录这种情况，
         // 用户清理后重试就能成功），不要让用户为一个本地写入问题重新下载几十 MB。
         verifiedTmp?.let { kept ->
-            if (kept.isFile && verify(kept, spec)) {
-                val retry = AssetPlacement.place(kept, target)
-                if (retry is AssetPlacement.Result.Placed) {
-                    onLog("重试写入成功：${target.name}")
-                    return true
+            if (kept.isFile && verify(kept, spec, cancel)) {
+                when (val retry = AssetPlacement.place(kept, target)) {
+                    is AssetPlacement.Result.Placed -> {
+                        onLog("重试写入成功：${target.name}")
+                        return true
+                    }
+
+                    is AssetPlacement.Result.Failed -> {
+                        // OCR：重试仍失败说明存储问题（目录/只读/满盘），用户没机会在本次调用里修好。
+                        // 这份文件已经校验通过，而且 Downloader 续传用的 `.part` 是确定性名字，
+                        // 下次 ensure 能凭它本地校验/续传，不必重下整份资产——现在删掉才是白费带宽。
+                        // 陈旧孤儿交给 sweepStaleParts 按 24h 清扫，这里保留。
+                        AppLog.w(TAG, "重试就位仍失败 ${target.name}：${retry.reason}，保留临时文件待下次复用")
+                    }
                 }
+            } else {
+                // 文件不存在或内容校验不过：留着没用，删掉重下。
+                runCatching { kept.delete() }
             }
-            runCatching { kept.delete() }
         }
         onLog("所有源都失败：$errors")
         // 汇总一行：排错了要看是哪几类失败（:fail 连不上，:hash 内容被改写）。
@@ -290,31 +330,52 @@ internal object AssetFetcher {
             MirrorScoreboard.Net.OTHER -> "其他网络"
         }
 
-    /** 按 spec 校验文件；spec 没给 sha256 也没有 size 时退化为「文件非空」。 */
+    /**
+     * 按 spec 校验文件。
+     *
+     * spec 没给 sha256 时只看长度：size 为 0 表示不校验长度（合法空资产也算通过），
+     * 明确给了正长度才要求长度一致。传 [cancel] 且被触发时抛 [CancellationException]。
+     */
     fun verify(
         file: File,
         spec: Spec,
+        cancel: Downloader.Cancel? = null,
     ): Boolean {
         if (!file.isFile) return false
         if (spec.size > 0 && file.length() != spec.size) return false
         val want = spec.sha256?.trim()?.lowercase()
-        if (want.isNullOrEmpty()) return file.length() > 0
-        val got = sha256(file) ?: return false
+        // OCR：spec 约定 size == 0 表示「不校验长度」，合法的空资产也该能复用；
+        // 旧实现无条件要求非空，会把空资源判成校验失败、删掉后永远拿不到。
+        if (want.isNullOrEmpty()) return spec.size == 0L || file.length() > 0
+        val got = sha256(file, cancel) ?: return false
         return got.equals(want, ignoreCase = true)
     }
 
-    fun sha256(file: File): String? =
+    /**
+     * 文件 SHA-256；读盘失败返回 null。
+     *
+     * 大文件算哈希要很久：传 [cancel] 时每块前查一次取消。runCatching 会把
+     * [CancellationException] 也吞成 null（退化成「校验失败」去转下载），
+     * 所以必须在这里原样抛出去。
+     */
+    fun sha256(
+        file: File,
+        cancel: Downloader.Cancel? = null,
+    ): String? =
         runCatching {
             val md = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->
                 val buf = ByteArray(256 * 1024)
                 while (true) {
+                    if (cancel?.isCancelled == true) throw CancellationException("资产校验已取消：${file.name}")
                     val n = input.read(buf)
                     if (n <= 0) break
                     md.update(buf, 0, n)
                 }
             }
             md.digest().joinToString("") { "%02x".format(it) }
+        }.onFailure { e ->
+            if (e is CancellationException) throw e
         }.getOrNull()
 
     // ---------- assets ----------
@@ -324,16 +385,34 @@ internal object AssetFetcher {
         path: String,
     ): Boolean = runCatching { ctx.assets.open(path).use { true } }.getOrDefault(false)
 
+    /**
+     * 把 APK 内资产释放到 [out]；失败返回 false。
+     *
+     * 拷贝动辄几十上百 MB，传 [cancel] 时每块前查一次取消：不能等整份拷贝
+     * 跑完才在调用点发现取消。[CancellationException] 必须原样抛出，不能被
+     * runCatching 吞成「解压失败」。
+     */
     private fun extractAsset(
         ctx: Context,
         path: String,
         out: File,
+        cancel: Downloader.Cancel? = null,
     ): Boolean =
         runCatching {
             ctx.assets.open(path).use { input ->
-                FileOutputStream(out).use { o -> input.copyTo(o, 256 * 1024) }
+                FileOutputStream(out).use { o ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        if (cancel?.isCancelled == true) throw CancellationException("资产释放已取消：${out.name}")
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        o.write(buf, 0, n)
+                    }
+                }
             }
             true
+        }.onFailure { e ->
+            if (e is CancellationException) throw e
         }.getOrDefault(false)
 
     // ---------- 下载 ----------

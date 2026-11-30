@@ -21,6 +21,10 @@ object WorkspaceFiles {
     /** FileProvider 的 authority，与 AndroidManifest 里的声明保持一致。 */
     private fun authority(context: Context): String = "${context.packageName}.workspacefiles"
 
+    /** file_paths.xml 中能映射到实际目录的根标签；之外的标签按未识别处理（OCR medium）。 */
+    private val knownRootTags =
+        setOf("files-path", "cache-path", "external-path", "external-files-path", "external-cache-path", "root-path")
+
     /** URI 生成失败的两种原因，调用方据此决定提示文案（#554）。 */
     sealed class Result {
         data class Ok(val uri: Uri) : Result()
@@ -66,8 +70,9 @@ object WorkspaceFiles {
                         var sub = parser.getAttributeValue(null, "path").orEmpty().trim('/')
                         while (sub.startsWith("./")) sub = sub.substring(2)
                         if (sub == ".") sub = ""
+                        val tag = parser.name
                         val base =
-                            when (parser.name) {
+                            when (tag) {
                                 "files-path" -> app.filesDir
                                 "cache-path" -> app.cacheDir
                                 "external-path" -> android.os.Environment.getExternalStorageDirectory()
@@ -79,10 +84,17 @@ object WorkspaceFiles {
                         if (base != null) {
                             val f = if (sub.isEmpty()) base else File(base, sub)
                             out += runCatching { f.canonicalFile }.getOrDefault(f)
-                        } else {
+                        } else if (tag in knownRootTags) {
                             // 外置存储未挂载时 getExternalFilesDir 返回 null（OCR r10）：
                             // 不能把残缺根列表永久缓存，挂载恢复后要能重解析。
                             anyBaseNull = true
+                        } else {
+                            // 未识别的标签（OCR medium）：映射不到实际目录，跳过该根。
+                            // 它与「根暂时为 null」是两回事——xml 声明与解析器脱节是确定性的，
+                            // 重试解析也修不好；先前混进 anyBaseNull 会让缓存永不建立，
+                            // canShare/explain 每次都重开解析器，正好抵消 #821 的缓存优化，
+                            // 而且没有任何日志。这里记一条告警并照常缓存其余根。
+                            AppLog.w("WorkspaceFiles", "file_paths.xml 含未识别标签 <$tag>，该根按不可共享处理")
                         }
                     }
                     event = parser.next()
@@ -113,7 +125,11 @@ object WorkspaceFiles {
         val target = runCatching { file.canonicalPath }.getOrNull() ?: return false
         // sharedRoots 返回的已是 canonical 根，这里不再逐个做 syscall。
         return sharedRoots(context).any { root ->
-            val base = root.path
+            // root-path 声明的根是 File("/")，path 为 "/"：直接拼分隔符会得到 "//"，
+            // 任何真实路径都匹配不上，整个根被判 OutOfScope（OCR medium）。
+            // FileProvider 的 SimplePathStrategy 用不带分隔符的 startsWith(rootPath) 比较，
+            // "/" 根是放行的；先剥掉尾部分隔符再拼，与它的放行范围保持一致。
+            val base = root.path.trimEnd(File.separatorChar)
             target == base || target.startsWith(base + File.separator)
         }
     }

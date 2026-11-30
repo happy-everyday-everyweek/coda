@@ -96,7 +96,7 @@ object AgentAssets {
                 path = f.absolutePath,
                 body = body,
             )
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             // 解析失败要能定位到文件，而不是静默从列表里消失。
             AppLog.w("AgentAssets", "解析资产失败：${f.absolutePath} ${e.message}")
             null
@@ -126,6 +126,13 @@ object AgentAssets {
             // OCR #819：inside 对 target==root 也返回 true；根目录还不存在时
             // rename 会把根路径变成普通文件，list/save/delete 全部报废。与 delete 同规。
             if (!inside(target, root) || target == root) return "路径不在${kind.label}目录内"
+            // 文件名（技能是目录名）就是资产的磁盘标识，改名不会重命名文件：
+            // 放任下去 frontmatter 里的 name 会与磁盘身份悄悄分叉，list() 用旧路径
+            // 显示新名字，再新建同名资产就出现两个同名条目。
+            // 编辑对话框已禁用名称输入，这里只挡住经由 API 的改名请求；
+            // 以现有资产自身的 name（frontmatter 优先）为基准，避免误伤历史文件。
+            val currentName = if (target.exists()) parseFile(kind, target)?.name else null
+            if (currentName != null && currentName != name) return "编辑时不能重命名${kind.label}"
         } else {
             target =
                 when (kind) {
@@ -141,6 +148,10 @@ object AgentAssets {
             sb.append("name: \"").append(escape(name)).append("\"\n")
             if (description.isNotEmpty()) {
                 sb.append("description: \"").append(escape(description)).append("\"\n")
+            } else if (kind != Kind.COMMAND) {
+                // 子智能体 / 技能的 frontmatter 必须有 description，缺这一键会被运行时
+                // 忽略或拒绝；空描述也要显式写出来，否则界面报「已保存」但资产不生效。
+                sb.append("description: \"\"\n")
             }
             sb.append("---\n\n")
             sb.append(body)
@@ -159,7 +170,7 @@ object AgentAssets {
                 // 写失败（满盘）/rename 失败都要清掉残留 tmp，不留孤儿。
                 if (tmp.exists()) runCatching { tmp.delete() }
             }
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             "写入失败: ${t.message}"
         }
     }
@@ -189,7 +200,7 @@ object AgentAssets {
             } else {
                 f.delete()
             }
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             AppLog.w("AgentAssets", "删除资产失败：$path ${e.message}")
             false
         }

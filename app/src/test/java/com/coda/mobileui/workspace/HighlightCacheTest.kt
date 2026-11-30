@@ -108,12 +108,13 @@ class HighlightCacheTest {
 
     @Test
     fun `长度不变时用首个变化位置作阈值`() {
-        assertEquals(4, HighlightCache.removeFrom(previousLength = 10, currentLength = 10, firstChanged = 4))
+        // reusable 缺省为 false（安全默认），验证增量阈值路径须显式传 true。
+        assertEquals(4, HighlightCache.removeFrom(previousLength = 10, currentLength = 10, firstChanged = 4, reusable = true))
     }
 
     @Test
     fun `没有变化时阈值落在末尾`() {
-        assertEquals(10, HighlightCache.removeFrom(previousLength = 10, currentLength = 10, firstChanged = 10))
+        assertEquals(10, HighlightCache.removeFrom(previousLength = 10, currentLength = 10, firstChanged = 10, reusable = true))
     }
 
     @Test

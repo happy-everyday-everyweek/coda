@@ -59,6 +59,9 @@ class CodaBotPage(
     /** 当前运行时对应的配置指纹；人设、提示词、模型一变就需要重建。 */
     private var runtimeSignature = ""
 
+    /** 建这个运行时时的页面代际；open() 换代后据此强制重建。 */
+    private var runtimePageGeneration = -1
+
     /**
      * 运行时/页面代际（#150）。
      *
@@ -69,6 +72,14 @@ class CodaBotPage(
 
     /** 语音转写任务的代际（#151）：页面关闭或新录音开始时作废在途结果。 */
     private var asrGeneration = 0
+
+    /**
+     * 页面代际（#152）：只在 open()/close() 时自增。
+     *
+     * 不用 runtimeGeneration：改人设/模型/密钥时后者也会递增，那样附件拷贝、
+     * 历史读取在途时配置一变，成功的结果就会被误判为过期丢弃（附件还会留下孤儿文件）。
+     */
+    private var pageGeneration = 0
 
     /** 首屏只渲染最近这么多条，更早的点按钮再加，避免长会话一次建上千个 View。 */
     private var olderRemaining: List<CodaBotMessage> = emptyList()
@@ -85,7 +96,16 @@ class CodaBotPage(
         // 重建即换代：上一轮页面在途的回复/转写/附件结果都不该落到这一轮（#150 #151 #152）。
         runtimeGeneration++
         asrGeneration++
+        pageGeneration++
         pendingReply = null
+        // 开页前先收掉上一轮可能还在跑的录音：旧运行时会在 ensureRuntime 里重建，
+        // 但录音只有 close() 收，open() 不管就会一直占着麦克风。
+        if (recording) {
+            recording = false
+            removeCallbacks(recordingTimeout)
+            runCatching { recorder?.cancel() }
+            recorder = null
+        }
         removeAllViews()
         profile = CodaBotStore.profile(host)
         buildChat()
@@ -108,6 +128,8 @@ class CodaBotPage(
         runtimeSignature = ""
         // 代际自增：旧运行时的迟到回调据此丢弃，不再写进新会话（#150）。
         runtimeGeneration++
+        // 页面代际也自增：迟到的附件导入/历史读取据此删掉或丢弃（#152）。
+        pageGeneration++
         // 页面级状态一并复位：pendingReply 不清的话，重新进入后
         // 下一次 sendMessage 还会引用上次会话的那条消息（#156）。
         clearReply()
@@ -153,9 +175,12 @@ class CodaBotPage(
         // 一次 load 供比较与赋值两处用（OCR #824）：此前开页最多 4 次全盘读。
         val providers = runCatching { ProviderStore.load(context) }.getOrDefault(emptyList())
         val sig = signatureOf(profile, providers)
-        if (runtime != null && sig == runtimeSignature) return
+        // 页面代际变了也必须重建：open() 自增 runtimeGeneration 后，旧运行时回调
+        // 捕获的是上一代，留着它，它发来的每条回复都会被代际守卫丢弃。
+        if (runtime != null && sig == runtimeSignature && runtimePageGeneration == pageGeneration) return
         runtime?.let { runCatching { it.close() } }
         runtimeSignature = sig
+        runtimePageGeneration = pageGeneration
         // 捕获本次代际：旧运行时在途的回复回来时对不上，直接丢弃（#150）。
         val generation = ++runtimeGeneration
         runtime = CodaBotRuntime(host, profile) { message ->
@@ -165,15 +190,23 @@ class CodaBotPage(
                 // 页面暂离（对话框/别的 Activity 盖住、relayout 瞬时 detach）时
                 // 连守卫一起跳过会把消息整个丢掉——既不渲染也不进历史。
                 // 代际守卫已挡住旧运行时的迟到回复，落盘不依赖视图在不在窗口上。
-                if (!CodaBotStore.appendMessage(host, message)) toast("回复未能保存到本地历史")
-                if (!::messages.isInitialized || !isAttachedToWindow) return@runOnUiThread
-                // 已单独落盘，addBubble 不再重复写。
-                addBubble(message, persist = false)
-                // 皮肤里没有 done 这个 clip，用 celebrate 播一次庆祝再回 idle。
-                pet?.petView()?.setActivity("celebrate")
-                pet?.postDelayed({
-                    pet?.petView()?.setActivity(null)
-                }, 1400)
+                // 落盘放后台：磁盘写不能卡主线程，写完再回主线程渲染。
+                com.coda.mobileui.core.Bg.run {
+                    val saved = CodaBotStore.appendMessage(host, message)
+                    host.runOnUiThread {
+                        // 写盘期间页面换代：这条回复不再渲染进可能已重建的新页面。
+                        if (generation != runtimeGeneration) return@runOnUiThread
+                        if (!saved) toast("回复未能保存到本地历史")
+                        if (!::messages.isInitialized || !isAttachedToWindow) return@runOnUiThread
+                        // 已单独落盘，addBubble 不再重复写。
+                        addBubble(message, persist = false)
+                        // 皮肤里没有 done 这个 clip，用 celebrate 播一次庆祝再回 idle。
+                        pet?.petView()?.setActivity("celebrate")
+                        pet?.postDelayed({
+                            pet?.petView()?.setActivity(null)
+                        }, 1400)
+                    }
+                }
             }
         }
     }
@@ -339,7 +372,16 @@ class CodaBotPage(
         // 更早的历史放在顶部容器里，点「加载更早」时按批插入，首屏不会被长会话拖垮。
         olderHost = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
         messages.addView(olderHost, LinearLayout.LayoutParams(-1, -2))
-        renderHistory(CodaBotStore.messages(host))
+        // 历史读取放后台：长会话一次读盘并逐行解析，放在主线程会卡住开页。
+        // 捕获页面代际：读取期间关页/重开就丢弃这份历史，别画进新页面。
+        val historyGen = pageGeneration
+        com.coda.mobileui.core.Bg.run {
+            val history = CodaBotStore.messages(host)
+            host.runOnUiThread {
+                if (historyGen != pageGeneration || !::messages.isInitialized) return@runOnUiThread
+                renderHistory(history)
+            }
+        }
     }
 
     /**
@@ -389,6 +431,10 @@ class CodaBotPage(
 
     private var recorder: com.coda.mobileui.core.AsrTester.Recorder? = null
     private var recording = false
+
+    /** 系统识别器启动时捕获的 ASR 代际与输入框（#151）：迟到的转写不能写进新输入框。 */
+    private var fallbackAsrGeneration = 0
+    private var fallbackInput: MarkdownEditText? = null
 
     /**
      * 语音输入：点一下开始录音，再点一下结束并把这段音频交给项目自己的 ASR 封装转写，
@@ -497,6 +543,10 @@ class CodaBotPage(
     }
 
     private fun fallbackRecognizer() {
+        // 启动时捕获 ASR 代际与输入框（#151）：系统识别器可能停在别的 Activity 很久，
+        // 结果回来时页面已关闭或重建，迟到的转写必须丢弃，不能写进新的输入框。
+        fallbackAsrGeneration = asrGeneration
+        fallbackInput = if (::input.isInitialized) input else null
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "说吧，我在听")
@@ -526,8 +576,10 @@ class CodaBotPage(
         val target = java.io.File(dir, "${System.currentTimeMillis()}-$name")
         // 不用 runtimeGeneration（OCR #824）：改人设/模型/密钥都会递增它，
         // 拷贝在途时配置一变，成功拷完的文件被静默丢弃且永远留在磁盘。
-        // input !== targetInput 的同一性检查已覆盖页面重建的场景。
+        // 用页面代际：只有 open()/close() 才递增，页面关掉后 input 仍是旧视图，
+        // 单靠 input !== targetInput 判不出来，迟到结果会写进已分离的视图并落盘成孤儿文件（#152）。
         val targetInput = input
+        val targetPage = pageGeneration
         toast("正在读取附件…")
         com.coda.mobileui.core.Bg.run {
             val outcome =
@@ -554,8 +606,8 @@ class CodaBotPage(
                     runCatching { if (target.exists()) target.delete() }
                 }
             host.runOnUiThread {
-                if (!::input.isInitialized || input !== targetInput) {
-                    // 页面已重建：结果被丢弃，拷完的文件不能孤儿在 attachments 里。
+                // 页面代际变了（关页/重开）或输入框被换掉：结果丢弃，拷完的文件不能孤儿在 attachments 里。
+                if (targetPage != pageGeneration || !::input.isInitialized || input !== targetInput) {
                     runCatching { if (target.exists()) target.delete() }
                     return@runOnUiThread
                 }
@@ -595,8 +647,13 @@ class CodaBotPage(
             replyToFromUser = quoted?.fromUser ?: false,
         )
         // 写盘失败要让用户知道：气泡照样显示，但这条不会留在历史里（#142）。
-        if (!CodaBotStore.appendMessage(host, message)) toast("消息未能保存到本地历史")
+        // 落盘放后台：保存历史不能卡主线程，失败提示回到主线程再弹。
         addBubble(message)
+        com.coda.mobileui.core.Bg.run {
+            if (!CodaBotStore.appendMessage(host, message)) {
+                host.runOnUiThread { toast("消息未能保存到本地历史") }
+            }
+        }
         runtime?.send(text, message.replyToId, message.id) { error ->
             host.runOnUiThread {
                 pet.showError(error)
@@ -735,10 +792,10 @@ class CodaBotPage(
         olderRemaining = plan.remaining
         val chunk = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
         // 顶部插入会让视口内容整体下移，先记下锚点位置，插完再补回去。
-        // 锚在幸存的第一个近期气泡上（OCR #824）：exhausted 时「加载更早」
-        // 按钮会被移除，removed 视图的 top 停在旧值，grown 恒 0，
-        // 恰好在最后一批（可能最大）加载时视口跳变。
-        val survivor = messages.getChildAt(0)
+        // 锚在第一个近期气泡上：messages 的 child 0 是 olderHost（最先加入），
+        // 往它内部插 chunk 时它自己的 top 不变，拿它当锚 grown 恒 0，视口会跳（#152）。
+        // 也不能锚「加载更早」按钮：exhausted 时它会被移除，removed 视图的 top 停在旧值。
+        val survivor = messages.getChildAt(1)
         val anchorTop = survivor?.top ?: anchor.top
         val scrollY = scroll.scrollY
         olderHost.addView(chunk, CodaBotHistoryBatch.INSERT_INDEX)
@@ -776,9 +833,24 @@ class CodaBotPage(
         when (requestCode) {
             REQ_VOICE -> {
                 val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
-                if (text.isNotBlank()) {
+                // 代际或输入框对不上（页面已关闭/重建、又开了新录音）：迟到转写直接丢弃（#151）。
+                if (
+                    text.isNotBlank() &&
+                    fallbackAsrGeneration == asrGeneration &&
+                    ::input.isInitialized &&
+                    input === fallbackInput
+                ) {
                     val current = input.text?.toString().orEmpty()
-                    input.setText(current + text)
+                    // 与 finishRecording 同一套拼接：直接相接会把两次听写粘成一个词（low #153）。
+                    input.setText(
+                        if (current.isBlank()) {
+                            text
+                        } else if (current.last().isWhitespace()) {
+                            "$current$text"
+                        } else {
+                            "$current $text"
+                        },
+                    )
                     input.setSelection(input.text?.length ?: 0)
                 }
             }

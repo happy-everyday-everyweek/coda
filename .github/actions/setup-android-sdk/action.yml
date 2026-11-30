@@ -1,0 +1,158 @@
+name: 准备 Android SDK
+
+# 安装 Android 构建工具包（build-tools / platforms / NDK）并接受许可。
+#
+# 原先 build.yml、codeql.yml、dev-prerelease.yml、release.yml 各存一份近拷贝，
+# 只有细微差别（装哪些包、是否写 NDK 环境变量、sdkmanager 的兜底查找）。build-tools
+# /AGP 版本或 cmdline-tools 布局一变，四份就会各自漂移、只修到其中一处。
+# 抽成 composite action 后，容忍策略与安装失败判定只在这里维护一份。
+
+description: 安装 Android 构建工具包（build-tools / platforms / NDK）并接受许可，供各工作流共用。
+
+inputs:
+  build-tools:
+    description: 要安装的 build-tools 版本，例如 36.0.0。
+    required: false
+    default: "36.0.0"
+  platforms:
+    description: 要安装的 Android platform 版本（空格分隔，可为空），例如 "36"。
+    required: false
+    default: ""
+  ndk:
+    description: 要安装的 NDK 版本（可为空）；非空时额外写入 NDK 环境变量并作为输出。
+    required: false
+    default: ""
+
+outputs:
+  aapt2:
+    description: 已安装的 aapt2 可执行文件路径，供 -Pandroid.aapt2FromMavenOverride 使用。
+    value: ${{ steps.aapt2.outputs.aapt2 }}
+
+runs:
+  using: composite
+  steps:
+    - id: locate
+      name: 定位 sdkmanager
+      shell: bash
+      run: |
+        # glob 不匹配时 ls 非 0；bash -eo pipefail 下会直接终止本步，
+        # 而 2>/dev/null 又把原因吞了，只剩一个莫名其妙的退出码。兜住，
+        # 让下面「未找到 sdkmanager」的明确报错真正能走到。find 兜底同理：
+        # ANDROID_HOME 为空时会直接报错，也要兜住，否则同样是裸退出码。
+        SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)"
+        if [ -z "$SDKMANAGER" ]; then
+          SDKMANAGER="$(find "${ANDROID_HOME:-}" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1 || true)"
+        fi
+        echo "sdkmanager: $SDKMANAGER"
+        echo "sdkmanager=$SDKMANAGER" >> "$GITHUB_OUTPUT"
+
+    - name: 校验 sdkmanager
+      shell: bash
+      env:
+        SDKMANAGER: ${{ steps.locate.outputs.sdkmanager }}
+      run: |
+        # 找不到就直接在这里明确失败，否则后面只是执行空命令，错误会拖到
+        # Gradle 编译阶段才以难懂的 SDK 错误暴露。
+        [ -n "$SDKMANAGER" ] || {
+          echo "未找到 sdkmanager（ANDROID_HOME=$ANDROID_HOME）" >&2
+          exit 1
+        }
+
+    - name: 接受许可
+      shell: bash
+      env:
+        SDKMANAGER: ${{ steps.locate.outputs.sdkmanager }}
+      run: |
+        # 不用 android-actions/setup-android：它的 sdkmanager --licenses 在新版
+        # cmdline-tools 下会停在交互确认（Accept? y/N）并让整步失败。
+        ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
+
+    - name: 安装包
+      shell: bash
+      env:
+        # 输入一律经 env 传入：表达式若直接内插进 run，会在 shell 解析前展开，
+        # 调用方一旦传入事件派生的值就有命令注入风险。env 值只作为数据参与
+        # 变量展开，不会被当成脚本重新解析。
+        BUILD_TOOLS: ${{ inputs.build-tools }}
+        PLATFORMS: ${{ inputs.platforms }}
+        NDK_VERSION: ${{ inputs.ndk }}
+        SDKMANAGER: ${{ steps.locate.outputs.sdkmanager }}
+      run: |
+        # set -f：平台列表按空白拆分是有意的，但不希望其中的 glob 字符被按当前
+        # 工作区做路径展开（否则 sdkmanager 收到的是被替换后的文件名）。
+        set -f
+        packages="build-tools;$BUILD_TOOLS"
+        for p in $PLATFORMS; do
+          packages="$packages platforms;android-$p"
+        done
+        [ -z "$NDK_VERSION" ] || packages="$packages ndk;$NDK_VERSION"
+        echo "安装包：$packages"
+
+        # 逐个核对请求的包是否已就位。判定用「完整安装才会有的产物」：
+        # build-tools 看 aapt2、platform 看 android.jar、NDK 看 source.properties。
+        # 只看目录存在会把半下载/半解压的残次品误判为成功（OCR r4 low），
+        # 错误会拖到编译阶段才以 android.jar/NDK 找不到的形式暴露。
+        all_present() {
+          local miss=0
+          for pkg in $packages; do
+            case "$pkg" in
+              build-tools\;*)
+                v="${pkg#build-tools;}"
+                [ -x "$ANDROID_HOME/build-tools/$v/aapt2" ] || miss=1
+                ;;
+              platforms\;android-*)
+                v="${pkg#platforms;android-}"
+                [ -f "$ANDROID_HOME/platforms/android-$v/android.jar" ] || miss=1
+                ;;
+              ndk\;*)
+                v="${pkg#ndk;}"
+                [ -f "$ANDROID_HOME/ndk/$v/source.properties" ] || miss=1
+                ;;
+              *)
+                echo "无法判定安装产物路径的包：$pkg" >&2
+                miss=1
+                ;;
+            esac
+          done
+          [ "$miss" -eq 0 ]
+        }
+
+        # 镜像通常已预装这些包：先做本地核对，齐全就跳过 sdkmanager（它每次都会
+        # 向 SDK 仓库发请求，本 action 又在多个 job 反复调用）。缺了才真正安装。
+        if all_present; then
+          echo "所需包已就位，跳过 sdkmanager"
+        else
+          # 安装失败不能用 || true 吞掉（OCR low #26）：错误会延迟到编译步骤才暴露。
+          if ! "$SDKMANAGER" $packages > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
+            # 装失败但产物其实已齐全（重跑/离线）时按幂等处理，否则当场失败。
+            if ! all_present; then
+              cat "$RUNNER_TEMP/sdk-install.log" >&2
+              exit 1
+            fi
+          fi
+        fi
+
+    - name: 解析 aapt2 路径
+      id: aapt2
+      shell: bash
+      env:
+        BUILD_TOOLS: ${{ inputs.build-tools }}
+      run: |
+        # 优先用请求的 build-tools 版本；缺失时按版本号回退到已安装的最新一份。
+        # 在这里明确失败，而不是让后续 Gradle 在 Maven 解析 aapt2 处才暴露。
+        AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+        if [ ! -x "$AAPT2" ]; then
+          AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1 || true)"
+        fi
+        [ -x "$AAPT2" ] || { echo "未找到 aapt2（ANDROID_HOME=$ANDROID_HOME）" >&2; exit 1; }
+        echo "aapt2: $AAPT2"
+        echo "aapt2=$AAPT2" >> "$GITHUB_OUTPUT"
+
+    - name: 写入 NDK 环境变量
+      if: inputs.ndk != ''
+      shell: bash
+      env:
+        NDK_VERSION: ${{ inputs.ndk }}
+      run: |
+        # 供需要 NDK 的构建脚本使用；不再额外暴露 action 输出（没有消费方）。
+        echo "NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"

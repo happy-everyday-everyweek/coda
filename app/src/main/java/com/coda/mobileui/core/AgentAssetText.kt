@@ -65,6 +65,12 @@ object AgentAssetText {
      * 与旧实现的差别（#164）：去掉永远为假的 lines.isEmpty()（split 至少返回一个元素），
      * 改为判断文本本身是否为空；容忍 UTF-8 BOM；按 \n 切行后逐行 trimEnd('\r')，
      * 使 CRLF 文件的首行也能被识别。
+     *
+     * 只有 frontmatter 区域需要按行解析：行列表仍按 \n 切分，但 body 不再
+     * join 回去，而是按结束分隔符的行尾偏移直接取原文子串，并把 CRLF 规整成
+     * LF（与旧 joinToString 版本等价；save() 拼 frontmatter 用 LF，混合行尾会
+     * 让编辑一次的 CRLF 资产变脏）。技能正文可达数千行，之前原文 + 行列表 +
+     * join 结果同时存活约 3 份拷贝。
      */
     fun split(text: String): Pair<Map<String, String>, String> {
         if (text.isEmpty()) return emptyMap<String, String>() to text
@@ -94,7 +100,21 @@ object AgentAssetText {
                     raw
                 }
         }
-        val body = lines.subList(end + 1, lines.size).joinToString("\n").trimStart('\n')
+        // body：结束分隔符行之后的原文子串。按 \n 跳过第 0~end 行（含结束分隔符
+        // 的行尾），与 lines 的行号一一对应；找不到第 end 行的换行说明分隔符之后
+        // 没有内容，body 为空。trimStart 同时剥 \r——CRLF 文件里紧跟分隔符的空行
+        // 是 "\r\n"，只剥 \n 会把 \r 留在正文开头。最终把 \r\n 规整成 \n：save()
+        // 拼装 frontmatter 用 LF 并原样追加 body，不规整的话编辑一次 CRLF 资产
+        // 就会产出混合行尾文件（旧 joinToString 版本同样是 LF 正文）。
+        var offset = 0
+        var seen = 0
+        while (seen <= end) {
+            val nl = normalized.indexOf('\n', offset)
+            if (nl == -1) return fm to ""
+            offset = nl + 1
+            seen++
+        }
+        val body = normalized.substring(offset).trimStart('\n', '\r').replace("\r\n", "\n")
         return fm to body
     }
 

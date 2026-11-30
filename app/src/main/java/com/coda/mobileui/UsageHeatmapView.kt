@@ -111,7 +111,11 @@ class UsageHeatmapView(
         val heat = root?.optJSONObject("heatmap")
         // heatmap 存在但 weeks 缺失/为空时也要回退：有可用的 daily 数据就不该显示「暂无」。
         val parsed = if (heat != null) parseHeatmap(heat) else emptyList()
-        weeks = parsed.ifEmpty { fallbackFromDaily(root) }
+        // 不只看列数为 0（OCR #R1-5）：整份 weeks 全是 null 格时同样没东西可画，
+        // 例如每周对象缺失、或 days 全是 null；此时也要退回 dailyModelUsage。
+        weeks =
+            parsed.takeIf { cols -> cols.any { week -> week.any { it != null } } }
+                ?: fallbackFromDaily(root)
         cacheDrawColors()
         requestLayout()
         invalidate()
@@ -173,7 +177,10 @@ class UsageHeatmapView(
             // 日期键归一化（OCR low #827）：数据里可能出现 2026-1-5 这种不补零写法，
             // 它与 2026-01-05 按字符串比较时大小关系是错的，会让统计区间内的日期
             // 变成空洞。这里统一过一遍 parseDate/formatDate。
-            val key = parseDate(date, Calendar.getInstance())?.let { formatDate(it) } ?: date
+            // 解析失败的行必须丢弃（OCR #R1-4）：否则原始串会混进 byDate 的键，
+            // 一旦它成为 first/last，后续 parseDate 失败会让整份日数据被清空、热图变空白。
+            val parsedDay = parseDate(date, Calendar.getInstance()) ?: continue
+            val key = formatDate(parsedDay)
             byDate[key] = (byDate[key] ?: 0L) + sum
         }
         if (byDate.isEmpty()) return emptyList()
@@ -232,7 +239,14 @@ class UsageHeatmapView(
             if (parts.size != 3) return@runCatching null
             (cal.clone() as Calendar).apply {
                 clear()
+                // 关掉宽松模式（OCR #R1-1）：默认 lenient 会把 2026-02-31 滚成 3 月，
+                // 悄悄合并掉不同日期或错移统计区间；非法日期交给 runCatching 返回 null。
+                isLenient = false
                 set(parts[0].toInt(), parts[1].toInt() - 1, parts[2].toInt())
+                // 非宽松模式的字段校验是懒执行的（首个取值才抛），这里主动触发一次，
+                // 让非法日期在 runCatching 内抛 IllegalArgumentException 并归为 null，
+                // 而不是等到 formatDate 里取值时才崩。
+                getTimeInMillis()
             }
         }.getOrNull()
 
@@ -247,7 +261,14 @@ class UsageHeatmapView(
         heightMeasureSpec: Int,
     ) {
         val cols = weeks.size.coerceAtLeast(1)
-        val w = leftPad + cols * (cellSize + gap) + dp(4f)
+        // 空状态要容纳「暂无活跃数据」整行文字（OCR #R1-2）：否则只按一列算宽，
+        // onDraw 从 leftPad 起画的文字会被裁掉。
+        val w =
+            if (weeks.isEmpty()) {
+                leftPad + textPaint.measureText("暂无活跃数据").toInt() + dp(4f)
+            } else {
+                leftPad + cols * (cellSize + gap) + dp(4f)
+            }
         val h = topPad + 7 * (cellSize + rowGap) + bottomPad
         setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
     }
@@ -363,8 +384,9 @@ internal fun heatCellFor(
     }
 
 /**
- * 分位定级器；正样本不同值少于 4 个时三分位会塌缩（t1==t2==t3），
- * 唯一活跃日只能拿到最浅档。退化时按值排名分档，保证最大值能到 4 档。
+ * 分位定级器；正样本不同值少于 4 个，或分位阈值塌缩、最高档为空时，
+ * 三分位会退化（t1==t2==t3 或 t3 等于最大值），唯一/并列的最大值只能拿到较浅档。
+ * 退化时按值排名分档，保证最大值能到 4 档。
  */
 internal fun quantileLeveler(
     positive: List<Long>,
@@ -375,16 +397,27 @@ internal fun quantileLeveler(
     // 自行排序（OCR low #827）：排名映射只有在升序时才与「值越大档越高」一致，
     // 不能依赖调用方一定传排好序的列表。
     val distinct = positive.distinct().sorted()
-    if (distinct.size < 4) {
-        // 按不同值的排名映射到 1..4：1 个值→4，2 个值→2/4，3 个值→2/3/4。
+    // 不同值 >= 4 个时仍可能塌缩（OCR #R1-3）：重复值多时 t1/t2/t3 可能相等，
+    // 或 t3 恰好等于最大值（如 [1,2,3,4,4,4]），此时 v<=t3 吞掉全部最大值，
+    // 4 档永远用不到，最忙的日子被压成第 3 档。这类情况也改用按排名定级。
+    val collapsed =
+        distinct.isNotEmpty() &&
+            (t1 >= t2 || t2 >= t3 || t3 >= distinct.last())
+    if (distinct.size < 4 || collapsed) {
+        // 按不同值的排名映射：1 个值→4，2 个值→2/4，3 个值→2/3/4；
+        // 4 个及以上时按排名铺满 1..4，保证最大值必到 4、最高档不为空。
         val rank = distinct.withIndex().associate { (i, v) -> v to i }
         return { v ->
             when {
                 v <= 0 -> 0
                 distinct.size == 1 -> 4
-                else -> {
+                distinct.size < 4 -> {
                     val i = rank[v] ?: 0
                     (2 + i * 2 / (distinct.size - 1)).coerceIn(2, 4)
+                }
+                else -> {
+                    val i = rank[v] ?: 0
+                    (1 + i * 3 / (distinct.size - 1)).coerceIn(1, 4)
                 }
             }
         }

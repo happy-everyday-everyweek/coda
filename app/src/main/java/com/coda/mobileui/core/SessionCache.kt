@@ -94,7 +94,11 @@ object SessionCache {
     // 并发 clear 丢增量会让排队快照重新匹配代际、登出后旧数据复活。
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
-    private fun dir(ctx: Context): File = File(ctx.filesDir, DIR).apply { mkdirs() }
+    /** 只拼路径，不建目录：读路径（has/load）要能纯 stat，不在主线程碰文件系统。 */
+    private fun dirPath(ctx: Context): File = File(ctx.filesDir, DIR)
+
+    /** 只有写路径需要建目录，读路径不应顺带 mkdirs。 */
+    private fun dir(ctx: Context): File = dirPath(ctx).apply { mkdirs() }
 
     /**
      * 会话 id 压成文件名。
@@ -110,11 +114,11 @@ object SessionCache {
         val md = DIGEST.get() ?: java.security.MessageDigest.getInstance("SHA-256")
         md.reset()
         val digest = hex(md.digest(sessionId.toByteArray())).take(12)
-        return File(dir(ctx), "msg_${safe}_$digest.json")
+        return File(dirPath(ctx), "msg_${safe}_$digest.json")
     }
 
     /** 是否有会话缓存；只看 stat，不读内容，冷启动时可以直接在主线程问。 */
-    fun hasSessions(ctx: Context): Boolean = File(dir(ctx), "sessions.json").let { it.isFile && it.length() > 0 }
+    fun hasSessions(ctx: Context): Boolean = File(dirPath(ctx), "sessions.json").let { it.isFile && it.length() > 0 }
 
     /** 该会话是否有消息缓存；同样只做 stat。 */
     fun hasMessages(
@@ -126,8 +130,14 @@ object SessionCache {
     private fun writeAtomic(
         file: File,
         text: String,
+        gen: Int,
     ) {
-        io.execute { writeFileNow(file, text) }
+        io.execute {
+            // 提交后、落地前再核对代际：期间发生过 clear 的话这份是登出前的旧内容，
+            // 直接丢弃，避免 sessions.json 被重新写回、会话“复活”。
+            if (gen != generation.get()) return@execute
+            writeFileNow(file, text)
+        }
     }
 
     /** 同上，但由调用方保证已经在缓存线程里执行。 */
@@ -136,11 +146,14 @@ object SessionCache {
         text: String,
     ) {
         runCatching {
+            // 写路径统一在这里建目录：读路径（has*/load*）已不再顺带 mkdirs。
+            file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, file.name + ".tmp")
             tmp.writeText(text)
             if (!tmp.renameTo(file)) {
-                file.writeText(text)
-                tmp.delete()
+                // 不要就地截断目标文件：失败时宁可丢新内容，也不要毁掉旧缓存。
+                file.delete()
+                if (!tmp.renameTo(file)) tmp.delete()
             }
         }
     }
@@ -150,6 +163,9 @@ object SessionCache {
         ctx: Context,
         list: List<ZSessionInfo>,
     ) {
+        // 代际在序列化之前读：若序列化期间发生 clear，落地前的核对会发现过期而丢弃，
+        // 不会把登出前的会话列表写回磁盘、让会话“复活”。
+        val gen = generation.get()
         val array = JSONArray()
         for (s in list.take(MAX_SESSIONS)) {
             array.put(
@@ -164,12 +180,17 @@ object SessionCache {
             )
         }
         val payload = JSONObject().put("v", 1).put("sessions", array)
-        writeAtomic(File(dir(ctx), "sessions.json"), payload.toString())
+        writeAtomic(File(dir(ctx), "sessions.json"), payload.toString(), gen)
     }
 
-    /** 读回会话列表；没有缓存或缓存损坏时返回空表。 */
+    /**
+     * 读回会话列表；没有缓存或缓存损坏时返回空表。
+     *
+     * 会同步读盘并解析整份 JSON，**必须在后台线程调用**：冷启动路径上主线程只做
+     * [hasSessions] 的 stat 探测，真正的读盘放后台（当前调用方都在独立 Thread 里读）。
+     */
     fun loadSessions(ctx: Context): List<ZSessionInfo> {
-        val file = File(dir(ctx), "sessions.json")
+        val file = File(dirPath(ctx), "sessions.json")
         if (!file.isFile) return emptyList()
         return runCatching {
             val array = JSONObject(file.readText()).optJSONArray("sessions") ?: return emptyList()
@@ -207,11 +228,14 @@ object SessionCache {
         if (sessionId.isEmpty()) return
         // 主线程只做一次浅拷贝并把文本取出来（纯字符串拼接，不碰磁盘），
         // 序列化与写盘全在缓存线程完成：历史变长后不会再卡住每轮对话。
+        // 代际必须在取快照之前读：否则快照构造期间发生的 clear 会给旧内容打上新代际，
+        // 刷盘时被判定有效而写回，登出后旧会话复活。
+        val gen = generation.get()
         val rows =
             list.takeLast(MAX_MESSAGES).map {
                 MsgRow(it.id, it.role, it.createdAt, it.text())
             }
-        pendingMessages[sessionId] = Pending(generation.get(), rows)
+        pendingMessages[sessionId] = Pending(gen, rows)
         scheduleFlush(ctx.applicationContext ?: ctx)
     }
 
@@ -266,7 +290,7 @@ object SessionCache {
         }
     }
 
-    /** 读回某个会话的缓存消息；没有缓存或读失败时返回空表。只适用于「有就用、没有就算了」的场景。 */
+    /** 读回某个会话的缓存消息；没有缓存或读失败时返回空表。只适用于「有就用、没有就算了」的场景，必须在后台线程调用。 */
     fun loadMessages(
         ctx: Context,
         sessionId: String,
@@ -285,7 +309,11 @@ object SessionCache {
         val ok: Boolean get() = messages != null
     }
 
-    /** 读缓存消息，区分「读不出」与「持久态为空」。 */
+    /**
+     * 读缓存消息，区分「读不出」与「持久态为空」。
+     *
+     * 与 [loadSessions] 一样会同步读盘解析，**必须在后台线程调用**。
+     */
     fun readMessages(
         ctx: Context,
         sessionId: String,
@@ -334,10 +362,23 @@ object SessionCache {
         // 先递增代际并丢掉排队快照，再删文件：否则后台刷盘会把会话又写回来。
         generation.incrementAndGet()
         pendingMessages.clear()
-        io.execute {
-            runCatching {
-                dir(ctx).listFiles()?.forEach { f -> runCatching { f.delete() } }
-            }
+        // 同步删一次：登出/切目录返回后即便进程立刻被杀，或缓存线程还没轮到删除任务，
+        // 明文缓存也已不在，不会在下次冷启动被重新渲染。删除量很小，代价可接受。
+        deleteAll(ctx)
+        // 再排一次到缓存线程兜底：它排在此前在途/排队的写任务之后，清掉可能在同步删除
+        // 之后才落盘的旧数据（代际已递增，排队任务本身会自行丢弃）。
+        runCatching {
+            io.execute { deleteAll(ctx) }
+        }.onFailure {
+            // 池已 shutdown 时 execute 会抛 RejectedExecutionException；同步删除已完成，只记日志。
+            AppLog.w("SessionCache", "清空缓存兜底任务提交失败：${it.message}")
+        }
+    }
+
+    /** 删除缓存目录下的全部文件（同步，供 [clear] 使用）。 */
+    private fun deleteAll(ctx: Context) {
+        runCatching {
+            dirPath(ctx).listFiles()?.forEach { f -> runCatching { f.delete() } }
         }
     }
 }

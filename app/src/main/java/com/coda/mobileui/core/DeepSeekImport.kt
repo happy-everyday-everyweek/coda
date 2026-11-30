@@ -82,27 +82,64 @@ internal object DeepSeekImport {
      * 缺失时取 message_id 最大的那条作结尾（导出约定：id 递增）。
      * 用 seen 集合防环：真实导出里出现过父子互指，不设上限会死循环。
      */
+    /**
+     * 取消息 id 的字符串形式（OCR #732）。
+     *
+     * 导出包里的 message_id/parent_id 既可能是整数也可能是字符串；统一按字符串
+     * 索引，避免 optInt 把缺失/非数字 id 全压成 0（互相覆盖）、把字符串型
+     * parent_id 截成 -1 而提前终止回溯。纯数字字符串归一成规范整数串，保证
+     * "1" 与 1 能对上。
+     */
+    private fun idOf(
+        message: JSONObject,
+        key: String,
+    ): String? =
+        when (val v = message.opt(key)) {
+            null, JSONObject.NULL -> null
+            is Number -> v.toLong().toString()
+            is String -> v.trim().let { it.toLongOrNull()?.toString() ?: it }.ifEmpty { null }
+            else -> null
+        }
+
+    /** 排序用：只对整数/数字字符串取数值，非数字返回 null。 */
+    private fun numericIdOf(message: JSONObject): Long? =
+        when (val v = message.opt("message_id")) {
+            is Number -> v.toLong()
+            is String -> v.trim().toLongOrNull()
+            else -> null
+        }
+
     fun branchChain(
         messages: List<JSONObject>,
         currentMessageId: Int?,
     ): List<JSONObject> {
         if (messages.isEmpty()) return emptyList()
-        val byId = messages.associateBy { it.optInt("message_id") }
+        // 缺 message_id 的条目不参与索引与回溯；同 id 只保留首条。
+        val byId = LinkedHashMap<String, JSONObject>()
+        messages.forEach { m ->
+            idOf(m, "message_id")?.let { id -> if (!byId.containsKey(id)) byId[id] = m }
+        }
+        if (byId.isEmpty()) return emptyList()
         val tail =
-            if (currentMessageId != null && byId.containsKey(currentMessageId)) {
-                byId[currentMessageId]
-            } else {
-                messages.maxByOrNull { it.optInt("message_id") }
-            } ?: return emptyList()
+            currentMessageId?.let { byId[it.toString()] }
+                ?: byId.values.maxByOrNull { numericIdOf(it) ?: Long.MIN_VALUE }
+                ?: return emptyList()
         val reversed = mutableListOf<JSONObject>()
-        val seen = mutableSetOf<Int>()
+        val seen = mutableSetOf<String>()
         var cursor: JSONObject? = tail
         while (cursor != null) {
-            val id = cursor.optInt("message_id")
+            val id = idOf(cursor, "message_id") ?: break
             if (!seen.add(id)) break
             reversed.add(cursor)
-            val parent = if (cursor.isNull("parent_id")) null else cursor.optInt("parent_id", -1)
-            cursor = if (parent == null || parent < 0) null else byId[parent]
+            val parentId = idOf(cursor, "parent_id")
+            val parentNum = parentId?.toLongOrNull()
+            // 负数 id 视为无父节点（与旧行为一致），其余按字符串查表。
+            cursor =
+                if (parentId == null || (parentNum != null && parentNum < 0)) {
+                    null
+                } else {
+                    byId[parentId]
+                }
         }
         return reversed.reversed()
     }
@@ -200,11 +237,23 @@ internal object DeepSeekImport {
     /** 时间戳单调不减（相等接受）。导入时要保证会话时间不倒退。 */
     fun monotonic(timestamps: List<Long>): Boolean = timestamps.zipWithNext().all { (a, b) -> a <= b }
 
+    /**
+     * 准入判定：磁盘条目预算与**堆内**预算都要满足（OCR #732）。
+     *
+     * 只校验 256MB 的磁盘预算会放行一个在 readBounded 阶段必 OOM 的条目；
+     * [heapEntryBytes] 默认取 [entryBytes]（该条目会被整块读进堆），
+     * 调用方知道真实堆占用时可显式传入。
+     */
     fun withinLimits(
         entryBytes: Long,
         totalBytes: Long,
         entries: Int,
-    ): Boolean = entryBytes <= MAX_ENTRY_BYTES && totalBytes <= MAX_TOTAL_BYTES && entries <= MAX_ENTRIES
+        heapEntryBytes: Long = entryBytes,
+    ): Boolean =
+        entryBytes <= MAX_ENTRY_BYTES &&
+            heapEntryBytes <= MAX_HEAP_ENTRY_BYTES &&
+            totalBytes <= MAX_TOTAL_BYTES &&
+            entries <= MAX_ENTRIES
 
     /**
      * 把分支链转成内核可接受的消息序列。
@@ -215,12 +264,23 @@ internal object DeepSeekImport {
      */
     fun toImportMessages(chain: List<JSONObject>): List<ImportMessage> {
         val out = mutableListOf<ImportMessage>()
+        // 本轮待配对的 user 消息在 out 中的下标（OCR #732）。撤回轮次只能删
+        // 与它配对的那条提问，不能简单删 out.last()——中间有消息因空正文被
+        // 丢弃时，out.last() 会指向上一轮已经正常回答过的提问。
+        var pendingUserIndex: Int? = null
         chain.forEach { m ->
-            val role = if (m.optString("role").uppercase() == "USER") "user" else "assistant"
+            val role =
+                when (m.optString("role").uppercase()) {
+                    "USER" -> "user"
+                    "ASSISTANT" -> "assistant"
+                    // SYSTEM/TOOL 等角色内核 schema 不接受，不能默认改写成 assistant。
+                    else -> return@forEach
+                }
             if (isWithdrawn(m)) {
-                // 撤回的回答连同它前面那条提问一起删掉：只留提问会让上下文里
+                // 撤回的回答连同它配对的那条提问一起删掉：只留提问会让上下文里
                 // 出现一个没有回答的敏感问题，下一轮模型还会接着答它。
-                if (out.isNotEmpty() && out.last().role == "user") out.removeAt(out.size - 1)
+                pendingUserIndex?.let { if (it < out.size) out.removeAt(it) }
+                pendingUserIndex = null
                 return@forEach
             }
             val parts = partsOf(m)
@@ -230,8 +290,15 @@ internal object DeepSeekImport {
                 }
             val note = failureNote(m)
             val content = listOf(body, note.orEmpty()).filter { it.isNotBlank() }.joinToString("\n\n")
-            if (content.isBlank()) return@forEach
+            if (content.isBlank()) {
+                // 空正文不写进 out：本轮没有可配对的提问，清空 pending，
+                // 否则后面的撤回会把上一轮已正常回答过的 user 删掉。
+                pendingUserIndex = null
+                return@forEach
+            }
             val ts = m.optLong("inserted_at", 0L).takeIf { it > 0 }
+            // 只记 user 的下标；遇到 assistant 视为配对完成，清空 pending。
+            pendingUserIndex = if (role == "user") out.size else null
             out.add(ImportMessage(role = role, content = content, timestamp = ts))
         }
         return out
@@ -251,6 +318,9 @@ internal object DeepSeekImport {
         updatedAt: Long?,
         messages: List<ImportMessage>,
     ): JSONObject {
+        // 内核 schema 要求 messages 至少一条（zcode-protocol 的 min(1)），空数组
+        // 会在建会话时被判为非法参数；约束放在生成 payload 的地方，别只依赖调用方。
+        require(messages.isNotEmpty()) { "importedHistory.messages 不能为空" }
         val arr = JSONArray()
         messages.forEach { m ->
             val o = JSONObject().put("role", m.role).put("content", m.content)
