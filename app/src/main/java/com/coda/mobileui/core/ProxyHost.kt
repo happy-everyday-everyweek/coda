@@ -1151,7 +1151,8 @@ object ProxyHost {
             if (!isRunning) {
                 lastError = "管理面请求失败：宿主未运行（$path）"
                 AppLog.w(TAG, "管理面请求被拒绝：宿主未运行（$method $path）")
-                return null
+                // 表达式体函数里不能 return：null 就是本函数的返回值。
+                null
             }
             val conn =
                 (
@@ -1265,7 +1266,8 @@ object ProxyHost {
             // 交给回环上占着 activePort 的第三方进程。
             if (!isRunning) {
                 AppLog.w(TAG, "管理面状态请求被拒绝：宿主未运行（$method $path）")
-                return null
+                // 表达式体函数里不能 return：null 就是本函数的返回值。
+                null
             }
             val conn =
                 (URL(baseUrl() + path).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {

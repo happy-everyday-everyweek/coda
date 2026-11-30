@@ -956,7 +956,9 @@ object ProviderStore {
         }
         val ok =
             if (snap.existed) {
-                writeTextAtomic(snap.file, snap.text)
+                // snap.text 可空（读原文失败时为 null）：上面已对 existed&&text==null
+                // 提前返回，这里断言非空再写回。
+                writeTextAtomic(snap.file, snap.text!!)
             } else {
                 runCatching { snap.file.delete() }.getOrDefault(false)
             }

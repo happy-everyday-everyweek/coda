@@ -537,11 +537,14 @@ class CoreRuntime(
         // 却还占着资源，随后的 start() 就会拉起第二个内核。这里起一条看门狗线程
         // 等它退出，超时升级 destroyForcibly；不阻塞调用线程（stopCore 会从主线程调用）。
         if (p != null) {
+            // 与自检超时共用同一个量级：停止看门狗没有自己的常量，别引用不存在的
+            // STOP_TIMEOUT_MS（编译错误）。
+            val stopTimeoutMs = 10_000L
             Thread({
                 try {
-                    if (!p.waitFor(STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    if (!p.waitFor(stopTimeoutMs, TimeUnit.MILLISECONDS)) {
                         runCatching { if (p.isAlive) p.destroyForcibly() }
-                        log("[core] 停止超时（${STOP_TIMEOUT_MS}ms），SIGTERM 无响应，已强制终止")
+                        log("[core] 停止超时（${stopTimeoutMs}ms），SIGTERM 无响应，已强制终止")
                     }
                 } catch (_: Throwable) {
                 } finally {

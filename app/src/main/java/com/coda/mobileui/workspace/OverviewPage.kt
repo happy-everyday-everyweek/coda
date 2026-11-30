@@ -148,7 +148,7 @@ class OverviewPage(
                         Snapshot(true, Git.branch(env, root), Git.summarize(env, root), Git.graph(env, root, 30))
                     }
                 },
-                then = { result ->
+                then = then@{ result ->
                     // 页面已关闭（切根时容器已调 onClosed）：结果属于已拆掉的页，
                     // 不再重建视图、也不补跑刷新，避免在游离容器上做无用功。
                     if (closed) return@then
@@ -166,7 +166,7 @@ class OverviewPage(
                 },
                 // 不传 onError 的话，任何 Git 异常都会让 loading 永远为 true，
                 // refresh 的守卫把刷新能力锁死，页面永久停在「读取中」（#547）。
-                onError = {
+                onError = onError@{
                     // 页面已关闭：过期回调不再弹错误、也不补跑刷新。
                     if (closed) return@onError
                     // 目录已被切换：过期仓库的报错不能盖到当前页（与 then 同样的守卫）。
@@ -310,7 +310,7 @@ class OverviewPage(
         val root = host.root
         host.background(
             work = { Git.show(env, root, commit.hash) },
-            then = { result ->
+            then = then@{ result ->
                 // 目录已切换：不要把另一个仓库的提交详情弹到当前页。
                 if (root != host.root) return@then
                 // Git.run 把 stderr 并进 stdout，非 0 退出时输出是 `fatal: ...`，
