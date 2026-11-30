@@ -129,7 +129,10 @@ object ZParse {
                     AppLog.w("ZParse", "消息缺少 id/messageId，使用合成 id（示例）：$id")
                 }
             }
-            val msg = ZMessage(id, info.optString("role"))
+            // role 决定下游 user/assistant 渲染与过滤：显式 JSON null 不能落
+            // 字面量 "null" 混进角色分支，缺失时保持空串语义（OCR r1）。
+            val role = info.optString("role").takeIf { !info.isNull("role") } ?: ""
+            val msg = ZMessage(id, role)
             msg.createdAt = createdAt
             msg.completedAt = info.optJSONObject("time")?.optLong("completed", 0L) ?: 0L
             val parts = m.optJSONArray("parts")
@@ -151,11 +154,13 @@ object ZParse {
     ): ZPart? =
         when (val t = o.optString("type")) {
             "text" -> {
-                ZPart.Text(o.optString("text"))
+                // text 是渲染正文：显式 JSON null 不能渲染成 "null" 气泡，
+                // 落空串与「键缺失」同语义（OCR r1）。
+                ZPart.Text(o.optString("text").takeIf { !o.isNull("text") } ?: "")
             }
 
             "reasoning" -> {
-                ZPart.Reasoning(o.optString("text"))
+                ZPart.Reasoning(o.optString("text").takeIf { !o.isNull("text") } ?: "")
             }
 
             "tool" -> {
@@ -200,7 +205,9 @@ object ZParse {
                             ?: o.optString("callId").takeIf { it.isNotEmpty() && !o.isNull("callId") }
                             ?: o.optString("id").takeIf { it.isNotEmpty() && !o.isNull("id") }
                             ?: "anon-" + Integer.toHexString((messageId + "|" + partIndex).hashCode()),
-                    tool = o.optString("tool"),
+                    // tool 名用于卡片标题与 toolLabel 映射：显式 JSON null 不能落
+                    // 字面量 "null"，缺失时保持空串由渲染层兜底（OCR r1）。
+                    tool = o.optString("tool").takeIf { !o.isNull("tool") } ?: "",
                     status = status,
                     // input 可能是对象、JSON 字符串或数组（协议变体）：
                     // optJSONObject 会把非对象形态静默丢成 null，改用 opt 归一化。
@@ -227,7 +234,8 @@ object ZParse {
                     val meta = o.optJSONObject("metadata")
                     val img = meta?.optJSONObject("image")
                     ZPart.FilePart(
-                        filename = o.optString("filename").ifEmpty { "附件" },
+                        // filename 只做展示兜底：显式 JSON null 不能落字面量 "null"（OCR r1）。
+                        filename = o.optString("filename").takeIf { it.isNotEmpty() && !o.isNull("filename") } ?: "附件",
                         mime = normalizeMime(o.optString("mime")),
                         url = url,
                         sizeBytes = meta?.optLong("sizeBytes", 0L) ?: 0L,
@@ -328,25 +336,30 @@ object ZParse {
         for (i in 0 until arr.length()) {
             val m = arr.optJSONObject(i) ?: continue
             val ref = m.optJSONObject("ref") ?: continue
-            // ref 缺 providerId/modelId 时选项无法被选中：把它放进列表，用户点了也没反应。
-            val providerId = ref.optString("providerId")
-            val modelId = ref.optString("modelId")
-            if (providerId.isEmpty() || modelId.isEmpty()) continue
+            // ref 的 providerId/modelId 是模型选择键：显式 JSON null 会被 optString
+            // 读成字面量 "null"（非空、能通过 isEmpty 过滤），凑出可选中但永远选不
+            // 中真实模型的 "null/null" 选项。缺失与 null 一律跳过（OCR r1）。
+            val providerId = ref.optString("providerId").takeIf { it.isNotEmpty() && !ref.isNull("providerId") } ?: continue
+            val modelId = ref.optString("modelId").takeIf { it.isNotEmpty() && !ref.isNull("modelId") } ?: continue
             val levels = ArrayList<ZModelLevel>()
             val reasoning = m.optJSONObject("reasoning")
             val larr = reasoning?.optJSONArray("levels")
             if (larr != null) {
                 for (j in 0 until larr.length()) {
                     val l = larr.optJSONObject(j) ?: continue
-                    levels += ZModelLevel(l.optString("value"), l.optString("label", l.optString("value")))
+                    // value 是档位键、label 是展示文案：显式 JSON null 都不能落
+                    // 字面量 "null"，与 parseCurrentThoughtLevel 的守卫一致（OCR r1）。
+                    val value = l.optString("value").takeIf { it.isNotEmpty() && !l.isNull("value") } ?: continue
+                    val label = l.optString("label").takeIf { it.isNotEmpty() && !l.isNull("label") } ?: value
+                    levels += ZModelLevel(value, label)
                 }
             }
             out +=
                 ZModelOption(
                     providerId = providerId,
                     modelId = modelId,
-                    label = m.optString("label", modelId),
-                    providerLabel = m.optString("providerLabel").takeIf { it.isNotEmpty() },
+                    label = m.optString("label").takeIf { it.isNotEmpty() && !m.isNull("label") } ?: modelId,
+                    providerLabel = m.optString("providerLabel").takeIf { it.isNotEmpty() && !m.isNull("providerLabel") },
                     contextWindow = m.optInt("contextWindow", 0),
                     levels = levels,
                     defaultLevel = reasoning?.takeIf { !it.isNull("defaultLevel") }?.optString("defaultLevel")?.takeIf { it.isNotEmpty() },
@@ -376,7 +389,11 @@ object ZParse {
         val out = ArrayList<ZModelLevel>(arr.length())
         for (i in 0 until arr.length()) {
             val l = arr.optJSONObject(i) ?: continue
-            out += ZModelLevel(l.optString("value"), l.optString("label", l.optString("value")))
+            // value 是档位键、label 是展示文案：显式 JSON null 都不能落
+            // 字面量 "null"，与 parseCurrentThoughtLevel 的守卫一致（OCR r1）。
+            val value = l.optString("value").takeIf { it.isNotEmpty() && !l.isNull("value") } ?: continue
+            val label = l.optString("label").takeIf { it.isNotEmpty() && !l.isNull("label") } ?: value
+            out += ZModelLevel(value, label)
         }
         return out
     }
@@ -398,8 +415,10 @@ object ZParse {
             val c = arr.optJSONObject(i) ?: continue
             out +=
                 ZSlashCommand(
-                    name = c.optString("name"),
-                    description = c.optString("description"),
+                    // name 会拼成可执行的 "/name" 命令：显式 JSON null 不能落
+                    // 字面量 "null"，与模型选择键的守卫一致（OCR r1）。
+                    name = c.optString("name").takeIf { it.isNotEmpty() && !c.isNull("name") } ?: continue,
+                    description = c.optString("description").takeIf { it.isNotEmpty() && !c.isNull("description") } ?: "",
                     inputHint = c.optString("inputHint").takeIf { it.isNotEmpty() },
                 )
         }
@@ -440,13 +459,14 @@ object ZParse {
         val out = ArrayList<ZTodo>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val content = o.optString("content")
-            if (content.isEmpty()) continue
+            // content 是待办正文、status/priority 是固定枚举（下游 when 全列举）：
+            // 显式 JSON null 都不能落字面量 "null"，统一回退到默认值（OCR r1）。
+            val content = o.optString("content").takeIf { it.isNotEmpty() && !o.isNull("content") } ?: continue
             out +=
                 ZTodo(
                     content = content,
-                    status = o.optString("status", "pending"),
-                    priority = o.optString("priority", "medium"),
+                    status = o.optString("status").takeIf { it.isNotEmpty() && !o.isNull("status") } ?: "pending",
+                    priority = o.optString("priority").takeIf { it.isNotEmpty() && !o.isNull("priority") } ?: "medium",
                 )
         }
         return out

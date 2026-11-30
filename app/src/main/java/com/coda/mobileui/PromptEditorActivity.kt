@@ -40,9 +40,10 @@ class PromptEditorActivity : BaseActivity() {
     /**
      * 用户是否真的动过输入框。
      *
-     * 不能用「输入框非空」代替：旋转或进程重建时 Android 会先恢复 EditText 的内容，
-     * 异步读盘还没回来，那份恢复内容会被误判成「加载期间的输入」，
-     * 于是磁盘正文不套用、保存闸门永久关闭——用户其实什么都没改。
+     * 不能用「输入框非空」代替：异步读盘回填的正文也会进输入框，
+     * 回填期间用 [applyingText] 屏蔽，避免把磁盘内容误判成「用户改过」。
+     * 旋转/进程重建的未保存草稿由 [onSaveInstanceState] 显式持久化——
+     * 输入框是代码创建的、无视图 ID，不会进视图状态存档。
      */
     private var userEdited = false
 
@@ -51,6 +52,18 @@ class PromptEditorActivity : BaseActivity() {
 
     /** 正在用代码回填正文：这段时间的文本变化不算用户编辑。 */
     private var applyingText = false
+
+    /** 未保存草稿的持久化（OCR high）：输入框是代码创建的、无视图 ID，
+     * Android 的视图状态存档不包含它，旋转/进程重建会把未保存输入静默丢掉。
+     * 必须在 [loadFromDisk] 之前恢复，并把恢复文本作为 typed 交给闸门判定，
+     * needsReload 流程才会照常生效。
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_DRAFT, input.text.toString())
+        outState.putBoolean(KEY_USER_EDITED, userEdited)
+    }
+
     /**
      * 读盘代际（OCR #826）：恢复默认/保存与在途 readAsync 排在同一单线程
      * 执行器上，迟到的读结果会把刚删掉的内容重新回填。发起写操作时递增
@@ -75,12 +88,27 @@ class PromptEditorActivity : BaseActivity() {
                 ?: if (scope == SCOPE_WORKSPACE) "工作区提示词" else "用户级提示词"
         hint = intent.getStringExtra(EXTRA_HINT) ?: ""
         setContentView(buildUi())
+        // 草稿恢复必须在 loadFromDisk() 之前：回填期间屏蔽 userEdited，
+        // 之后把恢复文本作为 typed 交给闸门判定，needsReload 流程照常生效。
+        savedInstanceState?.let {
+            applyingText = true
+            try {
+                input.setText(it.getString(KEY_DRAFT, ""))
+            } finally {
+                applyingText = false
+            }
+            userEdited = it.getBoolean(KEY_USER_EDITED, false)
+        }
         updateMeta()
         loadFromDisk()
         onBackPressedDispatcher.addCallback(
             this,
             object : androidx.activity.OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    // 在途写会自行收尾（成功 finish、失败保持页面）；此时弹
+                    // 「放弃修改」并选放弃，回调会因 isFinishing 提前返回，
+                    // 调用方拿到 RESULT_CANCELED 但文件其实已经写盘。
+                    if (saving) return
                     if (input.text.toString() != gate.initial) confirmDiscard() else finish()
                 }
             },
@@ -93,6 +121,10 @@ class PromptEditorActivity : BaseActivity() {
      * 读失败与加载期间的用户输入都不开保存闸门（#739、#741），并给出重新加载入口。
      */
     private fun loadFromDisk() {
+        // 每次读取前先关闸（PromptLoadGate 契约）：否则上一轮读成功已开闸后，
+        // 点「重新加载」/「替换并重载」会带着开着的闸门发起新读，窗口期按保存
+        // 就可能把旧内容或刚清空的正文写盘（#739、#741）。
+        gate.onLoadStarted()
         val gen = ++readGeneration
         AgentPrompt.readAsync(file) { read ->
             if (isFinishing || isDestroyed) return@readAsync
@@ -389,5 +421,11 @@ class PromptEditorActivity : BaseActivity() {
         const val EXTRA_PATH = "path"
         const val EXTRA_TITLE = "title"
         const val EXTRA_HINT = "hint"
+
+        /** 未保存草稿的持久化键（进程重建恢复用，见 onSaveInstanceState）。 */
+        private const val KEY_DRAFT = "prompt_editor.draft"
+
+        /** [userEdited] 的持久化键。 */
+        private const val KEY_USER_EDITED = "prompt_editor.user_edited"
     }
 }

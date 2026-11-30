@@ -34,10 +34,15 @@ object CodeLexer {
         var i = 0
         val limit = minOf(old.size, new.size)
         while (i < limit && old[i] == new[i]) i++
-        // 用 subList 视图而不是 drop()（OCR low #828）：改动落在文件开头时，
-        // drop 会把几乎整份 token 列表复制一遍，正好抵消这个增量计划省下的开销。
-        // 视图只在本轮渲染里用完即弃，调用方不会长期持有。
-        return Plan(remove = old.subList(i, old.size), add = new.subList(i, new.size))
+        // 不用 drop()（OCR low #828）：改动落在文件开头时，drop 会把几乎整份
+        // token 列表复制一遍，正好抵消这个增量计划省下的开销。
+        // 但返回 subList 视图有隐患（OCR r1）：调用方在 diff 返回与消费之间若改动
+        // 老列表（旧 token 列表会被下一轮复用），视图会随之变甚至抛
+        // ConcurrentModificationException。尾部复制一份换成副本，量级可控、更稳。
+        return Plan(
+            remove = old.subList(i, old.size).toList(),
+            add = new.subList(i, new.size).toList(),
+        )
     }
 
     /** 线性扫描；块注释状态跨行保留，其余状态不跨行。 */
@@ -67,7 +72,10 @@ object CodeLexer {
                 i = stop
                 continue
             }
-            val lineComment = rules.lineComment
+            // OCR r1 medium：与 blockStart/blockEnd 同等对待，空串行注释符
+            // 会让 startsWith 恒真——行首是换行时 lineEnd 原样返回，i 不再前进，
+            // 整个扫描死循环；rules.lineComment="" 的语言直接跳过行注释判定。
+            val lineComment = rules.lineComment?.takeIf { it.isNotEmpty() }
             if (lineComment != null && startsWith(text, lineComment, i)) {
                 val stop = lineEnd(text, i)
                 out.add(Token(i, stop, TokenKind.COMMENT))

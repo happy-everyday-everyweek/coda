@@ -145,17 +145,16 @@ internal object UpdateChecker {
         onLog(if (dev != null) "dev 清单：${dev.versionCode}" else "dev 清单不可用")
         val rel = fetchCancellable(RELEASE_MANIFEST_URL, "release")
         onLog(if (rel != null) "release 清单：${rel.versionCode}" else "release 清单不可用")
-        if (cancel?.isCancelled == true) {
+        // OCR r1 medium：取消归一要对称——Exception 型取消不能只在「两条渠道都失败」
+        // 时才被看见。任一渠道被取消、另一条成功时，同样归一成取消结果；
+        // 否则用户/协程域取消的检查会继续产出成功结论，弹出「有更新」提示，
+        // 与上方 Cancel 标志位分支（同样可能只取消了一条渠道）的行为保持一致。
+        if (cancel?.isCancelled == true || cancelledByException) {
             return Result(false, error = "检查已取消")
         }
         val candidates = listOfNotNull(dev, rel)
         if (candidates.isEmpty()) {
             onLog("两个渠道都没取到清单")
-            // 先分辨结论：至少一条渠道是被取消（哪怕不是 Cancel 标志位引发的），
-            // 就归一成取消结果，不再误报成「网络受限」。
-            if (cancelledByException) {
-                return Result(false, error = "检查已取消")
-            }
             return Result(
                 false,
                 error = "无法获取版本信息（网络受限，或两个渠道都还没有发布过版本）",
@@ -170,7 +169,7 @@ internal object UpdateChecker {
         AppLog.i(
             TAG,
             "清单汇总：dev=${dev?.versionCode ?: "-"} release=${rel?.versionCode ?: "-"} " +
-                "取=$best.versionCode(${best.versionName}) 本地=$currentVersionCode" +
+                "取=${best.versionCode}(${best.versionName}) 本地=$currentVersionCode" +
                 " => ${if (hasUpdate) "有更新" else "已最新"}",
         )
         return best.copy(ok = true, hasUpdate = hasUpdate)

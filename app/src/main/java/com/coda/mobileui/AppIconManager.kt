@@ -81,7 +81,12 @@ object AppIconManager {
     ): Boolean {
         var allOk = true
         for ((alias, state) in planFor(slot)) {
-            val ok = runCatching { set(alias, state) }.getOrElse { false }
+            // 失败必须带上根因：清单缺失、SecurityException、设备策略拦截在
+            // 现场排查时靠日志区分，吞掉 Throwable 只剩 false 无法定位。
+            val ok =
+                runCatching { set(alias, state) }
+                    .onFailure { AppLog.e(TAG, "设置组件 $alias 状态 $state 失败", it) }
+                    .getOrElse { false }
             if (!ok) {
                 allOk = false
                 if (state == STATE_ENABLED) return false
@@ -90,7 +95,15 @@ object AppIconManager {
         return allOk
     }
 
-    /** 启用第 slot 套图标（0=自动取色，1..8 对应色板顺序）。 */
+    /**
+     * 启用第 slot 套图标（0=自动取色，1..8 对应色板顺序）。
+     *
+     * 整个「读偏好→写 9 步组件计划→记账」必须串行：并发两路不同槽位会把
+     * 对方刚启用的目标又禁掉，可能落成桌面零入口（#817 同款事故），或留下
+     * KEY_APPLIED 指向已禁用目标的坏记账、永久击穿 shouldSkip 快路径。
+     * 单例对象上加 @Synchronized 代价最小（快路径只有一次 prefs 读加一次 binder 调）。
+     */
+    @Synchronized
     fun apply(
         context: Context,
         slot: Int,

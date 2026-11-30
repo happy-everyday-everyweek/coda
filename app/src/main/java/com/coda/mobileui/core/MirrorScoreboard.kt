@@ -164,10 +164,19 @@ object MirrorScoreboard {
                         out
                     }
                 }
-            }.getOrElse {
-                // 备份原件：损坏的账本至少还能手工恢复，不会被下一次记账直接覆盖成空表。
-                backupCorrupt(fileOf(ctx))
-                AppLog.w(TAG, "读取镜像账本失败，按空账本处理：${it.javaClass.simpleName}: ${it.message}")
+            }.getOrElse { e ->
+                // 与 record（#762）相同的处理：备份成功后清掉损坏原件。
+                // 只备份不清理的话，此后每次 load 都在同一份坏文件上重复
+                // 解析失败→备份已存在变 no-op→按空表返回，读多写少的流程里
+                // 历史看起来永久丢失。原件已留 .corrupt 副本，可手工恢复。
+                val f = fileOf(ctx)
+                if (backupCorrupt(f)) {
+                    runCatching { f.delete() }
+                    AppLog.w(TAG, "读取镜像账本失败，已备份原件并按空账本继续：${e.javaClass.simpleName}: ${e.message}")
+                } else {
+                    // 备份失败不动原件：保留手工抢救机会。
+                    AppLog.w(TAG, "读取镜像账本失败，按空账本处理：${e.javaClass.simpleName}: ${e.message}")
+                }
                 emptyMap()
             }
         }

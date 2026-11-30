@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.zip.ZipFile
 
@@ -280,7 +281,9 @@ object ArchiveKit {
                 val entries = zf.entries()
                 while (entries.hasMoreElements()) {
                     val e = entries.nextElement()
-                    val full = e.name
+                    // 与成员路径用同一种形式：`zip -r x.zip .` 生成的条目带 ./ 前缀，
+                    // 不剥掉的话根层会合成一个假的「.」目录，把真实顶层条目藏进去。
+                    val full = TarListing.normalizePath(e.name)
                     if (base.isNotEmpty() && !full.startsWith(base)) continue
                     var rest = full.removePrefix(base)
                     if (rest.isEmpty()) continue
@@ -344,12 +347,12 @@ object ArchiveKit {
         path: String,
         maxBytes: Long,
     ): String? =
-        runCatching {
+        try {
             ZipFile(file).use { zf ->
                 // 能开包就说明压缩包本身可读（成员缺失/超上限与包损坏无关）：
                 // 清掉旧失败指纹，否则 stale 的指纹会让 unavailableReason 一直报「读取失败」。
                 clearReadFailure(file)
-                val e = zf.getEntry(path) ?: return null
+                val e = findEntry(zf, path) ?: return null
                 if (e.size > maxBytes) return null
                 zf.getInputStream(e).use { input ->
                     // 按字节计上限：原来数的是字符数，UTF-8 中文一个字符占三字节，
@@ -367,7 +370,19 @@ object ArchiveKit {
                     out.toByteArray().toString(Charsets.UTF_8)
                 }
             }
-        }.getOrNull()
+        } catch (e: IOException) {
+            // 包本身打不开（损坏/截断）：与 listZip 同口径记指纹，让
+            // unavailableReason 报「读取失败」而不是继续当可读包。
+            // 成员缺失/超上限的 null 在上面按定向 return 抛出，不落到这里。
+            markReadFailure(file)
+            null
+        }
+
+    /** 包内定位成员：按列表剥掉 `./` 的形式找不到时，退回带前缀的字面名再试一遍。 */
+    private fun findEntry(
+        zf: ZipFile,
+        path: String,
+    ): java.util.zip.ZipEntry? = zf.getEntry(path) ?: zf.getEntry("./$path")
 
     // ------------------------------------------------------------------ tar
 

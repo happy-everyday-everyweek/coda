@@ -12,6 +12,13 @@ package com.coda.mobileui
 internal class SettingsNavStack(
     root: String,
 ) {
+    init {
+        // root 与 push 的页名同等约束（OCR medium）：空串或含 SEP 的 root 经
+        // encode→decode 会丢根或被拆成两层，restore 出与保存时不一致的栈。
+        // 构造入口 fail-fast，别让非法 root 绕过 push 的校验。
+        require(isValidPage(root)) { "invalid root page: $root" }
+    }
+
     private val pages = ArrayDeque<String>().apply { addLast(root) }
 
     val current: String get() = pages.last()
@@ -50,7 +57,9 @@ internal class SettingsNavStack(
             fallback: String,
         ): SettingsNavStack {
             val clean = mutableListOf<String>()
-            trail.forEach { if (it.isNotEmpty() && clean.lastOrNull() != it) clean.add(it) }
+            // 与 push / encode 同一防线（OCR medium）：非法页名在这里丢弃，
+            // 而不是绕过 push 的校验混进栈里，restore 出与保存时不一致的层级。
+            trail.forEach { if (isValidPage(it) && clean.lastOrNull() != it) clean.add(it) }
             if (clean.isEmpty()) return SettingsNavStack(fallback)
             val nav = SettingsNavStack(clean.first())
             clean.drop(1).forEach { nav.push(it) }
@@ -127,8 +136,13 @@ internal sealed class GitHubPollStep {
         override val delayMs: Long,
     ) : GitHubPollStep()
 
-    /** 不可重试的终态（ok / expired / denied / error / 未知）。 */
+    /**
+     * 不可重试的终态（ok / expired / denied / error / 未知）。
+     * [status] 保留解析结果（OCR medium）：调用方据此区分「授权成功」与「流程失败」，
+     * 不必再拿原始 raw 字符串重复解析一遍。
+     */
     data class Failed(
+        val status: GitHubStatus,
         override val attempts: Int,
         override val delayMs: Long,
     ) : GitHubPollStep()
@@ -147,7 +161,7 @@ internal sealed class GitHubPollStep {
             alive: Boolean,
         ): GitHubPollStep {
             val parsed = GitHubStatus.of(status)
-            if (!parsed.retryable) return Failed(attempts, delayMs)
+            if (!parsed.retryable) return Failed(parsed, attempts, delayMs)
             val left = (attempts - 1).coerceAtLeast(0)
             // slow_down 要按官方建议加大间隔，否则会一直收到 slow_down（#608）。
             val nextDelay = if (parsed == GitHubStatus.SLOW_DOWN) delayMs + 5000 else delayMs

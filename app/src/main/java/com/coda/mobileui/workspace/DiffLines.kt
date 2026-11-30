@@ -33,7 +33,7 @@ object DiffLines {
             }
         }
         var inHunk = false
-        return lines.map { line ->
+        return lines.mapIndexed { idx, line ->
             when {
                 line.startsWith("diff --git") -> {
                     // 新文件开始：退出上一个 hunk，后面的 ---/+++ 才是文件头。
@@ -47,6 +47,14 @@ object DiffLines {
                 HUNK_HEADER.containsMatchIn(line) -> {
                     inHunk = true
                     DiffLineKind.HUNK_HEADER
+                }
+                // 纯 unified diff 没有 `diff --git` 前导行，`--- a/x` 紧跟 `+++ b/x`
+                // 同样是文件分隔：hunk 结束后 inHunk 仍为 true，下面的 `-`/`+` 分支
+                // 会把文件头误计成增删行。这里识别并复位状态（hunk 正文里恰为
+                // "-- a/x" 的删除行随后紧跟恰为 "++ b/x" 的内容行才算碰撞，可忽略）。
+                line.startsWith("--- ") && lines.getOrNull(idx + 1)?.startsWith("+++ ") == true -> {
+                    inHunk = false
+                    DiffLineKind.FILE_HEADER
                 }
                 !inHunk && (line.startsWith("+++") || line.startsWith("---")) -> DiffLineKind.FILE_HEADER
                 line.startsWith("+") -> DiffLineKind.ADDED

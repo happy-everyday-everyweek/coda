@@ -74,7 +74,7 @@ private class InsetSpec(
     val topGapPx: Int = 0,
 )
 
-/** 每个 View 登记过的 inset 需求（按 helper 的 key）；首次登记时装上合成的监听器。 */
+/** 每个 View 登记过的 inset 需求（按 helper 的 key）；登记时（重新）装上合成的监听器。 */
 private val insetSpecs = WeakHashMap<View, LinkedHashMap<String, InsetSpec>>()
 
 /**
@@ -89,53 +89,54 @@ private val insetSpecs = WeakHashMap<View, LinkedHashMap<String, InsetSpec>>()
  * 仍会被这里覆盖——那类 View 只能约定与这几个 helper 互斥使用。
  */
 private fun View.addInsetSpec(spec: InsetSpec) {
-    val first = !insetSpecs.containsKey(this)
     val specs = insetSpecs.getOrPut(this) { LinkedHashMap() }
     specs[spec.key] = spec
-    if (first) {
-        ViewCompat.setOnApplyWindowInsetsListener(
-            this,
-            object : OnApplyWindowInsetsListener {
-                override fun onApplyWindowInsets(
-                    view: View,
-                    insets: WindowInsetsCompat,
-                ): WindowInsetsCompat {
-                    val registered = insetSpecs[view] ?: return insets
-                    val bars =
-                        insets.getInsets(
-                            WindowInsetsCompat.Type.systemBars() or
-                                WindowInsetsCompat.Type.displayCutout(),
-                        )
-                    val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-                    var base: BasePad? = null
-                    var wantTop = false
-                    var wantBottom = false
-                    var wantIme = false
-                    var topGap = 0
-                    for (entry in registered.values) {
-                        base = entry.base
-                        if (entry.trackTop) {
-                            wantTop = true
-                            topGap = entry.topGapPx
-                        }
-                        if (entry.trackBottom) wantBottom = true
-                        if (entry.trackIme) wantIme = true
+    // 每次登记都（重）装监听器，不要用 first 只装一次：外部代码（如 CodaSheet）
+    // 可能已用 ViewCompat 把本 View 的监听器换掉，继续沿用 first 门控的话
+    // 后续登记只会记账 + requestApplyInsets，装着的外部监听器不会应用 padding，
+    // 登记从此静默失效。合成监听器无状态（每次分发都从 insetSpecs 现读），重装零成本。
+    ViewCompat.setOnApplyWindowInsetsListener(
+        this,
+        object : OnApplyWindowInsetsListener {
+            override fun onApplyWindowInsets(
+                view: View,
+                insets: WindowInsetsCompat,
+            ): WindowInsetsCompat {
+                val registered = insetSpecs[view] ?: return insets
+                val bars =
+                    insets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() or
+                            WindowInsetsCompat.Type.displayCutout(),
+                    )
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                var base: BasePad? = null
+                var wantTop = false
+                var wantBottom = false
+                var wantIme = false
+                var topGap = 0
+                for (entry in registered.values) {
+                    base = entry.base
+                    if (entry.trackTop) {
+                        wantTop = true
+                        topGap = entry.topGapPx
                     }
-                    val b = base ?: return insets
-                    val top = if (wantTop) view.topInset(bars.top) + topGap else 0
-                    val bottom =
-                        when {
-                            wantIme -> maxOf(view.bottomInset(bars.bottom), ime.bottom)
-                            wantBottom -> view.bottomInset(bars.bottom)
-                            else -> 0
-                        }
-                    view.padRelative(b, top, bottom)
-                    return insets
+                    if (entry.trackBottom) wantBottom = true
+                    if (entry.trackIme) wantIme = true
                 }
-            },
-        )
-    }
-    // 每次登记都申请一次分发（首次之外补 requestApplyInsets）：View 已
+                val b = base ?: return insets
+                val top = if (wantTop) view.topInset(bars.top) + topGap else 0
+                val bottom =
+                    when {
+                        wantIme -> maxOf(view.bottomInset(bars.bottom), ime.bottom)
+                        wantBottom -> view.bottomInset(bars.bottom)
+                        else -> 0
+                    }
+                view.padRelative(b, top, bottom)
+                return insets
+            }
+        },
+    )
+    // 每次登记都申请一次分发：View 已
     // attached/laid out 时（onResume、复用项、抽屉后补 applyDrawerInset 等）
     // 不会再有新的 inset 分发，后登记的需求（gap、新方向）不加这个就不会生效。
     ViewCompat.requestApplyInsets(this)
@@ -254,23 +255,25 @@ private object SystemBarDimens {
  * 与监听器那套 helper 共用 basePads 基线：同一 View 两套机制混用时，
  * 后写入的一方（监听器分发或这里的覆盖计算）整体生效，避让值不会叠加。
  * 重复调用天然幂等：基线不含已加的避让，直接叠加目标值即可。
+ *
+ * 注意基线只在首次见到该 View 时快照、之后不刷新：登记之后代码再改这个
+ * View 的 padding，会被下一次避让计算回退成基线值——这类调用方需要自行
+ * 在改完 padding 后重新登记（重新调用本 helper 不会刷新基线）。
  */
 fun View.padForTopSafeInset() {
     val extra = context.topSafeInsetPx()
     val base = basePad()
-    setPaddingRelative(base.start, base.top + extra, base.end, paddingBottom)
+    // 两轴都取基线：不经手的轴也用快照值，避免混入当前 padding ——
+    // 否则上次避让写入的值会被当成「当前值」平移进结果，语义随调用顺序漂移。
+    padRelative(base, extra, 0)
 }
 
 /** 给一个底部组件加导航栏避让。 */
 fun View.padForBottomSafeInset() {
     val extra = context.bottomSafeInsetPx()
     val base = basePad()
-    setPaddingRelative(
-        base.start,
-        paddingTop,
-        base.end,
-        base.bottom + extra,
-    )
+    // 与 padForTopSafeInset 一致：两轴都取基线，结果与调用顺序无关。
+    padRelative(base, 0, extra)
 }
 
 /**
@@ -293,6 +296,9 @@ internal object EdgeToEdge {
  * inset 监听器每次分发都在基线上叠加安全区，而不是覆盖当前 padding：
  * 直接 setPadding(bars.top) 会把 XML 的 paddingTop=12dp 静默丢掉，
  * 后续代码加的 padding 也会被下一次分发清掉。
+ *
+ * 已知约束：快照之后任何对 padding 的修改都会在下次分发被回退成基线值
+ * （本文件没有提供刷新基线的 API）；这类 View 需要与避让机制互斥使用。
  */
 private data class BasePad(val top: Int, val right: Int, val bottom: Int, val start: Int, val end: Int)
 private val basePads = WeakHashMap<View, BasePad>()

@@ -79,7 +79,10 @@ object WorkspaceTabs {
                 AppLog.w("WorkspaceTabs", "标签状态版本 ${saved.optInt("version")} 高于本构建 $VERSION，已留证并跳过")
                 // 留证文件必须唯一（OCR low #828）：固定名会被下一次坏文件覆盖，
                 // 反而丢掉「当时那份」的现场。
-                runCatching { file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis())) }
+                val renamed = runCatching {
+                    file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis()))
+                }.getOrDefault(false)
+                if (!renamed) AppLog.w("WorkspaceTabs", "新版本状态文件留证失败，后续 save 可能覆盖新格式数据")
                 return mutableListOf<WorkspaceTab>() to null
             }
             val array = saved.optJSONArray("tabs") ?: JSONArray()
@@ -163,8 +166,9 @@ object WorkspaceTabs {
                 temp.writeText(text)
                 // minSdk 26，renameTo 对已存在目标具备 POSIX 原子替换语义。
                 if (!temp.renameTo(target)) {
-                    // 某些文件系统上 rename 到已存在的目标会失败，退回覆盖写。
-                    target.writeText(text)
+                    // rename 失败时不退回覆盖写：覆盖写不是原子操作，写到一半被杀进程
+                    // 会留下半个 JSON，反而破坏上面的原子改名保证。放弃本次写入并留痕。
+                    AppLog.w("WorkspaceTabs", "rename 到目标失败，本次放弃写入以保持原子性")
                 }
             } finally {
                 // 成功时 temp 已改名成 target，删的是不存在文件（delete 返回 false，

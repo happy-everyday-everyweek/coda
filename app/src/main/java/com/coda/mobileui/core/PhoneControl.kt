@@ -83,7 +83,12 @@ object PhoneControl {
 
     @Synchronized
     fun startServer(ctx: Context): String? {
-        if (server?.isRunning == true) return null
+        val old = server
+        // 用 isAlive() 而不是 isRunning 判断：acceptLoop 意外结束后 isRunning 已复位，
+        // 但旧实例还占着引用——必须先 stop() 它（关 socket、关线程池）再建新的，
+        // 否则旧 connPool 和残留的 handleConnection 线程被整体遗弃。
+        if (old?.isAlive() == true) return null
+        old?.stop()
         val s = PhoneControlServer(ctx.applicationContext, PORT, token(ctx))
         val err = s.start()
         if (err != null) return err
@@ -104,6 +109,7 @@ object PhoneControl {
      * 停用路径先落状态再同步配置——服务器已经停了，配置同步失败不能把开关卡在
      * 「enabled=true 但没有服务」的假状态里。调用方用 [isEnabled] 判断开关是否达成。
      */
+    @Synchronized
     fun applyEnabled(
         ctx: Context,
         enable: Boolean,
@@ -281,7 +287,11 @@ class PhoneControlServer(
                 try {
                     connPool.execute { handleConnection(socket) }
                 } catch (_: RejectedExecutionException) {
-                    // 满员：直接关闭连接，客户端重试即可，不再为每个连接起一个无限线程。
+                    // 满员：回 503 让客户端拿到明确可重试的信号，而不是裸 EOF
+                    // （裸 EOF 会被当成服务崩溃而非背压）。
+                    runCatching {
+                        writeEmpty(socket.getOutputStream(), 503)
+                    }
                     runCatching { socket.close() }
                 }
             }
@@ -674,7 +684,7 @@ object PhoneMcp {
         arr.put(
             tool(
                 "wait",
-                "等待一段时间（页面加载等），最长 30000 毫秒。",
+                "等待一段时间（页面加载等），最长 5000 毫秒。",
                 JSONObject().put("ms", numProp("等待毫秒数")),
                 listOf("ms"),
             ),
@@ -792,7 +802,11 @@ object PhoneMcp {
             }
 
             "wait" -> {
-                val ms = args.optLong("ms", 1000L).coerceIn(0L, 30_000L)
+                // 压低上限：等待期间 Thread.sleep 会占住仅有的 4 个连接处理线程之一
+                // （30s soTimeout + 30s sleep，4 个并发等待就能耗尽线程池，
+                // 之后的连接只会被静默拒绝）；且 connPool.shutdown() 不中断在跑
+                // 的任务，stopServer 后仍会继续睡满。
+                val ms = args.optLong("ms", 1000L).coerceIn(0L, 5_000L)
                 Thread.sleep(ms)
                 ToolOutput("已等待 ${ms}ms")
             }

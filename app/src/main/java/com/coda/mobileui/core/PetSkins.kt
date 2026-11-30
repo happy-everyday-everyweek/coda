@@ -3,6 +3,7 @@ package com.coda.mobileui.core
 import android.content.Context
 import android.os.SystemClock
 import java.io.File
+import java.io.IOException
 
 /**
  * 皮肤库。
@@ -43,6 +44,10 @@ object PetSkins {
      * 全部可用皮肤：七个内置 + filesDir/pet 下的自定义。
      *
      * 自定义 manifest 解析失败的会被跳过（不会让设置页炸掉）；id 与内置重名时优先用自定义那份。
+     *
+     * 线程契约：本函数含 listFiles、逐文件 stat、readText 与 JSON 解析等同步阻塞
+     * I/O，**切勿在主线程调用**——UI 反复调用会掉帧甚至 ANR。UI 侧请先调度到
+     * 后台线程（如 viewModelScope.launch(Dispatchers.IO)）再消费结果。
      */
     fun all(ctx: Context): List<PetSkin> {
         // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
@@ -89,26 +94,34 @@ object PetSkins {
      */
     private const val SIGNATURE_THROTTLE_MS = 1_500L
 
-    @Volatile
-    private var lastSignatureAt = 0L
+    /**
+     * 节流指纹状态：时间戳与签名一次性发布为一个不可变值，避免并发读取到
+     * 「新时间戳 + 旧签名」的错位组合（OCR #820 的原子发布纪律）。
+     */
+    private class SignatureState(
+        val at: Long,
+        val value: String,
+    )
 
     @Volatile
-    private var lastSignature = ""
+    private var signatureState: SignatureState? = null
 
     /** 节流窗口内的指纹缓存；窗口外重新 stat 目录。 */
     private fun signatureOfThrottled(dir: File): String {
         val now = SystemClock.elapsedRealtime()
-        val lastAt = lastSignatureAt
-        if (lastAt != 0L && now - lastAt < SIGNATURE_THROTTLE_MS) return lastSignature
+        signatureState?.let { if (now - it.at < SIGNATURE_THROTTLE_MS) return it.value }
         val sig = signatureOf(dir)
-        lastSignatureAt = now
-        lastSignature = sig
+        signatureState = SignatureState(now, sig)
         return sig
     }
 
     private fun signatureOf(dir: File): String {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json", true) } ?: return ""
-        return files.sortedBy { it.name }.joinToString("|") { "${it.name}:${it.length()}:${it.lastModified()}" }
+        // 内容摘要也纳入指纹：只靠长度 + 修改时间时，保大小与 mtime 的改写会让
+        // 指纹不变，mergeCustom 继续返回缓存，改过的皮肤永远不出现。
+        return files.sortedBy { it.name }.joinToString("|") { f ->
+            "${f.name}:${f.length()}:${f.lastModified()}:${f.inputStream().readBytes().contentHashCode()}"
+        }
     }
 
     private fun mergeCustom(
@@ -187,16 +200,37 @@ object PetSkins {
             }
     }
 
+    /**
+     * 有上限地读取资产：边读边累计字节数，超过 [MAX_MANIFEST_BYTES] 立即抛错，
+     * 避免 readText 直接物化一个无界字符串（内置资产一旦膨胀就 OOM）。
+     */
+    private fun readAssetLimited(
+        ctx: Context,
+        path: String,
+    ): String {
+        val out = StringBuilder()
+        ctx.assets.open(path).use { input ->
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > MAX_MANIFEST_BYTES) {
+                    throw IOException("$path 超过大小上限")
+                }
+                out.append(buf, 0, n)
+            }
+        }
+        return out.toString()
+    }
+
     /** 读一份内置 manifest。读不到是真错误（assets 应该随包提供），抛出来便于定位。 */
     private fun loadAsset(
         ctx: Context,
         name: String,
     ): PetSkin {
-        val raw =
-            ctx.assets
-                .open("pet/$name.json")
-                .bufferedReader()
-                .use { it.readText() }
+        val raw = readAssetLimited(ctx, "pet/$name.json")
         val skin = PetSkin.fromJson(raw)
         val title = TITLE_OVERRIDE[name]
         return if (title != null && skin.title == skin.id) {

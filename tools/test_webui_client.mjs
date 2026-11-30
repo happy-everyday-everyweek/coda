@@ -94,8 +94,11 @@ test('poller drops overlapping call while one is in flight', async () => {
   assert.equal(calls.length, 1, 'second poll must not issue a request');
   resolveFirst({ ok: true, json: async () => ({ messages: [msg('a', 'x')] }) });
   await p1;
-  // 被丢弃的刷新在上一轮完成后自动补发一次。flush 微任务后再断言，别依赖调度时序。
-  await new Promise((r) => setTimeout(r, 0));
+  // 被丢弃的刷新在上一轮完成后自动补发一次。轮询等待刷新真正落地，
+  // 而不是依赖单次 setTimeout(0) 恰好冲掉整条微任务链（链上一变长就会误判）。
+  for (let i = 0; i < 20 && (calls.length < 2 || seen.length < 2); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
   assert.equal(calls.length, 2, 'dropped refresh must be re-issued once');
   assert.equal(seen.length, 2);
 });
@@ -241,6 +244,20 @@ test('sender clears input only after success', async () => {
   const r = await sender.send('hi');
   assert.equal(r.sent, true);
   assert.deepEqual(cleared, [1]);
+});
+
+test('sender passes trimmed text to post and refreshes after success', async () => {
+  const bodies = [];
+  let refreshed = 0;
+  const sender = createSender({
+    post: async (text) => { bodies.push(text); return { ok: true, status: 200, json: async () => ({ ok: true }) }; },
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => { refreshed++; },
+  });
+  await sender.send('  hi  ');
+  assert.deepEqual(bodies, ['hi']);
+  assert.equal(refreshed, 1);
 });
 
 test('sender blocks a second send while in flight', async () => {

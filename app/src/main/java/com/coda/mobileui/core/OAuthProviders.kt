@@ -28,7 +28,8 @@ object OAuthProviders {
         val vendor: String,
         val pluginId: String,
         val version: String,
-        val asset: String,
+        /** 默认按命名约定从 pluginId+version 推导；命名不规则时才需要显式覆盖（OCR R1）。 */
+        val asset: String = "${pluginId}_${version}_linux_arm64.zip",
         val size: Long,
         /** 附件的 SHA-256（小写十六进制）：长度相同但内容被改过的包也要拒（OCR #820）。 */
         val sha256: String,
@@ -45,7 +46,8 @@ object OAuthProviders {
     /**
      * 全部供应商。顺序即界面顺序，把用户最可能用到的放前面。
      *
-     * 版本与校验值来自仓库 release-assets 的实际产物，升级插件时同步改这四条路径类字段。
+     * 版本与校验值来自仓库 release-assets 的实际产物，升级插件时同步改 version、size、
+     * sha256 三条（asset 按命名约定从 pluginId+version 自动推导，OCR R1）。
      */
     val all: List<Provider> =
         listOf(
@@ -55,7 +57,6 @@ object OAuthProviders {
                 vendor = "腾讯",
                 pluginId = "workbuddy-provider",
                 version = "0.16.5",
-                asset = "workbuddy-provider_0.16.5_linux_arm64.zip",
                 size = 2_952_859L,
                 sha256 = "8a15e0c189f4d22719b9c2f6bbab2513b58eb34cd038f7a7de0bc5dde36363a7",
                 note = "国内版与国际版统一入口，签到、积分与故障转移由插件负责",
@@ -67,7 +68,6 @@ object OAuthProviders {
                 vendor = "腾讯国际版",
                 pluginId = "workbuddy-ai-provider",
                 version = "0.1.17",
-                asset = "workbuddy-ai-provider_0.1.17_linux_arm64.zip",
                 size = 2_938_717L,
                 sha256 = "738a3598b8e8b823ff735760d026b0e24d290aa61dad2c7193b60b761a1e77db",
                 note = "独立国际站点，扫码登录",
@@ -79,7 +79,6 @@ object OAuthProviders {
                 vendor = "GitHub",
                 pluginId = "copilot-provider",
                 version = "0.1.9",
-                asset = "copilot-provider_0.1.9_linux_arm64.zip",
                 size = 2_889_990L,
                 sha256 = "28156e9704ddb133b619c11793ba760490ab3a4d6c575f0a829716570a843fd3",
                 note = "设备码授权，无需密码，订阅额度直连",
@@ -90,7 +89,6 @@ object OAuthProviders {
                 vendor = "智谱 BigModel",
                 pluginId = "zcode-provider",
                 version = "0.1.32",
-                asset = "zcode-provider_0.1.32_linux_arm64.zip",
                 size = 2_999_216L,
                 sha256 = "ce75d7ff550f7bc7eb9c7886608b793924d552a26de119eded6f1dda17296f80",
                 note = "Coding Plan 订阅，授权后按 Anthropic 协议转出",
@@ -101,7 +99,6 @@ object OAuthProviders {
                 vendor = "阿里 Qoder 国内版",
                 pluginId = "qoderwork-provider",
                 version = "0.9.44",
-                asset = "qoderwork-provider_0.9.44_linux_arm64.zip",
                 size = 2_928_644L,
                 sha256 = "66eed0cab70c200f094e476b08c8dd438013a7346f8456763e0470d91b970bde",
                 note = "设备授权，登录后自动领取试用",
@@ -112,7 +109,6 @@ object OAuthProviders {
                 vendor = "阿里 Qoder 国际版",
                 pluginId = "qoder-ai-provider",
                 version = "0.1.24",
-                asset = "qoder-ai-provider_0.1.24_linux_arm64.zip",
                 size = 2_961_918L,
                 sha256 = "59b06300fba5672fb05ef9e8a557e7410563919ce16d56e6f0c3d4d707643a45",
                 note = "设备授权，含每日签到",
@@ -123,7 +119,6 @@ object OAuthProviders {
                 vendor = "字节跳动",
                 pluginId = "traework-provider",
                 version = "0.2.14",
-                asset = "traework-provider_0.2.14_linux_arm64.zip",
                 size = 2_961_476L,
                 sha256 = "31eded5c8df7673991dfb23a3571b38a09118ed83860ff3f05e881ef2570a6e8",
                 note = "浏览器授权，无需安装桌面端",
@@ -135,7 +130,6 @@ object OAuthProviders {
                 vendor = "Cursor",
                 pluginId = "cursor-provider",
                 version = "0.1.6",
-                asset = "cursor-provider_0.1.6_linux_arm64.zip",
                 size = 3_598_253L,
                 sha256 = "4494db85a7582041bd7fa37dfb7d8f10a695547b6e7cd6bd93a9cf83b6579a75",
                 note = "会话凭据授权，走 Connect-RPC 转译",
@@ -204,6 +198,10 @@ object OAuthProviders {
             if (!SHA256_HEX.matches(p.sha256)) {
                 issues += "sha256 不是 64 位小写十六进制：${p.id} → ${p.sha256}"
             }
+            // 盲区（OCR R1）：上面只验格式/取值，抓不住「升 version 忘重新导出产物」
+            // 的过期元数据——随包安装路径（ProxyHost.ensurePlugin 的 assets 分支）根本
+            // 不读 size/sha256，只有少见的下载兜底会在安装时才 fail-safe。要真正拦住
+            // 得靠 CI/单测拿 release 实际产物回比（OAuthProvidersRegistryTest），自检无能为力。
         }
         // 前缀两两之间不能相等；包含关系是允许的（ownerOf 按最长匹配处理）。
         val prefixes = all.map { modelPrefix(it) }

@@ -13,6 +13,9 @@ import java.util.UUID
  * 这里把「就位」当成一个独立步骤：先试重命名，不行就复制再删源，两条都失败才报错。
  */
 internal object AssetPlacement {
+    /** 日志标签。 */
+    private const val TAG = "AssetPlacement"
+
     /** 就位结果。失败时带上可直接写进日志的原因。 */
     sealed class Result {
         /** 成功，并给出最终文件的字节数（重命名后不能再读临时文件的长度）。 */
@@ -66,7 +69,12 @@ internal object AssetPlacement {
                 }
             }.exceptionOrNull()
         if (copyError == null) {
-            runCatching { tmp.delete() }
+            // 收尾删临时文件失败只记日志、不推翻 Placed（OCR medium）：成品已就位且校验过，
+            // 清理失败不改判成功；但静默吞掉会让孤儿文件无人知晓、越积越多占磁盘，
+            // 日志至少留下排查线索（磁盘上多个与 target 同名异后缀的临时文件即此因）。
+            if (!runCatching { tmp.delete() }.getOrDefault(false)) {
+                AppLog.w(TAG, "就位成功但临时文件删除失败（残留孤儿文件）：${tmp.absolutePath}")
+            }
             return Result.Placed(target.length())
         }
         return Result.Failed(

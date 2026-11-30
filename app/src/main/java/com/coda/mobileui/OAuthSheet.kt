@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.webkit.CookieManager
@@ -243,11 +244,17 @@ class OAuthSheet(
 
     /** 第二步：装宿主与插件、发起登录，然后按插件给的形态呈现。 */
     private fun renderAuthorize(column: LinearLayout) {
+        // 轮次号：每次进入（含重试/重新准备）都前进，让上一轮 prepare/begin 的
+        // main.post 回调全部失效——旧回调只查 closed，会把过期进度/会话写进
+        // 新一轮的界面，造成竞争网关会话与重复/串行 UI（OCR high）。
+        val round = ++authorizeEpoch
         // 重试先清列（OCR #820）：只追加会让每次重试都叠一块进度面板和一个
         // 「重新准备网关」按钮，失败输出越堆越高。
         // 旧授权页 WebView 只被 removeAllViews 移出视图树的话，渲染进程与 Activity
-        // 引用还挂在它身上，反复重试会越积越多——移出前先销毁。
+        // 引用还挂在它身上，反复重试会越积越多——先移出视图树再销毁（destroy 的
+        // 契约要求 WebView 已脱离视图系统，仍 attached 时调用会抛异常）。
         webView?.let { view ->
+            (view.parent as? ViewGroup)?.removeView(view)
             runCatching {
                 view.stopLoading()
                 view.destroy()
@@ -274,14 +281,14 @@ class OAuthSheet(
                 try {
                     OAuthLogin.prepare(host, provider) { text ->
                         lastStep[0] = text
-                        main.post { if (!closed) progressPanel?.append(text) }
+                        main.post { if (!closed && round == authorizeEpoch) progressPanel?.append(text) }
                     }
                 } catch (e: Throwable) {
                     lastStep[0] = "准备异常：${e.message ?: e.javaClass.simpleName}"
                     false
                 }
             main.post {
-                if (closed) return@post
+                if (closed || round != authorizeEpoch) return@post
                 val p = progressPanel
                 if (!ok) {
                     // 之前这里硬编码「请检查网络后重试」，把真实原因盖掉了。网关与插件都已随包
@@ -312,7 +319,7 @@ class OAuthSheet(
                         }
                     val reason = reasonHolder[0] ?: OAuthLogin.lastBeginError
                     main.post {
-                        if (closed) return@post
+                        if (closed || round != authorizeEpoch) return@post
                         session = started
                         if (started == null) {
                             polling = false
@@ -474,6 +481,13 @@ class OAuthSheet(
 
     /** openInWebView 的轮次号：重试时前进，旧一轮的清理回调/兜底据此全部失效。 */
     private var webViewEpoch = 0
+
+    /**
+     * renderAuthorize 的轮次号：每次进入（含重试/重新准备）都前进，让上一轮
+     * prepare/begin 的 main.post 回调全部失效——旧回调只查 closed，会把过期
+     * 进度/会话写进新一轮的界面，造成竞争网关会话与重复/串行 UI。
+     */
+    private var authorizeEpoch = 0
 
     /**
      * 本流程启动过的后台线程（prepare/begin/poll/modelsFor）。
@@ -876,7 +890,15 @@ class OAuthSheet(
                                 is OAuthLogin.Result.Ready -> {
                                     polling = false
                                     authorized = true
-                                    statusText?.text = "已授权"
+                                    // statusText 只在确认步创建，授权步写它是空操作：
+                                    // 走与 onPrimary 一致的可见性兜底，给用户明确的授权成功提示。
+                                    val panel = progressPanel
+                                    val statusLabel = statusText
+                                    when {
+                                        panel != null -> panel.append("授权成功", emphasis = true)
+                                        statusLabel != null -> statusLabel.text = "授权成功"
+                                        else -> Toast.makeText(host, "授权成功", Toast.LENGTH_SHORT).show()
+                                    }
                                     hostSheet.primaryAction("继续") { self -> onPrimary(self) }
                                 }
 
@@ -928,7 +950,9 @@ class OAuthSheet(
      * 重试入口只有用户点「重新准备网关」或主按钮这一个。
      */
     private fun renderIdleAuthorize(column: LinearLayout, notice: String) {
+        // 与 renderAuthorize 一致：先移出视图树再销毁（destroy 要求已脱离视图系统）。
         webView?.let { view ->
+            (view.parent as? ViewGroup)?.removeView(view)
             runCatching {
                 view.stopLoading()
                 view.destroy()
@@ -959,7 +983,12 @@ class OAuthSheet(
                     runCatching { OAuthLogin.modelsFor(host, provider) }
                         .onFailure { AppLog.e("OAuthSheet", "确认阶段取模型清单失败：${it.message}", it) }
                         .getOrDefault(emptyList())
-                main.post { finishCommit(live) }
+                // 卡片已关闭：teardown 会 interrupt 本线程，迟到的结果不能再落库
+                // （与 renderConfirm/renderAuthorize 的 closed 收口一致，OCR high）。
+                main.post {
+                    if (closed) return@post
+                    finishCommit(live)
+                }
             }
         } else {
             finishCommit(models)

@@ -34,6 +34,13 @@ internal object SilentUpdater {
     private val inFlight = AtomicBoolean(false)
 
     /**
+     * takeReady 清失效快照时若恰有流程在跑，会推迟 started 复位并置此标记，
+     * 要求该流程结束后补课：否则该流程一旦失败（未发布新包），started 会永久
+     * 为 true，本进程再也无法重新下载（OCR #819 的重试意图被锁死）。
+     */
+    private val retryPending = AtomicBoolean(false)
+
+    /**
      * 已经下好、可以安装的包。
      *
      * 结果与文件必须成对发布：拆成两个 volatile 字段时，读者可能看到不成对的组合，
@@ -103,10 +110,8 @@ internal object SilentUpdater {
                 // 但接手必须排他：有流程在跑时绝不能再起一个下载去抢同一个
                 // .part 文件；CAS 清理也必须赢——两个线程同时读到这份 stale
                 // 快照时，只有清成功的那一个继续，输的直接退出。
-                if (inFlight.get()) {
-                    AppLog.i(TAG, "已有流程在跑，跳过")
-                    return
-                }
+                // 并发准入交给下面 inFlight.compareAndSet 的排他接手统一裁决，
+                // 这里不再用非原子的 get 检查（有 check-then-act 竞态窗口）。
                 if (!readyRef.compareAndSet(cached, null)) {
                     // 快照刚被并发方动过（发布了新包或已被清理）：交给对方驱动。
                     val fresh = readyRef.get()
@@ -118,12 +123,29 @@ internal object SilentUpdater {
                 AppLog.w(TAG, "上次的包已不存在，重新走完整流程")
             } else {
                 AppLog.i(TAG, "已在本次会话执行过，跳过；上次结果=$lastOutcome")
-                cached?.let { deliver(onReady, it.result, it.file) }
+                cached?.let { ready ->
+                    // 投递前再验一次：deliver 切主线程是异步 post，期间文件可能
+                    // 被系统清理，回调会拿到一个已消失的 File（Ready.usable()
+                    // 的防线只在生产侧检查一次是不够的）。
+                    if (ready.usable()) {
+                        deliver(onReady, ready.result, ready.file)
+                    } else {
+                        AppLog.w(TAG, "投递前包已失效，放弃交付：${ready.file.absolutePath}")
+                    }
+                }
                 return
             }
         }
 
-        inFlight.set(true)
+        // 排他接手：用 CAS 拿 inFlight，赢者继续，输者退出。两条路都会落到这里
+        // （正常路径与 stale 清理路径），而且 takeReady 可能在别的线程已置 started
+        // 但还没走到这一步时复位 started——不能用普通 set，否则两个流程会并发
+        // 下载同一个 .part 文件；stale 路径的非原子 get 检查也覆盖不到这个窗口。
+        if (!inFlight.compareAndSet(false, true)) {
+            AppLog.i(TAG, "已有流程在跑，跳过")
+            started.set(false)
+            return
+        }
         try {
             // 进度步进只属于这一次流程，改成局部变量由进度闭包捕获：
             // 放在实例字段上时两段并发流程会互相把 step 推高，丢掉一整段进度日志。
@@ -205,6 +227,8 @@ internal object SilentUpdater {
             }
 
             readyRef.set(Ready(r, file))
+            // 本流程已交付新包，takeReady 欠下的重试不再需要（闸门保持锁住）。
+            retryPending.set(false)
             lastOutcome = "已就绪：${file.name}"
             AppLog.i(
                 TAG,
@@ -214,6 +238,15 @@ internal object SilentUpdater {
             deliver(onReady, r, file)
         } finally {
             inFlight.set(false)
+            // 补课：takeReady 曾在有流程在跑时推迟复位 started 并留下待重试标记，
+            // 而本流程可能走了失败路径没有发布新包。此时若不复位闸门，后续
+            // checkAndFetch 会被 started 挡住且 readyRef 为 null，本进程永远无法
+            // 重新下载（清缓存是瞬态原因）。发布过新包的路径已把重试标记清掉，
+            // 闸门保持锁住，维持「一次会话只跑一次」的语义。
+            if (readyRef.get() == null && retryPending.compareAndSet(true, false)) {
+                started.set(false)
+                AppLog.i(TAG, "流程结束且无就绪包：按 takeReady 的请求复位闸门，允许重试")
+            }
         }
     }
 
@@ -231,9 +264,19 @@ internal object SilentUpdater {
         val callback = onReady ?: return
         val main = android.os.Looper.getMainLooper()
         if (android.os.Looper.myLooper() == main) {
-            callback(result, file)
+            try {
+                callback(result, file)
+            } catch (t: Exception) {
+                AppLog.e(TAG, "onReady 回调抛异常：${t.javaClass.simpleName}: ${t.message}", t)
+            }
         } else {
-            android.os.Handler(main).post { callback(result, file) }
+            android.os.Handler(main).post {
+                try {
+                    callback(result, file)
+                } catch (t: Exception) {
+                    AppLog.e(TAG, "onReady 回调抛异常：${t.javaClass.simpleName}: ${t.message}", t)
+                }
+            }
         }
     }
 
@@ -271,6 +314,11 @@ internal object SilentUpdater {
         // 会跟着抢同一个 .part 文件；跑着的那条结束时自然会发布新包或锁住闸门。
         if (!inFlight.get()) {
             started.set(false)
+        } else {
+            // 有流程在跑：不能立即复位闸门（等于下载中途重新开门，第二个线程
+            // 会跟着抢同一个 .part 文件）。留下待重试标记，让该流程结束后补课——
+            // 否则它若走了失败路径，started 会永久锁死本进程的重试能力。
+            retryPending.set(true)
         }
         return null
     }

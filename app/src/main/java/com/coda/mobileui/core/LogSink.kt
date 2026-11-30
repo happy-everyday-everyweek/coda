@@ -50,11 +50,28 @@ internal class LogSink(
 
     /** 入队一行；队列满时丢掉最旧的一行腾位置，绝不阻塞调用线程。 */
     fun offer(line: String) {
-        if (!running) return
+        // close() 已开始就拒绝并入丢弃计数（OCR R1）：此后入队的行没有消费者兜底
+        // （未 start 时 drainSync 已返回，started 时 worker 也可能已退出），
+        // 原来只查 running 会把这些行无声丢掉且不计数。
+        if (closed.get() || !running) {
+            droppedCount.incrementAndGet()
+            return
+        }
         while (!queue.offer(line)) {
             // poll 为 null 说明别的消费者刚取空：容量已恢复，重试入队（OCR R1）。
             // 这里 break 会把这行悄悄丢掉且不计数；只有真的挤掉一行才记丢弃。
-            if (queue.poll() == null) continue
+            if (queue.poll() != null) {
+                droppedCount.incrementAndGet()
+            } else {
+                // 挤不动也没挤掉东西（容量正在恢复）：让一步再试，别在这里
+                // busy-spin 烧 CPU——调用方可能是主线程，而这恰是本类要保护
+                // 的对象（OCR R1）。
+                Thread.yield()
+            }
+        }
+        // 复检（OCR R1）：入队与 close() 并发时，这行可能正好落在排空之后，没人再写它。
+        // 取回并计数；若已被 worker/drainSync 写走，remove 失败即照常落盘。
+        if (closed.get() && queue.remove(line)) {
             droppedCount.incrementAndGet()
         }
     }
@@ -65,7 +82,11 @@ internal class LogSink(
         running = false
         if (!started.get()) {
             // 从未 start（或 start 失败）：没有写线程来排空，同步写完再返回（OCR R1）。
-            drainSync()
+            // close() 只在入口检查 running，并发 offer() 仍可能把行塞进队里却没人来取
+            // ——循环同步排空到队列真空为止，并把这些迟到行计入丢弃（OCR R1）。
+            while (queue.isNotEmpty()) {
+                drainSync()
+            }
             return
         }
         worker.interrupt()
@@ -91,7 +112,7 @@ internal class LogSink(
         }
     }
 
-    /** 因为队列满而被丢弃的行数，用于在日志里说明「这里缺了一段」。 */
+    /** 因为队列满挤掉最旧行、或 close() 后拒绝入队而被丢弃的行数，用于说明「这里缺了一段」。 */
     val dropped: Long get() = droppedCount.get()
 
     private fun drain() {

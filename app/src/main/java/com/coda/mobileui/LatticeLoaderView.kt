@@ -38,6 +38,15 @@ class LatticeLoaderView
         private var offsetMs = 0L
         private var startAt = 0L
         private var animating = false
+
+        // 帧回调是否已投递：start() 投递时置位、doFrame 顶部复位。onTick 里
+        // stop+start 成对时 start 已重新投递，doFrame 若只看 animating 会再挂
+        // 一份，同一帧排两份回调、每帧跑两次——必须靠它区分这两种状态。
+        private var frameScheduled = false
+
+        // 生命周期（不可见/离窗）主动暂停时置位：恢复可见只续播这类暂停，
+        // 显式 stop() 与从未 start() 的视图保持静止（!animating 无法区分二者）。
+        private var pausedByLifecycle = false
         private var lastTickDs = -1L
 
         /** 每 0.1 秒回调一次已用时长（毫秒）。 */
@@ -54,6 +63,7 @@ class LatticeLoaderView
             startAt = SystemClock.uptimeMillis()
             if (!animating) {
                 animating = true
+                frameScheduled = true
                 Choreographer.getInstance().postFrameCallback(frameCallback)
             }
         }
@@ -76,6 +86,7 @@ class LatticeLoaderView
             object : Choreographer.FrameCallback {
                 override fun doFrame(frameTimeNanos: Long) {
                     if (!animating) return
+                    frameScheduled = false
                     invalidate()
                     val t = elapsed()
                     val ds = t / 100
@@ -84,9 +95,12 @@ class LatticeLoaderView
                         onTick?.invoke(t)
                     }
                     // onTick 里可能触发 stop()（或 stop+start 成对）：无条件重挂会让回调
-                    // 在停止后复活；stop+start 时 start 已重新投递，这里再挂会同一帧
-                    // 排队两份、每帧跑两次。必须按动画状态守卫。
-                    if (animating) Choreographer.getInstance().postFrameCallback(this)
+                    // 在停止后复活；stop+start 时 start 已重新投递（frameScheduled 已
+                    // 置位），这里再挂会同一帧排队两份、每帧跑两次。必须双守卫。
+                    if (animating && !frameScheduled) {
+                        frameScheduled = true
+                        Choreographer.getInstance().postFrameCallback(this)
+                    }
                 }
             }
 
@@ -96,25 +110,31 @@ class LatticeLoaderView
         }
 
         // 自身/祖先 GONE 或 INVISIBLE 时停帧循环：纯装饰动画没人看得见还在
-        // 每帧 invalidate 是白耗 CPU。恢复可见时从 stop() 冻结的相位续播。
+        // 每帧 invalidate 是白耗 CPU。只续播生命周期自己暂停的动画：显式
+        // stop() 与从未 start() 的视图回 VISIBLE 时保持静止，不被暗中复活。
         override fun onVisibilityChanged(
             changedView: View,
             visibility: Int,
         ) {
             super.onVisibilityChanged(changedView, visibility)
             if (visibility != VISIBLE) {
+                pausedByLifecycle = animating
                 stop()
-            } else if (!animating && isAttachedToWindow) {
+            } else if (pausedByLifecycle && isAttachedToWindow) {
+                pausedByLifecycle = false
                 start(offsetMs)
             }
         }
 
-        // 窗口整体不可见（熄屏、activity 退后台但视图仍持有）同样暂停。
+        // 窗口整体不可见（熄屏、activity 退后台但视图仍持有）同样暂停；
+        // 恢复续播的条件与 onVisibilityChanged 一致，只限生命周期自己暂停的。
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
             if (visibility != VISIBLE) {
+                pausedByLifecycle = animating
                 stop()
-            } else if (!animating && isAttachedToWindow) {
+            } else if (pausedByLifecycle && isAttachedToWindow) {
+                pausedByLifecycle = false
                 start(offsetMs)
             }
         }
