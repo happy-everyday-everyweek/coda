@@ -239,8 +239,11 @@ tasks
                 )
             }
             val resolvedPath = ksPath!!
-            val ks = java.io.File(resolvedPath)
-            val ksFile = if (ks.isAbsolute) ks else java.io.File(signingProjectDir, resolvedPath)
+            // 不能写 java.io.File：Gradle Kotlin DSL 里 `java` 会先命中 Project 的
+            // java 扩展访问器，`java.io` 变成未解析引用（CI 脚本编译错误）。
+            // kotlin-dsl 默认隐式 import java.io.*，直接用 File 即可。
+            val ks = File(resolvedPath)
+            val ksFile = if (ks.isAbsolute) ks else File(signingProjectDir, resolvedPath)
             if (!ksFile.isFile) {
                 throw GradleException(
                     "release 构建需要正式签名：CODA_KEYSTORE_PATH 指向的密钥库不存在：$resolvedPath",
