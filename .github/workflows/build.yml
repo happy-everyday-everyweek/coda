@@ -35,9 +35,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
-          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
-          cache: gradle
+          # 只装 JDK，不启用内置缓存：它的键按「本仓库全部构建文件哈希」计算，
+          # 任一构建文件改动（如 #880 的 gradle.kts 修复）都会让键失配、缓存全丢，
+          # 冷缓存下插件/依赖解析全部直连官方源，一次网络抖动就整个构建起不来。
+          # 下面的 actions/cache 用固定前缀 + restore-keys 回落：键失配仍能接到
+          # 最近一次缓存；前缀与 setup-java 旧键兼容，dev 的历史缓存可直接续用。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
 
       - name: 准备 Android SDK
         id: sdk
@@ -119,9 +132,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
-          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
-          cache: gradle
+          # 同 compile job：内置缓存键随构建文件变化，改用显式缓存 + 前缀回落。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
 
       - uses: dtolnay/rust-toolchain@stable
         with:
