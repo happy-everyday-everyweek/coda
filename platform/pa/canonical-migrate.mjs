@@ -17,7 +17,6 @@ import { join } from "node:path";
 import { nowIso } from "../contracts/ids.mjs";
 import {
   PA_DEFAULT_PROFILE,
-  createPaMessage,
   createPaProfile,
   formatHlc,
   legacyIdToMessageId,
@@ -416,6 +415,3 @@ export function canonicalMigrationStatus({ store, migrationId } = {}) {
     cursor: record.cursorAfter ?? null,
   };
 }
-
-// createPaMessage 供调用方在测试中构造 canonical 记录，保持导出面稳定。
-export { createPaMessage };
