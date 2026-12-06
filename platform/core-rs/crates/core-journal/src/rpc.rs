@@ -1,0 +1,281 @@
+//! RPC 消息分派（S2-0204，契约 v1）。
+//!
+//! 对齐 Node `platform/core/server.mjs` 的 `handleRpc` 与 `platform/contracts/rpc.mjs`：
+//! 这里只做「消息 → 响应」的纯函数式分派，不实现传输层（stdio/WebSocket），
+//! 这样 TUI/GUI/Android 桥都能接同一套逻辑，也便于契约测试。
+//!
+//! 刻意保持的几处契约细节：
+//! 1. 信封校验的顺序与 Node 一致（非对象 → jsonrpc → method），错误码随之固定；
+//! 2. 无 `id` 视为通知，**返回 None**（不产生响应）；
+//! 3. 未知方法必须报 `-32601`，不能退化成 internal；
+//! 4. 内部错误码到 RPC 错误码的映射与 `CORE_ERROR_CODES` 逐项一致。
+use serde_json::{json, Value};
+
+use crate::{Journal, JournalError, ResumeDecision};
+
+pub const PROTOCOL_VERSION: i64 = 1;
+pub const MIN_CLIENT_PROTOCOL: i64 = 1;
+pub const CORE_VERSION: &str = "0.1.0";
+
+/// 契约 v1 的 JSON-RPC 错误码。
+pub mod errors {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    pub const VERSION_MISMATCH: i64 = -32001;
+    pub const UNAUTHORIZED: i64 = -32002;
+    pub const NOT_FOUND: i64 = -32003;
+    pub const CONFLICT: i64 = -32004;
+    pub const EXPIRED: i64 = -32005;
+    pub const UNKNOWN_RESULT: i64 = -32006;
+    pub const UNSUPPORTED_CAPABILITY: i64 = -32007;
+}
+
+/// 核心方法名。版本化契约，客户端不得自造。
+pub mod methods {
+    pub const HELLO: &str = "core.hello";
+    pub const RESUME: &str = "core.resume";
+    pub const SNAPSHOT: &str = "core.snapshot";
+    pub const DIAGNOSTICS: &str = "core.diagnostics";
+}
+
+/// 内部错误码 → RPC 错误码，与 Node `CORE_ERROR_CODES` 逐项一致。
+pub fn rpc_code_for(core_code: &str) -> i64 {
+    match core_code {
+        "INVALID_ARGUMENT" => errors::INVALID_PARAMS,
+        "METHOD_NOT_FOUND" => errors::METHOD_NOT_FOUND,
+        "VERSION_MISMATCH" => errors::VERSION_MISMATCH,
+        "UNAUTHORIZED" => errors::UNAUTHORIZED,
+        "NOT_FOUND" => errors::NOT_FOUND,
+        "CONFLICT" => errors::CONFLICT,
+        "EXPIRED" => errors::EXPIRED,
+        "UNKNOWN_RESULT" => errors::UNKNOWN_RESULT,
+        "UNSUPPORTED_CAPABILITY" => errors::UNSUPPORTED_CAPABILITY,
+        // INTERNAL 与 CLOSED 都落到 -32603。
+        _ => errors::INTERNAL,
+    }
+}
+
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: Value, code: i64, message: &str, core_code: Option<&str>) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(core_code) = core_code {
+        error["data"] = json!({ "coreCode": core_code });
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+fn validation(message: &str) -> Value {
+    rpc_error(
+        Value::Null,
+        errors::INVALID_REQUEST,
+        message,
+        Some("INVALID_ARGUMENT"),
+    )
+}
+
+/// 分派一条消息。
+///
+/// 返回 `None` 表示这条消息是通知（无 `id`），不产生响应——
+/// 与 Node 的 `if (msg.id === undefined) return null` 等价。
+pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
+    let Some(object) = message.as_object() else {
+        return Some(validation("request must be a JSON object"));
+    };
+    let id = object.get("id").cloned();
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(validation_with_id(id, "jsonrpc must be '2.0'"));
+    }
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return Some(validation_with_id(id, "method is required"));
+    };
+    // 通知：没有 id 就不回包。
+    let id = id?;
+    let params = object
+        .get("params")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    Some(match method {
+        methods::HELLO => hello(id, &params),
+        methods::RESUME => resume(journal, id, &params),
+        other => rpc_error(
+            id,
+            errors::METHOD_NOT_FOUND,
+            &format!("unknown method: {other}"),
+            Some("METHOD_NOT_FOUND"),
+        ),
+    })
+}
+
+fn validation_with_id(id: Option<Value>, message: &str) -> Value {
+    rpc_error(
+        id.unwrap_or(Value::Null),
+        errors::INVALID_REQUEST,
+        message,
+        Some("INVALID_ARGUMENT"),
+    )
+}
+
+/// `core.hello`：版本协商 + capabilities。
+fn hello(id: Value, params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_i64)
+        .unwrap_or(PROTOCOL_VERSION);
+    if requested < MIN_CLIENT_PROTOCOL || requested > PROTOCOL_VERSION {
+        return rpc_error(
+            id,
+            errors::VERSION_MISMATCH,
+            &format!("unsupported protocol version {requested}"),
+            Some("VERSION_MISMATCH"),
+        );
+    }
+    rpc_result(
+        id,
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "coreVersion": CORE_VERSION,
+            "clientType": params
+                .get("clientType")
+                .or_else(|| params.get("client"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+            "capabilities": { "snapshot": true, "resume": true, "events": true },
+        }),
+    )
+}
+
+/// `core.resume`：连续则回放事件，否则让客户端重取快照。
+///
+/// 响应形状逐项对齐 Node（`type/reason/fromSeq/seq/latestSeq/nextSeq/events/hasMore`）。
+/// 特别注意：**events 分支没有 `gap` 字段**，只有 snapshot 分支才有——多写一个
+/// `gap: false` 就会让客户端按 snapshot 语义解析回放响应。
+fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
+    let Some(from_seq) = params.get("fromSeq").and_then(Value::as_i64) else {
+        return invalid_params(id, "resume requires a non-negative integer params.fromSeq");
+    };
+    if from_seq < 0 {
+        return invalid_params(id, "resume requires a non-negative integer params.fromSeq");
+    }
+    let session_id = params.get("sessionId").and_then(Value::as_str);
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(1000)
+        .max(1);
+
+    let decision = match journal.check_resume(from_seq, session_id) {
+        Ok(decision) => decision,
+        Err(error) => return journal_error(id, error),
+    };
+
+    if decision.needs_snapshot() {
+        let (from_seq, latest_seq) = match decision {
+            ResumeDecision::Snapshot {
+                from_seq,
+                latest_seq,
+                ..
+            } => (from_seq, latest_seq),
+            ResumeDecision::Replay {
+                from_seq,
+                latest_seq,
+                ..
+            } => (from_seq, latest_seq),
+        };
+        // 快照内容由上层组装；这里给出决策与游标，客户端据此重建基线。
+        return rpc_result(
+            id,
+            json!({
+                "type": "snapshot",
+                "reason": decision.reason().as_str(),
+                "fromSeq": from_seq,
+                "seq": latest_seq,
+                "latestSeq": latest_seq,
+                "gap": true,
+            }),
+        );
+    }
+
+    let events = match session_id {
+        Some(session_id) => journal.read_session_since(session_id, from_seq, limit),
+        None => journal.read_since(from_seq, limit),
+    };
+    let events = match events {
+        Ok(events) => events,
+        Err(error) => return journal_error(id, error),
+    };
+    let latest_seq = match decision {
+        ResumeDecision::Replay { latest_seq, .. } | ResumeDecision::Snapshot { latest_seq, .. } => {
+            latest_seq
+        }
+    };
+    let next_seq = events
+        .last()
+        .map(|event| event.seq)
+        .unwrap_or_else(|| from_seq.max(latest_seq));
+
+    rpc_result(
+        id,
+        json!({
+            "type": "events",
+            "reason": decision.reason().as_str(),
+            "fromSeq": from_seq,
+            "seq": next_seq,
+            "latestSeq": latest_seq,
+            "nextSeq": next_seq,
+            "events": events.iter().map(event_json).collect::<Vec<_>>(),
+            "hasMore": next_seq < latest_seq,
+        }),
+    )
+}
+
+fn invalid_params(id: Value, message: &str) -> Value {
+    rpc_error(
+        id,
+        errors::INVALID_PARAMS,
+        message,
+        Some("INVALID_ARGUMENT"),
+    )
+}
+
+/// 事件的线上形状，与 Node `readSince` 的返回一致。
+fn event_json(event: &crate::StoredEvent) -> Value {
+    json!({
+        "id": event.id,
+        "seq": event.seq,
+        "kind": event.kind,
+        "sessionId": event.session_id,
+        "ts": event.ts,
+        "payload": event.payload,
+    })
+}
+
+fn journal_error(id: Value, error: JournalError) -> Value {
+    match error {
+        JournalError::Validation(message) => rpc_error(
+            id,
+            errors::INVALID_PARAMS,
+            &message,
+            Some("INVALID_ARGUMENT"),
+        ),
+        JournalError::DuplicateId(message) => {
+            rpc_error(id, errors::CONFLICT, &message, Some("CONFLICT"))
+        }
+        JournalError::Gap { expected, actual } => rpc_error(
+            id,
+            errors::CONFLICT,
+            &format!("event log gap: expected seq {expected}, got {actual}"),
+            Some("CONFLICT"),
+        ),
+        JournalError::Storage(message) => {
+            rpc_error(id, errors::INTERNAL, &message, Some("INTERNAL"))
+        }
+    }
+}

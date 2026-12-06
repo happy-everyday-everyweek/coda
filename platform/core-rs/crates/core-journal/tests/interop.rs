@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use core_journal::{Journal, NewEvent};
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn repo_root() -> PathBuf {
     // crates/core-journal → crates → core-rs → platform → repo
@@ -609,6 +609,128 @@ console.log(JSON.stringify(cases));
             json!(decision.reason().as_str()),
             case["reason"],
             "reason for fromSeq={from_seq}"
+        );
+    }
+}
+
+/// RPC 契约对拍：同一批请求分别喂给 Node `createRpcServer` 与 Rust `rpc::handle`，
+/// 逐项比对 result.type/reason/gap 或 error.code。
+///
+/// 不含「需要重取快照」的那条：Node 的快照分支依赖完整 ctx（receipts/bus/…），
+/// 本用例只搭了 journal，会抛 INTERNAL——那是测试搭建问题而非行为差异。
+/// 快照判定的等价性由 `resume_decisions_match_node` 在 checkResume 层覆盖。
+#[test]
+fn rpc_dispatch_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("rpc-parity");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=3 {
+        journal
+            .append(NewEvent::new(
+                &format!("evt_{index}"),
+                "session",
+                Some("s_1"),
+                "2026-12-06T00:00:00.000Z",
+                json!({ "state": "idle" }),
+            ))
+            .expect("append");
+    }
+    drop(journal);
+
+    // Node 侧：用真实 server 处理同一批请求。
+    let server_url = repo_root().join("platform/core/server.mjs");
+    let journal_url = repo_root().join("platform/core/journal.mjs");
+    let body = format!(
+        r#"
+import {{ Journal }} from {journal_url:?};
+import {{ createRpcServer }} from {server_url:?};
+const journal = new Journal({{ dataDir: {data_dir:?} }});
+journal.open();
+const server = createRpcServer({{ journal }});
+const requests = [
+  {{ jsonrpc: "2.0", id: 1, method: "core.hello", params: {{ protocolVersion: 1 }} }},
+  {{ jsonrpc: "2.0", id: 2, method: "core.hello", params: {{ protocolVersion: 99 }} }},
+  {{ jsonrpc: "2.0", id: 3, method: "core.resume", params: {{ fromSeq: 1 }} }},
+  {{ jsonrpc: "2.0", id: 5, method: "core.nope" }},
+  {{ jsonrpc: "2.0", id: 6, method: "core.resume", params: {{ fromSeq: -1 }} }},
+];
+const out = [];
+for (const request of requests) {{
+  const response = await server.handleRpc(request);
+  out.push({{
+    id: request.id,
+    code: response?.error?.code ?? null,
+    type: response?.result?.type ?? null,
+    reason: response?.result?.reason ?? null,
+    gap: response?.result?.gap ?? null,
+    latestSeq: response?.result?.latestSeq ?? null,
+    nextSeq: response?.result?.nextSeq ?? null,
+    hasMore: response?.result?.hasMore ?? null,
+    eventCount: Array.isArray(response?.result?.events) ? response.result.events.length : null,
+    protocolVersion: response?.result?.protocolVersion ?? null,
+  }});
+}}
+console.log(JSON.stringify(out));
+journal.close();
+"#,
+        journal_url = path_to_file_url(&journal_url),
+        server_url = path_to_file_url(&server_url),
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &body])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_rows: Vec<serde_json::Value> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let journal = Journal::open(&dir).expect("reopen journal");
+    let requests = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": { "protocolVersion": 1 } }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "core.hello", "params": { "protocolVersion": 99 } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "core.resume", "params": { "fromSeq": 1 } }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "core.nope" }),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "core.resume", "params": { "fromSeq": -1 } }),
+    ];
+
+    for (request, node_row) in requests.iter().zip(node_rows.iter()) {
+        let response = core_journal::rpc::handle(&journal, request).expect("response");
+        let code = response
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(code, node_row["code"], "error.code for {request}");
+        let result = response.get("result").cloned().unwrap_or(Value::Null);
+        for key in [
+            "type",
+            "reason",
+            "gap",
+            "protocolVersion",
+            "latestSeq",
+            "nextSeq",
+            "hasMore",
+        ] {
+            let rust_value = result.get(key).cloned().unwrap_or(Value::Null);
+            assert_eq!(rust_value, node_row[key], "result.{key} for {request}");
+        }
+        // events 数组不逐字比对（Node 侧元素字段更多），只比条数。
+        let rust_event_count = result
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|events| json!(events.len()))
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            rust_event_count, node_row["eventCount"],
+            "result.events.length for {request}"
         );
     }
 }

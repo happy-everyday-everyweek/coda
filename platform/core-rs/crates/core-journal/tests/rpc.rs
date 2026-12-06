@@ -1,0 +1,171 @@
+//! S2-0204：RPC 分派的契约细节。
+use std::path::PathBuf;
+
+use core_journal::rpc::{self, errors, methods};
+use core_journal::{Journal, NewEvent};
+use serde_json::json;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("coda-rpc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn journal_with_events(name: &str, count: i64) -> Journal {
+    let dir = temp_dir(name);
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=count {
+        journal
+            .append(NewEvent::new(
+                &format!("evt_{index}"),
+                "session",
+                Some("s_1"),
+                "2026-12-06T00:00:00.000Z",
+                json!({ "state": "idle" }),
+            ))
+            .expect("append");
+    }
+    journal
+}
+
+#[test]
+fn invalid_envelopes_report_invalid_request() {
+    let journal = journal_with_events("envelope", 0);
+
+    // 非对象
+    let response = rpc::handle(&journal, &json!("nope")).expect("response");
+    assert_eq!(response["error"]["code"], json!(errors::INVALID_REQUEST));
+
+    // jsonrpc 版本不对
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "1.0", "id": 1, "method": methods::HELLO }),
+    )
+    .expect("response");
+    assert_eq!(response["error"]["code"], json!(errors::INVALID_REQUEST));
+
+    // 缺 method
+    let response = rpc::handle(&journal, &json!({ "jsonrpc": "2.0", "id": 1 })).expect("response");
+    assert_eq!(response["error"]["code"], json!(errors::INVALID_REQUEST));
+}
+
+#[test]
+fn notifications_get_no_response() {
+    let journal = journal_with_events("notification", 0);
+    // 没有 id 就是通知：分派返回 None，而不是造一个 id=null 的响应。
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "method": methods::HELLO }),
+    );
+    assert!(response.is_none());
+}
+
+#[test]
+fn unknown_method_is_method_not_found_not_internal() {
+    let journal = journal_with_events("unknown", 0);
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "core.nope" }),
+    )
+    .expect("response");
+    assert_eq!(response["id"], json!(7));
+    assert_eq!(response["error"]["code"], json!(errors::METHOD_NOT_FOUND));
+    assert_eq!(
+        response["error"]["data"]["coreCode"],
+        json!("METHOD_NOT_FOUND")
+    );
+}
+
+#[test]
+fn hello_negotiates_protocol_version() {
+    let journal = journal_with_events("hello", 0);
+
+    let ok = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::HELLO, "params": { "protocolVersion": 1, "clientType": "gui" } }),
+    )
+    .expect("response");
+    assert_eq!(ok["result"]["protocolVersion"], json!(1));
+    assert_eq!(ok["result"]["clientType"], json!("gui"));
+    assert_eq!(ok["result"]["capabilities"]["resume"], json!(true));
+
+    // 版本超范围必须 VERSION_MISMATCH，而不是静默降级。
+    let mismatch = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": methods::HELLO, "params": { "protocolVersion": 99 } }),
+    )
+    .expect("response");
+    assert_eq!(mismatch["error"]["code"], json!(errors::VERSION_MISMATCH));
+}
+
+#[test]
+fn resume_requires_non_negative_integer() {
+    let journal = journal_with_events("resume-params", 2);
+
+    let missing = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::RESUME, "params": {} }),
+    )
+    .expect("response");
+    assert_eq!(missing["error"]["code"], json!(errors::INVALID_PARAMS));
+
+    let negative = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": methods::RESUME, "params": { "fromSeq": -1 } }),
+    )
+    .expect("response");
+    assert_eq!(negative["error"]["code"], json!(errors::INVALID_PARAMS));
+}
+
+#[test]
+fn resume_reports_events_or_snapshot() {
+    let journal = journal_with_events("resume", 3);
+
+    let events = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::RESUME, "params": { "fromSeq": 1 } }),
+    )
+    .expect("response");
+    assert_eq!(events["result"]["type"], json!("events"));
+    assert_eq!(events["result"]["reason"], json!("contiguous"));
+    assert_eq!(events["result"]["seq"], json!(3));
+    assert_eq!(events["result"]["latestSeq"], json!(3));
+    assert_eq!(events["result"]["hasMore"], json!(false));
+    // events 分支**没有** gap 字段：多写一个 gap=false 会让客户端按 snapshot 语义解析。
+    assert!(events["result"].get("gap").is_none());
+    // from=1 时该给 seq 2、3 两条事件。
+    assert_eq!(
+        events["result"]["events"].as_array().map(|a| a.len()),
+        Some(2)
+    );
+
+    // 客户端领先：要快照，gap=true。
+    let snapshot = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": methods::RESUME, "params": { "fromSeq": 9 } }),
+    )
+    .expect("response");
+    assert_eq!(snapshot["result"]["type"], json!("snapshot"));
+    assert_eq!(snapshot["result"]["reason"], json!("client-ahead"));
+    assert_eq!(snapshot["result"]["gap"], json!(true));
+}
+
+#[test]
+fn core_error_codes_map_like_node() {
+    // 与 Node CORE_ERROR_CODES 逐项一致；未知码落 INTERNAL，不能漏成成功。
+    assert_eq!(
+        rpc::rpc_code_for("INVALID_ARGUMENT"),
+        errors::INVALID_PARAMS
+    );
+    assert_eq!(rpc::rpc_code_for("NOT_FOUND"), errors::NOT_FOUND);
+    assert_eq!(rpc::rpc_code_for("CONFLICT"), errors::CONFLICT);
+    assert_eq!(rpc::rpc_code_for("EXPIRED"), errors::EXPIRED);
+    assert_eq!(rpc::rpc_code_for("UNKNOWN_RESULT"), errors::UNKNOWN_RESULT);
+    assert_eq!(
+        rpc::rpc_code_for("UNSUPPORTED_CAPABILITY"),
+        errors::UNSUPPORTED_CAPABILITY
+    );
+    assert_eq!(rpc::rpc_code_for("CLOSED"), errors::INTERNAL);
+    assert_eq!(rpc::rpc_code_for("SOMETHING_NEW"), errors::INTERNAL);
+}

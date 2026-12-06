@@ -14,6 +14,7 @@
 //!
 //! 本 crate 只读写 `<dataDir>/core.sqlite`，跨进程单写权威由数据目录锁保证（S2-0204）。
 pub mod lock;
+pub mod rpc;
 
 use std::path::{Path, PathBuf};
 
