@@ -897,28 +897,21 @@ impl Journal {
 
     /* ------------------------------------------------------------- receipts */
 
-    /// 收据存 `objects(kind='receipt')`：Node v1 schema 里没有独立 receipts 表，
-    /// 用通用 objects 表两个实现都能读，不必为一个状态再加一张表。
+    /// 收据就是命令行本身的状态：Node `receipts.mjs` 读写的也是 `commands.state`。
+    /// 另存一张表会让两个实现看到不同的真相，所以这里直接读 `commands`。
     pub fn receipt(&self, command_id: &str) -> Result<Option<String>, JournalError> {
-        let raw: Option<String> = self
+        Ok(self
             .conn
             .query_row(
-                "SELECT json FROM objects WHERE kind = 'receipt' AND id = ?",
+                "SELECT state FROM commands WHERE command_id = ?",
                 params![command_id],
                 |row| row.get(0),
             )
-            .optional()?;
-        Ok(raw.and_then(|text| {
-            serde_json::from_str::<Value>(&text).ok().and_then(|value| {
-                value
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-        }))
+            .optional()?)
     }
 
-    /// 记录收据状态：迁移合法性交给 `core-domain`，存储层不自行判断「已终态」。
+    /// 记录收据状态：迁移合法性交给 `core-domain`；时间列语义对齐 Node
+    /// —— dispatched 写 `dispatched_at` 并累加 attempts，终态写 `settled_at`。
     pub fn record_receipt(
         &mut self,
         command_id: &str,
@@ -937,17 +930,24 @@ impl Journal {
         }
         let current = self
             .receipt(command_id)?
-            .unwrap_or_else(|| "accepted".to_string());
+            .ok_or_else(|| JournalError::Validation(format!("unknown command: {command_id}")))?;
         if current == state {
             // 幂等：同状态重复上报不算迁移，也不刷新时间。
             return Ok(());
         }
         assert_receipt_transition(&current, state).map_err(JournalError::Validation)?;
-        self.conn.execute(
-            "INSERT INTO objects(kind, id, json, updated_at) VALUES('receipt', ?, ?, ?)
-             ON CONFLICT(kind, id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
-            params![command_id, json!({ "state": state }).to_string(), at],
-        )?;
+        if state == "dispatched" {
+            self.conn.execute(
+                "UPDATE commands SET state = ?, dispatched_at = ?, attempts = attempts + 1 \
+                 WHERE command_id = ?",
+                params![state, at, command_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE commands SET state = ?, settled_at = ? WHERE command_id = ?",
+                params![state, at, command_id],
+            )?;
+        }
         Ok(())
     }
 }

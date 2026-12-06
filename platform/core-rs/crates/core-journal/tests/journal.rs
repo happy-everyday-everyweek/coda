@@ -172,6 +172,27 @@ fn receipts_follow_the_command_state_machine() {
     let mut journal = Journal::open(&dir).expect("open journal");
     let at = "2026-12-06T00:00:00.000Z";
 
+    // 收据挂在命令行上：没有命令行就没有收据可记（Node 抛 NotFoundError，这里给 Validation）。
+    let missing = journal
+        .record_receipt("cmd_missing", "dispatched", at)
+        .unwrap_err();
+    assert!(
+        matches!(missing, JournalError::Validation(_)),
+        "unexpected: {missing}"
+    );
+
+    {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        for (id, state) in [("cmd_1", "accepted"), ("cmd_2", "accepted")] {
+            conn.execute(
+                "INSERT INTO commands(command_id, kind, source, target, payload, state, created_at, expires_at)
+                 VALUES(?, 'turn.send', 'android', 'node', '{}', ?, ?, '2030-01-01T00:00:00.000Z')",
+                rusqlite::params![id, state, at],
+            )
+            .expect("insert command");
+        }
+    }
+
     journal.record_receipt("cmd_1", "dispatched", at).unwrap();
     assert_eq!(
         journal.receipt("cmd_1").unwrap().as_deref(),
@@ -179,9 +200,31 @@ fn receipts_follow_the_command_state_machine() {
     );
     // 幂等：重复上报同状态不算迁移。
     journal.record_receipt("cmd_1", "dispatched", at).unwrap();
-    journal.record_receipt("cmd_1", "succeeded", at).unwrap();
 
-    // 已终态不得再改写：与 Node 的 assertReceiptTransition 同源。
+    let attempts: i64 = {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        conn.query_row(
+            "SELECT attempts FROM commands WHERE command_id = 'cmd_1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("attempts")
+    };
+    assert_eq!(attempts, 1, "只有首次 dispatched 才累加 attempts");
+
+    journal.record_receipt("cmd_1", "succeeded", at).unwrap();
+    let settled: Option<String> = {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        conn.query_row(
+            "SELECT settled_at FROM commands WHERE command_id = 'cmd_1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("settled_at")
+    };
+    assert_eq!(settled.as_deref(), Some(at));
+
+    // 已终态不得再改写。
     let error = journal.record_receipt("cmd_1", "failed", at).unwrap_err();
     assert!(
         matches!(error, JournalError::Validation(_)),
