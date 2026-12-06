@@ -35,6 +35,12 @@ internal object ChunkResume {
         if (saved.url != url || saved.total != total || saved.ranges != chunks) return false
         // 文件必须在，且长度正好等于总长：短了说明字节丢了，长了说明这不是本次的文件。
         if (!partExists || partBytes != total) return false
+        // 每块 done 必须落在 [0, length]（OCR #913）：解码时已按这个口径校验，
+        // 但采纳是「信不信这份断点」的最后一道闸，不能依赖上游。超量值只有一个现实
+        // 来源——损坏/被篡改的 sidecar；按「已完成」采信会让对应块被整块跳过，
+        // 零洞文件照样通过长度校验上线。发现即丢弃断点重下。
+        if (saved.done.size != chunks.size) return false
+        if (saved.done.withIndex().any { (i, d) -> d < 0L || d > chunks[i].length }) return false
         // 必须有**同一类型**的标识可比，且它一致。
         //
         // 只判「两边各自都有标识」是不够的：记录里是 ETag 而本次只拿到 Last-Modified

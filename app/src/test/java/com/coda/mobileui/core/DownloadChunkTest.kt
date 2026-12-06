@@ -139,7 +139,9 @@ class DownloadChunkTest {
         val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
         // 记录条数不足：缺的按 0 算，不能抛索引越界。
         assertEquals(250L, ChunkPlan.totalDone(chunks, listOf(250L)))
-        // 某块记录超过块长：夹到块长，否则总进度会超过 100%。
+        // 某块记录超过块长：展示层夹到块长，否则总进度会超过 100%。
+        // 注意这只是显示口径——断点可信性由 ChunkResume.adopt 判定，
+        // 超量 done 在那里会被判为损坏并丢弃（OCR #913）。
         assertEquals(1000L, ChunkPlan.totalDone(chunks, listOf(9999L, 9999L, 9999L, 9999L)))
         // 负数按 0 算。
         assertEquals(0L, ChunkPlan.totalDone(chunks, listOf(-5L, -1L, 0L, 0L)))

@@ -93,7 +93,9 @@ internal object ChunkPlan {
      * 总进度 = 各块已完成之和。
      *
      * 对缺失记录按 0 算（块还没开始上报），对超量记录夹到块长（否则进度会超过
-     * 100%），对负数按 0 算。这三种异常都可能出现在并发上报的中间态。
+     * 100%），对负数按 0 算。这里只是展示层的夹取：ChunkedFetch 的写入量被
+     * `minOf(buf.size, left)` 约束，单块 done 不会真的超过块长，超量值的现实来源
+     * 是损坏的 sidecar。可信性判定在 [ChunkResume.adopt]（OCR #913），不靠这里兜底。
      */
     fun totalDone(
         chunks: List<Chunk>,

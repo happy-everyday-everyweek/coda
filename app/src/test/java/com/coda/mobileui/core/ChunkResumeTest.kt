@@ -42,6 +42,41 @@ class ChunkResumeTest {
     }
 
     @Test
+    fun `done 超出块长的损坏断点不采纳`() {
+        // 超量 done 的唯一现实来源是损坏的 sidecar（写入量被 minOf(buf.size, left)
+        // 约束，正常上报不会超块长）。采信它会让该块被整块跳过、零洞文件通过长度
+        // 校验上线（OCR #913）。
+        assertFalse(
+            ChunkResume.adopt(
+                saved = state(done = listOf(9999L, 100L)),
+                url = "https://a/f",
+                total = 1000,
+                chunks = chunks,
+                partExists = true,
+                partBytes = 1000,
+                etag = "\"e1\"",
+                lastModified = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `done 条数与块数不一致的断点不采纳`() {
+        assertFalse(
+            ChunkResume.adopt(
+                saved = state(done = listOf(500L)),
+                url = "https://a/f",
+                total = 1000,
+                chunks = chunks,
+                partExists = true,
+                partBytes = 1000,
+                etag = "\"e1\"",
+                lastModified = null,
+            ),
+        )
+    }
+
+    @Test
     fun `part 文件被缓存清理删掉后不采纳`() {
         assertFalse(
             ChunkResume.adopt(
