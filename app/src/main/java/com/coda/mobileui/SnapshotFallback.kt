@@ -1,6 +1,31 @@
 package com.coda.mobileui
 
 /**
+ * 设置页快照键的唯一来源（OCR #902）。
+ *
+ * 同一批键原来在 [SnapshotFallback] 与 SettingsData（snapshotKeyFor / hasSnapshot /
+ * cachedProviders / cachedAssets / cachedHooks / prewarm）里各写一遍字面量，两边
+ * 一致只是巧合：任何一次改名都会让「落下的空快照」与「查的键」对不上，页面继续
+ * 停在加载态——正是 [SnapshotFallback] 的 KDoc 警告的那种白落。
+ * 现在两边都从这里取，编译期就不可能漂移。
+ */
+internal object SnapshotKeys {
+    const val PROVIDERS = "providers"
+    const val AUTOMATIONS = "automations"
+    const val SYSPROMPTS = "sysprompts"
+    const val HOOKS = "hooks"
+
+    /** 资产页：按种类分键。 */
+    fun assets(kind: String): String = "assets:$kind"
+
+    /** 钩子页：按工作区路径分键。 */
+    fun hooks(workspacePath: String): String = "$HOOKS:$workspacePath"
+}
+
+/** `hooks:` 前缀，供 `startsWith` 判断使用。 */
+internal const val SNAPSHOT_HOOKS_PREFIX = "hooks:"
+
+/**
  * 预热失败时该落哪一份空快照（#751）。
  *
  * `SettingsData.prewarm` 的 KDoc 承诺「读取异常一律收进日志并落一份空结果」，
@@ -60,8 +85,8 @@ internal object SnapshotFallback {
         reason: String,
     ): Pair<String, Any>? =
         when {
-            key == "providers" -> {
-                "providers" to emptyList<Any>()
+            key == SnapshotKeys.PROVIDERS -> {
+                SnapshotKeys.PROVIDERS to emptyList<Any>()
             }
 
             key.startsWith("assets:") -> {
@@ -71,23 +96,23 @@ internal object SnapshotFallback {
                             .valueOf(key.removePrefix("assets:"))
                     }.getOrNull()
                 // 键必须与 hasSnapshot / cachedAssets 用的一致，否则落了也没人读
-                kind?.let { "assets:${it.name}" to emptyList<Any>() }
+                kind?.let { SnapshotKeys.assets(it.name) to emptyList<Any>() }
             }
 
-            key == "automations" -> {
-                "automations" to emptyList<Any>()
+            key == SnapshotKeys.AUTOMATIONS -> {
+                SnapshotKeys.AUTOMATIONS to emptyList<Any>()
             }
 
-            key == "sysprompts" -> {
-                "sysprompts" to emptyMap<String, String>()
+            key == SnapshotKeys.SYSPROMPTS -> {
+                SnapshotKeys.SYSPROMPTS to emptyMap<String, String>()
             }
 
-            key.startsWith("hooks:") -> {
-                key to emptyHooks(key.removePrefix("hooks:"), reason)
+            key.startsWith(SNAPSHOT_HOOKS_PREFIX) -> {
+                key to emptyHooks(key.removePrefix(SNAPSHOT_HOOKS_PREFIX), reason)
             }
 
-            key == "hooks" -> {
-                workspacePath?.let { "hooks:$it" to emptyHooks(it, reason) }
+            key == SnapshotKeys.HOOKS -> {
+                workspacePath?.let { SnapshotKeys.hooks(it) to emptyHooks(it, reason) }
             }
 
             else -> {

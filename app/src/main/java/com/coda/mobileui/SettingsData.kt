@@ -254,11 +254,11 @@ object SettingsData {
 
     // 只读快照缓存，不再收用不到的 ctx/dbFile/home 参数（OCR low #829）：
     // 那些参数会让调用方以为传什么路径就读什么路径，而实际键是固定的。
-    private fun cachedProviders(): List<ProviderStore.Provider>? = snapshots.get("providers", now())
+    private fun cachedProviders(): List<ProviderStore.Provider>? = snapshots.get(SnapshotKeys.PROVIDERS, now())
 
-    private fun cachedAssets(kind: AgentAssets.Kind): List<AgentAssets.Item>? = snapshots.get("assets:${kind.name}", now())
+    private fun cachedAssets(kind: AgentAssets.Kind): List<AgentAssets.Item>? = snapshots.get(SnapshotKeys.assets(kind.name), now())
 
-    private fun cachedAutomations(): List<CodaExtras.AutomationItem>? = snapshots.get("automations", now())
+    private fun cachedAutomations(): List<CodaExtras.AutomationItem>? = snapshots.get(SnapshotKeys.AUTOMATIONS, now())
 
     /**
      * 钩子页快照：发现结果 + 已信任摘要（OCR medium）。
@@ -272,10 +272,10 @@ object SettingsData {
         val trusted: Set<String>,
     )
 
-    private fun cachedHooks(workspacePath: String): HooksSnapshot? = snapshots.get("hooks:$workspacePath", now())
+    private fun cachedHooks(workspacePath: String): HooksSnapshot? = snapshots.get(SnapshotKeys.hooks(workspacePath), now())
 
     /** 系统提示词状态表（#743）：14 份文件的读盘与摘要只在后台算一次。 */
-    private fun cachedPromptStatus(): Map<String, String>? = snapshots.get("sysprompts", now())
+    private fun cachedPromptStatus(): Map<String, String>? = snapshots.get(SnapshotKeys.SYSPROMPTS, now())
 
     /**
      * 后台预热某个键的数据，完成后回调（调用方负责切回主线程重绘）。
@@ -294,16 +294,16 @@ object SettingsData {
                 // 成功读到就清掉上次的失败记录，错误行不再挂着。
                 SnapshotFallback.clearReason(key)
                 when {
-                    key == "providers" -> {
+                    key == SnapshotKeys.PROVIDERS -> {
                         val list = ProviderStore.load(app)
                         // load 自己吞掉 JSON 损坏（返回部分列表），不会抛到这里，
                         // reasonFor 永远不置位、页面保护永不激活（OCR r6 high）。
                         // 显式查损坏状态并记录原因，让 providers/providersOfKind
                         // 的错误行与添加/编辑拦截真正生效。
                         if (ProviderStore.anyCorrupt()) {
-                            SnapshotFallback.recordReason("providers", "配置文件损坏，已保留原件与 .corrupt 备份")
+                            SnapshotFallback.recordReason(SnapshotKeys.PROVIDERS, "配置文件损坏，已保留原件与 .corrupt 备份")
                         }
-                        snapshots.put("providers", list, now())
+                        snapshots.put(SnapshotKeys.PROVIDERS, list, now())
                     }
 
                     key.startsWith("assets:") -> {
@@ -320,17 +320,17 @@ object SettingsData {
                         }
                     }
 
-                    key == "automations" -> {
+                    key == SnapshotKeys.AUTOMATIONS -> {
                         val db = File(File(app.filesDir, "zcode-data/.zcode/v2"), "tasks-index.sqlite")
-                        snapshots.put("automations", CodaExtras.readAutomations(db), now())
+                        snapshots.put(SnapshotKeys.AUTOMATIONS, CodaExtras.readAutomations(db), now())
                     }
 
                     // 提示词状态（#743）：读 14 份文件 + SHA-256，必须留在后台。
-                    key == "sysprompts" -> {
-                        snapshots.put("sysprompts", SystemPrompts.statuses(app), now())
+                    key == SnapshotKeys.SYSPROMPTS -> {
+                        snapshots.put(SnapshotKeys.SYSPROMPTS, SystemPrompts.statuses(app), now())
                     }
 
-                    key == "hooks" || key.startsWith("hooks:") -> {
+                    key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX") -> {
                         // workspacePath() 是非空返回值，Elvis 之后 wp 一定非空（OCR low #829）：
                         // 原来的 if (wp != null) 恒真，编译器也会报冗余判断。
                         val wp = workspacePath ?: ZController.get(app).workspacePath()
@@ -338,7 +338,7 @@ object SettingsData {
                         // 信任摘要与发现结果一起在后台读好（OCR medium）：
                         // 渲染时不再同步读 trust store 的 JSON。
                         snapshots.put(
-                            "hooks:$wp",
+                            SnapshotKeys.hooks(wp),
                             HooksSnapshot(HooksCore.discover(wp, home), HooksCore.readTrustedDigests(wp, home)),
                             now(),
                         )
@@ -355,7 +355,7 @@ object SettingsData {
                 // 构造不出键，死循环照旧。解析本身也可能抛，用 runCatching 兜住；
                 // 仍拿不到路径时 hasSnapshot 对 null 路径本就短路，不会循环。
                 val wpForFallback =
-                    if (key == "hooks" || key.startsWith("hooks:")) {
+                    if (key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX")) {
                         workspacePath ?: runCatching { ZController.get(app).workspacePath() }.getOrNull()
                     } else {
                         workspacePath
@@ -374,13 +374,13 @@ object SettingsData {
     /** 当前页面需要哪个快照键；null 表示这一页不读磁盘。 */
     fun snapshotKeyFor(pageKey: String): String? =
         when (pageKey) {
-            SettingsDetailActivity.PAGE_PROVIDERS, SettingsDetailActivity.PAGE_PROVIDERS_OF_KIND -> "providers"
-            SettingsDetailActivity.PAGE_SUBAGENTS -> "assets:${AgentAssets.Kind.SUBAGENT.name}"
-            SettingsDetailActivity.PAGE_SKILLS -> "assets:${AgentAssets.Kind.SKILL.name}"
-            SettingsDetailActivity.PAGE_COMMANDS -> "assets:${AgentAssets.Kind.COMMAND.name}"
-            SettingsDetailActivity.PAGE_AUTOMATIONS -> "automations"
-            SettingsDetailActivity.PAGE_HOOKS -> "hooks"
-            SettingsDetailActivity.PAGE_SYSTEM_PROMPT -> "sysprompts"
+            SettingsDetailActivity.PAGE_PROVIDERS, SettingsDetailActivity.PAGE_PROVIDERS_OF_KIND -> SnapshotKeys.PROVIDERS
+            SettingsDetailActivity.PAGE_SUBAGENTS -> SnapshotKeys.assets(AgentAssets.Kind.SUBAGENT.name)
+            SettingsDetailActivity.PAGE_SKILLS -> SnapshotKeys.assets(AgentAssets.Kind.SKILL.name)
+            SettingsDetailActivity.PAGE_COMMANDS -> SnapshotKeys.assets(AgentAssets.Kind.COMMAND.name)
+            SettingsDetailActivity.PAGE_AUTOMATIONS -> SnapshotKeys.AUTOMATIONS
+            SettingsDetailActivity.PAGE_HOOKS -> SnapshotKeys.HOOKS
+            SettingsDetailActivity.PAGE_SYSTEM_PROMPT -> SnapshotKeys.SYSPROMPTS
             else -> null
         }
 
@@ -391,7 +391,7 @@ object SettingsData {
         workspacePath: String? = null,
     ): Boolean =
         when {
-            key == "providers" -> {
+            key == SnapshotKeys.PROVIDERS -> {
                 cachedProviders() != null
             }
 
@@ -400,15 +400,15 @@ object SettingsData {
                 kind != null && cachedAssets(kind) != null
             }
 
-            key == "automations" -> {
+            key == SnapshotKeys.AUTOMATIONS -> {
                 cachedAutomations() != null
             }
 
-            key == "hooks" -> {
+            key == SnapshotKeys.HOOKS -> {
                 workspacePath != null && cachedHooks(workspacePath) != null
             }
 
-            key == "sysprompts" -> {
+            key == SnapshotKeys.SYSPROMPTS -> {
                 cachedPromptStatus() != null
             }
 
@@ -429,7 +429,7 @@ object SettingsData {
         // 先渲染错误行，避免用户以为配置丢了、在坏文件上重建。
         // 失败原因作为**头部行**而不是整页替换：早退会把添加/编辑入口全丢掉，
         // 持续性失败时用户被锁死在模型设置外（OCR medium）。
-        val providerError = SnapshotFallback.reasonFor("providers")
+        val providerError = SnapshotFallback.reasonFor(SnapshotKeys.PROVIDERS)
         val llm = all.filter { it.kind == ProviderStore.ProviderKind.LLM }
         val asr = all.filter { it.kind == ProviderStore.ProviderKind.ASR }
         val rows = mutableListOf<SettingRow>()
@@ -476,7 +476,7 @@ object SettingsData {
         val rows = mutableListOf<SettingRow>()
         // 损坏保护下不给「添加/编辑」入口（OCR r5 high）：添加/编辑表会现场
         // load 出空列表再 save，把读不出但存在的配置原子替换成空。
-        SnapshotFallback.reasonFor("providers")?.let {
+        SnapshotFallback.reasonFor(SnapshotKeys.PROVIDERS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("配置文件读取失败", it)
             rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:providers")
@@ -575,7 +575,7 @@ object SettingsData {
         val rows = mutableListOf<SettingRow>()
         // 读失败的空快照要先说明，且**不再渲染「暂无/新建」**（OCR medium）：
         // 目录读不出来时引导新建，可能覆盖存在但读不出的定义。
-        SnapshotFallback.reasonFor("assets:${kind.name}")?.let {
+        SnapshotFallback.reasonFor(SnapshotKeys.assets(kind.name))?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("目录读取失败", it)
             rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:assets:${kind.name}")
@@ -927,7 +927,7 @@ object SettingsData {
         val dbFile = File(File(ctx.filesDir, "zcode-data/.zcode/v2"), "tasks-index.sqlite")
         val items = cachedAutomations() ?: return loadingPage("定时任务", "automations")
         val rows = mutableListOf<SettingRow>()
-        SnapshotFallback.reasonFor("automations")?.let {
+        SnapshotFallback.reasonFor(SnapshotKeys.AUTOMATIONS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("任务数据库读取失败", it)
             rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:automations")
@@ -1339,7 +1339,7 @@ object SettingsData {
      */
     fun systemPrompt(ctx: Context): SettingsPage {
         val rows = mutableListOf<SettingRow>()
-        SnapshotFallback.reasonFor("sysprompts")?.let {
+        SnapshotFallback.reasonFor(SnapshotKeys.SYSPROMPTS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("模板状态读取失败", it)
             rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:sysprompts")
