@@ -37,6 +37,11 @@ fn node_available() -> bool {
 
 /// 用真实的 Node 实现打开同一个数据目录并执行一段脚本。
 fn run_node(dir: &Path, body: &str) {
+    run_node_with(dir, body)
+}
+
+/// 同上，但允许 body 自带 import（例如 ReceiptStore）。
+fn run_node_with(dir: &Path, body: &str) {
     let journal_url = repo_root().join("platform/core/journal.mjs");
     let script = format!(
         "import {{ pathToFileURL }} from 'node:url';\n\
@@ -287,4 +292,54 @@ journal.close();
     ] {
         assert_eq!(rust_turn[key], node["turn"][key], "turn.{key}");
     }
+}
+
+/// 收据是两端共享的状态：Node 建命令、Rust 标 dispatched、Node 再读，必须看到同一个状态。
+#[test]
+fn receipts_are_shared_with_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("receipts-parity");
+    let receipts_url = repo_root().join("platform/core/receipts.mjs");
+
+    run_node_with(
+        &dir,
+        &format!(
+            "import {{ ReceiptStore }} from {receipts:?};\n\
+             const store = new ReceiptStore({{ journal }});\n\
+             const created = store.accept({{ id: \"cmd_1\", kind: \"turn.send\" }});\n\
+             if (created.receipt.state !== \"accepted\") throw new Error(\"expected accepted\");\n",
+            receipts = path_to_file_url(&receipts_url)
+        ),
+    );
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    assert_eq!(
+        journal.receipt("cmd_1").unwrap().as_deref(),
+        Some("accepted")
+    );
+    journal
+        .record_receipt("cmd_1", "dispatched", "2026-12-06T00:00:01.000Z")
+        .expect("rust dispatches");
+    assert_eq!(
+        journal.receipt("cmd_1").unwrap().as_deref(),
+        Some("dispatched")
+    );
+    drop(journal);
+
+    run_node_with(
+        &dir,
+        &format!(
+            "import {{ ReceiptStore }} from {receipts:?};\n\
+             const store = new ReceiptStore({{ journal }});\n\
+             const receipt = store.get(\"cmd_1\");\n\
+             if (!receipt) throw new Error(\"command missing\");\n\
+             if (receipt.state !== \"dispatched\") throw new Error(`expected dispatched, got ${{receipt.state}}`);\n\
+             const row = journal.db.prepare(\"SELECT attempts FROM commands WHERE command_id = ?\").get(\"cmd_1\");\n\
+             if (Number(row.attempts) !== 1) throw new Error(`expected 1 attempt, got ${{row.attempts}}`);\n",
+            receipts = path_to_file_url(&receipts_url)
+        ),
+    );
 }
