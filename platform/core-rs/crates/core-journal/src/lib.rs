@@ -95,6 +95,210 @@ pub struct Replay {
     pub truncated: bool,
 }
 
+/// 读取全部事件（重建投影用）。按 seq 升序，保证投影是「事件顺序」的函数。
+fn read_all_events(tx: &rusqlite::Transaction<'_>) -> Result<Vec<StoredEvent>, JournalError> {
+    let mut statement =
+        tx.prepare("SELECT id, seq, kind, session_id, ts, payload FROM events ORDER BY seq ASC")?;
+    let rows = statement.query_map([], |row| {
+        let payload: String = row.get(5)?;
+        Ok(StoredEvent {
+            id: row.get(0)?,
+            seq: row.get(1)?,
+            kind: row.get(2)?,
+            session_id: row.get(3)?,
+            ts: row.get(4)?,
+            payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        })
+    })?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(row?);
+    }
+    Ok(events)
+}
+
+/// 事件 → 投影。目前只对齐 Node `applyEventToProjection` 里的 session 一类：
+/// 其余类别还没人验证，宁可先不做，也不写一个看起来像样的影子实现。
+fn project_event(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<(), JournalError> {
+    if event.kind != "session" {
+        // 非 session 事件也要保证会话行存在，否则 last_seq 推进不到它。
+        if let Some(session_id) = event.session_id.clone().filter(|id| !id.is_empty()) {
+            tx.execute(
+                "INSERT OR IGNORE INTO sessions(session_id, state, last_seq, updated_at, json) \
+                 VALUES(?, 'idle', 0, ?, ?)",
+                params![
+                    session_id,
+                    event.ts,
+                    json!({ "id": session_id, "state": "idle" }).to_string()
+                ],
+            )?;
+            bump_last_seq(tx, &session_id, event.seq, &event.ts)?;
+        }
+        return Ok(());
+    }
+    let payload = &event.payload;
+    let input = match payload.get("session").filter(|value| value.is_object()) {
+        Some(session) => {
+            let mut session = session.clone();
+            if session.get("id").is_none() {
+                if let Some(id) = event.session_id.clone() {
+                    session["id"] = Value::String(id);
+                }
+            }
+            session
+        }
+        None => {
+            let Some(session_id) = event.session_id.clone().filter(|id| !id.is_empty()) else {
+                return Ok(());
+            };
+            let mut map = serde_json::Map::new();
+            for key in [
+                "state",
+                "title",
+                "model",
+                "providerThreadId",
+                "nodeId",
+                "environmentId",
+                "agentInstanceId",
+                "workspaceId",
+            ] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert("id".to_string(), Value::String(session_id));
+            map.insert(
+                "lastActivityAt".to_string(),
+                Value::String(event.ts.clone()),
+            );
+            Value::Object(map)
+        }
+    };
+    upsert_session(tx, &input, &event.ts)?;
+
+    // Node 在投影之后单独推进 last_seq：事件 seq 才是断点回放的依据，
+    // 不能指望 payload 里带 lastSeq（多数事件根本不带）。
+    if let Some(session_id) = event.session_id.clone().filter(|id| !id.is_empty()) {
+        bump_last_seq(tx, &session_id, event.seq, &event.ts)?;
+    }
+    Ok(())
+}
+
+/// 推进会话的 last_seq。只增不减，避免乱序写入把回放位置倒退。
+fn bump_last_seq(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    seq: i64,
+    ts: &str,
+) -> Result<(), JournalError> {
+    tx.execute(
+        "UPDATE sessions SET last_seq = CASE WHEN last_seq < ? THEN ? ELSE last_seq END, \
+         updated_at = COALESCE(updated_at, ?) WHERE session_id = ?",
+        params![seq, seq, ts, session_id],
+    )?;
+    Ok(())
+}
+
+/// 会话合并语义对齐 Node `upsertSession`：已有 JSON 打底 → 输入覆盖 → 补默认值，
+/// `lastSeq` 只取更大值。时间基准用事件 ts（Node 侧用固定 clock 时两边可逐字段比对）。
+fn upsert_session(
+    tx: &rusqlite::Transaction<'_>,
+    input: &Value,
+    now: &str,
+) -> Result<(), JournalError> {
+    let Some(object) = input.as_object() else {
+        return Err(JournalError::Validation(
+            "session must be a plain object".to_string(),
+        ));
+    };
+    let id = object
+        .get("id")
+        .or_else(|| object.get("sessionId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return Err(JournalError::Validation(
+            "session id is required".to_string(),
+        ));
+    }
+
+    let existing_row: Option<(Option<String>, i64, String)> = tx
+        .query_row(
+            "SELECT node_id, last_seq, json FROM sessions WHERE session_id = ?",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (existing, existing_last_seq) = match existing_row {
+        Some((_, last_seq, text)) => (
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({})),
+            last_seq,
+        ),
+        None => (json!({}), 0),
+    };
+
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    for (key, value) in object {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.insert("id".to_string(), Value::String(id.clone()));
+
+    let pick = |map: &serde_json::Map<String, Value>, key: &str| -> Option<Value> {
+        map.get(key).filter(|value| !value.is_null()).cloned()
+    };
+    let fallback = |map: &serde_json::Map<String, Value>, key: &str, default: Value| -> Value {
+        pick(map, key).unwrap_or(default)
+    };
+
+    let defaults = [
+        ("state", Value::String("idle".to_string())),
+        ("createdAt", Value::String(now.to_string())),
+        ("updatedAt", Value::String(now.to_string())),
+        ("lastActivityAt", Value::Null),
+        ("options", json!({})),
+        ("archived", Value::Bool(false)),
+        ("unread", json!(0)),
+    ];
+    for (key, default) in defaults {
+        let value = fallback(&merged, key, default);
+        merged.insert(key.to_string(), value);
+    }
+
+    let input_last_seq = object.get("lastSeq").and_then(Value::as_i64).unwrap_or(0);
+    let last_seq = existing_last_seq.max(input_last_seq);
+    merged.remove("lastSeq");
+
+    let node_id = merged
+        .get("nodeId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let state = merged
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("idle")
+        .to_string();
+    let updated_at = merged
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| now.to_string());
+    let json = Value::Object(merged).to_string();
+
+    tx.execute(
+        "INSERT INTO sessions(session_id, node_id, state, last_seq, updated_at, json)
+         VALUES(?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           node_id = excluded.node_id,
+           state = excluded.state,
+           last_seq = excluded.last_seq,
+           updated_at = excluded.updated_at,
+           json = excluded.json",
+        params![id, node_id, state, last_seq, updated_at, json],
+    )?;
+    Ok(())
+}
+
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
@@ -322,39 +526,19 @@ impl Journal {
             ],
         )?;
 
-        if let Some(session_id) = event.session_id.as_deref().filter(|id| !id.is_empty()) {
-            // 保证会话行存在并推进 last_seq：断点回放的依据。
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT json FROM sessions WHERE session_id = ?",
-                    params![session_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if existing.is_none() {
-                let json = json!({ "id": session_id, "state": "idle" }).to_string();
-                tx.execute(
-                    "INSERT INTO sessions(session_id, state, last_seq, updated_at, json) VALUES(?, 'idle', 0, ?, ?)",
-                    params![session_id, event.ts, json],
-                )?;
-            }
-            tx.execute(
-                "UPDATE sessions SET last_seq = CASE WHEN last_seq < ? THEN ? ELSE last_seq END, \
-                 updated_at = COALESCE(updated_at, ?) WHERE session_id = ?",
-                params![seq, seq, event.ts, session_id],
-            )?;
-        }
+        let stored = StoredEvent {
+            id: event.id.clone(),
+            seq,
+            kind: event.kind.clone(),
+            session_id: event.session_id.clone(),
+            ts: event.ts.clone(),
+            payload: event.payload.clone(),
+        };
+        project_event(&tx, &stored)?;
 
         tx.commit()?;
 
-        Ok(StoredEvent {
-            id: event.id,
-            seq,
-            kind: event.kind,
-            session_id: event.session_id,
-            ts: event.ts,
-            payload: event.payload,
-        })
+        Ok(stored)
     }
 
     fn validate(&self, event: &NewEvent) -> Result<(), JournalError> {
@@ -471,30 +655,9 @@ impl Journal {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM sessions", [])?;
-        let events: Vec<(i64, Option<String>, String)> = {
-            let mut statement =
-                tx.prepare("SELECT seq, session_id, ts FROM events ORDER BY seq ASC")?;
-            let rows =
-                statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            let mut collected = Vec::new();
-            for row in rows {
-                collected.push(row?);
-            }
-            collected
-        };
-        for (seq, session_id, ts) in events {
-            let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            tx.execute(
-                "INSERT OR IGNORE INTO sessions(session_id, state, last_seq, updated_at, json) VALUES(?, 'idle', 0, ?, ?)",
-                params![session_id, ts, json!({ "id": session_id, "state": "idle" }).to_string()],
-            )?;
-            tx.execute(
-                "UPDATE sessions SET last_seq = CASE WHEN last_seq < ? THEN ? ELSE last_seq END, \
-                 updated_at = COALESCE(updated_at, ?) WHERE session_id = ?",
-                params![seq, seq, ts, session_id],
-            )?;
+        let events = read_all_events(&tx)?;
+        for event in &events {
+            project_event(&tx, event)?;
         }
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
         tx.commit()?;

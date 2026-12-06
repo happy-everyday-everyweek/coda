@@ -149,3 +149,77 @@ console.log("node read", events[0].seq);
 "#,
     );
 }
+
+/// 投影合并语义对拍：Node 用固定 clock 写事件并给出它自己的 `getSession`，
+/// Rust 从同一批事件重建投影后必须逐字段一致。
+#[test]
+fn session_projection_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("session-parity");
+
+    // Node 侧：固定 clock，写两条 session 事件（第二条带部分字段，验证合并与默认值）。
+    let script = r#"
+import { pathToFileURL } from "node:url";
+import { Journal } from __JOURNAL__;
+const fixed = new Date("2026-12-06T00:00:00.000Z");
+const journal = new Journal({ dataDir: __DATA_DIR__, clock: () => fixed });
+journal.open();
+journal.appendEvent({ kind: "session", sessionId: "s_1", payload: { state: "idle", title: "first" }, ts: "2026-12-06T00:00:00.000Z" });
+journal.appendEvent({ kind: "session", sessionId: "s_1", payload: { state: "running", model: "m1" }, ts: "2026-12-06T00:00:05.000Z" });
+const session = journal.getSession("s_1");
+console.log(JSON.stringify(session));
+journal.close();
+"#;
+    let journal_url = repo_root().join("platform/core/journal.mjs");
+    let body = script
+        .replace(
+            "__JOURNAL__",
+            &format!("{:?}", path_to_file_url(&journal_url)),
+        )
+        .replace("__DATA_DIR__", &format!("{:?}", dir.to_string_lossy()));
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &body])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_session: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("node session json");
+
+    // Rust 侧：只从事件重建，然后拼出与 getSession 同等形状的视图再比对。
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal.rebuild_projection().expect("rebuild projection");
+    let rust_session = journal
+        .session_json("s_1")
+        .expect("session json")
+        .expect("session exists");
+    let last_seq = journal
+        .session_last_seq("s_1")
+        .expect("last seq")
+        .unwrap_or(0);
+
+    assert_eq!(rust_session["id"], node_session["id"]);
+    assert_eq!(rust_session["state"], node_session["state"]);
+    assert_eq!(rust_session["title"], node_session["title"]);
+    assert_eq!(rust_session["model"], node_session["model"]);
+    assert_eq!(rust_session["options"], node_session["options"]);
+    assert_eq!(rust_session["archived"], node_session["archived"]);
+    assert_eq!(rust_session["unread"], node_session["unread"]);
+    assert_eq!(rust_session["createdAt"], node_session["createdAt"]);
+    assert_eq!(rust_session["updatedAt"], node_session["updatedAt"]);
+    assert_eq!(
+        rust_session["lastActivityAt"],
+        node_session["lastActivityAt"]
+    );
+    assert_eq!(json!(last_seq), node_session["lastSeq"]);
+
+    // session_json 里不含 lastSeq（Node 也是从列里取的），两边形状一致。
+    assert!(rust_session.get("lastSeq").is_none());
+}
