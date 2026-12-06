@@ -162,13 +162,25 @@ object DirectoryPicker {
         onPicked: (File) -> Unit,
     ) {
         val target = dirOf(sheet) ?: currentDirOf(startAt)
-        if (!writable(target)) {
-            Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
-            return
+        // 可写校验要 mkdirs + canWrite（真实磁盘 IO，还会在目标目录里建 .coda），
+        // 不能挂在点击处理的主线程上（OCR #958）：放到后台，回来再走回调。
+        Bg.run {
+            val ok = writable(target)
+            main.post {
+                if (!ok) {
+                    Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                // 回调里抛异常也要保证清理（OCR #959）：否则卡片留在原地、表里还留着
+                // 这个宿主的旧目录，下一次打开会从错误的目录开始。
+                try {
+                    onPicked(target)
+                } finally {
+                    removeDir(sheet)
+                    sheet.dismiss()
+                }
+            }
         }
-        onPicked(target)
-        removeDir(sheet)
-        sheet.dismiss()
     }
 
     private fun bind(

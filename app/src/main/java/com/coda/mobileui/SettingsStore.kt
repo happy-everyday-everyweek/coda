@@ -359,6 +359,11 @@ class SettingsStore private constructor(
     /**
      * 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。
      *
+     * [liveSessionIds] 的**新鲜度契约**（OCR #900）：只有「刚从内核会话列表刷出来」
+     * 的列表才允许传进来。非空但过期的快照仍会删掉「现在存在、但快照里还没有」的
+     * 会话标记——空列表已有退化为按数量修剪的兜底，非空过期快照没有通用判据，
+     * 只能靠调用方只在刷新路径上传列表来保证。启动早期（列表未回填）请传 null。
+     *
      * [currentSessionId] 永不修剪（OCR R1）：传入的 [liveSessionIds] 可能是过期快照
      * （新会话刚创建、列表还没回填），按集合修剪会把刚写下的当前会话标记删掉；
      * 按数量修剪同理——[seenKeys]/[prefs] 读的是已落盘的旧时间戳，当前 key 一旦
@@ -379,14 +384,16 @@ class SettingsStore private constructor(
             seenKeys.forEach { k ->
                 if (k != currentKey && k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
             }
-        } else if (seenKeys.size > MAX_SEEN_MARKS) {
-            // 按时间戳从旧到新修剪，且被跳过的 currentKey 不占用删除名额（OCR #901）：
-            // 以前 take(excess) 会因跳过当前 key 少删一条，库里短暂留下 MAX+1 条；
+        } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
+            // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
+            // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
+            // 的合法标记。目标改成「其余 key 不超过 MAX_SEEN_MARKS - 1」，无论当前 key
+            // 此前是否已存在，修剪后的总数都恰好是 MAX_SEEN_MARKS。
             // 排序键相同的条目再按 key 排，避免依赖 HashMap 的迭代顺序（多进程不确定）。
-            var toRemove = seenKeys.size - MAX_SEEN_MARKS
-            for (key in seenKeys.sortedWith(compareBy({ prefs.getLong(it, 0L) }, { it }))) {
+            val others = seenKeys.filter { it != currentKey }
+            var toRemove = others.size - (MAX_SEEN_MARKS - 1).coerceAtLeast(0)
+            for (key in others.sortedWith(compareBy({ prefs.getLong(it, 0L) }, { it }))) {
                 if (toRemove <= 0) break
-                if (key == currentKey) continue
                 editor.remove(key)
                 toRemove--
             }
