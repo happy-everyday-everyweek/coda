@@ -847,3 +847,56 @@ fn receipt_lifecycle_matches_node() {
     );
     assert_eq!(rust_json["receipt"]["at"], node_after["receipt"]["at"]);
 }
+
+/// 会话列表与快照对拍：Node `listSessions`/`snapshot` 与 Rust 同形。
+#[test]
+fn snapshot_and_session_list_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("snapshot-parity");
+    let journal_url = path_to_file_url(&repo_root().join("platform/core/journal.mjs"));
+    let script = format!(
+        "import {{ Journal }} from {journal_url:?};\n\
+         const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+         journal.open();\n\
+         journal.upsertSession({{ id: \"s_1\", nodeId: \"n1\", state: \"idle\", model: \"m\" }});\n\
+         journal.appendEvent({{ kind: \"session\", sessionId: \"s_1\", ts: \"2026-12-06T00:00:01.000Z\" }});\n\
+         journal.upsertSession({{ id: \"s_2\", nodeId: \"n2\", state: \"running\" }});\n\
+         const snapshot = journal.snapshot();\n\
+         journal.close();\n\
+         console.log(JSON.stringify({{ snapshot, sessions: snapshot.sessions }}));\n",
+        journal_url = journal_url,
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let journal = Journal::open(&dir).expect("open journal");
+    let rust_sessions = journal.list_sessions(200).expect("list sessions");
+    let node_sessions = node["sessions"].as_array().expect("node sessions").clone();
+    assert_eq!(rust_sessions.len(), node_sessions.len(), "session count");
+
+    // 顺序也要一致（updated_at DESC, session_id ASC）。
+    for (rust, node) in rust_sessions.iter().zip(node_sessions.iter()) {
+        for key in ["id", "nodeId", "state", "lastSeq"] {
+            assert_eq!(rust[key], node[key], "session.{key}");
+        }
+    }
+
+    let snapshot = core_journal::rpc::snapshot(&journal, "2026-12-06T00:00:00.000Z", 200, None)
+        .expect("snapshot");
+    assert_eq!(snapshot["version"], node["snapshot"]["version"]);
+    // Node 的 seq 是 latestSeq；Rust 用 last_seq 表值，两者必须相同。
+    assert_eq!(snapshot["seq"], node["snapshot"]["seq"]);
+}

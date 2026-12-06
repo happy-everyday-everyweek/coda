@@ -105,6 +105,7 @@ pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
     Some(match method {
         methods::HELLO => hello(id, &params),
         methods::RESUME => resume(journal, id, &params),
+        methods::SNAPSHOT => snapshot_response(journal, id, &params),
         other => rpc_error(
             id,
             errors::METHOD_NOT_FOUND,
@@ -236,6 +237,23 @@ fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
     )
 }
 
+/// `core.snapshot`：无 sessionId 给会话列表，有 sessionId 给该会话投影。
+fn snapshot_response(journal: &Journal, id: Value, params: &Value) -> Value {
+    let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(200);
+    if limit < 1 {
+        return invalid_params(id, "limit must be a positive integer");
+    }
+    let session_id = params.get("sessionId").and_then(Value::as_str);
+    // generatedAt 用注入的当前时间：同一批数据重复生成会得到同一快照，便于对拍。
+    match snapshot(journal, &crate::time::now_iso(), limit, session_id) {
+        Ok(snapshot) => rpc_result(
+            id,
+            json!({ "type": "snapshot", "seq": snapshot["seq"], "snapshot": snapshot }),
+        ),
+        Err(error) => journal_error(id, error),
+    }
+}
+
 fn invalid_params(id: Value, message: &str) -> Value {
     rpc_error(
         id,
@@ -277,5 +295,39 @@ fn journal_error(id: Value, error: JournalError) -> Value {
         JournalError::Storage(message) => {
             rpc_error(id, errors::INTERNAL, &message, Some("INTERNAL"))
         }
+    }
+}
+
+/// `core.snapshot` 的响应：
+/// 无 sessionId 时给会话列表；有 sessionId 时给该会话的完整投影。
+///
+/// 形状照抄 Node `journal.snapshot`（version/seq/generatedAt/sessions[/session]）。
+/// `generatedAt` 由调用方注入，这样同一批事件能被反复生成同一个快照——可对拍。
+pub fn snapshot(
+    journal: &Journal,
+    generated_at: &str,
+    limit: i64,
+    session_id: Option<&str>,
+) -> Result<Value, JournalError> {
+    let limit = limit.max(1);
+    match session_id {
+        Some(session_id) => {
+            let session = journal.session_json(session_id)?;
+            let last_seq = journal.session_last_seq(session_id)?.unwrap_or(0);
+            Ok(json!({
+                "version": 1,
+                "seq": last_seq,
+                "generatedAt": generated_at,
+                "sessionId": session_id,
+                "sessions": session.clone().map(|session| vec![session]).unwrap_or_default(),
+                "session": session,
+            }))
+        }
+        None => Ok(json!({
+            "version": 1,
+            "seq": journal.last_seq()?,
+            "generatedAt": generated_at,
+            "sessions": journal.list_sessions(limit)?,
+        })),
     }
 }

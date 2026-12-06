@@ -16,6 +16,7 @@
 pub mod lock;
 pub mod receipts;
 pub mod rpc;
+pub mod time;
 
 use std::path::{Path, PathBuf};
 
@@ -1249,6 +1250,67 @@ impl Journal {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// 会话列表，形状对齐 Node `listSessions`：
+    /// 行里的 json 展开在外层，再用行上的 id/nodeId/state/lastSeq/updatedAt 覆盖，
+    /// 这样即使 json 里是旧值，客户端看到的也是当前值。
+    pub fn list_sessions(&self, limit: i64) -> Result<Vec<Value>, JournalError> {
+        if limit < 1 {
+            return Err(JournalError::Validation(
+                "limit must be a positive integer".to_string(),
+            ));
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT session_id, node_id, state, last_seq, updated_at, json FROM sessions
+             ORDER BY COALESCE(updated_at, '') DESC, session_id ASC
+             LIMIT ?",
+        )?;
+        let rows = statement.query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (id, node_id, state, last_seq, updated_at, json) = row?;
+            let mut value = serde_json::from_str::<Value>(&json).unwrap_or_else(|_| json!({}));
+            if !value.is_object() {
+                value = json!({});
+            }
+            let object = value.as_object_mut().expect("object");
+            object.insert("id".to_string(), json!(id));
+            object.insert(
+                "nodeId".to_string(),
+                node_id
+                    .clone()
+                    .map(Value::String)
+                    .or_else(|| object.get("nodeId").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            object.insert("state".to_string(), json!(state));
+            object.insert("lastSeq".to_string(), json!(last_seq));
+            object.insert(
+                "updatedAt".to_string(),
+                updated_at
+                    .map(Value::String)
+                    .or_else(|| object.get("updatedAt").cloned())
+                    .unwrap_or(Value::Null),
+            );
+            let archived = object
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !archived {
+                sessions.push(value);
+            }
+        }
+        Ok(sessions)
     }
 
     /// 按表名读一行 JSON（artifact/notification 这类只读用途）。
