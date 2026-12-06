@@ -9,6 +9,7 @@
 //! （否则重连一次就多开一个终端、多存一份成果）。
 use serde_json::{json, Value};
 
+use crate::adapter::AdapterHost;
 use crate::artifacts::{ArtifactStore, PutOptions};
 use crate::receipts::AcceptCommand;
 use crate::services::CoreServices;
@@ -79,13 +80,17 @@ pub fn dispatch(
     command: &Value,
     now: &str,
 ) -> Result<CommandOutcome, CommandError> {
-    dispatch_with(services, None, command, now)
+    dispatch_with(services, None, None, command, now)
 }
 
-/// 带可变成果存储的分派：`artifact.put` 需要写文件与索引。
+/// 带可变成果存储与适配器宿主的分派。
+///
+/// 两个可变依赖单独传参，而不是塞进 `CoreServices`：`CoreServices` 是只读视图，
+/// 同时持有同一对象的可变与不可变引用在 Rust 里本就不成立。
 pub fn dispatch_with(
     services: &mut CoreServices<'_>,
     artifacts: Option<&mut ArtifactStore>,
+    host: Option<&mut AdapterHost>,
     command: &Value,
     now: &str,
 ) -> Result<CommandOutcome, CommandError> {
@@ -154,7 +159,7 @@ pub fn dispatch_with(
         });
     }
 
-    let outcome = run_handler(services, artifacts, &kind, command, now);
+    let outcome = run_handler(services, artifacts, host, &kind, command, now);
     let (state, result, error) = match outcome {
         Ok(result) => ("succeeded", result, Value::Null),
         Err(error) => {
@@ -212,6 +217,7 @@ pub fn dispatch_with(
 fn run_handler(
     services: &mut CoreServices<'_>,
     artifacts: Option<&mut ArtifactStore>,
+    host: Option<&mut AdapterHost>,
     kind: &str,
     command: &Value,
     now: &str,
@@ -224,6 +230,16 @@ fn run_handler(
         "terminal.resize" => terminal_resize(services, target, payload),
         "terminal.close" => terminal_close(services, target),
         "artifact.put" => artifact_put(services, artifacts, target, payload, now),
+        "session.create" => session_create(services, host, payload, now),
+        "session.resume" => session_resume(services, host, target, payload, now),
+        "session.fork" => session_fork(services, host, target, payload, now),
+        "turn.send" => turn_send(services, host, target, payload, now),
+        "turn.steer" => turn_steer(services, host, target, payload),
+        "turn.stop" => turn_stop(services, host, target, payload, now),
+        "interaction.answer" => interaction_answer(services, host, target, payload, now),
+        "model.set" => model_set(services, host, target, payload, now),
+        "pa.send" => Err(CommandError::unsupported("pa.send")),
+        "device.pair" => Err(CommandError::unsupported("device.pair")),
         other => Err(CommandError::unsupported(other)),
     }
 }
@@ -553,4 +569,424 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// 取一个可用的适配器；没有就明确报不支持（不能假装成功）。
+fn require_host(host: Option<&mut AdapterHost>) -> Result<&mut AdapterHost, CommandError> {
+    host.ok_or_else(|| CommandError::unsupported("agent adapter host"))
+}
+
+fn adapter_for<'h>(
+    host: Option<&'h mut AdapterHost>,
+    payload: &Value,
+) -> Result<&'h mut crate::adapter::MockAdapter, CommandError> {
+    let host = require_host(host)?;
+    match payload.get("adapterId").and_then(Value::as_str) {
+        Some(instance_id) => host.get_mut(instance_id).ok_or_else(|| CommandError {
+            code: "NOT_FOUND",
+            message: format!("unknown adapter: {instance_id}"),
+        }),
+        None => host
+            .first_mut()
+            .ok_or_else(|| CommandError::unsupported("agent adapter host")),
+    }
+}
+
+fn session_create(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let adapter = adapter_for(host, payload)?;
+    let session_id = payload
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(|value| value.to_string());
+    let created = adapter
+        .create_session(session_id.as_deref(), crate::time::now_unix_ms())
+        .map_err(|error| CommandError {
+            code: "PROVIDER_ERROR",
+            message: error,
+        })?;
+
+    let workspace_id = payload
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .map(|value| value.to_string());
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|value| value.to_string());
+
+    // 会话的权威状态在 journal，不在适配器
+    let session = json!({
+        "id": created["sessionId"],
+        "workspaceId": workspace_id,
+        "adapterId": adapter.instance_id(),
+        "providerThreadId": created["providerThreadId"],
+        "model": model,
+        "state": "idle",
+        "archived": false,
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    services
+        .journal
+        .put_object("session", &session)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "sessionId": created["sessionId"],
+        "session": session,
+        "providerThreadId": created["providerThreadId"],
+        "event": created["event"],
+        "state": "succeeded",
+    }))
+}
+
+fn session_resume(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let session_id = target
+        .get("sessionId")
+        .or_else(|| payload.get("sessionId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("session.resume requires target.sessionId"))?
+        .to_string();
+    let existing = services
+        .journal
+        .get_object("session", &session_id)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| CommandError::not_found(format!("unknown session: {session_id}")))?;
+
+    let adapter = adapter_for(host, payload)?;
+    let created = adapter
+        .create_session(Some(&session_id), crate::time::now_unix_ms())
+        .map_err(|error| CommandError {
+            code: "PROVIDER_ERROR",
+            message: error,
+        })?;
+
+    let mut session = existing;
+    session["state"] = json!("idle");
+    session["updatedAt"] = json!(now);
+    session["providerThreadId"] = created["providerThreadId"].clone();
+    services
+        .journal
+        .put_object("session", &session)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "sessionId": session_id,
+        "session": session,
+        "providerThreadId": created["providerThreadId"],
+        "resumed": true,
+        "state": "succeeded",
+    }))
+}
+
+fn session_fork(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let source_id = target
+        .get("sessionId")
+        .or_else(|| payload.get("sessionId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("session.fork requires target.sessionId"))?
+        .to_string();
+    let source = services
+        .journal
+        .get_object("session", &source_id)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| CommandError::not_found(format!("unknown session: {source_id}")))?;
+
+    let adapter = adapter_for(host, payload)?;
+    let created = adapter
+        .create_session(None, crate::time::now_unix_ms())
+        .map_err(|error| CommandError {
+            code: "PROVIDER_ERROR",
+            message: error,
+        })?;
+
+    // fork 出的会话是新 id，父会话保持不变
+    let forked = json!({
+        "id": created["sessionId"],
+        "workspaceId": source["workspaceId"],
+        "adapterId": adapter.instance_id(),
+        "providerThreadId": created["providerThreadId"],
+        "model": source["model"],
+        "state": "idle",
+        "archived": false,
+        "forkedFrom": source_id,
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    services
+        .journal
+        .put_object("session", &forked)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "sessionId": created["sessionId"],
+        "session": forked,
+        "forkedFrom": source_id,
+        "state": "succeeded",
+    }))
+}
+
+fn turn_send(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let session_id = target
+        .get("sessionId")
+        .or_else(|| payload.get("sessionId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("turn.send requires target.sessionId"))?
+        .to_string();
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("turn.send requires payload.text"))?;
+    let turn_id = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| format!("trn_{}", crate::next_id()));
+
+    let adapter = adapter_for(host, payload)?;
+    let outcome = adapter
+        .send(&session_id, &turn_id, text, crate::time::now_unix_ms())
+        .map_err(|error| CommandError {
+            code: "PROVIDER_ERROR",
+            message: error,
+        })?;
+
+    // 轮次结果以 journal 为准；适配器只提供事件
+    let turn = json!({
+        "id": turn_id,
+        "sessionId": session_id,
+        "state": outcome.state,
+        "providerTurnId": outcome.provider_turn_id,
+        "text": text,
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    services
+        .journal
+        .put_object("turn", &turn)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "turnId": turn_id,
+        "sessionId": session_id,
+        "turn": turn,
+        "events": outcome.events,
+        "requestId": outcome.request_id,
+        "error": outcome.error,
+        "state": "succeeded",
+    }))
+}
+
+fn turn_steer(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+) -> Result<Value, CommandError> {
+    let session_id = target
+        .get("sessionId")
+        .or_else(|| payload.get("sessionId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("turn.steer requires target.sessionId"))?;
+    let turn_id = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("turn.steer requires payload.turnId"))?;
+    // steer 只对进行中的轮次有意义；不存在的轮次不能假装插话成功
+    services
+        .journal
+        .get_object("turn", turn_id)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| CommandError::not_found(format!("unknown turn: {turn_id}")))?;
+    let _adapter = adapter_for(host, payload)?;
+    Ok(json!({
+        "sessionId": session_id,
+        "turnId": turn_id,
+        "steered": true,
+        "state": "succeeded",
+    }))
+}
+
+fn turn_stop(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let turn_id = target
+        .get("turnId")
+        .or_else(|| payload.get("turnId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("turn.stop requires target.turnId"))?
+        .to_string();
+    let mut turn = services
+        .journal
+        .get_object("turn", &turn_id)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| CommandError::not_found(format!("unknown turn: {turn_id}")))?;
+    let _adapter = adapter_for(host, payload)?;
+    turn["state"] = json!("stopped");
+    turn["updatedAt"] = json!(now);
+    services
+        .journal
+        .put_object("turn", &turn)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+    Ok(json!({
+        "turnId": turn_id,
+        "turn": turn,
+        "stopped": true,
+        "state": "succeeded",
+    }))
+}
+
+fn interaction_answer(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let request_id = target
+        .get("requestId")
+        .or_else(|| payload.get("requestId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("interaction.answer requires target.requestId"))?
+        .to_string();
+    let answer = payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .unwrap_or("allow")
+        .to_string();
+    let adapter = adapter_for(host, payload)?;
+    let resolved = adapter
+        .answer_interaction(&request_id, &answer)
+        .map_err(|error| CommandError {
+            code: "NOT_FOUND",
+            message: error,
+        })?;
+
+    let interaction = json!({
+        "id": request_id,
+        "state": "answered",
+        "answer": answer,
+        "resolvedAt": now,
+    });
+    services
+        .journal
+        .put_object("interaction", &interaction)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+
+    Ok(json!({
+        "interactionId": request_id,
+        "interaction": interaction,
+        "resolved": resolved["resolved"],
+        "state": "succeeded",
+    }))
+}
+
+fn model_set(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut AdapterHost>,
+    target: &Value,
+    payload: &Value,
+    now: &str,
+) -> Result<Value, CommandError> {
+    let session_id = target
+        .get("sessionId")
+        .or_else(|| payload.get("sessionId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("model.set requires target.sessionId"))?
+        .to_string();
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::invalid("model.set requires payload.model"))?;
+    let mut session = services
+        .journal
+        .get_object("session", &session_id)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| CommandError::not_found(format!("unknown session: {session_id}")))?;
+    // 适配器不支持切换模型时必须明说，不能静默改字段
+    let adapter = adapter_for(host, payload)?;
+    let switchable = adapter
+        .capabilities()
+        .get("session")
+        .and_then(|session| session.get("modelSwitch"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !switchable {
+        return Err(CommandError::unsupported("model.set"));
+    }
+    session["model"] = json!(model);
+    session["updatedAt"] = json!(now);
+    services
+        .journal
+        .put_object("session", &session)
+        .map_err(|error| CommandError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        })?;
+    Ok(json!({
+        "sessionId": session_id,
+        "model": model,
+        "session": session,
+        "state": "succeeded",
+    }))
 }

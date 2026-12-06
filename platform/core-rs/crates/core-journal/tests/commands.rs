@@ -32,6 +32,7 @@ fn call_with(
     rpc::handle_mut_with(
         services,
         artifacts,
+        None,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
     )
     .expect("response")
@@ -132,11 +133,16 @@ fn unsupported_kind_fails_instead_of_pretending() {
     let journal = Journal::open(&dir).expect("journal");
     let mut services = CoreServices::journal_only(&journal);
 
-    // turn.send 需要 Agent 适配器，Rust 侧没有真实 provider
+    // turn.send 需要 Agent 适配器；这个 services 没挂宿主，必须明确报不支持
     let response = call(
         &mut services,
         "core.command",
-        json!({ "id": "cmd_turn", "kind": "turn.send", "payload": {} }),
+        json!({
+            "id": "cmd_turn",
+            "kind": "turn.send",
+            "target": { "sessionId": "ses_1" },
+            "payload": { "text": "hi" }
+        }),
     );
     assert_eq!(response["error"]["code"], json!(-32007));
     assert_eq!(
@@ -313,4 +319,196 @@ fn read_only_dispatch_cannot_run_commands() {
     )
     .expect("response");
     assert_eq!(response["error"]["code"], json!(-32007));
+}
+
+fn call_host(
+    services: &mut CoreServices<'_>,
+    host: Option<&mut core_journal::adapter::AdapterHost>,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    rpc::handle_mut_with(
+        services,
+        None,
+        host,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+    )
+    .expect("response")
+}
+
+fn mock_host() -> core_journal::adapter::AdapterHost {
+    let mut host = core_journal::adapter::AdapterHost::new();
+    host.register(core_journal::adapter::MockAdapter::new(
+        "ai_mock",
+        core_journal::adapter::MockScript::default(),
+    ));
+    host
+}
+
+#[test]
+fn session_and_turn_commands_run_against_mock_adapter() {
+    let dir = temp_dir("agent");
+    let journal = Journal::open(&dir).expect("journal");
+    let mut services = CoreServices::journal_only(&journal);
+    let mut host = mock_host();
+
+    // session.create：会话权威状态写进 journal，不在适配器里
+    let created = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({
+            "id": "cmd_ses",
+            "kind": "session.create",
+            "payload": { "adapterId": "ai_mock", "workspaceId": "ws_1", "model": "mock-1" }
+        }),
+    );
+    assert_eq!(created["result"]["state"], json!("succeeded"));
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let stored = journal
+        .get_object("session", &session_id)
+        .expect("read")
+        .expect("session persisted");
+    assert_eq!(stored["adapterId"], json!("ai_mock"));
+    assert_eq!(stored["state"], json!("idle"));
+
+    // turn.send：事件序列由适配器给，轮次状态由 journal 记
+    let sent = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({
+            "id": "cmd_turn",
+            "kind": "turn.send",
+            "target": { "sessionId": session_id },
+            "payload": { "text": "hello" }
+        }),
+    );
+    assert_eq!(sent["result"]["state"], json!("succeeded"));
+    let turn_id = sent["result"]["turnId"]
+        .as_str()
+        .expect("turnId")
+        .to_string();
+    let turn = journal
+        .get_object("turn", &turn_id)
+        .expect("read")
+        .expect("turn persisted");
+    assert_eq!(turn["state"], json!("completed"));
+    assert_eq!(turn["sessionId"], json!(session_id));
+    let events = sent["result"]["result"]["events"]
+        .as_array()
+        .expect("events");
+    assert!(events.len() >= 3, "至少 turn/status/收尾");
+
+    // model.set：mock 声明 modelSwitch=true，可以切
+    let switched = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({
+            "id": "cmd_model",
+            "kind": "model.set",
+            "target": { "sessionId": session_id },
+            "payload": { "model": "mock-2" }
+        }),
+    );
+    assert_eq!(switched["result"]["model"], json!("mock-2"));
+    let after = journal.get_object("session", &session_id).unwrap().unwrap();
+    assert_eq!(after["model"], json!("mock-2"));
+
+    // turn.stop：存在才能停
+    let stopped = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({
+            "id": "cmd_stop",
+            "kind": "turn.stop",
+            "target": { "turnId": turn_id }
+        }),
+    );
+    assert_eq!(stopped["result"]["stopped"], json!(true));
+    let after_turn = journal.get_object("turn", &turn_id).unwrap().unwrap();
+    assert_eq!(after_turn["state"], json!("stopped"));
+}
+
+#[test]
+fn agent_commands_without_adapter_fail_honestly() {
+    let dir = temp_dir("no-adapter");
+    let journal = Journal::open(&dir).expect("journal");
+    let mut services = CoreServices::journal_only(&journal);
+
+    // 没有适配器宿主：不能假装建了会话
+    let response = call_host(
+        &mut services,
+        None,
+        "core.command",
+        json!({ "id": "cmd_ses", "kind": "session.create", "payload": {} }),
+    );
+    assert_eq!(response["error"]["code"], json!(-32007));
+    assert_eq!(
+        response["error"]["data"]["coreCode"],
+        json!("UNSUPPORTED_CAPABILITY")
+    );
+    // 收据落 failed，不能留在 dispatched
+    let receipt = journal.receipt_row("cmd_ses").unwrap().unwrap();
+    assert_eq!(receipt.state, "failed");
+}
+
+#[test]
+fn turn_send_requires_text_and_known_session() {
+    let dir = temp_dir("turn-guards");
+    let journal = Journal::open(&dir).expect("journal");
+    let mut services = CoreServices::journal_only(&journal);
+    let mut host = mock_host();
+
+    // 缺 text：拒绝
+    let no_text = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({
+            "id": "cmd_a",
+            "kind": "turn.send",
+            "target": { "sessionId": "ses_1" },
+            "payload": {}
+        }),
+    );
+    assert_eq!(no_text["error"]["code"], json!(-32602));
+
+    // 未知轮次不能 stop（不伪造成功）
+    let unknown_stop = call_host(
+        &mut services,
+        Some(&mut host),
+        "core.command",
+        json!({ "id": "cmd_b", "kind": "turn.stop", "target": { "turnId": "trn_missing" } }),
+    );
+    assert_eq!(unknown_stop["error"]["code"], json!(-32003));
+}
+
+#[test]
+fn pa_send_and_device_pair_remain_unsupported() {
+    let dir = temp_dir("pa-device");
+    let journal = Journal::open(&dir).expect("journal");
+    let mut services = CoreServices::journal_only(&journal);
+    let mut host = mock_host();
+
+    for kind in ["pa.send", "device.pair"] {
+        let response = call_host(
+            &mut services,
+            Some(&mut host),
+            "core.command",
+            json!({ "id": format!("cmd_{kind}"), "kind": kind, "payload": {} }),
+        );
+        // 这两条需要真实的 PA 链路与设备配对，Mock 也替代不了
+        assert_eq!(response["error"]["code"], json!(-32007), "{kind}");
+        assert_eq!(
+            response["error"]["data"]["coreCode"],
+            json!("UNSUPPORTED_CAPABILITY"),
+            "{kind}"
+        );
+    }
 }

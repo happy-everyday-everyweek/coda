@@ -104,13 +104,14 @@ pub fn handle_mut(
     services: &mut crate::services::CoreServices<'_>,
     message: &Value,
 ) -> Option<Value> {
-    handle_mut_with(services, None, message)
+    handle_mut_with(services, None, None, message)
 }
 
 /// 可变分派 + 可变成果存储（`core.command` 的 `artifact.put` 需要）。
 pub fn handle_mut_with(
     services: &mut crate::services::CoreServices<'_>,
     artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    host: Option<&mut crate::adapter::AdapterHost>,
     message: &Value,
 ) -> Option<Value> {
     let readonly = crate::services::CoreServices {
@@ -119,17 +120,18 @@ pub fn handle_mut_with(
         artifacts: services.artifacts,
         adapters: services.adapters.clone(),
     };
-    dispatch(Some(services), artifacts, &readonly, message)
+    dispatch(Some(services), artifacts, host, &readonly, message)
 }
 
 /// 带服务容器的分派。终端/成果未接上时，对应方法明确报不可用。
 pub fn handle_with(services: &crate::services::CoreServices<'_>, message: &Value) -> Option<Value> {
-    dispatch(None, None, services, message)
+    dispatch(None, None, None, services, message)
 }
 
 fn dispatch(
     mutable: Option<&mut crate::services::CoreServices<'_>>,
     artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    host: Option<&mut crate::adapter::AdapterHost>,
     services: &crate::services::CoreServices<'_>,
     message: &Value,
 ) -> Option<Value> {
@@ -159,7 +161,7 @@ fn dispatch(
         methods::SUBSCRIBE => subscribe(journal, id, &params),
         methods::DIAGNOSTICS => diagnostics(journal, id),
         methods::COMMAND => match mutable {
-            Some(mutable) => command(mutable, artifacts, id, &params),
+            Some(mutable) => command(mutable, artifacts, host, id, &params),
             None => rpc_error(
                 id,
                 errors::UNSUPPORTED_CAPABILITY,
@@ -1034,6 +1036,7 @@ pub fn base64(data: &[u8]) -> String {
 fn command(
     services: &mut crate::services::CoreServices<'_>,
     artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    host: Option<&mut crate::adapter::AdapterHost>,
     id: Value,
     params: &Value,
 ) -> Value {
@@ -1049,7 +1052,7 @@ fn command(
         }
     };
     let now = crate::time::now_iso();
-    match crate::commands::dispatch_with(services, artifacts, &normalized, &now) {
+    match crate::commands::dispatch_with(services, artifacts, host, &normalized, &now) {
         Ok(outcome) => {
             let mut result = json!({
                 "commandId": outcome.receipt["commandId"],
