@@ -16,6 +16,7 @@
 pub mod lock;
 pub mod receipts;
 pub mod recovery;
+pub mod restart;
 pub mod rpc;
 pub mod runtime;
 pub mod stdio;

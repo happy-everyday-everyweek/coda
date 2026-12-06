@@ -1208,3 +1208,92 @@ fn crash_recovery_matches_node() {
     assert_eq!(rust_counts["commandsExpired"], json!(1));
     assert_eq!(rust_counts["turnsUnknown"], json!(1));
 }
+
+/// 重启退避对拍：同一串虚拟时钟下的崩溃序列，Node 与 Rust 的判定必须逐项一致。
+#[test]
+fn restart_backoff_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let recovery_url = path_to_file_url(&repo_root().join("platform/core/recovery.mjs"));
+    let script = format!(
+        "import {{ createRestartPolicy, createRestartController }} from {recovery_url:?};\n\
+         const policy = createRestartPolicy({{ baseMs: 250, maxMs: 30000, maxAttempts: 3, stableAfterMs: 60000 }});\n\
+         let current = 0;\n\
+         const controller = createRestartController({{ policy, clock: () => new Date(current) }});\n\
+         const steps = [\n\
+           {{ at: 0, start: true }},\n\
+           {{ at: 1000, reason: \"crash\" }},\n\
+           {{ at: 2000, reason: \"crash\" }},\n\
+           {{ at: 3000, reason: \"crash\" }},\n\
+           {{ at: 4000, reason: \"crash\" }},\n\
+           {{ at: 100000, start: true }},\n\
+           {{ at: 161000, reason: \"crash\" }},\n\
+         ];\n\
+         const out = [];\n\
+         for (const step of steps) {{\n\
+           current = step.at;\n\
+           if (step.start) {{ controller.markStarted(); out.push({{ start: true, attempts: controller.attempts }}); }}\n\
+           else {{ const d = controller.recordCrash(step.reason); out.push(d); }}\n\
+         }}\n\
+         console.log(JSON.stringify(out));\n",
+        recovery_url = recovery_url,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_rows: Vec<Value> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let policy = core_journal::restart::RestartPolicy::new(250, 30_000, 3, 60_000).expect("policy");
+    let mut controller = core_journal::restart::RestartController::new(policy);
+    let steps: [(u64, Option<&str>); 7] = [
+        (0, None), // markStarted
+        (1_000, Some("crash")),
+        (2_000, Some("crash")),
+        (3_000, Some("crash")),
+        (4_000, Some("crash")),
+        (100_000, None), // markStarted again
+        (161_000, Some("crash")),
+    ];
+
+    assert_eq!(steps.len(), node_rows.len(), "step count");
+    for (index, (at, reason)) in steps.iter().enumerate() {
+        let node_row = &node_rows[index];
+        match reason {
+            None => {
+                controller.mark_started(*at);
+                assert_eq!(
+                    json!(controller.attempts()),
+                    node_row["attempts"],
+                    "attempts after markStarted at {at}"
+                );
+            }
+            Some(reason) => {
+                let decision = controller.record_crash(*at, reason);
+                assert_eq!(
+                    json!(decision.give_up),
+                    node_row["giveUp"],
+                    "giveUp at {at}"
+                );
+                assert_eq!(
+                    json!(decision.delay_ms),
+                    node_row["delayMs"],
+                    "delayMs at {at}"
+                );
+                assert_eq!(
+                    json!(decision.attempt),
+                    node_row["attempt"],
+                    "attempt at {at}"
+                );
+            }
+        }
+    }
+}
