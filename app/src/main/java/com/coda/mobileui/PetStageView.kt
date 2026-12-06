@@ -70,6 +70,9 @@ class PetStageView(
             // 原项目的"来回蹭"交互：播 manifest 里 interactions.pet 那一段
             pet.pet()
         }
+        // 可点却没有无障碍标签时，TalkBack 只会念「按钮」，用户无从知道点了会发生什么
+        // （OCR #888）。用与可见提示一致的文案，屏幕阅读器与视觉提示不再分叉。
+        pet.contentDescription = hintFor()
     }
 
     private fun hintFor(): String = "点一下，它会动一动"
