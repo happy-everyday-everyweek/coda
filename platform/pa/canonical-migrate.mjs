@@ -72,6 +72,7 @@ export function planCanonicalMigration(records, { paId = null, sourceNode = DEFA
   records.forEach((record, index) => {
     if (!record || typeof record !== "object" || Array.isArray(record)) {
       errors.push(`records[${index}] must be an object`);
+      rejected.push({ index, id: null, reason: "not an object" });
       return;
     }
     const shape = detectLegacyShape(record);
@@ -190,7 +191,8 @@ export function planCanonicalMigration(records, { paId = null, sourceNode = DEFA
       input: records.length,
       accepted: ordered.length,
       rejected: rejected.length,
-      duplicates: records.length - mapped.length - rejected.length + (messages.length - unique.length),
+      // 重复 = 能映射的记录里，被同 ID 合并掉的那些；被拒记录单独计数。
+      duplicates: mapped.length - unique.length,
     },
     conflicts: { idConflicts, seqConflicts, orphans },
     cursor,
