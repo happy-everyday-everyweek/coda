@@ -122,7 +122,7 @@ pub fn handle_with(services: &crate::services::CoreServices<'_>, message: &Value
     Some(match method {
         methods::HELLO => hello(id, &params),
         methods::RESUME => resume(journal, id, &params),
-        methods::SNAPSHOT => snapshot_response(journal, id, &params),
+        methods::SNAPSHOT => snapshot_response(services, id, &params),
         methods::SUBSCRIBE => subscribe(journal, id, &params),
         methods::DIAGNOSTICS => diagnostics(journal, id),
         methods::CAPABILITY_MATRIX => rpc_result(
@@ -430,7 +430,12 @@ fn subscribe(journal: &Journal, id: Value, params: &Value) -> Value {
 }
 
 /// `core.snapshot`：无 sessionId 给会话列表，有 sessionId 给该会话投影。
-fn snapshot_response(journal: &Journal, id: Value, params: &Value) -> Value {
+fn snapshot_response(
+    services: &crate::services::CoreServices<'_>,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let journal = services.journal;
     let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(200);
     if limit < 1 {
         return invalid_params(id, "limit must be a positive integer");
@@ -438,12 +443,172 @@ fn snapshot_response(journal: &Journal, id: Value, params: &Value) -> Value {
     let session_id = params.get("sessionId").and_then(Value::as_str);
     // generatedAt 用注入的当前时间：同一批数据重复生成会得到同一快照，便于对拍。
     match snapshot(journal, &crate::time::now_iso(), limit, session_id) {
-        Ok(snapshot) => rpc_result(
-            id,
-            json!({ "type": "snapshot", "seq": snapshot["seq"], "snapshot": snapshot }),
-        ),
+        Ok(base) => match enriched_snapshot(services, base, limit, session_id) {
+            Ok(snapshot) => rpc_result(
+                id,
+                json!({ "type": "snapshot", "seq": snapshot["seq"], "snapshot": snapshot }),
+            ),
+            Err(error) => journal_error(id, error),
+        },
         Err(error) => journal_error(id, error),
     }
+}
+
+/// 富化快照：补齐客户端直接插值的字段（node/environment/workspace/agent）与
+/// 能力矩阵、终端、成果、通知等旁路数据。
+///
+/// 不富化的快照只有 id，客户端只能显示 `dev_1`、`env_1` 这样的内部标识。
+fn enriched_snapshot(
+    services: &crate::services::CoreServices<'_>,
+    base: Value,
+    limit: i64,
+    session_id: Option<&str>,
+) -> Result<Value, JournalError> {
+    let journal = services.journal;
+    let mut out = base.clone();
+
+    let sessions: Vec<Value> = base["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|session| enrich_session(journal, session))
+        .collect();
+
+    // 终端：只带该会话的，输出最多 20k，超出标 truncated
+    let terminals: Vec<Value> = match services.terminal {
+        Some(terminal) => terminal
+            .list()
+            .into_iter()
+            .filter(|view| {
+                session_id
+                    .map(|id| view["sessionId"] == json!(id))
+                    .unwrap_or(true)
+            })
+            .take(50)
+            .map(|view| {
+                let id = view["id"].as_str().unwrap_or_default().to_string();
+                let bytes = view["bytes"].as_u64().unwrap_or(0);
+                let mut output = String::new();
+                let mut truncated = view["truncated"].as_bool().unwrap_or(false);
+                let offset = bytes.saturating_sub(20_000);
+                if let Ok(replay) = terminal.read(&id, offset, Some(20_000)) {
+                    for chunk in replay["chunks"].as_array().cloned().unwrap_or_default() {
+                        output.push_str(chunk["data"].as_str().unwrap_or_default());
+                    }
+                    truncated = truncated || replay["truncated"].as_bool().unwrap_or(false);
+                }
+                let mut summary = view.clone();
+                summary["output"] = json!(output);
+                summary["fullLength"] = json!(bytes.max(output.len() as u64));
+                summary["truncated"] = json!(truncated);
+                summary
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    // 成果：会话内从投影读，全局从存储读
+    let artifacts: Vec<Value> = match services.artifacts {
+        Some(store) => {
+            let records = match session_id {
+                Some(id) => journal.list_artifacts(id)?,
+                None => store.list(None).into_iter().take(100).collect(),
+            };
+            records
+                .iter()
+                .map(|record| enrich_artifact(record, None, None))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    out["protocolVersion"] = json!(PROTOCOL_VERSION);
+    out["sessions"] = Value::Array(sessions);
+    out["terminals"] = Value::Array(terminals);
+    out["artifacts"] = Value::Array(artifacts);
+    out["capabilities"] = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "instances": services.capability_matrix(),
+    });
+    // messages/interactions/notifications 需要消息与通知投影；未接入时给空数组而不是缺字段，
+    // 缺字段会让客户端读 undefined 崩掉。
+    if out.get("messages").is_none() {
+        out["messages"] = json!([]);
+    }
+    if out.get("interactions").is_none() {
+        out["interactions"] = json!([]);
+    }
+    if out.get("notifications").is_none() {
+        out["notifications"] = json!([]);
+    }
+    if out.get("models").is_none() {
+        let current = out["sessions"]
+            .as_array()
+            .and_then(|sessions| {
+                sessions
+                    .iter()
+                    .find_map(|session| session.get("model").cloned())
+            })
+            .unwrap_or(Value::Null);
+        out["models"] = json!({ "current": current, "options": [] });
+    }
+    let _ = limit;
+    Ok(out)
+}
+
+/// 会话富化：把内部 id 换成客户端要显示的名字，并附上对象详情。
+fn enrich_session(journal: &Journal, session: &Value) -> Value {
+    let node_id = session.get("nodeId").and_then(Value::as_str);
+    let environment_id = session.get("environmentId").and_then(Value::as_str);
+    let workspace_id = session.get("workspaceId").and_then(Value::as_str);
+
+    let node_object = node_id.and_then(|id| journal.get_object("device", id).ok().flatten());
+    let environment_object =
+        environment_id.and_then(|id| journal.get_object("environment", id).ok().flatten());
+    let workspace_object =
+        workspace_id.and_then(|id| journal.get_object("workspace", id).ok().flatten());
+
+    let node = node_object
+        .as_ref()
+        .and_then(|object| object.get("name").cloned())
+        .or_else(|| node_id.map(|id| json!(id)))
+        .unwrap_or(Value::Null);
+    let environment = environment_object
+        .as_ref()
+        .and_then(|object| object.get("name").cloned())
+        .or_else(|| environment_id.map(|id| json!(id)))
+        .unwrap_or(Value::Null);
+    let workspace = workspace_object
+        .as_ref()
+        .and_then(|object| object.get("path").cloned())
+        .unwrap_or(Value::Null);
+
+    let mut out = session.clone();
+    out["sessionId"] = session.get("id").cloned().unwrap_or(Value::Null);
+    out["node"] = node;
+    out["environment"] = environment;
+    out["workspace"] = workspace;
+    out["nodeObject"] = node_object.unwrap_or(Value::Null);
+    out["environmentObject"] = environment_object.unwrap_or(Value::Null);
+    out["workspaceObject"] = workspace_object.unwrap_or(Value::Null);
+    // agent 展示字段：provider + version，例如 "claude 2.0"
+    let agent = session
+        .get("agentInstanceId")
+        .and_then(Value::as_str)
+        .map(|id| json!(id))
+        .unwrap_or(Value::Null);
+    out["agent"] = agent;
+    out["agentObject"] = session
+        .get("agentInstanceId")
+        .map(|id| json!({ "id": id }))
+        .unwrap_or(Value::Null);
+    out["capabilities"] = session.get("capabilities").cloned().unwrap_or(Value::Null);
+    out["models"] = json!({
+        "current": session.get("model").cloned().unwrap_or(Value::Null),
+        "options": [],
+    });
+    out
 }
 
 fn invalid_params(id: Value, message: &str) -> Value {

@@ -1564,7 +1564,7 @@ fn terminal_contract_matches_node() {
     let script = format!(
         "import {{ TerminalService }} from {terminal_url:?};\n\
          const service = new TerminalService({{ maxBytes: 8, defaultShell: \"/bin/sh\" }});\n\
-         const view = service.open({{ cwd: \"/tmp\", command: \"/bin/sh\", args: [\"-c\", \"printf aaaa; sleep 0.05; printf bbbb\"] }});\n\
+         const view = service.open({{ cwd: \"/tmp\", command: \"/bin/sh\", args: [\"-c\", \"printf aaaa; sleep 0.05; printf bbbb; sleep 3\"] }});\n\
          await service.waitForOutput(view.id, {{ pattern: \"bbbb\", timeoutMs: 5000 }});\n\
          const resize = service.resize(view.id, 120, 40);\n\
          const read = service.read(view.id, {{ fromOffset: 0 }});\n\
@@ -1599,7 +1599,10 @@ fn terminal_contract_matches_node() {
         command: Some("/bin/sh".to_string()),
         args: vec![
             "-c".to_string(),
-            "printf aaaa; sleep 0.05; printf bbbb".to_string(),
+            // 末尾挂一个短 sleep：进程在 detach 时仍 running，status 才是确定的；
+            // 短命进程的 status 是竞态，断言它会让用例随机失败。3 秒足够，
+            // 太长会让收尾变慢（sh 收到 TERM 后仍要等子进程）。
+            "printf aaaa; sleep 0.05; printf bbbb; sleep 3".to_string(),
         ],
         ..core_journal::terminal::OpenOptions::shell("/tmp")
     };
@@ -1688,7 +1691,11 @@ fn terminal_contract_matches_node() {
     // 6) detach 只解除绑定，不杀进程
     assert_eq!(detached["attached"], node["detached"]["attached"]);
     assert_eq!(detached["detachCount"], node["detached"]["detachCount"]);
-    assert_eq!(detached["status"], node["detached"]["status"]);
+    assert_eq!(
+        detached["status"], node["detached"]["status"],
+        "进程仍在跑，两端 detach 后的状态都应是 running"
+    );
+    assert_eq!(detached["status"], json!("running"));
 
     service.shutdown_all();
 }

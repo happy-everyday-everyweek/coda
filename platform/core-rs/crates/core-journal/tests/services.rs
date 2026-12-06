@@ -230,3 +230,97 @@ fn artifact_content_is_null_when_blob_is_gone() {
     assert_eq!(content["result"]["artifact"]["available"], json!(false));
     assert_eq!(content["result"]["truncated"], json!(false));
 }
+
+#[test]
+fn snapshot_enriches_sessions_with_display_names() {
+    use core_journal::NewEvent;
+    let dir = temp_dir("snapshot");
+    let mut journal = Journal::open(&dir).expect("journal");
+    // 投影里放好 device / environment / workspace，快照才能把 id 换成名字
+    journal
+        .put_object("device", &json!({ "id": "dev_1", "name": "本机" }))
+        .expect("device");
+    journal
+        .put_object("environment", &json!({ "id": "env_1", "name": "macOS" }))
+        .expect("environment");
+    journal
+        .put_object("workspace", &json!({ "id": "ws_1", "path": "/srv/app" }))
+        .expect("workspace");
+    journal
+        .append(NewEvent::new(
+            "evt_1",
+            "session",
+            Some("ses_1"),
+            NOW,
+            json!({ "session": {
+                "id": "ses_1",
+                "state": "idle",
+                "nodeId": "dev_1",
+                "environmentId": "env_1",
+                "workspaceId": "ws_1",
+                "agentInstanceId": "agent_1",
+                "model": "claude-3",
+            }}),
+        ))
+        .expect("append");
+
+    let services = CoreServices::journal_only(&journal);
+    let response = call(&services, "core.snapshot", json!({}));
+    let snapshot = &response["result"]["snapshot"];
+    let session = &snapshot["sessions"][0];
+
+    // 客户端直接插值这些字段，缺了会显示成空白或内部 id
+    assert_eq!(session["node"], json!("本机"), "node 应显示名字而非 id");
+    assert_eq!(session["environment"], json!("macOS"));
+    assert_eq!(session["workspace"], json!("/srv/app"));
+    assert_eq!(session["sessionId"], json!("ses_1"));
+    // 详情仍可读，便于需要完整对象的调用方
+    assert_eq!(session["nodeObject"]["id"], json!("dev_1"));
+    assert_eq!(session["models"]["current"], json!("claude-3"));
+
+    // 旁路字段不能缺：客户端读 undefined 会崩
+    for key in [
+        "terminals",
+        "artifacts",
+        "messages",
+        "interactions",
+        "notifications",
+        "capabilities",
+        "protocolVersion",
+    ] {
+        assert!(snapshot.get(key).is_some(), "快照缺少字段 {key}");
+    }
+    assert_eq!(snapshot["protocolVersion"], json!(1));
+    assert!(snapshot["capabilities"]["instances"].is_array());
+}
+
+#[test]
+fn snapshot_falls_back_to_ids_when_objects_are_missing() {
+    use core_journal::NewEvent;
+    let dir = temp_dir("snapshot-fallback");
+    let mut journal = Journal::open(&dir).expect("journal");
+    // 只有 id、没有对应对象：必须回退到 id，而不是留空
+    journal
+        .append(NewEvent::new(
+            "evt_1",
+            "session",
+            Some("ses_1"),
+            NOW,
+            json!({ "session": {
+                "id": "ses_1",
+                "state": "idle",
+                "nodeId": "dev_missing",
+                "environmentId": "env_missing",
+            }}),
+        ))
+        .expect("append");
+
+    let services = CoreServices::journal_only(&journal);
+    let response = call(&services, "core.snapshot", json!({}));
+    let session = &response["result"]["snapshot"]["sessions"][0];
+    assert_eq!(session["node"], json!("dev_missing"));
+    assert_eq!(session["environment"], json!("env_missing"));
+    // workspace 没有 id 时是 null，而不是空字符串
+    assert!(session["workspace"].is_null());
+    assert!(session["workspaceObject"].is_null());
+}

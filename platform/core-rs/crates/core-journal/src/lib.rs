@@ -1490,6 +1490,62 @@ impl Journal {
         Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
+    /// 写 `objects` 投影（device / environment / workspace / …），对齐 Node `putObject`。
+    pub fn put_object(&mut self, kind: &str, object: &Value) -> Result<Value, JournalError> {
+        if kind.is_empty() {
+            return Err(JournalError::Validation(
+                "object kind is required".to_string(),
+            ));
+        }
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| JournalError::Validation("object id is required".to_string()))?
+            .to_string();
+        self.conn.execute(
+            "INSERT INTO objects(kind, id, json, updated_at) VALUES(?, ?, ?, ?)
+             ON CONFLICT(kind, id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+            params![kind, id, object.to_string(), crate::time::now_iso()],
+        )?;
+        Ok(object.clone())
+    }
+
+    /// 读 `objects` 投影里的一个对象（device / environment / workspace / …）。
+    ///
+    /// Node 把这些都放在同一张 `objects(kind, id)` 表里，而不是各建一张表——
+    /// 富化会话时要用它把 id 换成客户端直接显示的名字。
+    pub fn get_object(&self, kind: &str, id: &str) -> Result<Option<Value>, JournalError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM objects WHERE kind = ? AND id = ?",
+                params![kind, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    /// 列某类对象，按 updated_at 倒序（对齐 Node `listObjects`）。
+    pub fn list_objects(&self, kind: &str, limit: i64) -> Result<Vec<Value>, JournalError> {
+        let mut statement = self.conn.prepare(
+            "SELECT json FROM objects WHERE kind = ? ORDER BY updated_at DESC, id ASC LIMIT ?",
+        )?;
+        let rows = statement.query_map(params![kind, limit.max(1)], |row| {
+            row.get::<_, Option<String>>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(raw) = row? {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    out.push(value);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn interaction_json(&self, request_id: &str) -> Result<Option<Value>, JournalError> {
         let raw: Option<String> = self
             .conn
