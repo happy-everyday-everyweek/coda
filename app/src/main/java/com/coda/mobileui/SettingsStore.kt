@@ -94,60 +94,35 @@ class SettingsStore private constructor(
      * 斜杠命令最近使用（最多 5 个，去重）。
      *
      * 存储用 JSON 数组：逗号分隔会把含逗号的命令拆成两条，round-trip 不可逆。
-     * 旧格式（无 [ 前缀）按逗号读一次作为迁移，写入起一律 JSON。
+     * 旧格式（非 JSON 数组）按逗号读一次，读到时就地迁移成 JSON，避免每次读取
+     * 都重复走有损的旧格式；解析失败时退回逗号分隔，不会整条记录丢掉。
      */
     var slashRecent: List<String>
-        get() =
+        get() {
             // 读也进锁（OCR #897）：addSlashRecent 是读-改-写，无锁读会看到写之间的
             // 中间态（旧值/新值交替），同一调用方前后两次读到的列表可能不一致。
+            // 解码与「是否需要迁移」的判定在锁内完成，原值复核见下。
             synchronized(slashLock) {
-                val raw = (prefs.getString(KEY_SLASH_RECENT, "") ?: "").trim()
+                val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
                 if (raw.isEmpty()) return emptyList()
-                val items =
-                    if (raw.startsWith("[")) {
-                        runCatching {
-                            val arr = org.json.JSONArray(raw)
-                            (0 until arr.length()).map { arr.optString(it) }
-                        }.getOrElse { t ->
-                            // 损坏的 JSON 不能静默当成空历史（OCR #979）：下一次
-                            // addSlashRecent 会把空列表写回去，用户的命令历史永久丢失。
-                            // 至少留下日志，便于事后定位是哪个版本写坏的值。
-                            AppLog.w("SettingsStore", "slash_recent JSON 解析失败，按空历史处理: $t")
-                            emptyList()
-                        }
-                    } else {
-                        // 旧格式（逗号分隔）只可能出现在从未写过 JSON 的安装上；读一次后
-                        // 立刻回写 JSON（OCR #980），含逗号的命令不会被反复拆开、越读越乱。
-                        val migrated =
-                            raw
-                                .split(',')
-                                .map { it.trim() }
-                                .filter { it.isNotEmpty() }
-                                .distinct()
-                                .take(5)
-                        val arr = org.json.JSONArray()
-                        migrated.forEach { arr.put(it) }
-                        prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
-                        migrated
+                val items = SlashRecentCodec.decode(raw)
+                // 在锁内复核原值：并发 addSlashRecent 已经写成新 JSON 时不能再用
+                // 旧快照覆盖它。addSlashRecent 持锁调用本 getter，锁可重入。
+                if (prefs.getString(KEY_SLASH_RECENT, "") == raw) {
+                    val migrated = SlashRecentCodec.encode(items)
+                    if (migrated != raw) {
+                        // 旧格式只在这里完整读一次：写回后后续读取都走 JSON。
+                        prefs.edit().putString(KEY_SLASH_RECENT, migrated).apply()
                     }
-                items
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
-                    .take(5)
+                }
+                return items
             }
+        }
         set(value) {
             // 与 addSlashRecent 共用 slashLock：两条写路径互斥，读-改-写不被覆盖（OCR R1）。
             // addSlashRecent 在持锁状态下走本 setter，synchronized 可重入，不会自锁。
             synchronized(slashLock) {
-                val arr = org.json.JSONArray()
-                value
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
-                    .take(5)
-                    .forEach { arr.put(it) }
-                prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+                prefs.edit().putString(KEY_SLASH_RECENT, SlashRecentCodec.encode(value)).apply()
             }
         }
 
