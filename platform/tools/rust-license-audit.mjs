@@ -34,6 +34,22 @@ export const ALLOWED_LICENSES = Object.freeze([
   "MPL-2.0",
 ]);
 
+/**
+ * 旧 crate 里常见的非 SPDX 写法，只允许显式登记，不做模糊猜测。
+ * 例：`fallible-iterator` 声明 `MIT/Apache-2.0`，语义是双许可（任选其一）。
+ * 遇到表里没有的新写法，审计会失败并要求人来确认——这是刻意的。
+ */
+export const LICENSE_ALIASES = Object.freeze({
+  "MIT/Apache-2.0": "MIT OR Apache-2.0",
+  "Apache-2.0/MIT": "MIT OR Apache-2.0",
+  "MIT/Apache-2.0 WITH LLVM-exception": "MIT OR Apache-2.0 WITH LLVM-exception",
+});
+
+function normalizeExpression(expression) {
+  const text = expression.trim();
+  return LICENSE_ALIASES[text] ?? text;
+}
+
 /** 本仓库自身是 AGPL-3.0；workspace 成员必须与仓库一致，不能悄悄用别的许可。 */
 export const WORKSPACE_LICENSE = "AGPL-3.0-only";
 
@@ -111,7 +127,7 @@ function evaluateNode(node, allowSet, denied) {
 
 /** 返回 { allowed, reason }：reason 指出不被允许的具体标识。 */
 export function evaluateLicense(expression, allow = ALLOWED_LICENSES) {
-  const text = typeof expression === "string" ? expression.trim() : "";
+  const text = typeof expression === "string" ? normalizeExpression(expression) : "";
   if (text.length === 0) return { allowed: false, reason: "missing license" };
   let tree;
   try {

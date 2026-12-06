@@ -52,7 +52,7 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | 上述四类的跨端向量 | 已完成 | `fixtures/contract-golden/golden.json` + `test/contracts/golden-contracts.test.mjs` + `crates/core-domain/tests/golden.rs`；CI 用 `--check` 防过期 |
 | 会话/审批向量 | 未开始 | 依赖存储层（S2-0203），随投影一起补 |
 | Rust 命令收据与游标判定 | 已完成 | `crates/core-domain`（状态机/映射/游标，与 Node 同 fixtures） |
-| Rust SQLite 事件日志/投影 | 未开始（已定位阻塞） | 见未决问题 1：pin 1.75.0 无法解析 `rusqlite` 依赖图里的 `edition2024` crate，需先决定工具链 pin |
+| Rust SQLite 事件日志/投影 | 部分完成 | `crates/core-journal`：seq 不变量、事件+投影同事务、`rebuild_projection`、`replay_from` 缺口检测、收据持久化，7 个用例通过；turns/runs/interactions/artifacts/commands 投影与恢复流程待补 |
 | Rust RPC、单实例锁、订阅回放 | 未开始 | — |
 | Node→Rust dry-run/导入/回滚 | 未开始 | — |
 | 许可审核 | 部分完成 | `tools/rust-license-audit.mjs`：SPDX 表达式（含括号与 WITH 例外）判定 + workspace 成员许可一致性 + 依赖数量，已接入 CI `rust` job。不做漏洞扫描与 license 文本归档，因此不等于 cargo-deny |
@@ -68,15 +68,13 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 
 ## 未决问题
 
-1. Rust 存储层用 `rusqlite` 还是自带绑定？需要评估 license、静态链接与三平台交叉编译成本。
-   **实测结论（2026-12-06，pin 1.75.0）**：这条路当前走不通，原因不在许可也不在体积，而在工具链版本。
-   `rusqlite 0.31` 的解析结果会把 `ahash 0.8.16 → getrandom 0.4.3` 带进来，而 `getrandom 0.4.3`
-   的 manifest 要求 `edition2024`；`cargo 1.75.0` 连 manifest 都解析不了，直接报
-   「feature `edition2024` is required」。另外 `libsqlite3-sys` 的源码包约 5MB，
-   本机到 `static.crates.io` 的下载在 100–500KB 量级可用、5MB 量级持续超时，bundled SQLite 也拿不到。
-   可行方向只有两条：(a) 把 `rust-toolchain.toml` 与 CI 的 pin 提到 ≥1.85（`edition2024` 稳定版）；
-   (b) 显式回退 `ahash`/`getrandom` 到 edition2021 版本并自带 SQLite 源码。两条都需要一次单独的基础设施变更，
-   不适合塞进功能 PR，因此 S2-0203 的存储层保持 OPEN，`core-rs` 继续不读写任何用户数据目录。
+1. Rust 存储层用 `rusqlite` 还是自带绑定？**已定：`rusqlite 0.31` + `bundled` SQLite。**
+   许可为 MIT（`libsqlite3-sys` 同），`bundled` 免去系统预装 sqlite3、三平台行为一致，
+   代价是编译期多一个 C 源。已实测在 pin 的 1.75.0 上可 `build`/`test`/`clippy`，
+   `crates/core-journal` 的 7 个不变量用例全部通过。
+   一个必须记住的坑：`cargo fetch` 会解析全部目标平台，其中 wasm 分支会带出要求 `edition2024`
+   的 `getrandom 0.4.3`，在 1.75.0 上报错；面向本机目标的 `build`/`test`/`clippy` 不受影响。
+   因此 CI 只用后者，不要加 `cargo fetch --all-targets` 这类步骤，除非先升 pin。
 2. 迁移期间的 fixtures 覆盖范围：《会话/事件/命令/审批/PA/游标》六类都要有向量。
    已完成 PA、事件、命令、收据（对应审批的状态侧）、游标；会话与审批内容向量依赖存储层投影，随 S2-0203 补。
 3. 切换的产品形态：默认 Rust、Node 兜底，还是显式选项？涉及 S2-0303 的升级与回滚设计。

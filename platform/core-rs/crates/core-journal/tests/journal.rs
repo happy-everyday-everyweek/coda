@@ -1,0 +1,203 @@
+//! S2-0203：事件日志的不变量与投影一致性。
+//!
+//! 这些用例对应 Node `test/core/journal.test.mjs` 里同名的语义要求，
+//! 不追求逐行覆写，而是钉住「跳号、重复、投影可重建、回放缺口」这四个必须成立的点。
+use std::path::PathBuf;
+
+use core_journal::{Journal, JournalError, NewEvent};
+use serde_json::json;
+
+/// 每个用例独立数据目录，避免共享状态让用例互相影响。
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("coda-core-journal-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn event(id: &str, kind: &str, session: Option<&str>) -> NewEvent {
+    NewEvent::new(
+        id,
+        kind,
+        session,
+        "2026-12-06T00:00:00.000Z",
+        json!({ "state": "idle" }),
+    )
+}
+
+#[test]
+fn seq_starts_at_one_and_increments_by_one() {
+    let dir = temp_dir("seq");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    assert_eq!(journal.last_seq().unwrap(), 0);
+    assert_eq!(journal.schema_version().unwrap(), 1);
+
+    let first = journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+    let second = journal
+        .append(event("evt_2", "session", Some("s_1")))
+        .unwrap();
+    assert_eq!((first.seq, second.seq), (1, 2));
+    assert_eq!(journal.last_seq().unwrap(), 2);
+
+    // 投影跟随事件推进：last_seq 是断点回放的依据。
+    assert_eq!(journal.session_last_seq("s_1").unwrap(), Some(2));
+}
+
+#[test]
+fn duplicate_id_is_rejected_without_advancing_seq() {
+    let dir = temp_dir("duplicate");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+
+    let error = journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap_err();
+    assert!(
+        matches!(error, JournalError::DuplicateId(_)),
+        "unexpected: {error}"
+    );
+    // 关键：失败不得消耗 seq，否则日志会留下空洞。
+    assert_eq!(journal.last_seq().unwrap(), 1);
+    assert_eq!(journal.read_since(0, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_events_are_rejected_before_any_write() {
+    let dir = temp_dir("invalid");
+    let mut journal = Journal::open(&dir).expect("open journal");
+
+    // message 事件必须带 sessionId（core-scoped 的 session 才可缺省）。
+    let missing_session = journal.append(event("evt_1", "message", None)).unwrap_err();
+    assert!(
+        matches!(missing_session, JournalError::Validation(_)),
+        "unexpected: {missing_session}"
+    );
+
+    let unknown_kind = journal
+        .append(event("evt_2", "nope", Some("s_1")))
+        .unwrap_err();
+    assert!(
+        matches!(unknown_kind, JournalError::Validation(_)),
+        "unexpected: {unknown_kind}"
+    );
+
+    assert_eq!(journal.last_seq().unwrap(), 0);
+    assert!(journal.read_since(0, 10).unwrap().is_empty());
+}
+
+#[test]
+fn replay_detects_gap_instead_of_skipping() {
+    let dir = temp_dir("gap");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=3 {
+        journal
+            .append(event(&format!("evt_{index}"), "session", Some("s_1")))
+            .unwrap();
+    }
+
+    let replay = journal.replay_from(0, 10).unwrap();
+    assert_eq!(replay.events.len(), 3);
+    assert!(!replay.truncated);
+
+    // 直接删掉中间一条事件，模拟日志损坏：回放必须报缺口。
+    let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+    conn.execute("DELETE FROM events WHERE seq = 2", [])
+        .expect("delete seq 2");
+    drop(conn);
+
+    let error = journal.replay_from(0, 10).unwrap_err();
+    match error {
+        JournalError::Gap { expected, actual } => {
+            assert_eq!(expected, 2);
+            assert_eq!(actual, 3);
+        }
+        other => panic!("expected gap, got {other}"),
+    }
+}
+
+#[test]
+fn projection_can_be_rebuilt_from_events() {
+    let dir = temp_dir("rebuild");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+    journal
+        .append(event("evt_2", "message", Some("s_1")))
+        .unwrap();
+    journal
+        .append(event("evt_3", "session", Some("s_2")))
+        .unwrap();
+
+    let incremental = journal.projection_snapshot().unwrap();
+    assert_eq!(incremental.len(), 2);
+
+    let rebuilt_count = journal.rebuild_projection().unwrap();
+    assert_eq!(rebuilt_count, 2);
+    // 事件是唯一真相：重建结果必须与增量维护逐字段一致。
+    assert_eq!(journal.projection_snapshot().unwrap(), incremental);
+    assert_eq!(journal.session_last_seq("s_1").unwrap(), Some(2));
+    assert_eq!(journal.session_last_seq("s_2").unwrap(), Some(3));
+}
+
+#[test]
+fn reopening_keeps_seq_and_projection() {
+    let dir = temp_dir("reopen");
+    {
+        let mut journal = Journal::open(&dir).expect("open journal");
+        journal
+            .append(event("evt_1", "session", Some("s_1")))
+            .unwrap();
+        journal
+            .append(event("evt_2", "session", Some("s_1")))
+            .unwrap();
+    }
+    let mut journal = Journal::open(&dir).expect("reopen journal");
+    assert_eq!(journal.last_seq().unwrap(), 2);
+    assert_eq!(journal.session_last_seq("s_1").unwrap(), Some(2));
+    // 重开后继续追加，seq 必须接着走而不是回到 1。
+    let next = journal
+        .append(event("evt_3", "session", Some("s_1")))
+        .unwrap();
+    assert_eq!(next.seq, 3);
+}
+
+#[test]
+fn receipts_follow_the_command_state_machine() {
+    let dir = temp_dir("receipts");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    let at = "2026-12-06T00:00:00.000Z";
+
+    journal.record_receipt("cmd_1", "dispatched", at).unwrap();
+    assert_eq!(
+        journal.receipt("cmd_1").unwrap().as_deref(),
+        Some("dispatched")
+    );
+    // 幂等：重复上报同状态不算迁移。
+    journal.record_receipt("cmd_1", "dispatched", at).unwrap();
+    journal.record_receipt("cmd_1", "succeeded", at).unwrap();
+
+    // 已终态不得再改写：与 Node 的 assertReceiptTransition 同源。
+    let error = journal.record_receipt("cmd_1", "failed", at).unwrap_err();
+    assert!(
+        matches!(error, JournalError::Validation(_)),
+        "unexpected: {error}"
+    );
+    assert_eq!(
+        journal.receipt("cmd_1").unwrap().as_deref(),
+        Some("succeeded")
+    );
+
+    // accepted 只能进 dispatched：直接跳到 succeeded 必须拒绝。
+    let skip = journal
+        .record_receipt("cmd_2", "succeeded", at)
+        .unwrap_err();
+    assert!(
+        matches!(skip, JournalError::Validation(_)),
+        "unexpected: {skip}"
+    );
+}

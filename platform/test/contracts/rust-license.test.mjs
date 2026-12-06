@@ -7,7 +7,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { ALLOWED_LICENSES, WORKSPACE_LICENSE, auditLicenses, evaluateLicense } from "../../tools/rust-license-audit.mjs";
+import {
+  ALLOWED_LICENSES,
+  LICENSE_ALIASES,
+  WORKSPACE_LICENSE,
+  auditLicenses,
+  evaluateLicense,
+} from "../../tools/rust-license-audit.mjs";
 
 test("S2-RUST-007: SPDX 表达式的 AND/OR 优先级与括号语义", () => {
   const allowed = (expression) => evaluateLicense(expression, ALLOWED_LICENSES).allowed;
@@ -23,6 +29,14 @@ test("S2-RUST-007: SPDX 表达式的 AND/OR 优先级与括号语义", () => {
   assert.equal(allowed("GPL-3.0-only"), false);
   assert.equal(allowed(""), false);
   assert.equal(allowed("MIT OR"), false, "残缺表达式必须拒绝而不是放行");
+});
+
+test("S2-RUST-007: 旧版非 SPDX 写法只按登记表归一，不猜", () => {
+  // fallible-iterator 这类老 crate 用 `MIT/Apache-2.0` 表示双许可。
+  assert.equal(evaluateLicense("MIT/Apache-2.0", ALLOWED_LICENSES).allowed, true);
+  assert.ok(Object.hasOwn(LICENSE_ALIASES, "MIT/Apache-2.0"));
+  // 表里没有的写法必须失败，避免把未知写法当成允许。
+  assert.equal(evaluateLicense("MIT/Unlisted-9.9", ALLOWED_LICENSES).allowed, false);
 });
 
 test("S2-RUST-007: 无法判定的依赖必须报出来而不是跳过", () => {
