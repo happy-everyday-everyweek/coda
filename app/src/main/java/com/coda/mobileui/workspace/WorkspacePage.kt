@@ -578,15 +578,22 @@ abstract class WorkspacePage(
                 .build()
     }
 
-    /** 卡片里的一行：可选图标、标题、副标题、尾部文字。内边距按设置页口径。 */
+    /**
+     * 卡片里的一行：可选图标、标题、副标题、尾部文字。内边距按设置页口径。
+     *
+     * 参数顺序必须与 [listRow] 一致：`click` 放到最后。Kotlin 的尾随 lambda 只会
+     * 绑定到最后一个函数参数，之前 `longClick` 在后，调用点写成
+     * `cardRow(...) { ... }` 时 lambda 静默变成了长按监听，点按完全没反应
+     * （文件页的「上一级 / 新建文件 / 新建文件夹」即因此失效，#1002）。
+     */
     protected fun cardRow(
         iconRes: Int?,
         titleText: String,
         subtitleText: String? = null,
         trailing: String? = null,
         minHeightDp: Int = 48,
-        click: (() -> Unit)? = null,
         longClick: (() -> Unit)? = null,
+        click: (() -> Unit)? = null,
     ): LinearLayout =
         buildRow(
             iconRes = iconRes,
