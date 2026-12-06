@@ -1,0 +1,68 @@
+# ADR-0006：Node 参考核心迁移到 Rust 的边界、先行条件与回滚
+
+- 状态：Proposed（只批准「先契约后实现」的迁移顺序；尚无任何模块完成迁移，不产生 S2-RUST-* 通过结论）
+- 日期：2026-12-06
+- 对应任务：S2-0201
+- 对应验收：S2-RUST-001 / 002 / 003 / 004 / 005 / 006 / 007
+- 关联文档：[SPEC-S2](../desktop-agent-platform/SPEC-S2.md) §3.4、[ACCEPTANCE-S2](../desktop-agent-platform/ACCEPTANCE-S2.md) §S2-RUST、
+  [CONTRACT](../../CONTRACT.md) §9、`contracts/pa.mjs`、`contracts/hlc.mjs`、`core-rs/`
+
+## 背景
+
+SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬约束：
+
+1. 同一数据目录同一时刻只有一个写权威（Node 或 Rust，不能并存）；
+2. 先冻结 schema 与 fixtures，再迁移实现；
+3. 给定同一份 golden fixtures，Node 与 Rust 必须产出相同的领域事件、错误、命令收据与 PA 合并结果；
+4. 迁移后不得只在新语言里加领域新功能，也不得让 Node 侧反向漂移。
+
+第一阶段的核心是 Node 参考实现（`platform/core/`），权威状态、事件日志、命令收据、PA 全序都在那里。
+如果直接开始写 Rust 的 SQLite/RPC/进程监督，会先造出第二套领域语义，再回头对齐 —— 这正是第一阶段的
+问题（三套 PA 写法）在语言维度上的重演。
+
+## 决策
+
+1. **迁移顺序固定为：契约 → 领域模型 → 存储 → RPC → 进程/适配器 → 切换。**
+   每一步都必须先有跨语言的 golden fixtures 与对拍脚本，才能进入下一步。当前只完成第 1~2 步的一部分。
+2. **唯一 canonical 契约放在 `contracts/`，两种语言都只是它的实现。**
+   `contracts/hlc.mjs`（HLC 格式与码点序比较）、`contracts/pa.mjs`（PA 消息形状、附件、单会话）、
+   `contracts/receipts.mjs`（收据状态与版本登记）是 Node 侧定义；Rust 侧 `core-rs/crates/pa-contract`
+   按同一份 fixtures 实现对拍。**Rust 不得自造排序、去重或状态语义**；发现契约不足时先改 contracts 与 fixtures，
+   再同步两端。
+3. **工具链与依赖必须精确 pin。**
+   `core-rs/rust-toolchain.toml` 固定到 1.75.0 并带 rustfmt/clippy；依赖只允许 `serde` / `serde_json` 这一类
+   无运行时负担的库，新增依赖必须在 PR 中给出 license 与体积理由（S2-RUST-007 的第一层）。
+   `cargo metadata` / `cargo deny` 级别的许可审核**尚未接入 CI**，属于未完成项，不得据此标 S2-RUST-007 通过。
+4. **单写权威靠外部锁与启动握手保证，不靠「记得别同时开」。**
+   切换时 Rust 必须先获取数据目录锁、Node 必须已停止；锁与写者信息落到可审计文件（S2-RUST-002/003）。
+   该机制尚未实现，`core-rs` 目前**不读写任何用户数据目录**，因此当前不构成双写风险。
+5. **回滚路径与迁移同等重要。**
+   切换前后都必须能回到 Node 核心并保证旧库未损坏；未确认的副作用一律是 `unknown`，不得写成成功（S2-RUST-004）。
+   在锁、dry-run 与回滚没实现前，**不发布任何「默认用 Rust 核心」的构建**。
+
+## 现状（可核对）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| crate workspace 与工具链 pin | 已完成 | `core-rs/Cargo.toml`、`rust-toolchain.toml`、CI `platform.yml` 的 `rust` job |
+| canonical PA 领域模型（Rust） | 已完成 | `crates/pa-contract/src/lib.rs`（HLC、校验、确定性合并、canonical JSON） |
+| Node/Rust 同 fixtures 对拍 | 已完成 | `fixtures/pa-golden/golden.json` + `test/pa/golden.test.mjs` + `crates/pa-contract/tests/golden.rs` |
+| Rust SQLite 事件日志/投影/收据 | 未开始 | — |
+| Rust RPC、单实例锁、订阅回放 | 未开始 | — |
+| Node→Rust dry-run/导入/回滚 | 未开始 | — |
+| 许可审核（cargo-deny） | 未开始 | — |
+| 三平台无 Node 运行依赖 | 未开始 | — |
+
+## 后果
+
+- 正面：迁移有可执行的对照门禁，任何一端漂移都会在 CI 变红；先落地契约让后续 crate 不必重复对齐语义。
+- 负面：在存储与 RPC 迁移完成前，Node 仍是唯一权威核心，第二阶段「核心迁移」整体未达成；
+  任何把 `core-rs` 当作可运行核心的说法都是错的。
+- 约束：后续每条领域新功能（目标/记忆/SSH/容器/配置）都要先判断归属：先落 Rust 领域模型与 fixtures，
+  再在 Node 参考实现里跟一遍；不允许只写 Node（S2-RUST-006）。
+
+## 未决问题
+
+1. Rust 存储层用 `rusqlite` 还是自带绑定？需要评估 license、静态链接与三平台交叉编译成本。
+2. 迁移期间的 fixtures 覆盖范围：《会话/事件/命令/审批/PA/游标》六类都要有向量，目前只有 PA 一类。
+3. 切换的产品形态：默认 Rust、Node 兜底，还是显式选项？涉及 S2-0303 的升级与回滚设计。

@@ -70,7 +70,7 @@ S2-00 基线/审查/状态模型
 
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
-| S2-0201 | IN PROGRESS | crate workspace 已建立（`platform/core-rs`，成员 `crates/pa-contract`），工具链 pin 在 `rust-toolchain.toml`（1.75.0），CI 增加 rust job；域/日志/RPC/supervisor/adapters/sync 其余 crate 与 ADR 待补 | S2-0001 | S2-RUST-007 |
+| S2-0201 | IN PROGRESS | ADR 已写（[ADR-0006](../../platform/docs/adr/ADR-0006-rust-core-migration.md)：迁移顺序、单写权威、pin 与回滚）；crate workspace 已建立（`platform/core-rs`，成员 `crates/pa-contract`），工具链 pin 在 `rust-toolchain.toml`（1.75.0），CI 增加 rust job；日志/RPC/supervisor/adapters/sync 其余 crate 与 cargo-deny 许可审核待补 | S2-0001 | S2-RUST-007 |
 | S2-0202 | IN PROGRESS / TESTED(Rust) | `pa-contract` crate 实现 canonical PA 消息、HLC、校验与确定性合并（serde），与 Node 执行同一份 golden fixtures 并逐字段相等 | S2-0101/0102 | S2-RUST-001 |
 | S2-0203 | OPEN | Rust SQLite 事件日志、投影、事务、命令收据与恢复 | S2-0202 | S2-RUST-001/003 |
 | S2-0204 | OPEN | Rust RPC 服务、单实例锁、客户端握手、订阅/断点回放 | S2-0203 | S2-RUST-001/002 |
