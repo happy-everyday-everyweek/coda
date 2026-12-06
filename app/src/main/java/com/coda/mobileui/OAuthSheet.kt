@@ -21,6 +21,7 @@ import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.OAuthLogin
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.ProxyHost
+import com.coda.mobileui.core.ZController
 import com.google.android.material.color.MaterialColors
 
 /**
@@ -54,6 +55,12 @@ class OAuthSheet(
     private var authorized = false
     private var webView: WebView? = null
     private var statusText: TextView? = null
+
+    /** onCreateWindow 产生的弹窗：teardown 时统一销毁（OCR #820）。 */
+    private val popupWebViews = mutableListOf<WebView>()
+    @Volatile
+    private var closed = false
+    private var pollTick: Runnable? = null
 
     /**
      * 网关准备阶段的日志面板。
@@ -220,7 +227,8 @@ class OAuthSheet(
                                             override fun onValueClick(key: String) {
                                                 realm = if (key == "realm_global") "global" else "cn"
                                                 sheet2.dismiss()
-                                                sheet.refreshContent { col -> renderDisclaimer(col) }
+                                                // 可见卡片可能是宿主那张（attachTo），不能只刷新自建的那张（#602）。
+                                                hostSheet.refreshContent { col -> renderDisclaimer(col) }
                                             }
                                         },
                                 )
@@ -234,6 +242,9 @@ class OAuthSheet(
 
     /** 第二步：装宿主与插件、发起登录，然后按插件给的形态呈现。 */
     private fun renderAuthorize(column: LinearLayout) {
+        // 重试先清列（OCR #820）：只追加会让每次重试都叠一块进度面板和一个
+        // 「重新准备网关」按钮，失败输出越堆越高。
+        column.removeAllViews()
         // 网关准备过程会连续报很多步（装配环境 → 释放二进制 → 校验 → 启动 → 探活），
         // 之前只用一个 TextView 覆盖显示最新一行，用户看不到前面发生过什么——
         // 出问题时最需要的恰恰是「它到底走到哪一步、前一步说了什么」。
@@ -248,11 +259,17 @@ class OAuthSheet(
             // 把最后一条进度记下来：失败时它就是真实原因，不能再盖成一句笼统的提示。
             val lastStep = arrayOf("")
             val ok =
-                OAuthLogin.prepare(host, provider) { text ->
-                    lastStep[0] = text
-                    main.post { progressPanel?.append(text) }
+                try {
+                    OAuthLogin.prepare(host, provider) { text ->
+                        lastStep[0] = text
+                        main.post { if (!closed) progressPanel?.append(text) }
+                    }
+                } catch (e: Throwable) {
+                    lastStep[0] = "准备异常：${e.message ?: e.javaClass.simpleName}"
+                    false
                 }
             main.post {
+                if (closed) return@post
                 val p = progressPanel
                 if (!ok) {
                     // 之前这里硬编码「请检查网络后重试」，把真实原因盖掉了。网关与插件都已随包
@@ -260,6 +277,9 @@ class OAuthSheet(
                     val reason = ProxyHost.lastError ?: lastStep[0].ifEmpty { "未知原因" }
                     p?.finish()
                     p?.append("网关启动失败：$reason", emphasis = true)
+                    // 失败后主按钮改成重试，用户不必关闭卡片重来。
+                    hostSheet.primaryAction("重试") { renderAuthorize(column) }
+                    column.addView(button("重新准备网关") { renderAuthorize(column) })
                     return@post
                 }
                 p?.append("网关已就绪", emphasis = true)
@@ -268,9 +288,17 @@ class OAuthSheet(
                 // 之前这一步踩了：prepare 走的是后台线程，到了 begin 却已经
                 // 被 main.post 切回主线程，于是网关什么都准备好了，卡在最后一步。
                 Thread {
-                    val started = OAuthLogin.begin(host, provider, realm)
-                    val reason = OAuthLogin.lastBeginError
+                    val reasonHolder = arrayOfNulls<String>(1)
+                    val started =
+                        try {
+                            OAuthLogin.begin(host, provider, realm)
+                        } catch (e: Throwable) {
+                            reasonHolder[0] = e.message ?: e.javaClass.simpleName
+                            null
+                        }
+                    val reason = reasonHolder[0] ?: OAuthLogin.lastBeginError
                     main.post {
+                        if (closed) return@post
                         session = started
                         if (started == null) {
                             // 不再只说「请重试」：panelJson 里已经把状态码、响应体、
@@ -289,6 +317,10 @@ class OAuthSheet(
                             p?.finish()
                             column.removeView(panel.view)
                             progressPanel = null
+                            // 重试成功后把主按钮从「重试」恢复成「继续」（OCR #820）：
+                            // 否则授权进行中点底栏会再跑一轮 prepare/begin，
+                            // 换掉 session，用户正在完成的授权页随之作废。
+                            hostSheet.primaryAction("继续") { self -> onPrimary(self) }
                             showAuthorize(column, started)
                             startPolling()
                         }
@@ -350,15 +382,47 @@ class OAuthSheet(
         column: LinearLayout,
         url: String,
     ) {
-        runCatching {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
+        var built = false
+
+        fun build() {
+            if (built || closed) return
+            built = true
+            column.removeAllViews()
+            column.addView(hint("完成授权后返回，这一步会自动继续"))
+            // ... 后续创建 WebView
+            buildWebView(column, url)
         }
 
-        column.removeAllViews()
-        column.addView(hint("完成授权后返回，这一步会自动继续"))
+        val cookies = CookieManager.getInstance()
+        // 必须等清理回调再加载页面，否则第一次请求可能还带着上一个账号的 Cookie。
+        cookies.removeAllCookies {
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            main.post {
+                cookiesCleared = true
+                cookieFallback?.let { main.removeCallbacks(it) }
+                build()
+            }
+        }
+        // 极端情况下系统不回调（OCR #820）：兜底只提示重试，不能带着旧 Cookie
+        // 直接建页加载——那正是这次重写要防的串号。Runnable 记下来供 teardown 摘除。
+        val fallback =
+            Runnable {
+                if (closed || cookiesCleared || built) return@Runnable
+                column.removeAllViews()
+                column.addView(hint("清理浏览器数据超时，为避免登录到上一个账号，未加载授权页。"))
+                column.addView(button("重试") { openInWebView(column, url) })
+            }
+        cookieFallback = fallback
+        main.postDelayed(fallback, 1_500)
+    }
 
+    private var cookiesCleared = false
+    private var cookieFallback: Runnable? = null
+
+    private fun buildWebView(
+        column: LinearLayout,
+        url: String,
+    ) {
         // WebView 的触摸必须由它自己处理：授权页（Google/各家 OAuth）的表单与页面滚动
         // 全在 WebView 内部完成。外层卡片是 ScrollView，竖直手势会被它先截走，页面
         // 就滚不动了——这里声明"别拦截我"，WebView 自己滚；同时意味着卡片拖拽在
@@ -366,7 +430,13 @@ class OAuthSheet(
         val view =
             WebView(host).apply {
                 settings.javaScriptEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 settings.domStorageEnabled = true
+                // window.open 只有在开启多窗口支持后才会回调 onCreateWindow。
+                settings.setSupportMultipleWindows(true)
+                settings.javaScriptCanOpenWindowsAutomatically = true
                 CookieManager.getInstance().setAcceptCookie(true)
                 // 授权页一律用桌面端 UA。
                 //
@@ -401,6 +471,9 @@ class OAuthSheet(
                             val popup =
                                 WebView(main.context).apply {
                                     settings.javaScriptEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                     settings.domStorageEnabled = true
                                     // 与主 WebView 保持同一套 UA，否则同一流程里两段页面
                                     // 会被识别成不同设备，跳转行为可能对不上。
@@ -424,10 +497,14 @@ class OAuthSheet(
                                     webChromeClient =
                                         object : WebChromeClient() {
                                             override fun onCloseWindow(window: WebView?) {
+                                                window?.let { popupWebViews.remove(it) }
                                                 runCatching { window?.destroy() }
                                             }
                                         }
                                 }
+                            // 弹窗登记（OCR #820）：页面不调 window.close 时 onCloseWindow
+                            // 永远不来，卡片关闭后弹窗 WebView 连着 Activity 一起泄漏。
+                            popupWebViews.add(popup)
                             transport.webView = popup
                             resultMsg?.sendToTarget()
                             AppLog.i("OAuthSheet", "已接管新窗口，导航将转交主 WebView 处理")
@@ -582,7 +659,7 @@ class OAuthSheet(
         column.addView(status)
 
         Thread {
-            val list = OAuthLogin.models(host)
+            val list = OAuthLogin.modelsFor(host, provider)
             main.post {
                 models = list
                 status.text =
@@ -616,7 +693,18 @@ class OAuthSheet(
 
             1 -> {
                 if (!authorized) {
-                    statusText?.text = "请先完成授权"
+                    // statusText 只在第三步创建，这里用 ?. 等于空操作：
+                    // 用户点「继续」什么都看不到，会以为按钮坏了（#603）。
+                    // 优先写进第二步的进度面板（持久可见），没有面板才退回 Toast。
+                    val panel = progressPanel
+                    // 可变属性不能智能转换（OCR low #829）：先取到局部变量再判空，
+                    // 顺手去掉这里多余的 `?.`。
+                    val statusLabel = statusText
+                    when {
+                        panel != null -> panel.append("请先完成授权，再点「继续」", emphasis = true)
+                        statusLabel != null -> statusLabel.text = "请先完成授权"
+                        else -> Toast.makeText(host, "请先完成授权", Toast.LENGTH_SHORT).show()
+                    }
                     return
                 }
                 step = 2
@@ -651,28 +739,33 @@ class OAuthSheet(
         val tick =
             object : Runnable {
                 override fun run() {
+                    if (closed || !polling) return
                     val current = session ?: return
                     // 插件的登录会话默认 5 分钟过期，过期后 poll 会一直回 wait。
                     // 客户端必须自己收口，否则界面会永远停在"等待授权"。
                     if (System.currentTimeMillis() - startedAt > SESSION_TIMEOUT_MS) {
                         polling = false
-                        statusText?.text = "授权超时，请重新发起登录"
+                        // statusText 只在确认步创建，授权步写它是空操作（OCR #820）：
+                        // 走与 onPrimary 同一套可见性兜底，并给重新发起的入口。
+                        showAuthNotice("授权超时，请重新发起登录")
                         return
                     }
                     Thread {
                         val result = OAuthLogin.poll(host, current)
                         main.post {
+                            // 卡片已关闭或已开始新一轮：旧请求的结果直接丢弃。
+                            if (closed || !polling) return@post
                             when (result) {
                                 is OAuthLogin.Result.Ready -> {
                                     polling = false
                                     authorized = true
                                     statusText?.text = "已授权"
-                                    sheet.primaryAction("继续") { self -> onPrimary(self) }
+                                    hostSheet.primaryAction("继续") { self -> onPrimary(self) }
                                 }
 
                                 is OAuthLogin.Result.Failed -> {
                                     polling = false
-                                    statusText?.text = result.message
+                                    showAuthNotice(result.message)
                                 }
 
                                 is OAuthLogin.Result.Pending -> {
@@ -683,19 +776,72 @@ class OAuthSheet(
                     }.apply { isDaemon = true }.start()
                 }
             }
+        pollTick = tick
         main.postDelayed(tick, POLL_INTERVAL_MS)
+    }
+
+    /**
+     * 授权步的失败/超时提示（OCR #820）：statusText 只在确认步存在，
+     * 授权期间必须写进度面板或 Toast，否则轮询静默停摆、界面永远「等待授权」。
+     */
+    private fun showAuthNotice(text: String) {
+        val statusLabel = statusText
+        when {
+            statusLabel != null -> statusLabel.text = text
+            progressPanel != null -> progressPanel?.append(text, emphasis = true)
+            else -> Toast.makeText(host, text, Toast.LENGTH_LONG).show()
+        }
+        // 给重新发起的入口：主按钮变「重试」，重跑 prepare/begin。
+        hostSheet.primaryAction("重试") { hostSheet.navigate { content { col -> renderAuthorize(col) } } }
     }
 
     /** 收尾：把账号落成一条普通 provider（baseUrl 指向本机网关）。 */
     private fun commit() {
-        OAuthLogin.save(host, provider, models)
+        // 用户可能在「读取模型清单…」还没回来时就点了完成；这时 models 是空的，
+        // 落库会存下一条没有模型的供应商，面板要等下次启动对账才恢复。
+        // 空清单就再取一次，取不到才按空保存（启动对账还会补）。
+        if (models.isEmpty()) {
+            Thread {
+                val live = OAuthLogin.modelsFor(host, provider)
+                main.post { finishCommit(live) }
+            }.apply { isDaemon = true }.start()
+        } else {
+            finishCommit(models)
+        }
+    }
+
+    private fun finishCommit(list: List<String>) {
+        OAuthLogin.save(host, provider, list)
+        // 供应商落库后作废设置页快照，否则模型设置里看不到刚加的这条（#615）。
+        SettingsData.invalidateSnapshots("providers")
         Toast.makeText(host, "${provider.name} 已添加", Toast.LENGTH_SHORT).show()
         // 列表那层要重新拉一次账号，否则新号不会出现。
         onAdded?.invoke()
+        // 内核只在启动时读一次 provider_config.json。不重启它，新供应商与它的模型
+        // 就不会进 settings.model.available —— 界面表现是「核心运行中，但模型列表里
+        // 没有刚授权的那家」，而且重启应用后才突然出现，极难复现。
+        //
+        // 冷启动或正在解包时不能直接 restartCore：那会与首次 ensureStarted 抢时序，
+        // 重启请求可能先到、首次启动后到，结果又回到旧配置。ensureStarted 会在这里
+        // 排队，等当前启动结束后再重启。内核根本没起过则无需重启，它下次启动自然读新文件。
+        val controller = ZController.get(host)
+        if (!controller.runtime.isRunning && !controller.runtime.isStarting) return
+        controller.ensureStarted { _, _ ->
+            controller.restartCore { ok, msg ->
+                if (!ok) AppLog.w("OAuthSheet", "授权后重启内核失败：$msg")
+            }
+        }
     }
 
     private fun teardown() {
+        closed = true
         polling = false
+        pollTick?.let { main.removeCallbacks(it) }
+        pollTick = null
+        cookieFallback?.let { main.removeCallbacks(it) }
+        cookieFallback = null
+        session = null
+        progressPanel = null
         webView?.let { view ->
             runCatching {
                 view.stopLoading()
@@ -703,6 +849,14 @@ class OAuthSheet(
             }
         }
         webView = null
+        // 弹窗与主 WebView 同生命周期（OCR #820）。
+        for (popup in popupWebViews) {
+            runCatching {
+                popup.stopLoading()
+                popup.destroy()
+            }
+        }
+        popupWebViews.clear()
     }
 
     // ---------------------------------------------------------------- 小部件

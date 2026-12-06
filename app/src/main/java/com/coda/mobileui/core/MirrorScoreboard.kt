@@ -53,6 +53,9 @@ object MirrorScoreboard {
         /** 成功下载的累计字节与累计毫秒，用来算平均速度。 */
         val okBytes: Long = 0,
         val okMs: Long = 0,
+        /** 最近一次成功/失败的时间戳（epoch ms）。0 表示旧账本没记，评分退化为不衰减。 */
+        val lastOkMs: Long = 0,
+        val lastFailMs: Long = 0,
     ) {
         /** 平均速度（字节/秒）。样本不足或没成功过时为 0。 */
         val avgBps: Double
@@ -74,12 +77,53 @@ object MirrorScoreboard {
         runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return Net.OTHER
-            when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Net.WIFI
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Net.CELLULAR
-                else -> Net.OTHER
+            // VPN 的底层网络可以解析（API 29+）：VPN-over-Wi-Fi 归 WIFI、
+            // VPN-over-Cellular 归 CELLULAR，解析不到才落 OTHER。
+            // 不解析的话两种 VPN 会话混进同一个 OTHER 桶，分桶就白做了。
+            var underlyingWifi = false
+            var underlyingCellular = false
+            if (android.os.Build.VERSION.SDK_INT >= 29 &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                // getUnderlyingNetworks 是 @SystemApi，公开 SDK 编译不到；
+                // VPN 场景在运行期反射读取，失败就按底层不可知处理。
+                val underlying =
+                    runCatching {
+                        NetworkCapabilities::class.java
+                            .getMethod("getUnderlyingNetworks")
+                            .invoke(caps) as? Array<*>
+                    }.getOrNull()
+                underlying?.forEach { under ->
+                    val net = under as? android.net.Network ?: return@forEach
+                    val uc = cm.getNetworkCapabilities(net) ?: return@forEach
+                    if (uc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) underlyingWifi = true
+                    if (uc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) underlyingCellular = true
+                }
             }
+            netOf(
+                wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                underlyingWifi = underlyingWifi,
+                underlyingCellular = underlyingCellular,
+            )
         }.getOrDefault(Net.OTHER)
+
+    /** 网络归类的纯逻辑（与 Android API 解耦，便于单测）。直连判定优先于 VPN。 */
+    internal fun netOf(
+        wifi: Boolean,
+        cellular: Boolean,
+        vpn: Boolean,
+        underlyingWifi: Boolean,
+        underlyingCellular: Boolean,
+    ): Net =
+        when {
+            wifi -> Net.WIFI
+            cellular -> Net.CELLULAR
+            vpn && underlyingWifi -> Net.WIFI
+            vpn && underlyingCellular -> Net.CELLULAR
+            else -> Net.OTHER
+        }
 
     // ------------------------------------------------------------ 读写
 
@@ -94,39 +138,47 @@ object MirrorScoreboard {
         ctx: Context,
         net: Net,
     ): Map<String, Stat> =
-        runCatching {
-            val f = fileOf(ctx)
-            // 注意：这里不能用裸 return（会从 runCatching 的 lambda 非局部返回，
-            // 语义上能过编译但可读性差且容易在后续改动里出错），改成 if/else 求值。
-            if (!f.isFile) {
-                emptyMap()
-            } else {
-                val root = JSONObject(f.readText())
-                val bucket = root.optJSONObject(bucketKey(net))
-                if (bucket == null) {
+        // 读也要持锁：record 的读-改-写中间态是半截文件，
+        // 不加锁的读取会把它解析失败后退化成空历史，战绩「消失」。
+        synchronized(lock) {
+            runCatching {
+                val f = fileOf(ctx)
+                // 注意：这里不能用裸 return（会从 runCatching 的 lambda 非局部返回，
+                // 语义上能过编译但可读性差且容易在后续改动里出错），改成 if/else 求值。
+                if (!f.isFile) {
                     emptyMap()
                 } else {
-                    val out = HashMap<String, Stat>(bucket.length())
-                    val keys = bucket.keys()
-                    while (keys.hasNext()) {
-                        val id = keys.next()
-                        val o = bucket.optJSONObject(id) ?: continue
-                        out[id] =
-                            Stat(
-                                id = id,
-                                verified = o.optInt("verified", 0),
-                                hashFailed = o.optInt("hashFailed", 0),
-                                failed = o.optInt("failed", 0),
-                                okBytes = o.optLong("okBytes", 0),
-                                okMs = o.optLong("okMs", 0),
-                            )
+                    val root = JSONObject(f.readText())
+                    val bucket = root.optJSONObject(bucketKey(net))
+                    if (bucket == null) {
+                        emptyMap()
+                    } else {
+                        val out = HashMap<String, Stat>(bucket.length())
+                        val keys = bucket.keys()
+                        while (keys.hasNext()) {
+                            val id = keys.next()
+                            val o = bucket.optJSONObject(id) ?: continue
+                            out[id] =
+                                Stat(
+                                    id = id,
+                                    verified = o.optInt("verified", 0),
+                                    hashFailed = o.optInt("hashFailed", 0),
+                                    failed = o.optInt("failed", 0),
+                                    okBytes = o.optLong("okBytes", 0),
+                                    okMs = o.optLong("okMs", 0),
+                                    lastOkMs = o.optLong("lastOkMs", 0),
+                                    lastFailMs = o.optLong("lastFailMs", 0),
+                                )
+                        }
+                        out
                     }
-                    out
                 }
+            }.getOrElse {
+                // 备份原件：损坏的账本至少还能手工恢复，不会被下一次记账直接覆盖成空表。
+                backupCorrupt(fileOf(ctx))
+                AppLog.w(TAG, "读取镜像账本失败，按空账本处理：${it.javaClass.simpleName}: ${it.message}")
+                emptyMap()
             }
-        }.getOrElse {
-            AppLog.w(TAG, "读取镜像账本失败，按空账本处理：${it.javaClass.simpleName}: ${it.message}")
-            emptyMap()
         }
 
     /** 把一条结果合并进账本并落盘。写失败只记日志，不影响下载结果。 */
@@ -145,44 +197,69 @@ object MirrorScoreboard {
         runCatching {
             synchronized(lock) {
                 val f = fileOf(ctx)
+                // 账本损坏时不能拿空表接着写：那会把还能手工抢救的历史直接抹掉。
                 val root =
                     if (f.isFile) {
-                        runCatching { JSONObject(f.readText()) }.getOrNull()
-                            ?: JSONObject()
+                        runCatching { JSONObject(f.readText()) }.getOrElse { e ->
+                            // 备份成功后清掉损坏原件并用空表继续（#762）：
+                            // 只备份不清理的话，此后每次 record 都在同一份坏文件上
+                            // 解析失败→备份已存在变 no-op→跳过写，账本永久停摆。
+                            // 原件已留 .corrupt 副本，从空表重新积累是安全的。
+                            val backed = backupCorrupt(f)
+                            if (backed) {
+                                runCatching { f.delete() }
+                                AppLog.w(TAG, "镜像账本解析失败，已备份原件并从空账本重新记账：${e.message}")
+                                JSONObject()
+                            } else {
+                                // 备份失败不能动原件：跳过本次写，保留手工抢救机会。
+                                AppLog.w(TAG, "镜像账本解析失败且备份未成功，本次不记账：${e.message}")
+                                return@synchronized
+                            }
+                        }
                     } else {
                         JSONObject()
                     }
                 val key = bucketKey(net)
                 val bucket = root.optJSONObject(key) ?: JSONObject().also { root.put(key, it) }
                 val old = bucket.optJSONObject(id)
-                val next =
-                    JSONObject().apply {
-                        put("verified", old?.optInt("verified", 0) ?: 0)
-                        put("hashFailed", old?.optInt("hashFailed", 0) ?: 0)
-                        put("failed", old?.optInt("failed", 0) ?: 0)
-                        put("okBytes", old?.optLong("okBytes", 0) ?: 0L)
-                        put("okMs", old?.optLong("okMs", 0) ?: 0L)
-                        when (outcome) {
-                            Outcome.VERIFIED -> {
-                                put("verified", (old?.optInt("verified", 0) ?: 0) + 1)
-                                // 只有成功样本才计入速度，失败的耗时不代表带宽。
-                                if (bytes > 0 && elapsedMs > 0) {
-                                    put("okBytes", (old?.optLong("okBytes", 0) ?: 0L) + bytes)
-                                    put("okMs", (old?.optLong("okMs", 0) ?: 0L) + elapsedMs)
-                                }
-                            }
-
-                            Outcome.HASH_FAILED -> {
-                                put("hashFailed", (old?.optInt("hashFailed", 0) ?: 0) + 1)
-                            }
-
-                            Outcome.FAILED -> {
-                                put("failed", (old?.optInt("failed", 0) ?: 0) + 1)
-                            }
-                        }
+                val now = System.currentTimeMillis()
+                // OCR low #296：先在局部变量上算增量，再一次性写入——旧写法先整体
+                // 复制旧值、在 when 里覆盖同名字段，同一份 JSON 被重复解析，
+                // 「哪个计数器 +1」也被淹没在反复出现的 optInt 里。
+            val verifiedOld = old?.optInt("verified", 0) ?: 0
+            val hashFailedOld = old?.optInt("hashFailed", 0) ?: 0
+            val failedOld = old?.optInt("failed", 0) ?: 0
+            var okBytes = old?.optLong("okBytes", 0) ?: 0L
+            var okMs = old?.optLong("okMs", 0) ?: 0L
+            var lastOkMs = old?.optLong("lastOkMs", 0) ?: 0L
+            var lastFailMs = old?.optLong("lastFailMs", 0) ?: 0L
+            val verified = if (outcome == Outcome.VERIFIED) verifiedOld + 1 else verifiedOld
+            val hashFailed = if (outcome == Outcome.HASH_FAILED) hashFailedOld + 1 else hashFailedOld
+            val failed = if (outcome == Outcome.FAILED) failedOld + 1 else failedOld
+            when (outcome) {
+                Outcome.VERIFIED -> {
+                    lastOkMs = now
+                    // 只有成功样本才计入速度，失败的耗时不代表带宽。
+                    if (bytes > 0 && elapsedMs > 0) {
+                        okBytes += bytes
+                        okMs += elapsedMs
                     }
+                }
+                Outcome.HASH_FAILED, Outcome.FAILED -> lastFailMs = now
+            }
+            val next =
+                JSONObject()
+                    .put("verified", verified)
+                    .put("hashFailed", hashFailed)
+                    .put("failed", failed)
+                    .put("okBytes", okBytes)
+                    .put("okMs", okMs)
+                    .put("lastOkMs", lastOkMs)
+                    .put("lastFailMs", lastFailMs)
                 bucket.put(id, next)
-                f.writeText(root.toString())
+                if (!writeAtomic(f, root.toString())) {
+                    AppLog.w(TAG, "写镜像账本失败：替换未完成")
+                }
                 AppLog.i(
                     TAG,
                     "记账 $key/$id $outcome bytes=$bytes ms=$elapsedMs " +
@@ -194,6 +271,42 @@ object MirrorScoreboard {
             AppLog.w(TAG, "写镜像账本失败：${it.javaClass.simpleName}: ${it.message}")
         }
     }
+
+    /** 备份一份解析失败的账本；已有备份时保留最早那份。 */
+    /** 备份损坏原件；返回是否已有可用副本（新拷成功或副本已存在）。 */
+    private fun backupCorrupt(f: File): Boolean =
+        runCatching {
+            val backup = File(f.parentFile, f.name + ".corrupt")
+            if (backup.exists()) return@runCatching true
+            if (f.isFile) {
+                f.copyTo(backup, overwrite = false)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+    /**
+     * 先写临时文件再改名。
+     *
+     * 直接 writeText 会在目标文件上留下半截 JSON：下载流程同时读账本时读到半截就当空表，
+     * 历史成绩白丢。
+     */
+    private fun writeAtomic(
+        target: File,
+        text: String,
+    ): Boolean =
+        runCatching {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, target.name + "." + System.nanoTime() + ".tmp")
+            try {
+                tmp.writeText(text)
+                if (!tmp.renameTo(target)) throw IllegalStateException("替换 ${target.name} 失败")
+                true
+            } finally {
+                if (tmp.exists()) runCatching { tmp.delete() }
+            }
+        }.getOrDefault(false)
 
     private fun bucketKey(net: Net): String =
         when (net) {
@@ -219,22 +332,45 @@ object MirrorScoreboard {
      *
      * 没样本时返回 0（中性），由调用方用 ping 延迟做次级排序。
      */
-    fun scoreOf(stat: Stat?): Double {
+    fun scoreOf(
+        stat: Stat?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Double {
         if (stat == null || stat.samples == 0) return 0.0
         var s = 0.0
-        s += stat.verified * 1000.0
-        s -= stat.hashFailed * 1500.0
-        s -= stat.failed * 200.0
+        // 时间衰减（半衰期 7 天）：失败会随时间淡出，坏源有机会恢复；
+        // 成功信用做对数压缩并同样衰减，避免早期镜像靠累计计数永久霸榜。
+        // 旧账本没有时间戳（=0）时不衰减，保持既有行为。
+        s += credit(stat.verified, stat.lastOkMs, nowMs) * 1000.0
+        s -= credit(stat.hashFailed, stat.lastFailMs, nowMs) * 1500.0
+        s -= credit(stat.failed, stat.lastFailMs, nowMs) * 200.0
         val bps = stat.avgBps
         if (bps > 0) {
             // log2 压缩：1MB/s → 0，8MB/s → +180，64KB/s → −240。
+            // OCR low #295：bps>0 已保证 ratio>0，原来那层 if(ratio>0) 是死分支，
+            // 反而把真正的守卫条件藏起来了。拉平。
             val ref = 1024.0 * 1024.0
-            val ratio = bps / ref
-            if (ratio > 0) {
-                val pts = (Math.log(ratio) / Math.log(2.0)) * 60.0
-                s += pts.coerceIn(-600.0, 600.0)
-            }
+            val pts = (Math.log(bps / ref) / Math.log(2.0)) * 60.0
+            s += pts.coerceIn(-600.0, 600.0)
         }
         return s
+    }
+
+    /**
+     * 把累计次数折算成「当前有效信用」：
+     *  · 对数压缩 ln(1+n)：3 次 ≈ 1.39，3000 次 ≈ 8.0，历史不再无限膨胀；
+     *  · 距最近事件的年龄按 7 天半衰期指数衰减；
+     *  · 时间戳缺失（旧账本）时退回线性计数，行为与旧版一致。
+     */
+    private fun credit(
+        count: Int,
+        lastEventMs: Long,
+        nowMs: Long,
+    ): Double {
+        if (count <= 0) return 0.0
+        if (lastEventMs <= 0) return count.toDouble()
+        val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)) / (24.0 * 3600 * 1000)
+        val decay = Math.pow(0.5, ageDays / 7.0)
+        return Math.log1p(count.toDouble()) * decay
     }
 }

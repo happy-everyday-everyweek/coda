@@ -12,7 +12,7 @@
     android:layout_marginTop="10dp"
     android:stateListAnimator="@null"
     app:cardBackgroundColor="?attr/colorSurfaceContainerLowest"
-    app:cardCornerRadius="20dp"
+    app:cardCornerRadius="@dimen/corner_bubble"
     app:cardElevation="0dp"
     app:cardUseCompatPadding="false"
     app:strokeWidth="0dp">
@@ -34,7 +34,8 @@
 
             <FrameLayout
                 android:layout_width="match_parent"
-                android:layout_height="48dp">
+                android:layout_height="wrap_content"
+                android:minHeight="48dp">
 
                 <LinearLayout
                     android:id="@+id/strength_row"
@@ -81,7 +82,7 @@
                     android:layout_gravity="center"
                     android:text="@string/strength_hint"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
-                    android:textColor="@color/max_accent"
+                    android:textColor="?attr/colorPrimary"
                     android:visibility="gone" />
             </FrameLayout>
 

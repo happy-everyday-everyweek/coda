@@ -33,7 +33,21 @@ class LanguageRules(
     val types: Set<String>,
     /** 关键字与类型是否大小写不敏感（SQL 这类语言需要）。 */
     val caseInsensitive: Boolean = false,
-)
+    /**
+     * 反引号是否作为可跨行字符串（JS/TS 的模板串）。
+     *
+     * 这类契约放在规则对象上（OCR low #828）：词法分析器原来按 `name` 字符串比较，
+     * 改个显示名或新增一种语言就会静默丢掉行为。新增语言可以直接传参覆盖默认值。
+     */
+    val backquoteTemplate: Boolean = name == "JavaScript" || name == "TypeScript",
+    /** 三引号是否作为可跨行字符串（Kotlin/Python）。同上。 */
+    val tripleQuoted: Boolean = name == "Kotlin" || name == "Python",
+) {
+    // 按长度分桶的懒索引（OCR r10）：大小写敏感热路径不再为每个标识符
+    // subSequence().toString() 复制字符串，长度筛后通常 0~2 个候选逐字符比。
+    val keywordsByLen: Map<Int, List<String>> by lazy { keywords.groupBy { it.length } }
+    val typesByLen: Map<Int, List<String>> by lazy { types.groupBy { it.length } }
+}
 
 /**
  * 词法高亮。
@@ -49,135 +63,152 @@ object CodeHighlighter {
     /** 超过这个长度不再上色，避免大文件拖动时逐帧重扫。 */
     const val MAX_HIGHLIGHT_CHARS = 200_000
 
-    private const val NONE = -1
+    // 规则实例按语言缓存（OCR #821）：每次 detect 新建实例会让
+    // HighlightCache 的 lastRules === rules 在重载后恒 false，
+    // 增量 diff 退化成整篇重建且不清旧 span。
+    private val rulesCache = java.util.concurrent.ConcurrentHashMap<String, LanguageRules>()
 
     /** 按文件名推断语言；认不出来返回 null（纯文本编辑）。 */
     fun detect(fileName: String): LanguageRules? {
         val lower = fileName.lowercase()
         val ext = lower.substringAfterLast('.', "")
-        return when {
-            ext == "kt" || ext == "kts" -> kotlin()
-            ext == "java" -> java()
-            ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" -> javascript()
-            ext == "ts" || ext == "tsx" -> typescript()
-            ext == "py" || ext == "pyw" -> python()
-            ext == "json" || ext == "jsonc" -> json()
-            ext == "xml" || ext == "html" || ext == "htm" || ext == "svg" -> markup()
-            ext == "css" || ext == "scss" || ext == "less" -> css()
-            ext == "md" || ext == "markdown" -> markup()
-            ext == "sh" || ext == "bash" || ext == "zsh" -> shell()
-            ext == "yml" || ext == "yaml" -> yaml()
-            ext == "toml" -> toml()
-            ext == "ini" || ext == "conf" || ext == "properties" -> ini()
-            ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" -> cpp()
-            ext == "go" -> go()
-            ext == "rs" -> rust()
-            ext == "sql" -> sql()
-            ext == "gradle" || lower == "build.gradle.kts" -> kotlin()
-            else -> null
-        }
+        val lang = languageOf(ext) ?: return null
+        return rulesCache.getOrPut(lang) { buildRules(lang) }
+    }
+
+    private fun languageOf(ext: String): String? = when {
+        ext == "kt" || ext == "kts" -> "kotlin"
+        ext == "java" -> "java"
+        ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" -> "javascript"
+        ext == "ts" || ext == "tsx" -> "typescript"
+        ext == "py" || ext == "pyw" -> "python"
+        ext == "json" || ext == "jsonc" -> "json"
+        ext == "xml" || ext == "html" || ext == "htm" || ext == "svg" -> "markup"
+        ext == "css" || ext == "scss" || ext == "less" -> "css"
+        ext == "md" || ext == "markdown" -> "markup"
+        ext == "sh" || ext == "bash" || ext == "zsh" -> "shell"
+        ext == "yml" || ext == "yaml" -> "yaml"
+        ext == "toml" -> "toml"
+        ext == "ini" || ext == "conf" || ext == "properties" -> "ini"
+        ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" -> "cpp"
+        ext == "go" -> "go"
+        ext == "rs" -> "rust"
+        ext == "sql" -> "sql"
+        // OCR low #498：build.gradle.kts 的 ext 是 kts，前面的 kts 分支已命中，
+        // 这里的 lower 判断不可达，已删除。
+        ext == "gradle" -> "kotlin"
+        else -> null
+    }
+
+    private fun buildRules(lang: String): LanguageRules = when (lang) {
+        "kotlin" -> kotlin()
+        "java" -> java()
+        "javascript" -> javascript()
+        "typescript" -> typescript()
+        "python" -> python()
+        "json" -> json()
+        "markup" -> markup()
+        "css" -> css()
+        "shell" -> shell()
+        "yaml" -> yaml()
+        "toml" -> toml()
+        "ini" -> ini()
+        "cpp" -> cpp()
+        "go" -> go()
+        "rust" -> rust()
+        "sql" -> sql()
+        else -> kotlin()
     }
 
     /**
      * 对整段文本重新上色。会先清掉上一次自己加的全部 span，再按扫描结果加新的。
      * 不修改文本内容，因此不会触发输入法或文本监听的回环。
+     *
+     * [editRevision] 是调用方 TextWatcher 维护的单调编辑计数。
+     *
+     * 内容指纹不足以判「变过又变回来」：节流窗口内 A→B→A（粘贴覆盖后撤销、
+     * 敲一字又退格）会让长度与哈希都与上轮相同，但 Editable.replace 已经
+     * 丢掉了替换区内的 span，空 diff 什么都不补，那段永久失去高亮。
+     * 每次 onTextChanged 递增的计数才能区分这两种情况。
      */
     fun apply(
         editable: Editable,
         rules: LanguageRules,
         palette: CodePalette,
+        editRevision: Long,
     ) {
-        clear(editable)
         val n = editable.length
-        if (n == 0 || n > MAX_HIGHLIGHT_CHARS) return
-
-        val spans = ArrayList<Span>(64)
-        var i = 0
-        var inBlockComment = false
-
-        while (i < n) {
-            val c = editable[i]
-
-            if (inBlockComment) {
-                val end = indexOf(editable, rules.blockCommentEnd ?: "*/", i)
-                val stop = if (end < 0) n else end + (rules.blockCommentEnd?.length ?: 2)
-                spans.add(Span(i, stop, palette.comment, italic = true))
-                inBlockComment = end < 0
-                i = stop
-                continue
-            }
-
-            val lineComment = rules.lineComment
-            if (lineComment != null && startsWith(editable, lineComment, i)) {
-                val stop = lineEnd(editable, i)
-                spans.add(Span(i, stop, palette.comment, italic = true))
-                i = stop
-                continue
-            }
-
-            val blockStart = rules.blockCommentStart
-            if (blockStart != null && startsWith(editable, blockStart, i)) {
-                inBlockComment = true
-                i += blockStart.length
-                continue
-            }
-
-            if (c == '"' || c == '\'' || c == '`') {
-                val stop = stringEnd(editable, i, c)
-                spans.add(Span(i, stop, palette.string))
-                i = stop
-                continue
-            }
-
-            if (c.isDigit()) {
-                var j = i + 1
-                while (j < n && (editable[j].isLetterOrDigit() || editable[j] == '.' || editable[j] == '_')) j++
-                spans.add(Span(i, j, palette.number))
-                i = j
-                continue
-            }
-
-            if (isIdentStart(c)) {
-                var j = i + 1
-                while (j < n && isIdentPart(editable[j])) j++
-                val word = editable.subSequence(i, j).toString()
-                val lookup = if (rules.caseInsensitive) word.lowercase() else word
-                val isKeyword = rules.keywords.contains(lookup)
-                val color =
-                    when {
-                        isKeyword -> palette.keyword
-                        rules.types.contains(lookup) -> palette.type
-                        nextNonSpace(editable, j) == '(' -> palette.function
-                        else -> NONE
-                    }
-                if (color != NONE) {
-                    spans.add(Span(i, j, color, bold = isKeyword))
-                }
-                i = j
-                continue
-            }
-
-            i++
+        if (n == 0 || n > MAX_HIGHLIGHT_CHARS) {
+            clear(editable)
+            return
         }
 
-        for (span in spans) {
-            val start = span.start.coerceIn(0, n)
-            val end = span.end.coerceIn(start, n)
-            if (end <= start) continue
-            editable.setSpan(
-                TokenForeground(span.color),
-                start,
-                end,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        // 扫描交给纯逻辑层（有单测覆盖），这里只负责把结果贴成 span。
+        val tokens = CodeLexer.scan(editable, rules)
+        // 缓存键必须含缓冲区、规则、配色、长度与编辑计数（#778/#779/#781）：
+        // 少任何一项都会拿不对齐的历史做增量，留下陈旧或错色的 span。
+        // 用调用方的单调计数而不是内容哈希：节流窗口内 A→B→A 哈希不变，
+        // 但 replace 已丢 span，必须整篇重建。
+        val key = HighlightCache.Key(editable, rules, palette, n, editRevision)
+        val reuse = HighlightCache.reusable(lastKey, key)
+        val previous = if (reuse) lastTokens else emptyList()
+        val plan = CodeLexer.diff(previous, tokens)
+
+        // 只移除尾部失效的 span，公共前缀原样保留（#495）。
+        // 原先每次清空全部再重建，接近上限的文件每敲一次键就要新建数千个 span。
+        val existing = editable.getSpans(0, n, TokenMarker::class.java)
+        val firstChanged = if (plan.remove.isEmpty()) n else plan.remove[0].start
+        // 长度变过时 span 已被 Editable 平移，旧 token 坐标不能当阈值（#778）。
+        val from =
+            HighlightCache.removeFrom(
+                previousLength = lastKey?.length ?: n,
+                currentLength = n,
+                firstChanged = firstChanged,
+                reusable = reuse,
             )
-            if (span.bold) {
+        for (span in existing) {
+            if (editable.getSpanStart(span) >= from) editable.removeSpan(span)
+        }
+        // 整篇重建时把残留的前缀 span 也清掉：它们不在本次 add 的范围里，
+        // 留着会与新 span 叠加。
+        if (from == 0) {
+            for (span in editable.getSpans(0, n, TokenMarker::class.java)) editable.removeSpan(span)
+        }
+
+        for (token in plan.add) {
+            val start = token.start.coerceIn(0, n)
+            val end = token.end.coerceIn(start, n)
+            if (end <= start) continue
+            val color = colorOf(token.kind, palette) ?: continue
+            editable.setSpan(TokenForeground(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (token.kind == TokenKind.KEYWORD || token.kind == TokenKind.TYPE) {
                 editable.setSpan(TokenBold(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            if (span.italic) {
+            if (token.kind == TokenKind.COMMENT) {
                 editable.setSpan(TokenItalic(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
+        lastTokens = tokens
+        lastKey = key
     }
+
+    /** 上一轮的扫描结果与它的身份；键不完整时会拿错历史做增量（#778/#779/#781）。 */
+    private var lastTokens: List<CodeLexer.Token> = emptyList()
+    private var lastKey: HighlightCache.Key? = null
+
+    private fun colorOf(
+        kind: TokenKind,
+        palette: CodePalette,
+    ): Int? =
+        when (kind) {
+            TokenKind.COMMENT -> palette.comment
+            TokenKind.STRING -> palette.string
+            TokenKind.NUMBER -> palette.number
+            TokenKind.KEYWORD -> palette.keyword
+            TokenKind.TYPE -> palette.type
+            TokenKind.FUNCTION -> palette.function
+            TokenKind.IDENT -> null
+        }
 
     /** 清掉本类自己加过的 span。 */
     fun clear(editable: Editable) {
@@ -185,15 +216,9 @@ object CodeHighlighter {
         for (span in editable.getSpans(0, n, TokenMarker::class.java)) {
             editable.removeSpan(span)
         }
+        lastTokens = emptyList()
+        lastKey = null
     }
-
-    private class Span(
-        val start: Int,
-        val end: Int,
-        val color: Int,
-        val bold: Boolean = false,
-        val italic: Boolean = false,
-    )
 
     /** 标记接口：只用来把自己加的 span 与其它样式区分开。 */
     interface TokenMarker
@@ -210,72 +235,6 @@ object CodeHighlighter {
     private class TokenItalic :
         StyleSpan(Typeface.ITALIC),
         TokenMarker
-
-    private fun startsWith(
-        text: CharSequence,
-        prefix: String,
-        at: Int,
-    ): Boolean {
-        if (at + prefix.length > text.length) return false
-        for (k in prefix.indices) if (text[at + k] != prefix[k]) return false
-        return true
-    }
-
-    private fun indexOf(
-        text: CharSequence,
-        needle: String,
-        from: Int,
-    ): Int {
-        if (needle.isEmpty()) return -1
-        var i = from
-        while (i + needle.length <= text.length) {
-            if (startsWith(text, needle, i)) return i
-            i++
-        }
-        return -1
-    }
-
-    private fun lineEnd(
-        text: CharSequence,
-        from: Int,
-    ): Int {
-        var i = from
-        while (i < text.length && text[i] != '\n') i++
-        return i
-    }
-
-    /** 字符串到闭合引号为止；支持反斜杠转义，走到行尾就停下（不跨行）。 */
-    private fun stringEnd(
-        text: CharSequence,
-        from: Int,
-        quote: Char,
-    ): Int {
-        var i = from + 1
-        while (i < text.length) {
-            val c = text[i]
-            if (c == '\\') {
-                i += 2
-                continue
-            }
-            if (c == quote) return i + 1
-            if (c == '\n') return i
-            i++
-        }
-        return text.length
-    }
-
-    private fun nextNonSpace(
-        text: CharSequence,
-        from: Int,
-    ): Char? {
-        var i = from
-        while (i < text.length && (text[i] == ' ' || text[i] == '\t')) i++
-        return if (i < text.length) text[i] else null
-    }
-
-    private fun isIdentStart(c: Char): Boolean = c.isLetter() || c == '_' || c == '$' || c == '@'
-
-    private fun isIdentPart(c: Char): Boolean = c.isLetterOrDigit() || c == '_' || c == '$'
 
     // ------------------------------------------------------------ 语言表
 
@@ -457,7 +416,6 @@ object CodeHighlighter {
                 "HashSet",
                 "Optional",
                 "Stream",
-                "Long",
                 "Thread",
             ),
         )
@@ -506,7 +464,6 @@ object CodeHighlighter {
                 "export",
                 "from",
                 "as",
-                "default",
                 "null",
                 "undefined",
                 "true",

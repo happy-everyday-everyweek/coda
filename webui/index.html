@@ -40,83 +40,126 @@
   <button id="btnStop" class="stop" style="display:none">停止</button>
   <button id="btnSend">发送</button>
 </footer>
-<script>
+<script type="module">
+import { snapshotSig, planRender, createPoller, createSender, dotOn, nextDelay } from './client.mjs';
 const $ = (id) => document.getElementById(id);
 const list = $('list'), input = $('input');
-let lastCount = -1, running = false;
+// 逻辑都在 client.mjs（有 node --test 覆盖），这里只做 DOM 搬运。
+let prevMsgs = [], lastSig = '', running = false;
+
+function nodeFor(m) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+  div.dataset.id = m.id ?? '';
+  div.textContent = m.text || '';
+  return div;
+}
 
 function render(state) {
   running = !!state.running;
-  $('dot').classList.toggle('on', true);
+  $('dot').classList.toggle('on', dotOn({ ok: true, state }));
   // 内核没起来时动作会被延后，必须显式告知，否则点了发送没反应像坏了。
-  if (state.kernelReady === false) {
-    $('state').textContent = '内核启动中…';
-  } else {
-    $('state').textContent = running ? 'Agent 运行中…' : (state.model ? state.model.id : '就绪');
-  }
+  $('state').textContent = state.kernelReady === false
+    ? '内核启动中…'
+    : (running ? 'Agent 运行中…' : (state.model ? state.model.id : '就绪'));
   $('btnSend').style.display = running ? 'none' : '';
   $('btnStop').style.display = running ? '' : 'none';
+
   const msgs = state.messages || [];
-  if (msgs.length === lastCount && !running) return; // 无新消息且不运行时跳过重绘
-  lastCount = msgs.length;
-  list.innerHTML = '';
+  // 签名含首条 id：/api/state 只回最后 200 条，窗口滑动后条数恒定，只看条数会永久卡住。
+  const sig = snapshotSig(msgs);
+  if (sig === lastSig) return;
+  lastSig = sig;
+
+  // 只有用户原本就在底部附近时才跟随；正在往上翻历史时不要把他拉回来。
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const plan = planRender(prevMsgs, msgs);
   if (msgs.length === 0) {
     list.innerHTML = '<div class="empty">暂无消息，发送第一条开始对话</div>';
-    return;
+  } else if (plan.rebuild) {
+    list.innerHTML = '';
+    for (const m of msgs) list.appendChild(nodeFor(m));
+  } else {
+    // 增量：只追加新节点、只改变化节点的文本，选中文字与滚动位置得以保留。
+    const empty = list.querySelector('.empty');
+    if (empty) empty.remove();
+    for (const m of plan.update) {
+      const el = list.querySelector('[data-id="' + CSS.escape(String(m.id ?? '')) + '"]');
+      if (el) el.textContent = m.text || '';
+    }
+    for (const m of plan.append) list.appendChild(nodeFor(m));
   }
-  for (const m of msgs) {
-    const div = document.createElement('div');
-    div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
-    div.textContent = m.text || '';
-    list.appendChild(div);
-  }
-  list.scrollTop = list.scrollHeight;
+  prevMsgs = msgs;
+  if (atBottom) list.scrollTop = list.scrollHeight;
 }
 
-async function poll() {
-  try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
-    if (r.ok) render(await r.json());
-  } catch { $('state').textContent = '连接断开，重试中…'; }
+function onPollError() {
+  $('dot').classList.remove('on');
+  $('state').textContent = '连接断开，重试中…';
 }
 
-async function send() {
-  const text = input.value.trim();
-  if (!text) return;
-  input.value = '';
-  try {
-    const r = await fetch('/api/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
-    });
-    const j = await r.json();
-    if (j.error) { alert(j.error); return; }
-    lastCount = -1; // 立即刷新
-    poll();
-  } catch { alert('发送失败'); }
-}
+// 单飞 + 序号：send()/stop() 的立即刷新与定时链不会并发，迟到响应不覆盖新状态。
+const poller = createPoller({
+  fetchState: () => fetch('/api/state', { cache: 'no-store' }),
+  render,
+  onError: onPollError,
+});
+const poll = () => poller.poll();
+
+const sender = createSender({
+  post: (text) => fetch('/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  }),
+  alert: (m) => window.alert(m),
+  clearInput: () => { input.value = ''; },
+  refresh: () => { lastSig = ''; poll(); },
+  // 在途时禁用按钮：连按 Enter 不再产生第二个必被服务端拒绝的请求。
+  setBusy: (b) => { $('btnSend').disabled = b; },
+  isRunning: () => running,
+});
 
 async function stop() {
-  await fetch('/api/stop', { method: 'POST' }).catch(() => {});
+  $('btnStop').disabled = true;
+  try {
+    const r = await fetch('/api/stop', { method: 'POST' });
+    const j = await r.json().catch(() => ({}));
+    // 停止失败必须让人看见：按钮恢复原样时，用户会以为 agent 已经停了。
+    // 401/403/503 服务端都带 error 字段（见 WebUiHost 的鉴权与停止分支）。
+    if (!r.ok || j.error) {
+      window.alert(j.error || '停止失败（HTTP ' + r.status + '）');
+    }
+  } catch (e) {
+    onPollError();
+    window.alert('停止失败：' + (e && e.message ? e.message : '网络错误'));
+  } finally {
+    $('btnStop').disabled = false;
+  }
   poll();
 }
 
-$('btnSend').onclick = send;
+$('btnSend').onclick = () => sender.send(input.value);
 $('btnStop').onclick = stop;
 input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  // 中文输入法里 Enter 是“上屏候选词”，此时不能当成发送。
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    sender.send(input.value);
+  }
 });
-// 自适应轮询：运行中 1.5s、空闲 3s。不能写 setInterval(poll, running ? 1500 : 3000)
-// ——那个表达式的 running 在定义时就固定了，永远不会变。
+// 自适应轮询：运行中 1.5s、空闲 3s、页面隐藏 15s。
 let timer = null;
 function schedule() {
   clearTimeout(timer);
   timer = setTimeout(async () => {
-    await poll();
+    if (!document.hidden) await poll();
     schedule();
-  }, running ? 1500 : 3000);
+  }, nextDelay({ running, hidden: document.hidden }));
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { schedule(); poll(); }
+});
 schedule();
 </script>
 </body>

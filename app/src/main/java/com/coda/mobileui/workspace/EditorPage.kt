@@ -29,9 +29,10 @@ class EditorPage(
 
     override fun onEditorContentChanged() {
         if (pinned) return
-        pinned = true
-        // 宿主对已经不是预览的标签会直接返回，这里不用先查自己的状态。
-        host.promotePage(this)
+        // 「本来就是常驻」也要 latch（OCR low #828）：promotePage 对这种标签同样返回
+        // false，只看它的返回值会让非预览编辑器每敲一次键都重扫一遍标签。
+        // 找不到标签时不置位，下一次改动还会再试。
+        pinned = host.promotePage(this) || host.isPagePinned(this)
     }
 
     override fun menuItems(): List<String> = listOf("保存", "关闭标签")

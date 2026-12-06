@@ -10,6 +10,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
@@ -43,6 +44,14 @@ class AsrClient(
         private const val TAG = "AsrClient"
 
         /**
+         * 自动收尾时等待最终片段的宽限。
+         *
+         * Doubao 的 final 在 finish() 内同步送达，这段等待主要为将来可能出现
+         * 异步实现留余量（OCR low #827）。
+         */
+        private const val FINAL_CHUNK_GRACE_MS = 800L
+
+        /**
          * 一次性拿到「当前配置里第一个可用的 ASR 供应商」。
          *
          * 大部分调用方并不关心具体用哪个，只想「把这段音转成字」。
@@ -52,8 +61,23 @@ class AsrClient(
             ProviderStore.load(ctx).firstOrNull { it.kind == ProviderStore.ProviderKind.ASR }
     }
 
-    /** 本 client 派生的任务都挂在这个 scope 下，close() 一锅端。 */
+    /**
+     * 本 client 派生的任务都挂在这个 scope 下，close() 一锅端。
+     *
+     * OCR #819：close() 是终态，之后所有入口都拒绝——没有必要也不应该再换新
+     * scope（旧写法从 IO 线程重赋值一个无同步的 var，还每次 close 泄漏一个
+     * 永不取消的 SupervisorJob）。固定 val，close 只取消不替换。
+     */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * 已关闭标记。
+     *
+     * close() 会取消 scope，录音器与流会话都已释放，
+     * 复用同一实例的语义并不明确。入口显式拒绝，比「调用不报错但永远不回调」好排查（#181）。
+     */
+    @Volatile
+    private var closed = false
 
     /** 同一时刻只允许一个录音，避免两个测试抢麦克风。 */
     private val busy = AtomicBoolean(false)
@@ -110,6 +134,10 @@ class AsrClient(
         stopSignal: kotlinx.coroutines.CompletableDeferred<Unit>,
     ): AsrTester.Result =
         withContext(Dispatchers.IO) {
+            if (closed) {
+                AppLog.w(TAG, "transcribe 被拒：客户端已关闭，请新建实例")
+                return@withContext AsrTester.Result.Fail("语音客户端已关闭，请重新进入页面")
+            }
             if (!acquire()) {
                 AppLog.i(TAG, "transcribe 被拒：已有一次识别在进行")
                 return@withContext AsrTester.Result.Fail("已有一次识别在进行")
@@ -152,6 +180,9 @@ class AsrClient(
                     }
                 }
                 result
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 取消是控制流，不是一次失败：清理后必须原样抛回上层。
+                throw e
             } catch (e: Throwable) {
                 AppLog.i(TAG, "transcribe 异常：${e.javaClass.simpleName}: ${e.message}")
                 AsrTester.Result.Fail("${e.javaClass.simpleName}: ${e.message}")
@@ -175,13 +206,19 @@ class AsrClient(
     ): AsrTester.Result {
         val stop = CompletableDeferred<Unit>()
         // 到点自动放行。用 scope 而不是当前协程，避免把 await 卡在主流程上。
-        scope.launch {
-            delay(maxMs)
-            stop.complete(Unit)
+        val timer =
+            scope.launch {
+                delay(maxMs)
+                stop.complete(Unit)
+            }
+        try {
+            // 外层给的超时要比内层略长：内层到点正常结束录音并转写，
+            // 外层只是兜底，不能抢先掐掉——否则手上这段音频白录。
+            return transcribe(provider, model, maxMs + 3_000, stopSignal = stop)
+        } finally {
+            // 提前返回时别把计时任务留到 maxMs 之后。
+            timer.cancel()
         }
-        // 外层给的超时要比内层略长：内层到点正常结束录音并转写，
-        // 外层只是兜底，不能抢先掐掉——否则手上这段音频白录。
-        return transcribe(provider, model, maxMs + 3_000, stopSignal = stop)
     }
 
     // ------------------------------------------------------------ 流式
@@ -200,6 +237,10 @@ class AsrClient(
         maxMs: Long = AsrTester.MAX_RECORD_MS.toLong(),
     ): Flow<Chunk> =
         callbackFlow {
+            if (closed) {
+                close(IllegalStateException("语音客户端已关闭，请重新进入页面"))
+                return@callbackFlow
+            }
             require(supportsStreaming(provider)) {
                 "供应商 ${provider.name} 不支持流式识别，请用非流式"
             }
@@ -226,7 +267,12 @@ class AsrClient(
                         TAG,
                         "流式片段 #$chunkCount final=$isFinal seg=$segment len=${text.length} text=${text.take(60)}",
                     )
-                    trySend(Chunk(text, isFinal, segment))
+                    val sent = trySend(Chunk(text, isFinal, segment))
+                    if (sent.isFailure) {
+                        // OCR #819：已配合 .buffer(UNLIMITED)，正常情况下通道不会满；
+                        // 仍失败只剩「流已关闭」一种原因，留日志便于定位。
+                        AppLog.w(TAG, "流式片段发送失败：final=$isFinal len=${text.length} ${sent.exceptionOrNull()?.message}")
+                    }
                 }
             try {
                 // 显式指定 IO：建连要从豆包首页拉游客身份，是同步网络请求。
@@ -235,6 +281,11 @@ class AsrClient(
                 // 这里把边界写死，不依赖 collect 方的调度器。
                 withContext(Dispatchers.IO) { live.start() }
                 AppLog.i(TAG, "流式会话已建立，耗时=${System.currentTimeMillis() - startedAt}ms")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                activeLive = null
+                runCatching { live.cancel() }
+                release()
+                throw e
             } catch (e: Throwable) {
                 AppLog.i(TAG, "流式建连失败：${e.javaClass.simpleName}: ${e.message}")
                 activeLive = null
@@ -246,8 +297,20 @@ class AsrClient(
             activeLive = live
             val recorder = AsrTester.Recorder(ctx)
             val recorderStarted =
-                withContext(Dispatchers.IO) {
-                    recorder.start { pcm -> live.feed(pcm) }
+                try {
+                    withContext(Dispatchers.IO) {
+                        recorder.start { pcm -> live.feed(pcm) }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // 启动窗口内被取消：awaitClose 还没注册，必须在这里自己清理。
+                    activeLive = null
+                    runCatching { live.cancel() }
+                    runCatching { recorder.cancel() }
+                    release()
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.w(TAG, "流式录音启动异常：${e.message}")
+                    false
                 }
             if (!recorderStarted) {
                 AppLog.i(TAG, "流式识别录音启动失败：麦克风不可用")
@@ -266,6 +329,10 @@ class AsrClient(
                     AppLog.i(TAG, "流式识别到达上限 ${maxMs}ms，自动收尾")
                     runCatching { recorder.stop() }
                     runCatching { live.finish() }
+                    // 留一段时间等最终片段送达再关闭通道（OCR low #827）：
+                    // Doubao 的 final 其实在 finish() 内同步送达，这段等待主要是
+                    // 为将来可能出现异步实现留的余量，因此抽成具名常量便于调整。
+                    delay(FINAL_CHUNK_GRACE_MS)
                     close()
                 }
             awaitClose {
@@ -276,11 +343,16 @@ class AsrClient(
                 timeoutJob.cancel()
                 runCatching { recorder.stop() }
                 runCatching { live.cancel() }
-                activeRecorder = null
-                activeLive = null
+                // 只清理属于这次会话的共享字段：不能把新会话刚设好的引用置空。
+                if (activeRecorder === recorder) activeRecorder = null
+                if (activeLive === live) activeLive = null
                 release()
             }
-        }.flowOn(Dispatchers.IO)
+        }
+            // OCR #819：callbackFlow 默认 64 元素缓冲，慢 collector 会把 isFinal=true
+            // 的定稿片段挤掉、转写被截断。ASR 片段低频且小，改无限缓冲保证定稿必达。
+            .buffer(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            .flowOn(Dispatchers.IO)
 
     /**
      * 流式识别的收尾：把已录到的内容收干净，返回拼好的全文。
@@ -300,7 +372,8 @@ class AsrClient(
                 runCatching { live.finish() }
                     .getOrNull()
                     ?.let { (it as? AsrTester.Result.Ok)?.text }
-            release()
+            // 不在这里 release：Flow 仍持有这次会话，等 awaitClose 收尾后再释放，
+            // 否则新会话能通过 acquire，旧 Flow 退出时还会拆掉新会话的资源。
             text
         }
 
@@ -314,13 +387,19 @@ class AsrClient(
     /**
      * 取消一切：停止录音、关会话、取消本 client 派生的全部任务。
      * 页面销毁时必须调用，否则麦克风会被一直占用。
+     *
+     * **终态操作**：调用后本实例不可复用，transcribe / transcribeStream 会明确拒绝（#181）。
      */
     suspend fun close() =
         withContext(Dispatchers.IO) {
+            closed = true
             runCatching { activeRecorder?.cancel() }
             activeRecorder = null
             runCatching { activeLive?.cancel() }
             activeLive = null
+            // OCR #819：终态语义下不再换新 scope——closed=true 后 transcribe/
+            // transcribeStream 都先拒绝，transcribeFor 的计时协程没有服务对象；
+            // 取消即可，换新只会留下没人取消的孤儿 Job。
             scope.coroutineContext[Job]?.cancelAndJoin()
             release()
             Unit

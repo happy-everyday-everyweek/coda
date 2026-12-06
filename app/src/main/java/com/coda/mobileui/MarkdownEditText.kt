@@ -16,6 +16,9 @@ import android.util.AttributeSet
 import android.view.inputmethod.BaseInputConnection
 import androidx.appcompat.widget.AppCompatEditText
 
+/** 即时渲染的文本上限：超过后只显示纯文本，避免每次按键都整篇重扫。 */
+private const val MAX_RENDER_CHARS = 8_000
+
 /**
  * 即时渲染的 Markdown 输入框。
  *
@@ -72,15 +75,37 @@ class MarkdownEditText
                     count: Int,
                 ) = Unit
 
-                override fun afterTextChanged(s: Editable?) = rerender()
+                override fun afterTextChanged(s: Editable?) = scheduleRerender()
             }
+
+        /**
+         * 合并连续按键：每敲一个字符都整篇重扫，长文本下输入会越来越慢。
+         *
+         * 延迟一帧多一点（32ms），连续输入只算一次；内容本身不受影响，只是样式晚一点。
+         */
+        private val rerenderTick = Runnable { rerenderNow() }
 
         init {
             addTextChangedListener(watcher)
         }
 
+        private fun scheduleRerender() {
+            removeCallbacks(rerenderTick)
+            postDelayed(rerenderTick, 32L)
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(rerenderTick)
+            super.onDetachedFromWindow()
+        }
+
         /** 重算整段样式。文本内容不变，只换 span。 */
         fun rerender() {
+            removeCallbacks(rerenderTick)
+            rerenderNow()
+        }
+
+        private fun rerenderNow() {
             val text = text ?: return
             clearSpans(text)
             if (!renderEnabled) return
@@ -88,6 +113,9 @@ class MarkdownEditText
                 skippedWhileComposing = true
                 return
             }
+            // 超过上限只保留纯文本：正则全文扫描与 span 数量都随长度线性增长，
+            // 粘贴几 KB 的 prompt 后每次按键都会卡一下。
+            if (text.length > MAX_RENDER_CHARS) return
             MarkdownSpans.apply(text, markScale, markAlpha)
         }
 
@@ -163,8 +191,14 @@ internal object MarkdownSpans {
     private val ORDERED = Regex("^\\s*\\d+\\.\\s")
     private val HR = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
     private val INLINE_CODE = Regex("`([^`\\n]+)`")
-    private val BOLD = Regex("\\*\\*([^*\\n]+)\\*\\*|__([^_\\n]+)__")
-    private val ITALIC = Regex("(?<![*_])\\*([^*\\n]+)\\*(?![*_])|(?<![*_])_([^_\\n]+)_(?![*_])")
+    // OCR low #113：三处修正——
+    // 1) 前面带反斜杠的符号是转义字面量，不应参与强调匹配；
+    // 2) 三重强调单独识别为粗斜体（否则只渲染内层 **a**，两侧星号裸露）；
+    // 3) 强调区间与行内代码相交时整段跳过（旧实现只跳过「完全位于代码内」的，
+    //    `*a `code` b*` 会把代码一起吞进斜体）。
+    private val TRIPLE = Regex("(?<!\\\\)\\*\\*\\*([^*\\n]+)\\*\\*\\*")
+    private val BOLD = Regex("(?<!\\\\)\\*\\*([^*\\n]+)\\*\\*|(?<!\\\\)__([^_\\n]+)__")
+    private val ITALIC = Regex("(?<![*_])(?<!\\\\)\\*([^*\\n]+)\\*(?![*_])|(?<![*_])(?<!\\\\)_([^_\\n]+)_(?![*_])")
     private val STRIKE = Regex("~~([^~\\n]+)~~")
     private val LINK = Regex("\\[([^\\]\\n]*)\\]\\(([^)\\n]*)\\)")
 
@@ -211,6 +245,21 @@ internal object MarkdownSpans {
             e: Int,
         ) = inCode(s, e) || inline.any { s >= it.first && e <= it.last }
 
+        // 强调类与代码区间「相交」即跳过：不必整体被包住也算冲突。
+        fun overlaps(
+            s: Int,
+            e: Int,
+        ) = codeRanges.any { s <= it.last && e >= it.first } || inline.any { s <= it.last && e >= it.first }
+
+        val tripleRanges = mutableListOf<IntRange>()
+        for (m in TRIPLE.findAll(src)) {
+            if (overlaps(m.range.first, m.range.last)) continue
+            val body = m.groups[1] ?: continue
+            text.setSpan(StyleSpan(Typeface.BOLD_ITALIC), body.range.first, body.range.last + 1, SPAN_FLAGS)
+            markPair(text, m, body, markScale, markAlpha)
+            tripleRanges += m.range
+        }
+
         for (m in STRIKE.findAll(src)) {
             if (blocked(m.range.first, m.range.last)) continue
             val body = m.groups[1] ?: continue
@@ -219,14 +268,16 @@ internal object MarkdownSpans {
         }
 
         for (m in BOLD.findAll(src)) {
-            if (blocked(m.range.first, m.range.last)) continue
+            if (overlaps(m.range.first, m.range.last)) continue
+            if (tripleRanges.any { m.range.first in it }) continue
             val body = m.groups[1] ?: m.groups[2] ?: continue
             text.setSpan(StyleSpan(Typeface.BOLD), body.range.first, body.range.last + 1, SPAN_FLAGS)
             markPair(text, m, body, markScale, markAlpha)
         }
 
         for (m in ITALIC.findAll(src)) {
-            if (blocked(m.range.first, m.range.last)) continue
+            if (overlaps(m.range.first, m.range.last)) continue
+            if (tripleRanges.any { m.range.first in it }) continue
             val body = m.groups[1] ?: m.groups[2] ?: continue
             text.setSpan(StyleSpan(Typeface.ITALIC), body.range.first, body.range.last + 1, SPAN_FLAGS)
             markPair(text, m, body, markScale, markAlpha)
@@ -330,12 +381,16 @@ internal object MarkdownSpans {
      * 所以「没有这些字符」就等于「没有语法」。
      */
     private fun hasAnyMarkup(src: String): Boolean {
+        var prev = ' '
         for (ch in src) {
             when (ch) {
                 '`', '*', '_', '~', '#', '>', '-', '[', '\\', '+' -> return true
+                // 有序列表的标记是「数字 + 点」（^\s*\d+\.\s）：裸点几乎
+                // 每段散文都有（句末、URL、小数、版本号），无条件命中会让
+                // 快速路径形同虚设（OCR #826）。只有紧跟数字的点才算。
+                '.' -> if (prev.isDigit()) return true
             }
-            // 有序列表：数字后跟点，交给后面的正则，这里只兜住「有数字」的情况太宽，
-            // 交给 ORDERED 判断更准，所以数字不在此列。
+            prev = ch
         }
         return false
     }

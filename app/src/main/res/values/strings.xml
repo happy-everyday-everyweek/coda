@@ -1,7 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Coda</string>
+    <string name="crash_title">应用发生崩溃</string>
+    <string name="crash_log_path">崩溃日志: %1$s</string>
+    <string name="crash_close">关闭</string>
+    <string name="crash_no_log">(无日志)</string>
+    <string name="crash_not_saved">(未保存)</string>
     <string name="default_model">GLM-4.6</string>
+    <string name="deferred_requests_waiting">已暂缓的请求</string>
+    <string name="deferred_requests_snackbar">有 %1$d 个请求已暂缓</string>
     <string name="composer_hint">输入消息…</string>
     <string name="model_picker_title">选择模型</string>
     <string name="workspace_placeholder">工作区面板将在下一版本提供</string>
@@ -90,4 +97,9 @@
     <string name="workspace_create">创建工作区</string>
     <string name="workspace_none_hint">先选择或创建一个工作区</string>
     <string name="readonly_banner">核心未就绪 · 正在查看本地缓存（只读）</string>
+    <string name="reasoning_running">思考中</string>
+    <string name="reasoning_done">已思考</string>
+    <string name="pick_other_directory">选择其他目录…</string>
+    <string name="dev_signature_warning">dev 预览版使用公开的调试签名，不具备防伪造能力；更新清单只从 GitHub 官方直连获取，安装前会核对签名是否与本应用一致。需要安全保证请改用正式签名的 release 版。</string>
+    <string name="crash_log_truncated">（日志过长，以下为尾部摘要，全文见崩溃日志文件）</string>
 </resources>

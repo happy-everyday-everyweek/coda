@@ -19,14 +19,14 @@ import kotlin.math.roundToInt
 //
 
 // 部件：字符网格，左上角在基框坐标 [x, y]，可负。
-class PetPart(
+data class PetPart(
     val x: Int,
     val y: Int,
     val rows: List<String>,
 )
 
 /** 动画的一帧。effect 在这一帧开始时触发一次。 */
-class PetFrame(
+data class PetFrame(
     val pose: String,
     val ticks: Int,
     val dx: Int = 0,
@@ -35,7 +35,7 @@ class PetFrame(
 )
 
 /** 数字或 [min, max] 区间（min < max 时均匀随机）。 */
-class Span(
+data class Span(
     val min: Double,
     val max: Double,
 ) {
@@ -56,7 +56,7 @@ class Span(
 }
 
 /** 一类粒子：count 个实例，位置与速度可在区间内随机。 */
-class ParticleSpec(
+data class ParticleSpec(
     val count: Int,
     val glyph: String,
     val colors: List<String>,
@@ -72,13 +72,13 @@ class ParticleSpec(
 )
 
 /** 特效：每次触发时全部 particles，或按次数轮换 cycle 里的某一组。 */
-class EffectSpec(
+data class EffectSpec(
     val particles: List<ParticleSpec>,
     val cycle: List<List<ParticleSpec>>,
 )
 
 /** 头顶挂件：转圈（frames+periodMs）或静止字形（glyph），可带上下浮动与闪烁。 */
-class AccessorySpec(
+data class AccessorySpec(
     val glyph: String?,
     val frames: List<String>?,
     val color: String,
@@ -91,20 +91,20 @@ class AccessorySpec(
 )
 
 /** 有抽签权重的片段。 */
-class WeightedClip(
+data class WeightedClip(
     val clip: String,
     val weight: Int,
 )
 
 /** 随机小动作：每 every 个 tick 抽一次，权重 pick。 */
-class FidgetSpec(
+data class FidgetSpec(
     val everyMin: Int,
     val everyMax: Int,
     val pick: List<WeightedClip>,
 )
 
 /** 睡着：空闲 after 个 tick 后睡着，doze 过渡，loop 循环，wake 醒来。 */
-class SleepSpec(
+data class SleepSpec(
     val after: Int,
     val doze: String,
     val loop: String,
@@ -113,13 +113,13 @@ class SleepSpec(
 )
 
 /** 等太久不耐烦：after 个 tick 后换成 loop。 */
-class ImpatientSpec(
+data class ImpatientSpec(
     val after: Int,
     val loop: String,
 )
 
 /** 头顶常驻标记（等确认时的 !）。x 是基框列，hopEvery 是跳动周期。 */
-class BadgeSpec(
+data class BadgeSpec(
     val glyph: String,
     val color: String,
     val x: Int,
@@ -128,7 +128,7 @@ class BadgeSpec(
 )
 
 /** running 状态的工作变体：一个变体有自己的循环、进出场片段与道具。 */
-class VariantSpec(
+data class VariantSpec(
     val loop: String,
     val enter: String?,
     val exit: String?,
@@ -136,7 +136,7 @@ class VariantSpec(
 )
 
 /** 某个状态自己的目光姿态（做完了开花时眼睛仍跟着看）。 */
-class GazePoses(
+data class GazePoses(
     val left: String,
     val right: String,
     val up: String,
@@ -149,7 +149,7 @@ class GazePoses(
  *
  * still 在这里是必填的姿态名（不是片段），"减少动态效果"时直接停在它上面。
  */
-class PetStateSpec(
+data class PetStateSpec(
     val enter: String?,
     val loop: String?,
     val tintDim: Boolean,
@@ -167,7 +167,7 @@ class PetStateSpec(
 )
 
 /** 交互用到的片段与姿态名。 */
-class PetInteractions(
+data class PetInteractions(
     val notice: String,
     val pet: String,
     val petEnd: String,
@@ -205,7 +205,7 @@ class PetInteractions(
 }
 
 /** 道具（抛接的球）。 */
-class PropSpec(
+data class PropSpec(
     val glyph: String,
     val colors: List<String>,
 )
@@ -225,7 +225,7 @@ enum class PetMood(
 }
 
 /** 一份完整的皮肤。 */
-class PetSkin(
+data class PetSkin(
     val schema: Int,
     val id: String,
     val title: String,
@@ -242,10 +242,82 @@ class PetSkin(
     val states: Map<String, PetStateSpec>,
     val interactions: PetInteractions,
     val props: Map<String, PropSpec>,
+    /** manifest 里显式声明的 interactions clip 引用（path -> name），默认名不参与校验。 */
+    val declaredInteractionClips: Map<String, String> = emptyMap(),
+    /** manifest 里显式声明的 interactions pose 引用（path -> name）。 */
+    val declaredInteractionPoses: Map<String, String> = emptyMap(),
+    /** manifest 里显式声明的 sleep 字段引用（path -> name）；默认名不参与校验（OCR #820）。 */
+    val declaredSleepClips: Map<String, String> = emptyMap(),
+    /** manifest 里显式声明的 sleep pose 引用（path -> name）。 */
+    val declaredSleepPoses: Map<String, String> = emptyMap(),
+    /** manifest 里显式声明的 state.still pose 引用（path -> name）。 */
+    val declaredStatePoses: Map<String, String> = emptyMap(),
 ) {
-    fun clip(name: String?): List<PetFrame> = if (name == null) emptyList() else clips[name] ?: emptyList()
+    /** 缺失 part 的告警只打一次：渲染期每帧都会走 gridOf，逐帧刷日志没有意义。 */
+    private val skippedPartWarned = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    fun clip(name: String?): List<PetFrame> = if (name == null) emptyList() else clips[name] ?: emptyList()
     fun state(mood: PetMood): PetStateSpec = states[mood.key] ?: states.values.firstOrNull() ?: DEFAULT_STATE
+
+    /**
+     * 加载期的引用完整性校验。
+     *
+     * clip()/glyph()/gridOf() 的兜底保留为防御，但不能是唯一的错误处理：
+     * 引用错误的皮肤以前能「解析成功」，渲染出来却是空白宠物且无任何诊断。
+     * 这里让缺失在 load time 带着路径信息暴露。
+     */
+    internal fun validateReferences() {
+        val problems = ArrayList<String>()
+        fun needPose(path: String, name: String?) {
+            if (!name.isNullOrEmpty() && name !in poses) problems.add("$path -> pose '$name'")
+        }
+        fun needClip(path: String, name: String?) {
+            if (!name.isNullOrEmpty() && name !in clips) problems.add("$path -> clip '$name'")
+        }
+        clips.forEach { (cname, frames) ->
+            frames.forEachIndexed { i, fr -> needPose("clips.$cname[$i]", fr.pose) }
+        }
+        states.forEach { (sname, st) ->
+            needClip("states.$sname.enter", st.enter)
+            needClip("states.$sname.loop", st.loop)
+            needClip("states.$sname.seen", st.seen)
+            // still/sleep 的默认名是解析器兜底，不是作者声明（OCR #820）：
+            // 只校验显式声明的引用，与 interactions 同一套口径，
+            // 否则只写 {"sleep":{"after":100}} 的旧皮肤会被加载期误杀。
+            st.variants.forEach { (vname, v) ->
+                needClip("states.$sname.variants.$vname.loop", v.loop)
+                needClip("states.$sname.variants.$vname.enter", v.enter)
+                needClip("states.$sname.variants.$vname.exit", v.exit)
+            }
+            st.impatient?.let { needClip("states.$sname.impatient.loop", it.loop) }
+            st.fidget?.pick?.forEachIndexed { i, w -> needClip("states.$sname.fidget.pick[$i]", w.clip) }
+        }
+        // interactions 只校验显式声明的引用：解析器给未声明字段填了通用默认名
+        // （emerge/goodbye/pop_up/burrow 等），部分内置皮肤本就没有这些片段，
+        // 运行期由 clip() 的空列表兜底。把默认名也当硬引用会误杀合法皮肤。
+        declaredInteractionClips.forEach { (path, name) -> needClip(path, name) }
+        declaredInteractionPoses.forEach { (path, name) -> needPose(path, name) }
+        declaredSleepClips.forEach { (path, name) -> needClip(path, name) }
+        declaredSleepPoses.forEach { (path, name) -> needPose(path, name) }
+        declaredStatePoses.forEach { (path, name) -> needPose(path, name) }
+        // 每个 pose 至少要能落到一个存在的 part（OCR low #829）：只列未知部件名的
+        // pose 能通过上面的引用校验，gridOf() 却会把所有 part 都跳过并返回 null，
+        // 结果同样是「空白宠物且没有诊断」。
+        //
+        // 这里只记日志、不进 problems：最小化构造的皮肤（例如只测粒子区间的用例）
+        // 本来就没有 parts，把它当硬错误会误判掉一堆合法文件。
+        poses.forEach { (pname, names) ->
+            if (names.none { it in parts }) AppLog.w("PetSkin", "poses.$pname 没有可用的 part，渲染会是空白")
+        }
+        if (problems.isNotEmpty()) {
+            throw IllegalArgumentException("皮肤 '$id' 引用缺失：${problems.joinToString("; ")}")
+        }
+        // error 状态缺失只警告不拒绝：state() 会回退到第一个状态，
+        // 但配置缺口必须可见，不能静默把 error 显示成 idle。
+        if ("error" !in states) {
+            AppLog.w("PetSkin", "皮肤 '$id' 缺少 error 状态，出错时将回退显示其他状态")
+        }
+    }
 
     fun glyph(name: String?): List<String> = if (name == null) emptyList() else glyphs[name] ?: emptyList()
 
@@ -260,8 +332,20 @@ class PetSkin(
         val names = poses[pose] ?: return null
         val pixels = HashMap<Int, HashMap<Int, Char>>()
         for (name in names) {
-            val part = parts[name] ?: continue
+            val part = parts[name]
+            if (part == null) {
+                // 静默跳过会让「pose 引用了不存在的 part」表现成空白宠物，
+                // 与 validateReferences 的加载期诊断口径不一致（OCR low #829）。
+                if (skippedPartWarned.compareAndSet(false, true)) {
+                    AppLog.w("PetSkin", "pose '$pose' 引用了不存在的 part '$name'，已跳过")
+                }
+                continue
+            }
+            // 坐标来自 manifest：损坏或被改过时可能是 Int.MIN_VALUE，
+            // 直接参与包围盒计算会溢出成负宽度，进而按负长度分配缓冲区。
+            if (!isPlausiblePartOrigin(part.x, part.y)) continue
             part.rows.forEachIndexed { r, line ->
+                if (!isPlausiblePartLine(line)) return@forEachIndexed
                 line.forEachIndexed { c, ch ->
                     if (ch != '.') {
                         val y = part.y + r
@@ -294,9 +378,10 @@ class PetSkin(
         if (!dim) return v
         val s = dimStrength.coerceIn(0.0, 1.0)
         val grey = 0.5 * s
-
         fun mix(c: Int): Int = (c * (1 - grey) + 127.5 * grey).roundToInt().coerceIn(0, 255)
-        val a = (255 * (1 - 0.15 * s)).roundToInt().coerceIn(0, 255)
+        // 以调色板自身的 alpha 为基数，而不是固定 255：#80FFFFFF 这类有意半透明的
+        // 颜色在 dim 后应保持半透明，否则会把宠物背后的内容遮住。
+        val a = (Color.alpha(v) * (1 - 0.15 * s)).roundToInt().coerceIn(0, 255)
         return Color.argb(a, mix(Color.red(v)), mix(Color.green(v)), mix(Color.blue(v)))
     }
 
@@ -328,11 +413,21 @@ class PetSkin(
 
         private fun JSONObject?.span(key: String): Span? {
             val raw = this?.opt(key) ?: return null
+            // optDouble 对缺失/非数值元素返回 NaN，minOf/maxOf 会把 NaN 传播进区间，
+            // 粒子最终在 NaN 坐标渲染。先做 isFinite 校验：单值缺失退化为定值，
+            // 全部非法返回 null 让调用方落到文档默认值。
             if (raw is JSONArray) {
-                return Span.of(raw.optDouble(0), raw.optDouble(1))
+                val a = raw.optDouble(0)
+                val b = raw.optDouble(1)
+                return when {
+                    a.isFinite() && b.isFinite() -> Span.of(a, b)
+                    a.isFinite() -> Span.of(a)
+                    b.isFinite() -> Span.of(b)
+                    else -> null
+                }
             }
             val d = (raw as? Number)?.toDouble() ?: return null
-            return Span.of(d)
+            return if (d.isFinite()) Span.of(d) else null
         }
 
         /** 读一份 manifest。字段缺失时退回原项目验证器允许的安全默认值。 */
@@ -429,6 +524,10 @@ class PetSkin(
                 }
             }
             val states = LinkedHashMap<String, PetStateSpec>()
+            // 只登记作者显式声明的 still/sleep 引用（OCR #820）：默认名不参与校验。
+            val declaredSleepClips = LinkedHashMap<String, String>()
+            val declaredSleepPoses = LinkedHashMap<String, String>()
+            val declaredStatePoses = LinkedHashMap<String, String>()
             root.optJSONObject("states")?.let { o ->
                 o.keys().forEach { k ->
                     val item = o.optJSONObject(k) ?: return@forEach
@@ -454,12 +553,25 @@ class PetSkin(
                             val p = pickArr?.optJSONArray(i) ?: continue
                             picks.add(WeightedClip(p.optString(0), p.optInt(1, 1).coerceAtLeast(1)))
                         }
-                        val lo = every?.optInt(0) ?: 60
-                        val hi = every?.optInt(1, lo) ?: lo
+                        // 周期必须至少为 1：0 会被消费方拿去做取模（tick % every）直接除零，
+                        // 负数则每个 tick 都触发。下限与 periodMs 等字段保持一致。
+                        val lo = (every?.optInt(0) ?: 60).coerceAtLeast(1)
+                        val hi = (every?.optInt(1, lo) ?: lo).coerceAtLeast(1)
                         fidget = FidgetSpec(minOf(lo, hi), maxOf(lo, hi), picks)
                     }
                     var sleep: SleepSpec? = null
+                    item.optString("still").takeIf { it.isNotEmpty() }?.let {
+                        declaredStatePoses["states.$k.still"] = it
+                    }
                     item.optJSONObject("sleep")?.let { s ->
+                        listOf("doze", "loop", "wake").forEach { f ->
+                            s.optString(f).takeIf { it.isNotEmpty() }?.let {
+                                declaredSleepClips["states.$k.sleep.$f"] = it
+                            }
+                        }
+                        s.optString("still").takeIf { it.isNotEmpty() }?.let {
+                            declaredSleepPoses["states.$k.sleep.still"] = it
+                        }
                         sleep =
                             SleepSpec(
                                 after = s.optInt("after", 2000).coerceAtLeast(1),
@@ -484,8 +596,8 @@ class PetSkin(
                                 glyph = b.optString("glyph", "bang"),
                                 color = b.optString("color", "#FF9F0A"),
                                 x = b.optInt("x", 16),
-                                hopEvery = b.optInt("hopEvery", 20),
-                                impatientHopEvery = b.optInt("impatientHopEvery", 8),
+                                hopEvery = b.optInt("hopEvery", 20).coerceAtLeast(1),
+                                impatientHopEvery = b.optInt("impatientHopEvery", 8).coerceAtLeast(1),
                             )
                     }
                     var gaze: GazePoses? = null
@@ -519,6 +631,27 @@ class PetSkin(
                 }
             }
             val ix = root.optJSONObject("interactions")
+            // 只把显式声明的引用交给校验：未声明字段的默认名是解析器的兜底，
+            // 不是皮肤作者的声明，缺了不该在加载期报错。
+            val declaredClips = LinkedHashMap<String, String>()
+            val declaredPoses = LinkedHashMap<String, String>()
+            listOf(
+                "notice", "pet", "petEnd", "press", "boopEnd", "held",
+                "drop", "blink", "join", "leave", "appear", "vanish",
+            ).forEach { k ->
+                ix?.optString(k)?.takeIf { it.isNotEmpty() }?.let { declaredClips["interactions.$k"] = it }
+            }
+            listOf(
+                "heldStill", "hop", "land", "blinkPose",
+                "lookLeft", "lookRight", "lookUp", "lookDown", "lookCenter",
+            ).forEach { k ->
+                ix?.optString(k)?.takeIf { it.isNotEmpty() }?.let { declaredPoses["interactions.$k"] = it }
+            }
+            listOf("walkLeft", "walkRight").forEach { k ->
+                ix?.optJSONArray(k)?.strList()?.forEachIndexed { i, p ->
+                    if (p.isNotEmpty()) declaredPoses["interactions.$k[$i]"] = p
+                }
+            }
             val interactions =
                 PetInteractions(
                     notice = ix?.optString("notice", "notice") ?: "notice",
@@ -548,13 +681,30 @@ class PetSkin(
                 )
             val grid = root.optJSONArray("grid")
             if (poses.isEmpty()) throw IllegalArgumentException("poses 为空")
-            return PetSkin(
-                schema = root.optInt("schema", 2),
+            // schema 与网格在加载期校验：不受支持的版本/非法网格以前被静默接受，
+            // 问题拖到渲染期才以空白宠物或除零的形式暴露。
+            val schema = root.optInt("schema", 2)
+            if (schema !in 2..3) {
+                throw IllegalArgumentException("不受支持的皮肤 schema：$schema（支持 2~3）")
+            }
+            val cols = grid?.optInt(0) ?: 18
+            val rows = grid?.optInt(1) ?: 10
+            if (cols < 1 || rows < 1) {
+                throw IllegalArgumentException("grid 尺寸非法：${cols}x$rows（各维必须 >= 1）")
+            }
+            // 上限同样要卡（OCR low #829）：只判下限时，被改坏的 manifest 写
+            // rows = Int.MAX_VALUE 能通过校验，之后在 onMeasure 里 cell * (rows + 4)
+            // 直接溢出；cols 过大则把 unit() 压到接近 0，宠物渲染成一片空白。
+            if (cols > MAX_GRID || rows > MAX_GRID) {
+                throw IllegalArgumentException("grid 尺寸过大：${cols}x$rows（各维上限 $MAX_GRID）")
+            }
+            val skin = PetSkin(
+                schema = schema,
                 id = root.optString("name", "skin"),
                 title = root.optString("title", root.optString("name", "skin")),
                 tickMs = root.optInt("tickMs", 60).coerceIn(16, 1000),
-                cols = grid?.optInt(0) ?: 18,
-                rows = grid?.optInt(1) ?: 10,
+                cols = cols,
+                rows = rows,
                 palette = palette,
                 parts = parts,
                 poses = poses,
@@ -565,7 +715,14 @@ class PetSkin(
                 states = states,
                 interactions = interactions,
                 props = props,
+                declaredInteractionClips = declaredClips,
+                declaredInteractionPoses = declaredPoses,
+                declaredSleepClips = declaredSleepClips,
+                declaredSleepPoses = declaredSleepPoses,
+                declaredStatePoses = declaredStatePoses,
             )
+            skin.validateReferences()
+            return skin
         }
 
         private fun parseParticles(arr: JSONArray?): List<ParticleSpec> {
@@ -597,8 +754,28 @@ class PetSkin(
     }
 }
 
+/** 部件允许画到基框外的最大格数。手绘皮肤会用到负坐标（抬手、垂腿），但不会到几十格。 */
+internal const val PET_PART_MAX_ORIGIN = 64
+
+/** 一行像素的最大长度。基框 18×10 用不到这么宽，超了说明 manifest 被改过或损坏。 */
+internal const val PET_PART_MAX_LINE = 256
+
+/** 部件原点是可信的：坐标有界，包围盒就不会溢出成负宽度。 */
+/** 网格单维上限：远大于任何真实皮肤，又不会让 onMeasure 的乘法溢出或把 unit() 压成 0。 */
+private const val MAX_GRID = 512
+
+internal fun isPlausiblePartOrigin(
+    x: Int,
+    y: Int,
+): Boolean =
+    x >= -PET_PART_MAX_ORIGIN && x <= PET_PART_MAX_ORIGIN &&
+        y >= -PET_PART_MAX_ORIGIN && y <= PET_PART_MAX_ORIGIN
+
+/** 部件的行长度可信：避免为一行超长字符分配巨量内存。 */
+internal fun isPlausiblePartLine(line: String): Boolean = line.length <= PET_PART_MAX_LINE
+
 /** 一次栅格化后的姿态：包围盒 + 逐行字符。 */
-class PixelGrid(
+data class PixelGrid(
     val minX: Int,
     val minY: Int,
     val width: Int,

@@ -18,6 +18,34 @@ import org.json.JSONObject
  * 其余家只能列出凭据文件。所以能力要按插件探测，界面据此决定显示哪些按钮。
  */
 object OAuthAccounts {
+    /**
+     * 能力探测缓存：按 provider 缓存，避免每次刷新都串行发 7 次探测请求。
+     *
+     * 只缓存**完整且至少有一项能力**的正结果（#748）：404（插件还没装/没加载）
+     * 与超时短路得到的全 false 是负结果/部分结果，缓存它们会把「暂不支持」
+     * 钉死到重启。负结果每次都重探，插件装好后下一次刷新就能拿到真值。
+     * 正结果带 TTL：插件更新/网关重启后能力可能变化，10 分钟后重探。
+     */
+    private val capabilityCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Capabilities>>()
+    private const val CAPABILITY_TTL_MS = 10 * 60_000L
+
+    /** 插件安装/更新、网关重启时调用：全部能力缓存立即失效（#748）。 */
+    fun invalidateCapabilities() {
+        capabilityCache.clear()
+    }
+
+    /**
+     * 只有完整探测出的正结果才值得缓存。
+     *
+     * 按 routes 判而不是逐个布尔旗标（OCR r8 medium）：探测确认到的每条路由
+     * 都会映射到某个能力，只实现 /enable+/disable 或 /checkin/config 的插件
+     * 同样是完整正结果；枚举旗标会随 Capabilities 增长漏字段。
+     */
+    internal fun cacheable(
+        reachable: Boolean,
+        caps: Capabilities,
+    ): Boolean = reachable && caps.routes.isNotEmpty()
+
     /** 一个已登录账号。字段取自插件 dashboard，缺失的一律给默认值。 */
     data class Account(
         /** 宿主侧账号索引，所有账号操作都用它。 */
@@ -184,15 +212,37 @@ object OAuthAccounts {
         ctx: Context,
         provider: OAuthProviders.Provider,
     ): Capabilities {
+        val cacheKey = "${provider.id}:${provider.pluginId}"
+        capabilityCache[cacheKey]?.let { entry ->
+            if (System.currentTimeMillis() - entry.first < CAPABILITY_TTL_MS) return entry.second
+            // 双参 remove（OCR r8 low）：只删自己观察到的过期条目，
+            // 别的线程刚插入的新鲜结果不能被顺手清掉。
+            capabilityCache.remove(cacheKey, entry)
+        }
         val html = ProxyHost.resourceText(ctx, "/v0/resource/plugins/${provider.pluginId}/panel")
         val panelRoutes = if (html == null) emptySet() else parseRoutes(html)
 
-        // 面板没提到、但可能存在的路由，用 GET 探测真值。GET 不会有副作用。
-        fun exists(path: String): Boolean =
-            panelRoutes.contains(path) ||
-                ProxyHost.managementStatus(ctx, base(provider) + path, "GET", null)?.let { it != 404 } == true
+        // 主机不可达（null）之后继续探测没有意义：直接短路，避免 7 次超时串联。
+        var reachable = true
 
-        if (panelRoutes.isEmpty() && !exists("/accounts")) {
+        // 面板没提到、但可能存在的路由，用 GET 探测真值。GET 不会有副作用。
+        fun exists(path: String): Boolean {
+            if (!reachable) return false
+            if (panelRoutes.contains(path)) return true
+            val code = ProxyHost.managementStatus(ctx, base(provider) + path, "GET", null)
+            if (code == null) {
+                reachable = false
+                return false
+            }
+            // 只有 2xx 与“路由存在但拒绝方法/参数”的状态码算存在；401/403/429/5xx 是未知，不是能力。
+            return code in 200..299 || code == 400 || code == 405 || code == 422
+        }
+
+        // /accounts 只探测一次（OCR low #829）：下面还要用它决定是否把路由加进集合，
+        // 再调一次 exists 会多打一次 GET。
+        val accountsProbed = panelRoutes.contains("/accounts") || exists("/accounts")
+        if (panelRoutes.isEmpty() && !accountsProbed) {
+            // 全 false 负结果永不缓存（#748）：直接返回，不挂缓存钩子。
             return Capabilities(
                 panel = false,
                 checkin = false,
@@ -204,15 +254,33 @@ object OAuthAccounts {
 
         val routes = mutableSetOf<String>()
         routes += panelRoutes
+        // 短路分支里若已用 GET 确认过 /accounts，也要计入路由集：
+        // panel 现在由 routes 推导，漏掉它会让「面板不提到 accounts 但接口存在」的平台被判成无面板。
+        if (accountsProbed) routes += "/accounts"
         // 面板外的关键路由逐个确认，确认到才加入能力集。
-        for (path in listOf("/keepalive", "/enable", "/disable", "/claim", "/claim-pro", "/clear-cooldown", "/unfreeze")) {
+        for (path in listOf("/keepalive", "/enable", "/disable", "/claim", "/claim-pro", "/clear-cooldown", "/unfreeze", "/delete")) {
             if (exists(path)) routes += path
         }
 
-        return Capabilities(
-            panel = true,
+        return capabilitiesFrom(routes).also {
+            if (cacheable(reachable, it)) capabilityCache[cacheKey] = System.currentTimeMillis() to it
+        }
+    }
+
+    /**
+     * 由确认到的路由推导能力集。
+     *
+     * 与探测过程分开，是为了能在 JVM 上直接断言口径：哪些路由算面板、
+     * 哪些算活动领取、启停为什么必须成对，都不必起网关就能验证。
+     */
+    fun capabilitiesFrom(routes: Set<String>): Capabilities =
+        Capabilities(
+            // 只有确认存在 /accounts 才算有账号面板：硬编码 true 会让只实现 /models 的插件
+            // 也显示账号管理入口，而 list() 会静默回退到宿主凭据列表（#305）。
+            panel = routes.contains("/accounts"),
             checkin = routes.contains("/checkin"),
-            growth = routes.contains("/growth") || routes.contains("/claim"),
+            // claim-pro 也是一种活动领取，漏了它 Qoder 就没有入口（#306）。
+            growth = routes.contains("/growth") || routes.contains("/claim") || routes.contains("/claim-pro"),
             refresh = routes.contains("/refresh"),
             keepalive = routes.contains("/keepalive"),
             claimPro = routes.contains("/claim-pro"),
@@ -225,11 +293,11 @@ object OAuthAccounts {
                 buildSet {
                     if (routes.contains("/growth")) add("growth")
                     if (routes.contains("/claim")) add("claim")
+                    if (routes.contains("/claim-pro")) add("claim-pro")
                 },
             unfreeze = routes.contains("/unfreeze"),
             routes = routes,
         )
-    }
 
     /**
      * 列出该平台上已登录的账号。
@@ -247,7 +315,11 @@ object OAuthAccounts {
             if (array != null) {
                 val out = mutableListOf<Account>()
                 for (i in 0 until array.length()) {
-                    array.optJSONObject(i)?.let { out += parseAccount(it) }
+                    array.optJSONObject(i)?.let { item ->
+                        // 空 auth_index 的行不能进列表（OCR #820）：签到会拿它直接调
+                        // checkin，插件把空索引理解为「整个平台」，一键扇出全部账号。
+                        if (item.optString("auth_index").isNotBlank()) out += parseAccount(item)
+                    }
                 }
                 return out
             }
@@ -273,12 +345,21 @@ object OAuthAccounts {
             val item = array.optJSONObject(i) ?: continue
             val type = item.optString("provider").ifEmpty { item.optString("type") }
             val name = item.optString("name")
-            // provider 字段匹配不上时，再看文件名是否以插件名开头（workbuddy-<uid>.json）。
-            val matches = type in wanted || wanted.any { w -> w.isNotEmpty() && name.startsWith(w) }
+            // provider 字段匹配不上时，再看文件名是否以插件名加分隔符开头（workbuddy-<uid>.json）。
+            // 只比较纯前缀会让 workbuddy 命中 workbuddy-ai-<uid>.json，造成跨平台串台。
+            val matches =
+                type in wanted ||
+                    wanted.any { w ->
+                        w.isNotEmpty() &&
+                            (name == w || name.startsWith("$w-") || name.startsWith("$w."))
+                    }
             if (!matches) continue
+            val authIndex = item.optString("auth_index")
+            // 空 authIndex 的账号无法定位：所有操作都会被插件理解为“整个平台”。
+            if (authIndex.isBlank()) continue
             out +=
                 Account(
-                    authIndex = item.optString("auth_index"),
+                    authIndex = authIndex,
                     authId = item.optString("id"),
                     name = name,
                     nickname = item.optString("label").ifEmpty { name },
@@ -337,7 +418,7 @@ object OAuthAccounts {
             coolUntil = o.optLong("cool_until"),
             success = o.optLong("success"),
             failed = o.optLong("failed"),
-            error = o.optString("error"),
+            error = if (o.isNull("error")) "" else o.optString("error"),
         )
     }
 
@@ -375,14 +456,14 @@ object OAuthAccounts {
 
     private fun readCheckinOutcome(res: JSONObject): Outcome {
         val payload = res.optJSONObject("data") ?: res
-        payload.optString("error").takeIf { it.isNotEmpty() }?.let { return Outcome(false, describeError(it)) }
+        if (!payload.isNull("error")) payload.optString("error").takeIf { it.isNotEmpty() }?.let { return Outcome(false, describeError(it)) }
         val results = payload.optJSONArray("results") ?: return Outcome(true, "已签到")
         if (results.length() == 0) return Outcome(true, "没有可签到的账号")
 
         // 单账号时把插件原话带出来，用户最关心"到底签上没有"。
         if (results.length() == 1) {
             val item = results.optJSONObject(0) ?: return Outcome(true, "已签到")
-            item.optString("error").takeIf { it.isNotEmpty() }?.let { return Outcome(false, describeError(it)) }
+            if (!item.isNull("error")) item.optString("error").takeIf { it.isNotEmpty() }?.let { return Outcome(false, describeError(it)) }
             val reason = item.optString("reason")
             val message = item.optString("message")
             return when (reason) {
@@ -391,9 +472,9 @@ object OAuthAccounts {
                     Outcome(true, "今天已经签过了")
                 }
 
-                // 国际版账号走加油包，没有签到这回事。
+                // 国际版账号走加油包，属于「不适用」而不是失败，与批量 summary 的 skipped_global 保持一致（#307）。
                 "global" -> {
-                    Outcome(false, message.ifEmpty { "国际版账号不支持签到" })
+                    Outcome(true, message.ifEmpty { "国际版账号不支持签到" })
                 }
 
                 else -> {
@@ -424,18 +505,27 @@ object OAuthAccounts {
 
         // 没有 summary 就自己数一遍。
         var ok = 0
+        var skipped = 0
         var failed = 0
         for (i in 0 until results.length()) {
             val item = results.optJSONObject(i) ?: continue
-            if (item.optString("error").isNotEmpty()) {
+            val reason = item.optString("reason")
+            if (!item.isNull("error") && item.optString("error").isNotEmpty()) {
                 failed++
             } else if (item.optBoolean("success")) {
                 ok++
+            } else if (reason == "already" || reason == "global") {
+                // 与 summary 口径一致：已签到与国际版不支持都不是失败。
+                skipped++
             } else {
                 failed++
             }
         }
-        return Outcome(failed == 0, "$ok 个成功，$failed 个失败")
+        val parts = mutableListOf<String>()
+        if (ok > 0) parts += "$ok 个成功"
+        if (skipped > 0) parts += "$skipped 个无需操作"
+        if (failed > 0) parts += "$failed 个失败"
+        return Outcome(failed == 0, if (parts.isEmpty()) "没有可签到的账号" else parts.joinToString("，"))
     }
 
     /** 把插件返回的英文错误压成一句能看懂的话，认不出就原样带出。 */

@@ -377,27 +377,78 @@ object AutomationSchedule {
     ): JSONObject {
         val parts = cronExpr.trim().split(ws)
 
-        fun single(idx: Int): Int? {
+        // 展开 cron 字段：支持通配、单值、逗号、区间（1-5）与步长（0/2、1-15/3）。
+        // 旧实现只接受纯整数，1-5 会被静默丢掉并回退成单日，用户设置的规则形同被改写。
+        fun expand(
+            idx: Int,
+            min: Int,
+            max: Int,
+        ): List<Int>? {
             if (idx >= parts.size) return null
-            val s = parts[idx]
+            val s = parts[idx].trim()
             if (s == "*" || s == "?") return null
-            return s.toIntOrNull()
+            val out = sortedSetOf<Int>()
+            for (token in s.split(',')) {
+                val body = token.trim()
+                if (body.isEmpty()) throw AutomationException("无效的 cron 字段: $s")
+                val step =
+                    body.substringAfter('/', "1").toIntOrNull()
+                        ?: throw AutomationException("无效的 cron 步长: $body")
+                if (step < 1) throw AutomationException("无效的 cron 步长: $body")
+                val range = body.substringBefore('/')
+                val (lo, hi) =
+                    when {
+                        range == "*" -> {
+                            min to max
+                        }
+
+                        '-' in range -> {
+                            val pair = range.split('-', limit = 2)
+                            val a = pair[0].toIntOrNull() ?: throw AutomationException("无效的 cron 区间: $body")
+                            val b = pair[1].toIntOrNull() ?: throw AutomationException("无效的 cron 区间: $body")
+                            a to b
+                        }
+
+                        else -> {
+                            val v = range.toIntOrNull() ?: throw AutomationException("无效的 cron 字段: $body")
+                            // 带步长的裸值是 v..max（OCR #819）：与 parseCron 同口径，
+                            // 否则 5/2 校验成 {5,7,...} 而规则里只剩 {5}。
+                            if ('/' in body) v to max else v to v
+                        }
+                    }
+                if (lo < min || hi > max || lo > hi) throw AutomationException("cron 字段超出范围: $body")
+                var v = lo
+                while (v <= hi) {
+                    out += v
+                    v += step
+                }
+            }
+            if (out.isEmpty()) throw AutomationException("无效的 cron 字段: $s")
+            return out.toList()
         }
 
-        fun list(idx: Int): List<Int>? {
-            if (idx >= parts.size) return null
-            val s = parts[idx]
-            if (s == "*" || s == "?") return null
-            val v = s.split(',').mapNotNull { it.toIntOrNull() }
-            return v.ifEmpty { null }
+        // 分钟/小时只接受单值或通配（#757）：interval 规则一个周期只有一个
+        // 分钟/小时槽位，多值/步长（0,30、*/15、9-17）表达不了。旧实现
+        // takeIf{size==1} 把它们静默丢掉回退 anchor，用户规则被悄悄改写。
+        // 现在显式拒绝，让用户改用 cron 规则（computeCronNext 支持多值）。
+        fun single(idx: Int): Int? {
+            val values = expand(idx, 0, 59) ?: return null
+            if (values.size != 1) {
+                throw AutomationException(
+                    "每 N 单位的规则里分钟/小时只能是单值或 *；多值与步长请用 cron 表达式",
+                )
+            }
+            return values.first()
         }
         val zone = ZoneId.systemDefault()
         val anchor = Instant.ofEpochMilli(anchorAt).atZone(zone)
         val minute = single(0) ?: anchor.minute
         val hour = single(1) ?: anchor.hour
-        val monthDays = list(2) ?: listOf(anchor.dayOfMonth)
-        val months = list(3) ?: listOf(anchor.monthValue)
-        val weekdays = list(4) ?: listOf(1)
+        val monthDays = expand(2, 1, 31) ?: listOf(anchor.dayOfMonth)
+        val months = expand(3, 1, 12) ?: listOf(anchor.monthValue)
+        // 周日 0/7 双写法归一到 0（OCR #819）：内核校验 weekdays 只收 0-6，
+        // 7 会让整条规则被拒；去重防 0-7 展开出双份周日。
+        val weekdays = (expand(4, 0, 7)?.map { if (it == 7) 0 else it }?.distinct()?.sorted()) ?: listOf(1)
         val o = JSONObject().put("interval", interval).put("anchorAt", anchorAt)
         when (unit) {
             "minute" -> {
@@ -456,6 +507,14 @@ class AutomationStore(
     @Volatile
     private var db: SQLiteDatabase? = null
 
+    /** 认领超时：超过这个时间仍是 running=1，视为孤儿认领，可被回收。 */
+    // 认领超时（OCR #819）：session/create+send 回调在核忙时可远超 10 分钟，
+    // 固定 10 分钟会把合法在途任务回收再派发一遍。放宽到 30 分钟，并且
+    // 回收时只清真死行（见 resetStaleRunning 的 dispatch_status 条件）。
+    private val claimTimeoutMs = 30 * 60_000L
+
+    private val tag = "AutomationStore"
+
     private val schemaStatements =
         listOf(
             "CREATE TABLE IF NOT EXISTS automations (" +
@@ -491,17 +550,48 @@ class AutomationStore(
                     )
                 try {
                     d.execSQL("PRAGMA busy_timeout=5000")
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    AppLog.w(tag, "设置 busy_timeout 失败：${e.message}")
                 }
                 for (stmt in schemaStatements) {
                     try {
                         d.execSQL(stmt)
-                    } catch (_: Throwable) {
+                    } catch (e: Throwable) {
+                        // 建表失败不能返回一个半初始化句柄：关掉连接并抛出，调用方会拿到 null。
+                        AppLog.e(tag, "初始化表结构失败：$stmt", e)
+                        runCatching { d.close() }
+                        throw IllegalStateException("初始化 automations 表失败", e)
                     }
                 }
+                // 一次性回填（#758，OCR r7 修正）：只修旧版 fail() 留下的
+                // 死行——failed_to_dispatch 且 enabled=1/active/无重试时刻。
+                // claimed（内核在途）与 retry（退避中）都是内核管理的活状态，
+                // 一律不碰：重置它们会绕过重试上限并让热失败任务紧循环。
+                // 门控用私有标记表（OCR r9 medium）：user_version 是整库头字段，
+                // 这个 sqlite 与内核共用，app 私有回填占住 1 会让内核未来的
+                // 合法迁移被 ver<1 闸门跳过，内核先升位也会永久跳过本回填。
+                runCatching {
+                    d.execSQL("CREATE TABLE IF NOT EXISTS _app_migrations (name TEXT PRIMARY KEY, applied_at INTEGER)")
+                    val done =
+                        d
+                            .rawQuery("SELECT 1 FROM _app_migrations WHERE name = 'dispatch_backfill_v1'", null)
+                            .use { c -> c.count > 0 }
+                    if (!done) {
+                        d.execSQL(
+                            "UPDATE automations SET dispatch_status = 'idle', dispatch_attempts = 0 " +
+                                "WHERE dispatch_status = 'failed_to_dispatch' AND enabled = 1 " +
+                                "AND lifecycle_status = 'active' AND running = 0 AND retry_at IS NULL",
+                        )
+                        d.execSQL(
+                            "INSERT OR REPLACE INTO _app_migrations (name, applied_at) " +
+                                "VALUES ('dispatch_backfill_v1', ${System.currentTimeMillis()})",
+                        )
+                    }
+                }.onFailure { AppLog.w(tag, "dispatch_status 回填失败：${it.message}") }
                 db = d
                 d
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                AppLog.e(tag, "打开任务库失败", e)
                 null
             }
         }
@@ -535,30 +625,46 @@ class AutomationStore(
         val d = open() ?: return false
         return try {
             d.insertWithOnConflict("automations", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            AppLog.e(tag, "插入任务失败", e)
             false
         }
     }
 
-    fun getRow(id: String): JSONObject? {
+    fun getRow(
+        id: String,
+        workspaceKey: String? = null,
+    ): JSONObject? {
         val d = open() ?: return null
         return try {
-            d.rawQuery("SELECT * FROM automations WHERE automation_id = ?", arrayOf(id)).use { c ->
+            val (where, args) =
+                if (workspaceKey == null) {
+                    "automation_id = ?" to arrayOf(id)
+                } else {
+                    "automation_id = ? AND workspace_key = ?" to arrayOf(id, workspaceKey)
+                }
+            d.rawQuery("SELECT * FROM automations WHERE $where", args).use { c ->
                 if (c.moveToNext()) rowToJson(c) else null
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            AppLog.e(tag, "读取任务失败：$id", e)
             null
         }
     }
 
-    fun listRows(): List<JSONObject> {
+    fun listRows(workspaceKey: String): List<JSONObject> {
         val d = open() ?: return emptyList()
         val out = mutableListOf<JSONObject>()
         try {
-            d.rawQuery("SELECT * FROM automations ORDER BY created_at DESC", null).use { c ->
-                while (c.moveToNext()) out += rowToJson(c)
-            }
-        } catch (_: Throwable) {
+            d
+                .rawQuery(
+                    "SELECT * FROM automations WHERE workspace_key = ? ORDER BY created_at DESC",
+                    arrayOf(workspaceKey),
+                ).use { c ->
+                    while (c.moveToNext()) out += rowToJson(c)
+                }
+        } catch (e: Throwable) {
+            AppLog.e(tag, "列出任务失败", e)
         }
         return out
     }
@@ -566,20 +672,38 @@ class AutomationStore(
     fun update(
         id: String,
         values: ContentValues,
+        workspaceKey: String? = null,
     ): Boolean {
         val d = open() ?: return false
         return try {
-            d.update("automations", values, "automation_id = ?", arrayOf(id)) > 0
-        } catch (_: Throwable) {
+            val (where, args) =
+                if (workspaceKey == null) {
+                    "automation_id = ?" to arrayOf(id)
+                } else {
+                    "automation_id = ? AND workspace_key = ?" to arrayOf(id, workspaceKey)
+                }
+            d.update("automations", values, where, args) > 0
+        } catch (e: Throwable) {
+            AppLog.e(tag, "更新任务失败：$id", e)
             false
         }
     }
 
-    fun delete(id: String): Boolean {
+    fun delete(
+        id: String,
+        workspaceKey: String? = null,
+    ): Boolean {
         val d = open() ?: return false
         return try {
-            d.delete("automations", "automation_id = ?", arrayOf(id)) > 0
-        } catch (_: Throwable) {
+            val (where, args) =
+                if (workspaceKey == null) {
+                    "automation_id = ?" to arrayOf(id)
+                } else {
+                    "automation_id = ? AND workspace_key = ?" to arrayOf(id, workspaceKey)
+                }
+            d.delete("automations", where, args) > 0
+        } catch (e: Throwable) {
+            AppLog.e(tag, "删除任务失败：$id", e)
             false
         }
     }
@@ -607,13 +731,15 @@ class AutomationStore(
         try {
             d
                 .rawQuery(
-                    "SELECT * FROM automations WHERE enabled = 1 AND running = 0 AND lifecycle_status = 'active' AND " +
+                    "SELECT * FROM automations WHERE enabled = 1 AND running = 0 AND lifecycle_status = 'active' " +
+                        "AND dispatch_status IN ('idle','retry') AND " +
                         "((next_run_at IS NOT NULL AND next_run_at <= ?) OR (retry_at IS NOT NULL AND retry_at <= ?))",
                     arrayOf(now.toString(), now.toString()),
                 ).use { c ->
                     while (c.moveToNext()) out += rowToJson(c)
                 }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            AppLog.e(tag, "查询到期任务失败", e)
         }
         return out
     }
@@ -662,7 +788,10 @@ class AutomationStore(
                 d.execSQL(
                     "UPDATE automations SET run_count = run_count + 1, scheduled_run_count = scheduled_run_count + 1, " +
                         "last_run_at = ?, running = 0, claimed_at = NULL, retry_at = NULL, dispatch_status = 'idle', " +
-                        "dispatch_attempts = 0, last_error = NULL, next_run_at = ?, lifecycle_status = 'active', " +
+                        "dispatch_attempts = 0, last_error = NULL, next_run_at = ?, " +
+                        // 只有仍处于启用态的行才回到 active：run 期间被用户暂停的行
+                        // 不能一边 enabled=0 一边 lifecycle_status=active（#216）。
+                        "lifecycle_status = CASE WHEN enabled = 1 THEN 'active' ELSE 'paused' END, " +
                         "updated_at = ? WHERE automation_id = ?",
                     arrayOf<Any?>(now, nextRunAt, now, id),
                 )
@@ -679,27 +808,55 @@ class AutomationStore(
     ) {
         val d = open() ?: return
         try {
-            var attempts = 0L
-            d.rawQuery("SELECT dispatch_attempts FROM automations WHERE automation_id = ?", arrayOf(id)).use { c ->
-                if (c.moveToNext()) attempts = c.getLong(0)
+            d.beginTransaction()
+            try {
+                var attempts = 0L
+                d.rawQuery("SELECT dispatch_attempts FROM automations WHERE automation_id = ?", arrayOf(id)).use { c ->
+                    if (c.moveToNext()) attempts = c.getLong(0)
+                }
+                val attemptsAfter = attempts + 1
+                if (attemptsAfter >= 3) {
+                    // 到达上限进入终态：清掉 next_run_at 与重试时刻，listDue 不会再取到这一行。
+                    d.execSQL(
+                        "UPDATE automations SET running = 0, claimed_at = NULL, dispatch_status = 'failed_to_dispatch', " +
+                            "dispatch_attempts = ?, retry_at = NULL, next_run_at = NULL, lifecycle_status = 'failed', " +
+                            "enabled = 0, last_error = ?, updated_at = ? WHERE automation_id = ?",
+                        arrayOf<Any?>(attemptsAfter, message.take(500), now, id),
+                    )
+                } else {
+                    // 退避必须同时写进 next_run_at：只写 retry_at 会被 OR 条件里的旧 next_run_at 短路。
+                    val retryAt = now + 300_000L
+                    d.execSQL(
+                        "UPDATE automations SET running = 0, claimed_at = NULL, dispatch_status = 'retry', " +
+                            "dispatch_attempts = ?, retry_at = ?, next_run_at = ?, last_error = ?, updated_at = ? " +
+                            "WHERE automation_id = ?",
+                        arrayOf<Any?>(attemptsAfter, retryAt, retryAt, message.take(500), now, id),
+                    )
+                }
+                d.setTransactionSuccessful()
+            } finally {
+                d.endTransaction()
             }
-            val attemptsAfter = attempts + 1
-            val retryAt: Long? = if (attemptsAfter < 3) now + 300_000L else null
-            d.execSQL(
-                "UPDATE automations SET running = 0, claimed_at = NULL, dispatch_status = 'failed_to_dispatch', " +
-                    "dispatch_attempts = ?, retry_at = ?, last_error = ?, updated_at = ? WHERE automation_id = ?",
-                arrayOf<Any?>(attemptsAfter, retryAt, message.take(500), now, id),
-            )
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            AppLog.e(tag, "记录派发失败时出错：$id", e)
         }
     }
 
-    /** 进程重启后清理僵死的运行标记。 */
-    fun resetStaleRunning() {
+    /** 回收孤儿认领：只清理超过认领超时时间、仍标记为运行中的行。 */
+    fun resetStaleRunning(now: Long) {
         val d = open() ?: return
         try {
-            d.execSQL("UPDATE automations SET running = 0, claimed_at = NULL WHERE running = 1")
-        } catch (_: Throwable) {
+            // 只回收「认领后一直没进入派发/重试」的行（OCR #819）：
+            // dispatch_status 已是 claimed/retry 的由内核回调链管理，
+            // 按时间一刀切会把慢回调的在途任务重复派发。
+            d.execSQL(
+                "UPDATE automations SET running = 0, claimed_at = NULL WHERE running = 1 " +
+                    "AND (claimed_at IS NULL OR claimed_at < ?) " +
+                    "AND (dispatch_status IS NULL OR dispatch_status NOT IN ('claimed', 'retry'))",
+                arrayOf<Any?>(now - claimTimeoutMs),
+            )
+        } catch (e: Throwable) {
+            AppLog.e(tag, "回收孤儿认领失败", e)
         }
     }
 
@@ -727,13 +884,8 @@ class AutomationStore(
  * 五个方法均为「内核向客户端发起」，在此完成校验、落库与应答。
  */
 object AutomationHost {
-    @Volatile
-    private var inst: AutomationHost? = null
-
-    fun get(ctx: Context): AutomationHost =
-        inst ?: synchronized(this) {
-            inst ?: AutomationHost.also { inst = it }
-        }
+    // OCR low #221：原本持有指向自身的 inst + 忽略 ctx 的双重检查 get(ctx)，
+    // 是纯冗余间接层；调用方已改成直接引用本 object。
 
     /** 返回 true 表示该请求已受理（异步应答，勿在调用线程等待）。 */
     fun handleReverse(
@@ -814,6 +966,11 @@ object AutomationHost {
             throw AutomationException("relativeDelayMinutes 不能与 intervalUnit 同传")
         }
         if (interval != null && (interval < 1 || interval > 200)) throw AutomationException("interval 必须在 1-200 之间")
+        // 与 interval 同一套口径：0/负数会被 parseRule 的 max(1,…) 静默锚到未来 1 分钟，
+        // 任意大的值也会溢出成过去时间（#219）。上限取一年。
+        if (relativeDelayMinutes != null && (relativeDelayMinutes < 1 || relativeDelayMinutes > 525_600)) {
+            throw AutomationException("relativeDelayMinutes 必须在 1-525600 之间（最多一年）")
+        }
         val mode = params.optString("mode").takeIf { it.isNotEmpty() }
         val targetTaskId = params.optString("targetTaskId").takeIf { it.isNotEmpty() }
         val modelSelectionJson = params.optJSONObject("modelSelection")?.toString()
@@ -882,7 +1039,7 @@ object AutomationHost {
         return toProtocol(row)
     }
 
-    fun list(ctrl: ZController): List<JSONObject> = AutomationStore(ctrl.appContext()).listRows().map { toProtocol(it) }
+    fun list(ctrl: ZController): List<JSONObject> = AutomationStore(ctrl.appContext()).listRows(ctrl.workspacePath()).map { toProtocol(it) }
 
     fun update(
         ctrl: ZController,
@@ -891,7 +1048,9 @@ object AutomationHost {
         val id = params.optString("automationId")
         if (id.isEmpty()) throw AutomationException("automationId is required")
         val store = AutomationStore(ctrl.appContext())
-        val cur = store.getRow(id) ?: return null
+        val wp = ctrl.workspacePath()
+        // 先按工作区取行：跨工作区访问一律按“不存在”处理，不泄露其存在性。
+        val cur = store.getRow(id, wp) ?: return null
         val now = System.currentTimeMillis()
         val cv = ContentValues()
         var newCron = cur.optString("cron_expr")
@@ -911,7 +1070,13 @@ object AutomationHost {
             newCron = c
             cv.put("cron_expr", c)
         }
-        if (has("recurring")) cv.put("recurring", if (params.optBoolean("recurring", true)) 1 else 0)
+        if (has("recurring")) {
+            val rec = params.optBoolean("recurring", true)
+            cv.put("recurring", if (rec) 1 else 0)
+            // 对齐内核 automationService.update：转无限循环时清掉次数上限，
+            // 否则之后再切回有限任务会带着陈旧 max_runs（OCR r7 medium）。
+            if (rec) cv.putNull("max_runs")
+        }
         if (has("maxRuns")) cv.put("max_runs", params.optInt("maxRuns"))
         val iu = params.optString("intervalUnit").takeIf { it.isNotEmpty() }
         val iv = if (has("interval")) params.optInt("interval") else null
@@ -923,19 +1088,83 @@ object AutomationHost {
         }
         val rule = AutomationSchedule.parseRule(ruleJson)
         val next = AutomationSchedule.computeNext(newCron, rule, now)
+        // 是否动了计划本身（#759）：只有改 cronExpr/interval/recurring 或显式
+        // 传 enabled 才允许复活；改标题/prompt 不得把用户暂停的任务重新拉起。
+        // maxRuns 只在新上限**超过已执行次数**时才算计划变化（OCR r9 medium）：
+        // 内核 automationService.update 重算 reachedMax，完成 5 次后回存
+        // maxRuns=3 或原样回存 5 都保持 completed，不能见 has 就复活。
+        val nextRecurring = if (has("recurring")) params.optBoolean("recurring", true) else cur.optInt("recurring", 1) == 1
+        val maxRunsRevives =
+            if (has("maxRuns") && !nextRecurring) {
+                params.optInt("maxRuns") > cur.optInt("scheduled_run_count", 0)
+            } else {
+                false
+            }
+        val scheduleChanged =
+            has("cronExpr") || has("interval") || has("recurring") || has("enabled") || maxRunsRevives
+        val curEnabled = cur.optInt("enabled", 1) == 1
+        // optBoolean 对数字 0 会落到默认 true，把用户要暂停的任务悄悄拉起
+        // （OCR r7 low）：非布尔形状一律拒绝，fail-closed。
+        var explicitEnabled: Boolean? = null
+        if (has("enabled")) {
+            val on = params.get("enabled") as? Boolean
+                ?: throw AutomationException("enabled 必须是布尔值")
+            explicitEnabled = on
+            cv.put("enabled", if (on) 1 else 0)
+            cv.put("lifecycle_status", if (on) "active" else "paused")
+        }
+        // 内核还会把已达上限的活跃有限任务置 completed（OCR r11）：
+        // 降低 maxRuns 到 <= 已执行次数时不能让它再多跑一轮。
+        // OCR r12：update 不带 maxRuns 时回退到已存上限——否则改 cron 就能把
+        // 已达上限的完成任务复活多跑一轮；explicitEnabled=true 也不能绕过上限。
+        val effectiveMax: Int? =
+            when {
+                has("maxRuns") -> params.optInt("maxRuns")
+                !cur.isNull("max_runs") -> cur.optInt("max_runs")
+                else -> null
+            }
+        val reachedMaxNow =
+            !nextRecurring &&
+                effectiveMax != null &&
+                effectiveMax <= cur.optInt("scheduled_run_count", 0)
         if (next == null) {
+            cv.putNull("next_run_at")
+            // 显式暂停保持 paused；显式启用但算不出下次运行的拒绝，
+            // 不能静默丢弃用户意图（OCR r7 medium）。
+            if (explicitEnabled == false) {
+                cv.put("lifecycle_status", "paused")
+                cv.put("enabled", 0)
+            } else if (explicitEnabled == true && !reachedMaxNow) {
+                throw AutomationException("该计划算不出下次运行时间，无法启用")
+            } else if (reachedMaxNow || curEnabled || scheduleChanged) {
+                cv.put("lifecycle_status", "completed")
+                cv.put("enabled", 0)
+            }
+        } else if (reachedMaxNow) {
+            // 新上限已被执行次数追平：与内核一致直接完成，不再排下一轮。
             cv.putNull("next_run_at")
             cv.put("lifecycle_status", "completed")
             cv.put("enabled", 0)
         } else {
             cv.put("next_run_at", next)
+            if (scheduleChanged || curEnabled) {
+                // 计划变了或本来就启用：复活，否则 listDue 永远取不到它。
+                if (!has("enabled")) {
+                    cv.put("enabled", 1)
+                    cv.put("lifecycle_status", "active")
+                }
+            }
+            // 否则保持 cur 的 enabled/lifecycle_status：暂停仍是暂停。
         }
         cv.putNull("retry_at")
         cv.put("dispatch_attempts", 0)
+        // 旧版 fail() 留下的 failed_to_dispatch 行要能重新派发（#758）：
+        // listDue 的新闸门只认 idle/retry，不重置就永久选不中。
+        cv.put("dispatch_status", "idle")
         cv.putNull("last_error")
         cv.put("updated_at", now)
-        store.update(id, cv)
-        val row = store.getRow(id) ?: return null
+        store.update(id, cv, wp)
+        val row = store.getRow(id, wp) ?: return null
         return toProtocol(row)
     }
 
@@ -945,7 +1174,7 @@ object AutomationHost {
     ): Boolean {
         val id = params.optString("automationId")
         if (id.isEmpty()) throw AutomationException("automationId is required")
-        return AutomationStore(ctrl.appContext()).delete(id)
+        return AutomationStore(ctrl.appContext()).delete(id, ctrl.workspacePath())
     }
 
     fun checkBinding(
@@ -994,7 +1223,7 @@ object AutomationHost {
  * 派发方式为「新建独立会话并发送 prompt」。后台（进程被杀）不执行，与桌面端的宿主多进程方案不同。
  */
 class AutomationScheduler private constructor(
-    private val ctrl: ZController,
+    @Volatile private var ctrl: ZController,
 ) {
     companion object {
         @Volatile
@@ -1002,9 +1231,42 @@ class AutomationScheduler private constructor(
 
         fun start(ctrl: ZController) {
             synchronized(this) {
-                if (instance == null) instance = AutomationScheduler(ctrl)
+                val cur = instance
+                if (cur == null) {
+                    instance = AutomationScheduler(ctrl)
+                } else if (cur.ctrl !== ctrl) {
+                    // 控制器换代后必须重绑（OCR r8 medium）：只建一次会让
+                    // 调度器永远拿旧 controller/runtime 轮询，任务派发进僵尸内核。
+                    cur.ctrl = ctrl
+                }
             }
             instance?.ensureRunning()
+        }
+
+        /** 宿主退到后台/回前台：拉长或恢复轮询间隔（#222）。 */
+        fun setForeground(value: Boolean) {
+            instance?.setForeground(value)
+        }
+
+        // 配置变更时旧实例的 onStop/onDestroy 晚于新实例 onResume（OCR r11）：
+        // 按「活跃宿主计数」判前后台，旧实例的迟到后台信号不会盖掉新实例。
+        private var foregroundHosts = 0
+
+        @Synchronized
+        fun hostResumed() {
+            foregroundHosts++
+            instance?.setForeground(true)
+        }
+
+        @Synchronized
+        fun hostPaused() {
+            foregroundHosts = (foregroundHosts - 1).coerceAtLeast(0)
+            if (foregroundHosts == 0) instance?.setForeground(false)
+        }
+
+        /** 宿主销毁时停掉轮询，避免进程里留一个永远自我重投递的 Runnable（#222）。 */
+        fun stop() {
+            instance?.stop()
         }
     }
 
@@ -1013,19 +1275,29 @@ class AutomationScheduler private constructor(
     @Volatile
     private var running = false
 
+    /** 前台 30s、后台 5min：退到后台后不必再每半分钟唤醒一次（#222）。 */
+    private val TICK_FOREGROUND_MS = 30_000L
+    private val TICK_BACKGROUND_MS = 300_000L
+
     @Volatile
-    private var resetDone = false
+    private var foreground = true
 
     private val tick =
         object : Runnable {
             override fun run() {
+                // 被 stop() 停掉后不再自我重投递：原实现无条件 postDelayed，
+                // 没有任何停止入口，进程只要启动过就永远每 30 秒醒一次（#222）。
+                if (!running) return
                 Bg.run {
                     try {
                         runDue()
-                    } catch (_: Throwable) {
+                    } catch (e: Exception) {
+                        AppLog.w("Automation", "定时轮询失败：${e.message ?: e.javaClass.simpleName}")
                     }
                 }
-                handler.postDelayed(this, 30_000)
+                if (running) {
+                    handler.postDelayed(this, if (foreground) TICK_FOREGROUND_MS else TICK_BACKGROUND_MS)
+                }
             }
         }
 
@@ -1035,20 +1307,40 @@ class AutomationScheduler private constructor(
         handler.postDelayed(tick, 8_000)
     }
 
+    /** 停止轮询：退出调度或宿主销毁时调用，移除在途回调。 */
+    fun stop() {
+        running = false
+        handler.removeCallbacks(tick)
+    }
+
+    /** 前后台切换：后台时拉长间隔，回前台立即恢复节奏。 */
+    fun setForeground(value: Boolean) {
+        if (foreground == value) return
+        foreground = value
+        if (running) {
+            handler.removeCallbacks(tick)
+            handler.postDelayed(tick, if (value) 1_000L else TICK_BACKGROUND_MS)
+        }
+    }
+
     private fun runDue() {
         if (!ctrl.runtime.isRunning) return
         val store = AutomationStore(ctrl.appContext())
-        if (!resetDone) {
-            store.resetStaleRunning()
-            resetDone = true
-        }
         val now = System.currentTimeMillis()
+        // 每个 tick 都回收超时的孤儿认领：只在进程启动时清一次会让漏回调的任务永久卡死。
+        store.resetStaleRunning(now)
         val due = store.listDue(now)
         for (row in due) {
             val id = row.optString("automation_id")
             if (id.isEmpty()) continue
             if (!store.claim(id, now)) continue
-            dispatch(row, store)
+            try {
+                dispatch(row, store)
+            } catch (e: Throwable) {
+                // 同步抛异常时也必须释放认领，不能等回调。
+                AppLog.e("AutomationScheduler", "派发任务失败：$id", e)
+                failRow(store, id, e.message ?: e.toString())
+            }
         }
     }
 
@@ -1057,7 +1349,17 @@ class AutomationScheduler private constructor(
         store: AutomationStore,
     ) {
         val id = row.optString("automation_id")
-        val wp = ctrl.workspacePath()
+        // 工作区以行内记录为准：用当前控制器的默认目录会把 A 工作区的任务派发到 B。
+        val wp =
+            row.optString("workspace_path").takeIf { it.isNotEmpty() && it != "null" }
+                ?: row.optString("workspace_key").takeIf { it.isNotEmpty() && it != "null" }
+                ?: ctrl.workspacePath()
+        val target = row.optString("target_task_id").takeIf { it.isNotEmpty() && it != "null" }
+        if (target != null) {
+            // 已绑定目标会话：直接发给它，不再新建会话。
+            sendPrompt(row, store, target)
+            return
+        }
         val create =
             JSONObject()
                 .put("workspace", JSONObject().put("workspacePath", wp).put("workspaceKey", wp))
@@ -1074,14 +1376,23 @@ class AutomationScheduler private constructor(
                 failRow(store, id, "会话创建失败：响应中没有会话 ID")
                 return@call
             }
-            val send = JSONObject().put("sessionId", sid).put("content", row.optString("prompt"))
-            parseSel(row)?.let { send.put("modelSelection", it) }
-            ctrl.runtime.call("session/send", send) { ok2, body2 ->
-                if (ok2) {
-                    settleRow(row, store, System.currentTimeMillis())
-                } else {
-                    failRow(store, id, "发送失败: " + errText(body2))
-                }
+            sendPrompt(row, store, sid)
+        }
+    }
+
+    private fun sendPrompt(
+        row: JSONObject,
+        store: AutomationStore,
+        sid: String,
+    ) {
+        val id = row.optString("automation_id")
+        val send = JSONObject().put("sessionId", sid).put("content", row.optString("prompt"))
+        parseSel(row)?.let { send.put("modelSelection", it) }
+        ctrl.runtime.call("session/send", send) { ok, body ->
+            if (ok) {
+                settleRow(row, store, System.currentTimeMillis())
+            } else {
+                failRow(store, id, "发送失败: " + errText(body))
             }
         }
     }

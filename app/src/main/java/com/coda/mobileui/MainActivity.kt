@@ -52,6 +52,8 @@ import com.coda.mobileui.core.ZWorkflowLive
 import com.coda.mobileui.core.ZWorkflowPhase
 import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
+import com.coda.mobileui.workspace.WorkspaceGestureAction
+import com.coda.mobileui.workspace.WorkspaceGesturePolicy
 import com.google.android.material.snackbar.Snackbar
 import java.io.File
 
@@ -124,12 +126,50 @@ private data class DrawerConversation(
  * 会话、消息、模型与工具调用均来自本地 zcode app-server（stdio 子进程）。
  */
 class MainActivity : BaseActivity() {
+    /** 聊天正文的左边距：AI 文本、工具组、思考块共用同一条对齐线（OCR low #827）。 */
+    private val chatInset: Int by lazy { resources.getDimensionPixelSize(R.dimen.chat_inset_start) }
+
     companion object {
-        /** 从设置页返回主界面时，需要在主界面展开抽屉。 */
+        /** 索引写盘的去抖窗口：流式期间合并成一次写入。 */
+        private const val INDEX_DEBOUNCE_MS = 800L
+        /** 去抖最大延迟：持续流式时最老条目超过它就立即落盘（OCR #822）。 */
+        private const val INDEX_MAX_DELAY_MS = 4_000L
+        /**
+         * 从设置页返回主界面时需要在主界面展开抽屉（#599）。
+         *
+         * 之前是公开可写的 var，任何地方都能置 true 且没有时效：
+         * 如果消费方那次 onResume 没跑到，标记会一直留着，
+         * 之后一次无关的 resume 会莫名其妙把抽屉弹开。
+         * 现在只能通过 [requestOpenDrawer] 登记，并带上登记时刻。
+         */
+        private var pendingOpenDrawerAt = 0L
+
+        /** 登记一次「下次回到主界面时展开抽屉」。 */
         @JvmStatic
-        var pendingOpenDrawer = false
+        fun requestOpenDrawer() {
+            pendingOpenDrawerAt = android.os.SystemClock.elapsedRealtime()
+        }
+
+        /**
+         * 一次性消费：读走即清零，且超过时限的请求作废。
+         *
+         * 时限存在的意义是：设置页可能根本没走到主界面的 onResume
+         * （被别的宿主启动、进程复用等），那种情况下这个意图已经过期。
+         */
+        @JvmStatic
+        fun consumeOpenDrawerRequest(): Boolean {
+            val at = pendingOpenDrawerAt
+            pendingOpenDrawerAt = 0L
+            if (at == 0L) return false
+            return android.os.SystemClock.elapsedRealtime() - at <= DRAWER_REQUEST_TTL_MS
+        }
+
+        /** 抽屉请求的有效期：正常返回远小于这个值。 */
+        private const val DRAWER_REQUEST_TTL_MS = 10_000L
 
         private const val KEY_SHOWING_SETTINGS = "showing_settings"
+        private const val KEY_SHOWING_BOT = "showing_bot"
+        private const val KEY_SHOWING_SEARCH = "showing_search"
         private const val KEY_CONVERSATION_ID = "conversation_id"
 
         /** 全屏抽屉点会话或新对话时：先快速收回半屏（这一段时长），再收起抽屉。 */
@@ -161,6 +201,9 @@ class MainActivity : BaseActivity() {
 
     /** 思考块折叠状态：messageId → 是否收起（缺省收起）。 */
     private val reasoningCollapsed = HashMap<String, Boolean>()
+
+    /** 哪些消息的工具组被手动展开：整棵聊天树重建时要恢复，不能自己收回去。 */
+    private val expandedToolGroups = HashSet<String>()
 
     /** 思考开始时间：messageId → 首个思考增量到达的毫秒时间戳。 */
     private val reasoningStart = HashMap<String, Long>()
@@ -466,6 +509,80 @@ class MainActivity : BaseActivity() {
         // 初始态：新会话且未选工作区时胶囊是「运行位置」，否则是模型名。
         syncHeaderPill()
         applyWideLayout()
+        // 有 Shizuku 就顺手把自己这份无障碍服务打开；没有就安静跳过。
+        // 匿名监听器会一直持有已销毁的 Activity：每次重建都新增一个（#680）。
+        // 持引用并在 onDestroy 摘掉。
+        val listener =
+            object : rikka.shizuku.Shizuku.OnRequestPermissionResultListener {
+                override fun onRequestPermissionResult(
+                    requestCode: Int,
+                    grantResult: Int,
+                ) {
+                    if (com.coda.mobileui.core.ShizukuShell
+                            .handlePermissionResult(requestCode, intArrayOf(grantResult))
+                    ) {
+                        enableOwnAccessibilityViaShizuku()
+                    }
+                }
+            }
+        shizukuPermissionListener = listener
+        runCatching { rikka.shizuku.Shizuku.addRequestPermissionResultListener(listener) }
+        ensureShizukuAccessibility()
+        // OAuth 供应商落库时若网关还没注册模型，清单会是空的；启动后补一次对账，
+        // 顺手纠正历史上被「串网关」写进来的别家模型。
+        // 共享有界池（#9）：裸 Thread 无界创建，冷启动路径统一走 Bg。
+        com.coda.mobileui.core.Bg.run {
+            runCatching {
+                // 先按已保存的 OAuth 供应商把网关拉起来，并回写实际端口；
+                // 再对账模型清单。端口变了就必须重启内核，否则它仍拿旧地址发请求。
+                val endpointChanged =
+                    com.coda.mobileui.core.OAuthLogin
+                        .ensureStoredGateways(this)
+                com.coda.mobileui.core.OAuthLogin
+                    .refreshStoredModels(this)
+                // 网关没起来时不能只在日志里说：用户看到 OAuth 供应商还在，但所有请求都会失败。
+                val gatewayDown =
+                    runCatching {
+                        val oauth =
+                            com.coda.mobileui.core.ProviderStore
+                                .load(this)
+                                .filter { it.origin == com.coda.mobileui.core.ProviderStore.ProviderOrigin.OAUTH }
+                        val needWb =
+                            oauth.any {
+                                com.coda.mobileui.core.OAuthProviders
+                                    .usesWorkBuddyGateway(it.id)
+                            }
+                        val needProxy =
+                            oauth.any {
+                                !com.coda.mobileui.core.OAuthProviders
+                                    .usesWorkBuddyGateway(it.id)
+                            }
+                        (needWb && !com.coda.mobileui.core.WorkBuddyGateway.isRunning) ||
+                            (needProxy && !com.coda.mobileui.core.ProxyHost.isRunning)
+                    }.getOrDefault(false)
+                if (gatewayDown) {
+                    runOnUiThread { snack("OAuth 网关未能启动，请检查运行日志，或重新进入一次授权页") }
+                }
+                if (endpointChanged) {
+                    // 冷启动时内核还没起来，它接下来自然会读新配置；这时再 restartCore
+                    // 会与首页的首次 ensureStarted 抢时序，可能出现「重启请求先到、
+                    // 首次启动后到」，反而让新地址没生效。
+                    val controller =
+                        com.coda.mobileui.core.ZController
+                            .get(this)
+                    if (controller.runtime.isRunning) {
+                        runOnUiThread {
+                            controller.restartCore { ok, msg ->
+                                if (!ok) {
+                                    com.coda.mobileui.core.AppLog
+                                        .w("Coda", "OAuth 网关地址更新后重启内核失败：$msg")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         updateSendAvailability()
         setupSendMode()
         attachScroll = findViewById(R.id.attach_scroll)
@@ -526,8 +643,17 @@ class MainActivity : BaseActivity() {
         }
 
         findViewById<LinearLayout>(R.id.header_pill).setOnClickListener {
-            // 双态：新会话且未选工作区时是运行位置选择器，其余情况是模型选择器。
-            if (isRunTargetMode()) toggleRunTargetPanel() else toggleModelPanel()
+            // 有暂缓请求时胶囊先当「继续处理」入口（#745）：Snackbar 可被
+            // 滑走/顶掉，宠物条已迁去 Personal Agent 页，这里是不依赖
+            // 提示条存活的持久入口。队列空才走双态选择。
+            if (deferredRequests.isNotEmpty()) {
+                showDeferredSnackbar()
+            } else if (isRunTargetMode()) {
+                // 双态：新会话且未选工作区时是运行位置选择器，其余情况是模型选择器。
+                toggleRunTargetPanel()
+            } else {
+                toggleModelPanel()
+            }
         }
         findViewById<LinearLayout>(R.id.header_pill).setOnLongClickListener {
             // 模型面板始终有入口：运行位置态时长按也能改模型。
@@ -610,7 +736,8 @@ class MainActivity : BaseActivity() {
      */
     private fun showUpdatePrompt(r: UpdateChecker.Result) {
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
-        val ready = SilentUpdater.readyFile?.takeIf { it.isFile && it.length() > 0 }
+        // readyFile 已经按 Ready.usable() 过滤过（存在且非空），这里不必再判一遍。
+        val ready = SilentUpdater.readyFile
         val sheet =
             CodaSheet(this)
                 .title(if (ready != null) "新版本已就绪" else "发现新版本")
@@ -641,6 +768,12 @@ class MainActivity : BaseActivity() {
             if (ready != null) {
                 col.addView(updateBodyText("更新包已在后台下载完成并通过校验，点「立即安装」即可。"))
             }
+            if (UpdateChecker.channel == "dev") {
+                // dev 包由仓库内公开口令的密钥签名，签名本身不构成防线，必须让用户知道。
+                col.addView(
+                    updateBodyText(getString(R.string.dev_signature_warning)),
+                )
+            }
             if (r.crossesChannel) {
                 col.addView(
                     updateBodyText(
@@ -656,6 +789,8 @@ class MainActivity : BaseActivity() {
         sheet.show()
     }
 
+    /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
+    private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
     private fun updateBodyText(text: String): TextView =
         TextView(this).apply {
             this.text = text
@@ -678,6 +813,15 @@ class MainActivity : BaseActivity() {
         sheet: CodaSheet,
     ) {
         val activity = this
+        // 取消接线（#776）：关掉卡片或销毁 Activity 都要停掉镜像循环，
+        // 否则用户退出后几十 MB 的下载还在后台继续跑。
+        // 二次点击先把上一轮取消（OCR r9 medium）：字段被覆盖后旧循环
+        // 就再也没人能停。onDismiss 是叠加链，闭包只认自己那轮的 cancel，
+        // 且幂等——旧链残留触发时不会误伤新一轮。
+        updateDownloadCancel?.cancel()
+        val cancel = com.coda.mobileui.core.Downloader.Cancel()
+        updateDownloadCancel = cancel
+        sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
@@ -692,6 +836,7 @@ class MainActivity : BaseActivity() {
                 UpdateInstaller.download(
                     activity,
                     r,
+                    cancel = cancel,
                     onProgress = { done, total ->
                         val pct = if (total > 0) (done * 100 / total).toInt() else 0
                         val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
@@ -759,8 +904,11 @@ class MainActivity : BaseActivity() {
                 updateSendAvailability()
             },
         )
-        val botProfile = com.coda.mobileui.personal.CodaBotStore.profile(this)
-        val botRow = createActionRow(inflater, actions, R.drawable.ic_ring, botProfile.name) {
+        val botProfile =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
+        val botRow =
+            createActionRow(inflater, actions, R.drawable.ic_ring, botProfile.name) {
                 // 与会话、设置同级：只在内容区换页，不新开页面。
                 drawerLayout.closeDrawer(Gravity.LEFT)
                 hideSettingsPage()
@@ -769,10 +917,11 @@ class MainActivity : BaseActivity() {
         botRow.tag = "drawer_bot"
         actions.addView(
             botRow,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(2) },
+            LinearLayout
+                .LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(2) },
         )
         // 新对话与设置之间的间隔比「历史列表与动作项」再小一半。
         actions.addView(
@@ -830,6 +979,7 @@ class MainActivity : BaseActivity() {
 
     // 当前是否停留在设置页（配置变更后需要恢复）。
     private var showingSettings = false
+
     /** 是否停留在 Bot 页：它与会话、设置同级，只占用内容区。 */
     private var showingBot = false
     private var botPage: com.coda.mobileui.personal.CodaBotPage? = null
@@ -837,25 +987,48 @@ class MainActivity : BaseActivity() {
     /** 是否停留在会话搜索页：与设置页、Bot 页一样只占用内容区。 */
     private var showingSearch = false
     private var searchPage: SessionSearchPage? = null
+    private var shizukuPermissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
 
     /** 当前选中的会话 id（同样在配置变更后恢复）。 */
     private var currentConversationId: String? = null
 
+    /** 重建时会话列表可能还没到：记住待恢复的 id，等下一次状态刷新再补上。 */
+    private var pendingRestoreConversationId: String? = null
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(KEY_SHOWING_SETTINGS, showingSettings)
+        outState.putBoolean(KEY_SHOWING_BOT, showingBot)
+        outState.putBoolean(KEY_SHOWING_SEARCH, showingSearch)
         outState.putString(KEY_CONVERSATION_ID, currentConversationId)
     }
 
     /** 小窗/全屏切换会重建界面，这里把停留在哪一页恢复回去。 */
     override fun onRestoreInstanceState(savedInstanceState: Bundle) {
         super.onRestoreInstanceState(savedInstanceState)
+        // 三个内容页与设置页一样会被重建：只恢复会话会让 Bot/搜索页直接消失。
+        if (savedInstanceState.getBoolean(KEY_SHOWING_BOT, false)) {
+            showBotPage()
+            return
+        }
+        if (savedInstanceState.getBoolean(KEY_SHOWING_SEARCH, false)) {
+            showSearchPage()
+            return
+        }
         if (savedInstanceState.getBoolean(KEY_SHOWING_SETTINGS, false)) {
             openSettingsPage()
             return
         }
         savedInstanceState.getString(KEY_CONVERSATION_ID)?.let { id ->
-            conversations.firstOrNull { it.id == id }?.let { showConversation(it) }
+            val known = conversations.firstOrNull { it.id == id }
+            if (known != null) {
+                showConversation(known)
+            } else {
+                // 抽屉里的会话列表来自内核快照，重建时可能还没到：记下来等状态刷新再补，
+                // 不要拿演示数据去顶替，也不要静默什么都不做。
+                pendingRestoreConversationId = id
+                runCatching { zc.openSession(id, null) }
+            }
         }
     }
 
@@ -889,8 +1062,11 @@ class MainActivity : BaseActivity() {
         }
         sendModeView = mode
         mode.onSelectionChanged = { sendModeIndex = it }
-
         val send = findViewById<View>(R.id.btn_send)
+        // 回到起点时把发送按钮换成取消态，用户能看出松手不会发。
+        mode.onCancelStateChanged = { cancelling ->
+            send.setBackgroundResource(if (cancelling) R.drawable.bg_send_cancel_active else R.drawable.btn_send_bg)
+        }
         send.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -916,12 +1092,16 @@ class MainActivity : BaseActivity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     pendingLongPress?.let { view.removeCallbacks(it) }
                     pendingLongPress = null
+                    val cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL
                     if (mode.visibility == View.VISIBLE) {
+                        // 手指回到起点，或系统取消了这次手势（来电、通知栏下拉、父容器拦截）：
+                        // 只收起模式条，不发送。
+                        val abort = cancelled || mode.isCancelling
                         mode.hide()
                         restoreSendIcon()
                         setBackdropBlur(false)
-                        sendMessage(SendModeView.MODES[sendModeIndex])
-                    } else {
+                        if (!abort) sendMessage(SendModeView.MODES[sendModeIndex])
+                    } else if (!cancelled) {
                         sendMessage(SendModeView.MODES[defaultSendModeIndex()])
                     }
                     true
@@ -940,47 +1120,80 @@ class MainActivity : BaseActivity() {
         // 使叉与模式条（点）处于同一视觉层级。
         val content = findViewById<View>(R.id.content_area) ?: return
         if (!enabled) {
-            blurOverlay?.visibility = View.GONE
+            blurRequested = false
+            clearBlurOverlay()
             return
         }
         val w = content.width
         val h = content.height
         if (w <= 0 || h <= 0) return
+        blurRequested = true
         val full =
             runCatching {
                 android.graphics.Bitmap
                     .createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
                     .also { content.draw(android.graphics.Canvas(it)) }
             }.getOrNull() ?: return
-        // 降采样到 1/4 再模糊：速度快，模糊半径按比例取，视觉等价
-        val small =
-            android.graphics.Bitmap.createScaledBitmap(
-                full,
-                (w / 4).coerceAtLeast(1),
-                (h / 4).coerceAtLeast(1),
-                true,
-            )
-        val overlay =
-            blurOverlay ?: ImageView(this).apply {
-                scaleType = ImageView.ScaleType.FIT_XY
-                isClickable = false
-                isFocusable = false
-                visibility = View.GONE
-                // 挂在内容区内部最上层：精确覆盖内容区，且位于其他内容之上
-                (content as? ViewGroup)?.addView(
-                    this,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                    ),
-                )
-                blurOverlay = this
+        // 降采样与逐像素模糊放后台：百万级整数运算放在长按回调里会直接掉帧。
+        Bg.run {
+            val small =
+                runCatching {
+                    android.graphics.Bitmap.createScaledBitmap(
+                        full,
+                        (w / 8).coerceAtLeast(1),
+                        (h / 8).coerceAtLeast(1),
+                        true,
+                    )
+                }.getOrNull()
+            full.recycle()
+            if (small == null) return@run
+            val blurred = runCatching { blurBitmap(small, 3) }.getOrNull()
+            small.recycle()
+            if (blurred == null) return@run
+            runOnUiThread {
+                if (!blurRequested) {
+                    blurred.recycle()
+                    return@runOnUiThread
+                }
+                val overlay = ensureBlurOverlay(content)
+                clearBlurBitmap(overlay)
+                overlay.setImageBitmap(blurred)
+                overlay.visibility = View.VISIBLE
             }
-        overlay.setImageBitmap(blurBitmap(small, 6))
-        overlay.visibility = View.VISIBLE
+        }
     }
 
     private var blurOverlay: ImageView? = null
+    private var blurRequested = false
+
+    private fun ensureBlurOverlay(content: View): ImageView =
+        blurOverlay ?: ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+            // 挂在内容区内部最上层：精确覆盖内容区，且位于其他内容之上
+            (content as? ViewGroup)?.addView(
+                this,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            blurOverlay = this
+        }
+
+    private fun clearBlurBitmap(overlay: ImageView) {
+        val old = (overlay.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+        overlay.setImageDrawable(null)
+        if (old != null && !old.isRecycled) old.recycle()
+    }
+
+    private fun clearBlurOverlay() {
+        val overlay = blurOverlay ?: return
+        clearBlurBitmap(overlay)
+        overlay.visibility = View.GONE
+    }
 
     /** 三次盒式模糊近似高斯，不依赖任何图形库。 */
     private fun blurBitmap(
@@ -1062,14 +1275,14 @@ class MainActivity : BaseActivity() {
                         .animate()
                         .scaleX(0.6f)
                         .scaleY(0.6f)
-                        .setDuration(90)
+                        .setDuration(Motion.QUICK)
                         .withEndAction {
                             child.setImageResource(R.drawable.ic_close_lucide)
                             child
                                 .animate()
                                 .scaleX(1f)
                                 .scaleY(1f)
-                                .setDuration(120)
+                                .setDuration(Motion.QUICK)
                                 .start()
                         }.start()
                 }
@@ -1100,14 +1313,14 @@ class MainActivity : BaseActivity() {
                 .animate()
                 .scaleX(0.6f)
                 .scaleY(0.6f)
-                .setDuration(90)
+                .setDuration(Motion.QUICK)
                 .withEndAction {
                     view.setImageResource(R.drawable.ic_arrow_up)
                     view
                         .animate()
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(120)
+                        .setDuration(Motion.QUICK)
                         .start()
                 }.start()
         }
@@ -1158,7 +1371,6 @@ class MainActivity : BaseActivity() {
         }
         val protocolMode = SendModes.toProtocol(mode)
         zc.setDefaultMode(protocolMode)
-        inputMessage.text?.clear()
         hideSettingsPage()
         val atts = buildAttachmentsJson()
 
@@ -1169,8 +1381,14 @@ class MainActivity : BaseActivity() {
             maybeAutoScrollToBottom(true)
             zc.send(text, atts) { ok, msg ->
                 if (ok) {
-                    pendingAttachments.clear()
-                    renderAttachChips()
+                    // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
+                    if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
+                    // 附件同理，避免把发送过程中新加的文件一起清掉。
+                    if (buildAttachmentsJson() == atts) {
+                        pendingAttachments.clear()
+                        renderAttachChips()
+                    }
+                    updateSendAvailability()
                 } else {
                     snack("发送失败: $msg")
                 }
@@ -1448,7 +1666,9 @@ class MainActivity : BaseActivity() {
             }
             val bmp =
                 try {
-                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    // 按屏幕尺寸采样：整幅解码大照片会直接 OOM（#676）。
+                    val target = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+                    decodeSampledBytes(bytes, target)
                 } catch (_: Throwable) {
                     null
                 }
@@ -1497,7 +1717,8 @@ class MainActivity : BaseActivity() {
                     .apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeFile(path, bounds)
             var sample = 1
-            while (bounds.outWidth / sample > targetPx * 2 && bounds.outHeight / sample > targetPx * 2) {
+            // 任一边超阈值就继续降采样：用 && 要求两边都超，超宽/超高图会近乎全尺寸解码（#676）。
+            while (bounds.outWidth / sample > targetPx * 2 || bounds.outHeight / sample > targetPx * 2) {
                 sample *= 2
             }
             android.graphics.BitmapFactory.decodeFile(
@@ -1522,7 +1743,8 @@ class MainActivity : BaseActivity() {
                     .apply { inJustDecodeBounds = true }
             android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             var sample = 1
-            while (bounds.outWidth / sample > targetPx * 2 && bounds.outHeight / sample > targetPx * 2) {
+            // 任一边超阈值就继续降采样：用 && 要求两边都超，超宽/超高图会近乎全尺寸解码（#676）。
+            while (bounds.outWidth / sample > targetPx * 2 || bounds.outHeight / sample > targetPx * 2) {
                 sample *= 2
             }
             android.graphics.BitmapFactory.decodeByteArray(
@@ -1538,19 +1760,73 @@ class MainActivity : BaseActivity() {
         }
     // ------------------------------------------------------------ 运行时对接
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
         super.onActivityResult(requestCode, resultCode, data)
         botPage?.handleActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onPause() {
+        // OCR r12：计数必须与 onResume 成对——onStop 可能在从未 onResume 的实例上
+        // 触发（onStart 后即被遮挡 / API 28+ onCreate 里 finish），在 onStop 减计数
+        // 会把别的仍在 resumed 的实例误判成后台。onPause 与 onResume 严格配对，
+        // 且配置变更时旧实例 onPause 必先于新实例 onResume，无迟到覆盖窗口。
+        com.coda.mobileui.core.AutomationScheduler
+            .hostPaused()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        // Bot 页在内容区里，按 Home 或切后台不会走 close()：这里把录音收回。
+        botPage?.onHostPause()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        // 在途更新下载随 Activity 终止（#776）。
+        updateDownloadCancel?.cancel()
+        updateDownloadCancel = null
+        // 暂缓的审批/输入请求只活在本实例里：销毁前必须给内核一个结论，
+        // 否则它会一直等下去（#673）。
+        denyDeferredRequests()
+        indexHandler.removeCallbacks(indexFlush)
+        // 只移除会把最后 800ms 的索引丢掉（OCR low #830）：indexFlush 自己会
+        // 快照并转投 Bg，这里直接跑一次不碰 UI，尾部内容才不会漏。
+        indexFlush.run()
+        // 模糊覆盖层持有的位图要显式释放，否则 Activity 销毁后仍占着整屏像素。
+        blurRequested = false
+        clearBlurOverlay()
         botPage?.close()
         botPage = null
+        // 搜索页的后台取数线程与去抖回调同样不能比 Activity 活得久（#658）。
+        searchPage?.release()
+        searchPage = null
+        shizukuPermissionListener?.let { l ->
+            runCatching { rikka.shizuku.Shizuku.removeRequestPermissionResultListener(l) }
+        }
+        shizukuPermissionListener = null
+        // 定时调度器是进程级单例（ZController.ensureStarted 启动）：旋转重建
+        // 也走 onDestroy，无条件 stop 后 ensureStarted 因 started&&isRunning
+        // 短路，谁也不会再 start，定时任务静默停摆到内核重启（#746）。
+        // 非 finishing 一律只转后台节奏（OCR r9 high）：配置变更时新实例的
+        // onResume 先于旧实例 onDestroy 执行，按 WebUi 是否在跑判停会把
+        // 刚重启的调度立刻停掉（WebUi 默认关闭）。后台 5min 节奏已兼顾
+        // 无宿主时的空转成本；finishing 时才真正停。
+        if (isFinishing) {
+            com.coda.mobileui.core.AutomationScheduler
+                .stop()
+        }
+        // 非 finishing 不再重复置后台：onPause 的 hostPaused 已按计数处理（OCR r12），
+        // 这里再置一次再引入一轮迟到覆盖（OCR r11）。
         BrowserControl.detachActivity()
         zListener?.let { zc.removeListener(it) }
         zListener = null
-        // 停掉宠物的对表拍子与动画，避免页面销毁后还在跑
-        ui.removeCallbacks(petTick)
+        // 清掉 ui Handler 上全部排队任务：petTick、streamFlush、子代理/工作流
+        // 3 秒 ticker、延迟键盘调用都可能比 Activity 活得久，逐个 remove 必漏。
+        ui.removeCallbacksAndMessages(null)
         petBar?.petView()?.animating = false
         super.onDestroy()
     }
@@ -1577,6 +1853,44 @@ class MainActivity : BaseActivity() {
         val listener =
             object : ZController.Listener {
                 override fun onStateChanged() {
+                    // 重建时没找到的会话：会话列表一到就补选中，否则页面一直空着。
+                    val pending = pendingRestoreConversationId
+                    if (pending != null) {
+                        // 必须查内核的真实会话列表（#753）：conversations 是一份
+                        // 硬编码演示数据（conv-1…conv-6），从 KEY_CONVERSATION_ID
+                        // 恢复出来的真实 id 永远匹配不上，这段「等状态刷新再补上」
+                        // 对每个真实会话都是死代码。
+                        val live = zc.sessions.firstOrNull { it.id == pending }
+                        if (live != null) {
+                            pendingRestoreConversationId = null
+                            currentConversationId = live.id
+                            // 会话出现在 zc.sessions 且 currentSessionId 就是它，
+                            // 说明 onRestoreInstanceState 发起的 open 已走到
+                            // applySnapshot（它同步触发本回调）。此时不再补 open：
+                            // 回调先于 openSession 的 cb 执行，restoredSessionId
+                            // 还没置位，拿它当判据会再发一次（OCR r5 high）。
+                            // currentSessionId 由 applySnapshot 在 open 路径上设置，
+                            // session/create 等无关响应设置它时 pending 早已清空，
+                            // 走不到这里。只有当前会话不是它（open 失败/被切走）才补。
+                            if (zc.currentSessionId != live.id) {
+                                runCatching { zc.openSession(live.id, null) }
+                            }
+                            renderFromController()
+                            return
+                        }
+                        // 兼容旧的演示会话 id（本地草稿等仍可能存在）。
+                        val target = conversations.firstOrNull { it.id == pending }
+                        if (target != null) {
+                            pendingRestoreConversationId = null
+                            showConversation(target)
+                            // 不再早退（OCR #822）：抽屉列表/胶囊/只读横幅也要
+                            // 用新快照刷新，showConversation 只画演示数据。
+                        } else if (zc.sessions.isNotEmpty()) {
+                            // 会话列表已到且没有它（别的设备删了）：清掉 pending，
+                            // 否则每次状态变化都白扫一遍（OCR #822）。
+                            pendingRestoreConversationId = null
+                        }
+                    }
                     renderFromController()
                     refreshSlashPanelIfTyping()
                 }
@@ -1841,6 +2155,10 @@ class MainActivity : BaseActivity() {
      */
     private fun waitingTool(): String? {
         pendingPermissionName?.let { return it }
+        // 暂缓队列也是「等你确认」（#745）：Snackbar 被滑走后 header pill
+        // 仍显示待处理数，点它重新唤起提示，队列不会无声消失。
+        // （宠物栏已迁去 Personal Agent 页，本屏没有可点的宠物栏。）
+        if (deferredRequests.isNotEmpty()) return getString(R.string.deferred_requests_waiting)
         val last = zc.messages.lastOrNull() ?: return null
         val asking =
             last.parts
@@ -1900,9 +2218,18 @@ class MainActivity : BaseActivity() {
     }
 
     /** 依据控制器状态刷新界面。 */
+    /** 已标记过已读的当前会话（OCR #822）：避免每次渲染都写 prefs。 */
+    private var seenMarkedSession: String? = null
     private fun renderFromController() {
         syncPet()
         updateReadOnlyBanner()
+        // 正在查看的会话算已读：只在会话切换后的首次渲染标记一次，
+        // 不再在每行绑定里全量扫 prefs 写盘。
+        val cur = zc.currentSessionId
+        if (cur != null && cur != seenMarkedSession) {
+            seenMarkedSession = cur
+            SettingsStore.get(this).markSessionSeen(cur, liveSessionIds = zc.sessions.map { it.id })
+        }
         if (zc.running) {
             if (runningSince == null) runningSince = System.currentTimeMillis()
         } else {
@@ -1961,8 +2288,12 @@ class MainActivity : BaseActivity() {
         host: LinearLayout,
         messages: List<com.coda.mobileui.core.ZMessage>,
         trackViews: Boolean = true,
+        // 原来还有个 ownerSessionId 参数，但没有任何调用方传值（OCR low #830），已删。
     ) {
-        indexSessionContent(zc.currentSessionId, messages)
+        // 索引必须归到真正拥有这批消息的会话：子代理/工作流渲染复用本函数，
+        // 一律写 currentSessionId 会把子会话正文塞进父会话的搜索索引（#670）。
+        // trackViews=false 即子会话渲染，直接不索引。
+        if (trackViews) indexSessionContent(zc.currentSessionId, messages)
         val inflater = LayoutInflater.from(this)
         val neutral =
             com.google.android.material.color.MaterialColors.getColor(
@@ -2011,6 +2342,52 @@ class MainActivity : BaseActivity() {
                         if (trackViews) messageViews[message.id] = body
                     },
                 )
+                val plainCount = tools.count { !ZWorkflowKit.isWorkflowTool(it.tool) }
+                val collapseTools = plainCount >= 2
+                val expanded = message.id in expandedToolGroups
+                // 连续工具调用合并成一组：默认收起；展开状态按消息 id 记住，流式重建不会自己收回。
+                val toolHost =
+                    if (collapseTools) {
+                        LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            visibility = if (expanded) View.VISIBLE else View.GONE
+                        }
+                    } else {
+                        host
+                    }
+                if (collapseTools) {
+                    host.addView(
+                        TextView(this).apply {
+                            text = if (expanded) "收起 $plainCount 个工具" else "调用 $plainCount 个工具"
+                            textSize = 13f
+                            setTextColor(neutral)
+                            setPadding(chatInset, dp(6), chatInset, dp(6))
+                            // 48dp 触控目标 + 按下反馈（#50）：原来只有约 26dp 高、无 ripple，
+                            // 长对话里紧挨着的工具行很容易点错且没有任何「点到了」的反馈。
+                            minHeight = dp(48)
+                            gravity = Gravity.CENTER_VERTICAL
+                            setBackgroundResource(rippleBackgroundRes())
+                            isClickable = true
+                            setOnClickListener { v ->
+                                val open = toolHost.visibility == View.VISIBLE
+                                // 展开/收起走过渡而不是硬切（#51）。
+                                androidx.transition.TransitionManager.beginDelayedTransition(
+                                    host,
+                                    androidx.transition.AutoTransition().setDuration(Motion.STANDARD),
+                                )
+                                toolHost.visibility = if (open) View.GONE else View.VISIBLE
+                                if (open) {
+                                    expandedToolGroups.remove(message.id)
+                                } else {
+                                    expandedToolGroups.add(message.id)
+                                }
+                                (v as TextView).text =
+                                    if (open) "调用 $plainCount 个工具" else "收起 $plainCount 个工具"
+                            }
+                        },
+                    )
+                    host.addView(toolHost)
+                }
                 tools.forEach { tool ->
                     // 工作流：折叠态本身就是时间轴两态组件，仍走专用卡。
                     // 子代理：主界面保持 0.7.5 的通用工具卡不变，只有点击后打开的半屏不同。
@@ -2037,7 +2414,7 @@ class MainActivity : BaseActivity() {
                             showToolDetail(tool)
                         }
                     }
-                    host.addView(row)
+                    toolHost.addView(row)
                 }
             }
         }
@@ -2083,6 +2460,28 @@ class MainActivity : BaseActivity() {
         return if (t > 0 && System.currentTimeMillis() - t < 10 * 60 * 1000L) t else System.currentTimeMillis()
     }
 
+    /**
+     * 主题的无边界 ripple（#50）。
+     *
+     * 聊天区这几个可点元素原来都是裸 TextView，按下没有任何变化，
+     * 用户不知道刚才那一下有没有点中。
+     */
+    /** 按下反馈的资源 id（0 表示主题没提供）。解析一次就够，别每行都查一遍主题。 */
+    private var rippleResId: Int? = null
+
+    private fun rippleBackgroundRes(): Int {
+        rippleResId?.let { return it }
+        val value = android.util.TypedValue()
+        val id =
+            if (theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, value, true)) {
+                value.resourceId
+            } else {
+                0
+            }
+        rippleResId = id
+        return id
+    }
+
     /** 思考块：参考样式「一行标题 + 用时 + 折叠箭头」；无底色，点阵/标题/正文左对齐（12dp）。 */
     private fun buildReasoningBlock(
         messageId: String,
@@ -2111,7 +2510,7 @@ class MainActivity : BaseActivity() {
         val wrap =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(2), dp(12), dp(2))
+                setPadding(chatInset, dp(2), chatInset, dp(2))
                 layoutParams =
                     LinearLayout
                         .LayoutParams(
@@ -2124,13 +2523,17 @@ class MainActivity : BaseActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(2), 0, dp(2))
+                // 48dp 触控目标 + ripple（#50）：原来只有文字高度，很难点中也没有反馈。
+                minimumHeight = dp(48)
+                setBackgroundResource(rippleBackgroundRes())
             }
         val title =
             TextView(this).apply {
-                this.text = if (streaming) "Thinking" else "Thought for"
-                textSize = 15f
+                this.text = if (streaming) getString(R.string.reasoning_running) else getString(R.string.reasoning_done)
+                textSize = 14f
                 typeface = medium
-                setTextColor(onSurface)
+                // 思考中不用纯色：亮色主题下纯黑、暗色主题下纯白都太扎眼，统一走中性灰。
+                setTextColor(neutral)
             }
         val tick =
             TextView(this).apply {
@@ -2175,7 +2578,8 @@ class MainActivity : BaseActivity() {
                 tick.visibility = View.VISIBLE
                 tick.text = fmtDur((doneAt - start).coerceAtLeast(0L))
             } else {
-                title.text = "Thought"
+                // OCR low #54：思考块曾中英混排，统一为中文。
+                title.text = getString(R.string.reasoning_done)
             }
         }
         header.addView(title)
@@ -2200,7 +2604,13 @@ class MainActivity : BaseActivity() {
             val nowCollapsed = reasoningCollapsed[messageId] ?: true
             reasoningCollapsed[messageId] = !nowCollapsed
             body.visibility = if (nowCollapsed) View.VISIBLE else View.GONE
-            chevron.rotation = if (nowCollapsed) 180f else 0f
+            // 箭头跟着展开同步旋转，而不是硬切（#50）。
+            chevron.animate().cancel()
+            chevron
+                .animate()
+                .rotation(if (nowCollapsed) 180f else 0f)
+                .setDuration(Motion.QUICK)
+                .start()
         }
         wrap.addView(header)
         wrap.addView(body)
@@ -2781,7 +3191,7 @@ class MainActivity : BaseActivity() {
                                 body
                                     .animate()
                                     .alpha(1f)
-                                    .setDuration(220)
+                                    .setDuration(Motion.STANDARD)
                                     .start()
                             } else {
                                 snack(controlFailText(msg, "停止失败"))
@@ -2869,7 +3279,7 @@ class MainActivity : BaseActivity() {
                         v
                             .animate()
                             .alpha(0.6f)
-                            .setDuration(90)
+                            .setDuration(Motion.QUICK)
                             .start()
                     }
 
@@ -2879,7 +3289,7 @@ class MainActivity : BaseActivity() {
                         v
                             .animate()
                             .alpha(1f)
-                            .setDuration(140)
+                            .setDuration(Motion.QUICK)
                             .start()
                     }
                 }
@@ -2958,7 +3368,7 @@ class MainActivity : BaseActivity() {
                         v
                             .animate()
                             .alpha(0.6f)
-                            .setDuration(90)
+                            .setDuration(Motion.QUICK)
                             .start()
                     }
 
@@ -2968,7 +3378,7 @@ class MainActivity : BaseActivity() {
                         v
                             .animate()
                             .alpha(1f)
-                            .setDuration(140)
+                            .setDuration(Motion.QUICK)
                             .start()
                     }
                 }
@@ -3438,8 +3848,9 @@ class MainActivity : BaseActivity() {
     ): View {
         val row = inflater.inflate(R.layout.view_drawer_conversation, container, false)
         row.tag = session.id
-        // 正在查看的会话即时算已读；其余按完成时间与上次查看时间判断是否未读。
-        if (session.id == zc.currentSessionId) SettingsStore.get(this).markSessionSeen(session.id)
+        // 已读标记不在行绑定里写（OCR #822）：每次状态变化/流式刷新都重建
+        // 抽屉，逐行 markSessionSeen 是全量 prefs 扫描+主线程写盘。
+        // 标记只发生在会话点开与当前会话首次渲染（见 openSession 路径）。
         val status = sessionConvStatus(session)
         row.findViewById<TextView>(R.id.conv_status).apply {
             val label =
@@ -3467,12 +3878,29 @@ class MainActivity : BaseActivity() {
             }
         }
         row.findViewById<TextView>(R.id.conv_title).text = session.title.ifEmpty { "未命名会话" }
-        val git = GitWorkspace.inspect(session.workspacePath)
-        row.findViewById<TextView>(R.id.conv_summary).text =
-            git?.branch ?: session.workspacePath ?: session.mode
-        bindSessionPull(row, git)
+        // 先用缓存/占位把行画出来，git 与 PR 都放后台补齐：
+        // renderDrawerSessions 每次 controller 状态变化都重建，
+        // 同步 inspect 会在主线程为每个可见会话做磁盘/进程工作（#678）。
+        val summaryView = row.findViewById<TextView>(R.id.conv_summary)
+        val cachedGit = GitWorkspace.cached(session.workspacePath)
+        summaryView.text = cachedGit?.branch ?: session.workspacePath ?: session.mode
+        bindSessionPull(row, cachedGit)
+        val path = session.workspacePath
+        // 缓存过期也刷新（OCR #822）：只在 cachedGit==null 时 inspect 会让
+        // 首次之后永远渲染旧分支名，应用外切分支永不反映。inspect 自带 TTL 去重。
+        if (path != null && (cachedGit == null || GitWorkspace.cachedStale(path))) {
+            val sessionId = session.id
+            com.coda.mobileui.core.Bg.run {
+                val info = GitWorkspace.inspect(path)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || row.tag != sessionId) return@runOnUiThread
+                    info?.branch?.let { summaryView.text = it }
+                    bindSessionPull(row, info)
+                }
+            }
+        }
         row.setOnClickListener {
-            SettingsStore.get(this).markSessionSeen(session.id)
+            SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
             pendingNewSession = false
             runSessionOpen {
                 liveText.clear()
@@ -3528,7 +3956,7 @@ class MainActivity : BaseActivity() {
                 )
             }
             col.addView(
-                sheetAction("选择其他目录…", null, onSurface) {
+                sheetAction(getString(R.string.pick_other_directory), null, onSurface) {
                     // 就地换成目录选择器，不再关掉这张卡另开一张
                     DirectoryPicker.attachTo(sheet, this, "选择会话所属的工作区", File(bound ?: current)) { picked ->
                         applySessionWorkspace(session, picked.absolutePath)
@@ -3684,11 +4112,126 @@ class MainActivity : BaseActivity() {
     }
 
     /** 权限请求对话框：选项直接来自协议（options[].response 用于应答）。 */
+    private data class DeferredRequest(
+        val id: Any,
+        val params: org.json.JSONObject,
+        val question: Boolean,
+    )
+
+    /** 用户选择「稍后处理」的请求：按顺序排队，不自动拒绝。 */
+    private val deferredRequests = ArrayDeque<DeferredRequest>()
+
+    /**
+     * Activity 销毁时把仍在排队的请求全部拒绝。
+     *
+     * 队列只活在 Activity 实例里，旋转或进程死亡后就没了，而内核还在等应答；
+     * 不显式拒绝就会让它无限期阻塞（#673）。拒绝比静默丢弃安全：调用方能立刻拿到结论。
+     */
+    private fun denyDeferredRequests() {
+        if (deferredRequests.isEmpty()) return
+        val pending = deferredRequests.toList()
+        deferredRequests.clear()
+        pending.forEach { req ->
+            runCatching {
+                // 协议形状按请求类型分叉（#744）：elicitation 用 action=decline，
+                // 权限请求必须走 respondPermission 的 decision/findDenyResponse，
+                // 回错形状内核解不了，照样阻塞在死 Activity 上。
+                if (req.question) {
+                    zc.runtime.respond(req.id, org.json.JSONObject().put("action", "decline"))
+                } else {
+                    // 用队列自存的 params（OCR r8 medium）：控制器缓存只留
+                    // 最近 10 条，排队久了会退化成裸 deny，丢选项专属形状。
+                    zc.respondPermission(req.id, req.params, false)
+                }
+            }.onFailure {
+                com.coda.mobileui.core.AppLog
+                    .w("Chat", "销毁时拒绝暂缓请求失败：${it.message}")
+            }
+        }
+        com.coda.mobileui.core.AppLog
+            .i("Chat", "页面销毁，已拒绝 ${pending.size} 个未应答请求")
+    }
+
+    /** 当前暂缓提示条（OCR r8 medium）：单实例，重显前先撤下旧的。 */
+    private var deferredSnackbar: Snackbar? = null
+    /** 暂缓提示：一次只显示队首，处理完自动弹出下一个。 */
+    private fun showDeferredSnackbar() {
+        // 队列变化同步胶囊指示（#745）：空了恢复模型名，非空显示待处理数。
+        syncHeaderPill()
+        if (deferredRequests.isEmpty()) {
+            deferredSnackbar?.dismiss()
+            deferredSnackbar = null
+            return
+        }
+        // 已有一条在显示就不再叠：onResume/胶囊点击/处理完都会走到这里，
+        // 叠多条会让旧提示的「继续处理」答掉与对话框不对应的请求。
+        // 但计数要原地刷新（OCR r9 medium）：否则队列变化后一直显示旧 N。
+        deferredSnackbar?.let {
+            if (it.isShown) {
+                it.setText(getString(R.string.deferred_requests_snackbar, deferredRequests.size))
+                return
+            }
+        }
+        val root = findViewById<View>(android.R.id.content) ?: return
+        deferredSnackbar?.dismiss()
+        val bar =
+            Snackbar
+                .make(root, getString(R.string.deferred_requests_snackbar, deferredRequests.size), Snackbar.LENGTH_INDEFINITE)
+                .setAction("继续处理") {
+                    val pending = deferredRequests.removeFirstOrNull() ?: return@setAction
+                    // 先撤下自己再弹下一个：旧条目的回调不得再响应新队首。
+                    deferredSnackbar?.dismiss()
+                    deferredSnackbar = null
+                    if (pending.question) {
+                        showUserInputDialog(pending.id, pending.params)
+                    } else {
+                        showPermissionDialog(pending.id, pending.params)
+                    }
+                    showDeferredSnackbar()
+                }
+        deferredSnackbar = bar
+        bar.show()
+    }
+
+    /** 「稍后处理」行：不自动拒绝，改由提示条提供继续入口。 */
+    private fun addDeferRow(
+        col: LinearLayout,
+        request: DeferredRequest,
+        sheet: CodaSheet,
+        markResponded: () -> Unit,
+    ) {
+        val color =
+            com.google.android.material.color.MaterialColors.getColor(
+                this,
+                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                Color.GRAY,
+            )
+        col.addView(
+            TextView(this).apply {
+                text = "稍后处理"
+                textSize = 14f
+                setTextColor(color)
+                setPadding(dp(2), dp(14), dp(2), dp(14))
+                setOnClickListener {
+                    markResponded()
+                    deferredRequests.addLast(request)
+                    clearPendingPermission()
+                    sheet.dismiss()
+                    showDeferredSnackbar()
+                }
+            },
+        )
+    }
+
     private fun showPermissionDialog(
         requestId: Any,
         params: org.json.JSONObject,
     ) {
-        if (isFinishing || isDestroyed) return
+        // 页面正在销毁：不能静默 return 把内核晾着，先给一个拒绝（#673）。
+        if (isFinishing || isDestroyed) {
+            runCatching { zc.respondPermission(requestId, false) }
+            return
+        }
         val toolName = params.optString("toolName")
         val reason = params.optString("reason")
         val options = params.optJSONArray("options")
@@ -3707,8 +4250,13 @@ class MainActivity : BaseActivity() {
                 .subtitle(reason.ifEmpty { "该操作需要你的确认。" })
         sheet.onDismiss {
             if (!responded) {
-                zc.runtime.respond(requestId, org.json.JSONObject().put("decision", "deny"))
+                // 下拉 / 点遮罩 / 返回键关闭不等于拒绝（#52）：
+                // 用户可能只是想看后面的对话，误触就把工具授权永久拒了、
+                // 那一轮直接中断。改成入暂缓队列，由提示条提供继续入口。
+                responded = true
+                deferredRequests.addLast(DeferredRequest(requestId, params, question = false))
                 clearPendingPermission()
+                showDeferredSnackbar()
             }
         }
         sheet.content { col ->
@@ -3737,6 +4285,7 @@ class MainActivity : BaseActivity() {
                     },
                 )
             }
+            addDeferRow(col, DeferredRequest(requestId, params, question = false), sheet) { responded = true }
         }
         sheet.show()
     }
@@ -3746,7 +4295,11 @@ class MainActivity : BaseActivity() {
         requestId: Any,
         params: org.json.JSONObject,
     ) {
-        if (isFinishing || isDestroyed) return
+        // 同 showPermissionDialog：销毁中也要给内核一个 decline，不能静默丢弃（#673）。
+        if (isFinishing || isDestroyed) {
+            runCatching { zc.runtime.respond(requestId, org.json.JSONObject().put("action", "decline")) }
+            return
+        }
         val prompt = params.optString("prompt")
         val questions = params.optJSONArray("questions")
         val q = if (questions != null && questions.length() > 0) questions.optJSONObject(0) else null
@@ -3768,8 +4321,11 @@ class MainActivity : BaseActivity() {
                 .title(questionText)
         sheet.onDismiss {
             if (!responded) {
-                zc.runtime.respond(requestId, org.json.JSONObject().put("action", "decline"))
+                // 与权限弹窗一致：关闭不等于拒绝，入暂缓队列（#52）。
+                responded = true
+                deferredRequests.addLast(DeferredRequest(requestId, params, question = true))
                 clearPendingPermission()
+                showDeferredSnackbar()
             }
         }
         if (labels.isNotEmpty()) {
@@ -3799,11 +4355,13 @@ class MainActivity : BaseActivity() {
                         },
                     )
                 }
+                addDeferRow(col, DeferredRequest(requestId, params, question = true), sheet) { responded = true }
             }
             sheet.show()
         } else {
             val input = EditText(this)
             sheet.content { col ->
+                addDeferRow(col, DeferredRequest(requestId, params, question = true), sheet) { responded = true }
                 col.addView(
                     input,
                     LinearLayout
@@ -3858,20 +4416,30 @@ class MainActivity : BaseActivity() {
     /** 申请存储权限（Agent 修改安卓文件所需）。 */
     private fun requestStoragePermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < 23) return
-        val read = checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-        val write = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        if (read == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-            write == android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        requestPermissions(
-            arrayOf(
-                android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
-            ),
-            1001,
-        )
+        // #4：按 API 分段请求——33+ 用 READ_MEDIA_*（READ_EXTERNAL_STORAGE 已废弃
+        // 且授权也读不到媒体）；29–32 只请求 READ（WRITE 在 scoped storage 下无效）；
+        // 28 及以下保持 READ+WRITE。与 Manifest 的 maxSdkVersion 声明一致。
+        val wanted =
+            when {
+                Build.VERSION.SDK_INT >= 33 ->
+                    arrayOf(
+                        android.Manifest.permission.READ_MEDIA_IMAGES,
+                        android.Manifest.permission.READ_MEDIA_VIDEO,
+                        android.Manifest.permission.READ_MEDIA_AUDIO,
+                    )
+                Build.VERSION.SDK_INT >= 29 -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                else ->
+                    arrayOf(
+                        android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    )
+            }
+        val missing =
+            wanted.filter {
+                checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            }
+        if (missing.isEmpty()) return
+        requestPermissions(missing.toTypedArray(), 1001)
     }
 
     // ------------------------------------------------------------ 强度映射
@@ -4132,7 +4700,7 @@ class MainActivity : BaseActivity() {
                 .animate()
                 .alpha(1f)
                 .translationY(0f)
-                .setDuration(260)
+                .setDuration(Motion.EMPHASIZED)
                 .start()
         }
         // 新对话与设置从左侧移动到右上角
@@ -4185,7 +4753,7 @@ class MainActivity : BaseActivity() {
         actions.alpha = if (show) 0f else 1f
         val anim =
             ValueAnimator.ofInt(from, to).apply {
-                duration = 200
+                duration = Motion.STANDARD
                 interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
                 addUpdateListener { a ->
                     val h = a.animatedValue as Int
@@ -4202,7 +4770,7 @@ class MainActivity : BaseActivity() {
                         actions
                             .animate()
                             .alpha(1f)
-                            .setDuration(120)
+                            .setDuration(Motion.QUICK)
                             .start()
                     } else {
                         actions.visibility = View.GONE
@@ -4224,7 +4792,7 @@ class MainActivity : BaseActivity() {
         val content = host.findViewById<View>(R.id.drawer_content) ?: return
         val anim =
             ValueAnimator.ofInt(content.paddingBottom, targetBottom).apply {
-                duration = 200
+                duration = Motion.STANDARD
                 interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
                 addUpdateListener { a ->
                     content.setPaddingRelative(content.paddingStart, content.paddingTop, content.paddingEnd, a.animatedValue as Int)
@@ -4249,14 +4817,14 @@ class MainActivity : BaseActivity() {
                     .animate()
                     .translationX(0f)
                     .alpha(1f)
-                    .setDuration(260)
+                    .setDuration(Motion.EMPHASIZED)
                     .start()
             } else {
                 child
                     .animate()
                     .translationX(offset)
                     .alpha(0.4f)
-                    .setDuration(180)
+                    .setDuration(Motion.STANDARD)
                     .start()
             }
         }
@@ -4275,7 +4843,7 @@ class MainActivity : BaseActivity() {
             ?.animate()
             ?.alpha(0f)
             ?.translationY(dp(24).toFloat())
-            ?.setDuration(160)
+            ?.setDuration(Motion.QUICK)
             ?.start()
         // 两个按钮滑回左侧
         shiftHeaderButtons(view, fromLeft = false)
@@ -4349,8 +4917,10 @@ class MainActivity : BaseActivity() {
             FrameLayout(this).apply {
                 tag = "drawer_full"
                 visibility = View.GONE
-                // 只覆盖按钮与搜索框，中间保持透明：会话列表沿用抽屉里那一份，展开时直接移动
-                isClickable = true
+                // 只覆盖按钮与搜索框，中间保持透明：会话列表沿用抽屉里那一份，展开时直接移动。
+                // 不能设 isClickable：可点击的 ViewGroup 会吃掉子 View 没处理的触摸，
+                // 中间透明区域的点击与滚动就传不到下面的会话列表（#675）。
+                isClickable = false
                 layoutParams =
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -4375,7 +4945,18 @@ class MainActivity : BaseActivity() {
                 setColorFilter(onSurface)
                 setOnClickListener {
                     collapseFullDrawerThen {
+                        // 新对话会清空输入：先留一份草稿，给一次撤销机会。
+                        val draft = inputMessage.text?.toString().orEmpty()
                         inputMessage.text?.clear()
+                        if (draft.isNotBlank()) {
+                            Snackbar
+                                .make(findViewById(android.R.id.content), "已清空输入", Snackbar.LENGTH_LONG)
+                                .setAction("撤销") {
+                                    inputMessage.setText(draft)
+                                    inputMessage.setSelection(draft.length)
+                                    updateSendAvailability()
+                                }.show()
+                        }
                         hideSettingsPage()
                         pendingNewSession = true
                         composerWorkspace = null
@@ -4481,11 +5062,24 @@ class MainActivity : BaseActivity() {
      */
     private var swipeConsumed = false
 
-    /** 左滑进入工作区的当前拖出比例（0…1），松手时用来决定是否提交。 */
+    /** 本次手势是否已经在拖工作区预览：置位后整个手势归工作区，反向移动只回弹。 */
+    private var workspaceDragActive = false
+
+    /** 当前跟手预览占屏幕的比例，用于判断是否刚跨过提交阈值。 */
     private var workspaceDragFraction = 0f
 
-    /** 拖出超过这个比例，松手就进工作区；不到就弹回。 */
-    private val workspaceDragCommit = 0.28f
+    /** 判定手势所需的当前状态。 */
+    private fun gestureContext(): WorkspaceGesturePolicy.Context =
+        WorkspaceGesturePolicy.Context(
+            // 设置页、Bot 页、搜索结果页都不属于会话页：只允许开抽屉，不允许进工作区。
+            outsideSessionPage = showingSettings || showingBot || showingSearch,
+            fullDrawerVisible = fullDrawer?.visibility == View.VISIBLE,
+            drawerOpen = drawerLayout.isDrawerOpen(Gravity.LEFT),
+            workspaceDragActive = workspaceDragActive,
+            dragStartPx = dp(WorkspaceGesturePolicy.DRAG_START_DP),
+            edgePx = dp(WorkspaceGesturePolicy.EDGE_DP),
+            screenWidth = resources.displayMetrics.widthPixels,
+        )
 
     /** 输入法是否正在显示：收起即视为失焦（不看控件的真实焦点）。 */
     private var imeVisible = false
@@ -4508,6 +5102,10 @@ class MainActivity : BaseActivity() {
             MotionEvent.ACTION_DOWN -> {
                 edgeSwipeStartX = ev.x
                 edgeSwipeStartY = ev.y
+                // 上一轮可能异常结束（被父容器拦截等），先清掉残留的跟手预览。
+                finishWorkspaceDrag(0, cancelled = true)
+                workspaceDragActive = false
+                workspaceDragFraction = 0f
                 // 一次手势只允许被消费一次。抽屉在 ACTION_MOVE 里就被关掉之后，
                 // 如果 ACTION_UP 再判一遍，此时抽屉已是关闭态，同一个左滑会落进
                 // "左滑进工作台"分支——这就是左滑关抽屉偶发打开工作区的原因。
@@ -4518,78 +5116,104 @@ class MainActivity : BaseActivity() {
                 if (blocked || swipeConsumed) return super.dispatchTouchEvent(ev)
                 val dx = ev.x - edgeSwipeStartX
                 val dy = kotlin.math.abs(ev.y - edgeSwipeStartY)
-                // 设置页：右滑打开抽屉（回到上一级），左滑不做任何事。
-                // 设置页没有自己的会话内容，绝不能复用主界面的"左滑进工作台"。
-                if (showingSettings || showingBot) {
-                    if (dx > dp(48) && dx > dy && !drawerLayout.isDrawerOpen(Gravity.LEFT)) {
+                when (WorkspaceGesturePolicy.decideMove(dx, dy, gestureContext())) {
+                    WorkspaceGestureAction.DragWorkspace -> {
+                        // 一旦开始拖工作区，本次手势就锁定给工作区：反向移动只回弹，
+                        // 不会又命中抽屉分支，也就不会出现「预览还留着，抽屉又开了」。
+                        workspaceDragActive = true
+                        val fraction = WorkspaceGesturePolicy.fractionOf(dx, resources.displayMetrics.widthPixels)
+                        if (WorkspaceGesturePolicy.crossedCommit(workspaceDragFraction, fraction)) {
+                            // 跨过提交阈值给一次触觉反馈：松手前就知道「现在放手会进去」，
+                            // 不必靠猜 60dp 与 28% 之间那段死区。
+                            drawerLayout.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        workspaceDragFraction = fraction
+                        showWorkspaceDragPreview((-dx).toInt())
+                    }
+
+                    WorkspaceGestureAction.CancelWorkspace -> {
+                        // 不清 workspaceDragActive（OCR #822）：策略文档明确
+                        // 「拖拽一旦开始就锁定给工作区」，清了之后同一手势继续
+                        // 右移会命中 OpenDrawer，预览还留着抽屉又开了。
+                        // 旗标只在 DOWN/UP/CANCEL 复位；CancelWorkspace 幂等。
+                        workspaceDragFraction = 0f
+                        finishWorkspaceDrag(0, cancelled = true)
+                    }
+
+                    WorkspaceGestureAction.OpenDrawer -> {
                         drawerLayout.openDrawer(Gravity.LEFT)
                         swipeConsumed = true
                     }
-                    return super.dispatchTouchEvent(ev)
-                }
-                // 全屏抽屉可见：左滑回到半屏抽屉
-                if (fullDrawer?.visibility == View.VISIBLE) {
-                    if (dx < -dp(48) && -dx > dy) {
+
+                    WorkspaceGestureAction.ShowFullDrawer -> {
+                        showFullDrawer()
+                        swipeConsumed = true
+                    }
+
+                    WorkspaceGestureAction.HideFullDrawer -> {
                         hideFullDrawer()
                         swipeConsumed = true
                     }
-                    return super.dispatchTouchEvent(ev)
-                }
-                if (dx > dp(48) && dx > dy) {
-                    if (drawerLayout.isDrawerOpen(Gravity.LEFT)) {
-                        // 半屏抽屉：再右滑进入全屏抽屉
-                        showFullDrawer()
-                    } else {
-                        drawerLayout.openDrawer(Gravity.LEFT)
+
+                    WorkspaceGestureAction.CloseDrawer -> {
+                        drawerLayout.closeDrawer(Gravity.LEFT)
+                        swipeConsumed = true
                     }
-                    swipeConsumed = true
-                } else if (dx < -dp(48) && -dx > dy && drawerLayout.isDrawerOpen(Gravity.LEFT)) {
-                    // 半屏抽屉：左滑收起，回到正常页面。
-                    // 这里必须标记已消费，否则抬手时会再判一次而误开工作区。
-                    drawerLayout.closeDrawer(Gravity.LEFT)
-                    swipeConsumed = true
-                } else if (dx < -dp(60) && -dx > dy && !drawerLayout.isDrawerOpen(Gravity.LEFT)) {
-                    // 主界面左滑进入工作区：拖动过程中就实时显示展开进度，
-                    // 松手后才真正跳转。之前是抬手才一次性打开，没有跟手感。
-                    showWorkspaceDragPreview((-dx).toInt())
+
+                    WorkspaceGestureAction.None, WorkspaceGestureAction.CommitWorkspace -> {
+                        // 抬手阶段才决定是否提交，MOVE 阶段不做任何事。
+                    }
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                // 系统取消（来电、通知栏下拉、父容器拦截）：只收起预览，绝不提交。
+                swipeConsumed = false
+                workspaceDragActive = false
+                workspaceDragFraction = 0f
+                finishWorkspaceDrag(0, cancelled = true)
+            }
+
+            MotionEvent.ACTION_UP -> {
                 if (blocked) return super.dispatchTouchEvent(ev)
-                // 本手势已在 MOVE 阶段处理过（开/关抽屉、进/出全屏、进工作台），抬手不再重复判定
+                // 本手势已在 MOVE 阶段处理过（开/关抽屉、进/出全屏），抬手不再重复判定
                 if (swipeConsumed) {
                     swipeConsumed = false
+                    workspaceDragActive = false
+                    workspaceDragFraction = 0f
+                    finishWorkspaceDrag(0, cancelled = true)
                     return super.dispatchTouchEvent(ev)
                 }
                 val dx = ev.x - edgeSwipeStartX
                 val dy = kotlin.math.abs(ev.y - edgeSwipeStartY)
-                // 设置页：抬手也不进入工作台，只允许右滑打开抽屉
-                if (showingSettings || showingBot) {
-                    if (dx > dp(48) && dx > dy && !drawerLayout.isDrawerOpen(Gravity.LEFT)) {
+                when (WorkspaceGesturePolicy.decideUp(dx, dy, gestureContext())) {
+                    WorkspaceGestureAction.CommitWorkspace -> {
+                        finishWorkspaceDrag((-dx).toInt(), cancelled = false)
+                    }
+
+                    WorkspaceGestureAction.OpenDrawer -> {
                         drawerLayout.openDrawer(Gravity.LEFT)
                     }
-                    return super.dispatchTouchEvent(ev)
-                }
-                if (fullDrawer?.visibility == View.VISIBLE) {
-                    if (dx < -dp(48) && -dx > dy) {
+
+                    WorkspaceGestureAction.ShowFullDrawer -> {
+                        showFullDrawer()
+                    }
+
+                    WorkspaceGestureAction.HideFullDrawer -> {
                         hideFullDrawer()
                     }
-                } else if (dx > dp(48) && dx > dy) {
-                    if (drawerLayout.isDrawerOpen(Gravity.LEFT)) {
-                        showFullDrawer()
-                    } else {
-                        drawerLayout.openDrawer(Gravity.LEFT)
-                    }
-                } else if (dx < -dp(48) && -dx > dy) {
-                    if (drawerLayout.isDrawerOpen(Gravity.LEFT)) {
+
+                    WorkspaceGestureAction.CloseDrawer -> {
                         drawerLayout.closeDrawer(Gravity.LEFT)
-                    } else if (!showingSettings && !showingBot && -dx > dp(60)) {
-                        // 主界面左滑进入工作台：拖动过程中已经画了跟手预览，
-                        // 这里提交或弹回，比例交给 WorkspaceActivity 接着展开。
-                        finishWorkspaceDrag()
+                    }
+
+                    // 其余分支都是回弹：统一从这里收尾，预览不会残留。
+                    else -> {
+                        finishWorkspaceDrag(0, cancelled = true)
                     }
                 }
+                workspaceDragActive = false
+                workspaceDragFraction = 0f
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -4601,7 +5225,20 @@ class MainActivity : BaseActivity() {
         findViewById<View>(R.id.drawer_content)
             ?.findViewWithTag<View>("drawer_bot")
             ?.findViewById<TextView>(R.id.action_title)
-            ?.text = com.coda.mobileui.personal.CodaBotStore.profile(this).name
+            ?.text =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
+                .name
+        // 回前台恢复定时轮询节奏（#222）。start 幂等（ensureRunning 已跑就返回）：
+        // 兜住「上一个实例 finishing 停掉调度、内核仍活着」的窗口，
+        // 以及任何原因导致的停摆——setForeground 只调间隔，不会重启（#746）。
+        com.coda.mobileui.core.AutomationScheduler
+            .start(zc)
+        com.coda.mobileui.core.AutomationScheduler
+            .hostResumed()
+        // 暂缓队列非空时重挂提示（#745）：Snackbar 可被滑走/被其他提示顶掉，
+        // 消失后队列没有任何 UI 入口，内核无限等待。回前台就重新展示。
+        if (deferredRequests.isNotEmpty()) showDeferredSnackbar()
         // 浏览器控制引擎需要 Activity 承载隐藏 WebView。
         BrowserControl.attachActivity(this)
         // 从设置页回来时，宠物形象与三项开关可能已经改过，这里重新套一遍。
@@ -4614,16 +5251,25 @@ class MainActivity : BaseActivity() {
                 if (err != null) AppLog.w("WebUi", "自动恢复失败：$err")
             }
         }
-        if (pendingOpenDrawer) {
-            pendingOpenDrawer = false
+        if (consumeOpenDrawerRequest()) {
             drawerLayout.openDrawer(Gravity.LEFT)
         }
     }
 
-    /** 进入工作台。 */
-    private fun openWorkspace() {
-        startActivity(WorkspaceActivity.intent(this))
+    /** 进入工作台。[startFraction] 是左滑时已经拖出的比例，工具栏按钮进入时为 0。 */
+    private fun openWorkspace(startFraction: Float = 0f) {
+        // 有当前会话时按会话绑定的目录打开：会话工作区与全局默认根是两套值，
+        // 从会话进来必须落在同一个目录上。
+        val sessionRoot =
+            zc.sessions
+                .firstOrNull { it.id == zc.currentSessionId }
+                ?.workspacePath
+                ?.takeIf { it.isNotBlank() }
+        startActivity(WorkspaceActivity.intent(this, sessionRoot, startFraction))
     }
+
+    /** 当前拖拽预览的代号：延迟移除只对同一轮的预览生效。 */
+    private var workspacePreviewToken = 0
 
     /**
      * 主界面左滑时的跟手预览。
@@ -4635,42 +5281,68 @@ class MainActivity : BaseActivity() {
     private fun showWorkspaceDragPreview(distance: Int) {
         val screen = resources.displayMetrics.widthPixels
         if (screen <= 0) return
+        // 新一轮手势开始：让上一轮残留的延迟移除失效，否则它会在拖动中途删掉这块预览。
+        workspacePreviewToken++
         val host = findViewById<android.view.ViewGroup>(android.R.id.content) ?: return
         var preview = host.findViewWithTag<android.view.View>("workspace_drag_preview")
         if (preview == null) {
             preview =
                 android.view.View(this).apply {
                     tag = "workspace_drag_preview"
-                    setBackgroundColor(attrColor(com.google.android.material.R.attr.colorSurface, Color.WHITE))
+                    // 与页面同一身份：右侧锚定、左侧留圆角，松手时不再是「一块方色板」。
+                    background =
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(attrColor(com.google.android.material.R.attr.colorSurface, Color.WHITE))
+                            cornerRadii =
+                                floatArrayOf(
+                                    dp(16).toFloat(),
+                                    dp(16).toFloat(),
+                                    0f,
+                                    0f,
+                                    0f,
+                                    0f,
+                                    dp(16).toFloat(),
+                                    dp(16).toFloat(),
+                                )
+                        }
                     layoutParams =
                         android.widget.FrameLayout.LayoutParams(
                             0,
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            Gravity.END,
                         )
                 }
             host.addView(preview)
         }
-        workspaceDragFraction = (distance.toFloat() / screen).coerceIn(0f, 1f)
-        preview.layoutParams = preview.layoutParams.apply { width = distance.coerceAtMost(screen) }
+        val width = distance.coerceIn(0, screen)
+        preview.layoutParams = preview.layoutParams.apply { this.width = width }
         preview.requestLayout()
     }
 
-    /** 松手：进度够就带着比例进工作区，不够就退回。 */
-    private fun finishWorkspaceDrag() {
+    /** 收尾：取消或提交都从这里走，保证预览一定被移除，不会永久盖住界面。 */
+    private fun finishWorkspaceDrag(
+        distance: Int,
+        cancelled: Boolean,
+    ) {
         val host = findViewById<android.view.ViewGroup>(android.R.id.content)
         val preview = host?.findViewWithTag<android.view.View>("workspace_drag_preview")
-        val fraction = workspaceDragFraction
-        preview
-            ?.animate()
-            ?.alpha(0f)
-            ?.setDuration(120)
-            ?.withEndAction { host?.removeView(preview) }
-            ?.start()
-        workspaceDragFraction = 0f
-        if (fraction >= workspaceDragCommit) {
-            // 把已经拖出的比例交给工作区，让它从这个宽度接着展开
-            WorkspaceActivity.startWidthFraction = fraction
-            openWorkspace()
+        val screen = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val fraction = if (cancelled) 0f else (distance.toFloat() / screen).coerceIn(0f, 1f)
+        val token = ++workspacePreviewToken
+        if (preview != null) {
+            preview.animate().cancel()
+            // 提交时留一小段让工作区先画出来；用代号避免把下一轮手势的预览删掉。
+            preview.postDelayed(
+                {
+                    if (token == workspacePreviewToken) {
+                        (preview.parent as? android.view.ViewGroup)?.removeView(preview)
+                    }
+                },
+                120,
+            )
+        }
+        if (!cancelled && fraction >= WorkspaceGesturePolicy.COMMIT_FRACTION) {
+            openWorkspace(fraction)
         }
     }
 
@@ -4740,35 +5412,86 @@ class MainActivity : BaseActivity() {
      * 只在充电时纳入（对齐“只在部分情况下索引”的要求），避免常态耗电。
      */
     /** 会话正文与聊天里发过的图片落一份可检索的文本索引；只在会话渲染时增量写，不额外跑后台任务。 */
+
+    private val pendingIndex = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** 最老待写条目的时间戳：持续流式时去抖不能无限顺延（OCR #822）。 */
+    @Volatile
+    private var oldestPendingAt = 0L
+    private val indexHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val indexFlush =
+        Runnable {
+            val snapshot = HashMap(pendingIndex)
+            // 只删快照里的键（OCR #822）：copy+clear 之间并发插入的条目
+            // 会被静默丢弃、永不落盘。
+            snapshot.keys.forEach { pendingIndex.remove(it) }
+            oldestPendingAt = 0L
+            if (snapshot.isEmpty()) return@Runnable
+            com.coda.mobileui.core.Bg.run {
+                val dir = java.io.File(filesDir, "search/sessions")
+                runCatching {
+                    dir.mkdirs()
+                    snapshot.forEach { (id, body) -> java.io.File(dir, "$id.txt").writeText(body) }
+                }.onFailure {
+                    com.coda.mobileui.core.AppLog
+                        .w("Search", "写会话索引失败：${it.message}")
+                }
+            }
+        }
+
     private fun indexSessionContent(
         sessionId: String?,
         messages: List<com.coda.mobileui.core.ZMessage>,
     ) {
         if (sessionId == null || messages.isEmpty()) return
-        runCatching {
-            val dir = java.io.File(filesDir, "search/sessions").apply { mkdirs() }
-            val sb = StringBuilder()
-            messages.takeLast(80).forEach { m ->
-                val t = m.text().trim()
-                if (t.isNotEmpty()) sb.append("TXT ").append(t.replace('\n', ' ').take(400)).append('\n')
-                m.parts.filterIsInstance<com.coda.mobileui.core.ZPart.FilePart>().forEach { f ->
-                    if (f.mime.startsWith("image/")) {
-                        sb.append("IMG ").append(f.filename).append(' ').append(f.url)
-                            .append(' ').append(f.width).append('x').append(f.height).append('\n')
+        // 拼文本仍在调用线程（很快），写盘挪到后台并按会话去抖：
+        // 流式渲染每来一段就调一次，原来每次都在主线程 writeText（#670）。
+        val text =
+            runCatching {
+                val sb = StringBuilder()
+                messages.takeLast(80).forEach { m ->
+                    val t = m.text().trim()
+                    if (t.isNotEmpty()) sb.append("TXT ").append(t.replace('\n', ' ').take(400)).append('\n')
+                    m.parts.filterIsInstance<com.coda.mobileui.core.ZPart.FilePart>().forEach { f ->
+                        if (f.mime.startsWith("image/")) {
+                            sb
+                                .append("IMG ")
+                                .append(f.filename)
+                                .append(' ')
+                                .append(f.url)
+                                .append(' ')
+                                .append(f.width)
+                                .append('x')
+                                .append(f.height)
+                                .append('\n')
+                        }
                     }
                 }
-            }
-            java.io.File(dir, "$sessionId.txt").writeText(sb.toString().take(200_000))
+                sb.toString().take(200_000)
+            }.getOrNull() ?: return
+        if (pendingIndex.isEmpty()) oldestPendingAt = System.currentTimeMillis()
+        pendingIndex[sessionId] = text
+        indexHandler.removeCallbacks(indexFlush)
+        // 尾随去抖 + 最大延迟封顶（OCR #822）：chunk 间隔一直小于 800ms 时
+        // 纯尾随去抖会无限顺延，正在生成的会话恰恰搜不到。最老条目超过
+        // 4s 就立即 flush。
+        val age = System.currentTimeMillis() - oldestPendingAt
+        if (age >= INDEX_MAX_DELAY_MS) {
+            indexHandler.post(indexFlush)
+        } else {
+            indexHandler.postDelayed(indexFlush, INDEX_DEBOUNCE_MS)
         }
     }
 
-    private fun searchExtras(q: String): List<SessionSearchPage.Extra> {
+    private fun searchExtras(
+        q: String,
+        sessionSnapshot: List<com.coda.mobileui.core.ZSessionInfo> = zc.sessionSnapshot(),
+    ): List<SessionSearchPage.Extra> {
         val out = mutableListOf<SessionSearchPage.Extra>()
         // 会话正文：用户消息、AI 回复都在里面；命中的那一行当作摘要。
         runCatching {
             java.io.File(filesDir, "search/sessions").listFiles()?.forEach { f ->
                 val id = f.nameWithoutExtension
-                val session = zc.sessions.firstOrNull { it.id == id }
+                val session = sessionSnapshot.firstOrNull { it.id == id }
                 f.readLines().forEach { line ->
                     val hit =
                         when {
@@ -4782,6 +5505,9 @@ class MainActivity : BaseActivity() {
                                 if (line.startsWith("IMG ")) "会话图片" else "会话内容",
                                 session.title.ifEmpty { "未命名会话" },
                                 hit.take(60),
+                                // 摘要截到 60 字符，命中可能在更后面：把整行原文带上，
+                                // 否则搜索页按摘要二次过滤会把这条命中丢掉（#659）。
+                                matched = hit,
                             ) {
                                 openSessionFromSearch(session)
                             }
@@ -4791,20 +5517,32 @@ class MainActivity : BaseActivity() {
         }
         // Coda Bot 的消息正文。
         runCatching {
-            CodaBotStore.messages(this).forEach { m ->
+            com.coda.mobileui.personal.CodaBotStore.messages(this).forEach { m ->
                 if (m.text.contains(q, true)) {
                     out +=
                         SessionSearchPage.Extra(
                             "Coda Bot",
-                            m.text.lineSequence().first().take(40),
-                            if (m.fromUser) "你" else com.coda.mobileui.personal.CodaBotStore.profile(this).name,
+                            m.text
+                                .lineSequence()
+                                .first()
+                                .take(40),
+                            if (m.fromUser) {
+                                "你"
+                            } else {
+                                com.coda.mobileui.personal.CodaBotStore
+                                    .profile(this)
+                                    .name
+                            },
+                            // 标题只取首行 40 字符，命中常在后面的行：带上整条正文（#659）。
+                            matched = m.text,
                         ) {
                             showBotPage()
                         }
                 }
             }
         }
-        SettingsData.home(this)
+        SettingsData
+            .home(this)
             .filterIsInstance<SettingRow.Category>()
             .forEach { c ->
                 out +=
@@ -4817,6 +5555,7 @@ class MainActivity : BaseActivity() {
             }
         return out
     }
+
     /**
      * 进入会话搜索页：与设置页、Bot 页同级，只在内容区换页。
      *
@@ -4839,7 +5578,8 @@ class MainActivity : BaseActivity() {
                 ?: SessionSearchPage(
                     this,
                     sessions = { zc.sessions },
-                    extras = { q -> searchExtras(q) },
+                    extras = { q, snapshot -> searchExtras(q, snapshot) },
+                    zcSessionSnapshot = { zc.sessionSnapshot() },
                     onClose = { hideSearchPage() },
                     onPick = { openSessionFromSearch(it) },
                 ).also { searchPage = it }
@@ -4870,7 +5610,7 @@ class MainActivity : BaseActivity() {
 
     /** 搜索结果点选：收起搜索页并切到那条会话。 */
     private fun openSessionFromSearch(session: com.coda.mobileui.core.ZSessionInfo) {
-        SettingsStore.get(this).markSessionSeen(session.id)
+        SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
         pendingNewSession = false
         hideSearchPage()
         liveText.clear()
@@ -4888,9 +5628,195 @@ class MainActivity : BaseActivity() {
         hideBotPage()
     }
 
+    /**
+     * 首次进入 Coda Bot 的引导：先选形象，再写人设（按形象预填），最后才进聊天页。
+     *
+     * 不再替用户决定形象；没走完引导就不打开 Bot 页。
+     */
+    private fun ensureBotOnboarding(then: () -> Unit) {
+        if (com.coda.mobileui.personal.CodaBotStore
+                .isOnboarded(this)
+        ) {
+            then()
+            return
+        }
+        val sheet = CodaSheet(this).title("先选一个形象").subtitle("之后可以在 设置 → Coda Bot 里改")
+        var chosen =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
+                .avatarSkinId
+        sheet.content { column ->
+            column.removeAllViews()
+            com.coda.mobileui.core.PetSkins.all(this).forEach { skin ->
+                column.addView(
+                    TextView(this).apply {
+                        text = (if (skin.id == chosen) "✓ " else "") + skin.title
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setTextColor(
+                            com.google.android.material.color.MaterialColors.getColor(
+                                window.decorView,
+                                com.google.android.material.R.attr.colorOnSurface,
+                                android.graphics.Color.DKGRAY,
+                            ),
+                        )
+                        setPadding(dp(8), dp(14), dp(8), dp(14))
+                        isClickable = true
+                        setOnClickListener {
+                            chosen = skin.id
+                            sheet.dismiss()
+                            askPersonaThenStart(chosen, then)
+                        }
+                    },
+                )
+            }
+        }
+        sheet.secondaryAction("取消") { sheet.dismiss() }
+        sheet.show()
+    }
+
+    /** 引导第二步：人设输入框按所选形象预填默认值。 */
+    private fun askPersonaThenStart(
+        skinId: String,
+        then: () -> Unit,
+    ) {
+        val profile =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
+        val field =
+            EditText(this).apply {
+                setText(
+                    com.coda.mobileui.personal.CodaBotStore
+                        .defaultPersona(skinId),
+                )
+                setSelection(text.length)
+                minLines = 4
+                gravity = Gravity.TOP or Gravity.START
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+            }
+        val sheet = CodaSheet(this).title("写一下人设").subtitle("已按形象预填，可以改")
+        sheet.content { column ->
+            column.removeAllViews()
+            column.addView(field, LinearLayout.LayoutParams(-1, -2))
+        }
+        sheet.primaryAction("开始聊天") {
+            profile.avatarSkinId = skinId
+            profile.persona =
+                field.text?.toString()?.trim().orEmpty().ifEmpty {
+                    com.coda.mobileui.personal.CodaBotStore
+                        .defaultPersona(skinId)
+                }
+            com.coda.mobileui.personal.CodaBotStore
+                .saveProfile(this, profile)
+            com.coda.mobileui.personal.CodaBotStore
+                .markOnboarded(this)
+            sheet.dismiss()
+            // 第三步：模型。聊天入口要求两个模型都已配置，引导里不给选就必然首条报错。
+            ensureBotModelsThenStart(then)
+        }
+        sheet.secondaryAction("返回") {
+            sheet.dismiss()
+            ensureBotOnboarding(then)
+        }
+        sheet.show()
+    }
+
+    /**
+     * 引导第三步：至少选一个模型。
+     *
+     * 聊天入口强制要求规划模型与回复模型都已配置，而引导此前只收形象和人设，
+     * 新用户的第一条消息必然收到「请先选择模型」。
+     */
+    private fun ensureBotModelsThenStart(then: () -> Unit) {
+        val profile =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
+        if (profile.plannerModel.isNotBlank() && profile.replyModel.isNotBlank()) {
+            then()
+            return
+        }
+        val options =
+            com.coda.mobileui.core.ProviderStore
+                .load(this)
+                .filter { it.kind == com.coda.mobileui.core.ProviderStore.ProviderKind.LLM }
+                .flatMap { p -> p.models.map { m -> Triple(p.id, p.name, m) } }
+        if (options.isEmpty()) {
+            val sheet = CodaSheet(this).title("还没有可用模型").subtitle("先去 设置 → 模型设置 添加供应商与模型")
+            sheet.content { column ->
+                column.removeAllViews()
+                column.addView(
+                    TextView(this).apply {
+                        text = "添加好之后再回到 Bot 页就能开始聊天。"
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
+                        setPadding(dp(8), dp(12), dp(8), dp(12))
+                    },
+                )
+            }
+            sheet.primaryAction("去添加模型") {
+                sheet.dismiss()
+                // 没有模型时不能 then()：Bot 页首条消息必然失败。送用户去模型设置子页。
+                startActivity(
+                    android.content
+                        .Intent(this, SettingsDetailActivity::class.java)
+                        .putExtra(SettingsDetailActivity.EXTRA_PAGE, SettingsDetailActivity.PAGE_PROVIDERS),
+                )
+            }
+            sheet.show()
+            return
+        }
+        val sheet =
+            CodaSheet(this).title("选一个模型").subtitle("规划与回复都用它，之后可在 设置 → Coda Bot 里分开设置")
+        sheet.content { column ->
+            column.removeAllViews()
+            options.forEach { option ->
+                column.addView(
+                    TextView(this).apply {
+                        text = "${option.second} · ${option.third}"
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setTextColor(
+                            com.google.android.material.color.MaterialColors.getColor(
+                                window.decorView,
+                                com.google.android.material.R.attr.colorOnSurface,
+                                Color.DKGRAY,
+                            ),
+                        )
+                        setPadding(dp(8), dp(14), dp(8), dp(14))
+                        isClickable = true
+                        setOnClickListener {
+                            val fresh =
+                                com.coda.mobileui.personal.CodaBotStore
+                                    .profile(this@MainActivity)
+                            fresh.plannerProviderId = option.first
+                            fresh.plannerModel = option.third
+                            fresh.replyProviderId = option.first
+                            fresh.replyModel = option.third
+                            com.coda.mobileui.personal.CodaBotStore
+                                .saveProfile(this@MainActivity, fresh)
+                            sheet.dismiss()
+                            then()
+                        }
+                    },
+                )
+            }
+        }
+        sheet.secondaryAction("稍后再说") {
+            sheet.dismiss()
+            then()
+        }
+        sheet.show()
+    }
+
     /** 进入 Bot 页：与设置页一样在内容区换页，不新开页面。 */
     private fun showBotPage() {
         if (showingBot) return
+        // 三个页共用内容区：进来之前先把设置页收掉，避免叠两层、返回时多退一级。
+        if (showingSettings) hideSettingsPage()
+        // 第一次进 Bot 页先走引导：不替用户决定形象。
+        if (!com.coda.mobileui.personal.CodaBotStore
+                .isOnboarded(this)
+        ) {
+            ensureBotOnboarding { showBotPage() }
+            return
+        }
         hideSearchPage()
         drawerLayout.closeDrawer(Gravity.LEFT)
         emptyState.visibility = View.GONE
@@ -4900,7 +5826,9 @@ class MainActivity : BaseActivity() {
         val area = findViewById<FrameLayout>(R.id.content_area) ?: return
         val page =
             botPage
-                ?: com.coda.mobileui.personal.CodaBotPage(this) { hideBotPage() }.also { botPage = it }
+                ?: com.coda.mobileui.personal
+                    .CodaBotPage(this) { hideBotPage() }
+                    .also { botPage = it }
         area.addView(page, FrameLayout.LayoutParams(-1, -1))
         page.open()
         showingBot = true
@@ -5052,6 +5980,18 @@ class MainActivity : BaseActivity() {
         list.addView(
             pickerRow(getString(R.string.workspace_create), accent = true, onClick = { showCreateWorkspaceEditor() }),
         )
+        // 与「会话改绑」保持同一能力：新会话也能浏览任意已有目录，而不只是最近的几个。
+        list.addView(pickerRow(getString(R.string.pick_other_directory), onClick = { showWorkspaceBrowseSheet() }))
+    }
+
+    /** 新会话的目录浏览：复用会话改绑用的同一个目录选择器。 */
+    private fun showWorkspaceBrowseSheet() {
+        if (isFinishing || isDestroyed) return
+        val sheet = CodaSheet(this).compact().title("选择工作区").subtitle("绑定到已有的目录")
+        DirectoryPicker.attachTo(sheet, this, "选择工作区目录", Workspaces.root(this)) { picked ->
+            selectWorkspace(picked.absolutePath)
+        }
+        sheet.show()
     }
 
     private fun pickerHint(text: String): View =
@@ -5100,6 +6040,11 @@ class MainActivity : BaseActivity() {
 
     /** 选定新会话要用的工作区；传 null 表示清掉选择、回到未选状态。 */
     private fun selectWorkspace(path: String?) {
+        // 路径校验放在唯一入口：最近的列表过滤过，但浏览与新建都可能传进一个文件路径。
+        if (path != null && !java.io.File(path).isDirectory) {
+            snack("这个路径不是目录，不能作为工作区")
+            return
+        }
         composerWorkspace = path
         renderWorkspacePicker()
         syncHeaderPill()
@@ -5176,6 +6121,11 @@ class MainActivity : BaseActivity() {
         }
         val target = java.io.File(Workspaces.root(this), name)
         if (target.exists()) {
+            // 同名的是文件而不是目录：不能当成工作区选中，否则内核初始化会在发送时才报错。
+            if (!target.isDirectory) {
+                snack("同名文件已存在，请换一个名称")
+                return
+            }
             // 目录已在：直接选中，不报错。多数情况是之前建过、又被删了会话。
             selectWorkspace(target.absolutePath)
             return
@@ -5236,6 +6186,34 @@ class MainActivity : BaseActivity() {
     /** 顶部面板当前是运行地点还是模型：两者复用同一张 scrim。 */
     private var runTargetPanelOpen = false
 
+    /** 有 Shizuku 就请求一次授权；已授权则直接打开本应用的无障碍服务。 */
+    private fun ensureShizukuAccessibility() {
+        if (!com.coda.mobileui.core.ShizukuShell
+                .available()
+        ) {
+            return
+        }
+        if (com.coda.mobileui.core.ShizukuShell
+                .isReady()
+        ) {
+            enableOwnAccessibilityViaShizuku()
+            return
+        }
+        val prefs = getSharedPreferences("shizuku", MODE_PRIVATE)
+        if (!prefs.getBoolean("asked", false)) {
+            prefs.edit().putBoolean("asked", true).apply()
+            com.coda.mobileui.core.ShizukuShell
+                .requestPermission()
+        }
+    }
+
+    /** 通过 Shizuku 写系统设置，把本应用的无障碍服务挂上。 */
+    private fun enableOwnAccessibilityViaShizuku() {
+        val service = "$packageName/com.coda.mobileui.core.PhoneAccessibilityService"
+        com.coda.mobileui.core.ShizukuShell
+            .enableAccessibility(service)
+    }
+
     /**
      * 是否处于「刚点新对话、还没建会话」的待建态。
      *
@@ -5251,6 +6229,12 @@ class MainActivity : BaseActivity() {
     /** 按当前状态刷新胶囊文案：新对话显示运行地点，已有会话显示模型。 */
     private fun syncHeaderPill() {
         val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
+        // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
+        // 指示，点它就重新弹出继续处理入口。
+        if (deferredRequests.isNotEmpty()) {
+            label.text = "待确认 ${deferredRequests.size} 个请求"
+            return
+        }
         label.text =
             if (isRunTargetMode()) {
                 com.coda.mobileui.core.DeviceStore
@@ -5441,12 +6425,12 @@ class MainActivity : BaseActivity() {
                 .animate()
                 .translationY(-dp(8).toFloat())
                 .alpha(0.6f)
-                .setDuration(140)
+                .setDuration(Motion.QUICK)
                 .start()
             scrim
                 .animate()
                 .alpha(0f)
-                .setDuration(140)
+                .setDuration(Motion.QUICK)
                 .withEndAction {
                     scrim.visibility = View.GONE
                     scrim.alpha = 1f
@@ -5464,12 +6448,12 @@ class MainActivity : BaseActivity() {
             scrim
                 .animate()
                 .alpha(1f)
-                .setDuration(180)
+                .setDuration(Motion.STANDARD)
                 .start()
             card
                 .animate()
                 .translationY(0f)
-                .setDuration(240)
+                .setDuration(Motion.STANDARD)
                 .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
                 .start()
         }
@@ -5494,10 +6478,11 @@ class MainActivity : BaseActivity() {
                 modelFetching = false
                 if (ok) {
                     runOnUiThread {
-                        // 只刷新模型列表，不整卡重建：
-                        // 整卡重建会重置滑杆档位（表现为点一下闪回），
-                        // 而且重建后再走进本方法会无限循环拉取+重建，
-                        // 卡片一直在重新 inflate，点击就永远落不到它上面。
+                        refreshModelItems?.invoke()
+                    }
+                } else {
+                    // 拉取失败也刷一次：可能刚被本地供应商配置兜底填上了。
+                    runOnUiThread {
                         refreshModelItems?.invoke()
                     }
                 }
@@ -5525,7 +6510,7 @@ class MainActivity : BaseActivity() {
         ) {
             val isMax = index == StrengthSliderView.LEVELS.size - 1
             val hideRow = isMax && showHint
-            TransitionManager.beginDelayedTransition(card as ViewGroup, AutoTransition().setDuration(220))
+            TransitionManager.beginDelayedTransition(card as ViewGroup, AutoTransition().setDuration(Motion.STANDARD))
             rowView.visibility = if (hideRow) View.GONE else View.VISIBLE
             hintView.visibility = if (hideRow) View.VISIBLE else View.GONE
             labelView.text = StrengthSliderView.LEVELS[index]
@@ -5571,7 +6556,7 @@ class MainActivity : BaseActivity() {
         card.findViewById<MaxHeightScrollView>(R.id.model_items_scroll)?.maxHeightPx = dp(320)
 
         fun showModels(show: Boolean) {
-            TransitionManager.beginDelayedTransition(card as ViewGroup, AutoTransition().setDuration(220))
+            TransitionManager.beginDelayedTransition(card as ViewGroup, AutoTransition().setDuration(Motion.STANDARD))
             strengthContent.visibility = if (show) View.GONE else View.VISIBLE
             modelContent.visibility = if (show) View.VISIBLE else View.GONE
         }
@@ -5588,9 +6573,20 @@ class MainActivity : BaseActivity() {
             lastModelListSignature = signature
             items.removeAllViews()
             if (options.isEmpty()) {
+                // 区分「一条都没配」与「配了但内核没认」：后者是这次修的几个 schema 问题的
+                // 典型表现，笼统写「请先添加」会让用户反复去改已经正确的配置。
+                val configured =
+                    com.coda.mobileui.core.ProviderStore
+                        .load(this@MainActivity)
+                        .any { it.kind == com.coda.mobileui.core.ProviderStore.ProviderKind.LLM && it.models.isNotEmpty() }
                 items.addView(
                     TextView(this@MainActivity).apply {
-                        text = "暂无可用模型。请先在 设置 → 模型设置 中添加供应商与模型。"
+                        text =
+                            if (configured) {
+                                "供应商已配置，但内核没有返回可用模型。点右上角重试；仍为空就重启核心，并检查端点与密钥是否有效。"
+                            } else {
+                                "暂无可用模型。请先在 设置 → 模型设置 中添加供应商与模型。"
+                            }
                         textSize = 13f
                         setPadding(dp(4), dp(10), dp(4), dp(10))
                         setTextColor(
@@ -5702,10 +6698,7 @@ class MainActivity : BaseActivity() {
     }
 
     /** Markdown 渲染器：AI 回复里的加粗、列表、代码块等按 Markdown 显示。 */
-    private val markwon by lazy {
-        io.noties.markwon.Markwon
-            .create(this)
-    }
+    private val markwon by lazy { MarkdownRender.create(this) }
 
     /** 按会话渲染消息与工具调用记录：每条会话只显示自己的内容。 */
     private fun showConversation(conversation: DrawerConversation) {
@@ -5720,7 +6713,11 @@ class MainActivity : BaseActivity() {
         hideSettingsPage()
 
         val host = chatHost()
+        // 流式刷新会整棵树重建：先记住滚动位置，重建完成后回到原处，
+        // 否则每来一段增量界面就跳回顶部。
+        val keepScroll = (chatView as? android.widget.ScrollView)?.scrollY ?: 0
         host.removeAllViews()
+        host.post { if (keepScroll > 0) (chatView as? android.widget.ScrollView)?.scrollTo(0, keepScroll) }
 
         val inflater = LayoutInflater.from(this)
         val neutral =
@@ -5765,8 +6762,10 @@ class MainActivity : BaseActivity() {
                             }
                     },
                 )
-                message.changes?.let { changes -> renderChangeCard(host, inflater, changes) }
             }
+            // 变更摘要属于整条消息，不是每个工具一份：放在工具循环里会让
+            // 无工具的消息永远不显示它，有 N 个工具的消息重复显示 N 次（#679）。
+            message.changes?.let { changes -> renderChangeCard(host, inflater, changes) }
         }
     }
 

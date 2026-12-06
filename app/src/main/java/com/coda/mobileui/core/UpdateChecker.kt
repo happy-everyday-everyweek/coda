@@ -3,8 +3,6 @@ package com.coda.mobileui.core
 import android.content.Context
 import com.coda.mobileui.BuildConfig
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * 应用内更新的「查」这一半：判定该去哪个渠道取、取到什么、要不要提醒。
@@ -32,7 +30,7 @@ import java.net.URL
  * 一律用 versionCode。versionName 有过 `0.8.4-core` 这种带后缀形态，语义比较不可靠；
  * versionCode 单调递增，是覆盖安装的硬依据。
  */
-object UpdateChecker {
+internal object UpdateChecker {
     /** dev 渠道固定 tag，由 dev-prerelease.yml 维护，永远只有这一个。 */
     private const val DEV_TAG = "dev-latest"
 
@@ -109,6 +107,7 @@ object UpdateChecker {
     fun check(
         ctx: Context,
         onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
     ): Result {
         val headers =
             mapOf(
@@ -118,12 +117,30 @@ object UpdateChecker {
                 "Cache-Control" to "no-cache",
             )
 
+        // OCR #819：清单只信官方域名（UpdateTrust），排名里最多只有 github 直连
+        // 一条能过 trustedManifestUrl——为一份注定被丢弃的顺序去 TCP-ping 全部
+        // ~26 个镜像纯属每次检查白付几秒延迟。这里不再 rank，官方 URL 直取。
+        val net = ctx?.let { MirrorScoreboard.currentNet(it) } ?: MirrorScoreboard.Net.OTHER
+
         // 两个渠道都取。任一拿不到都不影响另一个——单渠道坏掉时仍能更新。
+        // 取消是正常退出（OCR r9 medium）：归一成失败结果，不让异常炸掉调用方 Bg 块。
         onLog("查询版本清单（dev 与 release 两个渠道）")
-        val dev = httpGet(ctx, DEV_MANIFEST_URL, headers, onLog)?.let { parseManifest(it, "dev") }
+        fun fetchCancellable(
+            url: String,
+            channel: String,
+        ): Result? =
+            try {
+                httpGet(ctx, url, headers, net, onLog, cancel)?.let { parseManifest(it, channel) }
+            } catch (e: java.util.concurrent.CancellationException) {
+                null
+            }
+        val dev = fetchCancellable(DEV_MANIFEST_URL, "dev")
         onLog(if (dev != null) "dev 清单：${dev.versionCode}" else "dev 清单不可用")
-        val rel = httpGet(ctx, RELEASE_MANIFEST_URL, headers, onLog)?.let { parseManifest(it, "release") }
+        val rel = fetchCancellable(RELEASE_MANIFEST_URL, "release")
         onLog(if (rel != null) "release 清单：${rel.versionCode}" else "release 清单不可用")
+        if (cancel?.isCancelled == true) {
+            return Result(false, error = "检查已取消")
+        }
         val candidates = listOfNotNull(dev, rel)
         if (candidates.isEmpty()) {
             onLog("两个渠道都没取到清单")
@@ -134,7 +151,8 @@ object UpdateChecker {
         }
 
         // 两个渠道共用一条时间序列，所以「版本号最大」就是「最新」。
-        val best = candidates.maxByOrNull { it.versionCode }!!
+        // OCR low #407：不用 !! 强解包；候选为空时按失败返回而不是崩。
+        val best = candidates.maxByOrNull { it.versionCode } ?: return Result(false, error = "版本清单为空")
         val hasUpdate = best.versionCode > currentVersionCode
         // 一行结论：排查时先看这句，再决定要不要翻上面的选源细节。
         AppLog.i(
@@ -169,6 +187,26 @@ object UpdateChecker {
 
         val tag = json.optString("tag")
 
+        // 字段格式校验：畸形 size/sha256 会一路带进下载与安装校验，
+        // 表现为「永远校验不过」或进度/空间判断异常，必须在解析层拦下。
+        val size = json.optLong("size", 0)
+        if (size < 0) {
+            AppLog.w(TAG, "清单 size 为负（$size），丢弃该清单")
+            return null
+        }
+        val rawSha = json.optString("sha256").trim().lowercase()
+        val sha256: String?
+        if (rawSha.isEmpty()) {
+            // 没给哈希是 API 兜底的合法形态，下游会改用大小+包结构校验。
+            sha256 = null
+        } else {
+            if (rawSha.length != 64 || rawSha.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+                AppLog.w(TAG, "清单 sha256 不是 64 位十六进制，丢弃该清单")
+                return null
+            }
+            sha256 = rawSha
+        }
+
         return Result(
             ok = true,
             hasUpdate = false,
@@ -178,8 +216,8 @@ object UpdateChecker {
             tag = tag,
             notes = json.optString("notes").trim(),
             apkUrl = apkUrl,
-            apkSize = json.optLong("size", 0),
-            sha256 = json.optString("sha256").takeIf { it.isNotEmpty() },
+            apkSize = size,
+            sha256 = sha256,
             publishedAt = json.optString("publishedAt"),
         )
     }
@@ -192,96 +230,89 @@ object UpdateChecker {
      * 「检查更新永远失败」。项目里本来就有镜像清单（GhMirrors），
      * 资产下载一直用着，只有这个类漏了。
      *
-     * 挑源的策略全部复用 GhMirrors.rank（ping 筛活 → 测速排序），
-     * 与资产下载共用同一份实现，不再各写一遍。
-     *
-     * github.com 那条直连在清单末尾兜底，镜像全挂时它仍可能成功。
-     * 判成功用「能解析成 JSONObject」而不是 HTTP 200：有些镜像对不存在的
+     * OCR #819：信任策略收紧后清单只能来自官方域名，镜像候选永远过不了
+     * trustedManifestUrl——rank 的 ping/测速对这条路径是纯开销，已整个去掉。
+     * 这里只打官方 URL，仍在总时限内；镜像只用于搬 APK 大文件。
+     * 判成功用「能解析成 JSONObject」而不是 HTTP 200：有些源对不存在的
      * 文件也返回 200，内容是一段 HTML 错误页。
      */
     private fun httpGet(
-        ctx: Context?,
+        ctx: Context,
         url: String,
         headers: Map<String, String>,
+        net: MirrorScoreboard.Net,
         onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
     ): JSONObject? {
-        // 有了 ctx 就能查账本；没有就退化为纯 ping 排序（历史为空）。
-        val net = ctx?.let { MirrorScoreboard.currentNet(it) } ?: MirrorScoreboard.Net.OTHER
-        val history = ctx?.let { MirrorScoreboard.load(it, net) } ?: emptyMap()
-        val ranked =
-            GhMirrors.rank(
-                probeUrl = url,
-                // 清单只有几 KB，远小于 SPEEDTEST_MIN_BYTES：跳过测速。
-                // 传 1 而不是 0——0 在 rank 里表示「体积未知，按测速处理」。
-                // 但这种场景恰恰最需要历史成绩：几 KB 的文件卡在慢源上，
-                // 用户要等几分钟，而 ping 只看握手完全反映不出来。
-                bytes = 1,
-                history = history,
-                onLog = { msg ->
-                    // 两处都要：AppLog 供事后排查，onLog 供界面实时显示。
-                    // 用 i() 不用 d()：minLevel 默认 INFO，d() 在正式包里会被丢弃。
-                    AppLog.i(TAG, msg)
-                    onLog(msg)
-                },
-            )
-        for (mirror in ranked) {
-            val t0 = System.currentTimeMillis()
-            val json = fetchJson(GhMirrors.wrap(mirror.prefix, url), headers)
-            val cost = System.currentTimeMillis() - t0
-            if (json != null) {
-                ctx?.let {
-                    MirrorScoreboard.record(
-                        it,
-                        net,
-                        mirror.id,
-                        MirrorScoreboard.Outcome.VERIFIED,
-                        elapsedMs = cost,
-                    )
-                }
-                AppLog.i(TAG, "清单取自 ${mirror.id}")
-                return json
-            }
-            ctx?.let {
-                MirrorScoreboard.record(
-                    it,
-                    net,
-                    mirror.id,
-                    MirrorScoreboard.Outcome.FAILED,
-                    elapsedMs = cost,
-                )
-            }
-            AppLog.i(TAG, "源 ${mirror.id} 失败，试下一个")
+        if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("取清单已取消")
+        if (!UpdateTrust.trustedManifestUrl(url)) {
+            AppLog.w(TAG, "拒绝非官方清单源：$url")
+            return null
         }
-        AppLog.w(TAG, "全部 ${ranked.size} 个源都未能取到清单：$url")
+        val t0 = System.currentTimeMillis()
+        val direct = fetchJson(url, headers, cancel)
+        // 记账用镜像清单里的规范 id "github"：失败也记 FAILED，
+        // 直连的持续劣化在记分板里可见。
+        // OCR low #408：check() 的 ctx 本来就非空，去掉无效空判与包装。
+        MirrorScoreboard.record(
+            ctx,
+            net,
+            "github",
+            if (direct != null) MirrorScoreboard.Outcome.VERIFIED else MirrorScoreboard.Outcome.FAILED,
+            elapsedMs = System.currentTimeMillis() - t0,
+        )
+        if (direct != null) {
+            AppLog.i(TAG, "清单取自官方直连")
+            return direct
+        }
+        AppLog.w(TAG, "官方清单获取失败：$url")
         return null
     }
+
+    /** 清单响应体的字符上限：正常清单几 KB，64K 字符已极宽裕；超限视为无效响应。 */
+    internal const val MAX_MANIFEST_CHARS = 64 * 1024
+
+    /**
+     * 有上限的读取：最多读 [limit] 个字符，还有剩余就判超限返回 null。
+     *
+     * 实现已收进 [Downloader.readBounded]（#729），这里保留薄委托：
+     * 清单侧的上限语义由既有单测钉着，不该因为搬实现而失去覆盖。
+     */
+    internal fun readBounded(
+        reader: java.io.Reader,
+        limit: Int,
+    ): String? = Downloader.readBounded(reader, limit)
 
     /** 对单个 URL 取 JSON；内容不是合法 JSON 也视为失败（镜像的错误页是 HTML）。 */
     private fun fetchJson(
         fullUrl: String,
         headers: Map<String, String>,
-    ): JSONObject? =
-        try {
-            val conn =
-                (URL(fullUrl).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 8_000
-                    readTimeout = 12_000
-                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                }
-            try {
-                if (conn.responseCode !in 200..299) {
-                    conn.errorStream?.close()
-                    null
-                } else {
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    // 镜像返回的 HTML 错误页同样会走到这里，JSONObject 会抛异常。
-                    runCatching { JSONObject(text) }.getOrNull()
-                }
-            } finally {
-                conn.disconnect()
-            }
-        } catch (_: Throwable) {
-            null
+        cancel: Downloader.Cancel? = null,
+    ): JSONObject? {
+        // 连接、超时、状态码分类与有上限读取都走统一引擎（#729），
+        // 这里只保留「必须是合法 JSON」这条业务判定与 NO_PROXY、8s/12s 的清单专用参数。
+        val res =
+            Downloader.fetchText(
+                Downloader.Request(
+                    url = fullUrl,
+                    headers = headers,
+                    connectTimeoutMs = 8_000,
+                    readTimeoutMs = 12_000,
+                    proxy = java.net.Proxy.NO_PROXY,
+                ),
+                maxChars = MAX_MANIFEST_CHARS,
+                cancel = cancel,
+            )
+        if (res.kind == DownloadOutcome.Kind.CANCELLED) {
+            // 取消必须向上传播：吞掉它会让镜像循环在协程取消后继续跑。
+            throw java.util.concurrent.CancellationException("取清单已取消")
         }
+        val text = res.text
+        if (!res.ok || text == null) {
+            AppLog.w(TAG, "取清单失败 $fullUrl：${res.kind} ${res.detail}")
+            return null
+        }
+        // 镜像返回的 HTML 错误页同样会走到这里，JSONObject 会抛异常。
+        return runCatching { JSONObject(text) }.getOrNull()
+    }
 }

@@ -18,7 +18,13 @@ object Git {
         val output: String,
     ) {
         /** 按行拆分并去掉空行。 */
-        fun lines(): List<String> = output.split('\n').map { it.trimEnd('\r') }.filter { it.isNotEmpty() }
+        // OCR low #523：惰性逐行处理，末尾才 toList；语义与原来一致（去 \r、丢空行）。
+        fun lines(): List<String> =
+            output
+                .lineSequence()
+                .map { it.trimEnd('\r') }
+                .filter { it.isNotEmpty() }
+                .toList()
     }
 
     /** 一次 diff 读取的结果。text 为空表示没有改动，truncated 为真表示过长被截断。 */
@@ -31,13 +37,134 @@ object Git {
     private val RECORD = "\u001e"
 
     /**
-     * 每次调用都显式放开安全目录。
+     * 每次调用都显式放开安全目录，但**只放开当前工作区**。
      *
      * 容器里的进程身份是伪造的 root，而宿主 /sdcard 上的文件属主是应用自身。这种不一致会让
      * git 把工作区判成「属主可疑」：写操作（init、add、commit）照样成功，读操作
      * （rev-parse、status、log）一律 fatal。表现就是初始化完成了，界面却一直说没初始化。
+     *
+     * 不能用 `safe.directory=*`：那等于对所有仓库关掉属主校验。工作区里只要出现一个
+     * 属主异常的 .git（克隆、解压、从远端拉来的都算），它的 hooks、core.fsmonitor、
+     * core.pager、别名就会以 root 身份被执行，等于白送一条提权路径（#518）。
      */
-    private val SAFE_DIRECTORY = listOf("-c", "safe.directory=*")
+    private fun safeDirectory(
+        env: LinuxEnv,
+        root: File,
+    ): List<String> {
+        val out = mutableListOf("-c", "safe.directory=" + env.guestPath(root.absolutePath))
+        // git 校验的是仓库 **toplevel**（worktree 还要 commondir），不是 -C 目录（#782）。
+        // 工作区是父仓库的子目录、或路径含符号链接（/sdcard → /storage/self/primary）时，
+        // 只放开工作区路径仍会 dubious ownership，isRepo 返回 false，界面提示「不是仓库」
+        // 并引导用户在已有仓库里 init。这里把探测到的真实路径一并放开。
+        for (extra in discoveredRoots(env, root)) {
+            out += listOf("-c", "safe.directory=$extra")
+        }
+        if (out.size > 2) {
+            // 放开的是**父仓库/主仓库**的属主校验，后续 status/diff 会执行那个仓库
+            // 自己的配置（OCR medium）：core.fsmonitor 是索引刷新时运行的外部命令，
+            // core.hooksPath 指向仓库内的钩子目录，别名可以 `!sh` 起 shell。
+            // 探测命令带的 hooksPath=/dev/null 只保护探测这一条，保护不了后续调用。
+            // 这里对每条后续命令统一压制：hooksPath 置空目录，fsmonitor 关掉，
+            // pager 关掉（pager 也可能被配置成任意命令）。alias 无法用 -c 逐个清除，
+            // 但本模块只调用固定的内置子命令名，git 对内置命令不查 alias，风险可控。
+            out +=
+                listOf(
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.pager=cat",
+                    // diff.external 与 textconv 驱动也是外部命令执行向量：
+                    // 本模块的 diff HEAD / diff --cached 都会走它们（OCR 复审 high）。
+                    // 置空 diff.external；attributesFile 指向空文件让仓库自定义
+                    // diff.<driver>.command/textconv 无从挂上；autocrlf 关掉，
+                    // 但 clean/smudge filter 由 .gitattributes 内联定义，-c 清不掉，
+                    // 这一条已知残余风险记录在案（父仓库属主异常本身已是前提）。
+                    "-c",
+                    "diff.external=",
+                    "-c",
+                    "core.attributesFile=/dev/null",
+                    "-c",
+                    "core.autocrlf=false",
+                )
+        }
+        return out
+    }
+
+    /** 已探测到的 toplevel/commondir，按工作区路径缓存：每次 git 调用都探一遍太贵。 */
+    private val discovered = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+    /** 环境里 git 是否支持 --path-format（2.31+）；null=未探明。进程级缓存。 */
+    @Volatile
+    private var pathFormatSupported: Boolean? = null
+
+    /**
+     * 探测真实仓库根。
+     *
+     * 探测本身也要过属主校验，所以先用 `safe.directory=*` **只跑这一条只读命令**
+     * 拿到路径，之后的所有调用仍只放开具体路径。这里不接受任何写操作，
+     * 也不执行 hooks/pager/fsmonitor（rev-parse 不触发它们）。
+     */
+    private fun discoveredRoots(
+        env: LinuxEnv,
+        root: File,
+    ): List<String> {
+        val key = root.absolutePath
+        discovered[key]?.let { return it }
+        val guest = env.guestPath(key)
+        // 探测命令本身也可能因为 git 太老（--path-format 需要 2.31+）而失败，
+        // 所以失败时**不缓存**（#782）：缓存空表会让后续所有调用永远拿不到
+        // 真实 toplevel，即使用户随后 git init 了也不会重试。
+        val base = listOf("git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-C", guest, "rev-parse")
+        // --path-format=absolute 需要 git 2.31+；老版本上先试带它的，
+        // 失败再退回不带（输出可能是相对路径，下面按 guest 拼绝对）。
+        // 能力判定按环境缓存：不缓存的话老 git 上非仓库工作区每次刷新都要
+        // 白跑两条最长 15s 的失败探测（OCR medium）。null=还没探明。
+        var probe: LinuxEnv.ShellResult? = null
+        if (pathFormatSupported != false) {
+            probe = env.exec(base + listOf("--path-format=absolute", "--show-toplevel", "--git-common-dir"), 15_000L)
+            if (probe.ok) {
+                pathFormatSupported = true
+            } else if (probe.output.contains("unknown option") || probe.output.contains("unknown non-dashed option")) {
+                // 明确的「不认识这个选项」才判老 git；其他失败（不是仓库等）
+                // 不能据此下结论，下次仍先试新写法。
+                pathFormatSupported = false
+                probe = null
+            }
+        }
+        if (probe == null) {
+            probe = env.exec(base + listOf("--show-toplevel", "--git-common-dir"), 15_000L)
+        }
+        if (!probe.ok) {
+            // 不是仓库、或 git 不可用：不缓存，下次调用还会重试。
+            return emptyList()
+        }
+        // exec 把 stderr 并进 stdout：git/proot 在退出码 0 时也可能带
+        // warning:/hint:/proot 诊断行。只排除 fatal 不够，诊断文本会被拼成
+        // safe.directory=$guest/<诊断> 白名单进每条后续 argv（OCR 复审 high）。
+        // 保留正向路径形状检查：绝对路径，或不含空白与冒号的相对路径。
+        val kept =
+            probe.output
+                .lines()
+                .map { it.trim() }
+                .filter { line ->
+                    line.isNotEmpty() &&
+                        !line.contains(' ') &&
+                        !line.contains(':') &&
+                        !line.contains('\t') &&
+                        // 不带 --path-format 的老 git 输出相对路径：`.`（commondir 即 .git 在 cwd）
+                        // 与 `../…`（linked worktree）都合法。
+                        (line.startsWith("/") || line.startsWith("../") || line == ".." || line == ".")
+                }.map { if (it.startsWith("/")) it else "$guest/$it" }
+                .distinct()
+        // 不再按「与 guest 有前缀关系」过滤：那恰好会丢掉本次要修的两种情况——
+        // 符号链接解析后的 toplevel（/sdcard → /storage/self/primary）与
+        // linked worktree 的 commondir（指向主仓库，是工作区的兄弟目录）。
+        // 这些路径都是 git 自己报出来的、与当前仓库确有关联，放开它们是安全的。
+        discovered[key] = kept
+        return kept
+    }
 
     /** 网络操作超时：移动网络下推送/拉取大仓库远超默认的 60 秒。 */
     private const val NETWORK_TIMEOUT_MS = 300_000L
@@ -63,7 +190,7 @@ object Git {
     ): Result {
         val result =
             env.exec(
-                listOf("git") + SAFE_DIRECTORY + listOf("-C", env.guestPath(root.absolutePath)) + args,
+                listOf("git") + safeDirectory(env, root) + listOf("-C", env.guestPath(root.absolutePath)) + args,
                 timeoutMs = timeoutMs,
             )
         // 每次调用都落日志：git 的失败原因（认证、网络、冲突）只存在于输出里，
@@ -76,6 +203,14 @@ object Git {
         }
         return Result(result.ok, result.output.trimEnd())
     }
+
+    /**
+     * 失败时不要拿输出当数据。
+     *
+     * exec 把 stderr 并进了 stdout，`status`、`branch`、`diff` 失败时输出里是
+     * `fatal: ...` 之类的错误文本；直接按行解析会把它当分支名或变更文件渲染出来。
+     */
+    private fun Result.data(): String = if (ok) output else ""
 
     /** 目录是否是 Git 仓库。 */
     fun isRepo(
@@ -103,23 +238,64 @@ object Git {
     fun init(
         env: LinuxEnv,
         root: File,
-    ): Result = run(env, root, listOf("init", "-b", "main")).let { if (it.ok) it else run(env, root, listOf("init")) }
+    ): Result =
+        run(env, root, listOf("init", "-b", "main"))
+            .let { if (it.ok) it else run(env, root, listOf("init")) }
+            .also {
+                // 新建仓库后必须重探 toplevel：之前「不是仓库」的探测结果不能继续用。
+                discovered.remove(root.absolutePath)
+            }
 
     /** 当前分支名；游离头指针时给出短哈希。 */
     fun branch(
         env: LinuxEnv,
         root: File,
     ): String {
-        val head = run(env, root, listOf("symbolic-ref", "--short", "-q", "HEAD")).output.trim()
-        if (head.isNotEmpty()) return head
-        return run(env, root, listOf("rev-parse", "--short", "HEAD")).output.trim()
+        branchOrNull(env, root)?.let { return it }
+        return run(env, root, listOf("rev-parse", "--short", "HEAD")).data().trim()
     }
+
+    /**
+     * 具名分支名；detached HEAD 时返回 null。
+     *
+     * [branch] 在 detached 时退回短 hash，展示没问题，但推送决策不能拿
+     * 字符串形状去猜「这是不是 hash」——`deadbeef` 也是合法分支名。
+     * symbolic-ref 的成败就是事实本身，直接把它交给调用方。
+     */
+    fun branchOrNull(
+        env: LinuxEnv,
+        root: File,
+    ): String? = run(env, root, listOf("symbolic-ref", "--short", "-q", "HEAD")).data().trim().ifEmpty { null }
+
+    /**
+     * 工作区所在仓库的根目录。
+     *
+     * 工作区可能只是某个仓库的子目录：此时 `add -A` 的默认范围是整棵树，
+     * 界面必须知道这件事，写操作也要按工作区目录收窄。
+     */
+    fun repoRoot(
+        env: LinuxEnv,
+        root: File,
+    ): String = run(env, root, listOf("rev-parse", "--show-toplevel")).data().trim()
 
     /** 工作区变更的行数摘要。 */
     fun changes(
         env: LinuxEnv,
         root: File,
-    ): List<String> = run(env, root, listOf("status", "--porcelain")).lines()
+    ): List<String> = changesOrNull(env, root) ?: emptyList()
+
+    /**
+     * 变更列表，读失败返回 null（OCR #825）：把失败折叠成空列表会让
+     * index.lock/属主 fatal 被界面当成「工作区干净」，误导用户丢弃工作。
+     * 快照路径用这个变体，把「读取失败」如实显示出来。
+     */
+    fun changesOrNull(
+        env: LinuxEnv,
+        root: File,
+    ): List<String>? {
+        val r = run(env, root, listOf("status", "--porcelain"))
+        return if (r.ok) r.output.lines().filter { it.isNotBlank() } else null
+    }
 
     /** 提交图：跨全部分支按拓扑序取最近若干条。 */
     fun graph(
@@ -152,13 +328,63 @@ object Git {
     fun localBranches(
         env: LinuxEnv,
         root: File,
-    ): List<String> = run(env, root, listOf("branch", "--format=%(refname:short)")).lines()
+    ): List<String> = run(env, root, listOf("branch", "--format=%(refname:short)")).data().lines().filter { it.isNotBlank() }
 
     /** 远端分支名列表。 */
     fun remoteBranches(
         env: LinuxEnv,
         root: File,
-    ): List<String> = run(env, root, listOf("branch", "-r", "--format=%(refname:short)")).lines()
+    ): List<String> = run(env, root, listOf("branch", "-r", "--format=%(refname:short)")).data().lines().filter { it.isNotBlank() }
+
+    /**
+     * 已配置的远端名（#96）。
+     *
+     * 拉取/推送入口的可见性必须按这个判断，而不是 `branch -r`：
+     * 刚 `remote add`、还没 fetch 过的仓库 branch -r 是空的，
+     * 按它判断会让入口根本不出现，用户无法完成第一次推送。
+     */
+    fun remotes(
+        env: LinuxEnv,
+        root: File,
+    ): List<String> = remotesOrNull(env, root) ?: emptyList()
+
+    /** 远端名列表，读失败返回 null（OCR #825）：失败折叠成空会让拉取/推送从菜单消失。 */
+    fun remotesOrNull(
+        env: LinuxEnv,
+        root: File,
+    ): List<String>? {
+        val r = run(env, root, listOf("remote"))
+        return if (r.ok) r.output.lines().filter { it.isNotBlank() } else null
+    }
+
+    /** 某个远端的 fetch URL；不存在时返回空串。 */
+    fun remoteUrl(
+        env: LinuxEnv,
+        root: File,
+        name: String,
+    ): String {
+        if (!isSafeRef(name)) return ""
+        return run(env, root, listOf("remote", "get-url", name)).let { if (it.ok) it.output.trim() else "" }
+    }
+
+    /** 添加或改写远端 URL。已存在同名远端时走 set-url，避免 "remote already exists"。 */
+    fun setRemote(
+        env: LinuxEnv,
+        root: File,
+        name: String,
+        url: String,
+    ): Result {
+        if (!isSafeRef(name)) return Result(false, "远端名不合法：$name")
+        // 与 clone 同一套校验（OCR #825）：手写的换行检查比 isSafeUrl 弱，
+        // 漏其他控制字符与空格；ext::/fd:: 传输会在 pull/push 时执行外部命令。
+        if (!isSafeUrl(url)) return Result(false, "远端地址不合法：$url")
+        val exists = remotes(env, root).contains(name)
+        return if (exists) {
+            run(env, root, listOf("remote", "set-url", name, url))
+        } else {
+            run(env, root, listOf("remote", "add", name, url))
+        }
+    }
 
     /** 单个提交的完整信息。 */
     fun show(
@@ -192,33 +418,134 @@ object Git {
         env: LinuxEnv,
         root: File,
         name: String,
-    ): Result = run(env, root, listOf("checkout", name))
+    ): Result {
+        if (!isSafeRef(name)) return Result(false, "分支名不合法：$name")
+        return run(env, root, listOf("checkout", name))
+    }
 
+    /**
+     * 分支/引用名是否安全。
+     *
+     * 以 `-` 开头的名字会被 git 当成选项（例如 `--orphan`），能改配置甚至执行外部命令；
+     * 空白、控制字符与 `..` 也会让参数越过单值语义。这里在不误伤正常分支名的前提下挡掉它们。
+     */
+    internal fun isSafeRef(value: String): Boolean {
+        if (value.isEmpty() || value.startsWith("-")) return false
+        if (value.contains("..") || value.contains("//")) return false
+        return value.none { it.code < 0x20 || it in FORBIDDEN_REF_CHARS }
+    }
+
+    /**
+     * 引用名里不允许出现的字符（OCR low #831）。
+     *
+     * 原来在 [isSafeRef] 里每次调用现构一个 `setOf`，而这个函数对每个分支名、
+     * 远端名、起点名都要跑，`checkoutTracking` 一次就调两遍。提到对象级只分配一次。
+     */
+    private val FORBIDDEN_REF_CHARS = charArrayOf('~', '^', ':', '?', '*', '[', '\\', ' ')
+
+    /**
+     * 远端地址是否安全：挡选项写法、控制字符，以及危险传输（OCR #825）。
+     * `ext::sh -c …` 会在 pull/push 时以伪造 root 身份执行外部命令，
+     * `fd::` 同理可接任意文件描述符；两者一律拒绝。
+     */
+    internal fun isSafeUrl(value: String): Boolean =
+        value.isNotBlank() &&
+            !value.startsWith("-") &&
+            !value.startsWith("ext::") &&
+            !value.startsWith("fd::") &&
+            value.none { it.code < 0x20 || it == ' ' }
+
+    /**
+     * 检出远端分支：在本地建同名（去掉 remote 前缀）分支并跟踪它。
+     *
+     * 直接 `git checkout origin/x` 会进游离 HEAD，用户在分支页点「检出」就得到一个
+     * 不能提交的状态。这里显式 -b，语义与命令行一致。
+     */
+    fun checkoutTracking(
+        env: LinuxEnv,
+        root: File,
+        remoteBranch: String,
+    ): Result {
+        val local = remoteBranch.substringAfter('/')
+        if (local.isEmpty()) return Result(false, "分支名不合法：$remoteBranch")
+        if (!isSafeRef(local) || !isSafeRef(remoteBranch)) {
+            return Result(false, "分支名不合法：$remoteBranch")
+        }
+        val created = run(env, root, listOf("checkout", "-b", local, "--track", remoteBranch))
+        if (created.ok) return created
+        // 本地同名分支已存在（重复检出已 fetch 的远端分支是常态，OCR #825）：
+        // 对齐 git DWIM——切到既有分支并把上游指到该远端分支。
+        if (localBranches(env, root).contains(local)) {
+            val switched = run(env, root, listOf("checkout", local))
+            if (!switched.ok) return switched
+            run(env, root, listOf("branch", "--set-upstream-to", remoteBranch, local))
+            return switched
+        }
+        return created
+    }
+
+    /** 当前 HEAD 的完整 hash；没有提交或不在仓库里时返回空串。 */
+    fun headHash(
+        env: LinuxEnv,
+        root: File,
+    ): String {
+        val result = run(env, root, listOf("rev-parse", "HEAD"))
+        return if (result.ok) {
+            result.output
+                .trim()
+                .lineSequence()
+                .firstOrNull()
+                .orEmpty()
+        } else {
+            ""
+        }
+    }
+
+    /**
+     * 创建分支。[checkout] 决定是否同时切过去（#88）。
+     *
+     * 之前无论哪个入口都是 `checkout -b`，UI 却只说「新建分支」，
+     * 用户以为只是建了个引用，实际 HEAD 已经切走、后续提交落到新分支。
+     * 现在两种语义分开，由调用方明确选择。
+     */
     fun createBranch(
         env: LinuxEnv,
         root: File,
         name: String,
         startPoint: String?,
-    ): Result =
-        if (startPoint.isNullOrEmpty()) {
-            run(env, root, listOf("checkout", "-b", name))
-        } else {
-            run(env, root, listOf("checkout", "-b", name, startPoint))
+        checkout: Boolean = true,
+    ): Result {
+        if (!isSafeRef(name)) return Result(false, "分支名不合法：$name")
+        if (!startPoint.isNullOrEmpty() && !isSafeRef(startPoint)) {
+            return Result(false, "起点不合法：$startPoint")
         }
+        val verb = if (checkout) listOf("checkout", "-b") else listOf("branch")
+        return if (startPoint.isNullOrEmpty()) {
+            run(env, root, verb + name)
+        } else {
+            run(env, root, verb + listOf(name, startPoint))
+        }
+    }
 
     fun deleteBranch(
         env: LinuxEnv,
         root: File,
         name: String,
         force: Boolean,
-    ): Result = run(env, root, listOf("branch", if (force) "-D" else "-d", name))
+    ): Result {
+        if (!isSafeRef(name)) return Result(false, "分支名不合法：$name")
+        return run(env, root, listOf("branch", if (force) "-D" else "-d", name))
+    }
 
     fun merge(
         env: LinuxEnv,
         root: File,
         name: String,
         noFastForward: Boolean,
-    ): Result = run(env, root, if (noFastForward) listOf("merge", "--no-ff", name) else listOf("merge", name))
+    ): Result {
+        if (!isSafeRef(name)) return Result(false, "分支名不合法：$name")
+        return run(env, root, if (noFastForward) listOf("merge", "--no-ff", name) else listOf("merge", name))
+    }
 
     fun mergeAbort(
         env: LinuxEnv,
@@ -230,23 +557,50 @@ object Git {
         root: File,
     ): Result = run(env, root, listOf("pull", "--ff-only"), timeoutMs = NETWORK_TIMEOUT_MS)
 
+    /**
+     * 推送。
+     *
+     * 新仓库（init + remote add）第一次推送没有上游，裸 `push` 必然失败。
+     * 命中这种错误时补一次 `--set-upstream`，用当前分支名与唯一的远端。
+     */
     fun push(
         env: LinuxEnv,
         root: File,
-    ): Result = run(env, root, listOf("push"), timeoutMs = NETWORK_TIMEOUT_MS)
+    ): Result {
+        val first = run(env, root, listOf("push"), timeoutMs = NETWORK_TIMEOUT_MS)
+        if (first.ok || !first.output.contains("no upstream branch")) return first
+        // 只有恰好一个远端时才自动设上游（#783）：多远端下取第一个会把提交
+        // 推到恰好排在前面的那个远端，属于不可逆的数据外泄。
+        val decision =
+            GitPushPolicy.decide(
+                firstError = first.output,
+                remotes = run(env, root, listOf("remote")).data().lines(),
+                branch = branchOrNull(env, root),
+            )
+        val remote = decision.remote ?: return Result(false, first.output + "\n" + decision.reason)
+        return run(
+            env,
+            root,
+            listOf("push", "--set-upstream", remote, decision.branch),
+            timeoutMs = NETWORK_TIMEOUT_MS,
+        )
+    }
 
     /** 克隆远程仓库到指定目录。网络操作，超时放宽到 10 分钟。 */
     fun clone(
         env: LinuxEnv,
         url: String,
         targetDir: File,
-    ): Result =
-        run(
+    ): Result {
+        // 以 `-` 开头的地址会被 git 当成选项（--upload-pack 之类可执行外部命令）。
+        if (!isSafeUrl(url)) return Result(false, "仓库地址不合法：$url")
+        return run(
             env,
             targetDir.parentFile ?: targetDir,
             listOf("clone", url, targetDir.name),
             timeoutMs = CLONE_TIMEOUT_MS,
         )
+    }
 
     /** 组装展示用的状态摘要。 */
     fun summarize(
@@ -306,7 +660,16 @@ object Git {
     fun conflicts(
         env: LinuxEnv,
         root: File,
-    ): List<String> = run(env, root, listOf("diff", "--name-only", "--diff-filter=U")).lines()
+    ): List<String> = conflictsOrNull(env, root) ?: emptyList()
+
+    /** 冲突列表，读失败返回 null（OCR #825）：失败折叠成空会误报「没有冲突文件」。 */
+    fun conflictsOrNull(
+        env: LinuxEnv,
+        root: File,
+    ): List<String>? {
+        val r = run(env, root, listOf("diff", "--name-only", "--diff-filter=U"))
+        return if (r.ok) r.output.lines().filter { it.isNotBlank() } else null
+    }
 
     /** 全部标记为已解决（不改变内容，只进暂存区）。 */
     fun addAll(
@@ -325,8 +688,11 @@ object Git {
         env: LinuxEnv,
         root: File,
     ): Result {
-        repairObjectDirs(root)
-        val first = run(env, root, listOf("add", "-A"))
+        // OCR low #519：先直接 add；健康仓库不再每次多建 256 个分片目录、重写 info/exclude。
+        // 只有命中对象库缺失类错误时才修复并重试（下面 broken 分支）。
+        // 显式限定为当前工作区目录：工作区只是父仓库的子目录时，裸 `add -A`
+        // 会把整棵树（含工作区之外）的改动一起暂存，界面显示的变更数却只有子目录。
+        val first = run(env, root, listOf("add", "-A", "--", "."))
         if (first.ok) return first
         val broken =
             first.output.contains("unable to write file") ||
@@ -334,7 +700,7 @@ object Git {
                 first.output.contains("unable to index file")
         if (!broken) return first
         repairObjectDirs(root)
-        return run(env, root, listOf("add", "-A"))
+        return run(env, root, listOf("add", "-A", "--", "."))
     }
 
     /**
@@ -345,14 +711,19 @@ object Git {
      */
     private fun repairObjectDirs(root: File) {
         val gitDir = resolveGitDir(root) ?: return
-        val objects = File(gitDir, "objects")
+        // worktree / 子模块的 gitdir 里没有对象库，真正的 objects 在 commondir 指向的
+        // 公共目录（通常是父仓库的 .git）。不读 commondir 就会把分片建到无效路径，
+        // 修复看起来成功、实际没修到，info/exclude 也写错地方（#520）。
+        val commonDir = resolveCommonDir(gitDir)
+        val objects = File(commonDir, "objects")
         File(objects, "info").mkdirs()
         File(objects, "pack").mkdirs()
         for (i in 0..255) {
             File(objects, String.format("%02x", i)).mkdirs()
         }
         runCatching {
-            val exclude = File(gitDir, "info/exclude")
+            // exclude 属于公共目录：写在 worktree 私有目录里不会生效。
+            val exclude = File(commonDir, "info/exclude")
             exclude.parentFile?.mkdirs()
             val text = if (exclude.isFile) exclude.readText() else ""
             if (text.lineSequence().none { it.trim() == ".coda/" }) {
@@ -360,6 +731,33 @@ object Git {
                 exclude.writeText(text + sep + ".coda/\n")
             }
         }
+    }
+
+    /**
+     * gitdir 下的 commondir 指向公共目录；没有该文件就是普通仓库，公共目录即自身。
+     *
+     * 相对路径按 gitdir 解析（git 的约定），并同样限定在合理范围内，
+     * 避免仓库内容指定任意目录后我们往那里写文件。
+     */
+    private fun resolveCommonDir(gitDir: File): File {
+        val marker = File(gitDir, "commondir")
+        if (!marker.isFile) return gitDir
+        val raw = runCatching { marker.readText().trim() }.getOrNull()
+        if (raw.isNullOrEmpty()) return gitDir
+        val candidate = if (File(raw).isAbsolute) File(raw) else File(gitDir, raw)
+        val target = runCatching { candidate.canonicalFile }.getOrNull() ?: return gitDir
+        val base = runCatching { gitDir.canonicalFile }.getOrElse { gitDir.absoluteFile }
+        // 公共目录只认 gitdir 自身或其后代（OCR #825）：旧谓词接受任意祖先，
+        // 仓库给的 commondir=../../../.. 会解析到 /sdcard/Download 之类的
+        // 公共位置，256 个分片目录与 info/exclude 全建到任何 .git 之外。
+        // linked worktree 的合法 commondir 是主仓库 .git（gitdir 的兄弟），
+        // 以 .git 结尾且与 gitdir 同属一个父树才放行。
+        val acceptable =
+            target == base ||
+                target.path.startsWith(base.path + File.separator) ||
+                (target.name == ".git" &&
+                    target.parentFile?.parentFile == base.parentFile?.parentFile)
+        return if (acceptable) target else gitDir
     }
 
     /** 解析真实的 .git 目录：普通仓库是目录，worktree/子模块是带 gitdir 的文件。 */
@@ -373,8 +771,23 @@ object Git {
                 }.getOrNull()
             val path = line?.removePrefix("gitdir:")?.trim()
             if (!path.isNullOrEmpty()) {
-                val target = File(path)
-                return if (target.isAbsolute) target else File(root, path)
+                val raw = if (File(path).isAbsolute) File(path) else File(root, path)
+                val base = runCatching { root.canonicalFile }.getOrElse { root.absoluteFile }
+                val target = runCatching { raw.canonicalFile }.getOrElse { return null }
+                // `.git` 文件的内容来自仓库本身，而仓库内容可能由 Agent 或远程代码写进来：
+                // 不限定范围就相当于让仓库指定任意目录当 gitdir，随后修对象目录时会写到那里。
+                // 只认工作区树内的目标（OCR #825）：path.contains("/.git/")
+                // 会放行 /sdcard/Download/evil/.git/x 这类任意位置。
+                // worktree 的 gitdir 在主仓库 .git/worktrees/<name> 下，
+                // 允许相邻 .git 目录（同一父树）覆盖该布局。
+                val inside =
+                    target == base ||
+                        target.path.startsWith(base.path + File.separator) ||
+                        ((target.name == ".git" || target.parentFile?.name == ".git" ||
+                            target.parentFile?.parentFile?.name == ".git") &&
+                            target.parentFile?.parentFile?.parentFile == base.parentFile)
+                if (!inside) return null
+                return target
             }
         }
         return null
@@ -386,6 +799,24 @@ object Git {
         root: File,
         file: String,
     ): Result = run(env, root, listOf("add", "--", file))
+
+    /**
+     * 批量标记已解决（OCR #825）：逐文件 add 每个都起一次 proot+git，
+     * 几十个冲突的合并要跑几分钟。git 接受多 pathspec，按 64 个一批。
+     */
+    fun addFiles(
+        env: LinuxEnv,
+        root: File,
+        files: List<String>,
+    ): Result {
+        if (files.isEmpty()) return Result(true, "")
+        var last = Result(true, "")
+        for (chunk in files.chunked(64)) {
+            last = run(env, root, listOf("add", "--") + chunk)
+            if (!last.ok) return last
+        }
+        return last
+    }
 
     /** 完成合并提交：用 merge 已经写好的信息，不再追问用户。 */
     fun commitMerge(
@@ -415,7 +846,12 @@ object Git {
         file: String,
         limit: Int = 60_000,
     ): String {
-        val target = File(root, file)
+        val base = runCatching { root.canonicalFile }.getOrElse { root.absoluteFile }
+        val target = runCatching { File(root, file).canonicalFile }.getOrElse { return "路径无效：$file" }
+        // 冲突文件名同样来自仓库内容；放开 `..` 就能把它变成「读任意文件」。
+        if (target != base && !target.path.startsWith(base.path + File.separator)) {
+            return "路径越界：$file"
+        }
         if (!target.isFile) return "读不到文件：$file"
         val text = runCatching { target.readText() }.getOrElse { return "读取失败：$file" }
         return if (text.length > limit) text.take(limit) + "\n\n（内容过长，已截断）" else text

@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, List, Optional
 
+import asyncio
 import json
 
 from src.core.tooling import (
@@ -15,12 +16,247 @@ from src.core.tooling import (
 
 _controller: Any = None
 
+# context_run_terminal 对模型宣称是「只读检查」，此前只有提示词约束，实际能执行任意命令。
+# 这里把声明落到实现：只放行只读命令，拒绝重定向、命令串联与子命令替换。
+_READONLY_COMMANDS = frozenset(
+    {
+        "grep",
+        "rg",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "find",
+        "pwd",
+        "file",
+        "stat",
+        "diff",
+        "du",
+        "tree",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "echo",
+        "which",
+        "basename",
+        "dirname",
+        "realpath",
+    }
+)
+
+# git 只能跑这些只读子命令；clean / reset / checkout / apply 等会改工作区，一律拒绝。
+_GIT_READONLY_SUBCOMMANDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "branch",
+        "rev-parse",
+        "ls-files",
+        "grep",
+        "blame",
+        "remote",
+        "describe",
+        "shortlog",
+        "cat-file",
+        "count-objects",
+        "diff-tree",
+        "ls-tree",
+        "merge-base",
+        "name-rev",
+        "rev-list",
+        "show-ref",
+        "tag",
+    }
+)
+
+# 这些写法能借只读命令写盘或执行命令，按出现即拒绝处理。
+_BANNED_FLAGS = (
+    "-delete",
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "-fprint",
+    "-fls",
+    "--output",
+    "--in-place",
+    # 这些能让只读命令起进程或调用分页器执行任意命令。
+    "--open-files-in-pager",
+)
+# 必须按**完整 token**匹配的禁用选项（#794）。
+# `--pre` 用子串匹配会连带命中 `--pretty` / `--pretty=format:...`，
+# 而那是 git log/diff/show 最常用的只读选项，等于把这些命令全禁掉。
+_BANNED_EXACT_FLAGS = ("--pre",)
+
+_SHELL_WRITE_TOKENS = (">", "<", "`", "$(", "${", "&&", "||", ";", "\n", "\r")
+
+
+# git branch / tag 只读列出时允许出现的选项（#795）。
+# 白名单而非黑名单：写操作的花样太多（长选项、位置参数、缩写），
+# 黑名单永远追不完，而列出用法是有限且稳定的。
+_BRANCH_LIST_FLAGS = {
+    "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose",
+    "--show-current", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--sort", "--format", "--color", "--no-color", "--column",
+    "--no-column", "--abbrev", "--no-abbrev", "-q", "--quiet", "--ignore-case",
+}
+_TAG_LIST_FLAGS = {
+    "-l", "--list", "-n", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--sort", "--format", "--color", "--no-color", "--column",
+    "--no-column", "-i", "--ignore-case", "--omit-empty",
+}
+# 这些选项后面跟一个值（提交、格式串），值本身不是位置参数。
+# 注意 --list/-l 不在这里：它们是布尔模式开关，模式是**位置参数**，
+# 把它们当吃值选项会盲目吞掉下一个 token——`--list --unset-upstream`
+# 里的写选项就被当成「值」放过去了（OCR high）。
+_REF_VALUE_FLAGS = {
+    "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+    "--sort", "--format", "--abbrev", "-n",
+}
+# --color[=<when>] / --column[=<options>] 的可选值只能用 `=` 附着，
+# 裸用时不消费下一个 token，所以它们不在 _REF_VALUE_FLAGS 里（OCR high）。
+def _ref_listing_violation(sub: str, args: list) -> Optional[str]:
+    """branch/tag 只允许「列出」用法；其余一律拒绝。"""
+    allowed = _BRANCH_LIST_FLAGS if sub == "branch" else _TAG_LIST_FLAGS
+    # 列出模式（`--list v*` / `-l 'release-*'`）是位置参数，但只在
+    # 显式出现过 --list/-l 之后才允许，且必须跟在它后面。
+    expect_pattern = False
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            # 吃值选项的值不得长得像选项：`--sort --delete` 里的 --delete
+            # 不是值而是写操作，吞掉它等于放行（OCR high）。
+            if arg.startswith("-"):
+                return f"只读检查不允许：git {sub} 的选项值不能是另一个选项（{arg}）"
+            continue
+        if not arg.startswith("-"):
+            if expect_pattern:
+                # --list/-l 后面的模式：合法的列出用法。
+                expect_pattern = False
+                continue
+            # 位置参数：`git branch new HEAD` / `git tag v1` 都是创建。
+            return f"只读检查不允许：git {sub} 只能列出，不能带位置参数（那会创建或删除引用）"
+        name = arg.split("=", 1)[0]
+        if name not in allowed:
+            return f"只读检查不允许 git {sub} {name}（只接受列出类选项）"
+        if name in {"--list", "-l"}:
+            # `--list=v*` 自带模式；裸 --list 允许后面跟一个模式。
+            expect_pattern = "=" not in arg
+            continue
+        expect_pattern = False
+        # `--sort=xxx` 自带值；`--sort xxx` 的值在下一个 token。
+        # --color/--column 的可选值只能 = 附着，裸用不吞下一个。
+        if "=" not in arg and name in _REF_VALUE_FLAGS:
+            skip_next = True
+    return None
+
+
+def _readonly_violation(command: str) -> Optional[str]:
+    """返回拒绝原因；None 表示这条命令可以执行。"""
+
+    text = command.strip()
+    if not text:
+        return "命令为空"
+    for token in _SHELL_WRITE_TOKENS:
+        if token in text:
+            return f"只读检查不允许出现 {repr(token)}（重定向、命令串联、子命令替换或换行）"
+    lowered = text.lower()
+    for flag in _BANNED_FLAGS:
+        if flag in lowered:
+            return f"只读检查不允许使用 {flag}"
+    # 命令经 /bin/bash -lc 执行：bash 会剥掉引号与反斜杠后才把参数交给程序。
+    # 按原始空白切分会把 `'--pre=evil'`、`--p're'` 当成无害 token 放行（OCR high）。
+    # 用 shlex 按 POSIX 规则分词；引号不闭合等分词失败一律拒绝（fail-closed）。
+    # 但 shlex 不建模 brace expansion 与变量词拆分（OCR 复审 high）：
+    # `--list {victim,-d}` 分词后是一个无害模式，bash 展开后却是删分支。
+    # 只读检查用不到这些展开，出现花括号/美元符一律拒绝。
+    # 波浪号只在 token 开头才是家目录展开：`HEAD~1` 是合法 revision，不能误杀。
+    for ch in ("{", "}", "$"):
+        if ch in text:
+            return f"只读检查不允许出现 {ch}（brace/变量展开无法在守卫侧核实）"
+    # 路径通配同样不建模（OCR r5 high）：`git diff *` 里若工作区有名为
+    # `--output=evil` 的文件（Coding Agent 自己就能创建），bash 展开后
+    # 它变成一个新 token 被目标程序当选项解析。
+    # 但 `git tag --list v*` 的模式是合法列出用法，不能误杀：
+    # 拒绝「以通配开头」的 token（展开结果落在词首才可能被当选项），
+    # `v*` 这类值内通配交给程序自己处理。以 - 开头且含通配的 token
+    # 一律拒绝（含 `--sort=*`）：选项名本身不含通配，含通配的「选项」
+    # 一定是 glob，展开后可能变成任意选项（OCR r6 high、r7 low）。
+    import shlex as _shlex
+    try:
+        _raw_tokens = _shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return "只读检查不允许：命令引号不闭合或无法按 shell 规则分词"
+    for _tok in _raw_tokens:
+        if _tok and _tok[0] in "*?[":
+            return "只读检查不允许以通配符开头的词（展开后的词无法在守卫侧核实）"
+        # 以 - 开头且含通配的 token 同样危险（OCR r6 high）：`git diff -*`
+        # 展开后可能变成 --output=evil 这样的选项。选项名本身不含通配，
+        # 含通配的「选项」一定是 glob，拒绝。
+        if _tok.startswith("-") and any(c in _tok for c in "*?["):
+            return "只读检查不允许含通配的选项形态（展开后可能变成任意选项）"
+    import re
+    if re.search(r"(^|\s)~", text):
+        return "只读检查不允许以 ~ 开头的路径（家目录展开无法在守卫侧核实）"
+    import shlex
+    try:
+        parts = shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return "只读检查不允许：命令引号不闭合或无法按 shell 规则分词"
+    if not parts:
+        return "命令为空"
+    # 按完整 token 判：`--pre` 与 `--pre=x` 拒绝，`--pretty` 放行（#794）。
+    for token in parts:
+        low = token.lower()
+        for flag in _BANNED_EXACT_FLAGS:
+            if low == flag or low.startswith(flag + "="):
+                return f"只读检查不允许使用 {flag}"
+    first = parts[0].split("/")[-1]
+    # sort/tree/uniq/du 的 -o 会把结果写进文件，属于写操作。
+    if first in {"sort", "tree", "uniq", "du"} and "-o" in parts[1:]:
+        return f"{first} -o 会写文件，只读检查不允许"
+    if first == "git":
+        if len(parts) < 2 or parts[1].startswith("-"):
+            return "git 需要明确的只读子命令，例如 git status / git diff / git log"
+        if parts[1] not in _GIT_READONLY_SUBCOMMANDS:
+            return f"git {parts[1]} 会修改仓库，只读检查不允许"
+        args = parts[2:]
+        # branch/tag 既可能只读列出，也可能写 refs。
+        #
+        # 改成**白名单**（#795）：原来是黑名单，只挡了几个短选项，
+        # `--delete/--move/--copy/--force/--annotate/--sign/--message/--file`
+        # 以及位置参数建分支（`git branch new HEAD`）全部绕过。
+        # 这个函数是唯一的屏障——命令最终经 /bin/bash -lc 在宿主环境执行。
+        if parts[1] in {"branch", "tag"}:
+            why = _ref_listing_violation(parts[1], args)
+            if why:
+                return why
+        # -O 只对 git grep 有风险（--open-files-in-pager 会拉起分页器执行命令）；
+        # git diff/log 的 -O<orderfile> 是只读选项，一律拒绝会误伤正常命令（OCR low #832）。
+        if parts[1] == "grep" and "-O" in args:
+            return "只读检查不允许 git grep -O（会启动分页器执行命令）"
+        return None
+    if first not in _READONLY_COMMANDS:
+        return f"只读检查不允许执行 {first}；可用命令：grep、ls、cat、head、tail、wc、find、git（只读子命令）等"
+    return None
+
 
 def configure_host_controller(controller: Any) -> None:
     """由 Android 桥注入宿主控制器；None 表示不提供该工具。"""
 
     global _controller
     _controller = controller
+
+
+def get_host_controller() -> Any:
+    """读当前注入的控制器，供桥判断自己是否还是最新的注入方。"""
+
+    return _controller
 
 
 def get_read_file_spec() -> ToolSpec:
@@ -46,6 +282,8 @@ def get_terminal_spec() -> ToolSpec:
         description=(
             "只在当前工作区运行只读检查命令，用于核验 Coding Agent 的成果或补充上下文。"
             "不得用它直接替用户完成开发任务，不得执行破坏性命令、后台常驻服务或交互式程序。"
+            "实现层有白名单：可用 grep、rg、ls、cat、head、tail、wc、find（不带 -delete/-exec）、"
+            "git 的只读子命令（status/diff/log/show/branch 等）；出现重定向、命令串联、换行或其它命令会被直接拒绝。"
         ),
         parameters_schema={
             "type": "object",
@@ -242,7 +480,7 @@ class CodingAgentToolProvider(ToolProvider):
             )
         if invocation.tool_name == "session_list":
             try:
-                payload = json.loads(str(_controller.listSessions()))
+                payload = json.loads(str(await asyncio.to_thread(_controller.listSessions)))
             except Exception as exc:
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
@@ -261,7 +499,7 @@ class CodingAgentToolProvider(ToolProvider):
         if invocation.tool_name == "model_list":
             session_id = str(invocation.arguments.get("session_id") or "").strip()
             try:
-                payload = json.loads(str(_controller.listModels(session_id)))
+                payload = json.loads(str(await asyncio.to_thread(_controller.listModels, session_id)))
             except Exception as exc:
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
@@ -281,7 +519,8 @@ class CodingAgentToolProvider(ToolProvider):
             try:
                 payload = json.loads(
                     str(
-                        _controller.selectModel(
+                        await asyncio.to_thread(
+                            _controller.selectModel,
                             str(invocation.arguments.get("session_id") or ""),
                             str(invocation.arguments.get("provider_id") or ""),
                             str(invocation.arguments.get("model") or ""),
@@ -303,7 +542,8 @@ class CodingAgentToolProvider(ToolProvider):
             try:
                 payload = json.loads(
                     str(
-                        _controller.approveTool(
+                        await asyncio.to_thread(
+                            _controller.approveTool,
                             str(invocation.arguments.get("request_key") or "").strip(),
                             str(invocation.arguments.get("decision") or ""),
                         )
@@ -321,7 +561,9 @@ class CodingAgentToolProvider(ToolProvider):
             )
         if invocation.tool_name == "context_read_file":
             try:
-                payload = json.loads(str(_controller.readFile(str(invocation.arguments.get("path") or ""))))
+                payload = json.loads(
+                    str(await asyncio.to_thread(_controller.readFile, str(invocation.arguments.get("path") or "")))
+                )
             except Exception as exc:
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
@@ -333,11 +575,18 @@ class CodingAgentToolProvider(ToolProvider):
                 error_message=None if payload.get("ok") else str(payload.get("message") or "读取失败"),
             )
         if invocation.tool_name == "context_run_terminal":
+            command = str(invocation.arguments.get("command") or "")
+            violation = _readonly_violation(command)
+            if violation:
+                return ToolExecutionResult(
+                    tool_name=invocation.tool_name, success=False, error_message=violation
+                )
             try:
                 payload = json.loads(
                     str(
-                        _controller.runTerminal(
-                            str(invocation.arguments.get("command") or ""),
+                        await asyncio.to_thread(
+                            _controller.runTerminal,
+                            command,
                             int(invocation.arguments.get("timeout_seconds") or 20),
                         )
                     )
@@ -369,7 +618,7 @@ class CodingAgentToolProvider(ToolProvider):
             )
         try:
             response: Dict[str, Any] = json.loads(
-                str(_controller.controlSession(action, text, session_id))
+                str(await asyncio.to_thread(_controller.controlSession, action, text, session_id))
             )
         except Exception as exc:
             return ToolExecutionResult(

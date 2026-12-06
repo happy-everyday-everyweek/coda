@@ -28,8 +28,35 @@ class PromptEditorActivity : BaseActivity() {
     private var title = ""
     private var hint = ""
 
-    /** 进入页面时的内容，用于判断有没有未保存的修改。 */
-    private var initial = ""
+    /**
+     * 加载与保存的闸门（#739、#741）。
+     *
+     * 判定逻辑在 [com.coda.mobileui.core.PromptLoadGate] 里单测：
+     * 加载期间用户输入、读失败这两条分支都会导致整份提示词被覆盖，
+     * 而它们只在真机的时序缝隙里出现。
+     */
+    private val gate = com.coda.mobileui.core.PromptLoadGate()
+
+    /**
+     * 用户是否真的动过输入框。
+     *
+     * 不能用「输入框非空」代替：旋转或进程重建时 Android 会先恢复 EditText 的内容，
+     * 异步读盘还没回来，那份恢复内容会被误判成「加载期间的输入」，
+     * 于是磁盘正文不套用、保存闸门永久关闭——用户其实什么都没改。
+     */
+    private var userEdited = false
+
+    /** 保存进行中：避免连点提交两次写盘，把基线记账弄乱。 */
+    private var saving = false
+
+    /** 正在用代码回填正文：这段时间的文本变化不算用户编辑。 */
+    private var applyingText = false
+    /**
+     * 读盘代际（OCR #826）：恢复默认/保存与在途 readAsync 排在同一单线程
+     * 执行器上，迟到的读结果会把刚删掉的内容重新回填。发起写操作时递增
+     * 代际，旧读回调对不上号直接丢弃。
+     */
+    private var readGeneration = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,19 +74,56 @@ class PromptEditorActivity : BaseActivity() {
             intent.getStringExtra(EXTRA_TITLE)
                 ?: if (scope == SCOPE_WORKSPACE) "工作区提示词" else "用户级提示词"
         hint = intent.getStringExtra(EXTRA_HINT) ?: ""
-        initial = AgentPrompt.read(file)
         setContentView(buildUi())
-        input.setText(initial)
-        input.setSelection(input.text.length)
         updateMeta()
+        loadFromDisk()
         onBackPressedDispatcher.addCallback(
             this,
             object : androidx.activity.OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (input.text.toString() != initial) confirmDiscard() else finish()
+                    if (input.text.toString() != gate.initial) confirmDiscard() else finish()
                 }
             },
         )
+    }
+
+    /**
+     * 读文件放到 IO 线程：大提示词或慢存储上，主线程 readText 会卡顿甚至 ANR（#173）。
+     *
+     * 读失败与加载期间的用户输入都不开保存闸门（#739、#741），并给出重新加载入口。
+     */
+    private fun loadFromDisk() {
+        val gen = ++readGeneration
+        AgentPrompt.readAsync(file) { read ->
+            if (isFinishing || isDestroyed) return@readAsync
+            // 写操作已发起：这份读结果过期，回填会覆盖刚保存/删除的内容。
+            if (gen != readGeneration) return@readAsync
+            // 只看真实输入标志：旋转/进程重建恢复的正文不算「加载期间输入」。
+            val typed = if (userEdited) input.text.toString() else ""
+            val d = gate.onLoaded(read, typed = typed)
+            d.applyText?.let {
+                applyingText = true
+                try {
+                    input.setText(it)
+                    input.setSelection(input.text.length)
+                } finally {
+                    applyingText = false
+                }
+                userEdited = false
+            }
+            // 两种问题合成一条提示：两条 LENGTH_LONG 会互相顶掉，
+            // 真正的失败原因反而看不见。
+            val msg =
+                when {
+                    d.error != null && d.needsReload ->
+                        "读取失败：${d.error}；你在加载期间的输入已保留，可点「重新加载」取回磁盘正文"
+                    d.error != null -> "读取失败：${d.error}；可点「重新加载」重试"
+                    d.needsReload -> "加载期间已输入内容，未套用磁盘正文；可点「重新加载」用磁盘内容替换，或先复制你的输入"
+                    else -> null
+                }
+            msg?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+            updateMeta()
+        }
     }
 
     private fun buildUi(): View {
@@ -99,6 +163,18 @@ class PromptEditorActivity : BaseActivity() {
                 ellipsize = android.text.TextUtils.TruncateAt.END
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        // 重新加载入口：读失败或加载期间输入后闸门会关闭，没有它就只剩「返回重进」
+        // 这条死路，而用户刚打的字只能靠放弃修改丢掉——正是本次要防的丢数据。
+        bar.addView(
+            TextView(this).apply {
+                text = "重新加载"
+                textSize = 15f
+                setTextColor(onSurfaceVariant)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener { confirmReload() }
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         bar.addView(
             TextView(this).apply {
@@ -161,7 +237,12 @@ class PromptEditorActivity : BaseActivity() {
                     count: Int,
                 ) = Unit
 
-                override fun afterTextChanged(s: android.text.Editable?) = updateMeta()
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    // 只有真实输入才置位；setText 回填与视图状态恢复都会先把
+                    // userEdited 置回 false，避免把它们当成用户编辑。
+                    if (!applyingText) userEdited = true
+                    updateMeta()
+                }
             },
         )
         root.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -181,15 +262,63 @@ class PromptEditorActivity : BaseActivity() {
         meta.text = "${input.text.length} 字"
     }
 
-    private fun saveAndFinish() {
-        val err = AgentPrompt.save(file, input.text.toString())
-        if (err != null) {
-            Toast.makeText(this, "保存失败：$err", Toast.LENGTH_LONG).show()
+    /**
+     * 重新加载磁盘正文。
+     *
+     * 有未保存输入时先确认：重新加载会用磁盘内容替换编辑框，
+     * 不能悄悄把用户刚打的字冲掉。
+     */
+    private fun confirmReload() {
+        if (!userEdited || input.text.isEmpty()) {
+            userEdited = false
+            loadFromDisk()
             return
         }
-        Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
-        setResult(RESULT_OK)
-        finish()
+        CodaSheet(this)
+            .compact()
+            .title("重新加载")
+            .subtitle("将用磁盘上的正文替换当前编辑内容，未保存的输入会丢失")
+            .secondaryAction("取消") { it.dismiss() }
+            .primaryAction("替换并重载") { sheet ->
+                sheet.dismiss()
+                applyingText = true
+                try {
+                    input.setText("")
+                } finally {
+                    applyingText = false
+                }
+                userEdited = false
+                loadFromDisk()
+            }
+            .show()
+    }
+
+    private fun saveAndFinish() {
+        // 连点保护：单线程执行器上排两次写盘会让基线记账竞态。
+        if (saving) return
+        // 正文还没可信地读进来就保存，会把磁盘上的内容覆盖成几个字或空（#739、#741）。
+        if (!gate.canSave) {
+            Toast.makeText(this, "正文尚未就绪，暂不能保存；可点「重新加载」重试", Toast.LENGTH_LONG).show()
+            return
+        }
+        saving = true
+        readGeneration++
+        val body = input.text.toString()
+        // 写盘也走 IO 线程（#173）；失败时保持页面打开，让用户能重试。
+        AgentPrompt.saveAsync(file, body) { err ->
+            saving = false
+            if (isFinishing || isDestroyed) return@saveAsync
+            if (err != null) {
+                gate.onSaveFailed()
+                Toast.makeText(this, "保存失败：$err", Toast.LENGTH_LONG).show()
+                return@saveAsync
+            }
+            gate.onSaved(body)
+            userEdited = false
+            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show()
+            setResult(RESULT_OK)
+            finish()
+        }
     }
 
     private fun confirmClear() {
@@ -200,9 +329,31 @@ class PromptEditorActivity : BaseActivity() {
             .secondaryAction("取消") { it.dismiss() }
             .primaryAction("恢复") { sheet ->
                 sheet.dismiss()
-                AgentPrompt.save(file, "")
-                setResult(RESULT_OK)
-                finish()
+                // 与保存同一套闸门（OCR #826）：正文没可信读进来就恢复默认，
+                // 在途读回调会把刚删的内容重新回填；连点也会排多次删除。
+                if (saving) return@primaryAction
+                if (!gate.canSave) {
+                    Toast.makeText(this, "正文尚未就绪，暂不能恢复默认；可点「重新加载」重试", Toast.LENGTH_LONG).show()
+                    return@primaryAction
+                }
+                saving = true
+                readGeneration++
+                // 删除失败必须告知并保持页面：旧提示词还在，报成功会让用户以为已重置（#169）。
+                AgentPrompt.saveAsync(file, "") { err ->
+                    saving = false
+                    if (isFinishing || isDestroyed) return@saveAsync
+                    if (err != null) {
+                        Toast.makeText(this, "恢复失败：$err", Toast.LENGTH_LONG).show()
+                        return@saveAsync
+                    }
+                    // 「恢复默认」是清空文件让内核回落内置模板。清完后必须把基线一起重置，
+                    // 否则设置页会把它显示成「已清空」而不是「默认」（#403 的配套消费方）。
+                    com.coda.mobileui.core.SystemPrompts.itemOf(file.name)?.let {
+                        com.coda.mobileui.core.SystemPrompts.resetBaseline(this, it)
+                    }
+                    setResult(RESULT_OK)
+                    finish()
+                }
             }
             .show()
     }

@@ -21,7 +21,14 @@ android {
         // versionCode 与 versionName 同步递增，只增不减（覆盖安装依赖它单调）。
         //
         // 允许 CI 用 -PcodaVersionCode/-PcodaVersionName 覆盖，Tag 打包即用 Tag 号。
-        versionCode = (project.findProperty("codaVersionCode") as String?)?.toInt() ?: 28
+        // 本地默认号刻意不走时间序列（OCR low #26）：CI 的 dev/正式号由
+        // tools/version-code.py 按时间算，量级已是数千万；本地若也按时间算，
+        // 每次构建都变号，增量构建会反复失效。代价是本地包不能覆盖安装 CI 包，
+        // 需要覆盖时显式传号：
+        //   -PcodaVersionCode=$(python3 tools/version-code.py --channel dev)
+        versionCode = (project.findProperty("codaVersionCode") as String?)?.toInt()
+            ?: System.getenv("CODA_VERSION_CODE")?.toIntOrNull()
+            ?: 28
         versionName = (project.findProperty("codaVersionName") as String?) ?: "0.8.4-core"
         // Personal Agent 内核只提供 Python 3.12 的 64 位 Chaquopy 运行时。
         ndk {
@@ -29,7 +36,9 @@ android {
         }
     }
     signingConfigs {
-        // 本地或 CI 提供密钥时才启用；否则 release 复用 debug 签名，保证产物可安装。
+        // 只有本地或 CI 提供密钥时才创建 release 签名配置。
+        // 缺密钥不再静默回落 debug：仓库内的 coda-debug.jks 口令是公开的 "android"，
+        // 任何人都能用它签出一个「可覆盖安装」的包，等于没有签名防线。
         val ksPath = System.getenv("CODA_KEYSTORE_PATH")
         if (!ksPath.isNullOrBlank()) {
             create("release") {
@@ -65,6 +74,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 缺正式密钥时不再静默用公开的 debug 密钥签名。校验放在任务执行前而不是配置阶段：
+            // 配置阶段抛异常会让 debug 构建与单元测试也一起跑不起来。
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             // 正式发行版：只从正式 Release 取更新（GitHub 的 releases/latest 会自动跳过 prerelease）
             buildConfigField("String", "UPDATE_CHANNEL", "\"release\"")
@@ -81,6 +92,10 @@ android {
     lint {
         // targetSdk 固定 28 是本项目的有意选择，按项关掉这条政策告警，其余致命检查保留。
         disable += "ExpiredTargetSdkVersion"
+        // 文本报告落到稳定路径：AGP 内部的 lint_intermediate_text_report 目录结构
+        // 随版本变化，tools/lint.sh 按那个路径找报告会失效。
+        textReport = true
+        textOutput = rootProject.file("build/lint-reports/android-lint.txt")
     }
     androidResources {
         // 网关程序与插件是不压缩的二进制：被 AAPT 再压一遍只会带来两个坏处——
@@ -96,6 +111,14 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        unitTests {
+            // 纯逻辑单测跑在 JVM 上，不愿为 android.* 桩方法单独写 mock；
+            // 让未实现的桩返回默认值，测试只触碰真正的纯函数。
+            isReturnDefaultValues = true
+        }
     }
 }
 
@@ -136,9 +159,10 @@ tasks.configureEach {
     if (usesCoreSources) dependsOn(syncMaibotCore)
 }
 
-// 显式声明构建工具链，不再依赖构建机的 JAVA_HOME。
-// AGP 8.13 与 Gradle 8.13 的运行要求同为 JDK 17（与上面的编译目标一致），
-// 声明后本地与 CI 行为一致；缺了它，构建机 JDK 版本不同就会在同步阶段直接失败。
+// 显式声明构建工具链，不再依赖构建机的 JAVA_HOME（#1）。
+// AGP 8.13.2 / Gradle 8.13 的运行 JDK 要求是 17（AGP 9 起才要 21），
+// 与字节码目标 17 一致；实测 JDK 17 下构建通过。堆已由 gradle.properties
+// 提到 -Xmx4096m。这条声明本身就是 #1 要求的修复，保持不变。
 kotlin {
     jvmToolchain(17)
 }
@@ -148,18 +172,51 @@ dependencies {
     implementation("com.google.android.material:material:1.13.0")
     // AI 回复的 Markdown 渲染（加粗、列表、代码块、引用、链接等）
     implementation("io.noties.markwon:core:4.6.2")
+    // 删除线：core 不包含，需要扩展。
+    implementation("io.noties.markwon:ext-strikethrough:4.6.2")
+    // 表格与任务列表：只注册 CorePlugin + 删除线时，GFM 表格会退化成一行竖线文本，
+    // `- [ ]` 也只是普通列表项（#109）。
+    implementation("io.noties.markwon:ext-tables:4.6.2")
+    implementation("io.noties.markwon:ext-tasklist:4.6.2")
     // 网络层：WebSocket（豆包语音反代）、multipart 上传（ASR 转写）、
     // 超时与取消。之前用裸 HttpURLConnection，豆包那条要走 WebSocket，
     // 手写握手与帧掩码不值得，直接上 OkHttp。
     // 4.12.0 是最后一个支持 API 21+ 的稳定版，minSdk 26 完全覆盖。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Shizuku：借已授权的 shell 身份做屏幕操作、开无障碍、起虚拟窗口。
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     // 协程：把后台任务（转写、录音收尾、超时兜底）从散落各处的
     // Thread + Handler.postDelayed 收敛到 structured concurrency。
     // 之前每个调用点各写一份 Thread{} 和 postDelayed，生命周期没人管，
     // 页面销毁后回调还可能打到已拆的 View 上。
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // 宿主桥协议单测：Android 单元测试默认拿不到可用的 org.json，显式引入 JVM 实现。
+    // 单元测试：端点归一化、路径/链接越界判定、宿主桥协议这类纯逻辑不依赖设备，
+    // 直接在 JVM 上跑。
     testImplementation("junit:junit:4.13.2")
+    // 让解析类逻辑能在 JVM 上真跑 org.json，而不是对着 android.jar 的桩断言
     testImplementation("org.json:json:20240303")
 }
+
+// release 必须用正式密钥签名：仓库内 keystore/coda-debug.jks 的口令是公开的 "android"，
+// 任何人都能用它签出一个「可覆盖安装」的包，用它发 release 等于没有签名防线。
+// OCR #819：不能只拦 package/assemble——bundleRelease 等其它 release 产物任务
+// 会绕过检查，用公开口令的 debug 密钥签出 AAB。改为匹配一切 release 打包/
+// 捆绑任务（package*Release / assemble*Release / bundle*Release），debug 与测试不受影响。
+tasks
+    .matching {
+        it.name.startsWith("package") && it.name.endsWith("Release") ||
+            it.name.startsWith("assemble") && it.name.endsWith("Release") ||
+            it.name.startsWith("bundle") && it.name.endsWith("Release")
+    }.configureEach {
+        doFirst {
+            if (System.getenv("CODA_KEYSTORE_PATH").isNullOrBlank()) {
+                throw GradleException(
+                    "release 构建需要正式签名：请设置 CODA_KEYSTORE_PATH / CODA_KEYSTORE_PASSWORD / " +
+                        "CODA_KEY_ALIAS / CODA_KEY_PASSWORD。仓库内 debug 密钥口令公开，不能用于 release；" +
+                        "本机需要可安装的调试包请用 assembleDebug。",
+                )
+            }
+        }
+    }

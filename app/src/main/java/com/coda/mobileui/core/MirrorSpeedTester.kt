@@ -1,6 +1,5 @@
 package com.coda.mobileui.core
 
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Callable
@@ -87,13 +86,19 @@ object MirrorSpeedTester {
         val error: String? = null,
     )
 
-    /** 从 prefix 里取出主机名（`https://host/path` → `host`）。 */
-    private fun hostOf(prefix: String): String? =
-        Regex("^https?://([^/]+)")
-            .find(prefix)
-            ?.groupValues
-            ?.get(1)
-            ?.substringBefore(':')
+    /** 从 prefix 里取出主机与端口（`https://host:8443/path` → host to 8443）。 */
+    private fun hostOf(prefix: String): Pair<String, Int>? {
+        // OCR #819：畸形 prefix 会让 URL() 抛 MalformedURLException——它在 ping 的
+        // try 之外，逃进 executor future 后整条镜像被静默丢弃。这里吞成 null，
+        // 由调用方标成失败结果；默认端口按协议推导，http 镜像不再被探到 443 上。
+        val url = runCatching { URL(prefix) }.getOrNull() ?: return null
+        val authority = url.authority ?: return null
+        val host = authority.substringBefore(':')
+        val defaultPort = if (url.protocol.equals("http", ignoreCase = true)) 80 else 443
+        val port = authority.substringAfter(':', defaultPort.toString()).toIntOrNull() ?: defaultPort
+        if (host.isBlank()) return null
+        return host to port
+    }
 
     /**
      * 第一道筛：只做 TCP 连通性与延迟。
@@ -105,16 +110,31 @@ object MirrorSpeedTester {
      * 用 TCP 连接 443 而不是 ICMP：Android 上发 ICMP 需要 root；而且对 HTTP 镜像来说，
      * TCP 握手成功才是真的可用，ping 通不代表 443 通。
      */
-    fun pingAll(
+    internal fun pingAll(
         mirrors: List<GhMirror>,
         timeoutMs: Int = 1_500,
+        cancel: Downloader.Cancel? = null,
     ): List<PingResult> {
         val pool = Executors.newFixedThreadPool(PING_CONCURRENCY)
         return try {
-            val futures = mirrors.map { m -> pool.submit(Callable { ping(m, timeoutMs) }) }
+            // 取消穿透（OCR r11）：任务体内先查，等待循环也查——退出页面后
+            // 不再把整批探测跑完。
+            val futures =
+                mirrors.map { m ->
+                    pool.submit(
+                        Callable {
+                            if (cancel?.isCancelled == true) null else ping(m, timeoutMs)
+                        },
+                    )
+                }
             futures
                 .mapNotNull { f ->
-                    runCatching { f.get(timeoutMs + 3_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                    if (cancel?.isCancelled == true) {
+                        f.cancel(true)
+                        null
+                    } else {
+                        runCatching { f.get(timeoutMs + 3_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                    }
                 }
                 // 通的按延迟升序在前；不通的排后面（调用方会滤掉）。
                 .sortedWith(compareBy({ !it.ok }, { it.latencyMs }))
@@ -127,13 +147,13 @@ object MirrorSpeedTester {
         mirror: GhMirror,
         timeoutMs: Int,
     ): PingResult {
-        val host =
+        val (host, port) =
             hostOf(mirror.prefix)
                 ?: return PingResult(mirror, false, error = "无法解析主机")
         val t0 = System.currentTimeMillis()
         return try {
             java.net.Socket().use { s ->
-                s.connect(java.net.InetSocketAddress(host, 443), timeoutMs)
+                s.connect(java.net.InetSocketAddress(host, port), timeoutMs)
             }
             PingResult(mirror, true, System.currentTimeMillis() - t0)
         } catch (t: Throwable) {
@@ -146,46 +166,71 @@ object MirrorSpeedTester {
      *
      * @param firstPick 达标即停的阈值；到达就提前返回，不必等所有镜像测完。
      */
-    fun testAll(
+    internal fun testAll(
         mirrors: List<GhMirror>,
         url: String,
         firstPick: Long = FAST_BPS,
+        cancel: Downloader.Cancel? = null,
     ): List<Result> {
         // 洗牌：内置清单按历史延迟排序，固定顺序会让靠前的源每次都先占用并发名额，
         // 靠后的永远测不到真实成绩。
         val shuffled = mirrors.shuffled()
         val done = ArrayList<Result>(shuffled.size)
         val picked = AtomicBoolean(false)
+        val pickedResult = java.util.concurrent.atomic.AtomicReference<Result?>(null)
         val pool = Executors.newFixedThreadPool(CONCURRENCY)
-
         try {
             val futures =
                 shuffled.map { m ->
                     pool.submit(
                         Callable {
-                            // 已经选出够快的源，剩下的直接放弃，不再浪费流量。
-                            if (picked.get()) return@Callable null
-                            val r = probe(m, url)
-                            if (r.ok && r.sustainedBps >= firstPick) picked.set(true)
+                            if (picked.get() || cancel?.isCancelled == true) return@Callable null
+                            val r = probe(m, url, cancel)
+                            if (r.ok && r.sustainedBps >= firstPick) {
+                                pickedResult.set(r)
+                                picked.set(true)
+                            }
                             r
                         },
                     )
                 }
+            // 等待上限要覆盖最坏路径：连接 5s + 窗口 6s + 读取结束 8s，另留余量。
+            // OCR r12：单次 get 可阻塞 ~21s，取消只在 get 之间查等于没查——
+            // 改成 200ms 短轮询，每轮先查 cancel，取消后立即撤任务退出。
+            val waitMs = WINDOW_MS + 15_000L
             for (f in futures) {
-                val r = runCatching { f.get(WINDOW_MS + 8_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                var r: Result? = null
+                val deadline = System.currentTimeMillis() + waitMs
+                while (true) {
+                    if (cancel?.isCancelled == true) break
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0) break
+                    r = runCatching { f.get(minOf(left, 200L), TimeUnit.MILLISECONDS) }.getOrNull()
+                    if (r != null || f.isDone) break
+                }
+                if (cancel?.isCancelled == true) {
+                    futures.forEach { it.cancel(true) }
+                    break
+                }
                 if (r != null) done.add(r)
                 if (picked.get()) break
             }
+            // 触发早停的那条可能排在后面没被取到：补进来，否则最快镜像反而丢失。
+            pickedResult.get()?.let { best -> if (done.none { it.mirror == best.mirror }) done.add(best) }
         } finally {
             pool.shutdownNow()
+            // OCR #819：阻塞 socket read 不响应中断，等 10s 基本烧满到读超时——
+            // 早停路径拿着答案白等 10s。调用方不需要池排空即可用结果，只给 300ms 收尾。
+            runCatching { pool.awaitTermination(300, TimeUnit.MILLISECONDS) }
         }
         return done.sortedByDescending { it.score }
     }
 
-    /** 探一条镜像：拉前 12MB 或跑满 6 秒，取稳定段速度。 */
+    /** 探一条镜像：拉前 12MB 或跑满 6 秒，取稳定段速度。cancel 穿透读循环（OCR r12）。 */
     private fun probe(
         mirror: GhMirror,
         url: String,
+        cancel: Downloader.Cancel? = null,
     ): Result {
         val full = GhMirrors.wrap(mirror.prefix, url)
         val start = System.currentTimeMillis()
@@ -204,15 +249,28 @@ object MirrorSpeedTester {
                 }
             try {
                 val code = conn.responseCode
-                // 403/404/429/5xx 直接判死，不浪费时间读流。
-                if (code == 403 || code == 404 || code == 429 || code >= 500) {
+                // 只接受 200/206：其余状态码（401/403/416/3xx/5xx）都没有可用的数据流。
+                if (code != 200 && code != 206) {
                     return Result(mirror, false, error = "HTTP $code")
                 }
                 val buf = ByteArray(128 * 1024)
+                var readError: String? = null
                 conn.inputStream.use { input ->
                     while (true) {
                         if (System.currentTimeMillis() - start > WINDOW_MS) break
-                        val n = runCatching { input.read(buf) }.getOrDefault(-1)
+                        // OCR r12：阻塞 read 不响应中断，取消要在循环里自查；
+                        // break 经 use{} 关流，连接与读线程随 finally 回收。
+                        if (cancel?.isCancelled == true) {
+                            readError = "已取消"
+                            break
+                        }
+                        val n =
+                            try {
+                                input.read(buf)
+                            } catch (e: Throwable) {
+                                readError = "读取中断：${e.message ?: e.javaClass.simpleName}"
+                                break
+                            }
                         if (n <= 0) break
                         total += n
                         val now = System.currentTimeMillis()
@@ -223,12 +281,16 @@ object MirrorSpeedTester {
                         if (total >= PROBE_BYTES) break
                     }
                 }
+                if (readError != null) {
+                    return Result(mirror, false, error = readError)
+                }
             } finally {
                 conn.disconnect()
             }
-            return analyze(mirror, samples, total, firstByteMs, null)
+            val elapsed = System.currentTimeMillis() - start
+            return analyze(mirror, samples, total, firstByteMs, elapsed)
         } catch (t: Throwable) {
-            return analyze(mirror, samples, total, firstByteMs, t.message ?: t.javaClass.simpleName)
+            return Result(mirror, false, error = t.message ?: t.javaClass.simpleName)
         }
     }
 
@@ -237,10 +299,17 @@ object MirrorSpeedTester {
         samples: List<Sample>,
         total: Long,
         firstByteMs: Long,
-        error: String?,
+        elapsedMs: Long,
     ): Result {
-        val elapsed = samples.lastOrNull()?.timeMs ?: 0
-        if (total <= 0) return Result(mirror, false, error = error ?: "无数据")
+        if (total <= 0) return Result(mirror, false, error = "无数据")
+        // 样本太少或时间窗口过短时无法判断持续速度，不能靠一次突发算出“极速”。
+        // 但完整跑完 PROBE_BYTES 本身就是持续速度的强证据（#763）：>24MB/s 的
+        // 最快镜像恰好在 500ms 内完成、样本不足 3 个，旧闸门把它们全拒掉，
+        // rank 反而把最快源排到慢源后面。探测未完成才适用短响应闸门。
+        if (total < PROBE_BYTES && (samples.size < 3 || elapsedMs < 500)) {
+            return Result(mirror, false, error = "响应过短，无法评估")
+        }
+        val elapsed = elapsedMs.coerceAtLeast(1)
 
         fun avg(range: IntRange): Long {
             if (range.isEmpty()) return 0

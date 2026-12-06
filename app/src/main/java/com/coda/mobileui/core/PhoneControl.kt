@@ -92,28 +92,41 @@ object PhoneControl {
         server = null
     }
 
-    /** 开关切换总入口：启停服务器 + 同步内核 MCP 配置。返回 null 表示成功。 */
+    /**
+     * 开关切换总入口：启停服务器 + 同步内核 MCP 配置。
+     *
+     * 返回 null 表示完全成功；非 null 是提示文本。OCR #819：开关状态以 prefs 为准，
+     * 停用路径先落状态再同步配置——服务器已经停了，配置同步失败不能把开关卡在
+     * 「enabled=true 但没有服务」的假状态里。调用方用 [isEnabled] 判断开关是否达成。
+     */
     fun applyEnabled(
         ctx: Context,
         enable: Boolean,
     ): String? {
-        ctx
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("enabled", enable)
-            .apply()
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (enable) {
+            // 先写内核配置，失败就不改开关状态，避免界面显示已开启但 agent 根本连不上。
+            if (!syncMcpConfig(ctx, true)) return "写入内核 MCP 配置失败"
             val err = startServer(ctx)
-            if (err != null) return "服务启动失败：$err"
-            syncMcpConfig(ctx, true)
+            if (err != null) {
+                syncMcpConfig(ctx, false)
+                return "服务启动失败：$err"
+            }
+            prefs.edit().putBoolean("enabled", true).commit()
             return null
         }
         stopServer()
-        syncMcpConfig(ctx, false)
+        prefs.edit().putBoolean("enabled", false).commit()
+        if (!syncMcpConfig(ctx, false)) return "已停用，但移除内核 MCP 配置失败，可在设置里重写配置"
         return null
     }
 
-    /** 去掉 MCP 配置里的手机控制条目（卸载/停用时保持内核配置干净）。 */
+    /**
+     * 增删 MCP 配置里的手机控制条目。
+     *
+     * 配置读取失败时直接返回 false：把损坏文件当成空对象会把用户其它 MCP 配置一起覆盖掉。
+     * 写入走临时文件再替换，避免中断留下半个 JSON。
+     */
     fun syncMcpConfig(
         ctx: Context,
         enable: Boolean,
@@ -121,10 +134,16 @@ object PhoneControl {
         try {
             val f = configFile(ctx)
             val root =
-                if (f.exists()) {
+                if (f.exists() && f.length() > 0L) {
                     try {
                         JSONObject(f.readText())
-                    } catch (_: Throwable) {
+                    } catch (parse: Throwable) {
+                        // OCR #819：损坏的 config.json 以前让开关永远卡死（读写都失败，
+                        // 没有任何恢复路径）。把损坏文件改名留档后从空配置重建：
+                        // 用户其它 MCP 配置仍在 .corrupt 备份里，可手动找回。
+                        val backup = File(f.parentFile, "config.json.corrupt-${System.currentTimeMillis()}")
+                        if (!f.renameTo(backup)) return false
+                        AppLog.w("PhoneControl", "config.json 损坏，已备份到 ${backup.name} 并重建")
                         JSONObject()
                     }
                 } else {
@@ -148,13 +167,24 @@ object PhoneControl {
                 servers.remove(SERVER_NAME)
             }
             f.parentFile?.mkdirs()
-            f.writeText(root.toString(2))
-            true
-        } catch (_: Throwable) {
+            val tmp = File(f.parentFile, "config.json.coda-tmp")
+            tmp.writeText(root.toString(2))
+            if (!tmp.renameTo(f)) {
+                tmp.delete()
+                false
+            } else {
+                true
+            }
+        } catch (e: Throwable) {
+            AppLog.w("PhoneControl", "同步 MCP 配置失败：${e.message}")
             false
         }
 
     fun configFile(ctx: Context): File = File(File(ctx.filesDir, "home"), ".zcode/cli/config.json")
+
+    /** 恒定时间字符串比较：长度不同直接判否，等长时始终比较全部字节。 */
+    internal fun constantTimeEquals(a: String, b: String): Boolean =
+        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     fun openAccessibilitySettings(ctx: Context) {
         try {
@@ -221,24 +251,42 @@ class PhoneControlServer(
         } finally {
             // accept 循环意外结束（如 socket 被系统回收）：复位状态，避免界面误报“运行中”。
             isRunning = false
+            // 还必须关掉监听 socket：只复位标志的话端口仍被占着，
+            // 之后即便先 stopServer 再 startServer 也绑不上，服务无法恢复（#363）。
+            runCatching { ss.close() }
+            if (serverSocket === ss) serverSocket = null
         }
     }
 
     private fun handleConnection(socket: Socket) {
+        // 诊断需要的字段必须在 try 之外声明：catch 里看不到 try 内的局部变量。
+        var errOutput: OutputStream? = null
+        var method = "?"
+        var path = "?"
         try {
             socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
+            errOutput = output
             val requestLine = readLine(input) ?: return
             val parts = requestLine.trim().split(" ")
             if (parts.size < 2) return
-            val method = parts[0].uppercase()
-            val path = parts[1].substringBefore('?')
+            method = parts[0].uppercase()
+            path = parts[1].substringBefore('?')
             var contentLength = 0
             var auth: String? = null
+            var headerCount = 0
+            var headerBytes = 0
+            var chunked = false
             while (true) {
                 val line = readLine(input) ?: return
                 if (line.isEmpty()) break
+                headerCount++
+                headerBytes += line.length
+                if (headerCount > MAX_HEADER_COUNT || headerBytes > MAX_HEADER_TOTAL) {
+                    writeEmpty(output, 431)
+                    return
+                }
                 val idx = line.indexOf(':')
                 if (idx <= 0) continue
                 val name = line.substring(0, idx).trim().lowercase()
@@ -246,15 +294,30 @@ class PhoneControlServer(
                 when (name) {
                     "content-length" -> contentLength = value.toIntOrNull() ?: 0
                     "authorization" -> auth = value
+                    "transfer-encoding" -> chunked = value.contains("chunked", ignoreCase = true)
                 }
+            }
+            // 不实现 chunked：明确回 411，而不是把空 body 当完整请求解析。
+            if (chunked) {
+                writeEmpty(output, 411)
+                return
             }
             if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
                 writeEmpty(output, 413)
                 return
             }
             val body = if (contentLength > 0) readExactly(input, contentLength) else ByteArray(0)
+            if (body == null) {
+                writeEmpty(output, 400)
+                return
+            }
             route(output, method, path, auth, body)
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            // 空 catch 会把任何异常都变成「连接被静默丢弃」，客户端只看到空响应（#369）。
+            AppLog.w("PhoneControl", "处理请求失败 $method $path：${e.javaClass.simpleName}: ${e.message}")
+            errOutput?.let { out ->
+                runCatching { writeEmpty(out, 500) }
+            }
         } finally {
             try {
                 socket.close()
@@ -272,7 +335,8 @@ class PhoneControlServer(
     ) {
         when {
             method == "POST" && path == "/mcp" -> {
-                if (auth != "Bearer $token") {
+                // OCR low #364：Bearer 令牌用恒定时间比较，避免逐字节比较的时序侧信道。
+                if (!PhoneControl.constantTimeEquals(auth.orEmpty(), "Bearer $token")) {
                     writeEmpty(output, 401)
                     return
                 }
@@ -345,7 +409,7 @@ class PhoneControlServer(
     private fun readExactly(
         input: InputStream,
         length: Int,
-    ): ByteArray {
+    ): ByteArray? {
         val buf = ByteArray(length)
         var total = 0
         while (total < length) {
@@ -353,11 +417,14 @@ class PhoneControlServer(
             if (r < 0) break
             total += r
         }
-        return if (total == length) buf else buf.copyOf(total)
+        // 短读是连接中断，不是“内容变短”：返回 null，让调用方回 400。
+        return if (total == length) buf else null
     }
 
     companion object {
         private const val MAX_HEADER_BYTES = 32 * 1024
+        private const val MAX_HEADER_TOTAL = 64 * 1024
+        private const val MAX_HEADER_COUNT = 100
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
     }
 }
@@ -618,30 +685,38 @@ object PhoneMcp {
             }
 
             "tap" -> {
-                val ok = service().tap(args.optDouble("x", 0.0).toFloat(), args.optDouble("y", 0.0).toFloat())
-                ToolOutput(if (ok) "已点击 (${args.optInt("x")}, ${args.optInt("y")})" else "点击失败")
+                val x = requireCoord(args, "x")
+                val y = requireCoord(args, "y")
+                val ok = service().tap(x, y)
+                ToolOutput(if (ok) "已点击 (${fmt(x)}, ${fmt(y)})" else "点击失败")
             }
 
             "long_press" -> {
+                val x = requireCoord(args, "x")
+                val y = requireCoord(args, "y")
                 val ok =
                     service().longPress(
-                        args.optDouble("x", 0.0).toFloat(),
-                        args.optDouble("y", 0.0).toFloat(),
+                        x,
+                        y,
                         args.optLong("duration_ms", 600L).coerceIn(100L, 10_000L),
                     )
-                ToolOutput(if (ok) "已长按 (${args.optInt("x")}, ${args.optInt("y")})" else "长按失败")
+                ToolOutput(if (ok) "已长按 (${fmt(x)}, ${fmt(y)})" else "长按失败")
             }
 
             "swipe" -> {
+                val x1 = requireCoord(args, "x1")
+                val y1 = requireCoord(args, "y1")
+                val x2 = requireCoord(args, "x2")
+                val y2 = requireCoord(args, "y2")
                 val ok =
                     service().swipe(
-                        args.optDouble("x1", 0.0).toFloat(),
-                        args.optDouble("y1", 0.0).toFloat(),
-                        args.optDouble("x2", 0.0).toFloat(),
-                        args.optDouble("y2", 0.0).toFloat(),
+                        x1,
+                        y1,
+                        x2,
+                        y2,
                         args.optLong("duration_ms", 300L),
                     )
-                ToolOutput(if (ok) "已滑动" else "滑动失败")
+                ToolOutput(if (ok) "已从 (${fmt(x1)}, ${fmt(y1)}) 滑到 (${fmt(x2)}, ${fmt(y2)})" else "滑动失败")
             }
 
             "tap_element" -> {
@@ -676,6 +751,21 @@ object PhoneMcp {
             }
         }
 
+    /** 必填坐标：缺参直接报错，不能退化成 0 在左上角静默点击。 */
+    private fun requireCoord(
+        args: JSONObject,
+        key: String,
+    ): Float {
+        if (!args.has(key) || args.isNull(key)) throw ToolException("缺少参数: $key")
+        val value =
+            args.optDouble(key, Double.NaN)
+        if (value.isNaN() || value.isInfinite()) throw ToolException("参数 $key 不是有效数字")
+        return value.toFloat()
+    }
+
+    private fun fmt(value: Float): String =
+        if (value == value.toInt().toFloat()) value.toInt().toString() else String.format(java.util.Locale.US, "%.1f", value)
+
     private fun screenshot(
         ctx: Context,
         inline: Boolean,
@@ -683,26 +773,32 @@ object PhoneMcp {
         val bmp =
             service().screenshotBitmap()
                 ?: throw ToolException("截图失败（需要 Android 11+，且无障碍服务已授权）")
-        // 落到应用自己的外部私有目录：Android 10 起普通应用无权在 /sdcard 下任意建目录，
-        // 原硬编码 /sdcard/Coda/workspace/.coda/screenshots 会在 FileOutputStream 打开时抛异常，
-        // 被上层 catch 成"截图保存失败"，Agent 再也拿不到图。
-        // 该目录在容器内同样可见（LinuxEnv 的绑定表把 /storage/emulated/0 挂成 /sdcard）。
+        val width = bmp.width
+        val height = bmp.height
         val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "screenshots")
         dir.mkdirs()
         val f = File(dir, "screen-${System.currentTimeMillis()}.png")
         try {
-            FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        } catch (e: Throwable) {
-            throw ToolException("截图保存失败: ${e.message}")
-        }
-        val info = "saved: ${f.absolutePath} (${bmp.width}x${bmp.height})"
-        if (!inline) return ToolOutput(info)
-        return try {
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
-            ToolOutput(info, Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP))
-        } catch (_: Throwable) {
-            ToolOutput(info)
+            val bytes =
+                try {
+                    ByteArrayOutputStream().apply { bmp.compress(Bitmap.CompressFormat.PNG, 100, this) }.toByteArray()
+                } catch (e: Throwable) {
+                    throw ToolException("截图编码失败: ${e.message}")
+                }
+            try {
+                FileOutputStream(f).use { it.write(bytes) }
+            } catch (e: Throwable) {
+                throw ToolException("截图保存失败: ${e.message}")
+            }
+            val info = "saved: ${f.absolutePath} (${width}x${height})"
+            return if (inline) {
+                ToolOutput(info, Base64.encodeToString(bytes, Base64.NO_WRAP))
+            } else {
+                ToolOutput(info)
+            }
+        } finally {
+            // native 像素缓冲不靠 GC 及时回收：循环截图必须显式释放。
+            bmp.recycle()
         }
     }
 
@@ -781,23 +877,23 @@ object PhoneMcp {
         if (target == null && query == null) throw ToolException("需提供 name 或 package")
         val pm = ctx.packageManager
         if (target == null && query != null) {
+            // Android 11+ 的包可见性会过滤 getInstalledApplications；只查可启动应用既准确又更快。
+            val launchable =
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val apps =
                 try {
-                    pm.getInstalledApplications(0)
-                } catch (_: Throwable) {
+                    pm.queryIntentActivities(launchable, 0)
+                } catch (e: Throwable) {
+                    AppLog.w("PhoneControl", "枚举可启动应用失败：${e.message}")
                     emptyList()
                 }
             val hit =
-                apps.firstOrNull { a ->
-                    val label =
-                        try {
-                            pm.getApplicationLabel(a).toString()
-                        } catch (_: Throwable) {
-                            ""
-                        }
-                    label.contains(query, ignoreCase = true) || a.packageName.contains(query, ignoreCase = true)
-                } ?: throw ToolException("未找到应用：$query")
-            target = hit.packageName
+                apps.firstOrNull { info ->
+                    val pkg = info.activityInfo?.packageName ?: return@firstOrNull false
+                    val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
+                    label.contains(query, ignoreCase = true) || pkg.contains(query, ignoreCase = true)
+                } ?: throw ToolException("未找到可启动的应用：$query")
+            target = hit.activityInfo?.packageName
         }
         val pkg = target ?: throw ToolException("需提供 name 或 package")
         val intent =

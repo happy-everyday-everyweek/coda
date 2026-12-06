@@ -30,15 +30,31 @@ jobs:
           fetch-depth: 0
 
       - name: 解析版本号
+        # tag 经 env 传值，不直接内插进 bash（#23）：
+        # 表达式在 shell 解析前展开，输入含 `"; …` 即可注入命令。
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$INPUT_TAG"
+          # 形状校验必须在写进 GITHUB_ENV 之前（OCR low #827）：workflow_dispatch 的输入
+          # 可以是任意文本，含换行时 echo 会往 GITHUB_ENV 写多行，调用方就能给后续所有
+          # 步骤注入环境变量（NODE_OPTIONS、LD_PRELOAD 等），而这个 job 持有 contents: write。
+          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.]+)?$'; then
+            echo "::error::Tag 形状不合法：$TAG（应形如 v1.2.3）"
+            exit 1
+          fi
           echo "CODA_TAG=$TAG" >> "$GITHUB_ENV"
           echo "CODA_VERSION_NAME=${TAG#v}" >> "$GITHUB_ENV"
           # 与 dev 同一套算法、同一条时间序列，只把渠道位换成 1：
           #   code = 距基准日的分钟数 * 2 + 1
           # 这样正式版与 dev 相差 1，且时间越晚号越大，
           # 用户的「正式版 → dev → 下一个正式版」两个方向都能覆盖安装。
-          CODE="$(python3 tools/version-code.py --channel release)"
+          # 号必须与 Tag 绑定（OCR low #26）：按构建时刻取号时，重跑一条旧 Tag
+          # 会生成比之后正式版更大的号，装了重跑版的用户此后再也覆盖不上去。
+          # 用该 Tag 的提交时间取号，同一条 Tag 重跑得到完全相同的号。
+          TAG_COMMIT_TIME="$(git log -1 --format=%cI "$TAG^{commit}" 2>/dev/null || true)"
+          [ -n "$TAG_COMMIT_TIME" ] || TAG_COMMIT_TIME="$(git log -1 --format=%cI HEAD)"
+          CODE="$(python3 tools/version-code.py --channel release --at "$TAG_COMMIT_TIME")"
           echo "CODA_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
           echo "版本号：$CODE（时间序列 × 2 + 1）" >> "$GITHUB_STEP_SUMMARY"
           # 仓库内固定密钥（keystore/coda-debug.jks）的证书摘要，核对步骤用它比对。
@@ -58,6 +74,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
+          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
+          cache: gradle
 
       - uses: actions/setup-python@v5
         with:
@@ -77,7 +96,13 @@ jobs:
           fi
           echo "sdkmanager: $SDKMANAGER"
           ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null 2>&1 || true
+          # 见 build.yml 同段说明：装失败就当场失败，不要 || true 吞掉（OCR low #26）。
+          if ! "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
+            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ] || [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+              cat "$RUNNER_TEMP/sdk-install.log" >&2
+              exit 1
+            fi
+          fi
           echo "NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
 
@@ -94,24 +119,25 @@ jobs:
 
       - name: 准备发布签名
         env:
+          # 这一步只解 base64、写路径，口令一律不在这里引用（OCR low #827）：
+          # 注释也说了口令只在 assembleRelease 那一步出现，env 里多挂三个等于把
+          # secret 暴露给一个根本不需要它们的步骤。
           KEYSTORE_B64: ${{ secrets.CODA_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.CODA_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.CODA_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.CODA_KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_B64" ]; then
-            echo "未配置 CODA_KEYSTORE_BASE64，release 回落到仓库内固定密钥（keystore/coda-debug.jks）"
-            exit 0
+            echo "未配置 CODA_KEYSTORE_BASE64：release 必须用正式密钥签名。" >&2
+            echo "仓库内 keystore/coda-debug.jks 口令公开，任何人都能用它签出可覆盖安装的包，不能作为 release 回落。" >&2
+            exit 1
           fi
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/coda-release.jks"
-          {
-            echo "CODA_KEYSTORE_PATH=$RUNNER_TEMP/coda-release.jks"
-            echo "CODA_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
-            echo "CODA_KEY_ALIAS=$KEY_ALIAS"
-            echo "CODA_KEY_PASSWORD=$KEY_PASSWORD"
-          } >> "$GITHUB_ENV"
-
+          # 只把路径写进 GITHUB_ENV；口令不写（#23）：
+          # GITHUB_ENV 会暴露给后续所有步骤，口令只在 assembleRelease 那一步的 env 里引用。
+          echo "CODA_KEYSTORE_PATH=$RUNNER_TEMP/coda-release.jks" >> "$GITHUB_ENV"
       - name: 打包 release APK
+        env:
+          CODA_KEYSTORE_PASSWORD: ${{ secrets.CODA_KEYSTORE_PASSWORD }}
+          CODA_KEY_ALIAS: ${{ secrets.CODA_KEY_ALIAS }}
+          CODA_KEY_PASSWORD: ${{ secrets.CODA_KEY_PASSWORD }}
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           [ -x "$AAPT2" ] || AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
@@ -127,12 +153,14 @@ jobs:
           cp "$APK" "coda-$CODA_VERSION_NAME.apk"
           sha256sum "coda-$CODA_VERSION_NAME.apk" | tee sha256.txt
           # 实验性 Web UI 的前端资产：不打进 APK，作为 Release 附件由 App 运行时拉取。
-          cd webui && zip -q ../coda-webui.zip index.html && cd ..
+          cd webui && zip -q ../coda-webui.zip index.html client.mjs && cd ..
           cat app/build/outputs/apk/release/output-metadata.json
 
-      # 正式版同样要求签名固定：签名一换，老用户就装不上新版本。
-      # 未配置 CODA_KEYSTORE_BASE64 时用的是仓库内固定密钥，摘要与下面一致。
+      # 正式版必须签名固定：签名一换，老用户就装不上新版本。
+      # 期望指纹来自 CODA_RELEASE_SIGNER_SHA256（正式密钥的证书摘要）。
       - name: 核对签名
+        env:
+          RELEASE_SIGNER: ${{ secrets.CODA_RELEASE_SIGNER_SHA256 }}
         run: |
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           [ -x "$APKSIGNER" ] || APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
@@ -141,8 +169,23 @@ jobs:
           SIGNER="$("$APKSIGNER" verify --print-certs "coda-$CODA_VERSION_NAME.apk" \
             | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr -d ':' | tr 'A-Z' 'a-z')"
           echo "签名摘要 $SIGNER"
-          if [ "$SIGNER" != "$CODA_SIGNER_SHA256" ] && [ -z "$CODA_KEYSTORE_PATH" ]; then
-            echo "!! 签名与仓库固定密钥不一致：期望 $CODA_SIGNER_SHA256" >&2
+          if [ -z "$SIGNER" ]; then
+            echo "!! 读不到签名摘要" >&2
+            exit 1
+          fi
+          # 正式包绝不能由仓库内公开口令的 debug 密钥签出。
+          if [ "$SIGNER" = "$CODA_SIGNER_SHA256" ]; then
+            echo "!! release 使用了仓库内公开 debug 密钥，拒绝发布" >&2
+            exit 1
+          fi
+          # 外部密钥路径同样要 pin：没有期望值就不发布，避免签名悄悄换掉。
+          if [ -z "$RELEASE_SIGNER" ]; then
+            echo "!! 未配置 CODA_RELEASE_SIGNER_SHA256，无法核对正式签名，拒绝发布" >&2
+            exit 1
+          fi
+          EXPECTED="$(echo "$RELEASE_SIGNER" | tr -d ':' | tr 'A-Z' 'a-z')"
+          if [ "$SIGNER" != "$EXPECTED" ]; then
+            echo "!! 签名与期望的正式密钥不一致：期望 $EXPECTED" >&2
             exit 1
           fi
 

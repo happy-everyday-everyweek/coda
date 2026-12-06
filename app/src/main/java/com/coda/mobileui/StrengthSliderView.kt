@@ -46,7 +46,16 @@ class StrengthSliderView
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val knobPaint =
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                // 不再写死白色：浅色模式的轨道是浅灰，白滑块对比度接近 1:1，看不见当前档位。
+                color =
+                    MaterialColors.getColor(
+                        this@StrengthSliderView,
+                        androidx.appcompat.R.attr.colorPrimary,
+                        Color.WHITE,
+                    )
+            }
         private val knobShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x1A000000 }
         private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -130,18 +139,37 @@ class StrengthSliderView
                         0.5f + random.nextFloat() * 1.1f,
                     )
             }
-            if (starAnimator?.isRunning != true) {
-                starAnimator =
-                    ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 2200
-                        repeatCount = ValueAnimator.INFINITE
-                        addUpdateListener {
-                            clock += 0.055f
-                            invalidate()
-                        }
-                        start()
+            ensureStarAnimator()
+        }
+
+        /** 只在附着窗口时跑星点动画：脱离后必须停，否则每开一次面板就多一个常驻动画。 */
+        private fun ensureStarAnimator() {
+            if (starAnimator?.isRunning == true) return
+            starAnimator =
+                ValueAnimator.ofFloat(0f, 1f).apply {
+                    // 循环动画不入 Motion 三档：三档是给一次性过渡用的，
+                    // 星点/粒子这类常驻循环压到 340ms 会快得刺眼。
+                    duration = STAR_LOOP_MS
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener {
+                        clock += 0.055f
+                        invalidate()
                     }
-            }
+                    start()
+                }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (stars.isNotEmpty()) ensureStarAnimator()
+        }
+
+        override fun onDetachedFromWindow() {
+            starAnimator?.cancel()
+            starAnimator = null
+            waveAnimator?.cancel()
+            waveAnimator = null
+            super.onDetachedFromWindow()
         }
 
         init {
@@ -245,33 +273,69 @@ class StrengthSliderView
             }
         }
 
+        // 手势起点与起始档位（OCR #820）：横向过 slop 才锁父容器，
+        // CANCEL 回滚到按下时的档位——拖到一半被抢走不能把未确认值持久化。
+        private var dragDownX = 0f
+        private var dragDownY = 0f
+        private var dragStartLevel = 0
+        private var dragLocked = false
+
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (width == 0) return false
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                    val left = knobRadius
-                    val right = width - knobRadius
-                    val raw = ((event.x - left) / (right - left)).coerceIn(0f, 1f)
-                    val snapped = Math.round(raw * (LEVELS.size - 1))
-                    if (snapped != level) {
-                        setLevel(snapped, animate = false)
-                    } else {
-                        fraction = raw
-                        invalidate()
-                    }
+                MotionEvent.ACTION_DOWN -> {
+                    dragDownX = event.x
+                    dragDownY = event.y
+                    dragStartLevel = level
+                    dragLocked = false
+                    applyDrag(event.x)
                     return true
                 }
 
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = kotlin.math.abs(event.x - dragDownX)
+                    val dy = kotlin.math.abs(event.y - dragDownY)
+                    // 标准滑杆行为：横向位移过 touchSlop 且压过纵向才禁拦截。
+                    // DOWN 就无条件锁会让从滑杆起步的纵向滚动/下拉全部失效。
+                    if (!dragLocked && dx > android.view.ViewConfiguration.get(context).scaledTouchSlop && dx > dy) {
+                        dragLocked = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragLocked) applyDrag(event.x)
+                    return true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
                     setLevel(level, animate = true)
                     performClick()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    // 取消不是确认：回滚到按下时的档位（OCR #820）。
+                    // MOVE 阶段 setLevel 已把中间值报给监听器并持久化，
+                    // 不回滚的话被父容器抢走的手势会留下未确认的档位。
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    setLevel(dragStartLevel, animate = true)
                     return true
                 }
             }
             return super.onTouchEvent(event)
         }
 
-        override fun performClick(): Boolean = super.performClick()
+        private fun applyDrag(x: Float) {
+            val left = knobRadius
+            val right = width - knobRadius
+            val raw = ((x - left) / (right - left)).coerceIn(0f, 1f)
+            val snapped = Math.round(raw * (LEVELS.size - 1))
+            if (snapped != level) {
+                setLevel(snapped, animate = false)
+            } else {
+                fraction = raw
+                invalidate()
+            }
+        }
+
 
         /** 切换档位；animate 为 true 时滑块弹到目标刻度。 */
         fun setLevel(
@@ -287,7 +351,7 @@ class StrengthSliderView
             if (animate) {
                 levelAnimator =
                     ValueAnimator.ofFloat(fraction, to).apply {
-                        duration = 320
+                        duration = Motion.EMPHASIZED
                         interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
                         addUpdateListener {
                             fraction = it.animatedValue as Float
@@ -324,7 +388,7 @@ class StrengthSliderView
             starsAnimator?.cancel()
             starsAnimator =
                 ValueAnimator.ofFloat(starsAlpha, target).apply {
-                    duration = 260
+                    duration = Motion.EMPHASIZED
                     addUpdateListener {
                         starsAlpha = it.animatedValue as Float
                         invalidate()
@@ -358,7 +422,9 @@ class StrengthSliderView
             if (particleAnimator?.isRunning != true) {
                 particleAnimator =
                     ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 900
+                        // 粒子循环不入 Motion 三档：它按固定 dt 推进位置，
+                        // 改时长等于改粒子速度。
+                        duration = PARTICLE_LOOP_MS
                         addUpdateListener { anim ->
                             val dt = 0.033f
                             particles.forEach { p ->
@@ -389,6 +455,12 @@ class StrengthSliderView
         }
 
         companion object {
+            /** 星点呼吸循环时长：常驻动画，不属于 Motion 的一次性过渡三档。 */
+            private const val STAR_LOOP_MS = 2200L
+
+            /** 粒子推进循环时长：与固定 dt 配套，改动会直接改变粒子速度。 */
+            private const val PARTICLE_LOOP_MS = 900L
+
             /** 五档：轻度 / 中 / 高 / 极高 / Max。 */
             val LEVELS = arrayOf("轻度", "中", "高", "极高", "Max")
         }

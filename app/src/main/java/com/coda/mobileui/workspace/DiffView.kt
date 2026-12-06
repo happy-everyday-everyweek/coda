@@ -36,8 +36,9 @@ internal class DiffView(
 
     private val margin = resources.getDimensionPixelSize(R.dimen.settings_card_margin)
 
-    private val green = 0xFF35B37E.toInt()
-    private val red = 0xFFE0574C.toInt()
+    // 增删色走资源，浅色/深色各有一套；写死 ARGB 在浅色主题下对比度不足（#501）。
+    private val green = ContextCompat.getColor(activity, R.color.diff_added)
+    private val red = ContextCompat.getColor(activity, R.color.diff_removed)
 
     init {
         orientation = VERTICAL
@@ -52,30 +53,49 @@ internal class DiffView(
             addView(hint("没有内容"))
             return
         }
-        val lines = text.split('\n')
-        if (mode == Mode.DIFF) addView(statLine(lines))
-        val groups = groupFiles(lines)
-        for (group in groups) addView(fileCard(group, mode))
+        // 先截到预算内：后面的 split 与逐文件建卡片都在这个上界之内进行。
+        val trimmed = DiffBudget.trimText(text)
+        val lines = trimmed.text.split('\n')
+        if (mode == Mode.DIFF) addView(statLine(lines, trimmed.truncated))
+        val grouped = groupFiles(lines)
+        // preamble（提交头等非 diff 组）不占文件卡预算（#777）：total 只数
+        // diff --git 头，groups 却可能多一个前导组，按 take(visible) 切会
+        // 静默丢掉最后一个真实文件组且 omitted=0 不提示。
+        val hasPreamble = grouped.groups.size > grouped.total
+        val preamble = if (hasPreamble) grouped.groups.first() else null
+        val fileGroups = if (hasPreamble) grouped.groups.drop(1) else grouped.groups
+        val visible = DiffBudget.visibleFiles(grouped.total)
+        preamble?.let { addView(fileCard(it, mode)) }
+        for (group in fileGroups.take(visible.visible)) addView(fileCard(group, mode))
+        val omitted = grouped.total - minOf(visible.visible, fileGroups.size)
+        if (omitted > 0) addView(hint("还有 $omitted 个文件未渲染，先用文件列表查看"))
+        if (trimmed.truncated) addView(hint("diff 过长，已截断显示"))
     }
+
+    /** 分组结果：只保留前 [DiffBudget.MAX_FILES] 组内容，[total] 仍是真实文件数。 */
+    private class Grouped(
+        val groups: List<Group>,
+        val total: Int,
+    )
 
     // ------------------------------------------------------------ 统计
 
-    private fun statLine(lines: List<String>): View {
-        var files = 0
-        var added = 0
-        var removed = 0
-        for (line in lines) {
-            when {
-                line.startsWith("diff --git ") -> files++
-                line.startsWith("+") && !line.startsWith("+++") -> added++
-                line.startsWith("-") && !line.startsWith("---") -> removed++
-            }
-        }
+    private fun statLine(
+        lines: List<String>,
+        truncated: Boolean = false,
+    ): View {
+        // 统计交给 DiffLines：它维护 hunk 状态，hunk 内的 ---/+++ 内容行不会被漏计（#499）。
+        val stat = DiffLines.stat(lines)
+        val files = stat.files
+        val added = stat.added
+        val removed = stat.removed
         val summary =
             buildString {
                 if (files > 0) append("$files 个文件 · ")
                 append("+$added")
                 append(" −$removed")
+                // 截断时计数只覆盖已加载部分（OCR #821）：不标注会被当成全量。
+                if (truncated) append("（统计仅含已加载部分）")
             }
         return TextView(activity).apply {
             text = summary
@@ -88,27 +108,41 @@ internal class DiffView(
     // ------------------------------------------------------------ 分组
 
     /** 按 `diff --git` 切开；前面若有提交头之类的行，单独成一组。 */
-    private fun groupFiles(lines: List<String>): List<Group> {
-        val groups = mutableListOf<Group>()
-        var current = mutableListOf<String>()
-        var name = ""
+    private fun groupFiles(lines: List<String>): Grouped {
+        // 同名文件并进同一张卡片（OCR low #828）：拼接两段 diff 时同一文件会出现
+        // 两条 `diff --git`，而 DiffLines.stat 是按名字去重的。原来这里逐条建卡，
+        // 于是统计行说「1 个文件」、界面却是两张卡，省略提示也按未去重数算。
+        val byName = LinkedHashMap<String, MutableList<String>>()
+        val preamble = mutableListOf<String>()
+        var current: MutableList<String>? = null
+        var total = 0
         for (line in lines) {
             if (line.startsWith("diff --git ")) {
-                if (current.isNotEmpty()) groups.add(Group(name, current.toList()))
-                current = mutableListOf()
                 // "diff --git a/lib/x.kt b/lib/x.kt" 取后半段，路径更好读。
-                val tail = line.removePrefix("diff --git ").trim()
-                name =
-                    tail
-                        .split(' ')
-                        .lastOrNull()
-                        ?.removePrefix("b/")
-                        .orEmpty()
+                // 文件名解析统一走 DiffLines，避免两份实现漂移。
+                val name = DiffLines.fileName(line.removePrefix("diff --git ").trim())
+                val existing = byName[name]
+                if (existing != null) {
+                    current = existing
+                } else {
+                    total++
+                    // 卡片数到上限后不再累积内容：后面的文件只计数，不保存行，也不建视图。
+                    // 预算按文件数（total）算，preamble 不占额（#777）。
+                    current =
+                        if (total <= DiffBudget.MAX_FILES) {
+                            mutableListOf<String>().also { byName[name] = it }
+                        } else {
+                            null
+                        }
+                }
             }
-            current.add(line)
+            (current ?: preamble).add(line)
         }
-        if (current.isNotEmpty()) groups.add(Group(name, current.toList()))
-        return groups
+        // 交给 Group 的一律是副本：Group.lines 声明成 List，实际别名可变缓冲会被后续改动带跑。
+        val groups = byName.map { (name, list) -> Group(name, list.toList()) }.toMutableList()
+        // 没有 diff 头的纯文本也会成一组，放在最前面。
+        if (preamble.isNotEmpty()) groups.add(0, Group("", preamble.toList()))
+        return Grouped(groups, total.coerceAtLeast(groups.size))
     }
 
     private fun fileCard(
@@ -184,21 +218,22 @@ internal class DiffView(
         val variant = colorOf(com.google.android.material.R.attr.colorOnSurfaceVariant)
         val primary = colorOf(androidx.appcompat.R.attr.colorPrimary)
         val sb = SpannableStringBuilder()
+        // 分类交给 DiffLines（有单测）：hunk 内以 @@/+++/---/diff --git 开头的内容行
+        // 不再被误当成头部着色（#499）。
+        val kinds = DiffLines.classify(lines, conflict = mode == Mode.CONFLICT)
         lines.forEachIndexed { index, line ->
             val start = sb.length
             sb.append(line)
             val color =
-                when {
-                    mode == Mode.CONFLICT && line.startsWith("<<<<<<<") -> red
-                    mode == Mode.CONFLICT && line.startsWith(">>>>>>>") -> green
-                    mode == Mode.CONFLICT && line.startsWith("=======") -> primary
-                    mode == Mode.CONFLICT -> null
-                    line.startsWith("@@") -> primary
-                    line.startsWith("+++") || line.startsWith("---") -> variant
-                    line.startsWith("+") -> green
-                    line.startsWith("-") -> red
-                    line.startsWith("diff --git") -> variant
-                    else -> null
+                when (kinds[index]) {
+                    DiffLineKind.CONFLICT_OURS -> red
+                    DiffLineKind.CONFLICT_THEIRS -> green
+                    DiffLineKind.CONFLICT_SEPARATOR -> primary
+                    DiffLineKind.HUNK_HEADER -> primary
+                    DiffLineKind.FILE_HEADER -> variant
+                    DiffLineKind.ADDED -> green
+                    DiffLineKind.REMOVED -> red
+                    DiffLineKind.CONTEXT -> null
                 }
             if (color != null) {
                 sb.setSpan(

@@ -12,12 +12,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AgentAssets
 import com.coda.mobileui.core.AgentPrompt
@@ -26,17 +28,19 @@ import com.coda.mobileui.core.AsrClient
 import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
+import com.coda.mobileui.core.BackupCategory
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
+import com.coda.mobileui.core.ChatImportRunner
 import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
-import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.SilentUpdater
+import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
 import com.google.android.material.color.MaterialColors
@@ -54,6 +58,12 @@ class SettingsDetailActivity :
     private lateinit var store: SettingsStore
     private var pageKey: String = PAGE_SYSTEM
 
+    /**
+     * 页内层级栈（#612）。栈底是进入时的初始页，pop 到 null 才 finish。
+     * onCreate 里按 intent/savedInstanceState 重建。
+     */
+    private var nav: SettingsNavStack = SettingsNavStack(PAGE_SYSTEM)
+
     /** 当前正在看的供应商类型（两级页面共用一页时靠它区分）。 */
     private var providerKind: ProviderStore.ProviderKind = ProviderStore.ProviderKind.LLM
     private var firstResume = true
@@ -66,36 +76,61 @@ class SettingsDetailActivity :
 
     private val promptEditorLauncher =
         registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+            androidx.activity.result.contract.ActivityResultContracts
+                .StartActivityForResult(),
         ) { result ->
             if (pendingPromptRestart && result.resultCode == RESULT_OK) restartCoreForPrompts()
             pendingPromptRestart = false
+            // 保存/恢复默认后必须作废状态快照：TTL 内 ensureSnapshot 会短路，
+            // 行里会一直显示旧状态（刚改成「已修改」却仍写「默认」）。
+            if (result.resultCode == RESULT_OK) SettingsData.invalidateSnapshots("sysprompts")
             renderPage()
         }
 
     /** 导出备份：由系统文件选择器给出目标 zip。 */
     private val backupExportLauncher =
         registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip"),
+            androidx.activity.result.contract.ActivityResultContracts
+                .CreateDocument("application/zip"),
         ) { uri: Uri? -> if (uri != null) doExportBackup(uri) }
 
     /** 导入备份：选一个 zip 文件。 */
     private val backupImportLauncher =
         registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
-        ) { uri: Uri? -> if (uri != null) doImportBackup(uri) }
+            androidx.activity.result.contract.ActivityResultContracts
+                .OpenDocument(),
+        ) { uri: Uri? -> if (uri != null) confirmImportCategories(uri) }
+
+    /** 从 DeepSeek 导出包导入聊天记录（#733）。 */
+    private val chatImportLauncher =
+        registerForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts
+                .OpenDocument(),
+        ) { uri: Uri? -> if (uri != null) confirmChatImport(uri) }
+
+    /** 导入是否被用户取消：逐会话循环每轮看一次，已写入的会话保留。 */
+    @Volatile
+    private var chatImportCancelled = false
+
+    /** 导入进行中标志（#813）：入口重入直接拒绝，避免两批交错建会话。 */
+    @Volatile
+    private var chatImportRunning = false
 
     /** Coda Bot 本地图片：选图后写入 Bot 配置。 */
     private val codaBotAvatarLauncher =
         registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+            androidx.activity.result.contract.ActivityResultContracts
+                .OpenDocument(),
         ) { uri: Uri? ->
             if (uri != null) {
                 runCatching {
                     contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                val profile = com.coda.mobileui.personal.CodaBotStore.profile(this)
-                com.coda.mobileui.personal.CodaBotStore.setAvatar(this, profile.avatarSkinId, uri)
+                val profile =
+                    com.coda.mobileui.personal.CodaBotStore
+                        .profile(this)
+                com.coda.mobileui.personal.CodaBotStore
+                    .setAvatar(this, profile.avatarSkinId, uri)
                 renderPage()
             }
         }
@@ -108,9 +143,51 @@ class SettingsDetailActivity :
     private val ghHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var ghPollRunnable: Runnable? = null
 
+    /**
+     * 轮询是否仍然有效（#608）。
+     *
+     * 网络回调可能晚于 onDestroy 返回，只靠 removeCallbacks 挡不住已在途的那一次；
+     * 回调入口先看这个标记，避免把 Runnable 重新挂回 Handler 并改已销毁页面的 UI。
+     */
+    @Volatile
+    private var ghPolling = false
+
     // ---- 扩展页异步数据（使用统计 / 插件 / MCP）----
     private val extrasCache = HashMap<String, org.json.JSONObject>()
     private val extrasLoading = HashSet<String>()
+
+    /** 拉取失败的原因：有值就渲染错误页并给出重试入口，不把「正在读取…」永久留在界面上。 */
+    private val extrasError = HashMap<String, String>()
+
+    /** 正在后台预热的快照键，防止 renderPage 与预热回调互相触发成循环（#615）。 */
+    private val snapshotLoading = HashSet<String>()
+
+    /** 当前页面属于哪一个异步数据源。 */
+    private fun extrasKind(): String? =
+        when (pageKey) {
+            PAGE_USAGE -> "usage"
+            PAGE_PLUGINS -> "plugins"
+            // 市场页同样吃 plugins 数据源（OCR #820）：漏了它时拉取失败
+            // 只会永远停在「正在读取…」，没有错误页与重试。
+            PAGE_PLUGIN_MARKET -> "plugins"
+            PAGE_MCP -> "mcp"
+            else -> null
+        }
+
+    /** 失败且没有缓存时给出错误页；返回 null 表示正常渲染。 */
+    private fun extrasFailurePage(): SettingsPage? {
+        val kind = extrasKind() ?: return null
+        if (extrasCache.containsKey(kind)) return null
+        val message = extrasError[kind] ?: return null
+        return SettingsPage(
+            "加载失败",
+            listOf(
+                SettingRow.Value("没能读取数据", message),
+                SettingRow.Value("重试", "重新从运行时拉取", "extras_refresh:$kind"),
+                SettingRow.Value("说明", "内核未启动或正在重启时会失败，稍后重试即可"),
+            ),
+        )
+    }
 
     private fun usageRange(): String =
         getSharedPreferences("zcode_bridge", MODE_PRIVATE)
@@ -118,14 +195,34 @@ class SettingsDetailActivity :
 
     /** 首次进入异步页时拉取数据；成功后缓存并重渲染。 */
     private fun ensureExtrasLoaded(kind: String) {
+        // automations/hooks 的刷新走快照作废（OCR #820）：它们没有 extras 拉取
+        // 分支，落进下面的 when 会白占 extrasLoading 且永不移除（永久泄漏），
+        // 「刷新」行也毫无效果。
+        if (kind == "automations" || kind == "hooks") {
+            SettingsData.invalidateSnapshots(kind)
+            renderPage()
+            return
+        }
         if (extrasCache.containsKey(kind) || extrasLoading.contains(kind)) return
+        // 未知类别在触碰 extrasLoading 之前拒绝，防止泄漏卡住后续拉取。
+        if (kind != "usage" && kind != "plugins" && kind != "mcp") return
         extrasLoading.add(kind)
+        extrasError.remove(kind)
         val zc = ZController.get(this)
         val done: (Boolean, org.json.JSONObject?) -> Unit = { ok, data ->
             extrasLoading.remove(kind)
             if (ok && data != null) {
                 extrasCache[kind] = data
-                runOnUiThread { renderPage() }
+                extrasError.remove(kind)
+            } else {
+                // 失败要落到界面上：否则页面永远停在「正在读取…」，也没有重试入口。
+                extrasError[kind] = "运行时没有返回数据，可能是内核尚未就绪或正在重启"
+            }
+            runOnUiThread {
+                // 迟到的 RPC 结果不能在已销毁的实例上重建视图（OCR low #829）：
+                // renderPage 会调 ZController.get/ensureSnapshot 并重排整棵树。
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                renderPage()
             }
         }
         when (kind) {
@@ -140,7 +237,31 @@ class SettingsDetailActivity :
         setContentView(R.layout.activity_settings_detail)
 
         store = SettingsStore.get(this)
-        pageKey = intent.getStringExtra(EXTRA_PAGE) ?: PAGE_SYSTEM
+        pageKey = savedInstanceState?.getString(KEY_PAGE) ?: intent.getStringExtra(EXTRA_PAGE) ?: PAGE_SYSTEM
+        // 层级栈也要恢复：否则旋转后子页的返回会直接退出设置（#612）。
+        nav =
+            SettingsNavStack.restore(
+                SettingsNavStack.decode(savedInstanceState?.getString(KEY_PAGE_TRAIL)),
+                fallback = pageKey,
+            )
+        pageKey = nav.current
+        // 恢复供应商二级页的类别；解析失败时保持默认 LLM。
+        savedInstanceState?.getString(KEY_PROVIDER_KIND)?.let { name ->
+            runCatching { ProviderStore.ProviderKind.valueOf(name) }.getOrNull()?.let { providerKind = it }
+        }
+        // 恢复导出勾选（#805）：SAF 对话框开着时旋转/进程死亡会重建 Activity，
+        // 不恢复就退回 DEFAULT 全选，用户明确取消的凭据类被静默导出。
+        // 键缺失（旧版本存的 state）时不导出而是让用户重选：宁可多一步，
+        // 不能把「不知道选了什么」当成「全选」。
+        savedInstanceState?.getStringArrayList(KEY_BACKUP_CATEGORIES)?.let { keys ->
+            val restored = keys.mapNotNull { k -> BackupCategory.entries.firstOrNull { it.key == k } }.toSet()
+            pendingBackupCategories = restored
+            backupSelectionRestored = true
+        }
+        if (savedInstanceState != null && !backupSelectionRestored) {
+            // 重建前可能正停在 SAF 对话框：选择丢了就清空，回调来时拒绝导出。
+            pendingBackupCategories = emptySet()
+        }
 
         findViewById<View>(R.id.detail_root).applySystemBarsInset()
         findViewById<View>(R.id.btn_back).setOnClickListener { goBack() }
@@ -154,6 +275,18 @@ class SettingsDetailActivity :
         renderPage()
         // 进入插件页时自动写入内置市场源并刷新市场索引。
         syncMarketplacesOnEnter()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // 记住当前所在的二级页：旋转、分屏尺寸变化后重新创建时回到同一层。
+        outState.putString(KEY_PAGE, pageKey)
+        outState.putString(KEY_PAGE_TRAIL, SettingsNavStack.encode(nav.trail()))
+        // 供应商二级页的类别也要存：否则 ASR 列表旋转后会退回 LLM。
+        outState.putString(KEY_PROVIDER_KIND, providerKind.name)
+        // 导出勾选也要存（#805）：SAF 对话框开着时重建，回调落到新实例，
+        // 不存就退回全选，用户取消的凭据类被静默导出。
+        outState.putStringArrayList(KEY_BACKUP_CATEGORIES, ArrayList(pendingBackupCategories.map { it.key }))
+        super.onSaveInstanceState(outState)
     }
 
     /**
@@ -178,7 +311,7 @@ class SettingsDetailActivity :
             .animate()
             .alpha(0f)
             .translationX(out)
-            .setDuration(110)
+            .setDuration(Motion.QUICK)
             .withEndAction {
                 block()
                 container.translationX = inFrom
@@ -186,17 +319,18 @@ class SettingsDetailActivity :
                     .animate()
                     .alpha(1f)
                     .translationX(0f)
-                    .setDuration(150)
+                    .setDuration(Motion.QUICK)
                     .start()
             }.start()
     }
 
-    /** 返回：子页先回上一层，根页才退出。 */
+    /** 返回：按真实层级弹栈，栈底才退出（#612）。 */
     private fun goBack() {
-        if (pageKey == PAGE_PROVIDERS_OF_KIND) {
+        val back = nav.pop()
+        if (back != null) {
             // 回到上一级：方向相反（旧页右滑出、新页从左推入）。
             navigatePage(forward = false) {
-                pageKey = PAGE_PROVIDERS
+                pageKey = back
                 renderPage()
             }
             return
@@ -204,6 +338,15 @@ class SettingsDetailActivity :
         finish()
         // 与进入成对：进来是淡入，退回去也要淡出。若这里仍用带位移的
         // settings_pop_*，返回时会跟进入的方向感对不上，看起来又是一次顿挫。
+    }
+
+    /** 页内前进一层：记录来源，返回时才回得到上一级（#612）。 */
+    private fun pushPage(page: String) {
+        navigatePage(forward = true) {
+            nav.push(page)
+            pageKey = page
+            renderPage()
+        }
     }
 
     override fun onResume() {
@@ -227,18 +370,48 @@ class SettingsDetailActivity :
     }
 
     override fun onDestroy() {
+        // 在途更新下载与检查随页面终止（#776，OCR r9 medium）。
+        updateDownloadCancel?.cancel()
+        updateDownloadCancel = null
+        updateCheckCancel?.cancel()
+        updateCheckCancel = null
+        // 聊天导入最长可跑 1000×30s（OCR #820）：页面销毁必须能停，
+        // 已写入的会话保留，runner 会在报告里如实说明剩余未导入。
+        chatImportCancelled = true
         // ASR 测试可能还在录音或挂着实时会话，页面退出时必须收干净，
         // 否则麦克风会一直被占用。取消 scope 会连带触发
         // transcribeStream 的 awaitClose，那里负责停录音与关会话。
         AppLog.i("AsrUi", "页面销毁，取消全部 ASR 任务")
         asrJob?.cancel()
         asrScope.cancel()
+        // 只取消页面自己的 scope 不够：AsrClient 内部的计时协程挂在它自己的 scope 上，
+        // 录音器与实时会话也要由它显式释放。close() 是终态，本实例随页面一起作废（#181）。
+        // 用 Lazy.isInitialized 判断：没进过 ASR 测试就不必为了关闭而凭空创建一个客户端。
+        if (asrClientLazy.isInitialized()) {
+            val client = asrClientLazy.value
+            Thread {
+                // close 会 cancelAndJoin 内部任务，卡在 IO 上就没有返回值（OCR low #829）：
+                // 这个守护线程会一直握着 AsrClient 与 Activity context，进程退出时才被硬杀，
+                // 录音器可能停在打开状态。给个上限，超时也当作清理完成。
+                runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        kotlinx.coroutines.withTimeout(5_000) { client.close() }
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        }
         stopGitHubPolling()
+        // OCR low #606：保存供应商后的 700ms 延迟重启挂在 Activity 上，页面先退
+        // 就会带着已销毁的实例执行并弹提示。销毁时撤掉挂起任务。
+        pendingProviderRestart?.let { providerRestartHandler.removeCallbacks(it) }
+        pendingProviderRestart = null
         super.onDestroy()
     }
 
-    private fun currentPage(): SettingsPage =
-        when (pageKey) {
+    private fun currentPage(): SettingsPage {
+        // 异步页拉取失败时先给错误页与重试入口，不再停在「正在读取…」。
+        extrasFailurePage()?.let { return it }
+        return when (pageKey) {
             PAGE_APPEARANCE -> {
                 SettingsData.appearance(store)
             }
@@ -253,7 +426,7 @@ class SettingsDetailActivity :
 
             PAGE_PLUGIN_MARKET -> {
                 ensureExtrasLoaded("plugins")
-                SettingsData.pluginMarket(this, extrasCache["plugins"])
+                SettingsData.pluginMarket(extrasCache["plugins"])
             }
 
             PAGE_PROVIDERS -> {
@@ -278,12 +451,12 @@ class SettingsDetailActivity :
 
             PAGE_USAGE -> {
                 ensureExtrasLoaded("usage")
-                SettingsData.usage(this, usageRange(), extrasCache["usage"])
+                SettingsData.usage(usageRange(), extrasCache["usage"])
             }
 
             PAGE_PLUGINS -> {
                 ensureExtrasLoaded("plugins")
-                SettingsData.plugins(this, extrasCache["plugins"])
+                SettingsData.plugins(extrasCache["plugins"])
             }
 
             PAGE_GITHUB -> {
@@ -300,7 +473,7 @@ class SettingsDetailActivity :
 
             PAGE_MCP -> {
                 ensureExtrasLoaded("mcp")
-                SettingsData.mcp(this, extrasCache["mcp"])
+                SettingsData.mcp(extrasCache["mcp"])
             }
 
             PAGE_AUTOMATIONS -> {
@@ -310,9 +483,11 @@ class SettingsDetailActivity :
             PAGE_HOOKS -> {
                 SettingsData.hooks(this, ZController.get(this).workspacePath())
             }
+
             PAGE_SYSTEM_PROMPT -> {
                 SettingsData.systemPrompt(this)
             }
+
             PAGE_BACKUP -> {
                 SettingsData.backup(this)
             }
@@ -320,6 +495,7 @@ class SettingsDetailActivity :
             PAGE_PET -> {
                 SettingsData.pet(store, this)
             }
+
             PAGE_CODA_BOT_APPEARANCE -> {
                 SettingsData.codaBotAppearance(this)
             }
@@ -376,11 +552,44 @@ class SettingsDetailActivity :
             }
 
             else -> {
-                SettingsData.pages[pageKey] ?: SettingsData.system(this)
+                // 日志页每次打开都重新统计，不读启动时的缓存快照。
+                // 静态页表现已为空（OCR low #829）：直接按 key 分派，不再查表。
+                if (pageKey == "logs") SettingsData.logsPage() else SettingsData.system(this)
             }
         }
+    }
+
+    /**
+     * 确保当前页需要的磁盘快照已就位（#615）。
+     *
+     * 未就位时后台读一次再重绘；同一键同时只跑一次预热，
+     * 否则 renderPage → 加载态 → onDone → renderPage 会自激成循环。
+     */
+    private fun ensureSnapshot() {
+        val key = SettingsData.snapshotKeyFor(pageKey) ?: return
+        // 解析本身可能抛（ZController 未就绪）：不能让它把整个渲染炸掉，
+        // 也不能拿 null 去 hasSnapshot——hooks 对 null 判 false，会无退避循环。
+        val wp =
+            if (key == "hooks") {
+                runCatching { ZController.get(this).workspacePath() }.getOrNull() ?: return
+            } else {
+                null
+            }
+        if (SettingsData.hasSnapshot(this, key, wp)) return
+        if (!snapshotLoading.add(key)) return
+        SettingsData.prewarm(this, key, wp) {
+            runOnUiThread {
+                snapshotLoading.remove(key)
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                renderPage()
+            }
+        }
+    }
 
     private fun renderPage() {
+        // 需要读磁盘的页面：快照没就位就先画加载态并后台预热，
+        // 不在这里同步读 JSON/SQLite/资产目录（#615）。
+        ensureSnapshot()
         val page = currentPage()
         findViewById<TextView>(R.id.detail_title).text = page.title
         val container = findViewById<LinearLayout>(R.id.page_container)
@@ -390,19 +599,14 @@ class SettingsDetailActivity :
             when (target) {
                 "providers_llm" -> {
                     providerKind = ProviderStore.ProviderKind.LLM
-                    navigatePage(forward = true) {
-                        pageKey = PAGE_PROVIDERS_OF_KIND
-                        renderPage()
-                    }
+                    pushPage(PAGE_PROVIDERS_OF_KIND)
                 }
 
                 "providers_asr" -> {
                     providerKind = ProviderStore.ProviderKind.ASR
-                    navigatePage(forward = true) {
-                        pageKey = PAGE_PROVIDERS_OF_KIND
-                        renderPage()
-                    }
+                    pushPage(PAGE_PROVIDERS_OF_KIND)
                 }
+
                 else -> {
                     Unit
                 }
@@ -412,14 +616,18 @@ class SettingsDetailActivity :
 
     override fun onRadioSelect(key: String) {
         if (key.startsWith("coda_bot_skin=")) {
-            com.coda.mobileui.personal.CodaBotStore.setAvatar(this, key.removePrefix("coda_bot_skin="))
+            com.coda.mobileui.personal.CodaBotStore
+                .setAvatar(this, key.removePrefix("coda_bot_skin="))
             renderPage()
             return
         }
         if (key.startsWith("coda_bot_bubble=")) {
-            val profile = com.coda.mobileui.personal.CodaBotStore.profile(this)
+            val profile =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this)
             profile.bubbleStyle = key.removePrefix("coda_bot_bubble=").toIntOrNull() ?: 0
-            com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+            com.coda.mobileui.personal.CodaBotStore
+                .saveProfile(this, profile)
             renderPage()
             return
         }
@@ -472,9 +680,18 @@ class SettingsDetailActivity :
             return
         }
         if (key == "coda_bot_pet_animation") {
-            val profile = com.coda.mobileui.personal.CodaBotStore.profile(this)
+            val profile =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this)
             profile.petAnimation = checked
-            com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+            com.coda.mobileui.personal.CodaBotStore
+                .saveProfile(this, profile)
+            renderPage()
+            return
+        }
+        if (key == "coda_bot_forward_events") {
+            com.coda.mobileui.personal.CodaBotStore
+                .setForwardsCodingEvents(this, checked)
             renderPage()
             return
         }
@@ -557,12 +774,22 @@ class SettingsDetailActivity :
             key.startsWith("coda_bot_") -> {
                 handleCodaBotKey(key)
             }
+
             key == "backup_export" -> {
-                backupExportLauncher.launch(DataBackup.defaultFileName())
+                // 先勾选分类再选文件（#732）：默认全选，与旧版全量行为一致。
+                pickBackupCategories()
             }
 
             key == "backup_import" -> {
                 confirmImportBackup()
+            }
+
+            key == "chat_import_deepseek" -> {
+                chatImportLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            }
+
+            key == "chat_import_sources" -> {
+                showChatImportSources()
             }
 
             key.startsWith("sysprompt_edit:") -> {
@@ -707,6 +934,10 @@ class SettingsDetailActivity :
                 OAuthAccountsSheet(this).show()
             }
 
+            key.startsWith("providers_caps:") -> {
+                editProviderCapabilities(key.removePrefix("providers_caps:"))
+            }
+
             key.startsWith("providers_oauth_open:") -> {
                 // 点已添加的供应商 = 进它的管理页，而不是再走一遍授权向导。
                 // 之前的写法直接开 OAuthSheet（授权流程），用户点自己已有的供应商
@@ -812,8 +1043,9 @@ class SettingsDetailActivity :
 
             key.startsWith("market_install:") -> {
                 val rest = key.removePrefix("market_install:")
-                val name = rest.substringBefore('|')
-                val market = rest.substringAfter('|', "")
+                // 与 SettingsData 的编码对应：解码后再用，含 | 的插件名不再错位。
+                val name = runCatching { java.net.URLDecoder.decode(rest.substringBefore('|'), "UTF-8") }.getOrDefault("")
+                val market = runCatching { java.net.URLDecoder.decode(rest.substringAfter('|', ""), "UTF-8") }.getOrDefault("")
                 if (name.isNotEmpty()) installFromMarket(name, market) else renderPage()
             }
 
@@ -859,9 +1091,20 @@ class SettingsDetailActivity :
                 showCloudProviderPicker()
             }
 
-            key.startsWith("extras_refresh:") -> {
-                extrasCache.remove(key.removePrefix("extras_refresh:"))
+            key.startsWith("settings_reload:") -> {
+                // 加载态里的「重新读取」：作废快照后重画，ensureSnapshot 会再预热一次（#615）。
+                val target = key.removePrefix("settings_reload:")
+                SettingsData.invalidateSnapshots(target)
                 renderPage()
+            }
+
+            key.startsWith("extras_refresh:") -> {
+                val kind = key.removePrefix("extras_refresh:")
+                extrasCache.remove(kind)
+                extrasError.remove(kind)
+                renderPage()
+                // 重试要真的重新拉一次，只重绘会立刻又回到失败页。
+                ensureExtrasLoaded(kind)
             }
 
             else -> {
@@ -1183,22 +1426,37 @@ class SettingsDetailActivity :
 
     /** 在卡片里展示指定级别以上的日志；切换级别时由它自己重进一次。 */
     private fun showLogsSheetAt(minLevel: AppLog.Level) {
-        CodaSheet(this)
-            .title("日志")
-            .subtitle(logSubtitle(minLevel))
-            .content { col -> col.addView(logBodyFor(minLevel)) }
-            .secondaryAction("切换级别") { self ->
-                // 就地换页：卡片不动，只换标题/内容/按钮
-                val next = nextLogLevel(minLevel)
-                self.navigate {
-                    title("日志")
-                    content { col -> col.addView(logBodyFor(next)) }
-                    subtitle(logSubtitle(next))
-                    secondaryAction("切换级别") { again -> switchLogLevelInPlace(again, next) }
-                    primaryAction("导出") { s -> exportLogs(s) }
-                }
-            }.primaryAction("导出") { self -> exportLogs(self) }
-            .show()
+        val sheet =
+            CodaSheet(this)
+                .title("日志")
+                .subtitle("正在读取…")
+                .content { col -> col.addView(sheetBodyText("正在读取日志…")) }
+                .secondaryAction("切换级别") { self ->
+                    switchLogLevelInPlace(self, nextLogLevel(minLevel))
+                }.primaryAction("导出") { self -> exportLogs(self) }
+        sheet.show()
+        // 读取放后台：日志大时全量 readLines 会卡住主线程（#611）。
+        // 请求代际（OCR #820）：快速切换级别时慢的旧请求可能最后回来，
+        // 把新级别的内容盖掉。每张卡片一个代际计数，迟到快照直接丢弃。
+        val gen = nextLogsGeneration(sheet)
+        loadLogsThen { snapshot ->
+            if (gen != logsGeneration[sheet]) return@loadLogsThen
+            sheet.subtitle(logSubtitle(minLevel, snapshot))
+            sheet.refreshContent { col ->
+                // 统计行放正文首行：subtitle() 只改字段，已显示的卡片不会因此重画。
+                col.addView(sheetBodyText(logSubtitle(minLevel, snapshot)))
+                col.addView(logBodyFor(minLevel, snapshot))
+            }
+        }
+    }
+
+    /** 日志卡片的请求代际：按卡片身份计数，切一次级别递增一次。 */
+    private val logsGeneration = java.util.IdentityHashMap<CodaSheet, Int>()
+
+    private fun nextLogsGeneration(sheet: CodaSheet): Int {
+        val next = (logsGeneration[sheet] ?: 0) + 1
+        logsGeneration[sheet] = next
+        return next
     }
 
     /** 已打开卡片里的级别切换：只重画内容与副标题。 */
@@ -1208,10 +1466,19 @@ class SettingsDetailActivity :
     ) {
         sheet.navigate {
             title("日志")
-            subtitle(logSubtitle(next))
-            content { col -> col.addView(logBodyFor(next)) }
+            subtitle("正在读取…")
+            content { col -> col.addView(sheetBodyText("正在读取日志…")) }
             secondaryAction("切换级别") { again -> switchLogLevelInPlace(again, nextLogLevel(next)) }
             primaryAction("导出") { s -> exportLogs(s) }
+        }
+        val gen = nextLogsGeneration(sheet)
+        loadLogsThen { snapshot ->
+            if (gen != logsGeneration[sheet]) return@loadLogsThen
+            sheet.subtitle(logSubtitle(next, snapshot))
+            sheet.refreshContent { col ->
+                col.addView(sheetBodyText(logSubtitle(next, snapshot)))
+                col.addView(logBodyFor(next, snapshot))
+            }
         }
     }
 
@@ -1233,23 +1500,65 @@ class SettingsDetailActivity :
             AppLog.Level.ERROR -> "错误"
         }
 
-    private fun logSubtitle(minLevel: AppLog.Level): String {
-        if (AppLog.dir() == null) return "日志目录不可用"
-        val all = logLines()
+    /**
+     * 一次日志读取的结果（#611）。
+     *
+     * 副标题与正文共用同一份快照：之前两者各调一次 logLines()，
+     * 同一个文件在主线程被 readLines() 全量读两遍。
+     */
+    private class LogSnapshot(
+        val lines: List<String>,
+        val dirAvailable: Boolean,
+    )
+
+    /**
+     * 读日志尾部。只在后台线程调用。
+     *
+     * 用 bufferedReader 逐行滚动保留最后 [LOG_TAIL_LINES] 行，
+     * 不再把整个文件读进内存后才 takeLast。
+     */
+    private fun readLogSnapshot(): LogSnapshot {
+        val dirOk = AppLog.dir() != null
+        val file = AppLog.currentFile() ?: return LogSnapshot(emptyList(), dirOk)
+        if (!file.isFile) return LogSnapshot(emptyList(), dirOk)
+        val tail = ArrayDeque<String>()
+        runCatching {
+            file.bufferedReader().use { reader ->
+                reader.forEachLine { line ->
+                    tail.addLast(line)
+                    if (tail.size > LOG_TAIL_LINES) tail.removeFirst()
+                }
+            }
+        }
+        return LogSnapshot(tail.toList(), dirOk)
+    }
+
+    /** 后台读一次，回主线程渲染；页面已销毁就丢弃结果。 */
+    private fun loadLogsThen(render: (LogSnapshot) -> Unit) {
+        Bg.run {
+            val snapshot = readLogSnapshot()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                render(snapshot)
+            }
+        }
+    }
+
+    private fun logSubtitle(
+        minLevel: AppLog.Level,
+        snapshot: LogSnapshot,
+    ): String {
+        if (!snapshot.dirAvailable) return "日志目录不可用"
+        val all = snapshot.lines
         return "共 ${all.size} 行 · 显示 ${all.count { keepLogLine(it, minLevel) }} · ${logLevelLabel(minLevel)}"
     }
 
-    private fun logLines(): List<String> {
-        val file = AppLog.currentFile() ?: return emptyList()
-        if (!file.isFile) return emptyList()
-        return runCatching { file.readLines() }
-            .getOrDefault(emptyList())
-            .let { if (it.size <= 2000) it else it.takeLast(2000) }
-    }
-
     /** 按级别拼出日志正文。每次新建 TextView，避免复用旧实例导致内容串台。 */
-    private fun logBodyFor(minLevel: AppLog.Level): TextView {
-        val shown = logLines().filter { keepLogLine(it, minLevel) }
+    private fun logBodyFor(
+        minLevel: AppLog.Level,
+        snapshot: LogSnapshot,
+    ): TextView {
+        val shown = snapshot.lines.filter { keepLogLine(it, minLevel) }
         return TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 11f
@@ -1263,7 +1572,7 @@ class SettingsDetailActivity :
             setTextIsSelectable(true)
             text =
                 if (shown.isEmpty()) {
-                    if (AppLog.dir() == null) "日志目录不可用" else "当前级别下没有日志"
+                    if (!snapshot.dirAvailable) "日志目录不可用" else "当前级别下没有日志"
                 } else {
                     shown.joinToString("\n")
                 }
@@ -1306,11 +1615,12 @@ class SettingsDetailActivity :
         snack("重启内核")
         ZController.get(this).restartCore { ok, msg ->
             runOnUiThread {
-                android.widget.Toast.makeText(
-                    this,
-                    if (ok) "内核已重启" else "重启失败：$msg",
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
+                android.widget.Toast
+                    .makeText(
+                        this,
+                        if (ok) "内核已重启" else "重启失败：$msg",
+                        Toast.LENGTH_LONG,
+                    ).show()
             }
         }
     }
@@ -1318,52 +1628,500 @@ class SettingsDetailActivity :
     private fun confirmImportBackup() {
         sheetConfirm(
             "导入数据",
-            "覆盖设置、供应商与提示词，并重启内核。",
+            "只覆盖包内包含的分类，其余数据保持原样；完成后重启内核。",
             "选择文件",
         ) {
             backupImportLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
         }
     }
 
-    private fun doExportBackup(uri: Uri) {
-        snack("导出")
+    /**
+     * 选完文件后先展示「这个包会覆盖什么」再确认（#732）。
+     *
+     * 部分包只含设置或提示词，用户必须明确知道哪些分类会被覆盖、哪些不动。
+     * 读分类要把包落到临时文件，放后台做。
+     */
+    private fun confirmImportCategories(uri: Uri) {
+        snack("正在读取包内容…")
         Thread {
-            val result = runCatching { DataBackup.export(this, uri) }
+            val present = DataBackup.categoriesInStreaming(applicationContext, uri)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (present.isEmpty()) {
+                    snack("读不出包内分类，未改动任何数据")
+                    return@runOnUiThread
+                }
+                val neutral =
+                    MaterialColors.getColor(
+                        this,
+                        com.google.android.material.R.attr.colorOnSurfaceVariant,
+                        android.graphics.Color.GRAY,
+                    )
+                val included = BackupCategory.entries.filter { it in present }
+                val untouched = BackupCategory.entries.filter { it !in present }
+                CodaSheet(this)
+                    .title("确认导入")
+                    .content { col ->
+                        col.addView(
+                            TextView(this).apply {
+                                text =
+                                    if (BackupCategory.isPartial(present)) {
+                                        "这是一个部分备份包，只会覆盖下面列出的分类。"
+                                    } else {
+                                        "这是一个全量备份包，会覆盖全部分类。"
+                                    }
+                                textSize = 14f
+                                setTextColor(neutral)
+                                setPadding(0, 0, 0, dp(8))
+                            },
+                        )
+                        col.addView(
+                            TextView(this).apply {
+                                text = "将被覆盖：" + included.joinToString("、") { it.title }
+                                textSize = 14f
+                                setPadding(0, 0, 0, dp(4))
+                            },
+                        )
+                        if (untouched.isNotEmpty()) {
+                            col.addView(
+                                TextView(this).apply {
+                                    text = "保持原样：" + untouched.joinToString("、") { it.title }
+                                    textSize = 13f
+                                    setTextColor(neutral)
+                                },
+                            )
+                        }
+                    }.primaryAction("确认导入") { sheet ->
+                        sheet.dismiss()
+                        doImportBackup(uri)
+                    }.secondaryAction("取消") { it.dismiss() }
+                    .show()
+            }
+        }.start()
+    }
+
+    /**
+     * 来源能力矩阵（#734）。
+     *
+     * 明确列出每个源能带过来什么、缺什么。缺失是源固有有损，
+     * 不是导入器缺陷——用户看到「ChatGPT 没有工具结果」才不会以为导入坏了。
+     * 已实现与仅预留分开列，避免用户选了却导不了。
+     */
+    private fun showChatImportSources() {
+        val neutral =
+            MaterialColors.getColor(
+                this,
+                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                android.graphics.Color.GRAY,
+            )
+        CodaSheet(this)
+            .title("支持的导入来源")
+            .content { col ->
+                col.addView(
+                    TextView(this).apply {
+                        text = "当前只有 DeepSeek 接了完整入口，其余来源的解析器已就绪但还没有独立入口。"
+                        textSize = 13f
+                        setTextColor(neutral)
+                        setPadding(0, 0, 0, dp(8))
+                    },
+                )
+                com.coda.mobileui.core.ChatImportRegistry.all().forEach { a ->
+                    col.addView(
+                        TextView(this).apply {
+                            text = a.title
+                            textSize = 14f
+                            setPadding(0, dp(6), 0, 0)
+                        },
+                    )
+                    col.addView(
+                        TextView(this).apply {
+                            text = a.capability
+                            textSize = 13f
+                            setTextColor(neutral)
+                        },
+                    )
+                }
+                col.addView(
+                    TextView(this).apply {
+                        text =
+                            "仅预留未实现：" +
+                            com.coda.mobileui.core.ChatImportRegistry
+                                .reserved()
+                                .joinToString("、")
+                        textSize = 13f
+                        setTextColor(neutral)
+                        setPadding(0, dp(10), 0, 0)
+                    },
+                )
+            }.primaryAction("知道了") { it.dismiss() }
+            .show()
+    }
+
+    /**
+     * DeepSeek 导入前确认（#733）：展示识别出的来源、会话数与写入目标。
+     *
+     * 来源不对就直说，不进导入流程；识别与计数都要落盘读包，放后台。
+     */
+    private fun confirmChatImport(uri: Uri) {
+        snack("正在识别导出包…")
+        Thread {
+            // 一次物化（OCR #820）：detect/count/import 原先各拷一遍整包。
+            // 包文件保留给导入用；非 DeepSeek 或用户取消时删除。
+            val prepared = ChatImportRunner.materialize(applicationContext, uri)
+            val probe =
+                if (prepared != null) {
+                    ChatImportRunner.probePrepared(prepared)
+                } else {
+                    ChatImportRunner.Probe(
+                        ChatImportRunner.Source.UNKNOWN, 0, 0,
+                    )
+                }
+            val source = probe.source
+            val count = probe.count
+            val wp = ZController.get(this).workspacePath()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val neutral =
+                    MaterialColors.getColor(
+                        this,
+                        com.google.android.material.R.attr.colorOnSurfaceVariant,
+                        android.graphics.Color.GRAY,
+                    )
+                if (source != ChatImportRunner.Source.DEEPSEEK || count == 0) {
+                    // 不可导入的包不留临时文件（OCR #820）。
+                    prepared?.delete()
+                    val hint =
+                        when {
+                            source == ChatImportRunner.Source.CODA_BACKUP -> {
+                                "这是 Coda 自己的备份包，请用上面的「导入数据」。"
+                            }
+
+                            source == ChatImportRunner.Source.DEEPSEEK -> {
+                                // count==0 是错误态而不是可导入包（OCR #820）：
+                                // 索引读不出/没有会话，点开始只会报 MISSING_INDEX。
+                                "包里没有可导入的会话（索引缺失、为空或无法读取）。"
+                            }
+
+                            else -> {
+                                "没能识别为 DeepSeek v3 导出包（需要 manifest.json 与 chat_session_index.json）。"
+                            }
+                        }
+                    CodaSheet(this)
+                        .title("无法导入")
+                        .content { col ->
+                            col.addView(
+                                TextView(this).apply {
+                                    text = hint
+                                    textSize = 14f
+                                    setTextColor(neutral)
+                                },
+                            )
+                        }.primaryAction("知道了") { it.dismiss() }
+                        .show()
+                    return@runOnUiThread
+                }
+                var handedOff = false
+                CodaSheet(this)
+                    .title("导入 DeepSeek 聊天记录")
+                    .content { col ->
+                        col.addView(
+                            TextView(this).apply {
+                                text =
+                                    if (probe.totalInIndex > count) {
+                                        "识别到 DeepSeek 导出包，共 ${probe.totalInIndex} 个会话；仅导入最近更新的 $count 个。"
+                                    } else {
+                                        "识别到 DeepSeek 导出包，共 $count 个会话可导入。"
+                                    }
+                                textSize = 14f
+                                setPadding(0, 0, 0, dp(4))
+                            },
+                        )
+                        col.addView(
+                            TextView(this).apply {
+                                text = "将写入工作区：$wp"
+                                textSize = 13f
+                                setTextColor(neutral)
+                                setPadding(0, 0, 0, dp(4))
+                            },
+                        )
+                        col.addView(
+                            TextView(this).apply {
+                                text =
+                                    "思考内容会并入正文，联网搜索与网页抓取降级为文本行；" +
+                                    "图片与附件暂不导入。重复导入同一份导出会产生重复会话。"
+                                textSize = 13f
+                                setTextColor(neutral)
+                            },
+                        )
+                    }.primaryAction("开始导入") { sheet ->
+                        // 所有权移交导入线程后 dismiss 不得删包（OCR #820）。
+                        handedOff = true
+                        sheet.dismiss()
+                        runChatImport(prepared)
+                    }.secondaryAction("取消") { it.dismiss() }
+                    .onDismiss { if (!handedOff) prepared?.delete() }
+                    .show()
+            }
+        }.start()
+    }
+
+    /** 执行导入：逐会话建会话，进度与结果都落到界面上。包由确认页物化并移交。 */
+    private fun runChatImport(prepared: File?) {
+        // 进行中不得再开一批（#813）：两个线程交错 createImportedSession
+        // 会产出重复会话，第二批还会重置共享的取消标志。
+        if (chatImportRunning) {
+            snack("导入正在进行，请等它结束")
+            prepared?.delete()
+            return
+        }
+        if (prepared == null) {
+            snack("导入包已失效，请重新选择文件")
+            return
+        }
+        chatImportRunning = true
+        chatImportCancelled = false
+        val controller = ZController.get(this)
+        // 进度用一张可反复 refresh 的卡片（OCR #820）：每会话一条 Toast 会把
+        // 系统队列灌满，导入结束几分钟后还在弹「正在导入 x/y」。卡片同时提供
+        // 取消入口——chatImportCancelled 原先没有任何置 true 的路径，纯死代码。
+        val progressSheet =
+            CodaSheet(this)
+                .title("导入聊天记录")
+                .content { col -> col.addView(sheetBodyText("正在导入…")) }
+                .secondaryAction("取消导入") {
+                    chatImportCancelled = true
+                    it.dismiss()
+                }
+        progressSheet.show()
+        var lastProgressAt = 0L
+        Thread {
+            val report =
+                ChatImportRunner.importPrepared(
+                    prepared = prepared,
+                    onProgress = { done, total ->
+                        // 节流：≥500ms 或最后一条才刷卡片。
+                        val now = System.currentTimeMillis()
+                        if (done == total || now - lastProgressAt >= 500L) {
+                            lastProgressAt = now
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed && !chatImportCancelled) {
+                                    progressSheet.subtitle("$done/$total")
+                                    progressSheet.refreshContent { col ->
+                                        col.addView(sheetBodyText("正在导入 $done/$total"))
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    isCancelled = { chatImportCancelled },
+                    createSession = { history -> controller.createImportedSession(history) },
+                )
+            // 包用完即删（所有权在本线程）。
+            runCatching { prepared.delete() }
+            runOnUiThread { progressSheet.dismiss() }
+            // 无论成败都要清进行中标志；Activity 已销毁时也要清（字段随实例走，
+            // 但标志置位与清除必须配对，否则同一实例上再也开不了导入）。
+            chatImportRunning = false
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                controller.refreshSessions(null)
+                CodaSheet(this)
+                    .title("导入结果")
+                    .content { col ->
+                        col.addView(
+                            TextView(this).apply {
+                                text = report.summary()
+                                textSize = 14f
+                            },
+                        )
+                    }.primaryAction("知道了") { it.dismiss() }
+                    .show()
+            }
+        }.start()
+    }
+
+    private fun doExportBackup(uri: Uri) {
+        // 重建后勾选丢失（#805）：不能拿默认全选顶替，拒绝导出让用户重选。
+        if (!backupSelectionRestored || pendingBackupCategories.isEmpty()) {
+            snack("导出选择已失效，请重新发起导出")
+            return
+        }
+        snack("导出")
+        // 导出同样要先停写入方：网关会往 rootfs 写配置与凭据，内核会写会话数据库。
+        // 边写边打包会得到一份「看起来完整、实际半截」的备份。
+        runCatching {
+            com.coda.mobileui.core.WorkBuddyGateway
+                .stop()
+        }
+        runCatching {
+            com.coda.mobileui.core.ProxyHost
+                .stop()
+        }
+        val controller = ZController.get(this)
+        runCatching { controller.runtime.stopCore() }
+        val selected = pendingBackupCategories
+        Thread {
+            val result = runCatching { DataBackup.export(this, uri, selected) }
             runOnUiThread {
                 val count = result.getOrNull()
                 if (count != null && count > 0) {
-                    snack("已导出")
+                    snack(if (BackupCategory.isPartial(selected)) "已导出所选分类" else "已导出")
                 } else {
                     snack("导出失败：${result.exceptionOrNull()?.message ?: "空文件"}")
+                }
+                // 备份结束恢复运行环境；用户不需要为此手动重启。
+                controller.restartCore { ok, msg ->
+                    if (!ok) snack("核心重启失败：$msg")
                 }
                 renderPage()
             }
         }.start()
     }
 
-    private fun doImportBackup(uri: Uri) {
-        snack("导入")
-        val controller = ZController.get(this)
+    /** 本次导出勾选的分类，默认全选（#732）。 */
+    private var pendingBackupCategories: Set<BackupCategory> = BackupCategory.DEFAULT
+
+    /** 重建后是否成功恢复了导出勾选（#805）；false 时 doExportBackup 拒绝导出。 */
+    private var backupSelectionRestored = true
+
+    /**
+     * 导出前勾选分类（#732）。
+     *
+     * 每项附体积估算与敏感提示：含凭据的分类明确标注，rootfs 这类大项给出耗时预期。
+     * 体积统计要遍历 rootfs，放后台算，算完再弹卡片。
+     */
+    private fun pickBackupCategories() {
+        snack("正在统计各分类体积…")
         Thread {
-            val result = runCatching { DataBackup.import(this, uri) }
-            val count = result.getOrNull()
-            val err = result.exceptionOrNull()?.message
+            val sizes = runCatching { DataBackup.categorySizes(this) }.getOrDefault(emptyMap())
             runOnUiThread {
-                if (count == null || count <= 0) {
-                    snack("导入失败：${err ?: "文件里没有可恢复的数据"}")
-                    return@runOnUiThread
-                }
-                controller.restartCore { ok, msg ->
-                    runOnUiThread {
-                        val tip =
-                            if (ok) "已导入" else "导入完成，重启失败：$msg"
-                        android.widget.Toast.makeText(this, tip, android.widget.Toast.LENGTH_LONG).show()
-                        // 主题、字号等设置可能变了，重建页面让它们立即生效。
-                        recreate()
-                    }
-                }
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val chosen = pendingBackupCategories.toMutableSet()
+                val neutral =
+                    MaterialColors.getColor(
+                        this,
+                        com.google.android.material.R.attr.colorOnSurfaceVariant,
+                        android.graphics.Color.GRAY,
+                    )
+                CodaSheet(this)
+                    .title("选择要备份的内容")
+                    .content { col ->
+                        col.addView(
+                            TextView(this).apply {
+                                text = "取消勾选可减小包体积；分享给别人前建议剔除含凭据的分类。"
+                                setTextColor(neutral)
+                                textSize = 13f
+                                setPadding(0, 0, 0, dp(8))
+                            },
+                        )
+                        BackupCategory.entries.forEach { cat ->
+                            val size = sizes[cat] ?: 0L
+                            val marks =
+                                buildString {
+                                    if (cat.sensitive) append(" · 含凭据")
+                                    if (cat.bulky) append(" · 体积大耗时较长")
+                                }
+                            col.addView(
+                                CheckBox(this).apply {
+                                    text = "${cat.title}（${DataBackup.formatBytes(size)}$marks）"
+                                    isChecked = cat in chosen
+                                    minHeight = dp(48)
+                                    setOnCheckedChangeListener { _, on ->
+                                        if (on) chosen.add(cat) else chosen.remove(cat)
+                                    }
+                                },
+                            )
+                        }
+                    }.primaryAction("开始导出") { sheet ->
+                        if (chosen.isEmpty()) {
+                            snack("至少勾选一项")
+                        } else {
+                            pendingBackupCategories = chosen.toSet()
+                            // 用户刚亲手选过：重建恢复标志复位（#805）。
+                            backupSelectionRestored = true
+                            sheet.dismiss()
+                            backupExportLauncher.launch(DataBackup.defaultFileName())
+                        }
+                    }.secondaryAction("取消") { it.dismiss() }
+                    .show()
             }
         }.start()
+    }
+
+    private fun doImportBackup(uri: Uri) {
+        snack("导入")
+        // 先在后台做预检：一个损坏或不受支持的包，不该先把核心停下来。
+        Thread {
+            // 暂存一次（OCR #823）：validate(uri)+import(uri) 各自落盘会把
+            // 多 GB 的包拷两遍。staged 在导入线程 finally 里 close；预检
+            // 失败路径也要 close，不能让临时文件活过进程。
+            val staged =
+                runCatching { com.coda.mobileui.core.DataBackup.stage(this, uri) }.getOrElse {
+                    runOnUiThread { snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）") }
+                    return@Thread
+                }
+            val precheckFailure =
+                com.coda.mobileui.core.DataBackup
+                    .validateStaged(this, staged)
+            runOnUiThread {
+                if (!com.coda.mobileui.core.BackupImportFlow
+                        .shouldStopRuntime(precheckFailure)
+                ) {
+                    staged.close()
+                    snack("导入失败：${precheckFailure ?: "备份不可用"}（未改动任何数据）")
+                    return@runOnUiThread
+                }
+                // 预检通过才收运行环境：进程还在跑时写 rootfs 与数据库，既可能写坏配置，
+                // 也可能让旧网关继续占着端口与凭据。
+                runCatching {
+                    com.coda.mobileui.core.WorkBuddyGateway
+                        .stop()
+                }
+                runCatching {
+                    com.coda.mobileui.core.ProxyHost
+                        .stop()
+                }
+                runCatching { ZController.get(this).runtime.stopCore() }
+                Thread {
+                    val result =
+                        try {
+                            runCatching { DataBackup.importStaged(this, staged) }
+                        } finally {
+                            staged.close()
+                        }
+                    val count = result.getOrNull()
+                    val err = result.exceptionOrNull()?.message
+                    runOnUiThread {
+                        // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
+                        // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
+                        // 走到这里说明预检已通过、运行环境已经被停过。
+                        val relaunch =
+                            com.coda.mobileui.core.BackupImportFlow
+                                .mustRelaunch(runtimeStopped = true)
+                        val message =
+                            if (count != null && count > 0) {
+                                "已导入，应用将重启以完全生效"
+                            } else {
+                                "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
+                            }
+                        android.widget.Toast
+                            .makeText(this, message, Toast.LENGTH_LONG)
+                            .show()
+                        if (relaunch) window.decorView.postDelayed({ relaunchApp() }, 900)
+                    }
+                }.start()
+            }
+        }.start()
+    }
+
+    /** 重启应用进程：清掉任务栈后重新拉起自己，再结束当前进程。 */
+    private fun relaunchApp() {
+        val intent = packageManager.getLaunchIntentForPackage(packageName)
+        if (intent != null) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            startActivity(intent)
+        }
+        Runtime.getRuntime().exit(0)
     }
 
     /** 按行首级别标记过滤；续行（堆栈）跟随上一条显示。 */
@@ -1372,7 +2130,7 @@ class SettingsDetailActivity :
         minLevel: AppLog.Level,
     ): Boolean {
         val marker =
-            Regex("""^\S+\s+\S+\s+([VDIWE])/""").find(line)?.groupValues?.get(1)
+            LEVEL_MARKER.find(line)?.groupValues?.get(1)
                 ?: return true
         val level =
             when (marker) {
@@ -1544,7 +2302,12 @@ class SettingsDetailActivity :
                 if (ok) {
                     extrasCache.remove("plugins")
                     ZController.get(this).updatePluginMarketplace(null) { _, _ ->
-                        runOnUiThread { renderPage() }
+                        runOnUiThread {
+                // 迟到的 RPC 结果不能在已销毁的实例上重建视图（OCR low #829）：
+                // renderPage 会调 ZController.get/ensureSnapshot 并重排整棵树。
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                renderPage()
+            }
                     }
                 }
             }
@@ -1781,45 +2544,44 @@ class SettingsDetailActivity :
         statusView: TextView,
     ) {
         stopGitHubPolling()
+        ghPolling = true
         var delayMs = dc.interval * 1000L
         var attempts = (dc.expiresIn / dc.interval.coerceAtLeast(1)).coerceAtLeast(1)
         val schedule =
             object : Runnable {
                 override fun run() {
                     com.coda.mobileui.core.GitHub.pollAccessToken(this@SettingsDetailActivity, dc.deviceCode) { status, _, msg ->
-                        when (status) {
-                            "ok" -> {
-                                stopGitHubPolling()
-                                com.coda.mobileui.core.GitHub.fetchUser(this@SettingsDetailActivity) { ok2, u, _ ->
-                                    statusView.text = if (ok2 && u != null) "已连接：@${u.login}" else "已连接"
-                                    snack("GitHub 已连接")
-                                    sheet.dismiss()
-                                    renderPage()
-                                }
+                        // 网络回调返回时页面可能已销毁或用户已取消：一律不再动 UI、不再排下一次（#608）。
+                        val alive = ghPolling && ghPollRunnable === this && !isFinishing && !isDestroyed
+                        if (status == "ok") {
+                            if (!alive) return@pollAccessToken
+                            stopGitHubPolling()
+                            com.coda.mobileui.core.GitHub.fetchUser(this@SettingsDetailActivity) { ok2, u, _ ->
+                                if (isFinishing || isDestroyed) return@fetchUser
+                                statusView.text = if (ok2 && u != null) "已连接：@${u.login}" else "已连接"
+                                snack("GitHub 已连接")
+                                sheet.dismiss()
+                                renderPage()
                             }
-
-                            "pending" -> {
-                                attempts -= 1
-                                if (attempts <= 0) {
-                                    statusView.text = "已超时，请重新发起连接"
-                                    stopGitHubPolling()
-                                } else {
-                                    ghPollRunnable = this
-                                    ghHandler.postDelayed(this, delayMs)
-                                }
-                            }
-
-                            "slow_down" -> {
-                                delayMs += 5000
-                                ghPollRunnable = this
-                                ghHandler.postDelayed(this, delayMs)
-                            }
-
-                            else -> {
-                                statusView.text = msg ?: "连接失败"
-                                stopGitHubPolling()
-                            }
+                            return@pollAccessToken
                         }
+                        // slow_down 也要消耗配额，否则「正在等待授权」可以无限转（#608）。
+                        val step = GitHubPollStep.of(status, attempts, delayMs, alive)
+                        attempts = step.attempts
+                        delayMs = step.delayMs
+                        if (!alive) return@pollAccessToken
+                        if (step.schedule) {
+                            ghPollRunnable = this
+                            ghHandler.postDelayed(this, delayMs)
+                            return@pollAccessToken
+                        }
+                        statusView.text =
+                            when {
+                                step.timedOut -> "已超时，请重新发起连接"
+                                status == "pending" || status == "slow_down" -> "连接已结束"
+                                else -> msg ?: "连接失败"
+                            }
+                        stopGitHubPolling()
                     }
                 }
             }
@@ -1828,6 +2590,7 @@ class SettingsDetailActivity :
     }
 
     private fun stopGitHubPolling() {
+        ghPolling = false
         ghPollRunnable?.let { ghHandler.removeCallbacks(it) }
         ghPollRunnable = null
     }
@@ -1835,10 +2598,12 @@ class SettingsDetailActivity :
     /** 退出 GitHub 登录（清除本机令牌）。 */
     private fun confirmGitHubLogout() {
         sheetConfirm("退出登录", "确定断开 GitHub 连接？本机保存的访问令牌将被清除。", "退出") {
-            com.coda.mobileui.core.GitHub
-                .logout(this)
-            snack("已断开 GitHub 连接")
-            renderPage()
+            // OCR #819：磁盘清除在后台做，结果如实提示；失败时不能谎称已断开。
+            com.coda.mobileui.core.GitHub.logout(this) { cleared ->
+                if (isFinishing || isDestroyed) return@logout
+                snack(if (cleared) "已断开 GitHub 连接" else "清除令牌失败，请重试")
+                renderPage()
+            }
         }
     }
 
@@ -2067,7 +2832,8 @@ class SettingsDetailActivity :
                     sheet.refreshContent { col ->
                         col.addView(sheetBodyText(if (startErr == null) "已就绪（$version）" else "资产已就绪（$version），服务启动失败：$startErr"))
                         if (startErr == null && port > 0) {
-                            col.addView(sheetBodyText("访问地址：http://${addr ?: "本机IP"}:$port"))
+                            // 带凭据的地址：裸地址会被服务以 401 拒绝。
+                            col.addView(sheetBodyText("访问地址：${WebUiHost.accessUrl(addr ?: "本机IP")}"))
                         }
                     }
                 } else {
@@ -2105,13 +2871,30 @@ class SettingsDetailActivity :
             col.addView(panel.view)
         }
         sheet?.show()
-
+        // 检查阶段的取消接线（OCR r9 medium）：check 里的 ping 排名 + 最长 90s
+        // 清单预算也是后台长任务，关卡片/销毁页面必须能停，与下载同口径。
+        // 二次点击先取消上一轮（OCR r11）：与下载同口径，字段覆盖后旧检查无人能停。
+        updateCheckCancel?.cancel()
+        val checkCancel = com.coda.mobileui.core.Downloader.Cancel()
+        updateCheckCancel = checkCancel
+        sheet?.onDismiss { checkCancel.cancel() }
         Bg.run {
             val r =
-                checker.check(applicationContext) { msg ->
-                    runOnUiThread { panel?.append(msg) }
-                }
+                checker.check(
+                    applicationContext,
+                    onLog = { msg ->
+                        runOnUiThread {
+                            // OCR r12：被取消的旧轮次日志不再刷进面板。
+                            if (!checkCancel.isCancelled) panel?.append(msg)
+                        }
+                    },
+                    cancel = checkCancel,
+                )
             runOnUiThread {
+                // OCR r12：取消只停网络，完成回调还会照常投递——旧轮次的
+                // 「检查失败：检查已取消」会当成真失败展示，迟到成功还会叠一张
+                // 过期更新卡。捕获令牌复核，被取消的轮次一律不再动 UI。
+                if (checkCancel.isCancelled) return@runOnUiThread
                 // 静默检查（启动时）只在新版本时打扰用户，其余情况一概不出现。
                 if (silent) {
                     if (r.ok && r.hasUpdate) showUpdateSheet(r)
@@ -2196,11 +2979,23 @@ class SettingsDetailActivity :
     }
 
     /** 下载更新包并拉起系统安装器。下载走 AssetFetcher，带镜像测速与哈希校验。 */
+    /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
+    private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
+
+    /** 检查更新阶段的取消（OCR r9 medium）：与下载分开，互不误伤。 */
+    private var updateCheckCancel: com.coda.mobileui.core.Downloader.Cancel? = null
+
     private fun startUpdateDownload(
         sheet: CodaSheet,
         r: com.coda.mobileui.core.UpdateChecker.Result,
     ) {
         val activity = this
+        // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。
+        // 二次点击先取消上一轮（OCR r9 medium）：字段覆盖后旧循环无人能停。
+        updateDownloadCancel?.cancel()
+        val cancel = com.coda.mobileui.core.Downloader.Cancel()
+        updateDownloadCancel = cancel
+        sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
         // 进度那一行要原地更新，不能每次追加——下载回调几百次，
         // 每来一次加一行会把前面所有步骤全挤出可视区。
@@ -2216,6 +3011,7 @@ class SettingsDetailActivity :
                 com.coda.mobileui.core.UpdateInstaller.download(
                     activity,
                     r,
+                    cancel = cancel,
                     onProgress = { done, total ->
                         val pct = if (total > 0) (done * 100 / total).toInt() else 0
                         val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
@@ -2268,7 +3064,7 @@ class SettingsDetailActivity :
             snack(err)
         } else {
             val addr = WebUiHost.localAddresses().firstOrNull()
-            snack("已启动：http://${addr ?: "本机IP"}:${WebUiHost.port()}")
+            snack("已启动：${WebUiHost.accessUrl(addr ?: "本机IP")}")
         }
         renderPage()
     }
@@ -2317,7 +3113,7 @@ class SettingsDetailActivity :
                         s.dismiss()
                         startActivity(
                             com.coda.mobileui.workspace.WorkspaceActivity
-                                .intent(this),
+                                .intent(this, null),
                         )
                     }
                     sheet.refreshContent { col ->
@@ -2425,9 +3221,22 @@ class SettingsDetailActivity :
                     .toString()
                     .trim()
                     .removePrefix("#")
-            val parsed = hex.toLongOrNull(16)?.toInt() ?: return
-            val color = parsed or 0xFF000000.toInt()
-            store.customAccentHex = "#" + hex.uppercase().padStart(6, '0')
+            // 3 位缩写要逐位加倍展开（OCR #820）："#FFF" 是白色，按 0xFFF 解析
+            // 再 padStart 会存成 #000FFF（蓝色）。4/5 位不是合法颜色，直接拒绝。
+            val expanded = if (hex.length == 3) hex.map { "$it$it" }.joinToString("") else hex
+            val parsed =
+                if (expanded.length == 6 && expanded.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+                    expanded.toLongOrNull(16)
+                } else {
+                    null
+                }
+            if (parsed == null) {
+                // 非法值之前被静默吞掉：用户以为已生效，实际主题没变。
+                input.error = "请输入 3 或 6 位十六进制颜色，例如 #6750A4 或 #FFF"
+                return
+            }
+            val color = parsed.toInt() or 0xFF000000.toInt()
+            store.customAccentHex = "#" + expanded.uppercase()
             store.accentIndex = SettingsStore.nearestAccentIndex(color)
             store.autoColor = false
             s.dismiss()
@@ -2535,6 +3344,7 @@ class SettingsDetailActivity :
             rows += SettingRow.Header("通用格式")
             rows += SettingRow.Value("OpenAI 兼容", "", "add_openai")
             rows += SettingRow.Value("Anthropic 兼容", "", "add_anthropic")
+            rows += SettingRow.Value("OpenAI Responses", "", "add_openai_responses")
             rows += SettingRow.Header("OAuth 授权")
             rows += SettingRow.Value("OAuth 登录", "", "add_oauth")
             SettingsViewBuilder.render(
@@ -2560,8 +3370,13 @@ class SettingsDetailActivity :
                             when (key) {
                                 // 这三条都在同一张卡片里换页（navigate），沿用项目统一的过渡动画，
                                 // 不再 dismiss 再另开——那样会出现关-开两个动画互相抢同一层。
-                                "add_openai", "add_anthropic" -> {
-                                    val t = if (key == "add_anthropic") "anthropic" else "openai-chat-completions"
+                                "add_openai", "add_anthropic", "add_openai_responses" -> {
+                                    val t =
+                                        when (key) {
+                                            "add_anthropic" -> "anthropic-messages"
+                                            "add_openai_responses" -> "openai-responses"
+                                            else -> "openai-chat-completions"
+                                        }
                                     showProviderEditor(sheet, null, t, providerKind)
                                 }
 
@@ -2638,7 +3453,7 @@ class SettingsDetailActivity :
         kind: ProviderStore.ProviderKind,
     ) {
         val kindOfRecord = existing?.kind ?: kind
-        val typeOfRecord = existing?.apiType ?: apiType
+        var typeOfRecord = existing?.apiType ?: apiType
 
         val idInput =
             EditText(this).apply {
@@ -2678,6 +3493,40 @@ class SettingsDetailActivity :
                 setText(existing?.models?.joinToString(",") ?: "")
             }
 
+        val contextInput =
+            EditText(this).apply {
+                hint = "上下文窗口（tokens），如 128000；默认 200000"
+                setText((existing?.contextWindow ?: 200000).toString())
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        val imageBox =
+            CheckBox(this).apply {
+                text = "支持图片输入"
+                isChecked = existing?.supportsImage ?: true
+            }
+        val videoBox =
+            CheckBox(this).apply {
+                text = "支持视频输入"
+                isChecked = existing?.supportsVideo ?: false
+            }
+        val audioBox =
+            CheckBox(this).apply {
+                text = "支持音频输入"
+                isChecked = existing?.supportsAudio ?: false
+            }
+        val pdfBox =
+            CheckBox(this).apply {
+                text = "支持 PDF 输入"
+                isChecked = existing?.supportsPdf ?: true
+            }
+        val toolBox =
+            CheckBox(this).apply {
+                text = "支持工具调用"
+                isChecked = existing?.supportsToolCall ?: true
+            }
+
+        val typeSelector = apiTypeSelector(typeOfRecord) { typeOfRecord = it }
+
         sheet.navigate {
             title(
                 when {
@@ -2689,11 +3538,18 @@ class SettingsDetailActivity :
             subtitle("接口类型：$typeOfRecord")
             secondaryAction("取消") { it.dismiss() }
             content { col ->
+                col.addView(typeSelector)
                 col.addView(idInput)
                 col.addView(nameInput)
                 col.addView(urlInput)
                 col.addView(keyInput)
                 col.addView(modelsInput)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(contextInput)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(imageBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(videoBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(audioBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(pdfBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(toolBox)
             }
             primaryAction("保存") { s ->
                 val id = idInput.text.toString().trim()
@@ -2718,14 +3574,34 @@ class SettingsDetailActivity :
                                     .trim()
                                     .ifEmpty { id },
                             apiType = typeOfRecord.ifEmpty { "openai-chat-completions" },
-                            baseUrl = urlInput.text.toString().trim(),
-                            apiKey = keyInput.text.toString().trim(),
+                            baseUrl = ProviderStore.normalizeBaseUrl(urlInput.text.toString(), typeOfRecord),
+                            // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
+                            // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
+                            apiKey =
+                                keyInput.text
+                                    .toString()
+                                    .trim()
+                                    .ifEmpty { "coda-no-key" },
                             models = models,
+                            contextWindow =
+                                contextInput.text
+                                    .toString()
+                                    .trim()
+                                    .toIntOrNull()
+                                    ?.coerceAtLeast(1)
+                                    ?: 200000,
+                            supportsImage = imageBox.isChecked,
+                            supportsVideo = videoBox.isChecked,
+                            supportsAudio = audioBox.isChecked,
+                            supportsPdf = pdfBox.isChecked,
+                            supportsToolCall = toolBox.isChecked,
                             kind = kindOfRecord,
                             origin = existing?.origin ?: ProviderStore.ProviderOrigin.MANUAL,
                         ),
                     )
                     ProviderStore.save(this@SettingsDetailActivity, list)
+                    // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+                    SettingsData.invalidateSnapshots("providers")
                     s.dismiss()
                     applyProviderChange()
                 }
@@ -2754,6 +3630,7 @@ class SettingsDetailActivity :
             rows += SettingRow.Header("通用格式")
             rows += SettingRow.Value("OpenAI 兼容", "chat/completions 格式，最常见的端点", "add_openai")
             rows += SettingRow.Value("Anthropic 兼容", "messages 格式", "add_anthropic")
+            rows += SettingRow.Value("OpenAI Responses", "responses 格式", "add_openai_responses")
             rows += SettingRow.Header("OAuth 授权")
             rows += SettingRow.Value("OAuth 登录", "扫码或跳转授权，凭据由本机网关托管", "add_oauth")
             SettingsViewBuilder.render(
@@ -2771,8 +3648,13 @@ class SettingsDetailActivity :
 
                         override fun onValueClick(key: String) {
                             when (key) {
-                                "add_openai", "add_anthropic" -> {
-                                    val t = if (key == "add_anthropic") "anthropic" else "openai-chat-completions"
+                                "add_openai", "add_anthropic", "add_openai_responses" -> {
+                                    val t =
+                                        when (key) {
+                                            "add_anthropic" -> "anthropic-messages"
+                                            "add_openai_responses" -> "openai-responses"
+                                            else -> "openai-chat-completions"
+                                        }
                                     showProviderEditor(sheet, null, t, providerKind)
                                 }
 
@@ -2789,6 +3671,104 @@ class SettingsDetailActivity :
         }
     }
 
+    /**
+     * 接口类型选择器。允许创建后再切换，避免选错一次就只能删掉重建。
+     */
+    private fun apiTypeSelector(
+        initial: String,
+        onChanged: (String) -> Unit,
+    ): TextView {
+        var current = initial
+        return TextView(this).apply {
+            text = "接口类型：$current（点击切换）"
+            textSize = 13f
+            setPadding(0, dp(6), 0, dp(2))
+            setOnClickListener {
+                val options =
+                    listOf(
+                        "openai-chat-completions" to "OpenAI 兼容（chat/completions）",
+                        "anthropic-messages" to "Anthropic 兼容（messages）",
+                        "openai-responses" to "OpenAI Responses（responses）",
+                    )
+                val sheet = CodaSheet(this@SettingsDetailActivity).title("接口类型")
+                sheet.content { col ->
+                    options.forEach { (value, label) ->
+                        col.addView(
+                            TextView(this@SettingsDetailActivity).apply {
+                                text = if (value == current) "$label · 当前" else label
+                                textSize = 15f
+                                setPadding(0, dp(12), 0, dp(12))
+                                setOnClickListener {
+                                    current = value
+                                    onChanged(value)
+                                    this@apply.text = "接口类型：$value（点击切换）"
+                                    sheet.dismiss()
+                                }
+                            },
+                        )
+                    }
+                }
+                sheet.show()
+            }
+        }
+    }
+
+    /**
+     * 编辑输入能力。OAuth 供应商没有手填表单，但图片/视频/音频/PDF 的声明
+     * 仍要能改：不同模型对这些输入的支持并不一致，缺了这个入口就只能用默认值。
+     */
+    private fun editProviderCapabilities(id: String) {
+        val list = ProviderStore.load(this)
+        val provider = list.firstOrNull { it.id == id } ?: return
+        val imageBox =
+            CheckBox(this).apply {
+                text = "支持图片输入"
+                isChecked = provider.supportsImage
+            }
+        val videoBox =
+            CheckBox(this).apply {
+                text = "支持视频输入"
+                isChecked = provider.supportsVideo
+            }
+        val audioBox =
+            CheckBox(this).apply {
+                text = "支持音频输入"
+                isChecked = provider.supportsAudio
+            }
+        val pdfBox =
+            CheckBox(this).apply {
+                text = "支持 PDF 输入"
+                isChecked = provider.supportsPdf
+            }
+        val toolBox =
+            CheckBox(this).apply {
+                text = "支持工具调用"
+                isChecked = provider.supportsToolCall
+            }
+        CodaSheet(this)
+            .title("${provider.name} 的输入能力")
+            .subtitle("按模型实际支持的类型勾选")
+            .content { col ->
+                col.addView(imageBox)
+                col.addView(videoBox)
+                col.addView(audioBox)
+                col.addView(pdfBox)
+                col.addView(toolBox)
+            }.primaryAction("保存") { sheet ->
+                provider.supportsImage = imageBox.isChecked
+                provider.supportsVideo = videoBox.isChecked
+                provider.supportsAudio = audioBox.isChecked
+                provider.supportsPdf = pdfBox.isChecked
+                provider.supportsToolCall = toolBox.isChecked
+                ProviderStore.save(this, list)
+                // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+                SettingsData.invalidateSnapshots("providers")
+                sheet.dismiss()
+                applyProviderChange()
+            }.secondaryAction("取消") { it.dismiss() }
+            .show()
+    }
+
     /** 供应商编辑（添加 / 修改）：保存后重启核心使配置生效。 */
     private fun editProvider(
         existing: ProviderStore.Provider?,
@@ -2797,7 +3777,7 @@ class SettingsDetailActivity :
     ) {
         // 编辑已有供应商时，沿用它的类型；新增时用调用方指定的类型。
         val kindOfRecord = existing?.kind ?: kind
-        val typeOfRecord = existing?.apiType ?: apiType
+        var typeOfRecord = existing?.apiType ?: apiType
 
         val idInput =
             EditText(this).apply {
@@ -2837,14 +3817,41 @@ class SettingsDetailActivity :
                     }
                 setText(existing?.models?.joinToString(",") ?: "")
             }
+        val contextInput =
+            EditText(this).apply {
+                hint = "上下文窗口（tokens），如 128000；默认 200000"
+                setText((existing?.contextWindow ?: 200000).toString())
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        val imageBox =
+            CheckBox(this).apply {
+                text = "支持图片输入"
+                isChecked = existing?.supportsImage ?: true
+            }
+        val videoBox =
+            CheckBox(this).apply {
+                text = "支持视频输入"
+                isChecked = existing?.supportsVideo ?: false
+            }
+        val audioBox =
+            CheckBox(this).apply {
+                text = "支持音频输入"
+                isChecked = existing?.supportsAudio ?: false
+            }
+        val pdfBox =
+            CheckBox(this).apply {
+                text = "支持 PDF 输入"
+                isChecked = existing?.supportsPdf ?: true
+            }
+        val toolBox =
+            CheckBox(this).apply {
+                text = "支持工具调用"
+                isChecked = existing?.supportsToolCall ?: true
+            }
+
         // 接口类型不再让用户手填：路由已经按类型决定了，多一个输入框只会被填错。
         // 仍然留一行只读展示，方便排查。
-        val apiTypeLabel =
-            TextView(this).apply {
-                text = "接口类型：$typeOfRecord"
-                textSize = 13f
-                setPadding(0, dp(6), 0, dp(2))
-            }
+        val apiTypeLabel = apiTypeSelector(typeOfRecord) { typeOfRecord = it }
 
         val sheet =
             CodaSheet(this)
@@ -2868,6 +3875,12 @@ class SettingsDetailActivity :
             col.addView(urlInput)
             col.addView(keyInput)
             col.addView(modelsInput)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(contextInput)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(imageBox)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(videoBox)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(audioBox)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(pdfBox)
+            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(toolBox)
             // ASR 供应商多一个测试入口：录一段音直接打这个端点，
             // 把识别结果或失败原因就地显示。聊天框不接这条通路，
             // 所以这是唯一能验证配置是否可用的地方。
@@ -2916,14 +3929,34 @@ class SettingsDetailActivity :
                                     .trim()
                                     .ifEmpty { id },
                             apiType = typeOfRecord.ifEmpty { "openai-chat-completions" },
-                            baseUrl = urlInput.text.toString().trim(),
-                            apiKey = keyInput.text.toString().trim(),
+                            baseUrl = ProviderStore.normalizeBaseUrl(urlInput.text.toString(), typeOfRecord),
+                            // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
+                            // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
+                            apiKey =
+                                keyInput.text
+                                    .toString()
+                                    .trim()
+                                    .ifEmpty { "coda-no-key" },
                             models = models,
+                            contextWindow =
+                                contextInput.text
+                                    .toString()
+                                    .trim()
+                                    .toIntOrNull()
+                                    ?.coerceAtLeast(1)
+                                    ?: 200000,
+                            supportsImage = imageBox.isChecked,
+                            supportsVideo = videoBox.isChecked,
+                            supportsAudio = audioBox.isChecked,
+                            supportsPdf = pdfBox.isChecked,
+                            supportsToolCall = toolBox.isChecked,
                             kind = kindOfRecord,
                             origin = existing?.origin ?: ProviderStore.ProviderOrigin.MANUAL,
                         )
                     list.add(record)
                     ProviderStore.save(this, list)
+                    // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+                    SettingsData.invalidateSnapshots("providers")
                     startAsrTest(record)
                 }
                 col.addView(testBtn)
@@ -2952,9 +3985,27 @@ class SettingsDetailActivity :
                                 .trim()
                                 .ifEmpty { id },
                         apiType = typeOfRecord.ifEmpty { "openai-chat-completions" },
-                        baseUrl = urlInput.text.toString().trim(),
-                        apiKey = keyInput.text.toString().trim(),
+                        baseUrl = ProviderStore.normalizeBaseUrl(urlInput.text.toString(), typeOfRecord),
+                        // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
+                        // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
+                        apiKey =
+                            keyInput.text
+                                .toString()
+                                .trim()
+                                .ifEmpty { "coda-no-key" },
                         models = models,
+                        contextWindow =
+                            contextInput.text
+                                .toString()
+                                .trim()
+                                .toIntOrNull()
+                                ?.coerceAtLeast(1)
+                                ?: 200000,
+                        supportsImage = imageBox.isChecked,
+                        supportsVideo = videoBox.isChecked,
+                        supportsAudio = audioBox.isChecked,
+                        supportsPdf = pdfBox.isChecked,
+                        supportsToolCall = toolBox.isChecked,
                         kind = kindOfRecord,
                         // 手填的一律是 MANUAL；OAuth 的那条由 OAuthLogin 落库时自己标 OAUTH，
                         // 这里覆盖掉会把它降级成普通供应商，所以保留原值。
@@ -2962,6 +4013,8 @@ class SettingsDetailActivity :
                     ),
                 )
                 ProviderStore.save(this, list)
+                // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+                SettingsData.invalidateSnapshots("providers")
                 s.dismiss()
                 applyProviderChange()
             }
@@ -3034,7 +4087,8 @@ class SettingsDetailActivity :
     // ------------------------------------------------------------ ASR 测试
 
     /** 统一入口。录音、转写、流式会话、超时与清理都在它内部。 */
-    private val asrClient: AsrClient by lazy { AsrClient(this) }
+    private val asrClientLazy = lazy { AsrClient(this) }
+    private val asrClient: AsrClient by asrClientLazy
 
     /**
      * 本页的协程作用域。
@@ -3108,23 +4162,45 @@ class SettingsDetailActivity :
         sheet.content { col -> col.addView(statusText) }
         // 用信号控制「什么时候停」，而不是让 UI 直接碰录音器。
         val stop = kotlinx.coroutines.CompletableDeferred<Unit>()
+        // 任意关闭路径都要收尾：返回键 / 点卡片外区域不会走这两个按钮回调，
+        // 之前那种情况下 stop 永不 complete，录音会一直跑到 MAX_RECORD_MS（#607）。
+        // 用意图标记区分「停止并识别」与「其它关闭」：前者要留着任务去上传，
+        // 只看 isActive 会把它一起取消掉。
+        var keepIdentifying = false
         sheet.secondaryAction("取消") { s ->
             s.dismiss()
+            stop.complete(Unit)
             asrJob?.cancel()
+            asrJob = null
         }
         sheet.primaryAction("停止并识别") { s ->
+            keepIdentifying = true
             s.dismiss()
+            // 停止录音但不取消任务：让 transcribe 拿着已录到的音频去识别。
             stop.complete(Unit)
+        }
+        sheet.onDismiss {
+            // 幂等：complete 对已完成的 Deferred 返回 false，cancel 对已结束的 Job 是空操作。
+            if (!keepIdentifying && asrJob?.isActive == true) {
+                stop.complete(Unit)
+                asrJob?.cancel()
+                asrJob = null
+            }
         }
         sheet.show()
         asrJob =
             asrScope.launch {
+                // 先记住自己这个 Job（OCR low #829）：无条件置 null 会把用户刚发起的
+                // 新一轮录音的引用抹掉，之后 onDismiss 再也取消不到正在跑的那次。
+                val self = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
                 val result =
                     asrClient.transcribe(
                         provider = provider,
                         model = model,
                         stopSignal = stop,
                     )
+                // 任务结束就清掉引用，否则 isActive 残留会拦住下一次录音（#607）。
+                if (asrJob === self) asrJob = null
                 if (isFinishing || isDestroyed) return@launch
                 showAsrResult(provider, model, result)
             }
@@ -3157,11 +4233,20 @@ class SettingsDetailActivity :
         sheet.secondaryAction("取消") { s ->
             s.dismiss()
             asrJob?.cancel()
+            asrJob = null
         }
         sheet.primaryAction("结束") { s ->
             s.dismiss()
             // 取消 collect 即让 Flow 走 awaitClose，那里会收录音、关会话。
             asrJob?.cancel()
+            asrJob = null
+        }
+        // 返回键 / 点卡片外区域同样要停：否则实时会话与麦克风会一直挂着（#607）。
+        sheet.onDismiss {
+            if (asrJob?.isActive == true) {
+                asrJob?.cancel()
+                asrJob = null
+            }
         }
         sheet.show()
         asrJob =
@@ -3320,6 +4405,8 @@ class SettingsDetailActivity :
             val list = ProviderStore.load(this)
             list.removeAll { it.id == p.id }
             ProviderStore.save(this, list)
+            // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+            SettingsData.invalidateSnapshots("providers")
             applyProviderChange()
         }
     }
@@ -3355,11 +4442,12 @@ class SettingsDetailActivity :
         if (item != null) {
             sheet.headerAction("删除") { s ->
                 s.dismiss()
-                AgentAssets.delete(item.path)
+                val removed = AgentAssets.delete(this, kind, item.path)
                 if (kind == AgentAssets.Kind.COMMAND) {
                     ZController.get(this).refreshWorkspacePresentation(null)
                 }
-                snack("已删除")
+                snack(if (removed) "已删除" else "删除失败：路径不在资产目录内")
+                SettingsData.invalidateSnapshots("assets:")
                 renderPage()
             }
         }
@@ -3385,6 +4473,8 @@ class SettingsDetailActivity :
                     ZController.get(this).refreshWorkspacePresentation(null)
                 }
                 snack("已保存；新建会话后生效")
+                // 资产写盘后作废对应快照，否则列表还是旧的（#615）。
+                SettingsData.invalidateSnapshots("assets:")
                 s.dismiss()
                 renderPage()
             }
@@ -3475,6 +4565,8 @@ class SettingsDetailActivity :
             val ok = store.setEnabled(id, enable, next, System.currentTimeMillis())
             runOnUiThread {
                 snack(if (ok) (if (enable) "已启用" else "已停用") else "操作失败")
+                // 写后必须作废快照（OCR #820）：否则 5s TTL 内页面仍渲染旧状态。
+                if (ok) SettingsData.invalidateSnapshots("automations")
                 renderPage()
             }
         }
@@ -3490,6 +4582,7 @@ class SettingsDetailActivity :
                 val ok = AutomationStore(applicationContext).delete(id)
                 runOnUiThread {
                     snack(if (ok) "已删除" else "删除失败")
+                    if (ok) SettingsData.invalidateSnapshots("automations")
                     renderPage()
                 }
             }
@@ -3501,11 +4594,14 @@ class SettingsDetailActivity :
     /** 手机控制开关：启停本地 MCP 服务器、同步内核配置，并重启核心使配置生效。 */
     private fun applyPhoneControl(enable: Boolean) {
         val err = PhoneControl.applyEnabled(this, enable)
-        if (err != null) {
-            snack(err)
+        // OCR #819：开关是否达成以持久化状态为准；配置同步失败只是附加警告，
+        // 停用已生效时仍要重启核心，不能当成整体失败回滚界面。
+        if (PhoneControl.isEnabled(this) != enable) {
+            snack(err ?: "切换失败")
             renderPage()
             return
         }
+        if (err != null) snack(err)
         if (enable) {
             snack("已启用手机控制；正在重启核心使配置生效")
             ZController.get(this).restartCore { ok, msg ->
@@ -3591,6 +4687,8 @@ class SettingsDetailActivity :
                         entry.hookIndex,
                     )
                 snack(err ?: "已删除")
+                // 写后作废快照（OCR #820）：否则 TTL 内列表仍显示已删钩子。
+                if (err == null) SettingsData.invalidateSnapshots("hooks")
                 renderPage()
             }
         }
@@ -3612,6 +4710,7 @@ class SettingsDetailActivity :
                         "未授予: ${reason ?: "未知原因"}，可尝试重新打开本页后重试"
                     },
                 )
+                if (ok) SettingsData.invalidateSnapshots("hooks")
                 renderPage()
             }
         }
@@ -3639,6 +4738,7 @@ class SettingsDetailActivity :
                 hint = "超时毫秒，可选，默认 60000"
                 inputType = InputType.TYPE_CLASS_NUMBER
             }
+
         val sheet =
             CodaSheet(this)
                 .title("添加钩子 · $event")
@@ -3670,6 +4770,7 @@ class SettingsDetailActivity :
                 )
             snack(err ?: "已保存；未信任的钩子需要在本页授予信任后才会执行")
             s.dismiss()
+            if (err == null) SettingsData.invalidateSnapshots("hooks")
             renderPage()
         }
         sheet.show()
@@ -3776,19 +4877,25 @@ class SettingsDetailActivity :
 
     /** Coda Bot 分区的行点击。 */
     private fun handleCodaBotKey(key: String) {
-        val profile = com.coda.mobileui.personal.CodaBotStore.profile(this)
+        val profile =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
         when (key) {
-            "coda_bot_avatar_pick" -> codaBotAvatarLauncher.launch(arrayOf("image/*"))
+            "coda_bot_avatar_pick" -> {
+                codaBotAvatarLauncher.launch(arrayOf("image/*"))
+            }
 
             "coda_bot_avatar_clear" -> {
-                com.coda.mobileui.personal.CodaBotStore.setAvatar(this, profile.avatarSkinId)
+                com.coda.mobileui.personal.CodaBotStore
+                    .setAvatar(this, profile.avatarSkinId)
                 renderPage()
             }
 
             "coda_bot_name" -> {
                 codaBotTextSheet("显示名称", "聊天页与聊天记录里显示的名字", profile.name, multiline = false) {
                     profile.name = it
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
@@ -3796,15 +4903,20 @@ class SettingsDetailActivity :
             "coda_bot_persona_edit" -> {
                 codaBotTextSheet("人设", "描述它是谁、性格如何、如何和你说话", profile.persona, multiline = true) {
                     profile.persona = it
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
 
             "coda_bot_persona_reset" -> {
                 sheetConfirm("恢复默认人设？", "当前人设会被内置描述替换", "恢复") {
-                    profile.persona = com.coda.mobileui.personal.CodaBotProfile().persona
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    profile.persona =
+                        com.coda.mobileui.personal
+                            .CodaBotProfile()
+                            .persona
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
@@ -3812,7 +4924,8 @@ class SettingsDetailActivity :
             "coda_bot_prompt_edit" -> {
                 codaBotTextSheet("系统提示词", "与人设一起注入规划与回复模型", profile.systemPrompt, multiline = true) {
                     profile.systemPrompt = it
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
@@ -3820,7 +4933,8 @@ class SettingsDetailActivity :
             "coda_bot_user_name" -> {
                 codaBotTextSheet("你的称呼", "Bot 在对话里怎么称呼你", profile.userName, multiline = false) {
                     profile.userName = it
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
@@ -3828,28 +4942,39 @@ class SettingsDetailActivity :
             "coda_bot_user_about" -> {
                 codaBotTextSheet("关于你", "偏好、习惯和重要背景，会注入对话", profile.userAbout, multiline = true) {
                     profile.userAbout = it
-                    com.coda.mobileui.personal.CodaBotStore.saveProfile(this, profile)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
                     renderPage()
                 }
             }
 
-            "coda_bot_planner" -> pickCodaBotModel(planner = true)
+            "coda_bot_planner" -> {
+                pickCodaBotModel(planner = true)
+            }
 
-            "coda_bot_reply" -> pickCodaBotModel(planner = false)
+            "coda_bot_reply" -> {
+                pickCodaBotModel(planner = false)
+            }
 
             "coda_bot_open_providers" -> {
-                navigatePage(forward = true) {
-                    pageKey = PAGE_PROVIDERS
-                    renderPage()
-                }
+                pushPage(PAGE_PROVIDERS)
             }
 
-            "coda_bot_export" -> exportCodaBotMessages()
+            "coda_bot_export" -> {
+                exportCodaBotMessages()
+            }
 
             "coda_bot_clear" -> {
-                sheetConfirm("清除聊天记录？", "只清除 Coda Bot 的本地会话，不影响 Coding Agent", "清除") {
-                    com.coda.mobileui.personal.CodaBotStore.clearMessages(this)
-                    snack("已清除 Coda Bot 聊天记录")
+                // 内核侧的会话与记忆库还没有 clear 接口（#29），这里只删本机显示。
+                // 文案必须说清楚，否则用户以为模型也忘了，下一条回复却还在引用旧内容。
+                sheetConfirm(
+                    "清除聊天记录？",
+                    "只清除本机显示的聊天记录，不影响 Coding Agent。\n\n注意：模型侧的上下文与记忆仍保留，之后的回复可能仍会提到之前的内容。",
+                    "清除本机记录",
+                ) {
+                    com.coda.mobileui.personal.CodaBotStore
+                        .clearMessages(this)
+                    snack("已清除本机记录；模型仍保留上下文")
                     renderPage()
                 }
             }
@@ -3909,13 +5034,17 @@ class SettingsDetailActivity :
             snack("还没有可用的 LLM 供应商，请先到模型设置添加")
             return
         }
-        val profile = com.coda.mobileui.personal.CodaBotStore.profile(this)
+        val profile =
+            com.coda.mobileui.personal.CodaBotStore
+                .profile(this)
         val currentProvider = if (planner) profile.plannerProviderId else profile.replyProviderId
         val currentModel = if (planner) profile.plannerModel else profile.replyModel
         val current = targets.indexOfFirst { it.first == currentProvider && it.second == currentModel }.coerceAtLeast(0)
         sheetPickList(if (planner) "规划模型" else "回复模型", options, current) { which ->
             val target = targets[which]
-            val fresh = com.coda.mobileui.personal.CodaBotStore.profile(this)
+            val fresh =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this)
             if (planner) {
                 fresh.plannerProviderId = target.first
                 fresh.plannerModel = target.second
@@ -3923,17 +5052,47 @@ class SettingsDetailActivity :
                 fresh.replyProviderId = target.first
                 fresh.replyModel = target.second
             }
-            com.coda.mobileui.personal.CodaBotStore.saveProfile(this, fresh)
+            com.coda.mobileui.personal.CodaBotStore
+                .saveProfile(this, fresh)
             renderPage()
         }
     }
 
     private fun exportCodaBotMessages() {
-        val text = com.coda.mobileui.personal.CodaBotStore.exportMessages(this)
+        val text =
+            com.coda.mobileui.personal.CodaBotStore
+                .exportMessages(this)
+        // Binder 事务上限约 1MB：历史很长时直接塞 EXTRA_TEXT 会抛
+        // TransactionTooLargeException，而且崩在 startActivity 上很难归因。
+        if (text.length <= 64 * 1024) {
+            val intent =
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+            startActivity(Intent.createChooser(intent, "导出 Coda Bot 聊天记录"))
+            return
+        }
+        val file = java.io.File(filesDir, "coda-bot-chat.txt")
+        val written = runCatching { file.writeText(text) }.isSuccess
+        if (!written) {
+            snack("导出失败：无法写入临时文件")
+            return
+        }
+        val uri =
+            runCatching {
+                androidx.core.content.FileProvider
+                    .getUriForFile(this, "$packageName.workspacefiles", file)
+            }.getOrNull()
+        if (uri == null) {
+            snack("导出失败：无法共享文件")
+            return
+        }
         val intent =
             Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, text)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         startActivity(Intent.createChooser(intent, "导出 Coda Bot 聊天记录"))
     }
@@ -3946,6 +5105,27 @@ class SettingsDetailActivity :
 
     companion object {
         const val EXTRA_PAGE = "extra_page"
+
+        /** 旋转或小窗切换后要回到同一层，不能退回入口页。 */
+        const val KEY_PAGE = "settings_page_key"
+
+        /** 页内层级栈的序列化键（#612）。 */
+        const val KEY_PAGE_TRAIL = "settings_page_trail"
+
+        /**
+         * 日志行的级别标记（#609）。
+         *
+         * Regex 不可变且线程安全，之前写在 keepLogLine 函数体里，
+         * 2000 行日志就要编译 2000 次；提到这里全进程复用一份。
+         */
+        private val LEVEL_MARKER = Regex("""^\S+\s+\S+\s+([VDIWE])/""")
+
+        /** 日志卡最多展示的行数（#611）。 */
+        private const val LOG_TAIL_LINES = 2000
+
+        /** 供应商二级页当前类别（LLM/ASR），配置变更后据此恢复。 */
+        const val KEY_PROVIDER_KIND = "settings_provider_kind"
+        const val KEY_BACKUP_CATEGORIES = "settings_backup_categories"
 
         /** ASR 测试申请录音权限的请求码。 */
         const val REQ_ASR_AUDIO = 1002

@@ -38,6 +38,8 @@ class OAuthAccountsSheet(
     private val io = Executors.newSingleThreadExecutor()
     private var column: LinearLayout? = null
     private var busy = false
+    @Volatile
+    private var closed = false
 
     private fun dp(v: Float): Int = (v * host.resources.displayMetrics.density + 0.5f).toInt()
 
@@ -46,12 +48,27 @@ class OAuthAccountsSheet(
         fallback: Int,
     ): Int = MaterialColors.getColor(host.window.decorView, attr, fallback)
 
-    private val onSurface: Int
-        get() = color(com.google.android.material.R.attr.colorOnSurface, Color.WHITE)
-    private val onSurfaceVariant: Int
-        get() = color(com.google.android.material.R.attr.colorOnSurfaceVariant, Color.GRAY)
-    private val surfaceHigh: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerHigh, Color.DKGRAY)
+    /**
+     * 主题色缓存（#594）。
+     *
+     * 之前是 get() 每次重解析，platformCard/accountRow 循环里每行读好几次，
+     * 列表重建一次就是几十次重复的主题查询。本对象随卡片创建、随卡片作废，
+     * 所以 lazy 就够了，不需要额外的失效钩子。
+     */
+    private val onSurface: Int by lazy { color(com.google.android.material.R.attr.colorOnSurface, Color.WHITE) }
+    private val onSurfaceVariant: Int by lazy { color(com.google.android.material.R.attr.colorOnSurfaceVariant, Color.GRAY) }
+    private val surfaceHigh: Int by lazy { color(com.google.android.material.R.attr.colorSurfaceContainerHigh, Color.DKGRAY) }
+
+    /**
+     * 本次作用域内的平台（#591 #593）。
+     *
+     * render 与「全部签到」共用同一份，避免两处各算一遍导致
+     * 「界面只显示一个平台、批量操作却打到所有平台」。
+     * 指定了 id 但注册表里没有时返回空列表——不能回退到全量，
+     * 那会把「平台不存在」伪装成「平台列表正常」。
+     */
+    private fun scopedPlatforms(): List<OAuthProviders.Provider> =
+        onlyProviderId?.let { id -> OAuthProviders.all.filter { it.id == id } } ?: OAuthProviders.all
 
     /** 健康度对应的颜色。绿、黄、红三档足够分辨，不再细分。 */
     private fun healthColor(health: OAuthAccounts.Health): Int =
@@ -83,11 +100,31 @@ class OAuthAccountsSheet(
             .headerAction("＋") { openAdd() }
             .content { col ->
                 column = col
+                // 列表页重新显示：解除子页接管标记（OCR #820）。
+                takenOver = false
                 render(col)
             }.primaryAction("全部签到") { checkinAll() }
             .secondaryAction("关闭") { self -> self.dismiss() }
-            .onDismiss { io.shutdown() }
+            .onDismiss {
+                closed = true
+                // 关掉后不再持有已移除的视图树（#595）。
+                column = null
+                io.shutdownNow()
+            }
             .show()
+    }
+
+    /** 关闭后不再接收任务，也不把结果写回已分离的视图。 */
+    private fun submit(work: () -> Unit) {
+        if (closed) return
+        try {
+            io.execute {
+                if (closed) return@execute
+                work()
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // 已关闭，忽略。
+        }
     }
 
     /** 一个平台的账号数，用于列表里展示。 */
@@ -100,30 +137,49 @@ class OAuthAccountsSheet(
     private fun render(col: LinearLayout) {
         col.removeAllViews()
         col.addView(hint("正在读取账号…"))
-
-        io.execute {
-            val store =
-                com.coda.mobileui.core.ProviderStore
-                    .load(host)
-            // 指定了平台就只画它一张卡：从某条 provider 点进来时，用户看的是
-            // 「这条供应商下有几个账号」，铺出其它平台只是噪声。
-            val platforms =
-                onlyProviderId
-                    ?.let { id -> OAuthProviders.all.filter { it.id == id } }
-                    ?: OAuthProviders.all
-            val rows =
-                platforms.map { p ->
-                    // 只有已经落成 provider 的平台才去问账号，没授权过的平台问了也是空的。
-                    val authorized = store.any { it.id == p.id }
-                    PlatformRow(p, if (authorized) OAuthAccounts.list(host, p) else emptyList())
+        // 捕获本次要写入的容器，不要把结果写回可能已经换过的字段。
+        val target = col
+        submit {
+            try {
+                val store =
+                    com.coda.mobileui.core.ProviderStore
+                        .load(host)
+                val platforms = scopedPlatforms()
+                val rows =
+                    platforms.map { p ->
+                        val authorized = store.any { it.id == p.id }
+                        PlatformRow(p, if (authorized) OAuthAccounts.list(host, p) else emptyList())
+                    }
+                main.post {
+                    if (closed) return@post
+                    target.removeAllViews()
+                    // 指定了平台却一个都没匹配上：这是「平台不存在」，不是「没有账号」。
+                    // 空列表上 rows.all { ... } 是空真，会误报成后者（#593）。
+                    if (platforms.isEmpty()) {
+                        target.addView(hint("未找到该平台，可能已被移除或不再支持。"))
+                        target.addView(hint("返回供应商列表重新选择一个平台即可。"))
+                        return@post
+                    }
+                    if (rows.all { it.accounts.isEmpty() }) {
+                        target.addView(hint("还没有账号。点右上角 ＋ 选一个平台授权，同一个平台可以加多个账号。"))
+                    }
+                    rows.forEach { row -> target.addView(platformCard(row.provider, row.accounts)) }
                 }
-            main.post {
-                val target = column ?: return@post
-                target.removeAllViews()
-                if (rows.all { it.accounts.isEmpty() }) {
-                    target.addView(hint("还没有账号。点右上角 ＋ 选一个平台授权，同一个平台可以加多个账号。"))
+            } catch (e: Exception) {
+                main.post {
+                    if (closed) return@post
+                    target.removeAllViews()
+                    target.addView(hint("读取账号失败：${e.message ?: "网络或网关异常"}"))
+                    target.addView(
+                        TextView(host).apply {
+                            text = "重试"
+                            setTextColor(color(androidx.appcompat.R.attr.colorPrimary, onSurface))
+                            textSize = 13f
+                            setPadding(0, dp(4f), 0, dp(10f))
+                            setOnClickListener { render(target) }
+                        },
+                    )
                 }
-                rows.forEach { row -> target.addView(platformCard(row.provider, row.accounts)) }
             }
         }
     }
@@ -218,6 +274,7 @@ class OAuthAccountsSheet(
                 isClickable = true
                 setOnClickListener {
                     // 不再"关列表 → 弹详情"：直接把同一个卡片换成该账号的面板
+                    takenOver = true
                     OAuthAccountSheet(host, p, a) { refreshList() }.attachTo(sheet)
                 }
             }
@@ -278,8 +335,16 @@ class OAuthAccountsSheet(
 
     /** 子面板改动后回到这里重新拉数据。 */
     private fun refreshList() {
-        column?.let { render(it) }
+        // navigate/rebuildPage 复用同一个 liveContentCol（OCR #820）：被子页
+        // attachTo 接管后 col.parent 仍非空，按附着状态判会把账号页刷成列表，
+        // 与子页自己的异步 reload 竞态。用显式接管旗标判。
+        val col = column ?: return
+        if (closed || takenOver || col.parent == null) return
+        render(col)
     }
+
+    /** 卡片内容被子页接管：置位后列表渲染一律让路，重新显示列表页时复位。 */
+    private var takenOver = false
 
     /** 打开某个平台的授权流程；不指定平台就先让用户选。 */
     private fun openAdd(provider: OAuthProviders.Provider? = null) {
@@ -315,28 +380,38 @@ class OAuthAccountsSheet(
      * 失败与「今天已签」都算正常情况，只有真的报错才提示。
      */
     private fun checkinAll() {
-        if (busy) return
+        if (busy || closed) return
         busy = true
         Toast.makeText(host, "正在签到…", Toast.LENGTH_SHORT).show()
-        io.execute {
-            val store =
-                com.coda.mobileui.core.ProviderStore
-                    .load(host)
-            val lines = mutableListOf<String>()
-            var anyFail = false
-            OAuthProviders.all.forEach { p ->
-                if (store.none { it.id == p.id }) return@forEach
-                val caps = OAuthAccounts.capabilities(host, p)
-                if (!caps.checkin) return@forEach
-                val r = OAuthAccounts.checkin(host, p, "")
-                lines += "${p.name}：${r.message}"
-                if (!r.ok) anyFail = true
-            }
-            main.post {
-                busy = false
-                val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
-                Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
-                render(column ?: return@post)
+        submit {
+            try {
+                val store =
+                    com.coda.mobileui.core.ProviderStore
+                        .load(host)
+                val lines = mutableListOf<String>()
+                var anyFail = false
+                // 与界面同一份作用域：单平台模式下不能打到其它平台（#591）。
+                scopedPlatforms().forEach { p ->
+                    if (store.none { it.id == p.id }) return@forEach
+                    val caps = OAuthAccounts.capabilities(host, p)
+                    if (!caps.checkin) return@forEach
+                    val r = OAuthAccounts.checkin(host, p, "")
+                    lines += "${p.name}：${r.message}"
+                    if (!r.ok) anyFail = true
+                }
+                main.post {
+                    if (closed) return@post
+                    val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
+                    Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
+                    column?.let { render(it) }
+                }
+            } catch (e: Exception) {
+                main.post {
+                    if (!closed) Toast.makeText(host, "签到失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                // 无论成功、失败还是异常，都要复位；否则批量签到会永久失效。
+                main.post { busy = false }
             }
         }
     }

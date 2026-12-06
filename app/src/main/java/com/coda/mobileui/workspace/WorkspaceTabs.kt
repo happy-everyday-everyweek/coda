@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Workspaces
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,37 +52,53 @@ object WorkspaceTabs {
     /** 标签上显示的名字：编辑器显示文件名，其余用页面名。 */
     fun labelOf(tab: WorkspaceTab): String =
         if (tab.kind == EDITOR) {
-            val name = tab.state.optString("name")
-            if (name.isNotEmpty()) {
-                name
-            } else {
-                tab.state.optString("path").substringAfterLast('/').ifEmpty { label(EDITOR) }
-            }
+            // OCR low #574：ifEmpty 链式回退，去掉临时变量与多余分支。
+            tab.state
+                .optString("name")
+                .ifEmpty { tab.state.optString("path").substringAfterLast('/') }
+                .ifEmpty { label(EDITOR) }
         } else {
             label(tab.kind)
         }
 
-    /** 读回上次的标签页集合与当前标签；没有记录时返回空集合。 */
+    /**
+     * 读回上次的标签页集合与当前标签；没有记录时返回空集合。
+     *
+     * **阻塞 I/O，不要在主线程调用**（#572）：正常路径 readText、异常路径还会 renameTo。
+     * 调用方应与 [save] 一样放到后台线程，冷启动时先渲染空壳再回填。
+     */
     fun load(root: File): Pair<MutableList<WorkspaceTab>, String?> {
         val file = Workspaces.stateFile(root)
         if (!file.isFile) return mutableListOf<WorkspaceTab>() to null
         return try {
             val saved = JSONObject(file.readText())
+            // 磁盘版本比本构建新：按旧语义解析后下一次 save 会用旧格式覆盖新格式，
+            // 造成不可逆丢失。留证后直接返回空集合，不解析也不覆盖（#569）。
+            if (saved.optInt("version", VERSION) > VERSION) {
+                AppLog.w("WorkspaceTabs", "标签状态版本 ${saved.optInt("version")} 高于本构建 $VERSION，已留证并跳过")
+                // 留证文件必须唯一（OCR low #828）：固定名会被下一次坏文件覆盖，
+                // 反而丢掉「当时那份」的现场。
+                runCatching { file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis())) }
+                return mutableListOf<WorkspaceTab>() to null
+            }
             val array = saved.optJSONArray("tabs") ?: JSONArray()
             val tabs = mutableListOf<WorkspaceTab>()
+            // OCR low #570：重复 id 会让按 id 查找/关闭产生歧义，加载时去重（保留首个）。
+            val seenIds = HashSet<String>()
             for (i in 0 until array.length()) {
                 val item = array.optJSONObject(i) ?: continue
                 val id = item.optString("id")
                 val kind = item.optString("kind")
-                if (id.isEmpty() || kind.isEmpty()) continue
+                if (id.isEmpty() || kind.isEmpty() || !seenIds.add(id)) continue
                 tabs += WorkspaceTab(id, kind, item.optJSONObject("state") ?: JSONObject(), item.optBoolean("preview"))
             }
             val active = saved.optString("active").ifEmpty { null }
             tabs to active
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
             // 解析失败（多半是上次写入被中断，留下半个 JSON）。
             // 把坏文件改名留证，不要让它挡住后续写入，也别悄悄删掉。
-            runCatching { file.renameTo(File(file.parentFile, file.name + ".bad")) }
+            AppLog.w("WorkspaceTabs", "读取标签状态失败：${e.javaClass.simpleName}: ${e.message}")
+            runCatching { file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis())) }
             mutableListOf<WorkspaceTab>() to null
         }
     }
@@ -94,13 +111,25 @@ object WorkspaceTabs {
     ) {
         val array = JSONArray()
         for (tab in tabs) {
-            array.put(
-                JSONObject()
-                    .put("id", tab.id)
-                    .put("kind", tab.kind)
-                    .put("state", tab.state)
-                    .put("preview", tab.preview),
-            )
+            // 逐条兜底：整批一次性序列化时，任意一个 tab 的 state 含不可序列化的值
+            // 就会让其余标签一起写不进去，故障影响被放大（#571）。
+            val entry =
+                runCatching {
+                    // put(String, Object) 按引用存嵌套 JSONObject，只校验顶层数值：
+                    // state 深处的不可序列化值到这里不抛，要到外层 toString 才炸，
+                    // 逐条兜底形同虚设（OCR #821）。先强制序列化一遍再入 payload。
+                    val stateJson = JSONObject(tab.state.toString())
+                    JSONObject()
+                        .put("id", tab.id)
+                        .put("kind", tab.kind)
+                        .put("state", stateJson)
+                        .put("preview", tab.preview)
+                }.getOrElse { e ->
+                    AppLog.w("WorkspaceTabs", "标签 ${tab.id} 序列化失败，本次跳过：${e.message}")
+                    // 保留标签本身，只丢掉它的 state，总比整批丢失强。
+                    JSONObject().put("id", tab.id).put("kind", tab.kind).put("preview", tab.preview)
+                }
+            array.put(entry)
         }
         val payload =
             JSONObject()
@@ -117,13 +146,18 @@ object WorkspaceTabs {
             Workspaces.ensureState(root)
             val target = Workspaces.stateFile(root)
             val temp = File(target.parentFile, target.name + ".tmp")
-            temp.writeText(payload.toString(2))
+            // OCR low #573：序列化一次复用，避免 rename 失败路径重复计算；
+            // 失败分支同样删掉临时文件，不留 .tmp 残留。
+            val text = payload.toString(2)
+            temp.writeText(text)
             if (!temp.renameTo(target)) {
                 // 某些文件系统上 rename 到已存在的目标会失败，退回覆盖写。
-                target.writeText(payload.toString(2))
+                target.writeText(text)
                 temp.delete()
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            // 空 catch 会让「标签全没了」变成没有任何线索的静默故障（#571）。
+            AppLog.w("WorkspaceTabs", "保存标签状态失败：${e.javaClass.simpleName}: ${e.message}")
         }
     }
 }

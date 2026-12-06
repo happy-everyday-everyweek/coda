@@ -114,7 +114,20 @@ abstract class WorkspacePage(
             addView(column(), ViewGroup.LayoutParams(MATCH, WRAP))
         }
 
-    protected fun scrollColumn(scroll: android.widget.ScrollView): LinearLayout = scroll.getChildAt(0) as LinearLayout
+    /**
+     * 取出 [scrolling] 建好的内容列。
+     *
+     * 契约是「ScrollView 由 scrolling() 生成、第 0 个子 View 是 LinearLayout」。
+     * 盲目强转会在违约时抛出 ClassCastException，堆栈落在本方法里、看不到真正的调用方（#577）。
+     */
+    protected fun scrollColumn(scroll: android.widget.ScrollView): LinearLayout {
+        val first = scroll.getChildAt(0)
+        check(first is LinearLayout) {
+            val actual = first?.javaClass?.simpleName ?: "空"
+            "scrollColumn 需要 scrolling() 建出的 ScrollView（首个子 View 必须是 LinearLayout），实际是 $actual"
+        }
+        return first
+    }
 
     protected fun label(
         text: String,
@@ -144,12 +157,47 @@ abstract class WorkspacePage(
         minHeightDp: Int = 48,
         longClick: (() -> Unit)? = null,
         click: (() -> Unit)? = null,
+    ): LinearLayout =
+        buildRow(
+            iconRes = iconRes,
+            titleText = titleText,
+            subtitleText = subtitleText,
+            trailing = trailing,
+            minHeightDp = minHeightDp,
+            verticalPadDp = 10f,
+            titleSp = 15f,
+            subtitleSp = 12f,
+            trailingSp = 12f,
+            subtitleEllipsize = android.text.TextUtils.TruncateAt.END,
+            click = click,
+            longClick = longClick,
+        )
+
+    /**
+     * 行构建的唯一实现。
+     *
+     * cardRow 与 listRow 原本各写一套装配逻辑，尺寸、内边距与省略模式各自漂移，
+     * 改一处忘另一处就会让两种行样式不一致（#578）。差异全部作为参数传入。
+     */
+    private fun buildRow(
+        iconRes: Int?,
+        titleText: String,
+        subtitleText: String?,
+        trailing: String?,
+        minHeightDp: Int,
+        verticalPadDp: Float,
+        titleSp: Float,
+        subtitleSp: Float,
+        trailingSp: Float,
+        subtitleEllipsize: android.text.TextUtils.TruncateAt,
+        click: (() -> Unit)?,
+        longClick: (() -> Unit)?,
     ): LinearLayout {
         val row =
             LinearLayout(host).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+                setPadding(dp(16f), dp(verticalPadDp), dp(16f), dp(verticalPadDp))
                 minimumHeight = dp(minHeightDp.toFloat())
             }
         if (iconRes != null) {
@@ -168,26 +216,33 @@ abstract class WorkspacePage(
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
             }
         texts.addView(
-            label(titleText, 15f, onSurface).apply {
+            TextView(host).apply {
+                text = titleText
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp)
                 setTextColor(onSurface)
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                setPadding(0, 0, 0, 0)
             },
         )
         if (!subtitleText.isNullOrEmpty()) {
             texts.addView(
-                label(subtitleText, 12f, onSurfaceVariant).apply {
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
+                TextView(host).apply {
+                    text = subtitleText
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleSp)
+                    setTextColor(onSurfaceVariant)
                     setPadding(0, dp(2f), 0, 0)
+                    maxLines = 2
+                    ellipsize = subtitleEllipsize
                 },
             )
         }
         row.addView(texts)
         if (!trailing.isNullOrEmpty()) {
             row.addView(
-                label(trailing, 12f, onSurfaceVariant).apply {
+                TextView(host).apply {
+                    text = trailing
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, trailingSp)
+                    setTextColor(onSurfaceVariant)
                     gravity = Gravity.END
                     setPadding(dp(8f), 0, 0, 0)
                 },
@@ -226,8 +281,12 @@ abstract class WorkspacePage(
 
     // ------------------------------------------------------------ 分组卡片
 
-    /** 分组卡片的圆角，与设置页的 settings_card_corner 一致。 */
-    private val groupCorner: Float get() = host.resources.getDimension(R.dimen.settings_card_corner)
+    /**
+     * 分组卡片的圆角，与设置页的 settings_card_corner 一致。
+     *
+     * 尺寸资源在页面存活期内不变，之前每张卡片/每一行都 getDimension 一次（#563）。
+     */
+    private val groupCorner: Float by lazy { host.resources.getDimension(R.dimen.settings_card_corner) }
 
     /** 与设置页同形的卡片：底色、圆角、零描边零阴影由 MaterialCardView 承担。 */
     protected fun groupCard(): MaterialCardView =
@@ -240,8 +299,11 @@ abstract class WorkspacePage(
             setCardBackgroundColor(surfaceContainerLow)
             cardElevation = 0f
             strokeWidth = 0
-            isClickable = true
-            isFocusable = true
+            // 外壳只是布局容器，点击由内部的行/内容处理。
+            // 给没有 OnClickListener 的容器开 clickable/focusable 会多出空的焦点与
+            // 无障碍节点，读屏念成「可点击」却按不动，DPAD 也要多按一倍次数（#576）。
+            isClickable = false
+            isFocusable = false
         }
 
     /**
@@ -272,8 +334,54 @@ abstract class WorkspacePage(
             val isLast = index == rows.lastIndex
             val card = groupCard()
             if (row is MaterialCardView) {
-                // 整张卡片本身就是一行（例如信息卡）：取走内容，统一挂到本分组的外壳上。
-                card.addView(row, ViewGroup.LayoutParams(MATCH, WRAP))
+                // 整张卡片本身就是一行（例如信息卡）：取走内容挂到本分组的外壳上。
+                // 直接把 MaterialCardView 塞进 groupCard 会形成双层卡片——
+                // 内层保留自己的圆角/背景/内边距，与外层分组形状叠加（#575）。
+                val inner = ArrayList<View>(row.childCount)
+                for (i in 0 until row.childCount) inner.add(row.getChildAt(i))
+                // 卡片自身的交互与边距要搬到外壳（OCR #821）：外壳明确不可点，
+                // 只搬子视图会把整卡的 click/long-click/内边距全丢掉。
+                val click = extractClickListener(row)
+                val longClick = extractLongClickListener(row)
+                val wasClickable = row.isClickable
+                val padL = row.contentPaddingLeft
+                val padT = row.contentPaddingTop
+                val padR = row.contentPaddingRight
+                val padB = row.contentPaddingBottom
+                // marginStart/End 在未布局的新卡上还没解析进 left/right（OCR r10）：
+                // 只拷绝对边距会读到 0，相对边距必须一并搬。
+                val margins = (row.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+                    intArrayOf(it.leftMargin, it.topMargin, it.rightMargin, it.bottomMargin, it.marginStart, it.marginEnd)
+                }
+                row.removeAllViews()
+                inner.forEach { child -> card.addView(child, ViewGroup.LayoutParams(MATCH, WRAP)) }
+                card.setContentPadding(padL, padT, padR, padB)
+                if (margins != null) {
+                    (card.layoutParams as? ViewGroup.MarginLayoutParams)?.let { outer ->
+                        outer.setMargins(margins[0], margins[1], margins[2], margins[3])
+                        outer.marginStart = margins[4]
+                        outer.marginEnd = margins[5]
+                        card.layoutParams = outer
+                    }
+                }
+                if (wasClickable || click != null) {
+                    card.isClickable = true
+                    card.isFocusable = true
+                    if (click != null) {
+                        card.setOnClickListener(click)
+                    } else {
+                        // 反射被 hidden-API 拦下时不能静默丢交互（OCR r10）：
+                        // 外壳把事件转发回原卡片，由它自己的监听器处理。
+                        card.setOnClickListener { row.performClick() }
+                    }
+                }
+                if (longClick != null) {
+                    card.isLongClickable = true
+                    card.setOnLongClickListener(longClick)
+                } else if (row.isLongClickable) {
+                    card.isLongClickable = true
+                    card.setOnLongClickListener { row.performLongClick() }
+                }
             } else {
                 card.addView(row, ViewGroup.LayoutParams(MATCH, WRAP))
             }
@@ -283,6 +391,21 @@ abstract class WorkspacePage(
         }
         return out
     }
+
+    /** 取视图已注册的点击监听器（OCR #821）：View 无公开 getter，反射 ListenerInfo。 */
+    private fun extractClickListener(v: View): View.OnClickListener? =
+        runCatching {
+            val info = View::class.java.getDeclaredField("mListenerInfo").apply { isAccessible = true }.get(v)
+                ?: return null
+            info.javaClass.getDeclaredField("mOnClickListener").apply { isAccessible = true }.get(info) as? View.OnClickListener
+        }.getOrNull()
+
+    private fun extractLongClickListener(v: View): View.OnLongClickListener? =
+        runCatching {
+            val info = View::class.java.getDeclaredField("mListenerInfo").apply { isAccessible = true }.get(v)
+                ?: return null
+            info.javaClass.getDeclaredField("mOnLongClickListener").apply { isAccessible = true }.get(info) as? View.OnLongClickListener
+        }.getOrNull()
 
     /** 组内断缝：与页面背景同色的一条细线。 */
     protected fun cardGap(): View =
@@ -381,74 +504,21 @@ abstract class WorkspacePage(
         minHeightDp: Int = 48,
         click: (() -> Unit)? = null,
         longClick: (() -> Unit)? = null,
-    ): LinearLayout {
-        val row =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
-                minimumHeight = dp(minHeightDp.toFloat())
-            }
-        if (iconRes != null) {
-            row.addView(
-                ImageView(host).apply {
-                    setImageResource(iconRes)
-                    setColorFilter(onSurfaceVariant)
-                    val size = dp(20f)
-                    layoutParams = LinearLayout.LayoutParams(size, size).apply { rightMargin = dp(14f) }
-                },
-            )
-        }
-        val texts =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            }
-        texts.addView(
-            TextView(host).apply {
-                text = titleText
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTextColor(onSurface)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            },
+    ): LinearLayout =
+        buildRow(
+            iconRes = iconRes,
+            titleText = titleText,
+            subtitleText = subtitleText,
+            trailing = trailing,
+            minHeightDp = minHeightDp,
+            verticalPadDp = 12f,
+            titleSp = 16f,
+            subtitleSp = 14f,
+            trailingSp = 13f,
+            subtitleEllipsize = android.text.TextUtils.TruncateAt.MIDDLE,
+            click = click,
+            longClick = longClick,
         )
-        if (!subtitleText.isNullOrEmpty()) {
-            texts.addView(
-                TextView(host).apply {
-                    text = subtitleText
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(2f), 0, 0)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.MIDDLE
-                },
-            )
-        }
-        row.addView(texts)
-        if (!trailing.isNullOrEmpty()) {
-            row.addView(
-                TextView(host).apply {
-                    text = trailing
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setTextColor(onSurfaceVariant)
-                    gravity = Gravity.END
-                    setPadding(dp(8f), 0, 0, 0)
-                },
-            )
-        }
-        if (click != null) {
-            row.setOnClickListener { click() }
-            row.pressFeedback()
-        }
-        if (longClick != null) {
-            row.setOnLongClickListener {
-                longClick()
-                true
-            }
-        }
-        return row
-    }
 
     /** 分组下方留白，避免两个分组贴在一起。 */
     protected fun groupSpacing(): View =

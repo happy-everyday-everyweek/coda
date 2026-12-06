@@ -105,6 +105,70 @@ class LinuxEnv(
         private const val MODE_EXEC = 493 // 0755
         private const val MODE_FILE = 420 // 0644
         private const val MODE_PRIVATE = 384 // 0600
+
+        /**
+         * 符号链接是否仍落在解包目录内。
+         *
+         * 只做词法归一：`..` 逐段消解后比较前缀。绝对目标不拒绝而是重定位到
+         * guest 根（#767）：proot 下 `/bin/sh -> /bin/busybox` 这类 rootfs 标准
+         * 链接按 guest 根解析，落点就在 dest 里，一刀切拒绝会静默丢掉 sh、
+         * loader 链接，留下探针能过但实际残废的环境。重定位后仍做同一套
+         * 包含检查，`/../../etc` 这类穿越照样拒绝。
+         *
+         * 归档里的链接不需要先存在，所以不能靠 canonicalPath（它会跟随已存在的链接）。
+         *
+         * 放在 companion 里是为了能直接被单元测试覆盖，不需要构造带 Context 的实例。
+         */
+        internal fun symlinkStaysInside(
+            dest: File,
+            relative: String,
+            linkName: String,
+        ): Boolean {
+            if (linkName.isEmpty()) return false
+            val base = dest.absolutePath.trimEnd('/')
+            val resolved =
+                if (linkName.startsWith("/")) {
+                    // 绝对目标 = guest 根下的路径：剥掉前导斜杠接到 dest 上。
+                    java.nio.file.Paths
+                        .get(base, linkName.trimStart('/'))
+                        .normalize()
+                        .toString()
+                } else {
+                    val parent = File(dest, relative).parentFile?.absolutePath ?: base
+                    java.nio.file.Paths
+                        .get(parent, linkName)
+                        .normalize()
+                        .toString()
+                }
+            return resolved == base || resolved.startsWith("$base/")
+        }
+
+        /**
+         * 绝对目标的宿主安全落盘形式（OCR r9 high）。
+         *
+         * [symlinkStaysInside] 校验的是重定位到 guest 根后的路径，但直接
+         * `Os.symlink(原始绝对目标)` 在宿主侧指向真实 `/data` 等目录：后续
+         * 普通成员经这条链接写出会穿透到宿主机。这里把绝对目标改写成
+         * 「相对链接自身父目录」的相对路径，宿主与 proot 两侧解析到同一落点。
+         * 相对目标原样返回；重定位后越界（含 `x -> /`）返回 null，拒绝创建。
+         */
+        internal fun rebasedLinkTarget(
+            dest: File,
+            relative: String,
+            linkName: String,
+        ): String? {
+            if (linkName.isEmpty()) return null
+            if (!linkName.startsWith("/")) return linkName
+            val base = dest.absolutePath.trimEnd('/')
+            val rebased =
+                java.nio.file.Paths
+                    .get(base, linkName.trimStart('/'))
+                    .normalize()
+                    .toString()
+            if (rebased == base || !rebased.startsWith("$base/")) return null
+            val parent = File(dest, relative).parentFile?.toPath() ?: java.nio.file.Paths.get(base)
+            return parent.relativize(java.nio.file.Paths.get(rebased)).toString()
+        }
     }
 
     val home: File = File(ctx.filesDir, "linux")
@@ -160,7 +224,9 @@ class LinuxEnv(
                     break
                 }
             }
-            return isReady()
+            // 等到的环境必须正是本次要的版本：并发装配时对方可能装的是旧资产，
+            // 只看 isReady 会启动到过期 rootfs，随后所有依赖新版本的操作都会莫名失败。
+            return isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
         }
 
         return try {
@@ -245,8 +311,15 @@ class LinuxEnv(
                 }
                 append("[init]\n")
                 append("\tdefaultBranch = main\n")
+                // 首次推送自动建立上游（git ≥ 2.37）：init + remote add 之后
+                // 裸 git push 会报 "no upstream branch"（#96）。
+                // 旧版本 git 会忽略这个未知键，Git.push 里还有显式 -u 重试兜底。
+                append("[push]\n")
+                append("\tautoSetupRemote = true\n")
                 // 容器里的进程身份是伪造的 root，宿主 /sdcard 上的文件属主却是应用自身。
                 // 不开这个口子，git 会把工作区判成属主可疑：init 成功，status、rev-parse、log 全挂。
+                // 这里保留全局兜底（终端标签里用户手敲 git 也要能用）；
+                // 应用自己发起的命令另走 Git.safeDirectory 精确豁免当前工作区（#518）。
                 append("[safe]\n")
                 append("\tdirectory = *\n")
                 if (login.isNotEmpty()) {
@@ -298,6 +371,10 @@ class LinuxEnv(
             ENV_LAUNCH_ENTRY to entry.toString(),
             "PROOT_LOADER" to loaderPath,
             "PROOT_TMP_DIR" to tmpDir.absolutePath,
+            // 与 builder()/probe() 一致：显式置空继承的 LD_LIBRARY_PATH，
+            // 否则动态加载器优先搜 Node 运行时的库目录，proot 可能加载错库。
+            // env -i 已清环境，但内核若把这份 Map 合并进继承环境，空值覆盖仍必要。
+            "LD_LIBRARY_PATH" to "",
         )
     }
 
@@ -384,6 +461,16 @@ class LinuxEnv(
      */
     private fun ensureResolvConf() {
         val target = File(rootfs, "etc/resolv.conf")
+        // 这个路径在 rootfs 里常常是指向宿主 /etc/resolv.conf 的链接。isFile 会跟随链接，
+        // 直接 writeText 就写穿到宿主机上了；链接一律先删掉，再落成普通文件。
+        // OCR #819：删除结果必须核实——delete 失败（或 lstat 出错漏判）后继续写
+        // 就是顺着链接写穿宿主。删不掉就放弃本次写入并留痕。
+        if (isSymlink(target) || (target.exists() && !target.isFile)) {
+            if (!target.delete()) {
+                AppLog.w("LinuxEnv", "resolv.conf 是链接且删除失败，跳过写入以免写穿宿主")
+                return
+            }
+        }
         val existing =
             runCatching {
                 if (target.isFile) target.readText() else ""
@@ -398,7 +485,13 @@ class LinuxEnv(
         runCatching {
             target.parentFile?.mkdirs()
             // rootfs 里这份可能是指向宿主路径的符号链接，先删再写，避免写到别处。
-            if (target.exists() && !target.isFile) target.delete()
+            // 同样核实删除结果（OCR #819）：mkdirs 之后可能又被换成链接。
+            if (isSymlink(target) || (target.exists() && !target.isFile)) {
+                if (!target.delete()) {
+                    AppLog.w("LinuxEnv", "resolv.conf 链接删除失败，放弃写入")
+                    return@runCatching
+                }
+            }
             target.writeText(text)
             AppLog.i("LinuxEnv", "写入容器 DNS：${servers.joinToString(", ")}")
         }.onFailure {
@@ -440,6 +533,8 @@ class LinuxEnv(
     fun exec(
         guestArgv: List<String>,
         timeoutMs: Long = 60_000L,
+        // 最多读回多少字节；超出部分被丢弃，命令本身继续跑完。
+        maxOutputBytes: Int = Int.MAX_VALUE,
     ): ShellResult =
         try {
             val process = builder(guestArgv).redirectErrorStream(true).start()
@@ -451,13 +546,39 @@ class LinuxEnv(
                 Thread {
                     outHolder[0] =
                         runCatching {
-                            process.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
+                            val buf = ByteArray(64 * 1024)
+                            val out = java.io.ByteArrayOutputStream()
+                            var dropped = false
+                            // 超限后仍要把流读空：停在中间会让子进程因管道写满而阻塞，
+                            // 调用方一直等到超时。
+                            process.inputStream.use { input ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    val room = maxOutputBytes - out.size()
+                                    if (room <= 0) {
+                                        dropped = true
+                                        continue
+                                    }
+                                    val take = minOf(n, room)
+                                    out.write(buf, 0, take)
+                                    if (take < n) dropped = true
+                                }
+                            }
+                            if (dropped) out.write("\n[output truncated]".toByteArray())
+                            out.toByteArray().toString(Charsets.UTF_8)
                         }.getOrDefault("")
                 }.apply { isDaemon = true }
             reader.start()
             val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) {
+                // destroy 只给 proot 发 SIGTERM：容器内子进程收不到信号会成为孤儿。
+                // destroyForcibly + 短暂 waitFor 确认退出；proot 卡死时 SIGTERM 可能无效。
                 process.destroy()
+                if (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(500, TimeUnit.MILLISECONDS)
+                }
                 AppLog.w("LinuxEnv", "exec 超时（${timeoutMs}ms）：${guestArgv.firstOrNull()}")
             }
             runCatching { reader.join(500) }
@@ -506,8 +627,21 @@ class LinuxEnv(
             throw IllegalStateException("无法备份旧根文件系统，已保留原环境")
         }
         if (!staging.renameTo(rootfs)) {
-            if (backup.exists()) backup.renameTo(rootfs)
-            throw IllegalStateException("根文件系统无法就位，已回退到上一版")
+            // 回退结果必须核实：不检查 renameTo 返回值就宣称「已回退」，
+            // 失败时唯一完好副本还在 rootfs.bak，用户却被告知环境已恢复。
+            val restored = backup.exists() && backup.renameTo(rootfs)
+            deleteRecursive(staging)
+            if (restored) {
+                throw IllegalStateException("根文件系统无法就位，已回退到上一版")
+            }
+            // 首次安装时根本没有上一版（backup 从未创建），此时再报「上一版保留在…」
+            // 会让用户去找一个不存在的文件（OCR low #827）。
+            if (!backup.exists()) {
+                throw IllegalStateException("根文件系统无法就位（首次安装，没有可回退的上一版），请检查存储空间后重试")
+            }
+            throw IllegalStateException(
+                "根文件系统无法就位且回退失败：上一版保留在 ${backup.absolutePath}，请检查存储空间后重试",
+            )
         }
         deleteRecursive(backup)
     }
@@ -540,6 +674,56 @@ class LinuxEnv(
         throw java.io.FileNotFoundException("根文件系统归档缺失，候选：${ROOTFS_ASSETS.joinToString("、")}")
     }
 
+    /**
+     * 祖先路径不得经过已解出的符号链接（OCR r11 high）。
+     *
+     * 词法重定基假设父目录是真实目录：`a/b -> ..` 先解出后，`a/b/c` 的
+     * 物理位置其实是 dest/c，按词法父目录算出的相对目标会指到宿主机。
+     * 这里在写入任何成员前逐段核查祖先，命中链接即拒绝该成员（fail-closed）。
+     * 只查已登记的链接表，不碰真实文件系统，可单测。
+     */
+    internal fun ancestorTraversalSafe(
+        relative: String,
+        links: Set<String>,
+    ): Boolean {
+        val segs = relative.split('/').filter { it.isNotEmpty() && it != "." }
+        var prefix = ""
+        for (s in segs.dropLast(1)) {
+            prefix = if (prefix.isEmpty()) s else "$prefix/$s"
+            if (prefix in links) return false
+        }
+        return true
+    }
+
+    /**
+     * 链接目标路径不得穿过已解出的链接（OCR #819）。
+     *
+     * `sub/inner -> ..` 合法解出后，`x -> sub/inner/../../outside` 词法归一
+     * 仍在 dest 内，但内核逐段解析时先跟随 inner（物理落在 dest），后面的
+     * `..` 就从 dest 而不是词法位置往上走——目标逃出解包根。这里按物理
+     * 解析顺序逐段核查目标路径（不做词法归一），命中已登记链接即拒绝。
+     */
+    internal fun linkTargetTraversalSafe(
+        relative: String,
+        linkName: String,
+        links: Set<String>,
+    ): Boolean {
+        if (links.isEmpty()) return true
+        val parentSegs =
+            if (linkName.startsWith("/")) {
+                emptyList()
+            } else {
+                relative.split('/').filter { it.isNotEmpty() && it != "." }.dropLast(1)
+            }
+        val targetSegs = linkName.trimStart('/').split('/').filter { it.isNotEmpty() && it != "." }
+        var prefix = ""
+        for (s in (parentSegs + targetSegs).dropLast(1)) {
+            prefix = if (prefix.isEmpty()) s else "$prefix/$s"
+            if (prefix in links) return false
+        }
+        return true
+    }
+
     /** 精简 ustar 解包器：归档只含常规文件、目录与符号链接，不带 pax 扩展头。 */
     private fun untar(
         input: InputStream,
@@ -547,6 +731,8 @@ class LinuxEnv(
     ) {
         val header = ByteArray(512)
         val buffer = ByteArray(1 shl 16)
+        // 已解出的链接成员（组件规范化键）：后续成员的祖先核查与物理落点都靠它。
+        val extractedLinks = HashSet<String>()
         while (true) {
             if (!readBlock(input, header)) return
             if (header[0] == 0.toByte()) return
@@ -569,16 +755,36 @@ class LinuxEnv(
                 }
 
             var consumed = false
-            if (target != null) {
+            // 祖先经过已解出的链接：物理落点与词法假设脱钩，一律拒绝（OCR r11 high）。
+            val traversalOk = target != null && ancestorTraversalSafe(relative, extractedLinks)
+            if (target != null && !traversalOk) {
+                AppLog.w("LinuxEnv", "跳过祖先经过符号链接的成员：$relative")
+            }
+            if (target != null && traversalOk) {
                 when {
                     type == '5' -> {
                         target.mkdirs()
                     }
 
                     type == '2' -> {
-                        target.parentFile?.mkdirs()
-                        target.delete()
-                        runCatching { Os.symlink(linkName, target.absolutePath) }
+                        // 链接指向归档外就等于给容器留了一条写到宿主机的通道，
+                        // 装上去之后 rm -rf / 之类的操作会穿透到真机目录。
+                        // 绝对目标必须按重定位后的相对形式落盘（OCR r9 high）：
+                        // 校验的是 guest 根下的落点，原样 symlink 在宿主侧却指向
+                        // 真实 /data，后续成员经它写出会穿透宿主机。
+                        val hostSafe = rebasedLinkTarget(dest, relative, linkName)
+                        if (hostSafe != null && symlinkStaysInside(dest, relative, linkName) &&
+                            linkTargetTraversalSafe(relative, linkName, extractedLinks)
+                        ) {
+                            target.parentFile?.mkdirs()
+                            target.delete()
+                            runCatching { Os.symlink(hostSafe, target.absolutePath) }
+                            extractedLinks.add(
+                                relative.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/"),
+                            )
+                        } else {
+                            AppLog.w("LinuxEnv", "跳过越界的符号链接：$relative -> $linkName")
+                        }
                     }
 
                     isRegular -> {
@@ -789,12 +995,34 @@ class LinuxEnv(
         mode: Int,
     ) {
         file.parentFile?.mkdirs()
+        // #10：凭据类文件（0600）不能先 writeText 再 chmod——默认 umask 下
+        // 有一个短暂的 0644 窗口，容器内其它进程/adb 能抢到明文 token。
+        // 先以 0600 创建（已存在也先收紧）再写内容，最后显式 chmod 兜底。
+        if (mode == MODE_PRIVATE) {
+            runCatching {
+                if (!file.exists()) file.createNewFile()
+                Os.chmod(file.absolutePath, MODE_PRIVATE)
+            }
+        }
         file.writeText(text)
         runCatching { Os.chmod(file.absolutePath, mode) }
     }
 
     private fun deleteRecursive(file: File) {
-        if (file.isDirectory) file.listFiles()?.forEach { deleteRecursive(it) }
+        // 符号链接本身不展开：链接到目录时 isDirectory 为真，跟进去就会删到链接目标
+        // （rootfs 里存在指向宿主 /etc 之类的链接），删的已经不是本应用的文件了。
+        if (!isSymlink(file) && file.isDirectory) file.listFiles()?.forEach { deleteRecursive(it) }
         file.delete()
     }
+
+    /** 判断是否是符号链接（不跟随）。 */
+    private fun isSymlink(file: File): Boolean =
+        try {
+            android.system.OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
+        } catch (_: Throwable) {
+            // 判断不出来时要往「是链接」fail-closed（OCR low #827）：deleteRecursive 用它
+            // 决定能不能继续往下递归，判成 false 会顺着 file.isDirectory 跟进链接目标，
+            // 把宿主上的真实文件删掉——正是这层防护要挡的事。
+            true
+        }
 }

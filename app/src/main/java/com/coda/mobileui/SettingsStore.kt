@@ -26,15 +26,14 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_AUTO_COLOR, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_COLOR, value).apply()
 
-    /** 自定义主色（对应 ACCENT_THEMES 的下标）。 */
+    /** 自定义主色（对应 ACCENT_THEMES 的下标）。读写都在合法范围内收口。 */
     var accentIndex: Int
-        get() = prefs.getInt(KEY_ACCENT, 0)
-        set(value) = prefs.edit().putInt(KEY_ACCENT, value).apply()
-
+        get() = prefs.getInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
+        set(value) = prefs.edit().putInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices)).apply()
     /** 界面字号档位（对应 FONT_SCALES 的下标）。 */
     var fontScaleIndex: Int
-        get() = prefs.getInt(KEY_FONT_SCALE, 1)
-        set(value) = prefs.edit().putInt(KEY_FONT_SCALE, value).apply()
+        get() = prefs.getInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
+        set(value) = prefs.edit().putInt(KEY_FONT_SCALE, value.coerceIn(FONT_SCALES.indices)).apply()
 
     /** 代码显示：显示行号。 */
     var showLineNumbers: Boolean
@@ -48,18 +47,16 @@ class SettingsStore private constructor(
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
-        get() = prefs.getInt(KEY_CODE_FONT_SIZE, 1)
-        set(value) = prefs.edit().putInt(KEY_CODE_FONT_SIZE, value).apply()
-
+        get() = prefs.getInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
+        set(value) = prefs.edit().putInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices)).apply()
     /** 浅色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeLightIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_LIGHT, 0)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_LIGHT, value).apply()
-
+        get() = prefs.getInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = prefs.edit().putInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices)).apply()
     /** 深色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeDarkIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_DARK, 0)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_DARK, value).apply()
+        get() = prefs.getInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = prefs.edit().putInt(KEY_CODE_THEME_DARK, value.coerceIn(CODE_THEMES.indices)).apply()
 
     /** 发送消息后自动滚动到底部。 */
     var chatAutoScroll: Boolean
@@ -76,18 +73,37 @@ class SettingsStore private constructor(
         get() = prefs.getInt(KEY_DEFAULT_SEND_MODE, 1).coerceIn(0, 2)
         set(value) = prefs.edit().putInt(KEY_DEFAULT_SEND_MODE, value.coerceIn(0, 2)).apply()
 
-    /** 斜杠命令最近使用（最多 5 个，逗号分隔存储）。 */
+    /**
+     * 斜杠命令最近使用（最多 5 个，去重）。
+     *
+     * 存储用 JSON 数组：逗号分隔会把含逗号的命令拆成两条，round-trip 不可逆。
+     * 旧格式（无 [ 前缀）按逗号读一次作为迁移，写入起一律 JSON。
+     */
     var slashRecent: List<String>
-        get() =
-            (prefs.getString(KEY_SLASH_RECENT, "") ?: "")
-                .split(',')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-        set(value) = prefs.edit().putString(KEY_SLASH_RECENT, value.take(5).joinToString(",")).apply()
-
-    /** 记录一次斜杠命令使用。 */
+        get() {
+            val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
+            if (raw.isEmpty()) return emptyList()
+            val items =
+                if (raw.startsWith("[")) {
+                    runCatching {
+                        val arr = org.json.JSONArray(raw)
+                        (0 until arr.length()).map { arr.optString(it) }
+                    }.getOrDefault(emptyList())
+                } else {
+                    raw.split(',')
+                }
+            return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+        }
+        set(value) {
+            val arr = org.json.JSONArray()
+            value.distinct().take(5).forEach { arr.put(it) }
+            prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+        }
+    /** 记录一次斜杠命令使用。读-改-写加锁，并发调用不互相覆盖。 */
     fun addSlashRecent(name: String) {
-        slashRecent = listOf(name) + slashRecent.filter { it != name }
+        synchronized(slashLock) {
+            slashRecent = listOf(name) + slashRecent.filter { it != name }
+        }
     }
 
     /** 工作区根目录；为空表示尚未选定，由默认位置接管。 */
@@ -210,20 +226,74 @@ class SettingsStore private constructor(
 
     /** 会话最近一次被看到的时间（抽屉里的「已完成」标记据此判断未读）。 */
     fun sessionSeenAt(sessionId: String): Long = prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
-
-    /** 记录会话已被看到。 */
+    /**
+     * 记录会话已被看到。
+     *
+     * 顺手修剪失效条目：只保留 [liveSessionIds]（当前会话列表）里的标记，
+     * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
+     * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
+     */
     fun markSessionSeen(
         sessionId: String,
         at: Long = System.currentTimeMillis(),
+        liveSessionIds: Collection<String>? = null,
     ) {
-        prefs.edit().putLong(KEY_SESSION_SEEN + sessionId, at).apply()
+        synchronized(slashLock) {
+            val key = KEY_SESSION_SEEN + sessionId
+            val previous = prefs.getLong(key, 0L)
+            val editor = prefs.edit()
+            editor.putLong(key, at)
+            // 修剪不必每次调用都跑（OCR low #829）：prefs.all 会复制整张偏好表再过滤，
+            // 而流式输出期间每次控制器状态变化都会重绘抽屉、逐次调用本方法。
+            // 只在「新增了一个标记」或距上次修剪超过间隔时做一次就够了：
+            // 已存在的 key 不会改变 key 集合，短时间内重复修剪也删不掉任何东西。
+            val nowMs = System.currentTimeMillis()
+            val due = nowMs - lastSeenPruneAt > SEEN_PRUNE_INTERVAL_MS
+            if (previous == 0L || due) {
+                lastSeenPruneAt = nowMs
+                pruneSessionSeen(editor, liveSessionIds)
+            }
+            editor.apply()
+        }
+    }
+
+    /** 已读标记的最近一次修剪时间（见 markSessionSeen 的节流说明）。 */
+    private var lastSeenPruneAt = 0L
+
+    /** 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。 */
+    private fun pruneSessionSeen(
+        editor: android.content.SharedPreferences.Editor,
+        liveSessionIds: Collection<String>?,
+    ) {
+        val seenKeys = prefs.all.keys.filter { it.startsWith(KEY_SESSION_SEEN) }
+        // 空列表当「未知」处理（OCR #820）：内核刚重启时 zc.sessions 还没
+        // 回填，按空集修剪会把所有现存会话的已读标记一次清光，
+        // 未读/已完成徽标全部复活。退化为按数量修剪。
+        val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet()
+        if (live != null) {
+            seenKeys.forEach { k ->
+                if (k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
+            }
+        } else if (seenKeys.size > MAX_SEEN_MARKS) {
+            seenKeys
+                .sortedBy { prefs.getLong(it, 0L) }
+                .take(seenKeys.size - MAX_SEEN_MARKS)
+                .forEach { editor.remove(it) }
+        }
     }
 
     /** 当前代码字号名称。 */
     fun codeFontSizeName(): String = CODE_FONT_SIZE_NAMES[codeFontSizeIndex.coerceIn(CODE_FONT_SIZE_NAMES.indices)]
 
+    /** slashRecent 与已读标记的读-改-写互斥锁。 */
+    private val slashLock = Any()
+
     companion object {
         private const val PREFS_NAME = "zcode_ui_settings"
+        /** 已读标记的数量上限：超出时按时间淘汰最旧的。 */
+        private const val MAX_SEEN_MARKS = 500
+        /** 已读标记修剪的最小间隔；流式输出期间抽屉重绘很频繁，逐次修剪没有意义。 */
+        private const val SEEN_PRUNE_INTERVAL_MS = 5_000L
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_AUTO_COLOR = "auto_color"
         private const val KEY_ACCENT = "accent"
@@ -253,21 +323,14 @@ class SettingsStore private constructor(
         const val MODE_LIGHT = 1
         const val MODE_DARK = 2
 
-        /** 主题模式选项：设置键 -> 标题。 */
-        val THEME_MODES =
-            arrayOf(
-                "theme=$MODE_SYSTEM" to "跟随系统",
-                "theme=$MODE_LIGHT" to "浅色",
-                "theme=$MODE_DARK" to "深色",
-            )
-
+        // OCR low #624：THEME_MODES 全项目零引用（外观页自行拼装键值），已删除。
         // 自定义主色：设置键 -> 标题，下标与 ACCENT_THEMES 对应。
 
         // 主色色板；顺序与图标套件一一对应。
-        val ACCENT_NAMES = arrayOf("黑", "蓝", "紫", "绿", "琥珀", "玫红", "青", "橙")
+        val ACCENT_NAMES: List<String> = listOf("黑", "蓝", "紫", "绿", "琥珀", "玫红", "青", "橙")
 
-        val ACCENT_COLORS =
-            intArrayOf(
+        val ACCENT_COLORS: List<Int> =
+            listOf(
                 0xFF1B1B1B.toInt(),
                 0xFF1D5FD0.toInt(),
                 0xFF6A4CA8.toInt(),
@@ -278,8 +341,8 @@ class SettingsStore private constructor(
                 0xFFB4551C.toInt(),
             )
 
-        val ACCENT_THEMES =
-            intArrayOf(
+        val ACCENT_THEMES: List<Int> =
+            listOf(
                 R.style.Theme_Coda,
                 R.style.Theme_Coda_Blue,
                 R.style.Theme_Coda_Violet,
@@ -319,13 +382,13 @@ class SettingsStore private constructor(
             return dr * dr * 3 + dg * dg * 4 + db * db * 2
         }
 
-        val FONT_SCALES = floatArrayOf(0.85f, 1.0f, 1.15f, 1.3f)
-        val FONT_SCALE_NAMES = arrayOf("小", "默认", "大", "特大")
+        val FONT_SCALES: List<Float> = listOf(0.85f, 1.0f, 1.15f, 1.3f)
+        val FONT_SCALE_NAMES: List<String> = listOf("小", "默认", "大", "特大")
 
-        val CODE_FONT_SIZES = floatArrayOf(11f, 13f, 15f, 17f)
-        val CODE_FONT_SIZE_NAMES = arrayOf("小", "默认", "大", "特大")
+        val CODE_FONT_SIZES: List<Float> = listOf(11f, 13f, 15f, 17f)
+        val CODE_FONT_SIZE_NAMES: List<String> = listOf("小", "默认", "大", "特大")
 
-        val CODE_THEMES = arrayOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
+        val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 
         fun codeThemeName(index: Int): String = CODE_THEMES[index.coerceIn(CODE_THEMES.indices)]
 

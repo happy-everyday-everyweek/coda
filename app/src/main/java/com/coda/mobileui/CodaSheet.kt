@@ -43,8 +43,20 @@ class CodaSheet(
         /** 卡片态四周留距。 */
         private const val CARD_GAP_DP = 16f
 
-        /** 卡片圆角。 */
-        private const val CARD_CORNER_DP = 28f
+        /** 卡片圆角：取 dimen/corner_panel（#53 四档之一），不再写死 28f。 */
+        private val CARD_CORNER_RES = R.dimen.corner_panel
+
+        /**
+         * 退出动画结束时是否还能去清理引用。
+         *
+         * 一次 dismiss 的动画要跑 Motion.STANDARD（240ms），这段时间里完全可能再 show 一次：
+         * 旧回调若无条件把 root/panel 置空，清掉的是新卡片刚建好的引用，
+         * 新弹窗从此既关不掉也 navigate 不了。用代际号把两者隔开。
+         */
+        internal fun shouldApplyDismiss(
+            generatedAt: Long,
+            current: Long,
+        ): Boolean = generatedAt == current
     }
 
     private var titleText: String? = null
@@ -65,11 +77,17 @@ class CodaSheet(
     private var panel: LinearLayout? = null
     private var grabberRow: FrameLayout? = null
     private var footerRow: LinearLayout? = null
+
+    /** 拖拽区（把手 + headerAction 行）；navigate 换页时重建其中的操作行。 */
+    private var dragAreaRow: LinearLayout? = null
     private var backCallback: OnBackPressedCallback? = null
     private var panelAnim: ValueAnimator? = null
     private var fullScreenH = 0
     private var statusBarH = 0
     private var navBarH = 0
+
+    /** 当前输入法高度；键盘弹起时整张卡片要抬到它上面。 */
+    private var imeInset = 0
     private var cornerPx = 0f
 
     // 以下三个只在卡片显示期间有效：navigate() 重建内容与底栏时要用到。
@@ -82,6 +100,12 @@ class CodaSheet(
 
     /** navigate() 的过渡进行中标记，防止连点导致两次换页叠加。 */
     private var navigating = false
+
+    /** 每次 show/dismiss 递增；退出动画用它判断自己是否已经过期。 */
+    private var generation = 0L
+
+    /** 已关闭但动画未结束时又被 show 打断，那个回调仍要补一次。 */
+    private var pendingDismissBlock: (() -> Unit)? = null
 
     var isShowing: Boolean = false
         private set
@@ -120,7 +144,39 @@ class CodaSheet(
             secondaryBlock = block
         }
 
-    fun onDismiss(block: () -> Unit): CodaSheet = apply { onDismissBlock = block }
+    /**
+     * 注册关闭回调，**叠加而不是覆盖**（#749）。
+     *
+     * 同一个 sheet 可能被多方绑定：OAuthAccountsSheet 自己注册了
+     * `closed = true; io.shutdownNow()`，而 attachTo 里的 bindAccountPage 又注册
+     * `io.shutdown()`。原来的单回调赋值会让后者顶掉前者，于是 closed 永远不置位、
+     * 列表的单线程执行器每次打开都泄漏一条线程，新加的 `if (closed)` 守卫全部失效。
+     *
+     * 按注册顺序依次执行；其中一个抛异常不影响其余清理。
+     */
+    fun onDismiss(block: () -> Unit): CodaSheet =
+        apply {
+            // 每个回调都要护异常，包括最新注册的这一个：它处于链尾，
+            // 只包 prev 的话最后一个抛异常照样在主线程崩溃（OCR medium）。
+            val guarded = {
+                try {
+                    block()
+                } catch (e: Exception) {
+                    com.coda.mobileui.core.AppLog
+                        .w("CodaSheet", "dismiss 回调失败：${e.message}")
+                }
+            }
+            val prev = onDismissBlock
+            onDismissBlock =
+                if (prev == null) {
+                    guarded
+                } else {
+                    {
+                        prev()
+                        guarded()
+                    }
+                }
+        }
 
     /** 紧凑模式：高度随内容自适应（上限约 0.72 屏），仅支持下拉关闭。 */
     fun compact(): CodaSheet = apply { compactMode = true }
@@ -134,9 +190,50 @@ class CodaSheet(
 
     private fun cardHeightPx(): Int = (fullScreenH * HALF_RATIO).toInt()
 
+    /**
+     * 作废上一次尚未跑完的退出动画。
+     *
+     * 退出动画的结束回调会清空 root/panel 等引用；若这期间同一实例又 show 了一次，
+     * 被清掉的就是新卡片的引用。这里先把旧视图从窗口摘掉，并补一次关闭回调，
+     * 让调用方有机会复位自己的状态，然后旧动画的结束回调会因为代际不符而跳过。
+     */
+    private fun abandonClosingSheet() {
+        val oldRoot = root ?: return
+        panel?.animate()?.cancel()
+        cancelPanelAnim()
+        (oldRoot.parent as? ViewGroup)?.removeView(oldRoot)
+        root = null
+        scrim = null
+        panel = null
+        grabberRow = null
+        footerRow = null
+        dragAreaRow = null
+        backCallback?.let {
+            it.isEnabled = false
+            it.remove()
+        }
+        backCallback = null
+        livePanel = null
+        liveScroll = null
+        liveContentCol = null
+        liveColors = null
+        navigating = false
+        val block = pendingDismissBlock
+        pendingDismissBlock = null
+        block?.invoke()
+    }
+
     /** 显示半屏卡片（常规模式默认停靠卡片态；紧凑模式自适应内容高度）。 */
     fun show() {
         if (isShowing) return
+        // dismiss 回调链跨 show 保留：调用方普遍是 `.onDismiss { … }.show()`
+        // 的流式写法，回调注册在 show 之前、属于新生命周期，show 里清链
+        // 会把它们全丢掉（OCR critical）。重复 show 同一实例时调用方会再注册
+        // 一遍，链可能叠层——但清理回调（shutdown/removeCallbacks）幂等，
+        // 叠层的代价远小于丢回调的泄漏。上一轮的在途关闭由 abandonClosingSheet
+        // 派发旧链收尾。
+        abandonClosingSheet()
+        generation += 1
         val decor = activity.window.decorView as ViewGroup
         val screenH = activity.resources.displayMetrics.heightPixels
         statusBarH = statusBarHeightPx()
@@ -162,7 +259,7 @@ class CodaSheet(
         rootView.addView(scrimView, matchParams())
 
         // 面板（卡片态：四周留距 + 四角圆角；全屏态：无距、无圆角、贴满屏幕）
-        cornerPx = dp(CARD_CORNER_DP).toFloat()
+        cornerPx = activity.resources.getDimension(CARD_CORNER_RES)
         val panelView =
             LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -215,6 +312,7 @@ class CodaSheet(
 
         // 拖拽区：滑动把手行（+ 可选操作行）
         val dragArea = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        dragAreaRow = dragArea
         val grabRow =
             FrameLayout(activity).apply {
                 addView(
@@ -234,36 +332,7 @@ class CodaSheet(
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(20f)),
         )
 
-        if (headerActionText != null) {
-            val header =
-                LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(20f), dp(6f), dp(20f), dp(4f))
-                }
-            header.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            header.addView(
-                TextView(activity).apply {
-                    text = headerActionText
-                    textSize = 14f
-                    setTextColor(onSurface)
-                    background =
-                        GradientDrawable().apply {
-                            cornerRadius = dp(18f).toFloat()
-                            setStroke(dp(1f), withAlpha(onSurface, 0.25f))
-                        }
-                    setPadding(dp(14f), dp(7f), dp(14f), dp(7f))
-                    setOnClickListener { headerActionBlock?.invoke(this@CodaSheet) }
-                },
-            )
-            dragArea.addView(
-                header,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
+        rebuildHeaderAction(onSurface)
         panelView.addView(
             dragArea,
             LinearLayout.LayoutParams(
@@ -360,14 +429,14 @@ class CodaSheet(
                         setTextColor(onPrimary)
                         background =
                             GradientDrawable().apply {
-                                cornerRadius = dp(26f).toFloat()
+                                cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                                 setColor(primary)
                             }
                     } else {
                         setTextColor(onSurface)
                         background =
                             GradientDrawable().apply {
-                                cornerRadius = dp(26f).toFloat()
+                                cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                                 setStroke(dp(1f), withAlpha(onSurface, 0.25f))
                             }
                     }
@@ -492,6 +561,21 @@ class CodaSheet(
 
         decor.addView(rootView, matchParams())
         root = rootView
+        // 应用是 edge-to-edge，Android 11 起 adjustResize 不再缩小窗口：
+        // 不自己处理 ime inset，键盘会直接盖住输入框与底部按钮。
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, insets ->
+            val ime =
+                insets
+                    .getInsets(
+                        androidx.core.view.WindowInsetsCompat.Type
+                            .ime(),
+                    ).bottom
+            if (ime != imeInset) {
+                imeInset = ime
+                view.setPadding(0, 0, 0, ime)
+            }
+            insets
+        }
         scrim = scrimView
         panel = panelView
         isShowing = true
@@ -503,7 +587,7 @@ class CodaSheet(
             panelView
                 .animate()
                 .translationY(0f)
-                .setDuration(280)
+                .setDuration(Motion.EMPHASIZED)
                 .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
                 .start()
         } else {
@@ -513,7 +597,7 @@ class CodaSheet(
                 panelView
                     .animate()
                     .translationY(0f)
-                    .setDuration(260)
+                    .setDuration(Motion.EMPHASIZED)
                     .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
                     .start()
             }
@@ -521,7 +605,7 @@ class CodaSheet(
         scrimView
             .animate()
             .alpha(1f)
-            .setDuration(200)
+            .setDuration(Motion.STANDARD)
             .start()
     }
 
@@ -548,7 +632,7 @@ class CodaSheet(
             lp.bottomMargin = gap
             panelView.layoutParams = lp
         }
-        val radius = dp(CARD_CORNER_DP) * (1f - p)
+        val radius = activity.resources.getDimension(CARD_CORNER_RES) * (1f - p)
         (panelView.background as? GradientDrawable)?.let { bg ->
             bg.cornerRadii =
                 floatArrayOf(
@@ -575,7 +659,8 @@ class CodaSheet(
             }
         }
         grabberRow?.setPadding(0, topPad, 0, 0)
-        footerRow?.setPadding(dp(20f), dp(10f), dp(20f), dp(24f) + (navBarH * p).toInt())
+        // 横向内边距与标题/正文同源（insetH），写死 20dp 会在 show 后立即错位。
+        footerRow?.setPadding(insetH(), dp(10f), insetH(), dp(24f) + (navBarH * p).toInt())
     }
 
     /** 拖拽松手后吸附到卡片（p=0）或全屏（p=1）。 */
@@ -592,7 +677,7 @@ class CodaSheet(
         val p0 = ((h0 - card).toFloat() / (full - card)).coerceIn(0f, 1f)
         val anim =
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 230
+                duration = Motion.STANDARD
                 interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
                 addUpdateListener { a ->
                     val t = a.animatedValue as Float
@@ -610,7 +695,7 @@ class CodaSheet(
         p
             .animate()
             .translationY(0f)
-            .setDuration(220)
+            .setDuration(Motion.STANDARD)
             .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
             .start()
     }
@@ -630,6 +715,9 @@ class CodaSheet(
         // secondaryAction（如克隆完成后再给"打开工作区"），只清内容不重建按钮，
         // 按钮永远不会出现。按钮全空时移除旧底栏。
         rebuildFooter()
+        // 头部操作行也要重建（OCR low #830）：调用方可能在内容就位后才补 headerAction，
+        // 只重建底栏会让表头停在旧状态，直到下次 navigate() 才出现（#649 同类问题）。
+        liveColors?.get(0)?.let { rebuildHeaderAction(it) }
     }
 
     /** 按当前 primary/secondary 字段重建底栏；卡片未显示或无按钮时移除旧底栏。 */
@@ -663,14 +751,14 @@ class CodaSheet(
                     setTextColor(onPrimary)
                     background =
                         GradientDrawable().apply {
-                            cornerRadius = dp(26f).toFloat()
+                            cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                             setColor(primary)
                         }
                 } else {
                     setTextColor(onSurface)
                     background =
                         GradientDrawable().apply {
-                            cornerRadius = dp(26f).toFloat()
+                            cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                             setStroke(dp(1f), withAlpha(onSurface, 0.25f))
                         }
                 }
@@ -699,6 +787,9 @@ class CodaSheet(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
+        // 重建后的 footer 只有基础内边距：把当前停靠进度套回去，
+        // 否则全屏态刷新内容后导航栏避让丢失，底栏被导航栏压住。
+        if (!compactMode) applyDock(dockProgress, panelView.height.takeIf { it > 0 })
         contentCol.requestLayout()
     }
 
@@ -708,11 +799,54 @@ class CodaSheet(
      * navigate() 用它换页；show() 首次构建时逻辑与这里一致，但为了不改动已验证的
      * 首次展开流程，只在这里复刻一份等价实现（标题、内容、按钮的样式与间距完全相同）。
      */
+
+    /**
+     * 按当前 headerAction 字段重建操作行：新页定义了才显示，没定义就移除。
+     * navigate 换页只重建内容区时，旧操作行会残留（点了触发旧逻辑），
+     * 新页的操作行则永远不出现——这里统一收口。
+     */
+    private fun rebuildHeaderAction(onSurface: Int) {
+        val dragArea = dragAreaRow ?: return
+        // 移除旧操作行（把手行是第 0 个子 View，保留）
+        while (dragArea.childCount > 1) dragArea.removeViewAt(dragArea.childCount - 1)
+        val label = headerActionText ?: return
+        val header =
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(insetH(), dp(6f), insetH(), dp(4f))
+            }
+        header.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        header.addView(
+            TextView(activity).apply {
+                text = label
+                textSize = 14f
+                setTextColor(onSurface)
+                background =
+                    GradientDrawable().apply {
+                        cornerRadius = activity.resources.getDimension(R.dimen.corner_bubble)
+                        setStroke(dp(1f), withAlpha(onSurface, 0.25f))
+                    }
+                setPadding(dp(14f), dp(7f), dp(14f), dp(7f))
+                setOnClickListener { headerActionBlock?.invoke(this@CodaSheet) }
+            },
+        )
+        dragArea.addView(
+            header,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+    }
+
     private fun rebuildPage() {
         val panelView = livePanel ?: return
         val contentCol = liveContentCol ?: return
         val colors = liveColors ?: return
         val onSurface = colors[0]
+        // 换页时操作行跟着新页定义重建（#649）。
+        rebuildHeaderAction(onSurface)
         val onSurfaceVariant = colors[1]
         val primary = colors[2]
         val onPrimary = colors[3]
@@ -769,14 +903,14 @@ class CodaSheet(
                         setTextColor(onPrimary)
                         background =
                             GradientDrawable().apply {
-                                cornerRadius = dp(26f).toFloat()
+                                cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                                 setColor(primary)
                             }
                     } else {
                         setTextColor(onSurface)
                         background =
                             GradientDrawable().apply {
-                                cornerRadius = dp(26f).toFloat()
+                                cornerRadius = activity.resources.getDimension(R.dimen.corner_panel)
                                 setStroke(dp(1f), withAlpha(onSurface, 0.25f))
                             }
                     }
@@ -834,24 +968,30 @@ class CodaSheet(
         // 过渡期间再来一次会叠加两个 postDelayed，内容次序会乱，直接忽略。
         if (navigating) return
         navigating = true
-        // 先记下当前页描述，便于新页在同一实例上重建
-        val oldTitle = titleText
-        val oldSubtitle = subtitleText
-        val oldHeaderActionText = headerActionText
-        val oldHeaderActionBlock = headerActionBlock
-        val oldPrimaryText = primaryText
-        val oldPrimaryBlock = primaryBlock
-        val oldSecondaryText = secondaryText
-        val oldSecondaryBlock = secondaryBlock
-        val oldContentBlock = contentBlock
+        val myGen = generation
+        // 先记下当前页描述：新页若什么都没定义，要原样填回去
+        val old =
+            PageSnapshot(
+                title = titleText,
+                subtitle = subtitleText,
+                headerActionText = headerActionText,
+                headerActionBlock = headerActionBlock,
+                primaryText = primaryText,
+                primaryBlock = primaryBlock,
+                secondaryText = secondaryText,
+                secondaryBlock = secondaryBlock,
+                contentBlock = contentBlock,
+            )
 
-        // 关掉旧页：内容区与底部按钮一起淡出并轻微左移
-        val fadeOut = 110L
+        // 关掉旧页：内容区与底部按钮一起淡出并轻微左移。
+        // 这里原来漏了 start()，内容区其实从未淡出，只有底栏在动。
+        val fadeOut = Motion.STANDARD
         col
             .animate()
             .alpha(0f)
             .translationX(-dp(12f).toFloat())
             .setDuration(fadeOut)
+            .start()
         footerRow
             ?.animate()
             ?.alpha(0f)
@@ -859,74 +999,122 @@ class CodaSheet(
             ?.start()
 
         col.postDelayed({
-            // 复位动画状态
-            col.animate().cancel()
-            col.alpha = 1f
-            col.translationX = 0f
-            // 重置为一页干净的描述，再让调用方填新页
-            titleText = null
-            subtitleText = null
-            headerActionText = null
-            headerActionBlock = null
-            primaryText = null
-            primaryBlock = null
-            secondaryText = null
-            secondaryBlock = null
-            contentBlock = null
-
-            // 在同一个实例上应用新一页
-            block()
-
-            // 先判断这一页是不是真的定义了内容。判断必须放在动画之前：
-            // 否则会先给空页播一遍淡入，再回滚，屏幕上会闪一下。
-            val pageDefined =
-                titleText != null || subtitleText != null ||
-                    headerActionText != null || contentBlock != null ||
-                    primaryText != null || secondaryText != null
-            if (!pageDefined) {
-                // 调用方没定义任何东西：把旧页原样填回去，卡片保持不可用状态而不是空白
-                titleText = oldTitle
-                subtitleText = oldSubtitle
-                headerActionText = oldHeaderActionText
-                headerActionBlock = oldHeaderActionBlock
-                primaryText = oldPrimaryText
-                primaryBlock = oldPrimaryBlock
-                secondaryText = oldSecondaryText
-                secondaryBlock = oldSecondaryBlock
-                contentBlock = oldContentBlock
+            // 卡片已被关掉，或同一实例又换了一代：这次过渡没有接收者了。
+            // 过期 runnable 不得动 navigating（OCR #822）：它可能属于新一代
+            // 在途过渡，清掉会击穿连点守卫。两条清理路径都已复位该旗标。
+            if (!shouldApplyDismiss(myGen, generation) || !col.isAttachedToWindow) {
+                return@postDelayed
             }
+            try {
+                applyNextPage(col, old, block)
+            } finally {
+                // 重建中途抛异常也要放开限制
+                navigating = false
+            }
+        }, fadeOut + 10)
+    }
 
-            // 重建这一页：标题 + 内容 + 底部按钮
-            rebuildPage()
+    /** navigate() 过渡开始前那一页的描述，新页为空时用它原样填回。 */
+    private data class PageSnapshot(
+        val title: String?,
+        val subtitle: String?,
+        val headerActionText: String?,
+        val headerActionBlock: ((CodaSheet) -> Unit)?,
+        val primaryText: String?,
+        val primaryBlock: ((CodaSheet) -> Unit)?,
+        val secondaryText: String?,
+        val secondaryBlock: ((CodaSheet) -> Unit)?,
+        val contentBlock: ((LinearLayout) -> Unit)?,
+    )
 
-            // 新页从右侧轻轻推入（内容区与底栏一起）
-            col.alpha = 0f
-            col.translationX = dp(16f).toFloat()
-            col
+    /** 把已淡出的卡片重建成新一页，并播放入场。 */
+    private fun applyNextPage(
+        col: LinearLayout,
+        old: PageSnapshot,
+        block: CodaSheet.() -> Unit,
+    ) {
+        // 复位动画状态
+        col.animate().cancel()
+        col.alpha = 1f
+        col.translationX = 0f
+        // 重置为一页干净的描述，再让调用方填新页
+        titleText = null
+        subtitleText = null
+        headerActionText = null
+        headerActionBlock = null
+        primaryText = null
+        primaryBlock = null
+        secondaryText = null
+        secondaryBlock = null
+        contentBlock = null
+        // 注意：dismiss 回调**不**随翻页清空（OCR 复审 high）。
+        // OAuthSheet.show 只注册一次 teardown，之后每步 navigate 都不再注册；
+        // 按页清会让第一次「继续」之后关卡片不再 teardown，轮询/WebView 全泄漏。
+        // 回调是卡片级清理；重复叠加由 show() 的清空兜住。
+        // 在同一个实例上应用新一页
+        block()
+
+        // 先判断这一页是不是真的定义了内容。判断必须放在动画之前：
+        // 否则会先给空页播一遍淡入，再回滚，屏幕上会闪一下。
+        val pageDefined =
+            titleText != null || subtitleText != null ||
+                headerActionText != null || contentBlock != null ||
+                primaryText != null || secondaryText != null
+        if (!pageDefined) {
+            // 调用方没定义任何东西：把旧页原样填回去，卡片保持不可用状态而不是空白
+            titleText = old.title
+            subtitleText = old.subtitle
+            headerActionText = old.headerActionText
+            headerActionBlock = old.headerActionBlock
+            primaryText = old.primaryText
+            primaryBlock = old.primaryBlock
+            secondaryText = old.secondaryText
+            secondaryBlock = old.secondaryBlock
+            contentBlock = old.contentBlock
+        }
+
+        // 重建这一页：标题 + 内容 + 底部按钮
+        rebuildPage()
+
+        // 新页从右侧轻轻推入（内容区与底栏一起）
+        col.alpha = 0f
+        col.translationX = dp(16f).toFloat()
+        col
+            .animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(Motion.QUICK)
+            .start()
+        footerRow?.let {
+            it.alpha = 0f
+            it
                 .animate()
                 .alpha(1f)
                 .translationX(0f)
-                .setDuration(160)
+                .setDuration(Motion.QUICK)
                 .start()
-            footerRow?.let {
-                it.alpha = 0f
-                it
-                    .animate()
-                    .alpha(1f)
-                    .setDuration(160)
-                    .start()
-            }
-            // 过渡结束，放开连点限制
-            col.postDelayed({ navigating = false }, 170)
-        }, fadeOut + 10)
+        }
     }
 
     /** 关闭半屏卡片（播放退出动画后移除）。 */
     fun dismiss() {
         if (!isShowing) return
         isShowing = false
+        // 记下这次关闭的代际与回调：动画跑完前可能又 show 一次，
+        // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责
+        val myGen = ++generation
+        pendingDismissBlock = onDismissBlock
         cancelPanelAnim()
-        val rootView = root ?: return
+        val rootView = root
+        if (rootView == null) {
+            // 没有视图可关也要派发回调（OCR #822）：权限/输入对话框靠
+            // onDismiss 复位 responded/pending，静默丢链会让调用方永久
+            // 以为卡片还开着。
+            val block = pendingDismissBlock
+            pendingDismissBlock = null
+            runCatching { block?.invoke() }
+            return
+        }
         val scrimView = scrim
         val panelView = panel
         backCallback?.let {
@@ -936,30 +1124,78 @@ class CodaSheet(
         backCallback = null
         panelView?.animate()?.cancel()
         val exit = ((panelView?.height ?: 0) + dp(CARD_GAP_DP)).toFloat()
+        // 收尾只跑一次：正常结束与被取消都要清引用、派发回调（#752）。
+        // withEndAction 只在正常结束时执行，动画被 cancel（拖动打断、
+        // 视图 detach）时清理被跳过，视图树与回调全泄漏。
+        var exitApplied = false
+        var detachHook: android.view.View.OnAttachStateChangeListener? = null
+        fun finishExit() {
+            if (exitApplied) return
+            exitApplied = true
+            detachHook?.let { rootView.removeOnAttachStateChangeListener(it) }
+            detachHook = null
+            if (!shouldApplyDismiss(myGen, generation)) return
+            (rootView.parent as? ViewGroup)?.removeView(rootView)
+            root = null
+            scrim = null
+            panel = null
+            grabberRow = null
+            footerRow = null
+            // dragAreaRow 也持有 Activity 视图树（OCR #822）：不清会让
+            // rebuildHeaderAction 在已 dismiss 的实例上改僵尸视图。
+            dragAreaRow = null
+            // 这些引用指向已从窗口移除的视图：不清掉会一直持有整棵视图树，
+            // 而且同一个 CodaSheet 实例被复用时 navigate 会操作僵尸视图。
+            livePanel = null
+            liveScroll = null
+            liveContentCol = null
+            liveColors = null
+            navigating = false
+            val block = pendingDismissBlock
+            pendingDismissBlock = null
+            block?.invoke()
+        }
+        // detach 兜底：View.dispatchDetachedFromWindow 走 cancelAnimatingView，
+        // 内部 cancel 不派发 onAnimationCancel/End，上面的监听器收不到任何回调。
+        // 挂 attach 状态监听补一次 finishExit（exitApplied 保证幂等）。
+        val hook =
+            object : android.view.View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: android.view.View) {}
+                override fun onViewDetachedFromWindow(v: android.view.View) {
+                    finishExit()
+                }
+            }
+        detachHook = hook
+        rootView.addOnAttachStateChangeListener(hook)
+        // 已经脱离窗口的视图不会再有 detach 事件（OCR r9 medium）：动画只会
+        // 排进 HandlerActionQueue 等下次 attach，finishExit 永远不跑，
+        // pendingDismissBlock 里的 cancel/executor 清理全部漏掉。直接收尾。
+        if (!rootView.isAttachedToWindow) {
+            finishExit()
+            return
+        }
         panelView
             ?.animate()
             ?.translationY(exit)
-            ?.setDuration(200)
-            ?.withEndAction {
-                (rootView.parent as? ViewGroup)?.removeView(rootView)
-                root = null
-                scrim = null
-                panel = null
-                grabberRow = null
-                footerRow = null
-                // 这些引用指向已从窗口移除的视图：不清掉会一直持有整棵视图树，
-                // 而且同一个 CodaSheet 实例被复用时 navigate 会操作僵尸视图。
-                livePanel = null
-                liveScroll = null
-                liveContentCol = null
-                liveColors = null
-                navigating = false
-                onDismissBlock?.invoke()
-            }?.start()
+            ?.setDuration(Motion.STANDARD)
+            ?.setListener(
+                object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        // 只在 end 清监听器：ViewPropertyAnimator 的 cancel 路径
+                        // 派发完 onAnimationCancel 后会重读 mListener 调 onAnimationEnd，
+                        // 在 cancel 里置 null 会让平台读到空引用（OCR r7 high）。
+                        panelView.animate().setListener(null)
+                        finishExit()
+                    }
+                    override fun onAnimationCancel(animation: android.animation.Animator) {
+                        finishExit()
+                    }
+                },
+            )?.start()
         scrimView
             ?.animate()
             ?.alpha(0f)
-            ?.setDuration(160)
+            ?.setDuration(Motion.QUICK)
             ?.start()
     }
 

@@ -35,6 +35,9 @@ class PetView(
             actor = PetActor(value)
             actor.hidden = !isShown
             actor.reduceMotion = reduceMotion
+            // 换皮肤时手指可能还按着（OCR low #829）：新 actor 不会继承按住状态，
+            // 松手时那记 drop 会落在从没被拾起过的 actor 上。这里把模式补回去。
+            if (holding) actor.setMode(value.interactions.held.takeIf { it.isNotEmpty() })
             lastSnapshot = null
             requestLayout()
             invalidate()
@@ -75,6 +78,41 @@ class PetView(
         isClickable = true
         isFocusable = true
         shadowPaint.color = 0x47000000
+        // 长按＝拎起来：进入 held 模式循环，松手播 drop 回到原状态。
+        // 这是 setMode 这一层的真实触发点（#333）——皮肤本来就带 held/drop 片段，
+        // 但此前没有任何交互调用它，那一层等于不存在。
+        setOnLongClickListener {
+            hold(true)
+            true
+        }
+        setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL,
+                -> if (holding) hold(false)
+            }
+            // 返回 false：点击与长按仍交给控件自己的手势处理，不吞掉事件。
+            false
+        }
+    }
+
+    private var holding = false
+
+    /** 拎起/放下。减少动态效果时不进 held 循环，也不播落地动画。 */
+    private fun hold(up: Boolean) {
+        if (holding == up) return
+        holding = up
+        if (reduceMotion) {
+            actor.setMode(null)
+            return
+        }
+        if (up) {
+            actor.setMode(skin.interactions.held.takeIf { it.isNotEmpty() })
+        } else {
+            actor.setMode(null)
+            skin.interactions.drop.takeIf { it.isNotEmpty() }?.let { actor.play(it) }
+        }
+        pump()
     }
 
     // ------------------------------------------------------------ 对外
@@ -270,6 +308,15 @@ class PetView(
         super.onDetachedFromWindow()
         removeCallbacks(ticker)
         bitmapCache.clear()
+        // 触摸流可能没有 UP/CANCEL 就断（父容器拦截、窗口拆除，OCR #820）：
+        // holding 卡 true 会让下次长按被幂等闸门吞掉，held 循环也停不下来。
+        if (holding) hold(false)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        // 窗口整体不可见（Activity 停止）同样收不到 UP：拎着的状态就地放下。
+        if (visibility != VISIBLE && holding) hold(false)
     }
 
     override fun onVisibilityChanged(

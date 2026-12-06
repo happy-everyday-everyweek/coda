@@ -1,5 +1,7 @@
 package com.coda.mobileui.core
 
+import android.os.Looper
+
 /**
  * GitHub 加速镜像清单。
  *
@@ -17,8 +19,29 @@ data class GhMirror(
 )
 
 object GhMirrors {
-    /** host 需要以 / 结尾，否则拼出来的 URL 会把主机名和路径粘在一起。 */
-    private fun p(host: String): String = if (host.endsWith("/")) host else "$host/"
+    private const val TAG = "GhMirrors"
+
+    /**
+     * 不发网络请求的排序：只按历史成绩，没历史就保持清单顺序。
+     *
+     * 主线程调用与离线场景共用这一条路径。
+     */
+    internal fun rankOffline(
+        mirrors: List<GhMirror>,
+        history: Map<String, MirrorScoreboard.Stat>,
+    ): List<GhMirror> {
+        if (history.isEmpty()) return mirrors
+        return mirrors.sortedByDescending { MirrorScoreboard.scoreOf(history[it.id]) }
+    }
+
+    /**
+     * host 需要以分隔符结尾，否则拼出来的 URL 会把主机名和路径粘在一起。
+     * `?` 与 `=` 是查询串前缀（如 npee 的 `https://down.npee.cn/?`）的合法结尾，
+     * 再补 `/` 会把目标 URL 变成查询串里的路径片段，镜像端解析不到目标地址。
+     */
+    internal fun normalizePrefix(host: String): String =
+        if (host.endsWith("/") || host.endsWith("?") || host.endsWith("=")) host else "$host/"
+    private fun p(host: String): String = normalizePrefix(host)
 
     /**
      * 内置清单。
@@ -68,7 +91,10 @@ object GhMirrors {
         prefix: String,
         rawUrl: String,
     ): String =
-        if (prefix.contains("github.com/") && rawUrl.startsWith("https://github.com/")) {
+        // 「该源本身就指向目标」用 startsWith 判定：contains 会把
+        // `https://p.example/?u=https://github.com/` 这类代理参数、
+        // `https://cdn.github.com.example.net/` 这类主机误判成直连并静默跳过镜像。
+        if (rawUrl.startsWith(prefix)) {
             rawUrl
         } else {
             prefix + rawUrl
@@ -104,26 +130,46 @@ object GhMirrors {
      * @return 原始清单的一个排列，不会丢源。全部 ping 不通时按清单原顺序返回
      *   ——有些镜像在 TCP 握手阶段就拒，实际 GET 却能过，不能因为 ping 失败就放弃它。
      */
-    fun rank(
+    internal fun rank(
         probeUrl: String,
         mirrors: List<GhMirror> = DEFAULT,
         bytes: Long = 0,
         /** 历史账本（按当前网络类型取出）。传空表示没有历史。 */
         history: Map<String, MirrorScoreboard.Stat> = emptyMap(),
         onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
     ): List<GhMirror> {
         require(probeUrl.isNotBlank()) { "rank() 必须给出真实链接用于测速" }
+        // 取消检查点（OCR r9 medium）：ping 与测速各是一段长阻塞，
+        // 段间查一次让退出页面的调用方尽快解脱。
+        if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
+        // 主线程调到这里时不做任何网络探测：ping 与测速都是阻塞 IO，
+        // 几十条镜像挨个握手足以把界面卡到 ANR。退化成「历史成绩 + 清单顺序」，
+        // 并留下日志说明调用点该挪到后台线程。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            AppLog.w(TAG, "rank() 在主线程调用，已跳过连通性探测")
+            onLog("在主线程调用镜像排序，跳过连通性探测")
+            return rankOffline(mirrors, history)
+        }
         onLog("探测镜像连通性…")
-        val pinged = MirrorSpeedTester.pingAll(mirrors)
-        val latencyOf = pinged.filter { it.ok }.associate { it.mirror.id to it.latencyMs }
-        val alive = pinged.filter { it.ok }.map { it.mirror }
+        val pinged = MirrorSpeedTester.pingAll(mirrors, cancel = cancel)
+        // OCR r12：pingAll 取消时返回部分/空结果而不是抛异常——不复查会把取消
+        // 伪装成「没有镜像能 ping 通」，小文件分支还会拿半份数据排序。
+        if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
+        // 过滤一次复用：两次 filter 是两份中间集合；latencyOf 只有小文件分支用，
+        // 大文件走测速路径时不为它白建一张 map。
+        val okPings = pinged.filter { it.ok }
+        val alive = okPings.map { it.mirror }
         if (alive.isEmpty()) {
-            onLog("没有镜像能 ping 通，按清单顺序盲试")
-            return mirrors
+            // 全都不通时也要用历史成绩排序（OCR low #827）：这种情况恰恰是「探测不可信、
+            // 只能靠历史成功记录」的场景，而主线程路径的 rankOffline 就是这么做的。
+            onLog("没有镜像能 ping 通，按历史成绩排序后盲试")
+            return rankOffline(mirrors, history)
         }
         onLog("${alive.size}/${mirrors.size} 个镜像可连通")
 
         if (bytes in 1 until SPEEDTEST_MIN_BYTES) {
+            val latencyOf = okPings.associate { it.mirror.id to it.latencyMs }
             // 小文件的核心改动：以前这里直接 `return alive`，也就是只按 ping 延迟排。
             // 但 ping 只测 TCP 握手，一个「握手 80ms、传数据 3KB/s」的镜像会排在
             // 前面，几 KB 的清单被它拖上几分钟。现在把历史成绩折算成分数参与排序：
@@ -141,20 +187,27 @@ object GhMirrors {
             val hasHistory = scored.any { (history[it.first.id]?.samples ?: 0) > 0 }
             onLog(
                 if (hasHistory) {
-                    "目标 ${bytes / 1024}KB，小于 1MB，按「历史校验通过率+平均速度」排序" +
+                    // OCR low #247：probeUrl 探测常传 bytes=1，整数除法会打成「0KB」。
+                        // 小于 1KB 时按字节显示；指标名按实际算法（历史综合评分）写。
+                        "目标 ${if (bytes < 1024) "${bytes}B" else "${bytes / 1024}KB"}，小于 1MB，" +
+                            "按「历史校验通过率+失败惩罚+平均速度」的综合评分排序" +
                         "（首选 ${scored.first().first.id}）"
                 } else {
-                    "目标 ${bytes / 1024}KB，小于 1MB，暂无可用的历史成绩，按 ping 延迟排序"
+                    "目标 ${if (bytes < 1024) "${bytes}B" else "${bytes / 1024}KB"}，小于 1MB，暂无可用的历史成绩，按 ping 延迟排序"
                 },
             )
             return scored.map { it.first }
         }
 
         onLog("测速挑选镜像…")
+        if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
         val usable =
             MirrorSpeedTester
-                .testAll(alive, probeUrl)
+                .testAll(alive, probeUrl, cancel = cancel)
                 .filter { it.ok && it.sustainedBps > 0 }
+        // OCR r12：testAll 取消同样静默返回截断结果，事后复查保证契约一致，
+        // 不再基于半份测速数据打「选定 X」的误导日志。
+        if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("镜像排序已取消")
         if (usable.isEmpty()) {
             onLog("测速无结果，按 ping 延迟顺序尝试")
             return alive
@@ -170,7 +223,8 @@ object GhMirrors {
         val best = ranked.first().first
         onLog("选定 ${best.mirror.id}（${"%.1f MB/s".format(best.sustainedBps / 1024.0 / 1024.0)}）")
         // 测出速度的排前面，剩下的活源接在后面：前者优先，但一个都不丢。
-        return ranked.map { it.first.mirror } +
-            alive.filter { m -> usable.none { it.mirror.id == m.id } }
+        // OCR low #246：差集用 id 集合一次完成，不再对每个存活镜像扫一遍 usable。
+        val scoredIds = usable.map { it.mirror.id }.toHashSet()
+        return ranked.map { it.first.mirror } + alive.filter { it.id !in scoredIds }
     }
 }

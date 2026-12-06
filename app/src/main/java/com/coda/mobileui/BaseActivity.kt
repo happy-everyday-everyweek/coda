@@ -14,23 +14,43 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
     override fun attachBaseContext(newBase: Context) {
         val store = SettingsStore.get(newBase)
         val config = Configuration(newBase.resources.configuration)
+        // 应用档位是相对倍率，乘在系统字号之上：绝对赋值会把无障碍大字号
+        // 还原成应用预设，依赖大字号阅读的用户进应用后字反而变小。
         config.fontScale =
-            SettingsStore.FONT_SCALES[
-                store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
-            ]
+            newBase.resources.configuration.fontScale *
+                SettingsStore.FONT_SCALES[
+                    store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
+                ]
         super.attachBaseContext(newBase.createConfigurationContext(config))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val store = SettingsStore.get(this)
-        AppCompatDelegate.setDefaultNightMode(store.nightMode)
-        if (!store.autoColor) {
+        // OCR low #638：夜间模式已由 CodaApp.onCreate 统一设置（用户切换时由设置页
+        // 显式调用）。此处重复设置会在 Activity 创建期触发不必要的重建/闪屏，删掉。
+        // 自动取色只在系统真的支持动态取色时生效；Android 8–11 与没有 Material You
+        // 取色的设备保持静态色板，此时必须回落到用户已选的主色，否则选了也不生效。
+        val dynamicColor =
+            store.autoColor &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                DynamicColors.isDynamicColorAvailable()
+        if (!dynamicColor) {
             setTheme(SettingsStore.ACCENT_THEMES[store.accentIndex.coerceIn(SettingsStore.ACCENT_THEMES.indices)])
         }
         super.onCreate(savedInstanceState)
-        if (store.autoColor) {
-            // 系统支持动态取色时跟随壁纸；不支持的设备会静默回退到静态色板。
+        if (dynamicColor) {
             DynamicColors.applyToActivityIfAvailable(this)
+            // OCR low #54：动态取色只替换主题属性，xml 里的 windowBackground 仍是
+            // 静态色板，转场/启动会露出不同源的底色。运行时把窗口底色同步成
+            // 解析后的 colorSurface，兼顾不透明（不闪黑边）与同源。
+            runCatching {
+                val surface =
+                    com.google.android.material.color.MaterialColors.getColor(
+                        window.decorView,
+                        com.google.android.material.R.attr.colorSurface,
+                    )
+                window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(surface))
+            }
         }
         // 图标颜色跟随主色，每次进入页面同步一次，保证与设置一致。
         AppIconManager.apply(this, store.iconSlot)

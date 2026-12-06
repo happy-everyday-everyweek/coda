@@ -78,6 +78,23 @@ object DoubaoAsr {
      * 每次调用都用全新的内存会话，不读也不写任何 Cookie 文件，不借用浏览器资料。
      * 首页返回的 Cookie 与 ttwid 不转发给语音连接（与参考实现一致）。
      */
+    /**
+     * 网关查询串：键排序后逐个 URL 编码。
+     * start() 与 transcribePcm() 原先各写一份，改一处忘另一处就会签名不一致（#263）。
+     */
+    private fun gatewayQuery(context: JSONObject): String =
+        buildString {
+            val names = mutableListOf<String>()
+            val it = context.keys()
+            while (it.hasNext()) names += it.next()
+            names.sorted().forEachIndexed { index, key ->
+                if (index > 0) append('&')
+                append(java.net.URLEncoder.encode(key, "UTF-8"))
+                append('=')
+                append(java.net.URLEncoder.encode(context.optString(key), "UTF-8"))
+            }
+        }
+
     fun bootstrapGuest(timeoutSec: Long = 15): JSONObject {
         val req =
             Request
@@ -96,7 +113,7 @@ object DoubaoAsr {
                 }
             } catch (e: AsrError) {
                 throw e
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 throw AsrError("访问豆包首页失败（${e.javaClass.simpleName}: ${e.message}）")
             }
         if (html.isBlank()) throw AsrError("豆包首页返回空内容")
@@ -110,7 +127,7 @@ object DoubaoAsr {
                 // 不能用 JSONObject 直接吃整段。
                 val start = marker.range.last + 1
                 JSONObject(html.substring(start).trim())
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 throw AsrError("无法解析游客初始化数据（${e.message}）")
             }
         val layout =
@@ -119,13 +136,13 @@ object DoubaoAsr {
                     .getJSONObject("loaderData")
                     .getJSONObject("chat_layout")
                     .getJSONObject("chat_layout")
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 throw AsrError("无法解析游客初始化数据，网页结构可能已改变")
             }
         val webId =
             try {
                 layout.getJSONObject("launchCore").get("web_id").toString()
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 throw AsrError("首页未返回游客设备标识")
             }
         if (webId.isBlank() || !webId.all { it.isDigit() } || webId.toLongOrNull()?.let { it > 0 } != true) {
@@ -174,18 +191,7 @@ object DoubaoAsr {
         val started = System.currentTimeMillis()
         val context = bootstrapGuest()
 
-        val query =
-            buildString {
-                val it = context.keys()
-                val names = mutableListOf<String>()
-                while (it.hasNext()) names += it.next()
-                names.sorted().forEachIndexed { index, key ->
-                    if (index > 0) append('&')
-                    append(java.net.URLEncoder.encode(key, "UTF-8"))
-                    append('=')
-                    append(java.net.URLEncoder.encode(context.optString(key), "UTF-8"))
-                }
-            }
+        val query = gatewayQuery(context)
         val req =
             Request
                 .Builder()
@@ -195,8 +201,9 @@ object DoubaoAsr {
                 .build()
 
         val incoming = LinkedBlockingQueue<Any>()
-        val closed = CountDownLatch(1)
-        val holder = arrayOfNulls<WebSocket>(1)
+        val opened = CountDownLatch(1)
+        // onOpen 之前就失败时，等待方必须立刻知道原因；否则只能干等到超时，报成「连接超时」。
+        val openError = arrayOfNulls<AsrError>(1)
         var taskId = ""
         val finals = mutableListOf<String>()
         var sessionStarted = false
@@ -208,7 +215,7 @@ object DoubaoAsr {
                     webSocket: WebSocket,
                     response: Response,
                 ) {
-                    holder[0] = webSocket
+                    opened.countDown()
                 }
 
                 override fun onMessage(
@@ -230,8 +237,9 @@ object DoubaoAsr {
                     t: Throwable,
                     response: Response?,
                 ) {
-                    incoming.put(AsrError("语音连接失败（${t.javaClass.simpleName}: ${t.message}）"))
-                    closed.countDown()
+                    openError[0] = AsrError("语音连接失败（${t.javaClass.simpleName}: ${t.message}）")
+                    incoming.put(openError[0] as AsrError)
+                    opened.countDown()
                 }
 
                 override fun onClosed(
@@ -239,30 +247,22 @@ object DoubaoAsr {
                     code: Int,
                     reason: String,
                 ) {
-                    incoming.put(AsrError("语音连接在会话结束前关闭（$code $reason）"))
-                    closed.countDown()
+                    openError[0] = AsrError("语音连接在会话结束前关闭（$code $reason）")
+                    incoming.put(openError[0] as AsrError)
+                    opened.countDown()
                 }
             }
 
         val ws = http.newWebSocket(req, listener)
-        val opened = CountDownLatch(1)
-        // 等 onOpen：拿不到就把后续 send 全部当失败，避免静默卡住。
-        val waitOpen =
-            Thread {
-                try {
-                    // 简单轮询，最长等 timeoutSec。
-                    val deadline = System.currentTimeMillis() + timeoutSec * 1000
-                    while (holder[0] == null && System.currentTimeMillis() < deadline) {
-                        Thread.sleep(20)
-                    }
-                    if (holder[0] != null) opened.countDown()
-                } catch (_: InterruptedException) {
-                }
-            }
-        waitOpen.start()
+        // 先把返回的 socket 存下来：连接还没 open 时失败或超时，也要能 cancel 掉，
+        // 否则底层连接会一直挂着，线程和句柄都收不回来。
         if (!opened.await(timeoutSec, TimeUnit.SECONDS)) {
             runCatching { ws.cancel() }
             throw AsrError("语音连接超时")
+        }
+        openError[0]?.let {
+            runCatching { ws.cancel() }
+            throw it
         }
 
         fun send(
@@ -309,7 +309,7 @@ object DoubaoAsr {
                             }
                         }
                     }
-                } catch (e: Throwable) {
+                } catch (e: Exception) {
                     throw AsrError("语音识别响应格式无效（${e.message}）")
                 }
             }
@@ -422,7 +422,7 @@ object DoubaoAsr {
     ): Any =
         try {
             VoiceGenieProtocol.decodeResponse(bytes, isText)
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             AsrError("解析语音响应失败（${e.message}）")
         }
 
@@ -448,7 +448,20 @@ object DoubaoAsr {
         private val onText: (text: String, isFinal: Boolean) -> Unit,
         private val timeoutSec: Long = 20,
     ) {
+        // OCR #819：finish()（AsrClient 的超时协程）与 cancel()（awaitClose）
+        // 在不同线程进来，ws/closed 必须可见且关闭动作互斥，否则双重 close/竞态漏连接。
+        @Volatile
         private var ws: WebSocket? = null
+
+        /** onOpen 之前的失败原因；等待方据此立即失败，而不是干等到超时。 */
+        @Volatile
+        private var openError: AsrError? = null
+
+        /** 连接是否已被主动关闭，避免重复 close 与重复发取消帧。 */
+        @Volatile
+        private var closed = false
+
+        private val closeLock = Any()
         private var taskId = ""
         private val incoming = LinkedBlockingQueue<Any>()
         private val finals = mutableListOf<String>()
@@ -462,18 +475,7 @@ object DoubaoAsr {
         fun start() {
             startedAt = System.currentTimeMillis()
             val context = bootstrapGuest()
-            val query =
-                buildString {
-                    val it = context.keys()
-                    val names = mutableListOf<String>()
-                    while (it.hasNext()) names += it.next()
-                    names.sorted().forEachIndexed { index, key ->
-                        if (index > 0) append('&')
-                        append(java.net.URLEncoder.encode(key, "UTF-8"))
-                        append('=')
-                        append(java.net.URLEncoder.encode(context.optString(key), "UTF-8"))
-                    }
-                }
+            val query = gatewayQuery(context)
             val req =
                 Request
                     .Builder()
@@ -511,7 +513,9 @@ object DoubaoAsr {
                         t: Throwable,
                         response: Response?,
                     ) {
-                        incoming.put(AsrError("语音连接失败（${t.javaClass.simpleName}: ${t.message}）"))
+                        openError = AsrError("语音连接失败（${t.javaClass.simpleName}: ${t.message}）")
+                        incoming.put(openError as AsrError)
+                        opened.countDown()
                     }
 
                     override fun onClosed(
@@ -519,43 +523,57 @@ object DoubaoAsr {
                         code: Int,
                         reason: String,
                     ) {
-                        incoming.put(AsrError("语音连接已关闭（$code $reason）"))
+                        openError = AsrError("语音连接已关闭（$code $reason）")
+                        incoming.put(openError as AsrError)
+                        opened.countDown()
                     }
                 }
-            http.newWebSocket(req, listener)
-            if (!opened.await(timeoutSec, TimeUnit.SECONDS)) {
-                runCatching { ws?.cancel() }
-                throw AsrError("语音连接超时")
+            val socket = http.newWebSocket(req, listener)
+            // 先存引用再等 open：连不上时也能 cancel，否则底层连接会一直挂着。
+            ws = socket
+            try {
+                if (!opened.await(timeoutSec, TimeUnit.SECONDS)) {
+                    closeSocket("connect-timeout")
+                    throw AsrError("语音连接超时")
+                }
+                openError?.let {
+                    closeSocket("connect-failed")
+                    throw it
+                }
+                send("StartTask")
+                // 与一次性模式一致：必须等到 TaskStarted，不能只取队列下一条。
+                val resp = waitForReturning("TaskStarted")
+                taskId = resp.optString("task_id")
+                if (taskId.isEmpty()) throw AsrError("创建语音任务后未收到 task_id")
+                send(
+                    "StartSession",
+                    payload =
+                        JSONObject()
+                            .apply {
+                                put("business", 1)
+                                put("request_type", 3)
+                                put(
+                                    "asr",
+                                    JSONObject().apply {
+                                        put(
+                                            "audio_info",
+                                            JSONObject().apply {
+                                                put("channel", 1)
+                                                put("format", "pcm")
+                                                put("sample_rate", 16000)
+                                            },
+                                        )
+                                    },
+                                )
+                            }.toString(),
+                )
+                waitFor("SessionStarted")
+                sessionStarted = true
+            } catch (t: Throwable) {
+                // 启动到一半失败：连接不能留着，否则每次失败都漏一条 WS 和它的读线程。
+                closeSocket("start-failed")
+                throw t
             }
-            send("StartTask")
-            // 与一次性模式一致：必须等到 TaskStarted，不能只取队列下一条。
-            val resp = waitForReturning("TaskStarted")
-            taskId = resp.optString("task_id")
-            if (taskId.isEmpty()) throw AsrError("创建语音任务后未收到 task_id")
-            send(
-                "StartSession",
-                payload =
-                    JSONObject()
-                        .apply {
-                            put("business", 1)
-                            put("request_type", 3)
-                            put(
-                                "asr",
-                                JSONObject().apply {
-                                    put(
-                                        "audio_info",
-                                        JSONObject().apply {
-                                            put("channel", 1)
-                                            put("format", "pcm")
-                                            put("sample_rate", 16000)
-                                        },
-                                    )
-                                },
-                            )
-                        }.toString(),
-            )
-            waitFor("SessionStarted")
-            sessionStarted = true
         }
 
         /**
@@ -579,44 +597,81 @@ object DoubaoAsr {
         }
 
         /** 收尾：发完尾巴、EndASR、等最终结果。返回拼好的全文。 */
-        fun finish(): String {
-            if (pending.isNotEmpty()) {
-                send("TaskRequest", audio = pending, sequence = seq)
-                seq += 1
-                pending = ByteArray(0)
+        fun finish(): String =
+            try {
+                if (pending.isNotEmpty()) {
+                    // 协议只吃 16-bit 采样：奇数长度尾帧（含 1 字节）会让服务端按错位采样解析。
+                    // 与 transcribePcm 一致，补齐到偶数再发（#262）。
+                    val tail = if (pending.size % 2 == 0) pending else pending.copyOf(pending.size + 1)
+                    if (tail.size != pending.size) {
+                        AppLog.w(TAG, "实时尾帧字节数为奇数（${pending.size}），已补零对齐到 ${tail.size}")
+                    }
+                    send("TaskRequest", audio = tail, sequence = seq)
+                    seq += 1
+                    pending = ByteArray(0)
+                }
+                send("EndASR")
+                waitFor("ASREnded")
+                send("FinishSession")
+                waitFor("SessionFinished")
+                sessionFinished = true
+                val text = finals.joinToString("")
+                if (text.isEmpty()) throw AsrError("会话已结束，但没有最终识别结果")
+                AppLog.i(TAG, "实时转写完成：${text.length} 字，耗时 ${System.currentTimeMillis() - startedAt}ms")
+                text
+            } finally {
+                // 成功也要关：不关的话每条会话都留一条连接和 OkHttp 的读线程。
+                closeSocket("finish")
             }
-            send("EndASR")
-            waitFor("ASREnded")
-            send("FinishSession")
-            waitFor("SessionFinished")
-            sessionFinished = true
-            val text = finals.joinToString("")
-            if (text.isEmpty()) throw AsrError("会话已结束，但没有最终识别结果")
-            AppLog.i(TAG, "实时转写完成：${text.length} 字，耗时 ${System.currentTimeMillis() - startedAt}ms")
-            return text
-        }
 
         /** 中途放弃。 */
         fun cancel() {
-            if (sessionStarted && !sessionFinished) {
-                runCatching {
-                    ws?.send(
-                        VoiceGenieProtocol
-                            .encodeRequest(
-                                event = "CancelSession",
-                                appKey = APP_KEY,
-                                taskId = taskId,
-                            ).toByteString(),
-                    )
+            try {
+                if (sessionStarted && !sessionFinished) {
+                    runCatching {
+                        ws?.send(
+                            VoiceGenieProtocol
+                                .encodeRequest(
+                                    event = "CancelSession",
+                                    appKey = APP_KEY,
+                                    taskId = taskId,
+                                ).toByteString(),
+                        )
+                    }
                 }
+            } finally {
+                closeSocket("cancel")
             }
-            runCatching { ws?.close(1000, "cancel") }
+        }
+
+        /**
+         * 关闭连接；重复调用安全（closeLock 互斥 + closed 可见）。
+         *
+         * OCR #819：graceful close 只是排队一个 close 帧，对从未 open 的 socket
+         * 不会强行拆掉进行中的 connect——connect-timeout/connect-failed/start-failed/
+         * cancel 这些失败路径必须 cancel() 立即回收连接与读线程（与 transcribePcm
+         * 同一做法）；只有 finish 的正常收尾保留优雅关闭。
+         */
+        private fun closeSocket(reason: String) {
+            val socket =
+                synchronized(closeLock) {
+                    if (closed) return
+                    closed = true
+                    val s = ws
+                    ws = null
+                    s
+                }
+            runCatching {
+                if (reason == "finish") socket?.close(1000, reason) else socket?.cancel()
+            }
         }
 
         private fun drain() {
             while (true) {
                 val raw = incoming.poll() ?: return
-                runCatching { process(raw) }
+                // 处理失败要抛给调用方。以前用 runCatching 吞掉，服务端报错时
+                // 会话只会一直空转到超时，失败原因完全看不到。
+                process(raw)
             }
         }
 

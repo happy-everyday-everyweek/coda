@@ -9,11 +9,11 @@ import com.coda.mobileui.core.BuiltinMarketplaces
 import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
-import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PhoneAccessibilityService
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
+import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
@@ -226,13 +226,188 @@ object SettingsData {
             ),
         )
 
+    // ------------------------------------------------------------ 读快照（#615）
+
+    /**
+     * 页面数据的读缓存。
+     *
+     * 之前 providers / providersOfKind / agentAssetsPage / automations / hooks
+     * 都在 currentPage() 里同步读磁盘（JSON、资产目录、tasks-index.sqlite、钩子文件），
+     * 存储慢时直接卡渲染甚至 ANR。现在构建器只读快照，IO 由 [prewarm] 在后台做。
+     */
+    private val snapshots = SettingsSnapshotCache()
+
+    private fun now(): Long = android.os.SystemClock.elapsedRealtime()
+
+    /** 快照未就位时的占位页：不阻塞、不抛异常，给一个可见的加载态。 */
+    private fun loadingPage(
+        title: String,
+        key: String,
+    ): SettingsPage =
+        SettingsPage(
+            title,
+            listOf(
+                SettingRow.Header("正在读取"),
+                SettingRow.Value("正在读取数据…", "首次进入需要读一次本地配置"),
+                SettingRow.Value("重新读取", "如果长时间停在这里可以点这里", "settings_reload:$key"),
+            ),
+        )
+
+    // 只读快照缓存，不再收用不到的 ctx/dbFile/home 参数（OCR low #829）：
+    // 那些参数会让调用方以为传什么路径就读什么路径，而实际键是固定的。
+    private fun cachedProviders(): List<ProviderStore.Provider>? = snapshots.get("providers", now())
+
+    private fun cachedAssets(kind: AgentAssets.Kind): List<AgentAssets.Item>? = snapshots.get("assets:${kind.name}", now())
+
+    private fun cachedAutomations(): List<CodaExtras.AutomationItem>? = snapshots.get("automations", now())
+
+    private fun cachedHooks(workspacePath: String): HooksCore.Snapshot? = snapshots.get("hooks:$workspacePath", now())
+
+    /** 系统提示词状态表（#743）：14 份文件的读盘与摘要只在后台算一次。 */
+    private fun cachedPromptStatus(): Map<String, String>? = snapshots.get("sysprompts", now())
+
+    /**
+     * 后台预热某个键的数据，完成后回调（调用方负责切回主线程重绘）。
+     *
+     * 读取异常一律收进日志并落一份空结果，避免页面永远停在加载态。
+     */
+    fun prewarm(
+        ctx: Context,
+        key: String,
+        workspacePath: String? = null,
+        onDone: () -> Unit,
+    ) {
+        val app = ctx.applicationContext
+        com.coda.mobileui.core.Bg.run {
+            runCatching {
+                // 成功读到就清掉上次的失败记录，错误行不再挂着。
+                SnapshotFallback.clearReason(key)
+                when {
+                    key == "providers" -> {
+                        val list = ProviderStore.load(app)
+                        // load 自己吞掉 JSON 损坏（返回部分列表），不会抛到这里，
+                        // reasonFor 永远不置位、页面保护永不激活（OCR r6 high）。
+                        // 显式查损坏状态并记录原因，让 providers/providersOfKind
+                        // 的错误行与添加/编辑拦截真正生效。
+                        if (ProviderStore.anyCorrupt()) {
+                            SnapshotFallback.recordReason("providers", "配置文件损坏，已保留原件与 .corrupt 备份")
+                        }
+                        snapshots.put("providers", list, now())
+                    }
+
+                    key.startsWith("assets:") -> {
+                        val kind = runCatching { AgentAssets.Kind.valueOf(key.removePrefix("assets:")) }.getOrNull()
+                        if (kind != null) snapshots.put(key, AgentAssets.list(app, kind), now())
+                    }
+
+                    key == "automations" -> {
+                        val db = File(File(app.filesDir, "zcode-data/.zcode/v2"), "tasks-index.sqlite")
+                        snapshots.put("automations", CodaExtras.readAutomations(db), now())
+                    }
+
+                    // 提示词状态（#743）：读 14 份文件 + SHA-256，必须留在后台。
+                    key == "sysprompts" -> {
+                        snapshots.put("sysprompts", SystemPrompts.statuses(app), now())
+                    }
+
+                    key == "hooks" || key.startsWith("hooks:") -> {
+                        // workspacePath() 是非空返回值，Elvis 之后 wp 一定非空（OCR low #829）：
+                        // 原来的 if (wp != null) 恒真，编译器也会报冗余判断。
+                        val wp = workspacePath ?: ZController.get(app).workspacePath()
+                        snapshots.put("hooks:$wp", HooksCore.discover(wp, File(app.filesDir, "home")), now())
+                    }
+                }
+            }.onFailure {
+                com.coda.mobileui.core.AppLog
+                    .w("Settings", "预热 $key 失败：${it.message}")
+                // 必须落一份空结果（#751）：只打日志的话 hasSnapshot 永远为 false，
+                // ensureSnapshot → prewarm → onDone → renderPage → ensureSnapshot
+                // 会变成没有退避的后台 IO/渲染死循环，页面却一直停在「正在读取」。
+                // hooks 的键含工作区路径：参数为 null 时成功路径会现场解析，
+                // 失败路径也必须同样解析（OCR medium），否则 emptyFor 拿 null
+                // 构造不出键，死循环照旧。解析本身也可能抛，用 runCatching 兜住；
+                // 仍拿不到路径时 hasSnapshot 对 null 路径本就短路，不会循环。
+                val wpForFallback =
+                    if (key == "hooks" || key.startsWith("hooks:")) {
+                        workspacePath ?: runCatching { ZController.get(app).workspacePath() }.getOrNull()
+                    } else {
+                        workspacePath
+                    }
+                SnapshotFallback.emptyFor(key, wpForFallback, it.message ?: "读取失败")?.let { (k, v) ->
+                    snapshots.put(k, v, now())
+                }
+            }
+            onDone()
+        }
+    }
+
+    /** 当前页面需要哪个快照键；null 表示这一页不读磁盘。 */
+    fun snapshotKeyFor(pageKey: String): String? =
+        when (pageKey) {
+            SettingsDetailActivity.PAGE_PROVIDERS, SettingsDetailActivity.PAGE_PROVIDERS_OF_KIND -> "providers"
+            SettingsDetailActivity.PAGE_SUBAGENTS -> "assets:${AgentAssets.Kind.SUBAGENT.name}"
+            SettingsDetailActivity.PAGE_SKILLS -> "assets:${AgentAssets.Kind.SKILL.name}"
+            SettingsDetailActivity.PAGE_COMMANDS -> "assets:${AgentAssets.Kind.COMMAND.name}"
+            SettingsDetailActivity.PAGE_AUTOMATIONS -> "automations"
+            SettingsDetailActivity.PAGE_HOOKS -> "hooks"
+            SettingsDetailActivity.PAGE_SYSTEM_PROMPT -> "sysprompts"
+            else -> null
+        }
+
+    /** 快照是否已就位；未就位时调用方应先 prewarm。 */
+    fun hasSnapshot(
+        ctx: Context,
+        key: String,
+        workspacePath: String? = null,
+    ): Boolean =
+        when {
+            key == "providers" -> {
+                cachedProviders() != null
+            }
+
+            key.startsWith("assets:") -> {
+                val kind = runCatching { AgentAssets.Kind.valueOf(key.removePrefix("assets:")) }.getOrNull()
+                kind != null && cachedAssets(kind) != null
+            }
+
+            key == "automations" -> {
+                cachedAutomations() != null
+            }
+
+            key == "hooks" -> {
+                workspacePath != null && cachedHooks(workspacePath) != null
+            }
+
+            key == "sysprompts" -> {
+                cachedPromptStatus() != null
+            }
+
+            else -> {
+                true
+            }
+        }
+
+    /** 写操作后作废相关快照，下次渲染重新读。 */
+    fun invalidateSnapshots(prefix: String) {
+        snapshots.invalidatePrefix(prefix)
+    }
+
     /** 模型设置页：读取真实的供应商配置（provider_config.json），支持增删改。 */
     fun providers(ctx: Context): SettingsPage {
-        val all = ProviderStore.load(ctx)
+        val all = cachedProviders() ?: return loadingPage("模型设置", "providers")
+        // 读失败落的空快照与「真的没配置」不可区分（OCR medium）：
+        // 先渲染错误行，避免用户以为配置丢了、在坏文件上重建。
+        // 失败原因作为**头部行**而不是整页替换：早退会把添加/编辑入口全丢掉，
+        // 持续性失败时用户被锁死在模型设置外（OCR medium）。
+        val providerError = SnapshotFallback.reasonFor("providers")
         val llm = all.filter { it.kind == ProviderStore.ProviderKind.LLM }
         val asr = all.filter { it.kind == ProviderStore.ProviderKind.ASR }
         val rows = mutableListOf<SettingRow>()
-
+        providerError?.let {
+            rows += SettingRow.Header("读取失败")
+            rows += SettingRow.Value("配置文件读取失败", it)
+            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:providers")
+        }
         // 第一层只放两类模型的入口。以后再加模型类型（图像、向量、重排…）
         // 就在这一层加一行，点进去是同一个「某类模型的供应商列表」页。
         rows +=
@@ -267,8 +442,16 @@ object SettingsData {
         ctx: Context,
         kind: ProviderStore.ProviderKind,
     ): SettingsPage {
-        val list = ProviderStore.load(ctx).filter { it.kind == kind }
+        val list = (cachedProviders() ?: return loadingPage("供应商", "providers")).filter { it.kind == kind }
         val rows = mutableListOf<SettingRow>()
+        // 损坏保护下不给「添加/编辑」入口（OCR r5 high）：添加/编辑表会现场
+        // load 出空列表再 save，把读不出但存在的配置原子替换成空。
+        SnapshotFallback.reasonFor("providers")?.let {
+            rows += SettingRow.Header("读取失败")
+            rows += SettingRow.Value("配置文件读取失败", it)
+            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:providers")
+            return SettingsPage("供应商", rows)
+        }
         val addKey = if (kind == ProviderStore.ProviderKind.ASR) "providers_add_asr" else "providers_add"
         rows +=
             SettingRow.Value(
@@ -291,7 +474,13 @@ object SettingsData {
                             // 内置实现不需要端点与密钥，标明「免配置」，
                             // 点进去是测试页而不是编辑表单。
                             ProviderStore.isBuiltin(p) -> {
-                                "内置 · 免密钥 · ${if (AsrTester.realtimeSupported(p)) "支持实时" else "仅一次性"}"
+                                // OCR low #617：实时能力只对 ASR 有意义（realtimeSupported
+                                // 实际只是「是否内置」）。内置 LLM 不能标成「支持实时/仅一次性」。
+                                if (p.kind == ProviderStore.ProviderKind.ASR) {
+                                    "内置 · 免密钥 · ${if (AsrTester.realtimeSupported(p)) "支持实时" else "仅一次性"}"
+                                } else {
+                                    "内置 · 免密钥"
+                                }
                             }
 
                             p.isOAuthManaged -> {
@@ -309,6 +498,14 @@ object SettingsData {
                             else -> "providers_edit:${p.id}"
                         },
                     )
+                if (p.isOAuthManaged) {
+                    rows +=
+                        SettingRow.Value(
+                            "输入能力",
+                            inputCapabilitySummary(p),
+                            "providers_caps:${p.id}",
+                        )
+                }
             }
         }
         // OAuth 的入口不在这里：它属于「添加供应商」那一步（半屏第一屏选类型），
@@ -318,6 +515,16 @@ object SettingsData {
 
     /** OAuth 供应商显示的平台归属（腾讯 / GitHub 等）。 */
     private fun ProviderStore.Provider.vendorOrChannel(): String = OAuthProviders.all.firstOrNull { it.id == id }?.vendor ?: "OAuth"
+
+    /** 输入能力的一句话摘要，放在 OAuth 供应商的二级行里。 */
+    private fun inputCapabilitySummary(p: ProviderStore.Provider): String {
+        val parts = mutableListOf<String>()
+        if (p.supportsImage) parts += "图片"
+        if (p.supportsVideo) parts += "视频"
+        if (p.supportsAudio) parts += "音频"
+        if (p.supportsPdf) parts += "PDF"
+        return if (parts.isEmpty()) "仅文本" else parts.joinToString("、")
+    }
 
     /** 子智能体页：用户级 agents 目录的真实文件。 */
     fun subagents(ctx: Context): SettingsPage = agentAssetsPage(ctx, AgentAssets.Kind.SUBAGENT, "子智能体")
@@ -334,11 +541,21 @@ object SettingsData {
         kind: AgentAssets.Kind,
         title: String,
     ): SettingsPage {
-        val items = AgentAssets.list(ctx, kind)
+        val items = cachedAssets(kind) ?: return loadingPage(title, "assets:${kind.name}")
         val rows = mutableListOf<SettingRow>()
+        // 读失败的空快照要先说明，且**不再渲染「暂无/新建」**（OCR medium）：
+        // 目录读不出来时引导新建，可能覆盖存在但读不出的定义。
+        SnapshotFallback.reasonFor("assets:${kind.name}")?.let {
+            rows += SettingRow.Header("读取失败")
+            rows += SettingRow.Value("目录读取失败", it)
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:assets:${kind.name}")
+            return SettingsPage(title, rows)
+        }
         rows += SettingRow.Header("已保存")
         if (items.isEmpty()) {
-            rows += SettingRow.Value("暂无$title", "点此新建", "assets_new:${kind.name}")
+            // OCR low #619：空状态行与下方「新建」行曾共用同一 key，页面出现两个等价入口。
+            // 空状态用独立的只读 key，不参与点击分发。
+            rows += SettingRow.Value("暂无$title", "用下方入口新建", "assets_empty:${kind.name}")
         } else {
             items.forEach { item ->
                 rows +=
@@ -357,7 +574,6 @@ object SettingsData {
 
     /** 使用统计页：数据来自运行时 usage/stats（界面层异步加载后传入）。 */
     fun usage(
-        ctx: Context,
         range: String,
         data: JSONObject?,
     ): SettingsPage {
@@ -531,7 +747,6 @@ object SettingsData {
 
     /** 插件页：数据来自运行时 plugins/overview（界面层异步加载后传入）。 */
     fun plugins(
-        ctx: Context,
         data: JSONObject?,
     ): SettingsPage {
         val rows = mutableListOf<SettingRow>()
@@ -595,7 +810,6 @@ object SettingsData {
 
     /** 插件市场全页：市场源列表、可用插件安装与索引刷新。 */
     fun pluginMarket(
-        ctx: Context,
         data: JSONObject?,
     ): SettingsPage {
         val rows = mutableListOf<SettingRow>()
@@ -633,7 +847,10 @@ object SettingsData {
                         p.version?.let { append(" · v").append(it) }
                         if (p.installed) append(" · 已安装")
                     }
-                rows += SettingRow.Value(p.name, detail, "market_install:${p.name}|${p.marketplace}")
+                // 插件名来自外部市场索引（不可信），可能含分隔符 |：URL 编码后再拼 key。
+                val enc = java.net.URLEncoder.encode(p.name, "UTF-8")
+                val encMarket = java.net.URLEncoder.encode(p.marketplace, "UTF-8")
+                rows += SettingRow.Value(p.name, detail, "market_install:$enc|$encMarket")
             }
         }
         if (ov.restorable.isNotEmpty()) {
@@ -648,7 +865,6 @@ object SettingsData {
 
     /** MCP 服务器页：数据来自运行时 mcp/list（界面层异步加载后传入）。 */
     fun mcp(
-        ctx: Context,
         data: JSONObject?,
     ): SettingsPage {
         val rows = mutableListOf<SettingRow>()
@@ -679,8 +895,13 @@ object SettingsData {
     /** 定时任务页：读取运行时数据库的 automations 表；点击条目进入管理（启停/删除）。 */
     fun automations(ctx: Context): SettingsPage {
         val dbFile = File(File(ctx.filesDir, "zcode-data/.zcode/v2"), "tasks-index.sqlite")
-        val items = CodaExtras.readAutomations(dbFile)
+        val items = cachedAutomations() ?: return loadingPage("定时任务", "automations")
         val rows = mutableListOf<SettingRow>()
+        SnapshotFallback.reasonFor("automations")?.let {
+            rows += SettingRow.Header("读取失败")
+            rows += SettingRow.Value("任务数据库读取失败", it)
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:automations")
+        }
         rows += SettingRow.Header("已创建任务")
         if (items.isEmpty()) {
             rows += SettingRow.Value("暂无定时任务", "在对话中让 Agent 创建，例如：每天早上 9 点总结待办")
@@ -726,11 +947,21 @@ object SettingsData {
             rows += SettingRow.Value("无法确定工作区路径", "核心尚未启动")
             return SettingsPage("钩子", rows)
         }
-        val snap = HooksCore.discover(wp, home)
+        val snap = cachedHooks(wp) ?: return loadingPage("钩子", "hooks")
         val trusted = HooksCore.readTrustedDigests(wp, home)
+        // discover 已经把读取/解析失败收进 errors，但页面此前从不显示：
+        // 「读取失败」与「确实没配钩子」在界面上长得一样（#237）。
+        if (snap.errors.isNotEmpty()) {
+            rows += SettingRow.Header("读取异常")
+            snap.errors.forEach { rows += SettingRow.Value("配置读取失败", it) }
+        }
         rows += SettingRow.Header("工作区钩子")
         if (snap.entries.isEmpty()) {
-            rows += SettingRow.Value("未配置", "点击下方「添加钩子」在工作区配置中新建")
+            rows +=
+                SettingRow.Value(
+                    if (snap.errors.isEmpty()) "未配置" else "未读到可用钩子（见上方读取异常）",
+                    "点击下方「添加钩子」在工作区配置中新建",
+                )
         } else {
             snap.entries.forEach { e ->
                 val trust =
@@ -1002,7 +1233,8 @@ object SettingsData {
         if (running) {
             val addr = WebUiHost.localAddresses().firstOrNull()
             rows.add(SettingRow.Value("状态", WebUiHost.status()))
-            rows.add(SettingRow.Value("访问地址", "http://${addr ?: "本机IP"}:${WebUiHost.port()}"))
+            // 地址必须带本次运行的凭据：服务对全部局域网设备开放，裸地址会被 401 拒绝。
+            rows.add(SettingRow.Value("访问地址", WebUiHost.accessUrl(addr ?: "本机IP")))
             rows.add(SettingRow.Value("停止服务", "断开局域网访问", "webui_stop"))
         } else {
             rows.add(SettingRow.Value("状态", WebUiHost.status()))
@@ -1012,7 +1244,9 @@ object SettingsData {
         }
         rows.add(SettingRow.Header("说明"))
         rows.add(SettingRow.Value("数据来源", "会话与消息来自本机 App，仅限局域网内访问"))
-        rows.add(SettingRow.Value("安全边界", "无鉴权：请勿在公共 Wi-Fi 等不受信网络开启"))
+        // WebUI 现在每次运行生成访问令牌并拒未鉴权请求（OCR low #829）：
+        // 原来写「无鉴权」与实现相反，用户没法判断链接能不能转发。
+        rows.add(SettingRow.Value("安全边界", "访问需携带本次运行的令牌；停止服务后令牌失效。链接等同于访问凭证，请勿公开分享"))
         return SettingsPage("Web UI", rows)
     }
 
@@ -1030,7 +1264,11 @@ object SettingsData {
         val skins =
             com.coda.mobileui.core.PetSkins
                 .all(ctx)
-        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.first()
+        // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
+        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
+        if (current == null) {
+            return SettingsPage("宠物形象", listOf(SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", "")))
+        }
         val rows = mutableListOf<SettingRow>()
         // 顶部留一块给趴着的宠物本体，由设置页自己往里画。
         // key 必须是**页面 key**（这里就是 "pet"），PetStageView 拿它判断
@@ -1071,7 +1309,11 @@ object SettingsData {
         val skins =
             com.coda.mobileui.core.PetSkins
                 .all(ctx)
-        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.first()
+        // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
+        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
+        if (current == null) {
+            return SettingsPage("宠物形象", listOf(SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", "")))
+        }
         val rows = mutableListOf<SettingRow>()
         rows.add(SettingRow.Header("形象"))
         rows.add(SettingRow.Value("当前形象", current.title, "pet_skin"))
@@ -1117,10 +1359,8 @@ object SettingsData {
             ),
         )
 
-    val pages: Map<String, SettingsPage> =
-        mapOf(
-            "logs" to logsPage(),
-        )
+    /** 静态页面表；日志页每次打开都要重新统计，不缓存在这里，直接调 [logsPage]。 */
+
 
     /**
      * 系统提示词页。
@@ -1130,9 +1370,19 @@ object SettingsData {
      */
     fun systemPrompt(ctx: Context): SettingsPage {
         val rows = mutableListOf<SettingRow>()
+        SnapshotFallback.reasonFor("sysprompts")?.let {
+            rows += SettingRow.Header("读取失败")
+            rows += SettingRow.Value("模板状态读取失败", it)
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:sysprompts")
+        }
         rows += SettingRow.Header("模板文件")
+        // 状态来自后台快照（#743）：这里在主线程渲染，绝不能逐份读文件算摘要。
+        val status = cachedPromptStatus()
         SystemPrompts.all.forEach { item ->
-            rows += SettingRow.Value(item.title, SystemPrompts.summary(ctx, item), "sysprompt_edit:${item.file}")
+            // OCR low #402：Item.summary 之前从未被读取。把模板用途接进副标题，
+            // 状态仍跟在后面，信息不丢。
+            val state = status?.get(item.file) ?: "读取中…"
+            rows += SettingRow.Value(item.title, "${item.summary} · $state", "sysprompt_edit:${item.file}")
         }
         rows += SettingRow.Header("说明")
         rows += SettingRow.Value("目录", SystemPrompts.dir(ctx).absolutePath)
@@ -1141,18 +1391,28 @@ object SettingsData {
     }
 
     /** 读取 Coda Bot 配置；设置页与聊天页共用同一份本地存储。 */
-    private fun codaBotProfile(ctx: Context) = com.coda.mobileui.personal.CodaBotStore.profile(ctx)
+    private fun codaBotProfile(ctx: Context) =
+        com.coda.mobileui.personal.CodaBotStore
+            .profile(ctx)
 
     private fun codaBotSkinTitle(
         ctx: Context,
         skinId: String,
     ): String =
-        com.coda.mobileui.core.PetSkins.all(ctx).firstOrNull { it.id == skinId }?.title ?: "自定义图片"
+        com.coda.mobileui.core.PetSkins
+            .all(ctx)
+            .firstOrNull { it.id == skinId }
+            ?.title ?: "自定义图片"
 
     private fun codaBotBrief(
         value: String,
         fallback: String,
-    ): String = value.trim().replace('\n', ' ').take(24).ifEmpty { fallback }
+    ): String =
+        value
+            .trim()
+            .replace('\n', ' ')
+            .take(24)
+            .ifEmpty { fallback }
 
     private fun codaBotModelBrief(model: String): String = if (model.isBlank()) "未选择" else model
 
@@ -1163,18 +1423,21 @@ object SettingsData {
         rows += SettingRow.Header("名称")
         rows += SettingRow.Value("显示名称", profile.name, "coda_bot_name")
         rows += SettingRow.Header("动画形象")
-        for (skin in com.coda.mobileui.core.PetSkins.all(ctx)) {
-            rows += SettingRow.Radio(
-                skin.title,
-                profile.avatarUri.isEmpty() && profile.avatarSkinId == skin.id,
-                "coda_bot_skin=${skin.id}",
-            )
+        for (skin in com.coda.mobileui.core.PetSkins
+            .all(ctx)) {
+            rows +=
+                SettingRow.Radio(
+                    skin.title,
+                    profile.avatarUri.isEmpty() && profile.avatarSkinId == skin.id,
+                    "coda_bot_skin=${skin.id}",
+                )
         }
-        rows += SettingRow.Value(
-            "本地图片",
-            if (profile.avatarUri.isBlank()) "从相册选择" else "已设置，点击更换",
-            "coda_bot_avatar_pick",
-        )
+        rows +=
+            SettingRow.Value(
+                "本地图片",
+                if (profile.avatarUri.isBlank()) "从相册选择" else "已设置，点击更换",
+                "coda_bot_avatar_pick",
+            )
         if (profile.avatarUri.isNotBlank()) {
             rows += SettingRow.Value("恢复动画形象", "移除本地图片", "coda_bot_avatar_clear")
         }
@@ -1213,7 +1476,10 @@ object SettingsData {
     /** Coda Bot → 了解你。 */
     fun codaBotMemory(ctx: Context): SettingsPage {
         val profile = codaBotProfile(ctx)
-        val count = com.coda.mobileui.personal.CodaBotStore.messages(ctx).size
+        val count =
+            com.coda.mobileui.personal.CodaBotStore
+                .messages(ctx)
+                .size
         return SettingsPage(
             "了解你",
             listOf(
@@ -1254,12 +1520,22 @@ object SettingsData {
     /** Coda Bot → 聊天与数据。 */
     fun codaBotChat(ctx: Context): SettingsPage {
         val profile = codaBotProfile(ctx)
+        val forwardsEvents =
+            com.coda.mobileui.personal.CodaBotStore
+                .forwardsCodingEvents(ctx)
         return SettingsPage(
             "聊天与数据",
             listOf(
                 SettingRow.Header("聊天气泡"),
                 SettingRow.Radio("标准", profile.bubbleStyle == 0, "coda_bot_bubble=0"),
                 SettingRow.Radio("紧凑", profile.bubbleStyle == 1, "coda_bot_bubble=1"),
+                SettingRow.Header("事件"),
+                SettingRow.Toggle(
+                    "转发 Coding Agent 事件",
+                    "会话完成或请求审批时告诉 Bot；关掉后不主动开口",
+                    forwardsEvents,
+                    "coda_bot_forward_events",
+                ),
                 SettingRow.Header("数据"),
                 SettingRow.Value("导出聊天记录", "分享给其它应用", "coda_bot_export"),
                 SettingRow.Value("清除聊天记录", "不影响 Coding Agent", "coda_bot_clear"),
@@ -1275,11 +1551,16 @@ object SettingsData {
     fun backup(ctx: Context): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("备份")
-        rows += SettingRow.Value("导出全部数据", "设置、供应商与提示词", "backup_export")
-        rows += SettingRow.Value("导入数据", "从备份恢复", "backup_import")
+        rows += SettingRow.Value("导出数据", "按分类勾选，默认全选", "backup_export")
+        rows += SettingRow.Value("导入数据", "从 Coda 备份恢复", "backup_import")
+        rows += SettingRow.Header("从其他应用导入")
+        rows += SettingRow.Value("DeepSeek 聊天记录", "官网导出的 deepseek_data-*.zip", "chat_import_deepseek")
+        rows += SettingRow.Value("支持的来源与能力", "各来源能带过来什么、缺什么", "chat_import_sources")
         rows += SettingRow.Header("当前数据")
         rows += SettingRow.Value("可备份内容", DataBackup.describe(ctx))
-        rows += SettingRow.Value("不包含", "会话记录、日志与应用本身")
+        // 同页新增了「DeepSeek 聊天记录」导入行，笼统写「不包含会话记录」会自相矛盾：
+        // 限定成 Coda 自身备份的范围（OCR low #829）。
+        rows += SettingRow.Value("不包含", "本备份不含：Coda 会话记录、日志与应用本身")
         return SettingsPage("数据备份", rows)
     }
 
@@ -1289,7 +1570,7 @@ object SettingsData {
      * 只读展示当前日志的统计与最近内容；真正的查看/复制/导出入口是页面里的操作行，
      * 由 SettingsDetailActivity 处理（它拿着 Activity 上下文才能做剪贴板与文件写入）。
      */
-    private fun logsPage(): SettingsPage {
+    fun logsPage(): SettingsPage {
         val dir =
             com.coda.mobileui.core.AppLog
                 .dir()
@@ -1297,9 +1578,10 @@ object SettingsData {
             com.coda.mobileui.core.AppLog
                 .currentFile()
         val size = file?.let { if (it.isFile) it.length() else 0L } ?: 0L
+        // 只数行数，不把整份日志读成 List：4MB 的日志会有上万行对象。
         val lines =
             file?.takeIf { it.isFile }?.let {
-                runCatching { it.readLines().size }.getOrDefault(0)
+                runCatching { it.useLines { seq -> seq.count() } }.getOrDefault(0)
             } ?: 0
         return SettingsPage(
             "日志",

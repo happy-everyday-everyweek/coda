@@ -1,5 +1,6 @@
 package com.coda.mobileui.ext
 
+import com.coda.mobileui.core.AppLog
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
@@ -59,6 +60,7 @@ class ExtensionEngine private constructor(
     private val entries = LinkedHashMap<String, Entry>()
     private val listeners = mutableListOf<Listener>()
     private var loaded = false
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     val packageRoot: File get() = File(ctx.filesDir, "extensions")
     val builtinRoot: File get() = File(ctx.filesDir, "extensions-builtin")
@@ -69,7 +71,29 @@ class ExtensionEngine private constructor(
     /** 注册一个分类；分类是开放集合，注册即可用。 */
     @Synchronized
     fun registerCategory(category: ExtensionCategory) {
+        val isNew = !categories.containsKey(category.id)
         categories[category.id] = category
+        // 分类晚于扫描注册时，扫描阶段拿它判断不了契约的包会停在「分类未开放」；
+        // 这里补一次装载，否则它们在本进程里永远不可用。
+        if (isNew && loaded && loadDeferred(category.id)) notifyChanged()
+    }
+
+    /** 补装载某个分类下尚未装载的包；有状态变化返回 true（OCR #819）。 */
+    private fun loadDeferred(categoryId: String): Boolean {
+        var changed = false
+        for (entry in entries.values) {
+            if (entry.manifest.category != categoryId) continue
+            if (!entry.enabled || entry.provider != null) continue
+            try {
+                loadEntry(entry)
+            } catch (e: Throwable) {
+                entry.error = e.message ?: e.toString()
+                AppLog.e("ExtensionEngine", "补装载扩展失败：${entry.manifest.id}", e)
+            }
+            // 装载成功或错误变化都要让 UI 刷新：否则「分类未开放」永远停在界面上。
+            changed = true
+        }
+        return changed
     }
 
     @Synchronized
@@ -90,19 +114,38 @@ class ExtensionEngine private constructor(
 
     // ---------------------------------------------------------------- 发现与装载
 
+    /** 是否已经完成过一次扫描。 */
+    @Synchronized
+    fun isLoaded(): Boolean = loaded
+
     /** 首次访问时装载；重复调用无副作用。 */
     @Synchronized
     fun ensureLoaded() {
         if (loaded) return
-        loaded = true
-        scan()
+        try {
+            scan()
+            // 扫描成功后才置位：中途抛异常时保持未加载，下一次调用还能重试。
+            loaded = true
+        } catch (e: Throwable) {
+            AppLog.e("ExtensionEngine", "扫描扩展失败", e)
+            for (entry in entries.values) unloadEntry(entry)
+            entries.clear()
+            loaded = false
+        }
     }
 
     /** 重新扫描磁盘并按当前状态装载。 */
     @Synchronized
     fun reload(): List<Record> {
-        loaded = true
-        scan()
+        try {
+            scan()
+            loaded = true
+        } catch (e: Throwable) {
+            AppLog.e("ExtensionEngine", "重载扩展失败", e)
+            for (entry in entries.values) unloadEntry(entry)
+            entries.clear()
+            loaded = false
+        }
         return records()
     }
 
@@ -118,7 +161,10 @@ class ExtensionEngine private constructor(
         root: File,
         builtin: Boolean,
     ) {
-        val dirs = root.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name } ?: return
+        // 跳过点前缀目录（OCR #819）：进程被杀留下的 .id.partial-* 含同 id
+        // 清单且排序在前，会抢注半截包并跳过真正安装的包。
+        val dirs =
+            root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.sortedBy { it.name } ?: return
         for (dir in dirs) {
             val manifestFile = File(dir, "manifest.json")
             if (!manifestFile.isFile) continue
@@ -131,9 +177,9 @@ class ExtensionEngine private constructor(
             val manifest = ExtensionManifest.parse(text) ?: continue
             // 内置包优先；同 id 的用户包不覆盖内置包。
             if (entries.containsKey(manifest.id)) continue
-            // 分类没开放就不装载，避免把不属于任何契约的包当成可用能力。
-            if (!categories.containsKey(manifest.category)) continue
-
+            // 分类是否开放不在扫描阶段过滤：那时分类可能还没注册，直接跳过会让这个包
+            // 既不进 entries、也没有错误记录，之后注册分类也无从补救。
+            // 契约检查放在 loadEntry（它会记「分类未开放」），由 registerCategory 补装载。
             val enabled =
                 prefs.getBoolean(
                     KEY_ENABLED + manifest.id,
@@ -147,14 +193,26 @@ class ExtensionEngine private constructor(
                     builtin = builtin,
                     enabled = enabled,
                 )
-            if (enabled) loadEntry(entry)
+            if (enabled) {
+                try {
+                    loadEntry(entry)
+                } catch (e: Throwable) {
+                    // 单个包失败只记录在该条目上，不能中断其余包的扫描。
+                    entry.error = e.message ?: e.toString()
+                    entry.provider?.release()
+                    entry.provider = null
+                    AppLog.e("ExtensionEngine", "装载扩展失败：${manifest.id}", e)
+                }
+            }
             entries[manifest.id] = entry
         }
     }
 
     private fun loadEntry(entry: Entry) {
-        entry.error = null
+        // 旧 provider 必须先释放：重复启用时直接置 null 会泄漏它持有的句柄与线程。
+        entry.provider?.release()
         entry.provider = null
+        entry.error = null
         val category = categories[entry.manifest.category]
         if (category == null) {
             entry.error = "分类未开放：${entry.manifest.category}"
@@ -167,19 +225,31 @@ class ExtensionEngine private constructor(
         }
         entry.runtimeDir.mkdirs()
         val provider =
-            category.load(
-                ExtensionLoadContext(entry.packageDir, entry.runtimeDir, entry.manifest),
-            )
+            try {
+                category.load(ExtensionLoadContext(entry.packageDir, entry.runtimeDir, entry.manifest))
+            } catch (e: Throwable) {
+                entry.error = "装载异常：${e.message}"
+                return
+            }
         if (provider == null) {
             entry.error = "不符合分类契约"
             return
         }
         if (!releaseBinaries(entry)) {
+            provider.release()
             entry.error = "二进制释放失败"
             return
         }
-        if (!provider.prepare()) {
-            entry.error = "拓展装载失败"
+        // prepare 现在带回具体原因，直接展示给用户，不再笼统报「装载失败」（#476）。
+        val prepared =
+            try {
+                provider.prepare()
+            } catch (e: Exception) {
+                PrepareResult.Failed("${e.javaClass.simpleName}: ${e.message}")
+            }
+        if (!prepared.isOk) {
+            provider.release()
+            entry.error = prepared.reasonOrNull ?: "拓展装载失败"
             return
         }
         entry.provider = provider
@@ -303,17 +373,26 @@ class ExtensionEngine private constructor(
             val version = ExtensionManifest.parse(manifestText)?.version ?: continue
             val dest = File(builtinRoot, id)
             val stamp = File(dest, ".version")
-            if (stamp.isFile && stamp.readText().trim() == version) continue
+            val stamped = runCatching { stamp.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
+            if (stamped == version) continue
             deleteRecursive(dest)
-            copyAssetDir(assetPath, dest)
-            stamp.writeText(version)
+            // 拷贝成功才写版本戳：任一文件失败都保留“未释放”状态，下次启动重试。
+            val copied = copyAssetDir(assetPath, dest)
+            if (copied) {
+                runCatching { stamp.writeText(version) }
+                    .onFailure { AppLog.e("ExtensionEngine", "写入内置扩展版本戳失败：$id", it) }
+            } else {
+                AppLog.w("ExtensionEngine", "释放内置扩展不完整：$id")
+                deleteRecursive(dest)
+            }
         }
     }
 
+    /** 递归释放 assets 目录；任一文件失败返回 false。 */
     private fun copyAssetDir(
         assetPath: String,
         dest: File,
-    ) {
+    ): Boolean {
         val children =
             try {
                 ctx.assets.list(assetPath)
@@ -321,17 +400,28 @@ class ExtensionEngine private constructor(
                 null
             }
         if (children.isNullOrEmpty()) {
+            // list 对文件与空目录都返回空数组（OCR #819）：open 失败按空目录
+            // 建目录返回成功，否则含空目录的内置包永远装不上、每次启动重拷。
+            val opened = runCatching { ctx.assets.open(assetPath) }.getOrNull()
+            if (opened == null) {
+                return dest.isDirectory || dest.mkdirs()
+            }
             dest.parentFile?.mkdirs()
-            try {
-                ctx.assets.open(assetPath).use { input ->
+            return try {
+                opened.use { input ->
                     FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
                 }
+                true
             } catch (_: Throwable) {
+                false
             }
-            return
         }
-        dest.mkdirs()
-        for (child in children) copyAssetDir("$assetPath/$child", File(dest, child))
+        if (!dest.isDirectory && !dest.mkdirs()) return false
+        var ok = true
+        for (child in children) {
+            if (!copyAssetDir("$assetPath/$child", File(dest, child))) ok = false
+        }
+        return ok
     }
 
     // ---------------------------------------------------------------- 状态
@@ -371,9 +461,21 @@ class ExtensionEngine private constructor(
     ): Boolean {
         ensureLoaded()
         val entry = entries[id] ?: return false
+        // 幂等但允许重试（OCR #819）：enabled 却没装载成功（provider==null）
+        // 的条目必须能经 setEnabled(true) 重装载，否则瞬时失败永远无法恢复。
+        if (entry.enabled == enabled && (!enabled || entry.provider != null)) return true
         prefs.edit().putBoolean(KEY_ENABLED + id, enabled).apply()
         entry.enabled = enabled
-        if (enabled) loadEntry(entry) else unloadEntry(entry)
+        // 与 scan/loadDeferred 同一套兜底（OCR #819）：release 抛异常不能让
+        // 持久化与内存状态分叉、跳过 notifyChanged。
+        try {
+            if (enabled) loadEntry(entry) else unloadEntry(entry)
+        } catch (e: Throwable) {
+            entry.error = e.message ?: e.toString()
+            runCatching { entry.provider?.release() }
+            entry.provider = null
+            AppLog.e("ExtensionEngine", "启停扩展失败：$id", e)
+        }
         notifyChanged()
         return true
     }
@@ -393,10 +495,30 @@ class ExtensionEngine private constructor(
         val manifest = ExtensionManifest.parse(text) ?: return null
         if (!categories.containsKey(manifest.category)) return null
         val dest = File(packageRoot, manifest.id)
+        val sourcePath = runCatching { sourceDir.canonicalPath }.getOrElse { sourceDir.absolutePath }
+        val destPath = runCatching { dest.canonicalPath }.getOrElse { dest.absolutePath }
+        // 从已安装目录重装时，先删 dest 会把源目录本身删掉。
+        if (sourcePath == destPath || sourcePath.startsWith(destPath + File.separator)) return null
+        // 反向包含也要拒（OCR #819）：source 是 packageRoot 的祖先时 staging
+        // 落在 source 里，copyDir 会递归拷自己直到磁盘/栈耗尽。
+        if (destPath.startsWith(sourcePath + File.separator)) return null
+        packageRoot.mkdirs()
+        // 先拷到临时目录，成功后再替换：失败不会留下半截包，也不会破坏旧版本。
+        val staging = File(packageRoot, ".${manifest.id}.partial-${System.nanoTime()}")
         try {
-            if (dest.exists()) deleteRecursive(dest)
-            copyDir(sourceDir, dest)
-        } catch (_: Throwable) {
+            deleteRecursive(staging)
+            copyDir(sourceDir, staging)
+            if (dest.exists() && !deleteRecursive(dest)) {
+                deleteRecursive(staging)
+                return null
+            }
+            if (!staging.renameTo(dest)) {
+                deleteRecursive(staging)
+                return null
+            }
+        } catch (e: Throwable) {
+            AppLog.e("ExtensionEngine", "安装扩展失败：${manifest.id}", e)
+            deleteRecursive(staging)
             return null
         }
         scan()
@@ -409,9 +531,29 @@ class ExtensionEngine private constructor(
     fun uninstall(id: String): Boolean {
         ensureLoaded()
         val entry = entries[id] ?: return false
-        if (entry.builtin) return false
+        // 同 id 用户包被内置包遮蔽时，卸载对象应是用户包：清掉它并重扫，否则永远删不掉。
+        val userDir = File(packageRoot, id)
+        if (entry.builtin) {
+            if (!userDir.isDirectory) return false
+            if (!deleteRecursive(userDir)) return false
+            // 不清 enabled 偏好（OCR #819）：同 id 的内置包共享这个键，
+            // 清掉会把用户明确停用过的内置包静默重新启用。
+            scan()
+            // 运行目录按 manifest id 键控，用户包与内置包共享（#761）：
+            // 用户包的二进制此前覆盖了内置包的，删掉用户包目录后幸存内置
+            // 条目的 shellPath/PATH 仍指向旧内容。重扫后从内置包目录重新
+            // 释放一遍，内置终端才不会静默损坏。
+            entries[id]?.takeIf { it.builtin && it.enabled }?.let { survivor ->
+                if (!releaseBinaries(survivor)) {
+                    AppLog.w("ExtensionEngine", "卸载遮蔽包后重释放内置二进制失败：$id")
+                }
+            }
+            notifyChanged()
+            return true
+        }
         unloadEntry(entry)
-        deleteRecursive(entry.packageDir)
+        // 包目录删不掉就保留条目与状态：否则下次扫描会把磁盘残包当新扩展重新启用。
+        if (!deleteRecursive(entry.packageDir)) return false
         deleteRecursive(entry.runtimeDir)
         entries.remove(id)
         prefs.edit().remove(KEY_ENABLED + id).apply()
@@ -446,10 +588,14 @@ class ExtensionEngine private constructor(
     // ---------------------------------------------------------------- 工具
 
     private fun notifyChanged() {
-        for (listener in listeners.toList()) {
-            try {
-                listener.onExtensionsChanged()
-            } catch (_: Throwable) {
+        // 调用方都持有引擎监视器：回调改投主线程，避免在锁内执行宿主的重活或重入引擎。
+        val snapshot = synchronized(this) { listeners.toList() }
+        main.post {
+            for (listener in snapshot) {
+                try {
+                    listener.onExtensionsChanged()
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -458,20 +604,27 @@ class ExtensionEngine private constructor(
         source: File,
         dest: File,
     ) {
+        // 每一步失败都必须抛（OCR #819）：静默跳过会让「拷贝成功」的假象
+        // 删掉旧版本再把半截 staging 换上线。
         if (source.isDirectory) {
-            dest.mkdirs()
-            source.listFiles()?.forEach { copyDir(it, File(dest, it.name)) }
+            if (!dest.isDirectory && !dest.mkdirs()) throw java.io.IOException("建目录失败：$dest")
+            val children = source.listFiles() ?: throw java.io.IOException("列目录失败：$source")
+            for (child in children) copyDir(child, File(dest, child.name))
             return
         }
-        dest.parentFile?.mkdirs()
+        dest.parentFile?.let { if (!it.isDirectory && !it.mkdirs()) throw java.io.IOException("建父目录失败：$it") }
         source.inputStream().use { input ->
             FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
         }
     }
 
-    private fun deleteRecursive(file: File) {
-        if (file.isDirectory) file.listFiles()?.forEach { deleteRecursive(it) }
-        file.delete()
+    private fun deleteRecursive(file: File): Boolean {
+        var ok = true
+        if (file.isDirectory) {
+            file.listFiles()?.forEach { if (!deleteRecursive(it)) ok = false }
+        }
+        if (file.exists() && !file.delete()) ok = false
+        return ok && !file.exists()
     }
 
     /** 判断清单里是否存在某个点路径的键（形如 `terminal.shell`）且取值非空。 */

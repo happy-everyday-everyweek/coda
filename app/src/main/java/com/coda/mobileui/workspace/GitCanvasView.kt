@@ -36,11 +36,35 @@ import kotlin.math.min
 internal class GitCanvasView(
     context: Context,
 ) : View(context) {
+    private companion object {
+        /**
+         * focusOn 等布局的重试次数上限，以及惯性滑行时长（#53）。
+         *
+         * 都是编译期常量（OCR low #831）：原来写成实例 `val`，每个视图各存一份，
+         * 命名又是常量风格，读代码时容易误以为它们是共享的。
+         *
+         * 惯性时长比普通过渡长：fling 要顺着速度滑一段再停，压到 Motion.EMPHASIZED
+         * 的 340ms 会显得突然停住，所以不入三档，单独具名。
+         */
+        const val FOCUS_MAX_RETRIES = 30
+        const val INERTIA_MS = 520L
+    }
+
     /** 提交列表，顺序是 git log 给的拓扑序（新的在前）。 */
     var commits: List<Git.Commit> = emptyList()
         set(value) {
             field = value
             rebuildLanes()
+            // 自绘画布对读屏默认是一个无名 View（#87）。
+            // 这里先给一份整体摘要，让 TalkBack 至少能报出「有多少提交、最新一条是什么」；
+            // 逐节点的虚拟视图（ExploreByTouchHelper）尚未实现。
+            contentDescription =
+                if (value.isEmpty()) {
+                    "提交图：暂无提交"
+                } else {
+                    val head = value.first()
+                    "提交图：共 ${value.size} 条提交，最新一条 ${head.hash.take(7)}，${head.subject}"
+                }
             invalidate()
         }
 
@@ -77,7 +101,7 @@ internal class GitCanvasView(
         pulseAnim?.cancel()
         pulseAnim =
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 520L
+                duration = INERTIA_MS
                 interpolator = Motion.standard
                 addUpdateListener { anim ->
                     pulseProgress = anim.animatedValue as Float
@@ -215,6 +239,21 @@ internal class GitCanvasView(
 
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
+    /**
+     * 提交时间戳 → 展示串。同一个提交的时间不会变，格式化没必要每帧重做（#529）。
+     * 上限与可见行数同量级，超出就整体清空，避免长仓库下无界增长。
+     */
+    private val timeTextCache = HashMap<Long, String>()
+
+    private fun timeTextOf(epochSeconds: Long): String {
+        // getOrPut 的默认 lambda 不得改 map（OCR #825）：HashMap 插入后的
+        // 结构修改检查会在超 512 条时抛 ConcurrentModificationException。
+        if (timeTextCache.size > 512) timeTextCache.clear()
+        return timeTextCache.getOrPut(epochSeconds) {
+            timeFormat.format(Date(epochSeconds * 1000L))
+        }
+    }
+
     private val surfaceColor: Int get() = colorOf(com.google.android.material.R.attr.colorSurface)
     private val onSurfaceColor: Int get() = colorOf(com.google.android.material.R.attr.colorOnSurface)
     private val variantColor: Int
@@ -228,7 +267,7 @@ internal class GitCanvasView(
     // ---------------------------------------------------------------- 状态
 
     private var laneOf = IntArray(0)
-    private var rowOf = HashMap<String, Int>(0)
+    private var rowOf: Map<String, Int> = emptyMap()
     private var laneCount = 1
 
     private var scale = 1f
@@ -256,40 +295,11 @@ internal class GitCanvasView(
     // ---------------------------------------------------------------- 泳道计算
 
     private fun rebuildLanes() {
-        rowOf = HashMap(commits.size)
-        for ((index, commit) in commits.withIndex()) rowOf[commit.hash] = index
-        val active = ArrayList<String?>()
-        val result = IntArray(commits.size)
-        for ((index, commit) in commits.withIndex()) {
-            var lane = -1
-            for (i in active.indices) {
-                if (active[i] == commit.hash) {
-                    lane = i
-                    break
-                }
-            }
-            if (lane < 0) {
-                lane = active.indexOfFirst { it == null }
-                if (lane < 0) {
-                    active.add(null)
-                    lane = active.size - 1
-                }
-            }
-            result[index] = lane
-            active[lane] = commit.parents.firstOrNull()
-            for (parent in commit.parents.drop(1)) {
-                if (active.none { it == parent }) {
-                    val free = active.indexOfFirst { it == null }
-                    if (free >= 0) active[free] = parent else active.add(parent)
-                }
-            }
-            for (i in active.indices) {
-                val expected = active[i] ?: continue
-                if (!rowOf.containsKey(expected)) active[i] = null
-            }
-        }
-        laneOf = result
-        laneCount = ((result.maxOrNull() ?: 0) + 1).coerceAtLeast(1)
+        // 算法在 GitLanes 里（有单测覆盖合并/重复父/浅克隆等形状），这里只取结果。
+        val layout = GitLanes.assign(commits.map { it.hash to it.parents })
+        rowOf = layout.rowOf
+        laneOf = layout.laneOf
+        laneCount = layout.laneCount
     }
 
     // ---------------------------------------------------------------- 视口
@@ -330,13 +340,25 @@ internal class GitCanvasView(
     fun focusOn(hash: String?) {
         val row = rowOf[hash] ?: return
         if (height <= 0) {
+            // 未布局时等一帧再试，但必须有终止条件：视图已 detach、永久 GONE、
+            // 或 bottomInset 吃掉全部可视区时 height 永远是 0，
+            // 无条件 post 会变成没有出口的自我重投递（#526）。
+            if (!isAttachedToWindow || visibility != View.VISIBLE || focusRetries >= FOCUS_MAX_RETRIES) {
+                focusRetries = 0
+                return
+            }
+            focusRetries++
             post { focusOn(hash) }
             return
         }
+        focusRetries = 0
         focusRow(row)
         clampOffsets()
         invalidate()
     }
+
+    /** focusOn 等待布局的重试次数上限。 */
+    private var focusRetries = 0
 
     private fun focusRow(row: Int) {
         val usableHeight = (height - bottomInset).coerceAtLeast(dp(120f))
@@ -374,7 +396,7 @@ internal class GitCanvasView(
             return
         }
         val first = (-offsetY / scale / rowHeight).toInt().coerceIn(0, commits.size - 1)
-        val last = ((height - offsetY) / scale / rowHeight).toInt().coerceIn(0, commits.size - 1)
+        val last = ((visibleBottom() - offsetY) / scale / rowHeight).toInt().coerceIn(0, commits.size - 1)
         val from = (first - 2).coerceAtLeast(0)
         val to = (last + 2).coerceAtMost(commits.size - 1)
         if (to < from) return
@@ -499,13 +521,19 @@ internal class GitCanvasView(
                 refX += refPaint.measureText(refText) + dp(6f)
             }
             smallPaint.color = withAlpha(variantColor, factor)
-            val detail = "${commit.hash.take(7)} · ${timeFormat.format(Date(commit.time * 1000L))}"
+            val detail = "${commit.hash.take(7)} · ${timeTextOf(commit.time)}"
             val remain = (available - (refX - left)).coerceAtLeast(dp(30f))
             canvas.drawText(ellipsize(detail, smallPaint, remain), refX, refY, smallPaint)
         }
     }
 
     // ---------------------------------------------------------------- 小地图
+
+    // 小地图每帧都要画：画笔常驻，避免拖动时每帧新建四个对象。
+    private val miniFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val miniBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val miniDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val miniViewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     private fun drawMinimap(canvas: Canvas) {
         if (miniAlpha <= 0.01f || commits.isEmpty()) return
@@ -515,29 +543,25 @@ internal class GitCanvasView(
         val top = dp(14f)
         miniRect.set(left, top, left + miniWidth, top + miniHeight)
 
-        val fill =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = withAlpha(miniBgColor, 0.94f * miniAlpha)
-            }
+        val fill = miniFillPaint
+        fill.color = withAlpha(miniBgColor, 0.94f * miniAlpha)
         canvas.drawRoundRect(miniRect, dp(10f), dp(10f), fill)
-        val border =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = dp(0.8f)
-                color = withAlpha(outlineColor, miniAlpha)
-            }
+        val border = miniBorderPaint
+        border.strokeWidth = dp(0.8f)
+        border.color = withAlpha(outlineColor, miniAlpha)
         canvas.drawRoundRect(miniRect, dp(10f), dp(10f), border)
 
         val sx = miniWidth / worldWidth
         val sy = miniHeight / worldHeight
-        val dot =
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.FILL
-                color = withAlpha(variantColor, 0.8f * miniAlpha)
-            }
+        val dot = miniDotPaint
+        dot.color = withAlpha(variantColor, 0.8f * miniAlpha)
         val dotRadius = min(dp(1.1f), 1.6f)
-        for (row in commits.indices) {
+        // 小地图高度只有一百多 dp，逐条画上千个点既看不出来又每帧都跑（#528）。
+        // 按「每个点至少占 1dp」抽样，行数多时跳着画，视觉密度不变。
+        val rowPx = rowHeight * sy
+        val step = if (rowPx > 0f) maxOf(1, (1f / rowPx).toInt()) else 1
+        var row = 0
+        while (row < commits.size) {
             val lane = laneOf.getOrElse(row) { 0 }
             canvas.drawCircle(
                 left + (leftPad + lane * laneWidth + laneWidth / 2f) * sx,
@@ -545,6 +569,7 @@ internal class GitCanvasView(
                 dotRadius,
                 dot,
             )
+            row += step
         }
 
         val selectedRow = selected?.let { rowOf[it] }
@@ -571,12 +596,9 @@ internal class GitCanvasView(
             (top + viewBottom * sy).coerceIn(top, top + miniHeight),
         )
         if (rowRect.width() > 1f && rowRect.height() > 1f) {
-            val view =
-                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    strokeWidth = dp(1.4f)
-                    color = withAlpha(primaryColor, miniAlpha)
-                }
+            val view = miniViewPaint
+            view.strokeWidth = dp(1.4f)
+            view.color = withAlpha(primaryColor, miniAlpha)
             canvas.drawRoundRect(rowRect, dp(3f), dp(3f), view)
         }
     }
@@ -628,6 +650,12 @@ internal class GitCanvasView(
             MotionEvent.ACTION_POINTER_DOWN -> {
                 multiTouch = true
                 pointerSpacing = spacing(event)
+                // 基准必须同步切到两指中点：lastX/lastY 还是单指位置时，
+                // 第一帧双指 MOVE 的 focusX-lastX 会是一次性大位移，画布明显跳一下（#524）。
+                if (event.pointerCount >= 2) {
+                    lastX = (event.getX(0) + event.getX(1)) / 2f
+                    lastY = (event.getY(0) + event.getY(1)) / 2f
+                }
                 velocity?.clear()
                 showMinimap()
                 return true
@@ -740,7 +768,7 @@ internal class GitCanvasView(
         val startY = offsetY
         flingAnim =
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 520L
+                duration = INERTIA_MS
                 interpolator = DecelerateInterpolator(1.8f)
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
@@ -757,6 +785,28 @@ internal class GitCanvasView(
     private fun stopFling() {
         flingAnim?.cancel()
         flingAnim = null
+    }
+
+    /**
+     * 离开页面时收干净：动画会继续 invalidate 已分离的视图，
+     * 延迟的 hideMiniRunnable 会一直持有视图到触发，VelocityTracker 也需要归还（#525）。
+     */
+    override fun onDetachedFromWindow() {
+        selectedAnim?.cancel()
+        selectedAnim = null
+        pulseAnim?.cancel()
+        pulseAnim = null
+        dimAnim?.cancel()
+        dimAnim = null
+        flingAnim?.cancel()
+        flingAnim = null
+        miniAnim?.cancel()
+        miniAnim = null
+        removeCallbacks(hideMiniRunnable)
+        velocity?.recycle()
+        velocity = null
+        focusRetries = 0
+        super.onDetachedFromWindow()
     }
 
     private fun fireHideSoon() {
@@ -782,9 +832,18 @@ internal class GitCanvasView(
         maxWidth: Float,
     ): String {
         if (paint.measureText(text) <= maxWidth) return text
-        var end = text.length
-        while (end > 1 && paint.measureText(text.substring(0, end) + "…") > maxWidth) end--
-        return text.substring(0, end) + "…"
+        // 二分找最长可容纳前缀：逐字符递减最坏要 text.length 次 measureText，
+        // 长 subject 在每帧重绘时代价很高（#529）。二分把次数降到 log2(n)。
+        val ellipsis = "…"
+        val budget = maxWidth - paint.measureText(ellipsis)
+        if (budget <= 0f) return ellipsis
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (paint.measureText(text, 0, mid) <= budget) lo = mid else hi = mid - 1
+        }
+        return text.substring(0, lo) + ellipsis
     }
 
     private fun withAlpha(

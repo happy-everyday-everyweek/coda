@@ -55,9 +55,17 @@ class TerminalPage(
     private val main = Handler(Looper.getMainLooper())
     private val lines = StringBuilder()
     private val pending = StringBuilder()
+
+    /** reader 线程先攒到这里，主线程一次取走：避免每个读块都 post 一个任务。 */
+    private val incoming = StringBuilder()
+    private val incomingLock = Any()
+    private val pumpScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val echo = StringBuilder()
     private val modifierKeys = mutableListOf<Pair<TextView, String>>()
 
+    // OCR r12：reader 线程要按会话身份决定是否追加缓冲，process 在主线程写、
+    // reader 线程读，必须 @Volatile 保证可见。
+    @Volatile
     private var process: Process? = null
     private var writer: OutputStream? = null
     private var started = false
@@ -76,7 +84,8 @@ class TerminalPage(
         object : Runnable {
             override fun run() {
                 cursorOn = !cursorOn
-                render()
+                // 闪烁只改尾行，不重建 120k 字符的正文（#565）。
+                renderTail()
                 main.postDelayed(this, BLINK_MS)
             }
         }
@@ -334,9 +343,16 @@ class TerminalPage(
         // 输入法就会跟着走，键盘看起来像被莫名收起。
         refocusInput()
         var out = bytes
+        val plain = !ctrlArmed && !altArmed
         if (ctrlArmed && out.length == 1) out = controlCode(out[0]).toString()
         if (altArmed) out = "\u001b$out"
-        writeRaw(out)
+        // 无修饰键的可打印字符要走 typeText：直接 writeRaw 时字符进了 shell 却不进本地
+        // echo，随后退格因为 echo 为空而不发 DEL，那个字符就删不掉了（#566）。
+        if (plain && out.length == 1 && out[0] >= ' ' && out[0] != '\u007f') {
+            typeText(out)
+        } else {
+            writeRaw(out)
+        }
         if (ctrlArmed || altArmed) setModifiers(false, false)
     }
 
@@ -397,7 +413,22 @@ class TerminalPage(
                     text: CharSequence?,
                     newCursorPosition: Int,
                 ): Boolean {
-                    if (!text.isNullOrEmpty()) typeText(text.toString())
+                    val body = text?.toString().orEmpty()
+                    if (body.isEmpty()) return true
+                    // 输入法提交同样要消费修饰键（OCR low #828）：单字符按当前组合键
+                    // 转换后直发，多字符只清状态，不能把整串当一次组合键输入。
+                    val hadCtrl = ctrlArmed
+                    val hadAlt = altArmed
+                    if (hadCtrl || hadAlt) {
+                        setModifiers(false, false)
+                        if (body.length == 1) {
+                            val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
+                            val out = if (hadAlt) "\u001b$mapped" else mapped.toString()
+                            writeRaw(out)
+                            return true
+                        }
+                    }
+                    typeText(body)
                     return true
                 }
 
@@ -416,6 +447,7 @@ class TerminalPage(
                     afterLength: Int,
                 ): Boolean {
                     repeat(beforeLength) { typeText(BACKSPACE) }
+                    consumeModifiers()
                     return true
                 }
 
@@ -432,10 +464,14 @@ class TerminalPage(
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                             submitLine()
+                            // 修饰键只作用一次（OCR low #828）：回车也要消费，
+                            // 否则键位一直亮着，并且会悄悄改掉下一次输入。
+                            consumeModifiers()
                         }
 
                         KeyEvent.KEYCODE_DEL -> {
                             typeText(BACKSPACE)
+                            consumeModifiers()
                         }
 
                         else -> {
@@ -443,7 +479,25 @@ class TerminalPage(
                             if (code != 0) {
                                 val char = code.toChar()
                                 val ctrl = event.isCtrlPressed || ctrlArmed
-                                typeText(if (ctrl) controlCode(char).toString() else char.toString())
+                                val alt = event.isAltPressed || altArmed
+                                val mapped = controlCode(char)
+                                // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
+                                // （OCR r10）：可打印字节进了 shell 却不进回显，
+                                // 退格 DEL 数量错位。按普通字符走 typeText。
+                                val realCtrl = ctrl && mapped != char
+                                var out = if (realCtrl) mapped.toString() else char.toString()
+                                // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
+                                if (alt) out = "\u001b$out"
+                                if (realCtrl || alt) {
+                                    // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
+                                    // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
+                                    // 转录显示原始转义符且退格 DEL 数量错位。
+                                    writeRaw(out)
+                                } else {
+                                    typeText(out)
+                                }
+                                // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
+                                consumeModifiers()
                             }
                         }
                     }
@@ -453,14 +507,26 @@ class TerminalPage(
         }
     }
 
+    /**
+     * 消费一次性的修饰键状态。
+     *
+     * 所有「键已经发出去了」的路径都要调它（OCR low #828）：可打印字符、回车、
+     * 退格、输入法提交。漏掉任何一条都会让键位常亮，并悄悄改写下一次输入。
+     */
+    private fun consumeModifiers() {
+        if (!ctrlArmed && !altArmed) return
+        setModifiers(false, false)
+    }
+
     /** 键入字符：写进会话，同时在本地回显，没有伪终端时才看得到自己打了什么。 */
     private fun typeText(text: String) {
         for (char in text) {
             when (char) {
                 '\u007f' -> {
-                    if (echo.isNotEmpty()) {
+                    // 送达确认后才缩回显（OCR r10）：写失败时 shell 没收到 DEL，
+                    // 本地先删会让回显与行缓冲错位。
+                    if (echo.isNotEmpty() && writeRaw("\u007f")) {
                         echo.deleteCharAt(echo.length - 1)
-                        writeRaw("\u007f")
                     }
                 }
 
@@ -469,8 +535,9 @@ class TerminalPage(
                 }
 
                 else -> {
-                    echo.append(char)
-                    writeRaw(char.toString())
+                    // 送达失败不进回显（OCR #821）：否则转录显示打过的字，
+                    // 实际没人收，退格还会按错误的长度发 DEL。
+                    if (writeRaw(char.toString())) echo.append(char)
                 }
             }
         }
@@ -479,9 +546,17 @@ class TerminalPage(
     }
 
     private fun submitLine() {
-        lines.append(PROMPT).append(echo).append('\n')
+        val command = echo.toString()
+        // 先确认能送达再提交转录（OCR #821）：writer 为 null 时旧实现
+        // 已把 PROMPT+echo 写进 lines 并清空 echo，幻影命令行留在转录里，
+        // 用户输入不可恢复也无法重试。
+        if (!writeRaw("\n")) {
+            // 保留 echo 原样，用户可继续编辑或重发。
+            return
+        }
+        lines.append(PROMPT).append(command).append('\n')
+        bodyDirty = true
         echo.setLength(0)
-        writeRaw("\n")
         cursorOn = true
         render()
     }
@@ -541,19 +616,60 @@ class TerminalPage(
         status.visibility = View.GONE
         appendNote("会话已启动：" + host.root.absolutePath)
         primeDirectory()
-        val reader = InputStreamReader(session.inputStream, Charsets.UTF_8)
         thread(name = "coda-terminal-reader", isDaemon = true) {
             val buffer = CharArray(2048)
             try {
+                // OCR low #567：reader 随会话结束关闭，避免每个终端会话漏一个
+                // 文件描述符（use 在 EOF/异常/主动关闭时都会释放）。
+                InputStreamReader(session.inputStream, Charsets.UTF_8).use { reader ->
                 while (true) {
                     val read = reader.read(buffer)
                     if (read <= 0) break
                     val chunk = String(buffer, 0, read)
-                    main.post { appendChunk(chunk) }
+                    // OCR r12：stop()/attach() 换会话后，旧 reader 已读到的块
+                    // 仍可能迟到——共享缓冲被它污染后，新会话的 pump（守卫通过）
+                    // 会把旧输出渲染进新终端。追加前核对会话身份，不是当前
+                    // 会话就丢弃并退出读循环。
+                    if (process !== session) break
+                    // 背压：只标记一次「待取」，主线程取走之前不再重复排队；
+                    // 否则 cat 大文件或 yes 时会把主线程消息队列堆满。
+                    synchronized(incomingLock) {
+                        if (process !== session) break
+                        incoming.append(chunk)
+                        // 缓冲限长（OCR #821）：主线程忙时 yes/大 cat 会把
+                        // StringBuilder 灌到几 MB。丢最旧内容，保最新输出。
+                        if (incoming.length > MAX_PENDING * 2) {
+                            var cut = incoming.length - MAX_PENDING * 2
+                            // 不切代理对（OCR r10）：截断点落在高代理后会让
+                            // 保留区以孤儿低代理开头，emoji/CJK 扩展渲染损坏。
+                            if (cut > 0 && cut < incoming.length && Character.isHighSurrogate(incoming[cut - 1])) cut++
+                            incoming.delete(0, cut)
+                        }
+                    }
+                    if (pumpScheduled.compareAndSet(false, true)) {
+                        val mySession = session
+                        main.post {
+                            pumpScheduled.set(false)
+                            // 守卫必须在排空之前（OCR r10 high）：旧 reader 的
+                            // 迟到 pump 若先 drain 再判会话，会把新会话刚缓冲的
+                            // 首批输出吞掉。不是自己的会话就一个字节都不动。
+                            if (process !== mySession) return@post
+                            val text = synchronized(incomingLock) {
+                                val buffered = incoming.toString()
+                                incoming.setLength(0)
+                                buffered
+                            }
+                            if (text.isNotEmpty()) appendChunk(text)
+                        }
+                    }
+                }
                 }
             } catch (_: Throwable) {
             }
             main.post {
+                // restart() 会先建立新会话；旧 reader 的 EOF 回调如果无条件清空
+                // process/writer，会把刚启动的新会话引用抹掉。只处理自己那一个。
+                if (process !== session) return@post
                 appendNote("会话已结束。")
                 status.text = "会话已结束"
                 status.visibility = View.VISIBLE
@@ -570,6 +686,12 @@ class TerminalPage(
 
     private fun stop() {
         started = false
+        // 清掉在途输出缓冲（OCR #821）：旧 reader 可能已缓冲数据且 pump
+        // 已排队，不清会把上一会话的输出渲染进新会话。
+        synchronized(incomingLock) { incoming.setLength(0) }
+        // 复位调度旗标（OCR r10 high）：旧 pump 还占着 true 时，新 reader 的
+        // compareAndSet 会失败，新会话的首批输出永远没人排泵。
+        pumpScheduled.set(false)
         // 先把引用取下来再清空：顺序反了（先置 null 再读）会让 destroy 永远走不到。
         val alive = process
         process = null
@@ -594,18 +716,27 @@ class TerminalPage(
 
     private fun clear() {
         lines.setLength(0)
+        bodyDirty = true
         pending.setLength(0)
         echo.setLength(0)
         render()
     }
 
-    private fun writeRaw(text: String) {
-        val stream = writer ?: return
-        try {
+    /** 写入会话；返回是否真正送达（OCR #821）：调用方据此决定要不要提交回显。 */
+    private fun writeRaw(text: String): Boolean {
+        val stream = writer
+        if (stream == null) {
+            // 会话没起来或已结束时，输入仍会回显但根本没人收，用户以为命令发出去了（#568）。
+            appendNote("会话尚未就绪或已结束，这次输入没有发送。")
+            return false
+        }
+        return try {
             stream.write(text.toByteArray(Charsets.UTF_8))
             stream.flush()
+            true
         } catch (_: Throwable) {
             appendNote("写入失败，会话可能已经结束。")
+            false
         }
     }
 
@@ -613,18 +744,37 @@ class TerminalPage(
 
     private fun appendChunk(chunk: String) {
         pending.append(chunk)
+        // 一直不出现换行（例如二进制输出）时 pending 会无限长，先截断再继续。
+        if (pending.length > MAX_PENDING) {
+            pending.delete(0, pending.length - MAX_PENDING)
+            // 提示只加一次（OCR low #828）：二进制输出每泵一次都会超限，逐次追加会把
+            // 转录刷满同一句话。等有正常行流过（消费到换行）再允许下一次提示。
+            if (!truncatedNoticeShown) {
+                lines.append("…（输出过多，已丢弃较早内容）\n")
+                truncatedNoticeShown = true
+                bodyDirty = true
+            }
+        }
         var index = pending.indexOf("\n")
         while (index >= 0) {
             val lineText = pending.substring(0, index)
             pending.delete(0, index + 1)
-            if (!noise(lineText)) lines.append(lineText).append('\n')
+            if (!noise(lineText)) {
+                lines.append(lineText).append('\n')
+                bodyDirty = true
+            }
+            truncatedNoticeShown = false
             index = pending.indexOf("\n")
         }
         schedule()
     }
 
+    /** 上一次「输出过多」提示之后还没有正常行流过，避免重复刷屏。 */
+    private var truncatedNoticeShown = false
+
     private fun appendNote(text: String) {
         lines.append(text).append('\n')
+        bodyDirty = true
         schedule()
     }
 
@@ -652,21 +802,56 @@ class TerminalPage(
         return scroll.scrollY + scroll.height >= child.height - dp(8f)
     }
 
+    /**
+     * 已定稿正文的缓存串。
+     *
+     * render() 原先每次都 lines.toString() 重建最多 120k 字符再 setText，
+     * 而 blink 每 530ms 就调一次 render——光标闪烁根本不改正文（#565）。
+     * 现在正文只在 lines 真的变化时重建，blink 走 renderTail 只拼尾部。
+     */
+    private var bodyCache: String = ""
+    private var bodyDirty = true
+
     private fun render() {
         if (!::transcript.isInitialized) return
+        refreshBodyCache()
+        transcript.text = bodyCache + tailText()
+        if (follow) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /**
+     * 按需重建正文缓存。
+     *
+     * blink 走 [renderTail] 时也必须调用它（OCR low #828）：appendChunk 刚定稿的行
+     * 只置脏不重建，若这 50ms 窗口里正好有一次闪烁，尾部会配上一份过期的正文，
+     * 新定稿的行在下一帧前看起来像是丢了，MAX_CHARS 的裁剪也会被跳过。
+     */
+    private fun refreshBodyCache() {
         if (lines.length > MAX_CHARS) {
             lines.delete(0, lines.length - MAX_CHARS)
             lines.insert(0, "…\n")
+            bodyDirty = true
         }
-        val tail =
-            buildString {
-                append(pending)
-                append(PROMPT).append(echo)
-                append(if (cursorOn) CURSOR else ' ')
-            }
-        transcript.text = lines.toString() + tail
-        if (follow) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        if (bodyDirty) {
+            bodyCache = lines.toString()
+            bodyDirty = false
+        }
     }
+
+    /** 只重拼提示行与光标；blink 用这条路径，不触碰正文。 */
+    private fun renderTail() {
+        if (!::transcript.isInitialized) return
+        // 正文脏时必须先重建，否则尾部配的是过期正文。
+        refreshBodyCache()
+        transcript.text = bodyCache + tailText()
+    }
+
+    private fun tailText(): String =
+        buildString {
+            append(pending)
+            append(PROMPT).append(echo)
+            append(if (cursorOn) CURSOR else ' ')
+        }
 
     private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
         android.graphics.drawable.GradientDrawable().apply {
@@ -692,6 +877,9 @@ class TerminalPage(
         const val CURSOR = "\u2588"
         const val BLINK_MS = 530L
         const val MAX_CHARS = 120_000
+
+        /** 未换行的待显示内容上限：超出就丢弃较早部分，避免无穷增长。 */
+        const val MAX_PENDING = 32_768
 
         /** 退格：终端里就是发送删除字符。 */
         const val BACKSPACE = "\u007f"

@@ -12,6 +12,23 @@ import java.util.Locale
  * 数据来源与桌面端一致：协议（mcp/list、plugins/list、usage/stats 等）+ 本地文件与 SQLite。
  */
 object CodaExtras {
+    private const val TAG = "CodaExtras"
+
+    /** automations 表用到的列，按名字取值。 */
+    private val AUTOMATION_COLUMNS =
+        listOf(
+            "automation_id",
+            "title",
+            "cron_expr",
+            "prompt",
+            "enabled",
+            "lifecycle_status",
+            "recurring",
+            "run_count",
+            "next_run_at",
+            "last_run_at",
+            "last_error",
+        )
     // ---------------------------------------------------------------- MCP
 
     data class McpServerItem(
@@ -262,14 +279,41 @@ object CodaExtras {
             else -> kind
         }
 
+    /** JSONObject.NULL 要当成「没有值」，否则界面会显示字面串 "null"（#239）。 */
+    private fun jsonValueOrNull(v: Any?): Any? = if (v == null || v == JSONObject.NULL) null else v
+
     fun anyToText(v: Any?): String =
         when (v) {
-            null -> ""
+            null, JSONObject.NULL -> ""
             is String -> v
             is Boolean -> if (v) "true" else "false"
-            is Double -> if (v.isFinite() && v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
+            is Double -> doubleText(v)
             else -> v.toString()
         }
+
+    /**
+     * Double 的展示文本（#240）。
+     *
+     * 旧写法 v == v.toLong().toDouble() 在 |v| >= 2^63 时会被 toLong() 饱和成
+     * Long.MAX_VALUE 并误判为整数，输出 9223372036854775807 这种假值；
+     * 超过 2^53 后 Long↔Double 往返还会丢精度，让不同的值印出同一串数字。
+     * 因此只在「安全整数范围」内做整数化，其余交给 BigDecimal 保留原值。
+     */
+    fun doubleText(v: Double): String {
+        if (!v.isFinite()) return v.toString()
+        // 2^53：Double 能精确表示的整数上界。
+        val safe = 9_007_199_254_740_992.0
+        if (kotlin.math.abs(v) < safe && v == kotlin.math.floor(v)) {
+            return v.toLong().toString()
+        }
+// 字符串构造器而不是 double 构造器（#766）：后者捕获精确二进制值，
+        // 0.1 会展开成 55 位小数直接写进配置编辑器。toString 是最短往返表示。
+        // 但 ≥2^53 的整数 Double.toString 走科学计数法（9.223372036854776E18），
+        // 有效位只有 16 位，会把精确值 ...775808 舍成 ...776000（#240 的假值问题）。
+        // 这一段仍用 double 构造器：整数的二进制展开就是精确值本身。
+        val ctor = if (kotlin.math.abs(v) >= safe) java.math.BigDecimal(v) else java.math.BigDecimal(v.toString())
+        return ctor.stripTrailingZeros().toPlainString()
+    }
 
     fun findPluginDetail(
         root: JSONObject?,
@@ -319,17 +363,39 @@ object CodaExtras {
             val all = mutableListOf<String>()
             while (keys.hasNext()) all += keys.next()
             all.sorted().forEach { key ->
-                val o = cfg.optJSONObject(key) ?: return@forEach
+                // userConfig 的值可能是标量简写（"apiKey": "xxx"），不能整条跳过：
+                // 声明了却不出现在详情页里，用户根本没法配（#239）。
+                val o = cfg.optJSONObject(key)
+                val scalar = if (o == null) cfg.get(key) else null
+                // OCR #819：标量简写不能一律当 string/false——数字会被写成字符串、
+                // 布尔失去开关、密钥明文展示。类型按 JSON 实际类型推导；
+                // 键名含 key/token/secret/password 的字符串按敏感处理。
+                val scalarType =
+                    when (scalar) {
+                        is Boolean -> "boolean"
+                        is Number -> "number"
+                        else -> "string"
+                    }
+                val keyLooksSecret =
+                    listOf("apikey", "api_key", "token", "secret", "password", "passwd").any {
+                        key.lowercase().replace("-", "").contains(it)
+                    }
                 options +=
                     PluginConfigOption(
                         key = key,
-                        title = o.optString("title").takeIf { it.isNotEmpty() },
-                        description = o.optString("description").takeIf { it.isNotEmpty() },
-                        type = o.optString("type", "string").ifEmpty { "string" },
-                        default = if (o.has("default")) o.get("default") else null,
-                        required = o.optBoolean("required", false),
-                        sensitive = o.optBoolean("sensitive", false),
-                        current = if (configured != null && configured.has(key)) configured.get(key) else null,
+                        title = o?.optString("title")?.takeIf { it.isNotEmpty() },
+                        description = o?.optString("description")?.takeIf { it.isNotEmpty() },
+                        type = o?.optString("type", "string")?.ifEmpty { "string" } ?: scalarType,
+                        default = if (o != null && o.has("default")) jsonValueOrNull(o.get("default")) else null,
+                        required = o?.optBoolean("required", false) ?: false,
+                        sensitive = o?.optBoolean("sensitive", false) ?: (scalar is String && keyLooksSecret),
+                        // 标量简写时，那个值本身就是当前值。
+                        current =
+                            when {
+                                configured != null && configured.has(key) -> jsonValueOrNull(configured.get(key))
+                                scalar != null -> jsonValueOrNull(scalar)
+                                else -> null
+                            },
                     )
             }
         }
@@ -361,11 +427,24 @@ object CodaExtras {
     )
 
     /** 读取工作区级与用户级 settings.json 的 hooks 段（兼容新旧两种结构）。 */
+
+    /**
+     * 一次钩子读取的结果：条目与错误一起交出（#237）。
+     *
+     * OCR #819：以前错误存全局 lastReadErrors——没有任何消费方，且两个工作区
+     * 交错读取会互相覆盖错误。改成随结果返回，调用方按次拿到自己的失败信息。
+     */
+    data class HooksReadResult(
+        val items: List<HookItem>,
+        val errors: List<String>,
+    )
+
     fun readHooks(
         workspacePath: String?,
         homeDir: File,
-    ): List<HookItem> {
+    ): HooksReadResult {
         val out = mutableListOf<HookItem>()
+        val readErrors = mutableListOf<String>()
         val files = mutableListOf<Pair<String, File>>()
         if (workspacePath != null) {
             files += "工作区" to File(workspacePath, ".zcode/settings.json")
@@ -398,10 +477,13 @@ object CodaExtras {
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (e: Exception) {
+                // 空 catch 会让「读取失败」与「确实没配钩子」长得一样（#237）。
+                AppLog.w(TAG, "读取钩子配置失败：${f.absolutePath} ${e.javaClass.simpleName}: ${e.message}")
+                readErrors += "$label：${e.message ?: e.javaClass.simpleName}"
             }
         }
-        return out
+        return HooksReadResult(out, readErrors)
     }
 
     // ---------------------------------------------------------------- 定时任务
@@ -420,7 +502,12 @@ object CodaExtras {
         val lastError: String?,
     )
 
-    /** 读 tasks-index.sqlite 的 automations 表（只读；库/表不存在时返回空列表）。 */
+    /**
+     * 读 tasks-index.sqlite 的 automations 表（只读；库/表不存在时返回空列表）。
+     *
+     * 列按名字取，不写死下标：表结构升级（增列、调序）时下标会整体错位，
+     * 字段串到别的列上，界面上看不出错，只是数据全是错的。
+     */
     fun readAutomations(dbFile: File): List<AutomationItem> {
         if (!dbFile.exists()) return emptyList()
         var db: SQLiteDatabase? = null
@@ -434,36 +521,48 @@ object CodaExtras {
             val out = mutableListOf<AutomationItem>()
             db
                 .rawQuery(
-                    "SELECT automation_id, title, cron_expr, prompt, enabled, lifecycle_status, " +
-                        "recurring, run_count, next_run_at, last_run_at, last_error " +
-                        "FROM automations ORDER BY created_at DESC",
+                    // 投影由列清单生成（OCR low #827）：手写的 SQL 与 AUTOMATION_COLUMNS
+                    // 是两份必须同步的副本，漏改一处就会让 getColumnIndex 拿到 -1。
+                    "SELECT ${AUTOMATION_COLUMNS.joinToString(", ")} FROM automations ORDER BY created_at DESC",
                     null,
                 ).use { c ->
+                    val index = AUTOMATION_COLUMNS.associateWith { c.getColumnIndex(it) }
+                    val missing = index.filterValues { it < 0 }.keys
+                    if (missing.isNotEmpty()) {
+                        AppLog.w(TAG, "automations 表缺少列：${missing.joinToString()}")
+                        return emptyList()
+                    }
+
+                    fun text(name: String): String? = c.getString(index.getValue(name))
+
+                    fun number(name: String): Long? = index.getValue(name).let { at -> if (c.isNull(at)) null else c.getLong(at) }
+
+                    fun count(name: String): Int = c.getInt(index.getValue(name))
+
                     while (c.moveToNext()) {
                         out +=
                             AutomationItem(
-                                id = c.getString(0) ?: "",
-                                title = c.getString(1) ?: "",
-                                cron = c.getString(2) ?: "",
-                                prompt = c.getString(3) ?: "",
-                                enabled = c.getInt(4) != 0,
-                                lifecycle = c.getString(5) ?: "active",
-                                recurring = c.getInt(6) != 0,
-                                runCount = c.getInt(7),
-                                nextRunAt = if (c.isNull(8)) null else c.getLong(8),
-                                lastRunAt = if (c.isNull(9)) null else c.getLong(9),
-                                lastError = if (c.isNull(10)) null else c.getString(10),
+                                id = text("automation_id") ?: "",
+                                title = text("title") ?: "",
+                                cron = text("cron_expr") ?: "",
+                                prompt = text("prompt") ?: "",
+                                enabled = count("enabled") != 0,
+                                lifecycle = text("lifecycle_status") ?: "active",
+                                recurring = count("recurring") != 0,
+                                runCount = count("run_count"),
+                                nextRunAt = number("next_run_at"),
+                                lastRunAt = number("last_run_at"),
+                                lastError = text("last_error"),
                             )
                     }
                 }
             out
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            // 库损坏、被内核占用都要能看见是哪种，不能默默给一张空列表。
+            AppLog.w(TAG, "读取定时任务失败 ${dbFile.name}：${e.message ?: e.javaClass.simpleName}")
             emptyList()
         } finally {
-            try {
-                db?.close()
-            } catch (_: Throwable) {
-            }
+            runCatching { db?.close() }
         }
     }
 

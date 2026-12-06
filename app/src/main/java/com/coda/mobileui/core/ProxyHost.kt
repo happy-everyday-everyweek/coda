@@ -50,15 +50,52 @@ object ProxyHost {
      * 管理接口密钥。
      *
      * 宿主对管理接口有硬要求：即使是回环地址也必须有密钥，留空则整个管理面返回 404。
-     * 因此这里写一个固定值，仅用于本机回环调用，不对外暴露，也不需要用户配置。
+     *
+     * 原来是两个写死的公开常量（#19）：本机任何有 INTERNET 权限的 App 都能拿它
+     * 调管理 API 读取/篡改 OAuth 账号与 token。现在改成按安装随机生成并落在私有偏好里，
+     * 由 [initKeys] 在启动路径上注入 Context 后就位。
      */
-    private const val MANAGEMENT_KEY = "coda-local-proxy"
+    @Volatile
+    private var managementKeyValue: String = ""
 
-    /** 网关给下游用的调用密钥。 */
-    private const val CLIENT_KEY = "coda-client-key"
+    /** 网关给下游用的调用密钥；同样按安装随机生成。 */
+    @Volatile
+    private var clientKeyValue: String = ""
+
+    private const val KEY_PREFS = "proxy_keys"
+    private const val KEY_MANAGEMENT = "management"
+    private const val KEY_CLIENT = "client"
+
+    /**
+     * 就位本机密钥。幂等：已生成过就复用，不会每次启动换一把
+     * （换掉会让已写进网关配置的旧密钥失效）。
+     */
+    // 必须串行（OCR low #827）：两个首次调用者（start 与 OAuthLogin）同时进来时，
+    // 都会读到空的 prefs 并各自生成一对密钥，内存里的与落盘的可能不是同一对，
+    // 重启后写进网关配置的密钥与调用方发出的对不上，整个管理面 401。
+    @Synchronized
+    fun initKeys(ctx: android.content.Context) {
+        if (managementKeyValue.isNotEmpty() && clientKeyValue.isNotEmpty()) return
+        val prefs = ctx.applicationContext.getSharedPreferences(KEY_PREFS, android.content.Context.MODE_PRIVATE)
+        var management = prefs.getString(KEY_MANAGEMENT, "").orEmpty()
+        var client = prefs.getString(KEY_CLIENT, "").orEmpty()
+        if (management.isEmpty() || client.isEmpty()) {
+            management = randomKey()
+            client = randomKey()
+            prefs.edit().putString(KEY_MANAGEMENT, management).putString(KEY_CLIENT, client).apply()
+        }
+        managementKeyValue = management
+        clientKeyValue = client
+    }
+
+    private fun randomKey(): String {
+        val bytes = ByteArray(24)
+        java.security.SecureRandom().nextBytes(bytes)
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+    }
 
     /** 管理接口密钥。 */
-    fun managementKey(): String = MANAGEMENT_KEY
+    fun managementKey(): String = managementKeyValue
 
     /**
      * 网关给下游（也就是内核）用的调用密钥。
@@ -66,7 +103,7 @@ object ProxyHost {
      * 与管理密钥分开：管理密钥能改配置、删账号，调用密钥只能发请求。内核只需要后者，
      * 把权限更大的那把交给它没有好处。
      */
-    fun clientKey(): String = CLIENT_KEY
+    fun clientKey(): String = clientKeyValue
 
     private var process: Process? = null
     private var booting = false
@@ -94,6 +131,11 @@ object ProxyHost {
 
     /** 日志标签。 */
     private const val TAG = "ProxyHost"
+    /** 插件 .so 的最小可信大小；配置写入与已安装判定共用同一门槛（#393）。 */
+    private const val PLUGIN_MIN_BYTES = 500_000L
+
+    /** 网关日志上限：与 WorkBuddyGateway 同一口径（2MB），到顶后停止追加。 */
+    private const val MAX_LOG_BYTES = 2L * 1024 * 1024
 
     /**
      * 就绪探测的首个失败原因。
@@ -316,10 +358,25 @@ object ProxyHost {
         target: File,
     ): Boolean {
         val archive = "CLIProxyAPI_${VERSION}_linux_aarch64.tar.gz"
+        // 摘要必须来自上游官方 API 直连，不走镜像：镜像同时给包和摘要就等于自证清白。
+        val expected = releaseAssetDigest(archive)
+        if (expected == null) {
+            lastError = "网关程序无法校验：上游未提供 $archive 的 SHA-256 摘要，已拒绝安装"
+            AppLog.w("ProxyHost", lastError ?: "")
+            return false
+        }
         val url = "https://github.com/router-for-me/CLIProxyAPI/releases/download/v$VERSION/$archive"
         val zip = File(dirFor(ctx), archive)
         if (!download(ctx, url, zip)) {
             lastError = "网关程序下载失败：$url"
+            return false
+        }
+        // 先校验下载包本身，再解包执行：解出来的二进制同样要过 ELF 与体积检查。
+        val actual = AssetFetcher.sha256(zip)
+        if (!ArtifactDigest.matches(expected, actual)) {
+            lastError = "网关程序摘要不符，已拒绝安装（可能是镜像被污染或传输被篡改）"
+            AppLog.w("ProxyHost", lastError ?: "")
+            runCatching { zip.delete() }
             return false
         }
         val extracted =
@@ -339,9 +396,54 @@ object ProxyHost {
             runCatching { target.delete() }
             return false
         }
-        Os.chmod(target.absolutePath, 493) // 0755
+        // chmod 抛 ErrnoException 时不能穿透 ensureRuntime（它在 start 的 try 之外）：
+        // 既不填 lastError 又会留下 64MB 的"已安装但不可用"文件（#389）。
+        val chmod = runCatching { Os.chmod(target.absolutePath, 493) }
+        if (chmod.isFailure) {
+            lastError = "网关程序无法设置可执行权限：${chmod.exceptionOrNull()?.message}"
+            runCatching { target.delete() }
+            return false
+        }
         return installGlibc(ctx)
     }
+
+    /**
+     * 从上游官方 API 取某个 Release 附件的 SHA-256。
+     *
+     * 只连 api.github.com，不经 GhMirrors：镜像能同时替换附件与元数据，
+     * 用它取摘要等于让不可信来源给自己背书。取不到就返回 null，由调用方拒绝安装。
+     */
+    private fun releaseAssetDigest(assetName: String): String? =
+        runCatching {
+            val conn =
+                (
+                    URL("https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/tags/v$VERSION")
+                        .openConnection() as HttpURLConnection
+                ).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 20_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
+            // OCR #819：非 2xx 直接 return、responseCode/readBytes 抛异常都会跳过
+            // disconnect——GitHub 限流 403 时反复重试安装会耗尽 socket/fd。
+            // try/finally 保证释放；非 2xx 把 errorStream 排干，连接才能被复用/回收。
+            try {
+                if (conn.responseCode !in 200..299) {
+                    runCatching { conn.errorStream?.use { it.readBytes() } }
+                    return null
+                }
+                val text = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                val assets = org.json.JSONObject(text).optJSONArray("assets") ?: return null
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    if (asset.optString("name") != assetName) continue
+                    return ArtifactDigest.fromReleaseAsset(asset.optString("digest"))
+                }
+                null
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }.getOrNull()
 
     /** 在 tar 流里找到指定文件名并解出；其余条目跳过。 */
     private fun extractTarEntry(
@@ -452,7 +554,13 @@ object ProxyHost {
             }
             // 长度必须与资产完全一致，差一个字节都算失败。
             if (target.length() == expected) {
-                Os.chmod(target.absolutePath, 493) // 0755
+                // 同上：chmod 失败要落 lastError 并清掉文件，否则 isInstalled() 会误报成功（#389）。
+                val chmod = runCatching { Os.chmod(target.absolutePath, 493) }
+                if (chmod.isFailure) {
+                    lastError = "网关程序无法设置可执行权限：${chmod.exceptionOrNull()?.message}"
+                    runCatching { target.delete() }
+                    continue
+                }
                 // 再确认文件头是 ELF：长度对但内容被替换/写坏时，proot 同样只会报
                 // can't execute（那条错误把"不存在"和"格式不对"混在一起，很难分辨）。
                 if (looksExecutable(target) && installGlibc(ctx)) return true
@@ -473,7 +581,12 @@ object ProxyHost {
         val dir = glibcDirFor(ctx)
         for (name in GLIBC_LIBS) {
             val target = File(dir, name)
-            val expected = runCatching { assetSize(ctx, "proxy-host/glibc/$name") }.getOrNull() ?: continue
+            val expected =
+                runCatching { assetSize(ctx, "proxy-host/glibc/$name") }.getOrNull()
+                    ?: run {
+                        AppLog.e("ProxyHost", "缺少 glibc 库资产：$name")
+                        return false
+                    }
             if (target.isFile && target.length() == expected) {
                 // 已就位也要补执行位：loader 是被 env 直接 execve 的，没执行位就是
                 // Permission denied。老版本释放时漏了 chmod，靠这里把存量文件修好。
@@ -493,7 +606,15 @@ object ProxyHost {
                 return false
             }
             // FileOutputStream 写出的文件没有执行位，必须显式放开。
-            runCatching { Os.chmod(target.absolutePath, 493) } // 0755
+            // 失败不能静默：loader 是被 env 直接 execve 的，缺执行位就是 Permission denied，
+            // 而 isInstalled() 只看文件存在与 loader.canExecute()，吞掉异常会让状态自相矛盾（#389）。
+            val chmod = runCatching { Os.chmod(target.absolutePath, 493) }
+            if (chmod.isFailure) {
+                lastError = "glibc 库无法设置可执行权限：$name（${chmod.exceptionOrNull()?.message}）"
+                AppLog.e("ProxyHost", lastError ?: "")
+                runCatching { target.delete() }
+                return false
+            }
         }
         AppLog.i("ProxyHost", "glibc 运行时就位：${dir.absolutePath}")
         return true
@@ -510,14 +631,22 @@ object ProxyHost {
             }
         }.getOrDefault(false)
 
+    /**
+     * 压缩资产的长度只能实际读一遍才量得到，结果按资产名缓存（#395）。
+     *
+     * 不缓存时，安装 64MB 二进制要先解压一遍量长度、再解压一遍写盘，每次尝试多花
+     * 一倍 I/O；面板资产每次启动也要多读 3.3MB。资产内容随 APK 固定，缓存是安全的。
+     */
+    private val assetSizeCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /** 读资产声明的长度；拿不到返回 null。 */
     private fun assetSize(
         ctx: Context,
         name: String,
     ): Long? =
-        runCatching {
+        assetSizeCache[name] ?: runCatching {
             ctx.assets.openFd(name).use { it.length }
-        }.getOrNull() ?: runCatching {
+        }.getOrNull()?.also { assetSizeCache[name] = it } ?: runCatching {
             // 压缩存储的资产没有 openFd，只能实际读一遍统计字节数（首次安装一次性开销）。
             ctx.assets.open(name).use { input ->
                 val buf = ByteArray(256 * 1024)
@@ -529,7 +658,7 @@ object ProxyHost {
                 }
                 total
             }
-        }.getOrNull()
+        }.getOrNull()?.also { assetSizeCache[name] = it }
 
     /**
      * 写配置文件。每次启动前重写，保证端口、插件目录、数据目录与实际路径一致。
@@ -555,7 +684,7 @@ object ProxyHost {
                 appendLine("management:")
                 // 管理接口即使在回环地址上也要密钥，写操作（登录、签到、删账号）全部经过它。
                 appendLine("  allow-remote: false")
-                appendLine("  secret-key: \"$MANAGEMENT_KEY\"")
+                appendLine("  secret-key: \"${managementKey()}\"")
                 // 管理面板资产随包发布并释放到 static/，禁掉启动期与运行期的面板自动更新：
                 // 否则网关会先查 GitHub API 比对哈希，直连挂起时整个启动被网络拖死
                 // （真机实测 45 秒就绪窗口被下载耗尽，健康探测永远等不到应答）。
@@ -563,27 +692,26 @@ object ProxyHost {
                 appendLine("access:")
                 // 下游（内核）用这把密钥调 /v1，权限只到发请求，不能碰管理面。
                 appendLine("  api-keys:")
-                appendLine("    - \"$CLIENT_KEY\"")
+                appendLine("    - \"${clientKey()}\"")
                 appendLine("plugins:")
                 appendLine("  enabled: true")
                 appendLine("  dir: \"$plugins\"")
-                // 只为目录里真实存在的插件写启用项，避免宿主报缺插件。
-                val present =
-                    OAuthProviders.all.filter {
-                        File(pluginsDirFor(ctx), OAuthProviders.pluginFile(it)).isFile
-                    }
+                // 只为真正装好的插件写启用项。判据必须与 installedPluginIds() 完全一致：
+                // 这里只看 isFile 而那边还要求 length>500K 时，半截文件会被写进配置却
+                // 不计入已安装集合，installed==loadedPlugins 永不成立，每次 start 都重启（#393）。
+                val present = installedPluginIds(ctx)
                 if (present.isNotEmpty()) {
                     appendLine("  configs:")
                     for (p in present) {
-                        appendLine("    ${p.pluginId}:")
+                        appendLine("    $p:")
                         appendLine("      enabled: true")
                     }
                 }
-                // 记下这一份配置实际启用了哪些插件：进程起来后就是它们在生效。
-                // start() 用它判断目录里的插件是否已经超出运行中进程的加载范围。
-                loadedPlugins = present.map { it.pluginId }.toSet()
             }
         configFor(ctx).writeText(text)
+        // 写盘成功之后才记账：拼接阶段就赋值的话，writeText 失败时 loadedPlugins
+        // 会声称磁盘上存在实际并不存在的插件，破坏重启检测（#388）。
+        loadedPlugins = presentPluginIds(ctx)
     }
 
     /**
@@ -591,11 +719,14 @@ object ProxyHost {
      *
      * 判据与 [ensurePlugin] 一致：文件存在且大小过槛，半截文件不算装好。
      */
-    private fun installedPluginIds(ctx: Context): Set<String> =
+    private fun installedPluginIds(ctx: Context): Set<String> = presentPluginIds(ctx)
+
+    /** 插件「已就位」的唯一判据，writeConfig 与重启检测共用，避免两处漂移（#393）。 */
+    private fun presentPluginIds(ctx: Context): Set<String> =
         OAuthProviders.all
             .filter { p ->
                 val f = File(pluginsDirFor(ctx), OAuthProviders.pluginFile(p))
-                f.isFile && f.length() > 500_000L
+                f.isFile && f.length() > PLUGIN_MIN_BYTES
             }.map { it.pluginId }
             .toSet()
 
@@ -636,6 +767,8 @@ object ProxyHost {
         onProgress: (String) -> Unit = {},
     ): Boolean {
         lastError = null
+        // 密钥必须在写配置之前就位（#19）：配置里的 secret-key 与后续请求头都取它。
+        initKeys(ctx)
         // 已经在跑，但插件集合可能已经变了（用户又授权了别的渠道）：网关只在启动时
         // 扫描插件目录，进程活着时新丢进去的 .so 不会被加载，表现为"渠道装好了却不可用"。
         // 这里比对目录里的插件与运行中进程启用的插件，不一致就重启一次。
@@ -661,9 +794,16 @@ object ProxyHost {
 
         val env = LinuxEnv(ctx)
 
-        val port = pickPort() ?: return fail("端口全部被占用（${PORT_CANDIDATES.joinToString("/")}）")
+        // pickPort/writeConfig 原先在 try 之外，IOException 会直接穿透 start()，
+        // lastError 保持为空，调用方拿不到可读原因（#388）。
+        val port =
+            runCatching { pickPort() }.getOrElse { e ->
+                return fail("探测可用端口失败：${e.message ?: e.javaClass.simpleName}")
+            } ?: return fail("端口全部被占用（${PORT_CANDIDATES.joinToString("/")}）")
         activePort = port
-        writeConfig(ctx, port)
+        runCatching { writeConfig(ctx, port) }.onFailure { e ->
+            return fail("写入网关配置失败：${e.message ?: e.javaClass.simpleName}")
+        }
         onProgress("启动网关…")
 
         val binaryPath = guestBinary(ctx)
@@ -698,10 +838,13 @@ object ProxyHost {
                 // 探测本身失败时把首条异常带上：明文策略拒绝、连接被拒、端口没监听
                 // 三种原因在网关日志里一模一样，区别只在这个异常里。
                 val probeNote = probeFailure.get()?.let { "\n探测异常：$it" } ?: ""
+                // OCR low #390：stop() 之后 isAlive 几乎必然为 false，两条分支退化成
+                // 一条「进程退出」。先取存活状态再停；超时文案跟随常量而不是硬编码。
+                val alive = proc.isAlive
                 stop()
                 return fail(
-                    if (proc.isAlive) {
-                        "网关启动超时（45 秒内未应答$port）$probeNote" + tail
+                    if (alive) {
+                        "网关启动超时（${READY_TIMEOUT_MS / 1000} 秒内未应答$port）$probeNote" + tail
                     } else {
                         "网关进程退出$probeNote" + tail
                     },
@@ -746,20 +889,44 @@ object ProxyHost {
         proc: Process,
         log: File,
     ) {
+        // 逐行 appendText 每行都要开文件、定位末尾、写、关，两条 pump 线程还在锁里
+        // 互相等（#396）。改成常驻 writer：锁只覆盖内存写与 flush，不再覆盖 open/close。
+        val writer =
+            runCatching {
+                java.io.BufferedWriter(
+                    java.io.OutputStreamWriter(java.io.FileOutputStream(log, true), Charsets.UTF_8),
+                )
+            }.getOrNull()
         val lock = Any()
+        val remaining = java.util.concurrent.atomic.AtomicInteger(2)
+        // 与 WorkBuddyGateway.pump 同一个上限（OCR low #827）：这里原来只在下次 start()
+        // 才截断，长跑且话多的网关会把应用存储填满。
+        val written = java.util.concurrent.atomic.AtomicLong(0)
 
         fun drain(stream: java.io.InputStream) {
             Thread {
                 runCatching {
                     stream.bufferedReader().useLines { lines ->
                         for (line in lines) {
+                            val w = writer ?: break
                             synchronized(lock) {
-                                runCatching { log.appendText(line + "\n") }
+                                if (written.get() >= MAX_LOG_BYTES) continue
+                                runCatching {
+                                    w.write(line)
+                                    w.newLine()
+                                    // 排查时要能实时 tail，缓冲不能攒着不放。
+                                    w.flush()
+                                }
+                                written.addAndGet(line.length + 1L)
                             }
                         }
                     }
                 }.onFailure {
                     // 读不到输出不致命：宿主是否可用由 HTTP 探测判定，不看日志。
+                }
+                // 两条流都结束后才关 writer，避免一条先关导致另一条写失败。
+                if (remaining.decrementAndGet() == 0) {
+                    synchronized(lock) { runCatching { writer?.close() } }
                 }
             }.apply { isDaemon = true }.start()
         }
@@ -866,7 +1033,7 @@ object ProxyHost {
                     connectTimeout = 10_000
                     readTimeout = timeoutMs
                     // 宿主要求所有管理请求都带密钥，回环地址也不例外。
-                    setRequestProperty("Authorization", "Bearer $MANAGEMENT_KEY")
+                    setRequestProperty("Authorization", "Bearer ${managementKey()}")
                     if (body != null) {
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
@@ -919,7 +1086,9 @@ object ProxyHost {
     ): String? =
         try {
             val conn =
-                (URL(baseUrl() + path).openConnection() as HttpURLConnection).apply {
+                // 环回请求必须显式直连：部分代理/VPN 应用接管全部流量，
+                // 不写 NO_PROXY 时能力探测会被静默劫持成失败（#391）。
+                (URL(baseUrl() + path).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 8_000
                     readTimeout = timeoutMs
@@ -948,16 +1117,18 @@ object ProxyHost {
     fun managementStatus(
         ctx: Context,
         path: String,
-        method: String = "POST",
+        // 默认必须是只读的 GET：空 body 的 POST 在不少插件里等于「对全部账号执行」，
+        // 探测型 helper 把它设成默认值会真的触发签到或停用（#392）。
+        method: String = "GET",
         body: String? = null,
     ): Int? =
         try {
             val conn =
-                (URL(baseUrl() + path).openConnection() as HttpURLConnection).apply {
+                (URL(baseUrl() + path).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection).apply {
                     requestMethod = method
                     connectTimeout = 8_000
                     readTimeout = 15_000
-                    setRequestProperty("Authorization", "Bearer $MANAGEMENT_KEY")
+                    setRequestProperty("Authorization", "Bearer ${managementKey()}")
                     if (body != null) {
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json")
@@ -1008,7 +1179,7 @@ object ProxyHost {
                     requestMethod = "GET"
                     connectTimeout = 10_000
                     readTimeout = 15_000
-                    setRequestProperty("Authorization", "Bearer $CLIENT_KEY")
+                    setRequestProperty("Authorization", "Bearer ${clientKey()}")
                 }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -1051,10 +1222,24 @@ object ProxyHost {
         target.delete()
 
         // 包内没有再走网络：只对将来新增、尚未打进包里的平台有意义。
+        // 长度校验挡不住等长的恶意替换（OCR #820）：zip 会被解成 .so 加载执行，
+        // 必须连 SHA-256 一起验。统一走 Downloader（与网关二进制同一套校验）。
         onProgress("下载 ${provider.name} 插件…")
         val zip = File(dirFor(ctx), "${provider.pluginId}.zip")
-        if (!download(ctx, OAuthProviders.downloadUrl(provider), zip)) {
-            lastError = "获取 ${provider.name} 插件失败：安装包内没有该插件，联网下载也未成功"
+        val fetched =
+            Downloader.fetch(
+                Downloader.Request(
+                    url = OAuthProviders.downloadUrl(provider),
+                    out = zip,
+                    expectedSize = provider.size,
+                    expectedSha256 = provider.sha256,
+                    readTimeoutMs = 180_000,
+                ),
+            )
+        if (!fetched.ok) {
+            lastError = "获取 ${provider.name} 插件失败：${fetched.detail ?: "下载或校验未通过"}"
+            AppLog.w("ProxyHost", lastError ?: "")
+            runCatching { zip.delete() }
             return false
         }
 

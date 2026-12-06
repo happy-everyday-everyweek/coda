@@ -33,18 +33,41 @@ import java.util.concurrent.TimeUnit
  * 截图依赖视图真实绘制，若环境无法绘制会返回结构化错误而不是崩溃。
  */
 object BrowserControl {
+    /** 元素引用的合法形状。热路径（click/fill/type/scroll）每次都要判，别每帧编译一遍。 */
+    private val REF_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
     private const val PREFS = "coda_browser_control"
     private const val BROWSER_ID = "coda-webview"
     private const val TAB_ID = "tab-1"
     private const val BACKEND_TYPE = "iab"
 
     private val main = Handler(Looper.getMainLooper())
+
+    /**
+     * 反向请求全部排到这一条线程上执行。
+     *
+     * 以前每个请求各起一条线程，两次浏览器动作会同时改同一个 WebView、共享
+     * generation/导航状态，表现为加载卡死或点错页面。串行化后语义与真实浏览器一致。
+     */
+    private val worker =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "coda-browser").apply { isDaemon = true }
+        }
     private var web: WebView? = null
     private var generation = 1
     private var viewportWidth = 1080
     private var viewportHeight = 1920
     private var activityRef: WeakReference<Activity>? = null
+
+    /** 页面加载完成的信号；主线程 onPageFinished 与等待方跨线程共享。 */
+    @Volatile
     private var pageLoaded = CountDownLatch(0)
+
+    /** WebView 的 url/title 只能在主线程读，这里在主线程写入、任意线程读缓存。 */
+    @Volatile
+    private var cachedUrl = ""
+
+    @Volatile
+    private var cachedTitle = ""
 
     // ------------------------------------------------------------ 开关与状态
 
@@ -69,9 +92,9 @@ object BrowserControl {
         }
 
     /** 统计页面数据（缓存、Cookie 等）。 */
-    fun pageTitle(): String = web?.title ?: ""
+    fun pageTitle(): String = cachedTitle
 
-    fun currentUrl(): String = web?.url ?: ""
+    fun currentUrl(): String = cachedUrl
 
     fun clearData(ctx: Context) {
         onMain {
@@ -95,6 +118,10 @@ object BrowserControl {
 
     fun detachActivity() {
         activityRef = null
+        // 引擎挂在旧 Activity 的 android.R.id.content 上，只清引用不销毁
+        // 会把整棵旧视图树泄漏掉（旋转必现），后续命令还会操作死 Activity 上的
+        // WebView（#18）。这里一并销毁，下次 ensureEngineOn 会按新 Activity 重建。
+        destroyEngine()
     }
 
     // ------------------------------------------------------------ 反向请求入口
@@ -107,7 +134,8 @@ object BrowserControl {
         params: JSONObject,
     ): Boolean {
         if (method != "interaction/browserList" && method != "interaction/browserExecute") return false
-        Thread({
+        // 串行执行：浏览器同一时刻只能处理一个动作，并发请求会互相覆盖导航状态。
+        worker.execute {
             val started = System.currentTimeMillis()
             val body =
                 try {
@@ -124,7 +152,7 @@ object BrowserControl {
                     }
                 }
             rt.respond(id, body)
-        }, "coda-browser").start()
+        }
         return true
     }
 
@@ -168,16 +196,108 @@ object BrowserControl {
         if (method.isEmpty()) {
             return errorResult(params, "execution_error", "缺少 command.method", started)
         }
-        var result: JSONObject? = null
-        onMain {
-            result =
-                try {
-                    runCommand(ctx, method, cmd, params, started)
-                } catch (t: Throwable) {
-                    errorResult(params, "execution_error", t.message ?: "浏览器执行失败", started)
-                }
+        // 会阻塞等待页面的三条命令必须留在当前（后台）线程执行：
+        // 放进 onMain 里等 onPageFinished，等于让主线程等自己，20 秒后必然 ANR。
+        if (method == "navigate" || method == "reload" || method == "waitFor") {
+            return executeBlocking(ctx, method, cmd, params, started)
         }
-        return result ?: errorResult(params, "timeout", "浏览器主线程阻塞超时", started)
+        var result: JSONObject? = null
+        // onMain 现在会告知是否真的执行完：超时后任务可能仍在跑，
+        // 文案要区分「阻塞超时」与「已失败」，不能让调用方以为命令已终止（#223）。
+        val completed =
+            onMain {
+                result =
+                    try {
+                        runCommand(ctx, method, cmd, params, started)
+                    } catch (t: Throwable) {
+                        errorResult(params, "execution_error", t.message ?: "浏览器执行失败", started)
+                    }
+            }
+        if (!completed) {
+            return errorResult(params, "timeout", "浏览器主线程阻塞超时，命令可能仍在执行", started)
+        }
+        return result ?: errorResult(params, "execution_error", "浏览器未返回结果", started)
+    }
+
+    /** navigate / reload / waitFor：只在主线程做视图操作，等待部分留在后台线程。 */
+    private fun executeBlocking(
+        ctx: Activity,
+        method: String,
+        cmd: JSONObject,
+        params: JSONObject,
+        started: Long,
+    ): JSONObject {
+        when (method) {
+            "navigate" -> {
+                val url = cmd.optString("url")
+                if (url.isEmpty()) return errorResult(params, "execution_error", "缺少 url", started)
+                val view =
+                    onMainGet { ensureEngineOn(ctx) }
+                        ?: return errorResult(params, "backend_unavailable", "无法创建内置浏览器", started)
+                val latch = CountDownLatch(1)
+                val dispatched =
+                    onMain {
+                        pageLoaded = latch
+                        cachedUrl = url
+                        view.loadUrl(url)
+                    }
+                // 派发失败要如实报（OCR #819）：post 超时被撤时 loadUrl 根本没跑，
+                // 再等 20s 报「页面加载超时」掩盖了真实原因。
+                if (!dispatched) return errorResult(params, "execution_error", "主线程派发失败，未能发起加载", started)
+                val loaded = latch.await(20, TimeUnit.SECONDS)
+                if (!loaded) return errorResult(params, "timeout", "页面加载超时", started)
+                val state = onMainGet { pageState(view) } ?: tabSummary()
+                return okResult(params, started) { it.put("state", state) }
+            }
+
+            "reload" -> {
+                val view =
+                    onMainGet { ensureEngineOn(ctx) }
+                        ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val latch = CountDownLatch(1)
+                val dispatched =
+                    onMain {
+                        pageLoaded = latch
+                        view.reload()
+                    }
+                if (!dispatched) return errorResult(params, "execution_error", "主线程派发失败，未能发起重载", started)
+                val loaded = latch.await(20, TimeUnit.SECONDS)
+                if (!loaded) return errorResult(params, "timeout", "页面重新加载超时", started)
+                val state = onMainGet { pageState(view) } ?: tabSummary()
+                return okResult(params, started) { it.put("state", state) }
+            }
+
+            else -> {
+                // waitFor：轮询在后台线程做，每次探测再由 jsRaw 投到主线程。
+                val selector = cmd.optString("selector")
+                val text = cmd.optString("text")
+                val timeout = cmd.optInt("timeoutMs", 10000).coerceIn(200, 60000)
+                val view =
+                    onMainGet { ensureEngineOn(ctx) }
+                        ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val deadline = System.currentTimeMillis() + timeout
+                var found = false
+                while (System.currentTimeMillis() < deadline) {
+                    val probe =
+                        when {
+                            selector.isNotEmpty() -> "!!document.querySelector(${jsString(selector)})"
+                            text.isNotEmpty() -> "document.body && document.body.innerText.indexOf(${jsString(text)}) >= 0"
+                            else -> "true"
+                        }
+                    if (jsRaw(view, probe) == "true") {
+                        found = true
+                        break
+                    }
+                    Thread.sleep(200)
+                }
+                val state = onMainGet { pageState(view) } ?: tabSummary()
+                return if (found) {
+                    okResult(params, started) { it.put("state", state) }
+                } else {
+                    errorResult(params, "timeout", "等待条件未在限定时间内满足", started)
+                }
+            }
+        }
     }
 
     private fun runCommand(
@@ -186,25 +306,13 @@ object BrowserControl {
         cmd: JSONObject,
         params: JSONObject,
         started: Long,
-    ): JSONObject =
-        when (method) {
-            "navigate" -> {
-                val url = cmd.optString("url")
-                if (url.isEmpty()) {
-                    errorResult(params, "execution_error", "缺少 url", started)
-                } else {
-                    val view = ensureEngineOn(ctx)
-                    if (view == null) {
-                        errorResult(params, "backend_unavailable", "无法创建内置浏览器", started)
-                    } else {
-                        val latch = CountDownLatch(1)
-                        pageLoaded = latch
-                        view.loadUrl(url)
-                        latch.await(20, TimeUnit.SECONDS)
-                        okResult(params, started) { it.put("state", pageState(view)) }
-                    }
-                }
-            }
+    ): JSONObject {
+        // 用块体而不是表达式体：分支里需要在参数不合法时提前返回，表达式体不允许 return。
+        return when (method) {
+            // 这三条会阻塞等待页面，统一由 executeBlocking 在后台线程处理，
+            // 放到主线程里等 onPageFinished 会让主线程等自己，20 秒后 ANR。
+            "navigate", "reload", "waitFor" ->
+                errorResult(params, "internal_error", "该命令应由 executeBlocking 处理", started)
 
             "back" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -218,14 +326,6 @@ object BrowserControl {
                 okResult(params, started) { it.put("state", pageState(view)) }
             }
 
-            "reload" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
-                val latch = CountDownLatch(1)
-                pageLoaded = latch
-                view.reload()
-                latch.await(20, TimeUnit.SECONDS)
-                okResult(params, started) { it.put("state", pageState(view)) }
-            }
 
             "snapshot" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -242,6 +342,7 @@ object BrowserControl {
             "click" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
+                if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val script =
                     if (ref.isNotEmpty()) {
                         "(function(){var el=document.querySelector('[data-coda-ref=\"$ref\"]');if(!el)return 'missing';el.scrollIntoView({block:'center'});el.click();return 'ok';})()"
@@ -261,6 +362,7 @@ object BrowserControl {
             "fill", "type" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
+                if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val text = if (method == "fill") cmd.optString("value") else cmd.optString("text")
                 val script =
                     if (ref.isNotEmpty()) {
@@ -295,6 +397,7 @@ object BrowserControl {
             "scroll" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
+                if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val script =
                     if (ref.isNotEmpty()) {
                         "(function(){var el=document.querySelector('[data-coda-ref=\"$ref\"]');if(!el)return 'missing';el.scrollIntoView({block:'center'});return 'ok';})()"
@@ -339,32 +442,8 @@ object BrowserControl {
                 }
             }
 
-            "waitFor" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
-                val selector = cmd.optString("selector")
-                val text = cmd.optString("text")
-                val timeout = cmd.optInt("timeoutMs", 10000).coerceIn(200, 60000)
-                val deadline = System.currentTimeMillis() + timeout
-                var found = false
-                while (System.currentTimeMillis() < deadline) {
-                    val probe =
-                        when {
-                            selector.isNotEmpty() -> "!!document.querySelector(${jsString(selector)})"
-                            text.isNotEmpty() -> "document.body && document.body.innerText.indexOf(${jsString(text)}) >= 0"
-                            else -> "true"
-                        }
-                    if (jsRaw(view, probe) == "true") {
-                        found = true
-                        break
-                    }
-                    Thread.sleep(200)
-                }
-                if (found) {
-                    okResult(params, started) { it.put("state", pageState(view)) }
-                } else {
-                    errorResult(params, "timeout", "等待条件未在限定时间内满足", started)
-                }
-            }
+            "waitFor" ->
+                errorResult(params, "internal_error", "该命令应由 executeBlocking 处理", started)
 
             "screenshot" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -419,6 +498,7 @@ object BrowserControl {
                 errorResult(params, "capability_unsupported", "当前内置浏览器不支持该命令：$method", started)
             }
         }
+    }
 
     // ------------------------------------------------------------ 结果构造
 
@@ -456,7 +536,7 @@ object BrowserControl {
             .put("browserGeneration", params.optInt("browserGeneration", generation))
             .put("openTabIds", JSONArray().put(TAB_ID))
             .put("tabId", TAB_ID)
-            .put("currentUrl", web?.url ?: "")
+            .put("currentUrl", cachedUrl)
             .put("lifecycle", "active")
 
     private fun pageState(view: WebView): JSONObject =
@@ -473,18 +553,41 @@ object BrowserControl {
     private fun tabSummary(): JSONObject =
         JSONObject()
             .put("tabId", TAB_ID)
-            .put("url", web?.url ?: "")
-            .put("title", web?.title ?: "")
+            .put("url", cachedUrl)
+            .put("title", cachedTitle)
             .put("viewport", JSONObject().put("width", viewportWidth).put("height", viewportHeight))
             .put("active", true)
             .put("lifecycle", "active")
 
     // ------------------------------------------------------------ 引擎管理
 
+    /**
+     * ref 是否可以直接拼进 JS 选择器。
+     *
+     * 内核生成的 ref 形如 `r1`；直接把任意字符串塞进 `[data-coda-ref="..."]` 里，
+     * 一个引号就能闭合选择器并注入任意脚本。
+     */
+    private fun isSafeRefValue(ref: String): Boolean =
+        ref.isEmpty() || REF_PATTERN.matches(ref)
+
+    /**
+     * 取可用的引擎；不可用时返回 null，让调用方的「未就绪」分支真正可达（#229）。
+     *
+     * 旧实现是恒真转发 `= web`，两个参数都没用上，于是所有
+     * `engineOrNull(...) ?: return errorResult(...)` 的错误分支永远走不到。
+     * 现在校验 WebView 存在且宿主 Activity 仍在。
+     */
     private fun engineOrNull(
         params: JSONObject,
         started: Long,
-    ): WebView? = web
+    ): WebView? {
+        val view = web ?: return null
+        if (activityRef?.get() == null) {
+            AppLog.w("BrowserControl", "引擎存在但宿主已销毁，视为未就绪（method=${params.optJSONObject("command")?.optString("method")}）")
+            return null
+        }
+        return view
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureEngine(): WebView? {
@@ -504,23 +607,39 @@ object BrowserControl {
             val view = WebView(ctx)
             view.settings.apply {
                 javaScriptEnabled = true
+                // agent 可以导航任意页面；关闭文件/内容访问，避免恶意页面读取私有目录。
+                allowFileAccess = false
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 domStorageEnabled = true
                 databaseEnabled = true
                 loadWithOverviewMode = true
                 useWideViewPort = true
                 cacheMode = WebSettings.LOAD_DEFAULT
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
             view.isClickable = false
             view.isFocusable = false
             view.isLongClickable = false
             view.alpha = 0f
+            // alpha=0 只是看不见，仍参与布局与命中测试，会吞掉用户点击（#227）。
+            // 不能改 visibility：screenshot 与页面渲染都依赖它可见。
+            // 改为把触摸事件全部交还给下层——监听器返回 false 且自身不可点击，
+            // 事件不会被这个透明层消费。
+            view.setOnTouchListener { _, _ -> false }
+            // 不能 isEnabled=false（OCR #819）：dispatchTouchEvent 只对 ENABLED
+            // 视图调 OnTouchListener，禁用后这层监听器根本不执行，是否吞点击
+            // 全看 WebView.onTouchEvent 的实现细节。保持 enabled，靠不可点击 +
+            // 监听器返回 false 把事件交还下层。
+            view.isEnabled = true
             view.webViewClient =
                 object : WebViewClient() {
                     override fun onPageFinished(
                         w: WebView,
                         url: String,
                     ) {
+                        // url/title 只能在主线程读，这里顺手缓存给其它线程用。
+                        cachedUrl = url
+                        cachedTitle = w.title ?: ""
                         pageLoaded.countDown()
                     }
                 }
@@ -688,24 +807,72 @@ object BrowserControl {
             null
         }
 
-    /** 在主线程执行并等待完成。 */
+    /** 在主线程取值并返回；已经身处主线程时直接执行，避免自我等待。 */
+    private fun <T> onMainGet(
+        timeoutMs: Long = 30000,
+        block: () -> T,
+    ): T? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        // 与 onMain 同一套硬化（OCR #819）：超时要撤任务并留日志，
+        // 不能把「没跑成」与「合法 null」混为一谈；结果经 latch 建立
+        // happens-before，异常也要可见。
+        val holder = java.util.concurrent.atomic.AtomicReference<T?>(null)
+        val latch = CountDownLatch(1)
+        val task =
+            Runnable {
+                try {
+                    holder.set(block())
+                } catch (e: Throwable) {
+                    AppLog.w("BrowserControl", "主线程取值失败：${e.message ?: e.javaClass.simpleName}")
+                } finally {
+                    latch.countDown()
+                }
+            }
+        main.post(task)
+        val done = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!done) {
+            main.removeCallbacks(task)
+            AppLog.w("BrowserControl", "主线程取值超时（${timeoutMs}ms）")
+            return null
+        }
+        return holder.get()
+    }
+
+    /**
+     * 在主线程执行并等待完成。返回是否真的等到执行结束（#223）。
+     *
+     * 旧实现丢弃 await 的返回值：超时后调用方收到 timeout，但已投递的 block
+     * 仍会继续跑 runCommand，调用方无法区分「仍在运行」与「失败」。
+     * 现在超时返回 false，并尝试把尚未开始的任务从队列里撤掉。
+     */
     private fun onMain(
         timeoutMs: Long = 30000,
         block: () -> Unit,
-    ) {
+    ): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
-            return
+            return true
         }
         val latch = CountDownLatch(1)
-        main.post {
-            try {
-                block()
-            } catch (_: Throwable) {
-            } finally {
-                latch.countDown()
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val task =
+            Runnable {
+                started.set(true)
+                try {
+                    block()
+                } catch (e: Exception) {
+                    AppLog.w("BrowserControl", "主线程任务失败：${e.message ?: e.javaClass.simpleName}")
+                } finally {
+                    latch.countDown()
+                }
             }
+        main.post(task)
+        val done = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        if (!done) {
+            // 还没开始就撤掉；已经在跑的无法中断，只能如实告知调用方「可能仍在运行」。
+            main.removeCallbacks(task)
+            AppLog.w("BrowserControl", "主线程任务超时（${timeoutMs}ms），已开始=${started.get()}")
         }
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return done
     }
 }

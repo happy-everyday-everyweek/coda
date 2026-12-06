@@ -88,23 +88,41 @@ class ZMessage(
 
 /** 协议 JSON 解析（兼容两代字段命名）。 */
 object ZParse {
+    /** OCR #819：合成 id 警告限频，流式刷新不能每条消息每轮都刷一行日志。 */
+    @Volatile
+    private var lastSyntheticWarnAt = 0L
+
     fun parseMessages(result: JSONObject): List<ZMessage> {
         val arr = result.optJSONArray("messages") ?: return emptyList()
         val out = ArrayList<ZMessage>(arr.length())
         for (i in 0 until arr.length()) {
             val m = arr.optJSONObject(i) ?: continue
             val info = m.optJSONObject("info") ?: JSONObject()
-            val id = info.optString("id").ifEmpty { info.optString("messageId") }
-            if (id.isEmpty()) continue
+            val rawId = info.optString("id").ifEmpty { info.optString("messageId") }
+            // 缺 id 的消息不再整条丢弃（内容会凭空消失）：用不可变字段派生稳定合成 id。
+            // OCR #819：种子不能含 parts 序列化——流式 delta 每轮都变，id 跟着变
+            // 会让下游把每次刷新当成新消息。role + createdAt + 序号在流式期间不变。
+            val createdAt = info.optJSONObject("time")?.optLong("created", 0L) ?: 0L
+            val id =
+                rawId.ifEmpty {
+                    val seed = info.optString("role") + "|" + createdAt + "|" + i
+                    "synthetic-" + Integer.toHexString(seed.hashCode()) + "-$i"
+                }
+            if (rawId.isEmpty()) {
+                val now = System.currentTimeMillis()
+                if (now - lastSyntheticWarnAt >= 30_000L) {
+                    lastSyntheticWarnAt = now
+                    AppLog.w("ZParse", "消息缺少 id/messageId，使用合成 id（示例）：$id")
+                }
+            }
             val msg = ZMessage(id, info.optString("role"))
-            val time = info.optJSONObject("time")
-            msg.createdAt = time?.optLong("created", 0L) ?: 0L
-            msg.completedAt = time?.optLong("completed", 0L) ?: 0L
+            msg.createdAt = createdAt
+            msg.completedAt = info.optJSONObject("time")?.optLong("completed", 0L) ?: 0L
             val parts = m.optJSONArray("parts")
             if (parts != null) {
                 for (j in 0 until parts.length()) {
                     val p = parts.optJSONObject(j) ?: continue
-                    parsePart(p)?.let { msg.parts += it }
+                    parsePart(p, id, j)?.let { msg.parts += it }
                 }
             }
             out += msg
@@ -112,7 +130,11 @@ object ZParse {
         return out
     }
 
-    private fun parsePart(o: JSONObject): ZPart? =
+    private fun parsePart(
+        o: JSONObject,
+        messageId: String,
+        partIndex: Int,
+    ): ZPart? =
         when (val t = o.optString("type")) {
             "text" -> {
                 ZPart.Text(o.optString("text"))
@@ -134,17 +156,32 @@ object ZParse {
                     }
                 val duration =
                     st?.optJSONObject("time")?.let {
-                        if (it.has("end") && it.has("start")) it.getLong("end") - it.getLong("start") else null
+                        // 内核会把未完成的工具调用写成 "end": null，getLong 遇到 null 直接抛
+                        // JSONException，整份快照解析就此中断、界面停在上一条消息上。
+                        if (it.has("end") && !it.isNull("end") && it.has("start") && !it.isNull("start")) {
+                            it.optLong("end") - it.optLong("start")
+                        } else {
+                            null
+                        }
                     } ?: run {
                         val s = st?.optLong("startedAt", 0L) ?: 0L
                         val e = st?.optLong("completedAt", 0L) ?: 0L
                         if (s > 0 && e > 0) e - s else null
                     }
                 ZPart.ToolPart(
-                    callId = o.optString("callID").ifEmpty { o.optString("callId") },
+                    // callId 是下游卡片/diff 的唯一键：缺失时不能都落空串（键冲突
+                    // 会把更新归到错误卡片）。OCR #819：兜底种子改用消息 id + part 序号，
+                    // 不能用整个 part JSON 哈希——status/output/耗时在流式期间每轮都变，
+                    // callId 跟着变会让卡片重复或把更新归错。
+                    callId = o.optString("callID")
+                        .ifEmpty { o.optString("callId") }
+                        .ifEmpty { o.optString("id") }
+                        .ifEmpty { "anon-" + Integer.toHexString((messageId + "|" + partIndex).hashCode()) },
                     tool = o.optString("tool"),
                     status = status,
-                    input = st?.optJSONObject("input")?.toString(),
+                    // input 可能是对象、JSON 字符串或数组（协议变体）：
+                    // optJSONObject 会把非对象形态静默丢成 null，改用 opt 归一化。
+                    input = st?.opt("input")?.takeIf { it != JSONObject.NULL }?.toString(),
                     output = output,
                     title = st?.optString("title")?.takeIf { it.isNotEmpty() },
                     durationMs = duration,
@@ -158,17 +195,24 @@ object ZParse {
             }
 
             "file" -> {
-                val meta = o.optJSONObject("metadata")
-                val img = meta?.optJSONObject("image")
-                ZPart.FilePart(
-                    filename = o.optString("filename").ifEmpty { "附件" },
-                    mime = o.optString("mime"),
-                    url = o.optString("url"),
-                    sizeBytes = meta?.optLong("sizeBytes", 0L) ?: 0L,
-                    width = img?.optInt("width", 0) ?: 0,
-                    height = img?.optInt("height", 0) ?: 0,
-                    previewReady = meta?.optString("recoverability") == "provider_ready",
-                )
+                val url = o.optString("url")
+                if (url.isBlank()) {
+                    // 空 url 的附件无法渲染或打开，只会留下破损占位：跳过并留痕。
+                    AppLog.w("ZParse", "附件缺少 url，跳过：${o.optString("filename")}")
+                    null
+                } else {
+                    val meta = o.optJSONObject("metadata")
+                    val img = meta?.optJSONObject("image")
+                    ZPart.FilePart(
+                        filename = o.optString("filename").ifEmpty { "附件" },
+                        mime = normalizeMime(o.optString("mime")),
+                        url = url,
+                        sizeBytes = meta?.optLong("sizeBytes", 0L) ?: 0L,
+                        width = img?.optInt("width", 0) ?: 0,
+                        height = img?.optInt("height", 0) ?: 0,
+                        previewReady = meta?.optString("recoverability") == "provider_ready",
+                    )
+                }
             }
 
             else -> {
@@ -210,7 +254,31 @@ object ZParse {
     fun parseSessionIdFromSnapshot(root: JSONObject): String? =
         root.optJSONObject("session")?.optString("sessionId")?.takeIf { it.isNotEmpty() }
 
-    fun parseTitleFromSnapshot(root: JSONObject): String = root.optJSONObject("session")?.optString("title") ?: ""
+    /**
+     * 快照里的标题；null 表示「本次快照没有标题」，调用方必须跳过更新。
+     * 空串是合法值（显式清空标题），与缺失区分开，避免无标题快照擦掉已有标题。
+     */
+    fun parseTitleFromSnapshot(root: JSONObject): String? {
+        val session = root.optJSONObject("session") ?: return null
+        if (!session.has("title") || session.isNull("title")) return null
+        return session.optString("title")
+    }
+
+    /**
+     * 附件 MIME 归一化：渲染层只认 image/ video/ audio/ text/ 与常见文档类型，
+     * 其余（含空值）统一降为 application/octet-stream，走通用文件卡而不是破损预览。
+     */
+    internal fun normalizeMime(raw: String): String {
+        val m = raw.trim().lowercase()
+        if (m.isEmpty()) return "application/octet-stream"
+        if (m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/") || m.startsWith("text/")) return m
+        return when (m) {
+            "application/pdf", "application/json", "application/zip",
+            "application/octet-stream",
+            -> m
+            else -> "application/octet-stream"
+        }
+    }
 
     fun parseStatusFromSnapshot(root: JSONObject): String = root.optJSONObject("session")?.optString("status", "") ?: ""
 
@@ -224,6 +292,10 @@ object ZParse {
         for (i in 0 until arr.length()) {
             val m = arr.optJSONObject(i) ?: continue
             val ref = m.optJSONObject("ref") ?: continue
+            // ref 缺 providerId/modelId 时选项无法被选中：把它放进列表，用户点了也没反应。
+            val providerId = ref.optString("providerId")
+            val modelId = ref.optString("modelId")
+            if (providerId.isEmpty() || modelId.isEmpty()) continue
             val levels = ArrayList<ZModelLevel>()
             val reasoning = m.optJSONObject("reasoning")
             val larr = reasoning?.optJSONArray("levels")
@@ -235,9 +307,9 @@ object ZParse {
             }
             out +=
                 ZModelOption(
-                    providerId = ref.optString("providerId"),
-                    modelId = ref.optString("modelId"),
-                    label = m.optString("label", ref.optString("modelId")),
+                    providerId = providerId,
+                    modelId = modelId,
+                    label = m.optString("label", modelId),
                     providerLabel = m.optString("providerLabel").takeIf { it.isNotEmpty() },
                     contextWindow = m.optInt("contextWindow", 0),
                     levels = levels,
@@ -301,10 +373,16 @@ object ZParse {
         val priority: String,
     )
 
-    /** 解析快照待办：优先根级 todos；为空时回退到最后一个 todoGroup 的列表。 */
+    /** 解析快照待办：根级出现过 todos 就以它为准；只有完全没有这个键时才回退到 todoGroup。 */
     fun parseTodos(root: JSONObject): List<ZTodo> {
-        val direct = parseTodoArray(root.optJSONArray("todos"))
-        if (direct.isNotEmpty()) return direct
+        // 根级 todos 存在但为空，说明当前确实没有待办；再回退到 todoGroup 会把
+        // 上一轮遗留的旧列表又渲染出来，看起来像「刚清空的待办又回来了」。
+        // OCR #819：显式 todos:null 与空数组同等对待——optJSONArray 对 JSON null
+        // 也返回 null，直接穿透会把旧列表复活；键存在即参与更新，与 title/status 一致。
+        if (root.has("todos")) {
+            if (root.isNull("todos")) return emptyList()
+            root.optJSONArray("todos")?.let { return parseTodoArray(it) }
+        }
         val groups = root.optJSONArray("todoGroups") ?: return emptyList()
         for (i in groups.length() - 1 downTo 0) {
             val g = groups.optJSONObject(i) ?: continue

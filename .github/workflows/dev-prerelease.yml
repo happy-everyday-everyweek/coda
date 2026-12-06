@@ -26,7 +26,7 @@ jobs:
 
       - name: 解析版本号
         run: |
-          BASE="$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -1)"
+          BASE="$(sed -n 's/.*?: "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)"
           # versionCode 由 tools/version-code.py 按「构建时刻 + 渠道位」算出：
           #   code = 距基准日的分钟数 * 2 + 渠道位（dev=0 / 正式=1）
           # 两个渠道落在同一条时间序列上，所以能互相覆盖：
@@ -78,7 +78,13 @@ jobs:
           fi
           echo "sdkmanager: $SDKMANAGER"
           ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null 2>&1 || true
+          # 见 build.yml 同段说明：装失败就当场失败，不要 || true 吞掉（OCR low #26）。
+          if ! "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
+            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ] || [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+              cat "$RUNNER_TEMP/sdk-install.log" >&2
+              exit 1
+            fi
+          fi
           echo "NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
 
@@ -109,7 +115,7 @@ jobs:
           cp "$APK" "coda-dev.apk"
           sha256sum coda-dev.apk | tee sha256.txt
           # 实验性 Web UI 的前端资产：不打进 APK，作为 Release 附件由 App 运行时拉取。
-          cd webui && zip -q ../coda-webui.zip index.html && cd ..
+          cd webui && zip -q ../coda-webui.zip index.html client.mjs && cd ..
 
       - name: 构建平台参考实现产物
         id: platform
@@ -194,15 +200,26 @@ jobs:
             fi
           } > notes.md
 
-          gh release delete "$TAG" --yes --cleanup-tag || true
-          gh release create "$TAG" coda-dev.apk coda-webui.zip sha256.txt update-dev.json \
-            "${{ steps.platform.outputs.tgz }}" \
-            "${{ steps.platform.outputs.webzip }}" \
-            "${{ steps.platform.outputs.manifest }}" \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "开发预览版" \
-            --notes-file notes.md
+          ASSETS=(
+            coda-dev.apk coda-webui.zip sha256.txt update-dev.json
+            "${{ steps.platform.outputs.tgz }}"
+            "${{ steps.platform.outputs.webzip }}"
+            "${{ steps.platform.outputs.manifest }}"
+          )
+
+          # 原地覆盖 assets，不删了重建（OCR low #26）：delete --cleanup-tag 到
+          # create 之间 release 是不存在的，叠加 cancel-in-progress 后，取消若落在
+          # 这段窗口里，更新清单与 APK 链接会持续 404 直到下次构建成功。
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "开发预览版" --notes-file notes.md --prerelease
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "开发预览版" \
+              --notes-file notes.md
+          fi
 
           echo "---" >> "$GITHUB_STEP_SUMMARY"
           cat notes.md >> "$GITHUB_STEP_SUMMARY"

@@ -19,6 +19,16 @@ object GitHub {
     private const val UA = "Coda-Android"
     private const val PREFS = "github_bridge"
 
+    /**
+     * PR 是否已合并。
+     *
+     * `merged_at` 在未合并时是 JSON null，而 org.json 的 optString 会把 null 变成 ""，
+     * 直接判 isNotEmpty() 会把每个未合并 PR 都标成已合并。必须先判 null。
+     */
+    private fun mergedOf(p: org.json.JSONObject): Boolean =
+        p.optBoolean("merged", false) ||
+            (!p.isNull("merged_at") && p.optString("merged_at").isNotEmpty())
+
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun ui(block: () -> Unit) {
@@ -30,11 +40,28 @@ object GitHub {
 
     fun loginName(ctx: Context): String? = prefs(ctx).getString("login", null)?.takeIf { it.isNotEmpty() }
 
-    fun logout(ctx: Context) {
-        prefs(ctx).edit().clear().apply()
-        // 容器里的 hosts.yml/.gitconfig 必须同步清理，否则旧令牌留在 rootfs 里，
-        // git push 仍会带着它去认证。文件写放在后台，不阻塞界面。
-        Bg.run { runCatching { LinuxEnv(ctx).syncGitHubCredentials() } }
+    /**
+     * 退出登录。OCR #819：commit 是同步磁盘写，不能在主线程点击回调里直接做，
+     * 整体挪到后台；清除失败要如实回调给调用方，不能在令牌还活着时提示「已断开」。
+     * 回调在主线程执行，参数为是否完全清除成功。
+     */
+    fun logout(
+        ctx: Context,
+        done: ((Boolean) -> Unit)? = null,
+    ) {
+        // 先作废 PR 缓存：否则换号后抽屉里还会显示上一个账号的 PR。
+        invalidatePullCache()
+        val appCtx = ctx.applicationContext
+        Bg.run {
+            // 用 commit 而不是 apply：清不掉令牌必须能被发现，否则用户以为已退出，
+            // 实际推送仍带着旧 token。
+            val cleared = prefs(appCtx).edit().clear().commit()
+            if (!cleared) AppLog.w("GitHub", "清除本地 GitHub 令牌失败，退出登录未完全生效")
+            // 容器里的 hosts.yml/.gitconfig 必须同步清理，否则旧令牌留在 rootfs 里，
+            // git push 仍会带着它去认证。
+            runCatching { LinuxEnv(appCtx).syncGitHubCredentials() }
+            done?.let { cb -> ui { cb(cleared) } }
+        }
     }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -44,11 +71,20 @@ object GitHub {
         token: String,
         login: String?,
     ) {
+        val previous = loginName(ctx)
+        // login 为 null 表示「只刷新 token」：保留已保存的登录名，
+        // 写成空串会让重新登录后账号名短暂丢失、容器凭证 login 为空。
+        // OCR #819：首次登录（设备流 login=null 且无历史名）时干脆不写 login 键，
+        // 键保持缺失，等 fetchUser 补真名；写空串会让后续 token-only 刷新
+        // 永远把空串当「已保存的名字」保留下来。
+        val effectiveLogin = login ?: previous
         prefs(ctx)
             .edit()
             .putString("token", token)
-            .putString("login", login ?: "")
+            .apply { if (effectiveLogin != null) putString("login", effectiveLogin) }
             .apply()
+        // 换了账号就作废旧缓存，避免把上一个账号的 PR 当成当前账号的。
+        if (previous != null && previous != effectiveLogin) invalidatePullCache()
         // 登录/换号成功即把凭据推进容器，不用等下次 App 重启：
         // 此前只有启动时同步一次，登录完成后容器里还是旧凭据（或没有凭据）。
         runCatching { LinuxEnv(ctx).syncGitHubCredentials() }
@@ -178,8 +214,9 @@ object GitHub {
                 val u =
                     GhUser(
                         login = j.optString("login"),
-                        name = j.optString("name").takeIf { it.isNotEmpty() },
-                        avatarUrl = j.optString("avatar_url").takeIf { it.isNotEmpty() },
+                        // JSON null 用 isNull 判定：optString 会把 null 转成 "null" 字面量。
+                        name = j.optString("name").takeIf { it.isNotEmpty() && !j.isNull("name") },
+                        avatarUrl = j.optString("avatar_url").takeIf { it.isNotEmpty() && !j.isNull("avatar_url") },
                     )
                 store(ctx, token, u.login)
                 ui { cb(true, u, null) }
@@ -233,7 +270,7 @@ object GitHub {
                             fullName = r.optString("full_name"),
                             name = r.optString("name"),
                             owner = r.optJSONObject("owner")?.optString("login").orEmpty(),
-                            description = r.optString("description").takeIf { it.isNotEmpty() },
+                            description = r.optString("description").takeIf { it.isNotEmpty() && !r.isNull("description") },
                             privateRepo = r.optBoolean("private", false),
                             defaultBranch = r.optString("default_branch").takeIf { it.isNotEmpty() },
                             pushedAt = r.optString("pushed_at").takeIf { it.isNotEmpty() },
@@ -289,7 +326,7 @@ object GitHub {
                             number = p.optInt("number"),
                             title = p.optString("title"),
                             state = p.optString("state"),
-                            merged = p.optBoolean("merged", false) || p.optString("merged_at").isNotEmpty(),
+                            merged = mergedOf(p),
                             draft = p.optBoolean("draft", false),
                             user = p.optJSONObject("user")?.optString("login").orEmpty(),
                             headRef = p.optJSONObject("head")?.optString("ref").orEmpty(),
@@ -320,7 +357,9 @@ object GitHub {
     ) {
         if (owner.isEmpty() || repo.isEmpty() || branch.isEmpty()) return ui { cb(null) }
         val token = token(ctx) ?: return ui { cb(null) }
-        val key = "$owner/$repo#$branch"
+        // 缓存键带上账号：同一工作区里换号后，旧账号的 PR 不能命中新账号的查询。
+        val account = loginName(ctx).orEmpty()
+        val key = "$account@$owner/$repo#$branch"
         val now = System.currentTimeMillis()
         synchronized(pullByBranch) {
             pullByBranch[key]?.let { (at, pull) ->
@@ -329,6 +368,9 @@ object GitHub {
         }
         Bg.run {
             var found: Pull? = null
+            // 失败与「确实没有 PR」必须分开：失败不进缓存，否则网络抖动一次
+            // 就被当成「无关联 PR」缓存满 TTL，用户看到的是错误结论。
+            var failed = false
             try {
                 val url =
                     "https://api.github.com/repos/$owner/$repo/pulls" +
@@ -342,7 +384,7 @@ object GitHub {
                             number = p.optInt("number"),
                             title = p.optString("title"),
                             state = p.optString("state"),
-                            merged = p.optBoolean("merged", false) || p.optString("merged_at").isNotEmpty(),
+                            merged = mergedOf(p),
                             draft = p.optBoolean("draft", false),
                             user = p.optJSONObject("user")?.optString("login").orEmpty(),
                             headRef = branch,
@@ -351,9 +393,16 @@ object GitHub {
                         )
                     break
                 }
-            } catch (_: Throwable) {
+            } catch (e: Exception) {
+                // OCR #819：这里跑在 Bg.run 的普通线程池上，没有协程可传播取消；
+                // 重抛 CancellationException 只会被 Bg 吞掉并跳过下面的回调，
+                // 抽屉将永远等不到结果。一律按普通失败处理，保证 cb 必然执行。
+                failed = true
+                AppLog.w("GitHub", "查询分支关联 PR 失败（不缓存）：${e.javaClass.simpleName}: ${e.message}")
             }
-            synchronized(pullByBranch) { pullByBranch[key] = System.currentTimeMillis() to found }
+            if (!failed) {
+                synchronized(pullByBranch) { pullByBranch[key] = System.currentTimeMillis() to found }
+            }
             ui { cb(found) }
         }
     }

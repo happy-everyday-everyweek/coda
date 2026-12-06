@@ -14,10 +14,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.coda.mobileui.R
+import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ArchiveKit
+import com.coda.mobileui.core.TarLinkSafety
+import com.coda.mobileui.core.TarListing
 import org.json.JSONObject
 import java.io.File
+import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -45,6 +49,12 @@ open class FilesPage(
     /** 双栏容器：左右两栏各是一套完整目录列表，彼此独立。 */
     private lateinit var split: LinearLayout
     private lateinit var rightScroll: ScrollView
+
+    /** 目录列举的代际（#64）：切目录后旧结果不再写入列表。 */
+    private var listGeneration = 0
+
+    /** 压缩包列举的代际（#91）：包内切目录或退包后旧结果作废。 */
+    private var archiveGeneration = 0
     private lateinit var rightColumn: LinearLayout
     private lateinit var editorBody: View
     private lateinit var markdownPreview: ScrollView
@@ -53,6 +63,11 @@ open class FilesPage(
 
     /** 当前在活动的那一栏。文件操作作用在这一栏，另一栏作为移动/复制的目标。 */
     private var activeSide = Side.LEFT
+
+    /** 两栏容器与分隔线：单栏时要连容器一起隐藏，只藏分隔线会留下半屏空白。 */
+    private var leftSlot: View? = null
+    private var rightSlot: View? = null
+    private var dividerView: View? = null
 
     /** 是否启用双栏。手机上默认单栏；平板或设置项开启后用双栏。 */
     private var dualPane = false
@@ -75,6 +90,15 @@ open class FilesPage(
     /** 高亮重扫的节流令牌：改动后延迟合并，避免每敲一个字都整篇重扫。 */
     private val highlightTick = Runnable { runHighlight() }
 
+    /** 单调编辑计数：TextWatcher 每次改动递增，供高亮缓存判「变过又变回来」。 */
+    private var editorEditRevision = 0L
+
+    /** 逻辑总行数缓存（OCR #821）：文本变化时增量维护，光标移动不再全文扫。 */
+    private var editorTotalLines = 1
+
+    /** beforeTextChanged 记下的被删段换行数，供增量计数。 */
+    private var pendingRemovedNewlines = 0
+
     private var wrapEnabled = false
 
     /** 有未保存修改。用于标题上的圆点，对应 VS Code 的脏标记。 */
@@ -89,6 +113,20 @@ open class FilesPage(
     private var current: File = host.root
     private var editing: File? = null
     private var originalText: String = ""
+
+    /**
+     * 这份正文读进来时识别出的编码。
+     *
+     * 编辑器按 UTF-8 硬读写会把 GBK 文本的汉字替换成 U+FFFD 再写回去，原内容不可逆丢失。
+     * 读入时记录编码，保存时按同一编码写回，界面只在非 UTF-8 时额外标出来。
+     */
+    private var editorCharset: java.nio.charset.Charset = Charsets.UTF_8
+
+    /** 行号槽与缩进参考线的合并刷新：按键后不必立刻整篇重建。 */
+    private val chromeTick = Runnable { refreshChromeHeavy() }
+
+    /** 长度没变时的脏比较：合并到一次，避免每个字符都整篇比较。 */
+    private val dirtyTick = Runnable { compareDirty() }
 
     /**
      * 正在浏览的压缩包（null 表示在普通目录里）。
@@ -130,16 +168,16 @@ open class FilesPage(
             }
         listScroll = scrolling()
         listColumn = scrollColumn(listScroll)
-        split.addView(paneSlot(listScroll, true))
-        split.addView(
+        split.addView(paneSlot(listScroll, true).also { leftSlot = it })
+        dividerView =
             View(host).apply {
                 setBackgroundColor(outline)
                 layoutParams = LinearLayout.LayoutParams(dp(0.7f), MATCH)
-            },
-        )
+            }
+        split.addView(dividerView)
         rightScroll = scrolling()
         rightColumn = scrollColumn(rightScroll)
-        split.addView(paneSlot(rightScroll, false))
+        split.addView(paneSlot(rightScroll, false).also { rightSlot = it })
         shell.addView(split, FrameLayout.LayoutParams(MATCH, MATCH))
         shell.addView(buildEditor(), FrameLayout.LayoutParams(MATCH, MATCH))
         current = resolveInitial()
@@ -162,17 +200,36 @@ open class FilesPage(
             return
         }
         val path = saved.optString("path")
-        if (path.isEmpty()) return
+        if (path.isEmpty()) {
+            // 文件被删除后解除绑定的标签：正文没有持久化，直接说明并关掉。
+            if (saved.optBoolean("detached")) {
+                toast("文件已被删除")
+                host.closePage(this)
+            }
+            return
+        }
         val file = File(path)
         if (!file.isFile) {
             toast("文件已不存在")
             host.closePage(this)
             return
         }
+        // 恢复持久化标签同样要守 2MB 上限，否则重启后可能把大文件整份读进内存。
+        if (file.length() > MAX_EDIT_BYTES) {
+            toast("文件超过 2 MB，未打开")
+            host.closePage(this)
+            return
+        }
+        // 文件页刚读过一遍正文：直接用它，别为了同一个文件再读一次。
+        val prefetched = host.takePrefetched(path)
+        if (prefetched != null) {
+            showEditor(file, prefetched.first, saved.optBoolean("markdown"), prefetched.second)
+            return
+        }
         readInto(
             file,
             onFail = { toast(it) },
-            done = { showEditor(file, it, saved.optBoolean("markdown")) },
+            done = { text, charset -> showEditor(file, text, saved.optBoolean("markdown"), charset) },
         )
     }
 
@@ -190,6 +247,65 @@ open class FilesPage(
     /** 编辑器页用：顶部菜单里的保存。 */
     protected fun saveCurrentFile() = saveEditor()
 
+    /**
+     * 已打开的标签切换 Markdown 模式。
+     *
+     * 「打开方式 → Markdown 编辑器」命中的是已有标签时，只改这个状态，不重建页面：
+     * 否则界面毫无变化，看起来像功能失效。
+     */
+    fun setMarkdownMode(on: Boolean) {
+        if (markdownMode == on) return
+        markdownMode = on
+        if (!on && ::markdownPreview.isInitialized && markdownPreview.visibility == View.VISIBLE) {
+            markdownPreview.visibility = View.GONE
+            editorBody.visibility = View.VISIBLE
+        }
+        refreshEditorTitle()
+    }
+
+    /**
+     * 编辑器持有的文件被改名或移动：把保存目标改到新路径。
+     *
+     * 不改的话保存会把旧路径的文件重新创建出来，改名后的文件永远收不到修改。
+     */
+    fun rebindEditorPath(
+        oldPath: String,
+        newFile: File,
+    ) {
+        val current = editing ?: return
+        if (current.absolutePath != oldPath) return
+        editing = newFile
+        loadedMtime = runCatching { newFile.lastModified() }.getOrDefault(loadedMtime)
+        sizeCachePath = null
+        refreshEditorTitle()
+        refreshCursorStatus()
+        toast("文件已移动到 ${newFile.name}")
+    }
+
+    /** 文件已被删除：保留正文，但解除保存目标，避免保存时把文件重新创建出来。 */
+    fun detachDeletedFile(path: String) {
+        val current = editing ?: return
+        if (current.absolutePath != path) return
+        // detach 时就把文件名留下：普通编辑器标签的 state 只有 path/markdown，
+        // 构造时的 saved 里没有 name；解除绑定后 path 也没了，不记这一笔
+        // 标签栏就退回通用的「编辑器」，用户分不清保留的是哪个文件（OCR medium）。
+        detachedName = current.name
+        editing = null
+        // 用独立的 detached 状态而不是 readOnlyPreview（#793）：
+        // 后者会强清 dirty 并让 hasUnsavedEditor 失效，未保存编辑被静默丢弃。
+        detachedFile = true
+        // 解除绑定后状态栏改走只读分支：字节数按当前正文算，并清掉旧路径的大小缓存。
+        previewBytes = editorInput.text
+            ?.toString()
+            ?.toByteArray(editorCharset)
+            ?.size
+            ?.toLong() ?: 0L
+        sizeCachePath = null
+        refreshEditorTitle()
+        refreshCursorStatus()
+        toast("文件已被删除，当前内容不再写回磁盘")
+    }
+
     /** 编辑器页用：顶部菜单里的关闭（会先问未保存的修改）。 */
     protected fun closeCurrentEditor() = closeEditor()
 
@@ -205,15 +321,38 @@ open class FilesPage(
         }
 
     private fun switchSide(side: Side) {
+        // 单栏时右栏不可见，不能把操作目标切到一个看不见的栏上。
+        if (!dualPane) return
         if (side == activeSide) return
         activeSide = side
+        applyPaneIndicator()
+    }
+
+    /** 活动栏用浅底色标出来：新建、复制、移动的落点由它决定，不能是隐藏状态。 */
+    private fun applyPaneIndicator() {
+        val activeColor =
+            com.google.android.material.color.MaterialColors.getColor(
+                host,
+                com.google.android.material.R.attr.colorSurfaceContainerLow,
+                android.graphics.Color.TRANSPARENT,
+            )
+        leftSlot?.setBackgroundColor(
+            if (dualPane && activeSide == Side.LEFT) activeColor else android.graphics.Color.TRANSPARENT,
+        )
+        rightSlot?.setBackgroundColor(
+            if (dualPane && activeSide == Side.RIGHT) activeColor else android.graphics.Color.TRANSPARENT,
+        )
     }
 
     private fun applyDualPane() {
         if (!::split.isInitialized) return
-        // 单栏时隐藏右栏；双栏时左右等宽。
-        rightScroll.visibility = if (dualPane) View.VISIBLE else View.GONE
-        (split.getChildAt(1) as? View)?.visibility = if (dualPane) View.VISIBLE else View.GONE
+        // 单栏时把右栏容器与分隔线一起隐藏；只藏分隔线会让右栏继续占半屏。
+        val visible = if (dualPane) View.VISIBLE else View.GONE
+        rightSlot?.visibility = visible
+        dividerView?.visibility = visible
+        rightScroll.visibility = visible
+        if (!dualPane) activeSide = Side.LEFT
+        applyPaneIndicator()
     }
 
     private fun operationDir(): File = if (dualPane && activeSide == Side.RIGHT) rightDir ?: current else current
@@ -231,11 +370,75 @@ open class FilesPage(
     }
 
     override fun onShown() {
-        if (!::listColumn.isInitialized) return
-        if (editor.visibility != View.VISIBLE) {
-            renderList()
-            renderRightPane()
+        // 编辑器页没有 listColumn：先判编辑器，否则这个短路会让切回编辑标签永远
+        // 不检查磁盘变化。
+        if (::editor.isInitialized && editor.visibility == View.VISIBLE) {
+            // 从设置页返回时同步代码字号、行号、换行与代码主题。
+            applyCodeDisplaySettings()
+            refreshEditorIfChangedOnDisk()
+            return
         }
+        if (!::listColumn.isInitialized) return
+        renderList()
+        renderRightPane()
+    }
+
+    /** 磁盘上的文件比载入时新：干净就静默重载，脏则保留当前内容并提示。 */
+    private fun refreshEditorIfChangedOnDisk(force: Boolean = false) {
+        val file = editing ?: return
+        if (!file.isFile) {
+            // mtime 归零会被当成「没有更新」，保存时静默重建文件。这里明确提示。
+            toast("文件已被外部删除，继续保存会重新创建它")
+            loadedMtime = 0L
+            return
+        }
+        if (file.length() > MAX_EDIT_BYTES) {
+            // 外部把文件撑过上限：不能静默 return，否则用户继续编辑陈旧内容，
+            // 保存时会用旧缓冲覆盖更大的磁盘文件。按冲突处理，保存前必须确认。
+            if (!externalConflict) {
+                externalConflict = true
+                toast("磁盘上的文件已超过编辑上限，当前内容保留；保存前会再确认")
+            }
+            return
+        }
+        val mtime = runCatching { file.lastModified() }.getOrDefault(0L)
+        if (!force && mtime <= loadedMtime) return
+        if (dirty) {
+            // 不推进 loadedMtime：否则这次冲突会被“记住已处理”，保存时直接覆盖外部改动。
+            externalConflict = true
+            toast("磁盘上的文件已被修改，当前未保存内容保留；保存前会再确认")
+            return
+        }
+        // 等长替换的判脏是去抖的（OCR r10）：读+解码可能超过 200ms 窗口，
+        // 先结算在途判脏再决定，否则刚打过的字被当成干净覆盖掉。
+        flushDirty()
+        if (dirty) {
+            externalConflict = true
+            toast("磁盘上的文件已被修改，当前未保存内容保留；保存前会再确认")
+            return
+        }
+        val token = ++reloadGeneration
+        readInto(
+            file,
+            onFail = { if (token == reloadGeneration && editing === file) toast(it) },
+            done = { text, charset ->
+                // 读在途时用户可能已打字（变脏）、切换文件或关掉编辑器：
+                // 迟到的结果直接丢弃，不能覆盖更新的内容。
+                // OCR r12：读之前的 flush 只关了那一段窗口——读+解码在途时
+                // 的等长编辑可能还在 200ms 去抖里，done 里判 dirty 前必须再结算。
+                flushDirty()
+                if (token != reloadGeneration || editing !== file || dirty) return@readInto
+                originalText = text
+                editorCharset = charset
+                loadedMtime = mtime
+                suppressEdits = true
+                editorInput.setText(text)
+                suppressEdits = false
+                runHighlight()
+                editorInput.post { refreshEditorChrome() }
+                toast("已重新载入磁盘内容")
+            },
+        )
     }
 
     override fun onBack(): Boolean {
@@ -266,12 +469,58 @@ open class FilesPage(
         }
     }
 
-    override fun saveState(): JSONObject = JSONObject().put("path", current.absolutePath).put("rightPath", rightDir?.absolutePath ?: "")
+    override fun saveState(): JSONObject {
+        val state =
+            JSONObject()
+                .put("path", current.absolutePath)
+                .put("rightPath", rightDir?.absolutePath ?: "")
+        // 编辑器页持久化的必须是被编辑文件，不是工作区根：否则重启后标签被当成
+        // 「文件已不存在」，用户的标签直接消失。
+        val editorVisible = ::editor.isInitialized && editor.visibility == View.VISIBLE
+        val file = editing
+        if (detachedFile) {
+            // 文件已被删除但正文还在（#787）：必须把 detached 一起持久化。
+            // 否则下一次 persist 会把 path 写成工作区根目录，重启后
+            // loadFileFromState 发现「不是文件」就提示文件不存在并关掉标签，
+            // 「保留正文并说明删除」的意图完全落空。
+            // JSONObject.remove 返回 void，不能接在链式 put 前面。
+            state.remove("path")
+            state
+                .put("detached", true)
+                // 优先用 detach 时记下的文件名；saved 里的 name 只在恢复出来的
+                // detached 标签上有，普通编辑器标签构造时没有这个键。
+                .put("name", detachedName.ifEmpty { saved.optString("name") })
+                .put("markdown", markdownMode)
+        } else if (file != null && (editorOnly || editorVisible)) {
+            state.put("path", file.absolutePath).put("markdown", markdownMode)
+        } else if (editorOnly && saved.optBoolean("readonly")) {
+            // 只读预览没有磁盘路径，沿用原来的 bufferKey，别把状态覆盖成根目录。
+            state
+                .put("readonly", true)
+                .put("name", saved.optString("name"))
+                .put("bufferKey", saved.optString("bufferKey"))
+        }
+        return state
+    }
 
-    override fun menuItems(): List<String> = listOf("回到工作区目录", "上一级", "刷新", "新建文件", "新建文件夹", if (dualPane) "切换为单栏" else "双栏显示")
+    override fun menuItems(): List<String> =
+        if (::editor.isInitialized && editor.visibility == View.VISIBLE) {
+            // 编辑器页不该出现「新建文件」这类与当前内容无关的动作。
+            listOf("保存", "关闭编辑器", "刷新")
+        } else {
+            listOf("回到工作区目录", "上一级", "刷新", "新建文件", "新建文件夹", if (dualPane) "切换为单栏" else "双栏显示")
+        }
 
     override fun onMenuItem(label: String) {
         when (label) {
+            "保存" -> {
+                saveEditor()
+            }
+
+            "关闭编辑器" -> {
+                closeEditor()
+            }
+
             "回到工作区目录" -> {
                 open(host.root)
             }
@@ -281,8 +530,13 @@ open class FilesPage(
             }
 
             "刷新" -> {
-                renderList()
-                renderRightPane()
+                // 编辑器页的「刷新当前标签」不能是空动作：重新读一次磁盘内容。
+                if (editor.visibility == View.VISIBLE) {
+                    refreshEditorIfChangedOnDisk(force = true)
+                } else {
+                    renderList()
+                    renderRightPane()
+                }
             }
 
             "新建文件" -> {
@@ -332,7 +586,7 @@ open class FilesPage(
                         switchSide(Side.RIGHT)
                         newFile()
                     },
-                    cardRow(R.drawable.ic_file, "复制到当前目录") { copyCurrentToRight() },
+                    cardRow(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
                 ),
             ),
         )
@@ -382,12 +636,42 @@ open class FilesPage(
             longClick = { showActions(file, Side.RIGHT) },
         )
 
-    /** 当前选中的文件（用于复制/移动到另一栏）。 */
+    /** 与聊天页同一套 Markdown 插件：表格/删除线/任务列表在预览里也要生效。 */
+    private val markwon by lazy {
+        com.coda.mobileui.MarkdownRender
+            .create(host)
+    }
+
+    /** 压缩包内预览：不可写，保存与关闭都不该走正常文件流程。 */
+    private var readOnlyPreview = false
+
+    private var loadedMtime = 0L
+
+    /** 异步重载代际：回调落地前复核，防止迟到的读覆盖新编辑或新文件。 */
+    private var reloadGeneration = 0
+
+    /** 磁盘内容在编辑器脏状态下变过：保存前必须再次确认，不能静默覆盖。 */
+    private var externalConflict = false
+
+    /**
+     * 目标文件已被删除，但正文留在编辑框里（#793）。
+     *
+     * 不复用 [readOnlyPreview]：那条分支会强清 dirty，关标签时把未保存编辑
+     * 当成干净直接丢弃，保存提示还会说「压缩包内文件只读」。
+     */
+    private var detachedFile = false
+
+    /** detach 时的文件名：持久化与标签栏都靠它，见 [detachDeletedFile]。 */
+    private var detachedName = ""
+
+/** 当前选中的文件（用于复制/移动到另一栏）。 */
     private var selectedFile: File? = null
 
     private fun pickFile(file: File) {
         selectedFile = file
-        toast("已选中 ${file.name}，可用右栏的「复制到此」")
+        toast("已选中 ${file.name}，可用右栏的「复制到右栏」")
+        // 选中态要在列表里看得见，不能只有一条 toast。
+        renderList()
         renderRightPane()
     }
 
@@ -424,18 +708,60 @@ open class FilesPage(
             return
         }
         host.background(
-            work = {
-                runCatching {
-                    if (file.renameTo(target)) true else file.copyRecursively(target) && file.deleteRecursively()
-                }.getOrDefault(false)
-            },
-            then = { ok ->
-                toast(if (ok) "已移动到 ${dir.name}" else "移动失败")
+            work = { moveOutcome(file, target) },
+            then = { outcome ->
+                when (outcome) {
+                    "ok" -> {
+                        host.onFilesMoved(file.absolutePath, target.absolutePath)
+                        toast("已移动到 ${dir.name}")
+                    }
+
+                    "exists" -> {
+                        toast("目标目录已有同名条目")
+                    }
+
+                    "copied-not-removed" -> {
+                        toast("已复制，但原文件删除失败，两处都还在")
+                    }
+
+                    else -> {
+                        toast("移动失败，已清理未完成的目标")
+                    }
+                }
                 renderList()
                 renderRightPane()
             },
+            // onError 在主线程：递归删除大半成品树会 ANR（#64）。
+            // moveOutcome 内部已在后台清理，这里只提示。
             onError = { toast("移动失败") },
         )
+    }
+
+    /**
+     * 在后台执行移动，返回结果代号。
+     *
+     * 三条硬要求（#510）：存在性检查与写入在同一次任务里做，避免检查后被别人占名；
+     * 拷贝中途失败要把半成品删掉，否则残树会让下次重试永远被「已存在」挡住；
+     * 源删不掉时不能反过来删目标——那会把唯一一份完整数据也丢掉。
+     */
+    private fun moveOutcome(
+        file: File,
+        target: File,
+    ): String {
+        if (target.exists()) return "exists"
+        if (file.renameTo(target)) return "ok"
+        val copied =
+            try {
+                file.copyRecursively(target, overwrite = false)
+            } catch (t: Throwable) {
+                runCatching { target.deleteRecursively() }
+                return "fail"
+            }
+        if (!copied) {
+            runCatching { target.deleteRecursively() }
+            return "fail"
+        }
+        return if (file.deleteRecursively()) "ok" else "copied-not-removed"
     }
 
     private fun copyFileToDir(
@@ -456,14 +782,38 @@ open class FilesPage(
             return
         }
         host.background(
-            work = { runCatching { file.copyRecursively(target, overwrite = false) }.getOrDefault(false) },
-            then = { ok ->
-                toast(if (ok) "已复制到 ${dir.name}" else "复制失败")
-                if (ok) {
+            work = {
+                // 与移动同理：检查放进任务里，失败时清掉半成品（#510）。
+                if (target.exists()) {
+                    "exists"
+                } else {
+                    val ok =
+                        try {
+                            file.copyRecursively(target, overwrite = false)
+                        } catch (t: Throwable) {
+                            runCatching { target.deleteRecursively() }
+                            false
+                        }
+                    if (ok) {
+                        "ok"
+                    } else {
+                        runCatching { target.deleteRecursively() }
+                        "fail"
+                    }
+                }
+            },
+            then = { outcome ->
+                when (outcome) {
+                    "ok" -> toast("已复制到 ${dir.name}")
+                    "exists" -> toast("同名文件已存在")
+                    else -> toast("复制失败，已清理未完成的目标")
+                }
+                if (outcome == "ok") {
                     renderList()
                     renderRightPane()
                 }
             },
+            // 同 moveToDir：清理在 work 块内做，主线程回调只提示。
             onError = { toast("复制失败") },
         )
     }
@@ -496,6 +846,8 @@ open class FilesPage(
             renderArchiveList(pack)
             return
         }
+        // 双栏时给左栏一个标题，与右栏的「右栏」对称；单栏不需要。
+        if (dualPane) listColumn.addView(groupHeader("左栏"))
         listColumn.addView(pathCard())
         listColumn.addView(groupSpacing())
         listColumn.addViews(
@@ -510,10 +862,35 @@ open class FilesPage(
             ),
         )
         listColumn.addView(groupSpacing())
-        val children =
-            runCatching {
-                current.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
-            }.getOrNull()
+        // 目录列举放后台（#64）：大目录 listFiles + 排序在主线程会明显卡顿。
+        // 捕获本次目录与代际，回来时目录已换就丢弃，避免旧结果覆盖新目录。
+        val dirSnapshot = current
+        val token = ++listGeneration
+        val loading = hint("正在读取目录…")
+        listColumn.addView(loading)
+        host.background(
+            work = {
+                runCatching {
+                    dirSnapshot.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                }.getOrNull()
+            },
+            then = then@{ children ->
+                if (token != listGeneration || current != dirSnapshot) return@then
+                // 只摘掉占位提示，骨架（路径卡、新建入口）保持不动。
+                listColumn.removeView(loading)
+                renderChildren(children)
+            },
+            onError = onError@{
+                if (token != listGeneration) return@onError
+                listColumn.removeView(loading)
+                listColumn.addView(hint("无法读取此目录"))
+                listColumn.addView(tail())
+            },
+        )
+    }
+
+    /** 目录内容渲染：只在主线程调用，数据已由后台读好。 */
+    private fun renderChildren(children: List<File>?) {
         if (children == null) {
             listColumn.addView(hint("无法读取此目录"))
             listColumn.addView(tail())
@@ -558,7 +935,34 @@ open class FilesPage(
      */
     private fun renderArchiveList(pack: File) {
         val kind = archiveKind.takeIf { it != ArchiveKit.Kind.UNKNOWN } ?: ArchiveKit.kindOf(pack)
-        val entries = ArchiveKit.list(pack, archivePath, host.env, kind)
+        // 列包放后台（#91）：ZIP 要遍历条目、TAR 要等 `tar -tf` 子进程，
+        // 几万条目的包在主线程足够 ANR，包内按返回也会卡。
+        val pathSnapshot = archivePath
+        val token = ++archiveGeneration
+        val loading = hint("正在读取压缩包…")
+        listColumn.addView(loading)
+        host.background(
+            work = { ArchiveKit.list(pack, pathSnapshot, host.env, kind) },
+            then = then@{ entries ->
+                if (token != archiveGeneration || archivePath != pathSnapshot) return@then
+                listColumn.removeView(loading)
+                renderArchiveEntries(pack, kind, entries)
+            },
+            onError = onError@{
+                if (token != archiveGeneration) return@onError
+                listColumn.removeView(loading)
+                listColumn.addView(hint("读取压缩包失败，可能已损坏或格式不支持"))
+                listColumn.addView(tail())
+            },
+        )
+    }
+
+    /** 压缩包内容渲染：只在主线程调用，条目已由后台列好。 */
+    private fun renderArchiveEntries(
+        pack: File,
+        kind: ArchiveKit.Kind,
+        entries: List<ArchiveKit.Entry>,
+    ) {
         listColumn.addView(
             infoCard(
                 R.drawable.ic_file,
@@ -587,7 +991,13 @@ open class FilesPage(
         )
         listColumn.addView(groupSpacing())
         if (entries.isEmpty()) {
-            listColumn.addView(hint(if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"))
+            // 「读不了」与「确实是空的」必须分开说：容器没就绪时 tar 分支只能返回空列表，
+            // 复用「没有条目」会让用户以为文件损坏或内容丢了。
+            val unavailable = ArchiveKit.unavailableReason(pack, host.env, kind)
+            val message =
+                unavailable
+                    ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
+            listColumn.addView(hint(message))
             listColumn.addView(tail())
             return
         }
@@ -665,6 +1075,9 @@ open class FilesPage(
     private fun exitArchive() {
         archive = null
         archivePath = ""
+        // 目录分支只递增 listGeneration：不作废包列表代际的话，
+        // 在途的压缩包列表回调仍会通过守卫，把包内卡片混进刚渲染的目录列表。
+        archiveGeneration++
         renderList()
     }
 
@@ -709,11 +1122,15 @@ open class FilesPage(
     ) {
         // 先把编辑目标清空：编辑器只用于阅读，保存动作没有可写目标，不会误改原包。
         editing = null
+        readOnlyPreview = true
+        markdownMode = false
+        editorCharset = Charsets.UTF_8
         originalText = content
+        previewBytes = content.toByteArray(Charsets.UTF_8).size.toLong()
         dirty = false
         editorRules = CodeHighlighter.detect(name)
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
-        editorTitle.text = "$name（压缩包内，只读）"
+        refreshEditorTitle()
         suppressEdits = true
         editorInput.setText(content)
         editorInput.setSelection(0)
@@ -738,14 +1155,26 @@ open class FilesPage(
                     extractZip(pack, target)
                 } else {
                     target.mkdirs()
-                    // 给 tar 一个上限：包损坏或体积很大时会一直挂着，
-                    // 后面每次进这个目录都卡在「正在解压…」。
+                    // tar 条目名与链接目标都要预检：绝对路径、.. 或指向目录外的链接
+                    // 会把文件写到目标目录之外。ZIP 分支已有同等校验。
+                    if (!tarEntriesSafe(pack, target)) {
+                        runCatching { target.deleteRecursively() }
+                        return@background false
+                    }
                     val r =
-                        host.env.exec(
-                            listOf("tar", "-xf", pack.absolutePath, "-C", target.absolutePath),
-                            timeoutMs = 300_000L,
-                        )
-                    r.ok
+                        runCatching {
+                            host.env.exec(
+                                listOf("tar", "-xf", pack.absolutePath, "-C", target.absolutePath),
+                                timeoutMs = 300_000L,
+                            )
+                        }.getOrNull()
+                    if (r == null || !r.ok) {
+                        // tar 失败/异常：清掉半解压的残树，否则重试永远撞「已存在」。
+                        runCatching { target.deleteRecursively() }
+                        false
+                    } else {
+                        true
+                    }
                 }
             },
             then = { ok ->
@@ -758,6 +1187,85 @@ open class FilesPage(
             },
             onError = { toast("解压失败") },
         )
+    }
+
+    /** tar 条目预检：拒绝绝对路径、`..` 组件与指向归档外的符号链接。 */
+    private fun tarEntriesSafe(
+        pack: File,
+        target: File,
+    ): Boolean {
+        val listed = host.env.exec(listOf("tar", "-tf", pack.absolutePath), timeoutMs = 60_000L)
+        if (!listed.ok) return false
+        // 必须先还原 GNU tar 的 C 风格转义再校验：`../evil` 可以被列成
+        // `\056\056/evil`，字面上既没有 `..` 组件也没有前导 `/`，直接判会放行。
+        val names =
+            listed.output
+                .lineSequence()
+                .filter { it.isNotBlank() }
+                .map { TarListing.unescape(it.removeSuffix("\r")) }
+                .toList()
+        if (names.any { !TarLinkSafety.memberSafe(it) }) return false
+        val detailed = host.env.exec(listOf("tar", "-tvf", pack.absolutePath), timeoutMs = 60_000L)
+        // 详细列表拿不到就无从判断链接：必须判不安全（#792）。
+        // 旧实现在这里直接跳过整段校验并返回 true，等于 fail-open。
+        if (!TarLinkSafety.listingUsable(detailed.ok, detailed.output)) return false
+        // 已列举的成员集合：硬链接的目标必须在其中（#792）。
+        // 与 symlinks/symlinkTargets 同一套组件规范化：硬链接目标按这套键查成员。
+        val known = names.map { n -> n.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/") }.toSet()
+        val root = target.absolutePath
+        val lines =
+            detailed.output
+                .lineSequence()
+                .filter { it.isNotBlank() }
+                .toList()
+        // 第一趟：收集全部符号链接成员及其目标。目标路径的中间组件也可能
+        // 是链接（OCR high），必须能按目标展开而不是只按字面深度消 `..`。
+        val symlinks = HashSet<String>()
+        val symlinkTargets = HashMap<String, String>()
+        for (line in lines) {
+            val first = line.firstOrNull()
+            if (first != 'l' && first != 'h') continue
+            val link = TarListing.parseLink(line)
+            if (link == null) {
+                // 是链接行却解析不出（例如名字里含多个 " -> "，无法无歧义切分）：
+                // 不能当成普通文件放行。
+                AppLog.w("FilesPage", "拒绝无法解析的链接行")
+                return false
+            }
+            if (!link.hardLink) {
+                // 键按组件规范化（去 . 与空段）：成员名可以合法含 `a/./s`、`a//s`，
+                // 只去尾部斜杠会让解析前缀永远对不上（OCR 复审 high）。
+                val key =
+                    link.path
+                        .split('/')
+                        .filter { it.isNotEmpty() && it != "." }
+                        .joinToString("/")
+                // 同名链接成员出现两次：解压器按顺序逐个物化，中间的成员
+                // 会经过**前一个**目标解析，而校验只看最后一个是绕过（OCR medium）。
+                // 无法按出现顺序逐段核实，直接拒绝整个归档（fail-closed）。
+                if (!symlinks.add(key)) {
+                    AppLog.w("FilesPage", "拒绝重复的符号链接成员：$key")
+                    return false
+                }
+                symlinkTargets[key] = link.target
+            }
+        }
+        for (line in lines) {
+            val link = TarListing.parseLink(line) ?: continue
+            val ok =
+                if (link.hardLink) {
+                    TarLinkSafety.hardLinkStaysInside(root, link.path, link.target, known, symlinks)
+                } else {
+                    // 相对目标按链接自身所在目录解析，不是解压根（#792）；
+                    // 目标经过其他链接成员时按那条链接的目标展开（OCR high）。
+                    TarLinkSafety.linkStaysInside(root, link.path, link.target, symlinks, symlinkTargets)
+                }
+            if (!ok) {
+                AppLog.w("FilesPage", "拒绝越界链接：${link.path} -> ${link.target}")
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -784,30 +1292,53 @@ open class FilesPage(
                     }
                     if (e.isDirectory) {
                         out.mkdirs()
-                    } else {
-                        out.parentFile?.mkdirs()
+                        continue
+                    }
+                    out.parentFile?.mkdirs()
+                    // 边写边计数（#65）：原来是整条 copyTo 完再看 out.length()，
+                    // 单个超大条目可以一口气写满磁盘，上限形同虚设。
+                    // 而且超限时只 return@use 跳出当前条目、循环继续，最后仍返回 true，
+                    // 界面照样提示「已解压」。现在超限即删半成品、整体判失败。
+                    val ok =
                         zf.getInputStream(e).use { input ->
-                            out.outputStream().use { output -> input.copyTo(output) }
+                            out.outputStream().use { output ->
+                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                var over = false
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    extracted += read
+                                    if (extracted > MAX_EXTRACT_BYTES) {
+                                        over = true
+                                        break
+                                    }
+                                    output.write(buffer, 0, read)
+                                }
+                                !over
+                            }
                         }
-                        // 解压总量保护：压缩包里一个条目声明的大小可以和实际写出量差很多
-                        // （解压炸弹），磁盘写满后整个工作区都用不了。
-                        extracted += out.length()
-                        if (extracted > MAX_EXTRACT_BYTES) {
-                            AppLog.w(TAG, "解压中断：累计超过上限 $MAX_EXTRACT_BYTES 字节")
-                            return@use
-                        }
+                    if (!ok) {
+                        // 只删当前条目不够：先前解出的文件全部留在 target，
+                        // 重试永远被「同名目录已存在」挡住。整棵半成品一起清。
+                        runCatching { target.deleteRecursively() }
+                        AppLog.w(TAG, "解压中断：累计超过上限 $MAX_EXTRACT_BYTES 字节")
+                        return@use false
                     }
                 }
+                true
             }
-            true
-        }.getOrDefault(false)
+        }.getOrElse {
+            // 中途抛异常同样要清残树，与 move/copy 的清理契约一致。
+            runCatching { target.deleteRecursively() }
+            false
+        }
 
     private fun pathCard(): View {
-        val count = runCatching { current.list()?.size ?: 0 }.getOrDefault(0)
+        // 不在这里同步 list()：目录项数由后台读完后补（#64）。
         return infoCard(
             R.drawable.ic_folder,
             current.name.ifEmpty { current.absolutePath },
-            listOf("${current.absolutePath} · $count 项"),
+            listOf(current.absolutePath),
             click = { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } },
         )
     }
@@ -822,7 +1353,13 @@ open class FilesPage(
                 ArchiveKit.isArchive(file) -> R.drawable.ic_archive
                 else -> fileIcon(file.name)
             }
-        val trailing = if (isDir) null else readableSize(file.length())
+        val selected = dualPane && selectedFile == file
+        val trailing =
+            when {
+                selected -> "✓ 已选"
+                isDir -> null
+                else -> readableSize(file.length())
+            }
         val detail =
             if (isDir) {
                 val count = runCatching { file.list()?.size ?: 0 }.getOrDefault(0)
@@ -854,15 +1391,9 @@ open class FilesPage(
     }
 
     private fun fileIcon(name: String): Int {
-        val lower = name.lowercase()
-        return when {
-            lower.endsWith(".md") || lower.endsWith(".txt") -> R.drawable.ic_file
-
-            lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                lower.endsWith(".webp") || lower.endsWith(".gif") -> R.drawable.ic_file
-
-            else -> R.drawable.ic_file
-        }
+        // OCR low #513：所有分支原本都返回同一图标，看似按类型区分的 when 是死代码。
+        // 目前只有一种文件图标，直接返回；将来要区分类型时再在这里加分支。
+        return R.drawable.ic_file
     }
 
     // -------------------------------------------------------------- 文件操作
@@ -969,6 +1500,10 @@ open class FilesPage(
     }
 
     private fun rename(file: File) {
+        protectedReason(file)?.let {
+            toast(it)
+            return
+        }
         inputSheet("重命名", file.name) { name ->
             val target = File(file.parentFile, name)
             if (target.exists()) {
@@ -977,6 +1512,7 @@ open class FilesPage(
             }
             val ok = runCatching { file.renameTo(target) }.getOrDefault(false)
             if (ok) {
+                host.onFilesMoved(file.absolutePath, target.absolutePath)
                 renderList()
             } else {
                 toast("重命名失败")
@@ -985,6 +1521,17 @@ open class FilesPage(
     }
 
     private fun move(file: File) {
+        protectedReason(file)?.let {
+            toast(it)
+            return
+        }
+        val srcCanonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val rootCanonical = runCatching { host.root.canonicalPath }.getOrDefault(host.root.absolutePath)
+        // 工作区自身或它的上级被移走，标签、配置与 rootfs 全部失效。
+        if (rootCanonical == srcCanonical || rootCanonical.startsWith(srcCanonical + File.separator)) {
+            toast("不能移动工作区目录或它的上级目录")
+            return
+        }
         DirectoryPicker.show(host, "移动到目录", current) { targetDir ->
             val target = File(targetDir, file.name)
             if (target.absolutePath == file.absolutePath) return@show
@@ -1007,6 +1554,7 @@ open class FilesPage(
             }
             val ok = runCatching { file.renameTo(target) }.getOrDefault(false)
             if (ok) {
+                host.onFilesMoved(file.absolutePath, target.absolutePath)
                 renderList()
             } else {
                 toast("移动失败")
@@ -1031,9 +1579,20 @@ open class FilesPage(
             )
         }
         sheet.primaryAction("删除") {
-            val ok = runCatching { deleteRecursive(file) }.getOrDefault(false)
             sheet.dismiss()
-            if (ok) renderList() else toast("删除失败")
+            toast("正在删除…")
+            // 递归删除可能遍历上万个文件，放主线程会 ANR（#64）。
+            host.background(
+                work = { runCatching { deleteRecursive(file) }.getOrDefault(false) },
+                then = { ok ->
+                    if (ok) {
+                        host.onFilesDeleted(file.absolutePath)
+                        renderList()
+                    } else {
+                        toast("删除失败")
+                    }
+                },
+            )
         }
         sheet.secondaryAction("取消") { sheet.dismiss() }
         sheet.show()
@@ -1049,12 +1608,37 @@ open class FilesPage(
     private fun protectedReason(file: File): String? {
         val path = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val rootPath = runCatching { host.root.canonicalPath }.getOrDefault(host.root.absolutePath)
+        // 共享存储上的 /sdcard 是链接，canonical 之后是 /storage/emulated/0；
+        // 只按字面量比较会漏掉它，所以两套写法都要在名单里。
+        val blockedRoots =
+            setOf(
+                "/",
+                "/sdcard",
+                "/mnt",
+                "/mnt/sdcard",
+                "/storage",
+                "/storage/emulated",
+                "/storage/emulated/0",
+                "/data",
+                "/system",
+                "/vendor",
+                "/product",
+                "/apex",
+                "/proc",
+                "/sys",
+                "/dev",
+            )
         return when {
             path == rootPath -> {
                 "工作区根目录不能删除或移动"
             }
 
-            path == "/" || path == "/sdcard" || path == "/storage" || path == "/storage/emulated" -> {
+            // 工作区的祖先目录同样不能动：删掉 /sdcard/Coda 会连带删掉工作区与 .coda 配置。
+            rootPath.startsWith(path.trimEnd('/') + "/") -> {
+                "工作区所在的上级目录不能删除或移动"
+            }
+
+            path in blockedRoots -> {
                 "系统目录不能删除或移动"
             }
 
@@ -1068,8 +1652,15 @@ open class FilesPage(
         }
     }
 
+    /** 符号链接本身不能当目录展开，否则删除会顺着链接清掉目标内容。 */
+    private fun isSymlink(file: File): Boolean =
+        runCatching {
+            java.nio.file.Files
+                .isSymbolicLink(file.toPath())
+        }.getOrDefault(false)
+
     private fun deleteRecursive(file: File): Boolean {
-        if (file.isDirectory) {
+        if (file.isDirectory && !isSymlink(file)) {
             file.listFiles()?.forEach { deleteRecursive(it) }
         }
         return file.delete()
@@ -1100,12 +1691,17 @@ open class FilesPage(
     private fun newFolder() {
         inputSheet("新建文件夹", "new-folder") { name ->
             val target = File(operationDir(), name)
+            // OCR low #515：同名已存在与无权限会落到同一条「创建失败」，先分辨出来。
+            if (target.exists()) {
+                toast("同名条目已存在")
+                return@inputSheet
+            }
             val ok = target.mkdirs()
             if (ok) {
                 renderList()
                 renderRightPane()
             } else {
-                toast("创建失败")
+                toast("创建失败（可能没有写入权限）")
             }
         }
     }
@@ -1163,6 +1759,15 @@ open class FilesPage(
     // -------------------------------------------------------------- 文本编辑
 
     private fun buildEditor(): View {
+        // 外观页的代码显示设置之前只写不读：字号、行号、换行在这里真正生效。
+        val codeStore =
+            com.coda.mobileui.SettingsStore
+                .get(host)
+        wrapEnabled = codeStore.wrapLongLines
+        val codeSizeSp =
+            SettingsStore.CODE_FONT_SIZES[
+                codeStore.codeFontSizeIndex.coerceIn(SettingsStore.CODE_FONT_SIZES.indices),
+            ]
         editor =
             LinearLayout(host).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1222,12 +1827,14 @@ open class FilesPage(
             android.widget.HorizontalScrollView(host).apply {
                 isHorizontalScrollBarEnabled = false
                 setBackgroundColor(surface)
+                // 行号显示由外观页控制：关掉时整条槽一起隐藏，不留下空白边。
+                visibility = if (codeStore.showLineNumbers) View.VISIBLE else View.GONE
                 layoutParams = LinearLayout.LayoutParams(WRAP, MATCH)
             }
         editorGutterText =
             TextView(host).apply {
                 typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, codeSizeSp)
                 setTextColor(onSurfaceVariant)
                 setPadding(dp(12f), dp(6f), dp(10f), dp(14f))
             }
@@ -1249,7 +1856,7 @@ open class FilesPage(
         editorInput =
             EditorInput(host).apply {
                 typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, codeSizeSp)
                 setTextColor(onSurface)
                 setBackgroundColor(0x00000000)
                 gravity = Gravity.TOP or Gravity.START
@@ -1258,6 +1865,9 @@ open class FilesPage(
                     InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 setPadding(dp(6f), dp(6f), dp(14f), dp(14f))
                 isVerticalScrollBarEnabled = true
+                // 与 wrapEnabled 的初始值（自动换行关）保持一致：默认长行横向滚动，
+                // 否则界面说「已关闭换行」但实际仍是折行。
+                setHorizontallyScrolling(!wrapEnabled)
                 layoutParams = android.widget.FrameLayout.LayoutParams(MATCH, MATCH)
                 onCaretLine = { refreshEditorChrome() }
                 setOnKeyListener { view, code, event -> handleEditorKey(view, code, event) }
@@ -1268,7 +1878,19 @@ open class FilesPage(
                             st: Int,
                             c: Int,
                             a: Int,
-                        ) = Unit
+                        ) {
+                            // 记下被删段的换行数（OCR r10）：onTextChanged 只数
+                            // 新增段，总行数增量维护，不再每键 O(n) 全文扫。
+                            pendingRemovedNewlines =
+                                if (s != null && c > 0) {
+                                    var n = 0
+                                    val end = (st + c).coerceAtMost(s.length)
+                                    for (k in st until end) if (s[k] == '\n') n++
+                                    n
+                                } else {
+                                    0
+                                }
+                        }
 
                         override fun onTextChanged(
                             s: CharSequence?,
@@ -1277,6 +1899,17 @@ open class FilesPage(
                             c: Int,
                         ) {
                             // 改动后立刻重画脏标记、行号与光标位置，高亮交给节流令牌合并。
+                            // 单调编辑计数：节流窗口内 A→B→A 内容指纹不变，
+                            // 但 replace 已丢替换区内的 span，靠计数才能判出要重建。
+                            editorEditRevision++
+                            // 增量维护总行数（OCR r10）：只数新增段，减去
+                            // beforeTextChanged 记下的被删段，按键不再 O(n)。
+                            var added = 0
+                            if (s != null && c > 0) {
+                                val end = (st + c).coerceAtMost(s.length)
+                                for (k in st until end) if (s[k] == '\n') added++
+                            }
+                            editorTotalLines = (editorTotalLines + added - pendingRemovedNewlines).coerceAtLeast(1)
                             refreshDirty()
                             refreshEditorChrome()
                             host.scheduleHighlight(highlightTick)
@@ -1287,7 +1920,12 @@ open class FilesPage(
                         override fun afterTextChanged(s: android.text.Editable?) = Unit
                     },
                 )
-                setOnScrollChangeListener { _, _, _, _, _ -> editorGutter.scrollTo(0, 0) }
+                setOnScrollChangeListener { _, _, _, _, _ ->
+                    editorGutter.scrollTo(0, 0)
+                    // 行号槽是独立 View，不跟正文一起滚：按 scrollY 整体上移，
+                    // 否则长文件滚到中段后行号仍停在第一行。
+                    editorGutterText.translationY = -editorInput.scrollY.toFloat()
+                }
             }
         editorCanvas.addView(editorInput)
         editorCanvas.addView(
@@ -1330,9 +1968,6 @@ open class FilesPage(
         }
         val preview = markdownPreview.visibility != View.VISIBLE
         if (preview) {
-            val markwon =
-                io.noties.markwon.Markwon
-                    .create(host)
             markwon.setMarkdown(markdownPreviewText, editorInput.text.toString())
         }
         markdownPreview.visibility = if (preview) View.VISIBLE else View.GONE
@@ -1373,6 +2008,9 @@ open class FilesPage(
 
         /** 画几级竖线；0 表示内容无缩进，一条也不画。 */
         var levels: Int = 0
+
+        /** 正文左内边距：竖线要和正文同一个起点，否则整体偏左。 */
+        var offsetPx: Float = 0f
         var guideColor: Int = android.graphics.Color.GRAY
 
         override fun onDraw(canvas: android.graphics.Canvas) {
@@ -1384,7 +2022,7 @@ open class FilesPage(
                     strokeWidth = 1f
                 }
             var level = 0
-            var x = stepPx
+            var x = offsetPx + stepPx
             while (level < levels && x < width) {
                 canvas.drawLine(x, 0f, x, height.toFloat(), paint)
                 level++
@@ -1394,55 +2032,183 @@ open class FilesPage(
     }
 
     /**
-     * 当前行底：从行首铺到行尾的半透明色块，随主题。
+     * 当前行底色：从行首铺到行尾的半透明色块，随主题。
      *
-     * 用 BackgroundColorSpan 而不是 ReplacementSpan：后者会接管整段绘制，连带吞掉这一行
-     * 的语法着色。范围铺到行尾，因此行尾空白也会被盖住，视觉上仍是整行。
+     * 用 LineBackgroundSpan 而不是 BackgroundColorSpan：后者对空行、行尾空白都画不出宽度，
+     * 空行时光标所在行没有底色。LineBackgroundSpan 按行绘制整行矩形，颜色由调用方给。
      */
     private class CurrentLineSpan(
-        color: Int,
-    ) : android.text.style.BackgroundColorSpan(color)
+        private val color: Int,
+    ) : android.text.style.LineBackgroundSpan {
+        override fun drawBackground(
+            canvas: android.graphics.Canvas,
+            paint: android.graphics.Paint,
+            left: Int,
+            right: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            lineNumber: Int,
+        ) {
+            // paint 是接下来画正文用的 TextPaint：改完必须还原，
+            // 否则半透明底色与 FILL 会泄漏进后续文字绘制。
+            val oldColor = paint.color
+            val oldStyle = paint.style
+            paint.color = color
+            paint.style = android.graphics.Paint.Style.FILL
+            canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
+            paint.color = oldColor
+            paint.style = oldStyle
+        }
+    }
+
+    // ---- 行号槽：结构（编号串）与光标高亮分离缓存（OCR #821）----
+    // 原来每次刷新都全文扫描 + 每条视觉行分配 ForegroundColorSpan 重建整串，
+    // 光标移动也要付 O(n)。现在结构只在文本/宽度变化时重建；
+    // 光标移动只换 active span；滚动只平移 translationY，不重建。
+    private var gutterStructureKey = ""
+    private var gutterNumbers = IntArray(0)
+
+    /** 每条视觉行编号在串内的 [start,end)：结构重建时一次算好，光标移动 O(1) 取。 */
+    private var gutterLineOffsets = IntArray(0)
+    private var gutterActiveLine = -1
+    private var gutterActiveSpans = emptyList<Any>()
 
     /** 行号槽的一行：当前行用主题色加粗，其余用弱化色。 */
     private fun gutterMarkup(): android.text.SpannableString {
-        val lines = editorInput.lineCount.coerceAtLeast(1)
-        val current = caretLine()
-        val builder = StringBuilder()
-        for (i in 1..lines) {
-            builder.append(i)
-            if (i < lines) builder.append('\n')
-        }
-        val text = android.text.SpannableString(builder.toString())
-        var offset = 0
-        for (i in 1..lines) {
-            val end = offset + i.toString().length
-            val active = i == current
-            text.setSpan(
-                android.text.style.ForegroundColorSpan(if (active) primary else onSurfaceVariant),
-                offset,
-                end,
-                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            if (active) {
-                text.setSpan(
-                    android.text.style.StyleSpan(Typeface.BOLD),
-                    offset,
-                    end,
-                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        val text = editorInput.text ?: android.text.SpannableString("")
+        val layout = editorInput.layout
+        val visualCount = editorInput.lineCount.coerceAtLeast(1)
+        // 结构键：编辑计数 + 视觉行数 + 宽度。换行开关/字号变化会改变
+        // 视觉行数或宽度，同样触发重建；纯光标移动不会。
+        val key = "$editorEditRevision:$visualCount:${editorInput.width}"
+        if (key != gutterStructureKey) {
+            // 自动换行后一条逻辑行会拆成多条视觉行：续行留空号，
+            // 否则同一逻辑行会出现好几个编号，与「转到行」和状态栏的口径对不上。
+            val numbers = IntArray(visualCount)
+            var logical = 0
+            var scanned = 0
+            for (i in 0 until visualCount) {
+                val start =
+                    if (layout != null) {
+                        runCatching { layout.getLineStart(i) }.getOrDefault(scanned)
+                    } else {
+                        scanned
+                    }
+                var startsLogical = i == 0
+                while (scanned < start && scanned < text.length) {
+                    if (text[scanned] == '\n') startsLogical = true
+                    scanned++
+                }
+                if (startsLogical) logical++
+                numbers[i] = if (startsLogical) logical else -1
+            }
+            val builder = StringBuilder()
+            for (i in 0 until visualCount) {
+                val n = numbers[i]
+                if (n > 0) builder.append(n) else builder.append(' ')
+                if (i < visualCount - 1) builder.append('\n')
+            }
+            val markup = android.text.SpannableString(builder.toString())
+            // 非当前行统一一个弱化色 span：不再每行分配一个对象。
+            if (builder.isNotEmpty()) {
+                markup.setSpan(
+                    android.text.style.ForegroundColorSpan(onSurfaceVariant),
+                    0,
+                    builder.length,
+                    android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE,
                 )
             }
-            offset = end + 1
+            // 逐行偏移一次算好（OCR r10）：光标移动不再走到光标行为止的
+            // 全部行、也不再为每行分配 n.toString()。
+            val offsets = IntArray(visualCount * 2)
+            var off = 0
+            for (i in 0 until visualCount) {
+                val n = numbers[i]
+                val len = if (n > 0) n.toString().length else 1
+                offsets[i * 2] = off
+                offsets[i * 2 + 1] = off + len
+                off += len + 1
+            }
+            gutterLineOffsets = offsets
+            gutterNumbers = numbers
+            gutterActiveLine = -1
+            gutterActiveSpans = emptyList()
+            // 必须按 SPANNABLE 缓冲存（OCR r10 critical）：默认 NORMAL 会把
+            // SpannableString 拷成 SpannedString，后面的强转直接 ClassCastException。
+            editorGutterText.setText(markup, android.widget.TextView.BufferType.SPANNABLE)
+            gutterStructureKey = key
         }
-        return text
+        updateGutterActive()
+        return editorGutterText.text as android.text.SpannableString
     }
 
-    /** 插入点所在行（1 起），把换行显示也算进去，与行号槽一致。 */
+    /** 光标行变化时只摘旧 active span、贴新的，O(1)。 */
+    private fun updateGutterActive() {
+        val markup = editorGutterText.text as? android.text.SpannableString ?: return
+        val current = caretLine()
+        if (current == gutterActiveLine) return
+        for (s in gutterActiveSpans) markup.removeSpan(s)
+        gutterActiveSpans = emptyList()
+        gutterActiveLine = current
+        val numbers = gutterNumbers
+        val offsets = gutterLineOffsets
+        for (i in numbers.indices) {
+            if (numbers[i] == current) {
+                val offset = offsets[i * 2]
+                val end = offsets[i * 2 + 1]
+                val color = android.text.style.ForegroundColorSpan(primary)
+                val bold = android.text.style.StyleSpan(Typeface.BOLD)
+                markup.setSpan(color, offset, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                markup.setSpan(bold, offset, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                gutterActiveSpans = listOf(color, bold)
+                return
+            }
+        }
+    }
+
+    // 行首偏移索引：只在文本变化时重建（一次 O(n)），光标移动二分 O(log n)。
+    private var caretIndexRevision = -1L
+    private var caretLineStarts = IntArray(0)
+
+    /** 插入点所在的逻辑行（1 起），按换行符数，与「转到行」一致。 */
     private fun caretLine(): Int {
-        val layout = editorInput.layout ?: return 1
-        val length = editorInput.text?.length ?: 0
-        val offset = editorInput.selectionStart.coerceIn(0, length)
-        val raw = runCatching { layout.getLineForOffset(offset) }.getOrDefault(0)
-        return raw + 1
+        val text = editorInput.text ?: return 1
+        val offset = editorInput.selectionStart.coerceIn(0, text.length)
+        if (caretIndexRevision != editorEditRevision) {
+            // 两趟原始数组（OCR r10）：ArrayList<Int> 会把每个换行位置装箱，
+            // 短行大文件是几十万个 Integer 外加一次数组复制。
+            var count = 1
+            for (i in 0 until text.length) if (text[i] == '\n') count++
+            val starts = IntArray(count)
+            starts[0] = 0
+            var k = 1
+            for (i in 0 until text.length) {
+                if (text[i] == '\n') {
+                    starts[k] = i + 1
+                    k++
+                }
+            }
+            caretLineStarts = starts
+            caretIndexRevision = editorEditRevision
+        }
+        var lo = 0
+        var hi = caretLineStarts.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (caretLineStarts[mid] <= offset) lo = mid else hi = mid - 1
+        }
+        return lo + 1
+    }
+
+    /** 文本的逻辑行数（按 `\n` 数），与自动换行无关。 */
+    private fun logicalLineCount(text: CharSequence): Int {
+        var lines = 1
+        for (ch in text) if (ch == '\n') lines++
+        return lines
     }
 
     /** 当前行底色：铺满插入点所在那一整个显示行。 */
@@ -1456,19 +2222,24 @@ open class FilesPage(
         // 拿旧行界来对新空文本 setSpan(0, 1)——IndexOutOfBoundsException 的根源。
         if (text.isEmpty()) return
         val length = text.length
+        // 光标停在末尾的空行上（OCR low #828）：此时 start == length，任何向前扩一格的
+        // span 都会盖住上一行的换行符，把底色画到上一行去。这帧直接跳过。
+        if (length > 0 && text[length - 1] == '\n' && editorInput.selectionStart >= length) return
         val layout = editorInput.layout ?: return
         val offset = editorInput.selectionStart.coerceIn(0, length)
         val line = runCatching { layout.getLineForOffset(offset) }.getOrDefault(0)
         // 行界来自 layout，而 layout 在文本刚变、重新测量前是旧值：两边都夹紧到
         // 当前文本长度，宁可这帧画短，也不能越界崩溃。
         val start = layout.getLineStart(line).coerceIn(0, length)
-        val end = layout.getLineVisibleEnd(line).coerceAtLeast(start).coerceIn(0, length)
-        if (end <= start) return
+        val rawEnd = layout.getLineVisibleEnd(line).coerceAtLeast(start).coerceIn(0, length)
+        // 空行时可见末尾等于行首：扩一个字符，让 LineBackgroundSpan 仍能落在这一行上。
+        val end = if (rawEnd > start) rawEnd else (start + 1).coerceAtMost(length)
+        if (end <= start && length == 0) return
         text.setSpan(
             CurrentLineSpan(currentLineTint),
-            start,
-            end,
-            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            if (end > start) start else (start - 1).coerceAtLeast(0),
+            if (end > start) end else start,
+            android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE,
         )
     }
 
@@ -1484,13 +2255,26 @@ open class FilesPage(
         return (color and 0x00FFFFFF) or (a shl 24)
     }
 
-    /** 光标随时可能动：行号、当前行底、缩进参考线、底部状态一起刷新。 */
+    /** 光标随时可能动：当前行底与底部状态立刻更新，行号槽合并到一次刷新。 */
     private fun refreshEditorChrome() {
         if (!::editorGutterText.isInitialized) return
         if (editor.visibility != View.VISIBLE) return
-        editorGutterText.text = gutterMarkup()
         refreshCurrentLine()
         refreshCursorStatus()
+        // 行号槽要按视觉行重建整串 span，缩进参考线要遍历全文：按键时先不重建，
+        // 合并到一次延迟刷新，避免每个字符都做一遍全量扫描。
+        editorInput.removeCallbacks(chromeTick)
+        editorInput.postDelayed(chromeTick, 60L)
+    }
+
+    /** 行号与缩进参考线的重建：延迟合并后执行。 */
+    private fun refreshChromeHeavy() {
+        if (!::editorGutterText.isInitialized) return
+        if (editor.visibility != View.VISIBLE) return
+        // gutterMarkup 内部已按 SPANNABLE 写入并贴好 active span；
+        // 这里不能再赋值一遍（默认 setText 会拷成 SpannedString 丢可变性）。
+        gutterMarkup()
+        editorGutterText.translationY = -editorInput.scrollY.toFloat()
         refreshIndentGuides()
     }
 
@@ -1504,6 +2288,8 @@ open class FilesPage(
         editorGuide.visibility = View.VISIBLE
         val paint = editorInput.paint
         editorGuide.stepPx = paint.measureText(indentUnit)
+        // 竖线从正文的左内边距起算，否则每条线都比对应缩进偏左一个 padding。
+        editorGuide.offsetPx = editorInput.paddingLeft.toFloat()
         // 级别 = 文本里最深一层缩进占几个缩进单位，按真实内容来画，
         // 空文件、顶格写的内容都是 0 条线。
         editorGuide.levels = maxIndentLevels(editorInput.text?.toString() ?: "", indentUnit)
@@ -1538,11 +2324,48 @@ open class FilesPage(
     /** 标题上的脏标记：与 VS Code 的未保存圆点同一语义，未改动则撤下。 */
     private fun refreshDirty() {
         if (suppressEdits) return
-        val file = editing ?: return
+        if (readOnlyPreview) {
+            // 压缩包内预览不可写：内容变化不进脏状态，关闭时不提示。
+            dirty = false
+            return
+        }
+        // detached（文件被删）仍要跟踪脏标记（#793）：正文还在编辑框里。
+        if (editing == null && !detachedFile) return
+        val text = editorInput.text ?: return
+        // 长度一变就能断定有改动：不必每个字符都把整篇复制出来比较。
+        if (text.length != originalText.length) {
+            if (!dirty) {
+                dirty = true
+                refreshEditorTitle()
+            }
+            return
+        }
+        // 长度相同（替换字符、撤销回原文）才需要逐字比较，合并到一次延迟检查。
+        editorInput.removeCallbacks(dirtyTick)
+        editorInput.postDelayed(dirtyTick, 200L)
+    }
+
+    /** 长度没变时的完整比较：替换单个字符、撤销回原文都靠它判定。 */
+    private fun compareDirty() {
+        if (suppressEdits) return
+        if (readOnlyPreview) return
+        if (editing == null && !detachedFile) return
         val changed = editorInput.text.toString() != originalText
         if (changed == dirty) return
         dirty = changed
-        editorTitle.text = if (changed) "${file.name} ·" else file.name
+        refreshEditorTitle()
+    }
+
+    /** 标题由文件名、Markdown、只读与脏点共同决定，避免几处赋值互相覆盖。 */
+    private fun refreshEditorTitle() {
+        val name = editing?.name ?: saved.optString("name").ifEmpty { "预览" }
+        val parts = mutableListOf(name)
+        if (markdownMode) parts += "Markdown"
+        if (readOnlyPreview) parts += "只读"
+        // 非 UTF-8 显式标出来：保存会按这个编码写回，用户需要能看见。
+        if (editorCharset != Charsets.UTF_8) parts += editorCharset.name()
+        val base = parts.joinToString(" · ")
+        editorTitle.text = if (dirty) "$base •" else base
     }
 
     /**
@@ -1676,8 +2499,89 @@ open class FilesPage(
     /** 按当前文件的扩展名取词法规则。 */
     private fun rulesFor(file: File): LanguageRules? = CodeHighlighter.detect(file.name)
 
-    /** 从主题属性取高亮配色，深浅模式各自成立，不写死颜色。 */
-    private fun palette(): CodePalette =
+    /**
+     * 代码配色：外观页选的代码主题在这里生效。
+     *
+     * 0 默认用主题属性（跟随深浅与主色），其余四套是固定色板，按当前深浅模式各取一套。
+     */
+    private fun palette(): CodePalette {
+        val store =
+            com.coda.mobileui.SettingsStore
+                .get(host)
+        val dark =
+            (
+                host.resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            ) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val index = if (dark) store.codeThemeDarkIndex else store.codeThemeLightIndex
+        return when (index) {
+            // GitHub
+            1 -> {
+                if (dark) {
+                    CodePalette(
+                        0xFF8B949E.toInt(),
+                        0xFFFF7B72.toInt(),
+                        0xFFFFA657.toInt(),
+                        0xFFA5D6FF.toInt(),
+                        0xFF79C0FF.toInt(),
+                        0xFFD2A8FF.toInt(),
+                    )
+                } else {
+                    CodePalette(
+                        0xFF6A737D.toInt(),
+                        0xFFD73A49.toInt(),
+                        0xFF6F42C1.toInt(),
+                        0xFF032F62.toInt(),
+                        0xFF005CC5.toInt(),
+                        0xFF6F42C1.toInt(),
+                    )
+                }
+            }
+
+            // Monokai
+            2 -> {
+                CodePalette(
+                    0xFF75715E.toInt(),
+                    0xFFF92672.toInt(),
+                    0xFF66D9EF.toInt(),
+                    0xFFE6DB74.toInt(),
+                    0xFFAE81FF.toInt(),
+                    0xFFA6E22E.toInt(),
+                )
+            }
+
+            // Solarized
+            3 -> {
+                CodePalette(
+                    if (dark) 0xFF586E75.toInt() else 0xFF93A1A1.toInt(),
+                    0xFF859900.toInt(),
+                    0xFFB58900.toInt(),
+                    0xFF2AA198.toInt(),
+                    0xFFD33682.toInt(),
+                    0xFF268BD2.toInt(),
+                )
+            }
+
+            // One Dark
+            4 -> {
+                CodePalette(
+                    0xFF5C6370.toInt(),
+                    0xFFC678DD.toInt(),
+                    0xFFE5C07B.toInt(),
+                    0xFF98C379.toInt(),
+                    0xFFD19A66.toInt(),
+                    0xFF61AFEF.toInt(),
+                )
+            }
+
+            else -> {
+                themePalette()
+            }
+        }
+    }
+
+    /** 默认配色：全部取自主题属性，深浅与主色变化自动跟随。 */
+    private fun themePalette(): CodePalette =
         CodePalette(
             comment = color(com.google.android.material.R.attr.colorOnSurfaceVariant),
             keyword = color(androidx.appcompat.R.attr.colorPrimary),
@@ -1691,42 +2595,48 @@ open class FilesPage(
     private fun runHighlight() {
         val rules = editorRules ?: return
         val text = editorInput.text ?: return
-        if (text.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) return
+        if (text.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) {
+            // 跨过上限后必须把上一次的 span 撤掉：否则旧着色留在原区间，
+            // 后续编辑还会带着它伸缩，看起来像"部分代码颜色错乱"。
+            CodeHighlighter.clear(text)
+            return
+        }
         val start = editorInput.selectionStart.coerceAtLeast(0)
-        CodeHighlighter.apply(text, rules, palette())
+        CodeHighlighter.apply(text, rules, palette(), editorEditRevision)
         // 清 span 不会动文本，但部分输入法会重置选区，这里兜一下光标位置。
         if (start <= text.length) editorInput.setSelection(start)
     }
 
     /** 底部状态：路径 · 大小 · 行数 · 行列 · 语言。 */
     private fun refreshCursorStatus() {
-        val file = editing ?: return
+        // 只读预览（压缩包内文件）没有 editing，但它同样需要行列号：
+        // 用 editing 判空会让整个状态栏在预览时完全不刷新（#514）。
+        val file = editing
+        // detached（文件被删）同样要刷新：否则解除绑定后状态栏整个冻住，
+        // 刚算出的 previewBytes 也永远显示不出来（#793）。
+        if (file == null && !readOnlyPreview && !detachedFile) return
         val text = editorInput.text ?: return
         val caret = editorInput.selectionStart.coerceAtLeast(0)
-        var line = 1
-        var lineStart = 0
-        var i = 0
-        while (i < caret && i < text.length) {
-            if (text[i] == '\n') {
-                line++
-                lineStart = i + 1
-            }
-            i++
-        }
-        val column = caret - lineStart + 1
+        val pos = CaretPosition.of(text, caret, editorTotalLines)
         val language = editorRules?.name
         editorStatus.text =
             buildString {
-                append(file.absolutePath)
+                append(file?.absolutePath ?: saved.optString("name").ifEmpty { "只读预览" })
                 append(" · ")
-                append(readableSize(file.length()))
+                // 预览没有磁盘文件，用载入时算好的字节数；有文件时大小按路径缓存，
+                // 不必每次按键都 stat 或重新编码整篇正文（#514）。
+                append(readableSize(file?.let { cachedFileSize(it) } ?: previewBytes))
                 append(" · ")
-                append(editorInput.lineCount)
+                append(pos.totalLines)
                 append(" 行")
                 append(" · Ln ")
-                append(line)
+                append(pos.line)
                 append(", Col ")
-                append(column)
+                append(pos.column)
+                if (editorCharset != Charsets.UTF_8) {
+                    append(" · ")
+                    append(editorCharset.name())
+                }
                 if (language != null) {
                     append(" · ")
                     append(language)
@@ -1735,13 +2645,28 @@ open class FilesPage(
             }
     }
 
+    /** 文件大小按路径缓存：每次按键都 file.length() 是一次无谓的磁盘 stat。 */
+    private var sizeCachePath: String? = null
+    private var sizeCacheValue = 0L
+
+    /** 只读预览的字节数：载入时算一次，避免每次刷新状态栏都重新编码整篇正文。 */
+    private var previewBytes = 0L
+
+    private fun cachedFileSize(file: File): Long {
+        val path = file.absolutePath
+        if (path == sizeCachePath) return sizeCacheValue
+        sizeCachePath = path
+        sizeCacheValue = runCatching { file.length() }.getOrDefault(0L)
+        return sizeCacheValue
+    }
+
     /** 转到指定行（1 起），把光标与选区落在该行行首。 */
     private fun gotoLine() {
         if (editing == null) return
         inputSheet("转到行", "", onDone = { raw ->
             val target = raw.trim().toIntOrNull() ?: return@inputSheet
             val text = editorInput.text ?: return@inputSheet
-            val clamped = target.coerceIn(1, editorInput.lineCount)
+            val clamped = target.coerceIn(1, logicalLineCount(text))
             var line = 1
             var index = 0
             while (index < text.length && line < clamped) {
@@ -1756,8 +2681,16 @@ open class FilesPage(
 
     /** 切换自动换行。默认关（长行横向滚动），开启后按宽度折行。 */
     private fun toggleWrap() {
-        wrapEnabled = !wrapEnabled
-        val wrap = wrapEnabled
+        setWrap(!wrapEnabled, notify = true)
+    }
+
+    /** 应用换行状态；[notify] 为 false 时用于从设置同步，不弹提示。 */
+    private fun setWrap(
+        wrap: Boolean,
+        notify: Boolean,
+    ) {
+        if (wrapEnabled == wrap) return
+        wrapEnabled = wrap
         val flags = editorInput.inputType
         editorInput.inputType =
             if (wrap) {
@@ -1766,11 +2699,34 @@ open class FilesPage(
                 flags and InputType.TYPE_TEXT_FLAG_MULTI_LINE.inv()
             }
         editorInput.setHorizontallyScrolling(!wrap)
+        // setSingleLine(false) 内部会把横向滚动重置为 false，必须放在它之后再设一次。
         editorInput.setSingleLine(false)
+        editorInput.setHorizontallyScrolling(!wrap)
         editorInput.requestLayout()
         // 折行会改变显示行数，行号与当前行底都要跟着重算。
         editorInput.post { refreshEditorChrome() }
-        toast(if (wrap) "已启用自动换行" else "已关闭自动换行")
+        if (notify) toast(if (wrap) "已启用自动换行" else "已关闭自动换行")
+    }
+
+    /** 把外观页的代码显示设置应用到当前编辑器；从设置页返回时也会走这里。 */
+    private fun applyCodeDisplaySettings() {
+        if (!::editorInput.isInitialized) return
+        val store =
+            com.coda.mobileui.SettingsStore
+                .get(host)
+        val sp =
+            SettingsStore.CODE_FONT_SIZES[
+                store.codeFontSizeIndex.coerceIn(SettingsStore.CODE_FONT_SIZES.indices),
+            ]
+        editorInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        if (::editorGutterText.isInitialized) editorGutterText.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        if (::editorGutter.isInitialized) {
+            editorGutter.visibility = if (store.showLineNumbers) View.VISIBLE else View.GONE
+        }
+        setWrap(store.wrapLongLines, notify = false)
+        // 代码主题与字号变化后要重新上色，否则 span 还是旧颜色。
+        runHighlight()
+        editorInput.post { refreshEditorChrome() }
     }
 
     private fun openFile(
@@ -1899,19 +2855,29 @@ open class FilesPage(
             readInto(
                 file,
                 onFail = { note ->
-                    if (!openWithSystem(file) && !tryArchiveByContent(file)) showInfo(file, note)
+                    if (!openWithSystem(file)) tryArchiveByContent(file) { showInfo(file, note) }
                 },
-                done = { host.openEditor(file.absolutePath, preview = true, markdown = isMarkdownFile(file)) },
+                // 正文已经读出来了，交给编辑器标签直接用，避免同一文件读两遍。
+                done = { text, charset ->
+                    host.openEditor(
+                        file.absolutePath,
+                        preview = true,
+                        markdown = isMarkdownFile(file),
+                        prefetchedText = text,
+                        prefetchedCharset = charset,
+                    )
+                },
             )
             return
         }
         // 二进制，或大到不该塞进编辑器：先问系统
         if (openWithSystem(file)) return
-        if (tryArchiveByContent(file)) return
-        if (textual) {
-            showInfo(file, "文件过大，未打开")
-        } else {
-            showInfo(file, "没有应用能打开这个文件")
+        tryArchiveByContent(file) {
+            if (textual) {
+                showInfo(file, "文件过大，未打开")
+            } else {
+                showInfo(file, "没有应用能打开这个文件")
+            }
         }
     }
 
@@ -1947,16 +2913,33 @@ open class FilesPage(
      * 内容像 ZIP 就按压缩包打开。
      *
      * 只在这里被调用，调用前已经确认过"系统没有应用能接"——所以这个函数不做二次询问，
-     * 命中就直接进包内浏览。不命中返回 false，由调用方给"打不开"的提示。
+     * 命中就直接进包内浏览。
+     *
+     * 列条目放后台（#91）：`ZipFile` 遍历大 pack 会卡主线程。
+     * 不命中或读取失败时走 [onMiss]，由调用方给"打不开"的提示。
      */
-    private fun tryArchiveByContent(file: File): Boolean {
-        if (!ArchiveKit.looksLikeZip(file)) return false
-        // 先确认真的能列出条目：有些文件只是碰巧以 PK 开头，ZipFile 会抛异常。
-        val entries = ArchiveKit.list(file, "", host.env, ArchiveKit.Kind.ZIP)
-        if (entries.isEmpty()) return false
-        toast("按压缩包打开")
-        enterArchive(file, ArchiveKit.Kind.ZIP)
-        return true
+    private fun tryArchiveByContent(
+        file: File,
+        onMiss: () -> Unit,
+    ) {
+        if (!ArchiveKit.looksLikeZip(file)) {
+            onMiss()
+            return
+        }
+        toast("正在识别…")
+        host.background(
+            // 先确认真的能列出条目：有些文件只是碰巧以 PK 开头，ZipFile 会抛异常。
+            work = { runCatching { ArchiveKit.list(file, "", host.env, ArchiveKit.Kind.ZIP) }.getOrDefault(emptyList()) },
+            then = { entries ->
+                if (entries.isEmpty()) {
+                    onMiss()
+                } else {
+                    toast("按压缩包打开")
+                    enterArchive(file, ArchiveKit.Kind.ZIP)
+                }
+            },
+            onError = onMiss,
+        )
     }
 
     /**
@@ -1971,7 +2954,23 @@ open class FilesPage(
      * 只统计真正声明支持二进制的应用。
      */
     private fun openWithSystem(file: File): Boolean {
-        val uri = runCatching { WorkspaceFiles.uriFor(host, file) }.getOrNull() ?: return false
+        // 区分两种失败：不在共享范围内可以安静回退到 ZIP 兜底；
+        // Provider 配置错误则所有文件都会失败，必须留下明确线索（#554）。
+        val uri =
+            when (val r = runCatching { WorkspaceFiles.explain(host, file) }.getOrNull()) {
+                is WorkspaceFiles.Result.Ok -> {
+                    r.uri
+                }
+
+                is WorkspaceFiles.Result.ProviderError -> {
+                    toast("文件共享组件异常：${r.reason}")
+                    return false
+                }
+
+                else -> {
+                    return false
+                }
+            }
         val mime = mimeOf(file)
         val view =
             android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
@@ -2023,32 +3022,88 @@ open class FilesPage(
         return fromMap ?: "application/octet-stream"
     }
 
-    /** 读回文本内容；失败时走 onFail，不会静默。 */
+    /**
+     * 读回文本内容；失败时走 onFail，不会静默。
+     *
+     * 同时识别编码：先按 UTF-8 严格解码，失败再试 GBK。识别结果随正文一起返回，
+     * 保存时按同一编码写回——否则 GBK 文件里的汉字会被 U+FFFD 覆盖成不可逆的乱码。
+     */
     private fun readInto(
         file: File,
         onFail: (String) -> Unit,
-        done: (String) -> Unit,
+        done: (String, java.nio.charset.Charset) -> Unit,
     ) {
         host.background(
             work = {
-                runCatching { file.readText() }
-                    .fold({ Read(it, "") }, { Read(null, "无法读取，可能是二进制文件") })
+                runCatching { file.readBytes() }
+                    .fold(
+                        { bytes ->
+                            val (text, charset) = decodeText(bytes)
+                            Read(text, "", charset)
+                        },
+                        { Read(null, "无法读取，可能是二进制文件", Charsets.UTF_8) },
+                    )
             },
             then = { result ->
                 val content = result.text
-                if (content == null) onFail(result.note) else done(content)
+                if (content == null) onFail(result.note) else done(content, result.charset)
             },
         )
     }
+
+    /** 按 BOM、UTF-8、GBK 的顺序识别编码；都不成立时按 UTF-8 带替换解码。 */
+    private fun decodeText(bytes: ByteArray): Pair<String, java.nio.charset.Charset> {
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8) to Charsets.UTF_8
+        }
+        strictlyDecode(bytes, Charsets.UTF_8)?.let { return it to Charsets.UTF_8 }
+        val gbk =
+            runCatching {
+                java.nio.charset.Charset
+                    .forName("GBK")
+            }.getOrNull()
+        if (gbk != null) {
+            strictlyDecode(bytes, gbk)?.let { return it to gbk }
+        }
+        return String(bytes, Charsets.UTF_8) to Charsets.UTF_8
+    }
+
+    /** 严格解码：遇到非法字节返回 null，而不是悄悄替换成 U+FFFD。 */
+    private fun strictlyDecode(
+        bytes: ByteArray,
+        charset: java.nio.charset.Charset,
+    ): String? =
+        runCatching {
+            charset
+                .newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes))
+                .toString()
+        }.getOrNull()
 
     private fun showEditor(
         file: File,
         content: String,
         markdown: Boolean = false,
+        charset: java.nio.charset.Charset = Charsets.UTF_8,
     ) {
         editing = file
+        // 重开同一文件也要作废在途重载：editing === file 挡不住这种情况。
+        reloadGeneration++
         markdownMode = markdown
+        readOnlyPreview = false
+        detachedFile = false
+        detachedName = ""
+        externalConflict = false
+        editorCharset = charset
         originalText = content
+        loadedMtime = runCatching { file.lastModified() }.getOrDefault(0L)
+        sizeCachePath = null
         dirty = false
         editorRules = rulesFor(file)
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
@@ -2062,6 +3117,8 @@ open class FilesPage(
         editorBody.visibility = View.VISIBLE
         markdownPreview.visibility = View.GONE
         editorTitle.text = if (markdown) "${file.name} · Markdown" else file.name
+        // 统一由标题函数拼装，避免覆盖 Markdown 标识或脏点。
+        refreshEditorTitle()
         runHighlight()
         // 当前行底、行号与参考线要靠布局里的行位置，等这一帧量完再上一次。
         editorInput.post { refreshEditorChrome() }
@@ -2073,37 +3130,234 @@ open class FilesPage(
      * 写盘放后台：编辑器上限是 MAX_EDIT_BYTES，主线程同步 writeText 在这个量级上
      * 会直接卡住界面，慢存储上更明显。
      */
-    private fun saveEditor() {
-        val file = editing ?: return
+    private fun saveEditor(onDone: ((Boolean) -> Unit)? = null) {
+        // 关标签/切工作区都会走这里，先把去抖中的判脏落实（#791）。
+        flushDirty()
+        val verdict =
+            EditorSavePolicy.decide(
+                EditorSavePolicy.State(
+                    readOnlyPreview = readOnlyPreview,
+                    hasTarget = editing != null,
+                    detached = detachedFile,
+                    dirty = dirty,
+                    externalConflict = externalConflict,
+                ),
+            )
+        when (verdict) {
+            EditorSavePolicy.Verdict.BLOCKED_ARCHIVE -> {
+                toast("压缩包内文件只读，无法保存")
+                onDone?.invoke(false)
+                return
+            }
+
+            EditorSavePolicy.Verdict.BLOCKED_DETACHED -> {
+                // 与压缩包只读分开（#793）：这里是「文件被删了」，正文还在，
+                // 用压缩包的文案会把用户引向完全错误的方向。
+                toast("文件已被删除，无法写回；可复制正文后另存为新文件")
+                onDone?.invoke(false)
+                return
+            }
+
+            EditorSavePolicy.Verdict.CONFIRM_OVERWRITE -> {
+                // 兑现提示里承诺的「保存前会再确认」（#789）：此前只写标志不读，
+                // 脏编辑器会静默覆盖外部改动，不可逆。
+                // 标志不在这里清：写盘可能失败（例如 GBK 编码不了），
+                // 清早了下次保存就直接覆盖，确认形同虚设。改由写成功回调清。
+                confirmOverwriteExternal { yes ->
+                    if (yes) writeEditor(onDone) else onDone?.invoke(false)
+                }
+                return
+            }
+
+            EditorSavePolicy.Verdict.SAVE -> {
+                Unit
+            }
+        }
+        writeEditor(onDone)
+    }
+
+    /** 覆盖外部改动前的确认（#789）。 */
+    private fun confirmOverwriteExternal(onChoice: (Boolean) -> Unit) {
+        // CodaSheet.dismiss() 在退出动画结束时也会派发 onDismiss，
+        // 所以三个出口必须共用一次性守卫：否则「覆盖保存」之后还会再来一次 false，
+        // 把 requestLeaveEditor 里已答应关闭的流程又取消掉。
+        var answered = false
+
+        fun choose(yes: Boolean) {
+            if (answered) return
+            answered = true
+            onChoice(yes)
+        }
+        val sheet =
+            sheet()
+                .compact()
+                .title("磁盘上的文件已被修改")
+                .subtitle("保存会用当前编辑内容覆盖外部改动，此操作不可撤销")
+        sheet.secondaryAction("取消") {
+            sheet.dismiss()
+            choose(false)
+        }
+        sheet.primaryAction("覆盖保存") {
+            sheet.dismiss()
+            choose(true)
+        }
+        // 点遮罩或返回键等于取消：不能把「没选」当成同意覆盖。
+        sheet.onDismiss { choose(false) }
+        sheet.show()
+    }
+
+    /** 真正落盘：编码 REPORT + 原子写（#790）。 */
+    private fun writeEditor(onDone: ((Boolean) -> Unit)?) {
+        val file =
+            editing ?: run {
+                onDone?.invoke(false)
+                return
+            }
         val text = editorInput.text.toString()
+        val charset = editorCharset
+        // 编码在主线程做：编辑器上限 MAX_EDIT_BYTES，转字节的开销远小于写盘，
+        // 而失败要立刻给出可见提示，不能等到后台回来才说。
+        val encoded = EditorSavePolicy.encode(text, charset)
+        if (!encoded.ok) {
+            toast("${encoded.error}；请改用 UTF-8 保存或移除这些字符")
+            onDone?.invoke(false)
+            return
+        }
         host.background(
-            work = { runCatching { file.writeText(text) }.isSuccess },
+            // 按读入时识别到的编码写回，且先写临时文件再改名（#790）：
+            // 原地截断遇到进程中断会把原文一起丢掉。
+            work = { EditorSavePolicy.writeAtomic(file, encoded.bytes!!) },
             then = { ok ->
                 if (ok) {
                     originalText = text
-                    dirty = false
-                    editorTitle.text = file.name
+                    // 冲突只在写成功后才算处理完（#789）：写失败时留着标志，
+                    // 下次保存仍会确认，不会因为「试过一次」就静默覆盖外部改动。
+                    externalConflict = false
+                    // 写盘之后刷新基线，避免切回来时把自己刚写的内容当成"磁盘被改过"。
+                    loadedMtime = runCatching { file.lastModified() }.getOrDefault(loadedMtime)
+                    sizeCachePath = null
+                    dirty = editorInput.text.toString() != text
+                    refreshEditorTitle()
                     refreshCursorStatus()
-                    toast("已保存")
+                    toast(if (dirty) "已保存先前内容，当前修改未保存" else "已保存")
                 } else {
                     toast("保存失败")
                 }
+                onDone?.invoke(ok)
             },
-            onError = { toast("保存失败") },
+            onError = {
+                toast("保存失败")
+                onDone?.invoke(false)
+            },
         )
+    }
+
+    /**
+     * 编辑器是否有未保存修改：供关闭标签、切换工作区前询问。
+     *
+     * 必须先把去抖中的比较落实（#791）：等长替换只会在 200ms 后才跑 compareDirty，
+     * 那个窗口里 dirty 仍是 false，替换后立刻关标签就会丢掉编辑。
+     * detached（文件被删）也算有正文要问（#793）。
+     */
+    fun hasUnsavedEditor(): Boolean {
+        if (editing == null && !detachedFile) return false
+        flushDirty()
+        return dirty
+    }
+
+    /** 立刻结算去抖中的判脏，不等 200ms（#791）。 */
+    private fun flushDirty() {
+        if (suppressEdits || readOnlyPreview) return
+        if (editing == null && !detachedFile) return
+        editorInput.removeCallbacks(dirtyTick)
+        val changed =
+            EditorSavePolicy.isDirty(
+                original = originalText,
+                current = editorInput.text?.toString() ?: "",
+                debouncePending = true,
+            )
+        if (changed != dirty) {
+            dirty = changed
+            refreshEditorTitle()
+        }
+    }
+
+    /** 关闭前询问；回调 true 才继续关闭。 */
+    fun requestLeaveEditor(onDone: (Boolean) -> Unit) {
+        // 先结算去抖中的判脏（#791），否则等长替换后的编辑会被当成干净。
+        flushDirty()
+        val file = editing
+        if ((file == null && !detachedFile) || !dirty) {
+            onDone(true)
+            return
+        }
+        var answered = false
+        // 用户是否已经点过某个动作。dismiss 的 onDismiss 迟到，不能覆盖已做的选择。
+        var acted = false
+
+        fun finish(ok: Boolean) {
+            if (answered) return
+            answered = true
+            onDone(ok)
+        }
+        // detached（文件被删）也要问（#793）：正文还在，直接关掉就没了。
+        val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
+        sheet.content { column ->
+            column.addView(
+                label(
+                    if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
+                    13f,
+                    onSurfaceVariant,
+                ),
+            )
+        }
+        sheet.primaryAction(if (file == null) "仍然关闭" else "保存并关闭") {
+            // 先标记「已做出选择」再 dismiss：dismiss 会在动画结束时派发 onDismiss，
+            // 那时保存确认框可能还开着，finish(false) 会把 answered 抢先锁死，
+            // 导致保存成功后标签再也关不掉。
+            acted = true
+            sheet.dismiss()
+            if (file == null) {
+                dirty = false
+                finish(true)
+            } else {
+                saveEditor { ok -> if (ok) finish(true) }
+            }
+        }
+        sheet.secondaryAction("放弃修改") {
+            acted = true
+            sheet.dismiss()
+            dirty = false
+            finish(true)
+        }
+        // 点遮罩或返回键等于取消：不关闭标签。已经选过就不再反悔。
+        sheet.onDismiss { if (!acted) finish(false) }
+        sheet.show()
     }
 
     private fun closeEditor() {
         val file = editing
-        if (file != null && editorInput.text.toString() != originalText) {
-            val sheet = sheet().title("未保存的修改").subtitle(file.name)
+        // detached（文件被删）也要问（#793）：这是返回键与菜单关闭走的路径，
+        // 只判 file != null 会让正文被静默丢弃。
+        if ((file != null || detachedFile) && editorInput.text.toString() != originalText) {
+            val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
             sheet.content { column ->
-                column.addView(label("关闭前可以先把修改写回文件。", 13f, onSurfaceVariant))
+                column.addView(
+                    label(
+                        if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
+                        13f,
+                        onSurfaceVariant,
+                    ),
+                )
             }
-            sheet.primaryAction("保存并关闭") {
+            sheet.primaryAction(if (file == null) "仍然关闭" else "保存并关闭") {
                 sheet.dismiss()
-                saveEditor()
-                leaveEditor()
+                if (file == null) {
+                    leaveEditor()
+                } else {
+                    // 写盘成功才关标签：失败时保留编辑状态与光标，用户还能重试。
+                    saveEditor { ok -> if (ok) leaveEditor() }
+                }
             }
             sheet.secondaryAction("放弃修改") {
                 sheet.dismiss()
@@ -2117,6 +3371,11 @@ open class FilesPage(
 
     private fun leaveEditor() {
         editing = null
+        reloadGeneration++
+        readOnlyPreview = false
+        detachedFile = false
+        detachedName = ""
+        externalConflict = false
         originalText = ""
         editorRules = null
         dirty = false
@@ -2184,9 +3443,10 @@ open class FilesPage(
     private data class Read(
         val text: String?,
         val note: String,
+        val charset: java.nio.charset.Charset = Charsets.UTF_8,
     )
 
-    private companion object {
+    internal companion object {
         const val MAX_EDIT_BYTES = 2L * 1024 * 1024
         const val OPEN_AUTO = "auto"
         const val OPEN_MARKDOWN = "markdown"

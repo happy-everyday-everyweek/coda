@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -17,6 +18,25 @@ import org.json.JSONObject
 object VoiceGenieProtocol {
     /** namespace 固定值，两端的请求与期望响应都用它。 */
     const val NAMESPACE = "VoiceGenie"
+
+    /** 响应字段号到键名的映射；编译期常量，不在每次解码时重建。 */
+    private val RESPONSE_NAMES =
+        mapOf(
+            1 to "task_id",
+            2 to "message_id",
+            3 to "namespace",
+            4 to "event",
+            5 to "status_code",
+            6 to "status_text",
+            7 to "payload",
+            8 to "data",
+            9 to "seq_id",
+            10 to "session_id",
+            11 to "log_id",
+        )
+
+    /** varint 编码的整型字段号。 */
+    private val INTEGER_FIELDS = setOf(5, 9)
 
     /** 信封不合法、字段被截断、字符串不是 UTF-8 等都用这个。 */
     class ProtocolError(
@@ -95,25 +115,11 @@ object VoiceGenieProtocol {
             val text = data.toString(Charsets.UTF_8)
             return try {
                 JSONObject(text)
-            } catch (e: Throwable) {
+            } catch (e: JSONException) {
+                // 只接解析失败：OOM、栈溢出、协程取消这类不能当成「帧格式不对」吞掉
                 throw ProtocolError("响应不是有效 JSON：${e.message}")
             }
         }
-        val names =
-            mapOf(
-                1 to "task_id",
-                2 to "message_id",
-                3 to "namespace",
-                4 to "event",
-                5 to "status_code",
-                6 to "status_text",
-                7 to "payload",
-                8 to "data",
-                9 to "seq_id",
-                10 to "session_id",
-                11 to "log_id",
-            )
-        val integerFields = setOf(5, 9)
         val result = JSONObject()
         var offset = 0
 
@@ -152,9 +158,13 @@ object VoiceGenieProtocol {
                 }
 
                 2 -> {
-                    val len = readVarint().toInt()
-                    val end = offset + len
-                    if (end > data.size) throw ProtocolError("响应字段被截断")
+                    val declared = readVarint()
+                    // 先按 Long 校验再用：直接 toInt 会把超长长度截断成负数，
+                    // 随后 copyOfRange 抛的是越界异常，调用方看到的是崩溃而不是协议错误。
+                    if (declared < 0 || declared > (data.size - offset).toLong()) {
+                        throw ProtocolError("响应字段长度越界：$declared")
+                    }
+                    val end = offset + declared.toInt()
                     bytesValue = data.copyOfRange(offset, end)
                     offset = end
                 }
@@ -163,16 +173,26 @@ object VoiceGenieProtocol {
                     throw ProtocolError("不支持的 protobuf wire type: $wire")
                 }
             }
-            val name = names[number] ?: continue
-            val expectedWire = if (number in integerFields) 0 else 2
+            val name = RESPONSE_NAMES[number] ?: continue
+            // data（8）是二进制：length-delimited 与定长块都合法；
+            // 其余已知字段仍按各自的规范 wire type 严格校验。
+            val expectedWire =
+                when {
+                    number in INTEGER_FIELDS -> 0
+                    number == 8 -> if (wire == 1 || wire == 5) wire else 2
+                    else -> 2
+                }
             if (wire != expectedWire) throw ProtocolError("已知响应字段的 wire type 不符")
             if (wire == 0) {
                 result.put(name, intValue)
             } else {
-                val bytes = bytesValue ?: ByteArray(0)
+                // OCR low #451：wire==2 分支里 bytesValue 必然非空，空数组兜底只会掩盖解析错误。
+                val bytes = bytesValue ?: throw ProtocolError("wire type 2 缺少字节内容")
                 if (number == 8) {
-                    // data 字段保持字节，不强行当 UTF-8 解。
-                    result.put(name, bytes.size)
+                    // data 是二进制，不强行当 UTF-8 解：Base64 发布内容本身，
+                    // 长度放语义明确的 data_length。只发长度会让消费方拿不到载荷。
+                    result.put(name, java.util.Base64.getEncoder().encodeToString(bytes))
+                    result.put("data_length", bytes.size)
                 } else {
                     result.put(name, bytes.toString(Charsets.UTF_8))
                 }

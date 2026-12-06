@@ -19,6 +19,14 @@ object OAuthLogin {
     /** 一次登录的中间状态。插件按 [providerId] 区分，[state] 由插件发给我们。 */
     data class Session(
         val providerId: String,
+        /**
+         * 宿主插件标识。
+         *
+         * 管理面路由是按它命名的（`/plugins/<pluginId>/...`），而 [providerId] 是平台 id，
+         * 两者不一定相同（traework 与 traework-provider）。轮询若拿平台 id 拼路径，
+         * 请求会 404，界面就停在「等待授权」。
+         */
+        val pluginId: String,
         val state: String,
         /** 需要用户打开或扫码的地址。 */
         val authUrl: String,
@@ -116,7 +124,6 @@ object OAuthLogin {
             val effectiveRealm = if (realm == "global") "global" else "cn"
             val raw =
                 panelJson(
-                    ctx,
                     "/panel/api/login/start",
                     method = "POST",
                     payload =
@@ -124,6 +131,8 @@ object OAuthLogin {
                             .JSONObject()
                             .put("realm", effectiveRealm)
                             .toString(),
+                    // 只有 begin 这条链路才写 lastBeginError：它是给界面看的 begin 诊断。
+                    onError = { lastBeginError = it },
                 ) ?: run {
                     // panelJson 失败时已经把具体原因（HTTP 状态码或异常类型）写进
                     // lastBeginError。这里只有在它没写时才兜底，否则会把真实原因
@@ -148,7 +157,7 @@ object OAuthLogin {
                 lastBeginError = "面板响应缺少字段：${raw.take(300)}"
                 return null
             }
-            return Session(provider.id, state, url, "")
+            return Session(provider.id, provider.pluginId, state, url, "")
         }
         // TRAE SOLO 的登录链路与其余家不同，不能用通用的 `<pluginId>-auth-url`。
         //
@@ -199,7 +208,9 @@ object OAuthLogin {
                 return null
             }
             AppLog.i(TAG, "TRAE 浏览器授权已发起 state=${state.take(8)}…")
-            return Session(provider.id, state, url, "")
+            // 轮询读的是插件自己的结果接口，路径按 pluginId 拼：平台 id 是 traework，
+            // 插件标识是 traework-provider，用前者会 404。
+            return Session(provider.id, provider.pluginId, state, url, "")
         }
         val authUrlPath = "/v0/management/${provider.pluginId}-auth-url"
         val body =
@@ -240,7 +251,7 @@ object OAuthLogin {
             lastBeginError = "宿主管理面响应缺少 state/url 字段：${body.toString().take(300)}"
             return null
         }
-        return Session(provider.id, state, url, code)
+        return Session(provider.id, provider.pluginId, state, url, code)
     }
 
     /**
@@ -257,16 +268,17 @@ object OAuthLogin {
         if (OAuthProviders.usesWorkBuddyGateway(session.providerId)) {
             val raw =
                 panelJson(
-                    ctx,
                     "/panel/api/login/poll?state=${android.net.Uri.encode(session.state)}",
                     method = "GET",
                 ) ?: return Result.Failed("无法连接网关")
             val body =
                 runCatching { org.json.JSONObject(raw) }.getOrNull()
                     ?: return Result.Failed("网关返回无法解析")
-            if (body.optBoolean("done", false)) return Result.Ready
-            val err = body.optString("error")
+            // 先判 error：失败响应也可能带 done=true，先判 done 会把失败当成功落库。
+            // 显式 JSON null 时 optString 返回字面 "null"（OCR #820），先 isNull。
+            val err = if (body.isNull("error")) "" else body.optString("error")
             if (err.isNotEmpty()) return Result.Failed(err)
+            if (body.optBoolean("done", false)) return Result.Ready
             // 设备流通常要用户在浏览器里点确认，未完成时正常返回 pending。
             return Result.Pending
         }
@@ -274,7 +286,7 @@ object OAuthLogin {
         // bridge 页结算后把结果写进 state 会话，这里读 /browser-login/result
         // （read-once：读走即删）。
         if (OAuthProviders.usesBrowserLoginSubmit(session.providerId)) {
-            val path = "/v0/management/plugins/${session.providerId}/browser-login/result"
+            val path = "/v0/management/plugins/${session.pluginId}/browser-login/result"
             val payload =
                 org.json
                     .JSONObject()
@@ -326,51 +338,76 @@ object OAuthLogin {
         models: List<String>,
     ) {
         val wb = OAuthProviders.usesWorkBuddyGateway(provider.id)
-        val list = ProviderStore.load(ctx)
-        list.removeAll { it.id == provider.id }
-        list +=
-            ProviderStore.Provider(
-                id = provider.id,
-                name = provider.name,
-                apiType = "openai-chat-completions",
-                // 指向本机网关，内核照旧走它原有的 OpenAI 兼容通路。
-                baseUrl = if (wb) WorkBuddyGateway.baseUrl() + "/v1" else ProxyHost.baseUrl() + "/v1",
-                // 网关对下游的密钥；宿主用同一个管理密钥即可，本机回环不外露。
-                apiKey = if (wb) WorkBuddyGateway.apiKey() else ProxyHost.clientKey(),
-                models = models.toMutableList(),
-                // 关键：标成 OAuth 来源。列表页据此把它认作「OAuth 添加的供应商」，
-                // 点进去直接回到对应平台的管理页，而不是甩一堆手填字段给它看。
-                // 不标记的话，落库后就是一条普通 api-key 供应商，用户会觉得「我明明是授权登录的」。
-                kind = ProviderStore.ProviderKind.LLM,
-                origin = ProviderStore.ProviderOrigin.OAUTH,
+        // 去空、去重：网关偶尔把同一模型注册两次（多账号各注册一份），
+        // 重复项会让内核的模型下拉出现两行一样的名字。
+        val clean = models.filter { it.isNotBlank() }.distinct()
+        // 读改写必须在同一把锁内：两次并发授权各自 load 再 save，
+        // 后写的那次会把前一次整条覆盖，刚授权完的账号凭空消失。
+        ProviderStore.update(ctx) { list ->
+            ProviderStore.upsert(
+                list,
+                ProviderStore.Provider(
+                    id = provider.id,
+                    name = provider.name,
+                    apiType = "openai-chat-completions",
+                    // 指向本机网关，内核照旧走它原有的 OpenAI 兼容通路。
+                    baseUrl = if (wb) WorkBuddyGateway.baseUrl() + "/v1" else ProxyHost.baseUrl() + "/v1",
+                    // 网关对下游的密钥；宿主用同一个管理密钥即可，本机回环不外露。
+                    // 密钥按安装随机生成，取值前确保已就位（#19）。
+                    apiKey = if (wb) WorkBuddyGateway.apiKey() else { ProxyHost.initKeys(ctx); ProxyHost.clientKey() },
+                    models = clean.toMutableList(),
+                    // 关键：标成 OAuth 来源。列表页据此把它认作「OAuth 添加的供应商」，
+                    // 点进去直接回到对应平台的管理页，而不是甩一堆手填字段给它看。
+                    // 不标记的话，落库后就是一条普通 api-key 供应商，用户会觉得「我明明是授权登录的」。
+                    kind = ProviderStore.ProviderKind.LLM,
+                    origin = ProviderStore.ProviderOrigin.OAUTH,
+                ),
             )
-        ProviderStore.save(ctx, list)
+        }
     }
 
-    /**
-     * 从网关读当前可用的模型。
-     *
-     * 走宿主对下游的 `/v1/models`：登录成功的账号会以该账号实际权限注册模型，
-     * 用调用密钥就能读，不需要按插件、也不需要 auth_index。
-     */
-    fun models(ctx: Context): List<String> {
-        // 两个网关的 /v1/models 都是标准 OpenAI 形状，差别只在 baseUrl 与密钥，
-        // 所以优先问正在运行的那个；都在跑时以 WorkBuddy 为准（它是 CodeBuddy 专用）。
-        val body =
-            when {
-                WorkBuddyGateway.isRunning -> panelJsonObject(ctx, "/v1/models", "GET")
-                else -> ProxyHost.clientJson(ctx, "/v1/models")
-            } ?: return emptyList()
+    /** 从 `/v1/models` 的两种形状里读出模型 id 列表。 */
+    private fun readModelIds(body: JSONObject): List<String> {
         val array = body.optJSONArray("data") ?: body.optJSONArray("models") ?: return emptyList()
         val out = mutableListOf<String>()
         for (i in 0 until array.length()) {
-            val item = array.opt(i)
-            when (item) {
+            when (val item = array.opt(i)) {
                 is String -> out += item
                 is JSONObject -> item.optString("id").takeIf { it.isNotEmpty() }?.let { out += it }
             }
         }
         return out
+    }
+
+    /**
+     * 取**指定供应商**在它自己那台网关上的模型。
+     *
+     * 不能用 [models]：那个函数只看哪个网关在跑，两个网关同时活着时
+     * 永远优先 CodeBuddy。授权 Cursor 却把 CodeBuddy 的模型写进 Cursor 的
+     * provider 配置，内核按 providerId/modelId 注册时一条都对不上，
+     * 表现就是「供应商在、模型列表空」。
+     */
+    fun modelsFor(
+        ctx: Context,
+        provider: OAuthProviders.Provider,
+    ): List<String> {
+        val raw =
+            if (OAuthProviders.usesWorkBuddyGateway(provider.id)) {
+                if (!WorkBuddyGateway.isRunning) return emptyList()
+                panelJsonObject("/v1/models", "GET")?.let { readModelIds(it) }.orEmpty()
+            } else {
+                if (!ProxyHost.isRunning) return emptyList()
+                ProxyHost.clientJson(ctx, "/v1/models")?.let { readModelIds(it) }.orEmpty()
+            }
+        // 插件按自家前缀注册模型；网关里同时挂着别家账号时不能全收。
+        // 归属按最长前缀判定：`trae-` 是 `traework-` 的前缀，只判 startsWith 会互相吞并。
+        val prefixes = OAuthProviders.all.map { it.id to OAuthProviders.modelPrefix(it) }
+        val mine = raw.filter { OAuthProviders.ownerOf(it, prefixes) == provider.id }
+        if (mine.isNotEmpty()) return mine
+        // 有些插件本来就不带前缀。但要先确认网关里这批名字不是别家的：
+        // 只要有一条命中某家的前缀，就宁可返回空，也不要把别家模型写进这条配置。
+        val looksForeign = raw.any { OAuthProviders.ownerOf(it, prefixes) != null }
+        return if (looksForeign) emptyList() else raw
     }
 
     // ---------- WorkBuddy 网关的 HTTP 调用 ----------
@@ -382,15 +419,16 @@ object OAuthLogin {
      * 会把 127.0.0.1 也交给代理，表现为「网关明明在跑却连不上」。
      */
     private fun panelJson(
-        ctx: Context,
         path: String,
         method: String,
         payload: String? = null,
+        onError: ((String) -> Unit)? = null,
     ): String? {
         val url = WorkBuddyGateway.baseUrl() + path
         AppLog.i("OAuthLogin", "面板请求 $method $url（网关运行中=${WorkBuddyGateway.isRunning}）")
+        var conn: java.net.HttpURLConnection? = null
         return try {
-            val conn =
+            conn =
                 (
                     java.net
                         .URL(url)
@@ -416,36 +454,219 @@ object OAuthLogin {
                 (if (ok) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()
                     ?.use { it.readText() }
-            conn.disconnect()
             if (ok) {
                 text
             } else {
                 // 把状态码与响应体带出去：面板的错误是 {ok:false,error:"..."}，
                 // 只记「失败了」等于什么都没记。
                 AppLog.w("OAuthLogin", "$path → HTTP $code：${text?.take(300)}")
-                lastBeginError = "面板 HTTP $code（$url）：${text?.take(200).orEmpty()}"
+                // 诊断归属调用方：这里被 begin/poll/modelsFor 共用，无条件写 lastBeginError
+                // 会让轮询或取模型的失败覆盖界面上 begin 的原因（#313）。
+                onError?.invoke("面板 HTTP $code（$url）：${text?.take(200).orEmpty()}")
                 null
             }
-        } catch (t: Throwable) {
+        } catch (e: Exception) {
+            // 只收 Exception：Throwable 会把 OutOfMemoryError 一类致命错误也吞成
+            // 「面板请求失败」，真实故障就再也看不到了（#314）。
             // 区分「连不上」与「连上了但没回」：前者是进程/端口问题，
             // 后者是上游卡住。两者的排查方向完全相反，不能混成一句话。
             val kind =
-                when (t) {
+                when (e) {
                     is java.net.ConnectException -> "无法连接（网关未监听该端口）"
                     is java.net.SocketTimeoutException -> "读取超时（面板已连接但 30 秒无响应，多半卡在等上游）"
-                    else -> "${t.javaClass.simpleName}: ${t.message}"
+                    else -> "${e.javaClass.simpleName}: ${e.message}"
                 }
             AppLog.w("OAuthLogin", "$path 请求失败：$kind url=$url")
-            lastBeginError = "面板请求失败：$kind（$url）"
+            onError?.invoke("面板请求失败：$kind（$url）")
             null
+        } finally {
+            // disconnect 必须在 finally：写 body / 读 responseCode / 读流任一抛异常时
+            // 都会跳过原来写在正常路径上的 disconnect，反复失败会耗尽连接池（#314）。
+            runCatching { conn?.disconnect() }
         }
     }
 
     private fun panelJsonObject(
-        ctx: Context,
         path: String,
         method: String,
-    ): JSONObject? = panelJson(ctx, path, method)?.let { runCatching { JSONObject(it) }.getOrNull() }
+    ): JSONObject? = panelJson(path, method)?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    /**
+     * 启动时把已保存的 OAuth 供应商接回可用的网关。
+     *
+     * 两个必须做的事：
+     *  1. 如果配置里有 OAuth 供应商，就把对应网关拉起来——否则重启 App 后凭据在、
+     *     网关不在，请求全部连不上。
+     *  2. 网关端口可能因为占用而从默认值漂移（8317 → 18317…），供应商里存的是
+     *     授权当时的端口。这里把 baseUrl/apiKey 改写成当前真实值，返回是否有改动，
+     *     调用方据此重启内核让新配置生效。
+     */
+    fun ensureStoredGateways(ctx: Context): Boolean {
+        val list = ProviderStore.load(ctx)
+        val oauth = list.filter { it.origin == ProviderStore.ProviderOrigin.OAUTH && OAuthProviders.byId(it.id) != null }
+        if (oauth.isEmpty()) return false
+        val needWb = oauth.any { OAuthProviders.usesWorkBuddyGateway(it.id) }
+        val needProxy = oauth.any { !OAuthProviders.usesWorkBuddyGateway(it.id) }
+
+        // 启动失败必须留痕：静默 continue 会让「凭据在、网关不在、端口是旧的」变成
+        // 一个没有任何日志的黑洞，用户只看到请求全失败（#315）。
+        if (needWb && !WorkBuddyGateway.isRunning) {
+            AppLog.i(TAG, "启动时拉起 WorkBuddy 网关")
+            if (!WorkBuddyGateway.start(ctx, { AppLog.i(TAG, "WorkBuddy：$it") })) {
+                AppLog.w(TAG, "WorkBuddy 网关启动失败：${WorkBuddyGateway.lastError ?: "未知原因"}")
+            }
+        }
+        if (needProxy && !ProxyHost.isRunning) {
+            AppLog.i(TAG, "启动时拉起代理网关")
+            if (ProxyHost.ensureRuntime(ctx, { AppLog.i(TAG, "代理网关：$it") })) {
+                if (!ProxyHost.start(ctx, { AppLog.i(TAG, "代理网关：$it") })) {
+                    AppLog.w(TAG, "代理网关启动失败：${ProxyHost.lastError ?: "未知原因"}")
+                }
+            } else {
+                AppLog.w(TAG, "代理网关运行时不可用，跳过启动")
+            }
+        }
+
+        // 先在锁外算出目标端点，再进锁做字段级合并：整份快照回写会覆盖并发保存（#318）。
+        val targets = mutableMapOf<String, Pair<String, String>>()
+        for (p in oauth) {
+            val wb = OAuthProviders.usesWorkBuddyGateway(p.id)
+            val ready = if (wb) WorkBuddyGateway.isRunning else ProxyHost.isRunning
+            if (!ready) {
+                val why = if (wb) WorkBuddyGateway.lastError else ProxyHost.lastError
+                AppLog.w(TAG, "${p.id} 网关未就绪，保留旧配置 ${p.baseUrl}（${why ?: "未启动"}）")
+                continue
+            }
+            val base = if (wb) WorkBuddyGateway.baseUrl() + "/v1" else ProxyHost.baseUrl() + "/v1"
+            val key = if (wb) WorkBuddyGateway.apiKey() else { ProxyHost.initKeys(ctx); ProxyHost.clientKey() }
+            targets[p.id] = base to key
+        }
+        if (targets.isEmpty()) return false
+        var changed = 0
+        val saved = ProviderStore.update(ctx) { current -> changed = mergeGateway(current, targets) }
+        return saved && changed > 0
+    }
+
+    /**
+     * 只把端点与密钥合并进最新列表，返回改动条数。
+     *
+     * 刻意不整份回写：调用方拿到的是几秒前的快照，期间设置页可能已经改过名字、
+     * 模型或别的供应商，整体 save 会把那些改动静默回滚（#318）。
+     */
+    fun mergeGateway(
+        current: MutableList<ProviderStore.Provider>,
+        targets: Map<String, Pair<String, String>>,
+    ): Int {
+        var changed = 0
+        for (p in current) {
+            val (base, key) = targets[p.id] ?: continue
+            if (p.baseUrl != base || p.apiKey != key) {
+                p.baseUrl = base
+                p.apiKey = key
+                changed++
+            }
+        }
+        return changed
+    }
+
+    /**
+     * 该供应商的模型清单是否需要按网关此刻的真实列表改写。
+     *
+     * 两种要修：空清单；以及历史串号留下的「别家前缀」清单。
+     * 前缀不匹配但内容与网关一致时不修，否则每次冷启动都白写一遍配置。
+     */
+    fun needsModelRefresh(
+        stored: List<String>,
+        live: List<String>,
+        prefix: String,
+    ): Boolean = needsModelRefresh(stored, live, prefix, emptyList())
+
+    /**
+     * 带全部前缀的归属判定（OCR #820）：前缀有嵌套（workbuddy- 是
+     * workbuddy-ai- 的前缀），只判 startsWith 会让被别家污染的清单
+     * 全部「看似匹配」，串号永远修不掉。与 modelsFor 同一套最长前缀归属。
+     */
+    fun needsModelRefresh(
+        stored: List<String>,
+        live: List<String>,
+        prefix: String,
+        allPrefixes: List<Pair<String, String>>,
+    ): Boolean {
+        if (live.isEmpty()) return false
+        if (stored.isEmpty()) return true
+        val mismatched =
+            prefix.isNotEmpty() &&
+                stored.any { m ->
+                    if (allPrefixes.isEmpty()) {
+                        !m.startsWith(prefix)
+                    } else {
+                        val owner = OAuthProviders.ownerOf(m, allPrefixes)
+                        // 无主模型按字面前缀判：保持旧行为，不因未知前缀漏修。
+                        if (owner == null) !m.startsWith(prefix) else ownerPrefix(owner, allPrefixes) != prefix
+                    }
+                }
+        return mismatched && stored.toSet() != live.toSet()
+    }
+
+    private fun ownerPrefix(
+        owner: String,
+        prefixes: List<Pair<String, String>>,
+    ): String? = prefixes.firstOrNull { it.first == owner }?.second
+
+    /** 只把 models 合并进最新列表，返回改动条数（同 #318 的理由）。 */
+    fun mergeModels(
+        current: MutableList<ProviderStore.Provider>,
+        live: Map<String, List<String>>,
+    ): Int {
+        var changed = 0
+        for (p in current) {
+            val models = live[p.id] ?: continue
+            if (models.isEmpty()) continue
+            val next = models.distinct()
+            if (p.models.toList() == next) continue
+            p.models = next.toMutableList()
+            changed++
+        }
+        return changed
+    }
+
+    /**
+     * 把网关上此刻真实可用的模型回填进 ProviderStore。
+     *
+     * 这一步是必需的：OAuth 落库时 [save] 用的是当时的模型列表，网关还没注册模型时
+     * 会是空数组；之后不刷新，内核的 modelConfigRules 里就永远没有这家供应商的模型，
+     * 面板表现就是「供应商在、模型列表空」。手动兼容供应商不受影响。
+     *
+     * 只回填空模型列表，已有列表不覆盖：用户可能手动改过名字/顺序。
+     * 返回被回填的供应商数量。
+     */
+    fun refreshStoredModels(ctx: Context): Int {
+        val list = ProviderStore.load(ctx)
+        // 锁外只做 HTTP 与判定，收集「该改成什么」；回写在锁内基于最新数据做字段级合并。
+        val live = mutableMapOf<String, List<String>>()
+        for (p in list) {
+            if (p.kind != ProviderStore.ProviderKind.LLM) continue
+            val provider = OAuthProviders.byId(p.id) ?: continue
+            val models = modelsFor(ctx, provider)
+            if (models.isEmpty()) continue
+            val prefix = OAuthProviders.modelPrefix(provider)
+            // 两种要修：空清单；以及历史串号留下的「别家前缀」清单。
+            // 后者是真实踩过的坑：两个网关同时在跑时，旧 models() 永远问 CodeBuddy，
+            // 于是 Cursor/ZCode 的配置里存了一批 cb- 开头的模型，内核一条也注册不上。
+            // 传入全部前缀按最长归属判（OCR #820）：嵌套前缀（workbuddy- 与
+            // workbuddy-ai-）互相污染时 startsWith 全部误判为匹配。
+            val allPrefixes = OAuthProviders.all.map { it.id to OAuthProviders.modelPrefix(it) }
+            if (needsModelRefresh(p.models, models, prefix, allPrefixes)) {
+                live[p.id] = models.distinct()
+            }
+        }
+        if (live.isEmpty()) return 0
+        var changed = 0
+        // 整份快照回写会覆盖刷新期间 save()/ensureStoredGateways() 的改动（#318）。
+        ProviderStore.update(ctx) { current -> changed = mergeModels(current, live) }
+        if (changed > 0) AppLog.i("OAuthLogin", "回填/纠正 $changed 家供应商的模型列表")
+        return changed
+    }
 
     /** 从 ProviderStore 里认出哪些是 OAuth 供应商（按 id 与注册表对应）。 */
     fun oauthProvidersInStore(ctx: Context): List<ProviderStore.Provider> =

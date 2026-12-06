@@ -1,6 +1,8 @@
 package com.coda.mobileui
 
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.SpannableString
 import android.text.TextWatcher
@@ -15,11 +17,14 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ZSessionInfo
+import com.coda.mobileui.ui.SearchLogic
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * 会话搜索页。
@@ -31,7 +36,19 @@ import java.util.Locale
 class SessionSearchPage(
     private val host: MainActivity,
     private val sessions: () -> List<ZSessionInfo>,
-    private val extras: (String) -> List<Extra>,
+    /**
+     * 附加结果 provider（#747）。
+     *
+     * 第二个参数是**主线程取好的会话快照**：provider 在搜索线程跑，
+     * 直接遍历 zc.sessions 会抛 CME 并被吞成空结果。
+     */
+    private val extras: (String, List<com.coda.mobileui.core.ZSessionInfo>) -> List<Extra>,
+    /**
+     * 主线程取会话快照。**必传**（OCR medium）：extras 的会话内容命中全靠它，
+     * 默认空表会让漏传的调用方静默丢掉全部会话搜索结果——正是 #747 的症状，
+     * 且没有编译错误也没有日志。契约在编译期强制。
+     */
+    private val zcSessionSnapshot: () -> List<com.coda.mobileui.core.ZSessionInfo>,
     private val onClose: () -> Unit,
     private val onPick: (ZSessionInfo) -> Unit,
 ) {
@@ -40,10 +57,27 @@ class SessionSearchPage(
         val section: String,
         val title: String,
         val subtitle: String,
+        /**
+         * 真正命中的原文；provider 按全文匹配时填这里，避免页面二次过滤误删（#659）。
+         * 必须排在 run 之前：run 是最后一个参数，调用方普遍用 trailing lambda 传它。
+         */
+        val matched: String? = null,
         val run: () -> Unit,
     )
 
     private val dp: (Float) -> Int = { (it * host.resources.displayMetrics.density).toInt() }
+
+    // 每个按键都同步跑 extras() 会在大历史上卡住 UI 线程（#658）：
+    // 去抖 180ms，取数放后台，序号丢弃过期结果。
+    private val searchHandler = Handler(Looper.getMainLooper())
+    private var pendingSearch: Runnable? = null
+    private var lastQuery: String? = null
+    private var searchSeq = 0
+    private var appliedSeq = 0
+    private val searchPool =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "session-search").apply { isDaemon = true }
+        }
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
     private lateinit var input: EditText
@@ -86,10 +120,20 @@ class SessionSearchPage(
                 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 addTextChangedListener(
                     object : TextWatcher {
-                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                        override fun beforeTextChanged(
+                            s: CharSequence?,
+                            a: Int,
+                            b: Int,
+                            c: Int,
+                        ) = Unit
 
-                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
-                            render(s?.toString().orEmpty())
+                        override fun onTextChanged(
+                            s: CharSequence?,
+                            a: Int,
+                            b: Int,
+                            c: Int,
+                        ) {
+                            scheduleSearch(s?.toString().orEmpty())
                         }
 
                         override fun afterTextChanged(s: Editable?) = Unit
@@ -119,11 +163,14 @@ class SessionSearchPage(
                 visibility = View.GONE
             }
         root.addView(hint, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        render("")
+        renderInitial()
         return root
     }
 
     fun open() {
+        // 重进必刷新（OCR #822）：上次查询也是空串时 shouldSkipRender("","")
+        // 会跳过渲染，页面隐藏期间新建/改名的会话不出现。
+        lastQuery = null
         input.setText("")
         input.requestFocus()
         input.post {
@@ -137,11 +184,101 @@ class SessionSearchPage(
         imm?.hideSoftInputFromWindow(input.windowToken, 0)
     }
 
-    private fun render(raw: String) {
-        if (!::results.isInitialized) return
+    /** 页面已销毁（OCR #822）：迟到 TextWatcher/在途任务都不得再动视图。 */
+    @Volatile
+    private var released = false
+    /** 去抖调度：相同查询直接跳过，取数放后台线程（#658）。 */
+    /** 输入去抖（毫秒）：连打时合并成一次搜索。 */
+    private companion object {
+        const val SEARCH_DEBOUNCE_MS = 180L
+    }
+
+    private fun scheduleSearch(raw: String) {
+        if (released || !::results.isInitialized) return
         val q = raw.trim()
+        lastQuery?.let {
+            if (SearchLogic
+                    .shouldSkipRender(it, q)
+            ) {
+                return
+            }
+        }
+        lastQuery = q
+        pendingSearch?.let { searchHandler.removeCallbacks(it) }
+        val mine = ++searchSeq
+        // provider 里会遍历 zc.sessions（普通 MutableList，主线程随时在改）。
+        // 直接在搜索线程里调会抛 ConcurrentModificationException，
+        // 又被外层 runCatching 吞成空结果——表现为「搜索时好时坏」（#747）。
+        // 这里先在主线程取一份快照传下去，provider 只用快照，不再碰活列表。
+        val sessionSnapshot = runCatching { zcSessionSnapshot() }.getOrDefault(emptyList())
+        val task =
+            Runnable {
+                // 已销毁的池再 execute 会抛 RejectedExecutionException（OCR #822）。
+                if (released) return@Runnable
+                runCatching {
+                    searchPool.execute {
+                        // provider 可能读全部会话索引文件，绝不能在主线程跑。
+                        // 失败不再静默吞成空列表（OCR #822）：记日志并重置
+                        // lastQuery，让重打同一查询能重试。
+                        val all =
+                            runCatching { sessions() }.getOrElse {
+                                AppLog.w("Search", "会话列表读取失败：${it.message}")
+                                searchHandler.post { if (!released) lastQuery = null }
+                                emptyList()
+                            }
+                        val others =
+                            if (q.isEmpty()) {
+                                emptyList()
+                            } else {
+                                runCatching { extras(q, sessionSnapshot) }.getOrElse {
+                                    AppLog.w("Search", "扩展搜索失败：${it.message}")
+                                    searchHandler.post { if (!released) lastQuery = null }
+                                    emptyList()
+                                }
+                            }
+                        if (released) return@execute
+                        searchHandler.post {
+                            // 迟到的旧结果不能覆盖新查询的结果；已销毁不画。
+                            if (!released && mine >= appliedSeq) {
+                                appliedSeq = mine
+                                paint(q, all, others)
+                            }
+                        }
+                    }
+                }
+            }
+        pendingSearch = task
+        searchHandler.postDelayed(task, SEARCH_DEBOUNCE_MS)
+    }
+
+    /** 页面销毁时停掉在途任务，避免回调持有已销毁的 Activity。 */
+    fun release() {
+        released = true
+        pendingSearch?.let { searchHandler.removeCallbacks(it) }
+        searchHandler.removeCallbacksAndMessages(null)
+        searchPool.shutdownNow()
+    }
+
+    /**
+     * 首次填充。
+     *
+     * 按键处理早已交给 [scheduleSearch]，这里只可能是空查询，所以不再收参数、
+     * 也不再走「非空查询要调 extras」的分支（OCR low #830）——留着那段等于
+     * 允许一条同步取数的旁路重新长回来。
+     */
+    private fun renderInitial() {
+        if (!::results.isInitialized) return
+        lastQuery = ""
+        paint("", sessions(), emptyList())
+    }
+
+    private fun paint(
+        q: String,
+        all: List<ZSessionInfo>,
+        rawExtras: List<Extra>,
+    ) {
+        if (!::results.isInitialized) return
         results.removeAllViews()
-        val all = sessions()
         val matched =
             if (q.isEmpty()) {
                 all.sortedByDescending { it.updatedAt }
@@ -154,57 +291,56 @@ class SessionSearchPage(
         matched.forEach { session ->
             results.addView(row(session, q))
         }
-        // 会话以外的结果：设置分类、Coda Bot、图片，按来源分组。
+        // provider 已按全文匹配，这里只按 matched 原文判定，不再用标题/摘要二次过滤（#659）。
         val others =
-            if (q.isEmpty()) {
-                emptyList()
-            } else {
-                extras(q).filter {
-                    it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
-                }
+            rawExtras.filter {
+                SearchLogic.keeps(
+                    SearchLogic
+                        .ExtraHit(it.section, it.title, it.subtitle, it.matched),
+                    q,
+                )
             }
-        var lastSection = ""
-        others.forEach { extra ->
-            if (extra.section != lastSection) {
-                lastSection = extra.section
+        // 按 section 聚拢后再渲染：provider 结果按文件/行交错，逐个比较会让分组头重复（#660）。
+        SearchLogic.groupBySection(others) { it.section }.forEach { (section, group) ->
+            results.addView(
+                TextView(host).apply {
+                    text = section
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+                    setPadding(dp(12f), dp(14f), dp(12f), dp(4f))
+                },
+            )
+            group.forEach { extra ->
                 results.addView(
-                    TextView(host).apply {
-                        text = extra.section
-                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-                        setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                        setPadding(dp(12f), dp(14f), dp(12f), dp(4f))
+                    LinearLayout(host).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                        isClickable = true
+                        setOnClickListener { extra.run() }
+                        addView(
+                            TextView(host).apply {
+                                text = highlight(extra.title, q)
+                                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                                setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                            },
+                        )
+                        if (extra.subtitle.isNotEmpty()) {
+                            addView(
+                                TextView(host).apply {
+                                    text = extra.subtitle
+                                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
+                                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+                                    maxLines = 1
+                                    ellipsize = android.text.TextUtils.TruncateAt.END
+                                    setPadding(0, dp(3f), 0, 0)
+                                },
+                            )
+                        }
                     },
                 )
             }
-            results.addView(
-                LinearLayout(host).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-                    isClickable = true
-                    setOnClickListener { extra.run() }
-                    addView(
-                        TextView(host).apply {
-                            text = highlight(extra.title, q)
-                            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-                            setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
-                            maxLines = 1
-                            ellipsize = android.text.TextUtils.TruncateAt.END
-                        },
-                    )
-                    if (extra.subtitle.isNotEmpty()) {
-                        addView(
-                            TextView(host).apply {
-                                text = extra.subtitle
-                                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-                                setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                                maxLines = 1
-                                ellipsize = android.text.TextUtils.TruncateAt.END
-                                setPadding(0, dp(3f), 0, 0)
-                            },
-                        )
-                    }
-                },
-            )
         }
         if (others.isNotEmpty()) hint.visibility = View.GONE
     }
@@ -231,8 +367,16 @@ class SessionSearchPage(
             },
         )
         // 次行对应 Claude 结果里的 matched_snippet：本地没有服务端片段，用工作区与时间代替。
+        // basename 为空（workspacePath="/"）时不能拼出前导 " · "（#661）。
         val where = session.workspacePath?.takeIf { it.isNotEmpty() }?.let { File(it).name }
-        val sub = listOfNotNull(where, timeFormat.format(Date(session.updatedAt))).joinToString(" · ")
+        val time = timeFormat.format(Date(session.updatedAt))
+        // 查询命中父目录时，光显示 basename 看不出匹配理由，补一行命中的路径前缀。
+        val ctx =
+            SearchLogic
+                .pathContext(session.workspacePath, q)
+        val sub =
+            SearchLogic
+                .subtitle(where, time)
         row.addView(
             TextView(host).apply {
                 text = sub
@@ -243,6 +387,18 @@ class SessionSearchPage(
                 setPadding(0, dp(3f), 0, 0)
             },
         )
+        if (ctx != null) {
+            row.addView(
+                TextView(host).apply {
+                    text = highlight(ctx, q)
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.START
+                    setPadding(0, dp(2f), 0, 0)
+                },
+            )
+        }
         return row
     }
 
@@ -262,7 +418,8 @@ class SessionSearchPage(
         val value = android.util.TypedValue()
         host.theme.resolveAttribute(attr, value, true)
         return if (value.resourceId != 0) {
-            androidx.core.content.ContextCompat.getColor(host, value.resourceId)
+            androidx.core.content.ContextCompat
+                .getColor(host, value.resourceId)
         } else {
             value.data
         }

@@ -35,12 +35,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
+          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
+          cache: gradle
 
       - name: 准备 Android SDK
         run: |
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
           ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          "$SDKMANAGER" "build-tools;36.0.0" > /dev/null 2>&1 || true
+          # 安装失败不能用 || true 吞掉（OCR low #26）：错误会延迟到编译步骤才暴露，
+          # 表现为 aapt2 找不到。这里落到日志，再按关键产物是否存在判断真实结果。
+          if ! "$SDKMANAGER" "build-tools;36.0.0" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
+            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]; then
+              cat "$RUNNER_TEMP/sdk-install.log" >&2
+              exit 1
+            fi
+          fi
 
       - name: 风格检查（变更文件）
         run: |
@@ -60,6 +70,41 @@ jobs:
             -x installDebugPythonRequirements \
             -Pandroid.aapt2FromMavenOverride="$AAPT2" \
             --stacktrace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+      - name: 测试 Web 前端逻辑
+        run: node --test tools/test_webui_client.mjs
+
+      # OCR #819：构建脚本测试是纯文本级断言（bash -n、脚本内容检查、纯 Python
+      # 模块加载），不需要重建 payload。放在 compile 前段：常规 push/PR 也能拦住
+      # build-core-payload.sh / lint.sh / wheel 脚本的回归，而不是只在手动 apk
+      # job 里、且要等完整重建之后才暴露一个低级脚本错误。
+      - name: 测试构建脚本
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
+
+      - name: 运行 Kotlin 单元测试
+        id: unit-tests
+        run: |
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          [ -x "$AAPT2" ] || AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
+          ./gradlew :app:testDebugUnitTest \
+            -x installDebugPythonRequirements \
+            -Pandroid.aapt2FromMavenOverride="$AAPT2" \
+            --stacktrace
+      # 失败时上传测试报告：只有命令行摘要看不到断言消息与堆栈，排查全靠猜。
+      # OCR #819：v4 artifact 同一 run 内不可变，re-run 会 409 撞名，把真正的
+      # 测试失败盖住——名字里带上 run_attempt；且只在单测步骤本身失败时上传，
+      # 更早的编译失败不会去传不存在的报告路径。
+      - name: 上传单元测试报告（失败时）
+        if: failure() && steps.unit-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest
+          retention-days: 7
 
       - name: 安卓宿主桥单测
         run: ./gradlew :app:testDebugUnitTest -x installDebugPythonRequirements --stacktrace
@@ -74,7 +119,7 @@ jobs:
 
       - name: 测试 Personal Agent 工具契约
         working-directory: kernel/maibot-lite
-        run: python -m pytest tests/test_lite_coding_tool.py -q
+        run: python -m pytest tests/test_lite_coding_tool.py tests/test_lite_provider_mapping.py -q
 
   # platform/ 参考实现的通用构建：每次 push/PR 都产出 npm 包、Web 资产和发布清单。
   # 只作为 Actions 产物；正式/预发行附件由 release.yml 与 dev-prerelease.yml 生成。
@@ -128,6 +173,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
+          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
+          cache: gradle
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -142,6 +190,23 @@ jobs:
 
       - name: 构建 Android 轮子
         run: tools/build-android-wheels.sh
+
+      # 手动 APK 也必须带 payload.txt。否则解包校验退化，升级后会继续用旧内核。
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+          cache: pnpm
+          cache-dependency-path: kernel/zcode/pnpm-lock.yaml
+
+      - name: 重建内核二进制载荷
+        run: tools/build-core-payload.sh
+
+      - name: 核对内核载荷结构
+        run: python3 tools/verify-sea-payload.py app/src/main/assets/core/zcode
 
       - name: 构建 APK
         run: |

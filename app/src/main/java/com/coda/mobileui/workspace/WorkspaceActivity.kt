@@ -13,7 +13,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -36,6 +35,7 @@ import com.coda.mobileui.topSafeInsetPx
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 /**
  * 标签页容器。
@@ -44,26 +44,46 @@ import java.util.concurrent.Executors
  */
 class WorkspaceActivity : BaseActivity() {
     companion object {
+        /** 底栏内容高度；构建与名义回退共用，避免两处数字漂移（OCR low #828）。 */
+        private const val BOTTOM_BAR_DP = 52f
+
+        /** 底栏上方的分隔线高度：名义高度要把这条算进去。 */
+        private const val BOTTOM_BAR_DIVIDER_DP = 1f
+
+        /** 编辑器上限：与文件页保持一致，入口统一把关。 */
+        // 与文件页同一常量（OCR #821）：2_000_000 与 2MiB 不一致，
+        // 两层闸门之间的文件列表放行、打开被拒。
+        private const val MAX_EDITOR_BYTES = FilesPage.MAX_EDIT_BYTES
+
         /** 终端底栏的沉浸配色：只有终端页用，进入终端时底栏整条转黑。 */
         private val terminalBarBackground = 0xFF000000.toInt()
         private val terminalBarForeground = 0xFFE0E0E0.toInt()
         private val terminalBarDivider = 0xFF2A2A2A.toInt()
         private val terminalBarPill = 0xFF1F1F1F.toInt()
 
-        /** 进入工作区的展开时长，与抽屉展开的缓动节奏一致。 */
-        private const val ENTER_EXPAND_DURATION_MS = 260L
-
-        /**
-         * 跟手进度：主界面左滑时把手指拖出的比例放在这里，进来后从这里接着展开。
-         * 0 表示没有拖过（比如从别处进入），走完整的 0 → 全宽。
-         */
-        @Volatile
-        var startWidthFraction: Float = 0f
-
         /** 编辑器高亮的合并窗口：输入停顿这么久之后才重扫一遍。 */
         private const val HIGHLIGHT_DEBOUNCE_MS = 120L
 
-        fun intent(context: Context): Intent = Intent(context, WorkspaceActivity::class.java)
+        /**
+         * 打开工作区。
+         *
+         * [startFraction] 是主界面左滑时手指已经拖出的比例：进来后从这个宽度接着展开。
+         * 用 Intent 传参而不是静态变量，两个页面的耦合只剩这一次显式传值。
+         */
+        fun intent(
+            context: Context,
+            rootPath: String?,
+            startFraction: Float = 0f,
+        ): Intent =
+            Intent(context, WorkspaceActivity::class.java)
+                .putExtra(EXTRA_ROOT, rootPath)
+                .putExtra(EXTRA_START_FRACTION, startFraction.coerceIn(0f, 1f))
+
+        /** 入口传入的根目录；空或不是目录时回落到全局默认。 */
+        const val EXTRA_ROOT = "workspace_root"
+
+        /** 跟手进度：0 表示没有拖过（比如从工具栏按钮进入），走完整的 0 → 全宽。 */
+        const val EXTRA_START_FRACTION = "workspace_start_fraction"
     }
 
     private data class OpenTab(
@@ -89,8 +109,16 @@ class WorkspaceActivity : BaseActivity() {
     lateinit var bottomBar: View
         private set
 
-    /** 底部操作栏的当前高度。 */
-    fun bottomBarHeight(): Int = if (::bottomBar.isInitialized) bottomBar.height else dp(53f)
+    /**
+     * 底栏实测高度；首次布局前 height 还是 0，回退到名义高度（#559）。
+     *
+     * restoreTabs 期间页面在 onShown 里就要拿它算底部留白，
+     * 那时布局还没发生，返回 0 会让最后一行被底栏盖住。
+     */
+    fun bottomBarHeight(): Int {
+        val nominal = dp(BOTTOM_BAR_DP + BOTTOM_BAR_DIVIDER_DP)
+        return if (::bottomBar.isInitialized) bottomBar.height.takeIf { it > 0 } ?: nominal else nominal
+    }
 
     /**
      * 把一次重活推迟到输入停顿后再做，期间重复请求只保留最后一次。
@@ -124,32 +152,64 @@ class WorkspaceActivity : BaseActivity() {
     private var swipeStartY = 0f
     private var swipeArmed = false
 
+    /** 返回手势已在 MOVE 阶段接管（发过 CANCEL），UP 时直接 slideOut（#788）。 */
+    private var swipeTaken = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setupEdgeToEdge()
         env = LinuxEnv(this)
-        root = Workspaces.root(this)
+        // 入口带了会话工作区就用它：否则从会话点工作区会打开全局默认目录，
+        // 用户在错的目录里提交、删除、跑命令。
+        val requestedRoot =
+            intent
+                .getStringExtra(EXTRA_ROOT)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { File(it) }
+                ?.takeIf { it.isDirectory }
+        root = requestedRoot ?: Workspaces.root(this)
+        // 存储彻底不可写时给出可见说明而不是崩溃（#764）：root() 不再硬抛，
+        // 但用户必须知道文件读写会失败，否则看到的是「操作没反应」。
+        Workspaces.storageError?.let {
+            android.widget.Toast
+                .makeText(this, it, android.widget.Toast.LENGTH_LONG)
+                .show()
+        }
         setContentView(buildContainer())
         restoreTabs()
+        // 入场完全由上面的 translationX 负责：关掉平台默认的 Activity 转场，
+        // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
+        overridePendingTransition(0, 0)
         enterFromDrawerShape()
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
-                override fun handleOnBackPressed() {
-                    if (overview != null) {
-                        hideOverview()
-                        return
-                    }
-                    val page = activePage()
-                    if (page != null && page.onBack()) return
-                    if (history.isNotEmpty()) {
-                        stepBack()
-                        return
-                    }
-                    finish()
-                }
+                override fun handleOnBackPressed() = handleBack()
             },
         )
+    }
+
+    /**
+     * 统一的返回语义（#86）：先关总览，再退页内层级，再走标签历史，最后退出。
+     *
+     * 底栏箭头与系统返回都走这里。之前底栏只做 stepBack()，
+     * 在 Git 详情或压缩包子目录里点它会直接跳到别的标签、把页内层级留在后台，
+     * 与手势返回的行为不一致。
+     */
+    private fun handleBack() {
+        if (overview != null) {
+            hideOverview()
+            return
+        }
+        val page = activePage()
+        if (page != null && page.onBack()) return
+        if (history.isNotEmpty()) {
+            stepBack()
+            return
+        }
+        // 与 slideOut 同口径（OCR #821）：page.onBack 只问活动页的编辑器，
+        // 后台标签的未保存编辑在 finish 时会被静默丢弃。
+        guardDirtyEditor { finish() }
     }
 
     override fun onPause() {
@@ -159,10 +219,12 @@ class WorkspaceActivity : BaseActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        worker.shutdownNow()
-        // 先把排队的写盘做完再停：直接 shutdownNow 会丢掉最后一次状态保存。
+        // shutdown 而不是 shutdownNow：后者会中断在途的 ensureReady/background，
+        // 并与仍在提交的 worker.execute 抢出 RejectedExecutionException（#556）。
+        worker.shutdown()
+        // IO 线程是 daemon，shutdown() 让排队的写盘自然做完；
+        // 之前在这里 awaitTermination(2s) 是主线程同步等待，会卡退出动画甚至 ANR。
         workspaceIo.shutdown()
-        runCatching { workspaceIo.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) }
     }
 
     // -------------------------------------------------------------- 容器能力
@@ -196,8 +258,9 @@ class WorkspaceActivity : BaseActivity() {
             }
 
             -1 -> {
-                then(false)
-                return
+                // 上次准备失败：允许再试一次。之前这里直接返回 false，
+                // 一次失败会让整个工作区永久停在「环境未就绪」。
+                envState = 0
             }
 
             1 -> {
@@ -237,12 +300,26 @@ class WorkspaceActivity : BaseActivity() {
     fun switchRoot(file: File) {
         val target = file.absolutePath
         if (target == root.absolutePath) return
+        // 切换根目录会重建全部标签：先把未保存的编辑器处理掉，取消就留在原工作区。
+        guardDirtyEditor { switchRootNow(file) }
+    }
+
+    private fun switchRootNow(file: File) {
+        val target = file.absolutePath
+        // OCR #819：ensureState 会抛异常；只读挂载/满盘时不能崩在切换中途，
+        // 更不能在 select 已改设置后才失败——先建状态目录，成功才落设置。
+        try {
+            Workspaces.ensureState(file)
+        } catch (e: Exception) {
+            toast("无法切换到该目录：${e.message ?: "状态目录创建失败"}")
+            return
+        }
         persist()
         Workspaces.select(this, target)
-        Workspaces.ensureState(file)
         for (entry in tabs) {
             pageHost.removeView(entry.page.view)
             entry.page.onClosed()
+            releaseEditorBuffer(entry.data.state)
         }
         tabs.clear()
         activeId = null
@@ -257,31 +334,29 @@ class WorkspaceActivity : BaseActivity() {
     // ---------------------------------------------------------------- 装配
 
     /**
-     * 进入工作区的动画：对齐抽屉展开成全屏的语言，但从"完全没有"直接展开到整屏。
+     * 进入工作区的动画：页面从右侧推入，与跟手预览完全同一侧、同一尺寸。
      *
-     * 起点宽度为 0，面板自左侧边缘向右生长到整屏；内容在整个生长过程中保持不透明，
-     * 不做淡入，避免出现"先淡出再淡入"的分段感。缓动曲线与时长沿用抽屉展开那一套，
-     * 从抽屉滑到工作区时观感连续。
+     * 容器始终全宽、只布局一次，用平移来展开：从手指已经拖出的比例接着滑到 0。
+     * 松手时预览占的是屏幕右侧 [fraction] 宽度，这里也从右侧同一位置起步，
+     * 两块矩形重合，才谈得上「接着展开」。时长与缓动统一取 [Motion]。
      */
     private fun enterFromDrawerShape() {
         val screenWidth = resources.displayMetrics.widthPixels
         if (screenWidth <= 0) return
-        // 之前逐帧改 layoutParams.width 并 requestLayout，等于每帧重排整页，内容会边展开边重新折行。
-        // 现在容器始终全宽、只布局一次，用平移来展开：从手指已经拖出的比例接着滑到 0。
-        val fraction = startWidthFraction.coerceIn(0f, 1f)
+        // 跟手比例由入口通过 Intent 传入；没有再回落到完整展开。
+        val fraction = intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f)
         container.layoutParams = container.layoutParams.apply { width = MATCH }
         container.requestLayout()
         if (fraction >= 1f) {
             container.translationX = 0f
-            startWidthFraction = 0f
             return
         }
         container.translationX = screenWidth * (1f - fraction)
-        container.animate()
+        container
+            .animate()
             .translationX(0f)
-            .setDuration((ENTER_EXPAND_DURATION_MS * (1f - fraction)).toLong().coerceAtLeast(90L))
-            .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-            .withEndAction { startWidthFraction = 0f }
+            .setDuration((Motion.LARGE_MS * (1f - fraction)).toLong().coerceAtLeast(Motion.SETTLE_MS))
+            .setInterpolator(Motion.standard)
             .start()
     }
 
@@ -326,7 +401,8 @@ class WorkspaceActivity : BaseActivity() {
                 layoutParams =
                     FrameLayout
                         .LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                        .apply { topMargin = dp(16f) }
+                        // container 没有顶部安全区，状态芯片要自己让开状态栏/挖孔（#558）。
+                        .apply { topMargin = dp(16f) + topSafeInsetPx() }
             }
         container.addView(statusView)
         container.applyBottomInsetWithIme()
@@ -338,14 +414,14 @@ class WorkspaceActivity : BaseActivity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MATCH, dp(52f))
+                layoutParams = LinearLayout.LayoutParams(MATCH, dp(BOTTOM_BAR_DP))
             }
-        backButton = toolButton(R.drawable.ic_arrow_back) { if (history.isNotEmpty()) stepBack() }
-        aheadButton = toolButton(R.drawable.ic_arrow_forward) { if (ahead.isNotEmpty()) stepAhead() }
+        backButton = toolButton(R.drawable.ic_arrow_back, "返回") { handleBack() }
+        aheadButton = toolButton(R.drawable.ic_arrow_forward, "前进") { if (ahead.isNotEmpty()) stepAhead() }
         row.addView(slot(backButton))
         row.addView(slot(aheadButton))
-        val addButton = toolButton(R.drawable.ic_add) { showNewTabSheet() }
-        val moreButton = toolButton(R.drawable.ic_more_vert) { showMenu() }
+        val addButton = toolButton(R.drawable.ic_add, "新建标签页") { showNewTabSheet() }
+        val moreButton = toolButton(R.drawable.ic_more_vert, "更多操作") { showMenu() }
         row.addView(slot(addButton))
         countButton =
             TextView(this).apply {
@@ -395,17 +471,24 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun toolButton(
         iconRes: Int,
+        /** 读屏名称（#87）：纯图标按钮必须有，否则 TalkBack 只报「按钮」。 */
+        label: String,
         click: () -> Unit,
     ): ImageButton =
         ImageButton(this).apply {
             setImageResource(iconRes)
+            contentDescription = label
             // 默认按主题前景着色：底栏会在切页时再覆盖，标签总览头部的图标则用这个默认值。
             setColorFilter(onSurface)
             background = null
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            val size = dp(40f)
+            // 触控区 48dp、图标视觉仍靠 padding 收在中间（#87）：
+            // 扩大可点区域而不是放大图标。
+            val size = dp(48f)
             layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
-            setPadding(dp(9f), dp(9f), dp(9f), dp(9f))
+            minimumWidth = size
+            minimumHeight = size
+            setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
             setOnClickListener { click() }
             // 底栏图标很密，按下只做轻微缩放、不做透明度：缩放在 40dp 的方块里最清楚。
             setOnTouchListener { v, ev ->
@@ -436,7 +519,10 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun line(): View =
         View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(MATCH, dp(0.7f))
+            // OCR low #561：dp() 是 toInt() 截断，0.7dp 在 1x 密度下变 0px，
+            // 发丝分割线直接消失。四舍五入并保底 1px。
+            val hairline = (0.7f * resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+            layoutParams = LinearLayout.LayoutParams(MATCH, hairline)
         }
 
     private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
@@ -449,14 +535,77 @@ class WorkspaceActivity : BaseActivity() {
     // ---------------------------------------------------------------- 标签
 
     private fun restoreTabs() {
-        val (saved, savedActive) = WorkspaceTabs.load(root)
-        if (saved.none { it.kind == WorkspaceTabs.OVERVIEW }) {
-            saved.add(0, WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject()))
-        }
-        for (data in saved) tabs += attach(data)
-        val initial = savedActive?.takeIf { id -> tabs.any { it.data.id == id } } ?: tabs.first().data.id
-        setActive(initial)
+        // 路径回落与迁移失败必须让用户看到（#93）：否则文件「消失」了却没有任何解释。
+        val pathNote = Workspaces.migrationWarning ?: Workspaces.fallbackReason
+        if (pathNote != null) showStatus(pathNote)
+        // 先立刻建一个概览页，界面不至于空着等磁盘。
+        val fallback = WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject())
+        tabs += attach(fallback)
+        setActive(fallback.id)
         updateBar()
+        // 恢复完成前禁止写盘（#786）：此刻 tabs 里只有占位页，
+        // 冷启动后用户立刻切后台/锁屏会触发 onPause → persist，
+        // 把占位页无条件写进 workspace.json，真实标签不可逆丢失。
+        restorePending = true
+        // 代际号：切根目录会再跑一次 restoreTabs，旧根的回调可能后到。
+        // 不带代际就清标志，会在新根仍在恢复、tabs 只有占位页时放开写盘闸门，
+        // 一次 onPause 就把新工作区的 workspace.json 覆盖成占位页（#786 复发）。
+        val myRestore = ++restoreGeneration
+        // 标签状态是阻塞磁盘读，不能压在 Activity 创建的主线程上（#572）。
+        val target = root
+        background(
+            work = { WorkspaceTabs.load(target) },
+            then = then@{ restored ->
+                // 只有本次恢复的回调才能放开写盘闸门；旧根的迟到回调不算。
+                val currentRestore = myRestore == restoreGeneration
+                if (currentRestore) restorePending = false
+                val saved = restored.first
+                val savedActive = restored.second
+                // 期间用户可能已切换根目录或手动开过标签：那就不再回填，避免覆盖。
+                if (target != root || tabs.size > 1 || tabs.firstOrNull()?.data?.id != fallback.id) {
+                    // 恢复期间用户的真实操作（开/关标签）触发的 persist 全被闸门丢弃，
+                    // 不回填时内存里的 tabs 已是唯一事实，必须补写一次，
+                    // 否则冷启动后立刻开的标签会在切后台时丢失（OCR medium）。
+                    // 脏标志的清除也必须在代际守卫内：旧根的迟到回调不得
+                    // 抹掉仍在进行的新恢复的脏标志（OCR 复审 high）。
+                    if (currentRestore) {
+                        if (persistDroppedDuringRestore && target == root) persist()
+                        persistDroppedDuringRestore = false
+                    }
+                    return@then
+                }
+                if (currentRestore) persistDroppedDuringRestore = false
+                if (saved.isEmpty()) return@then
+                if (saved.none { it.kind == WorkspaceTabs.OVERVIEW }) {
+                    saved.add(0, WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject()))
+                }
+                // 用恢复出来的集合替换占位页。
+                val placeholder = tabs.firstOrNull()
+                tabs.clear()
+                placeholder?.let {
+                    pageHost.removeView(it.page.view)
+                    // 占位页 onShown 时把 stateListener 挂上了进程级 ZController，
+                    // 不调 onClosed 摘掉就强引用 OverviewPage→Activity，
+                    // 每次带存档冷启动/切根都泄漏整个 Activity（#802）。
+                    it.page.onClosed()
+                }
+                for (data in saved) tabs += attach(data)
+                val initial = savedActive?.takeIf { id -> tabs.any { it.data.id == id } } ?: tabs.first().data.id
+                setActive(initial)
+                updateBar()
+            },
+            onError = {
+                if (myRestore == restoreGeneration) {
+                    restorePending = false
+                    // 读失败时同样可能已有用户操作被丢弃；tabs 里的现状就是事实，补写。
+                    if (persistDroppedDuringRestore && target == root) persist()
+                    // 清除同样在守卫内：旧根的迟到 onError 不得抹新恢复的脏标志。
+                    persistDroppedDuringRestore = false
+                }
+                com.coda.mobileui.core.AppLog
+                    .w("WorkspaceTabs", "恢复标签失败，保留概览页")
+            },
+        )
     }
 
     private fun attach(data: WorkspaceTab): OpenTab {
@@ -476,6 +625,21 @@ class WorkspaceActivity : BaseActivity() {
             else -> OverviewPage(this, data.state)
         }
 
+    /** 文件页的「以文本打开」也走 openEditor：这里统一挡掉超大与二进制文件。 */
+    private fun blockedEditorReason(file: File): String? {
+        if (!file.isFile) return null
+        if (file.length() > MAX_EDITOR_BYTES) return "文件超过 2 MB，未打开"
+        val head = ByteArray(minOf(8192, file.length().toInt().coerceAtLeast(0)))
+        if (head.isEmpty()) return null
+        val read = runCatching { file.inputStream().use { it.read(head) } }.getOrNull() ?: return null
+        // 只看真正读到的字节（OCR low #828）：read 不保证填满缓冲区，未读部分是 0，
+        // 按整个数组判断会把普通文本文件误判成二进制。
+        for (i in 0 until read) {
+            if (head[i] == 0.toByte()) return "这是二进制文件，已阻止以文本打开"
+        }
+        return null
+    }
+
     /**
      * 打开一个文件到编辑器标签页。
      *
@@ -486,16 +650,37 @@ class WorkspaceActivity : BaseActivity() {
         path: String,
         preview: Boolean = true,
         markdown: Boolean = false,
+        prefetchedText: String? = null,
+        prefetchedCharset: java.nio.charset.Charset = Charsets.UTF_8,
     ) {
+        // 入口统一把关：文件页的「以文本打开」也会走到这里，不能只在列表层限制。
+        blockedEditorReason(File(path))?.let {
+            android.widget.Toast
+                .makeText(this, it, android.widget.Toast.LENGTH_SHORT)
+                .show()
+            return
+        }
         val existing =
             tabs.firstOrNull {
                 it.data.kind == WorkspaceTabs.EDITOR && it.data.state.optString("path") == path
             }
         if (existing != null) {
+            // 同文件已经在标签里：按这次请求的打开方式切换 Markdown，
+            // 否则用户从「打开方式」选 Markdown 会毫无反应。
+            if (existing.data.state.optBoolean("markdown") != markdown) {
+                existing.data.state.put("markdown", markdown)
+                (existing.page as? FilesPage)?.setMarkdownMode(markdown)
+                persist()
+            }
             if (!preview) promoteTab(existing.data.id)
             selectTab(existing.data.id)
             hideOverview()
             return
+        }
+        // 文件页读过的正文先留给编辑器页：同一文件不再读第二遍。
+        if (prefetchedText != null) {
+            prefetchedPath = path
+            prefetchedBody = prefetchedText to prefetchedCharset
         }
         val state = JSONObject().put("path", path).put("markdown", markdown)
         // 预览标签在原位置替换，标签顺序不跳。
@@ -504,6 +689,7 @@ class WorkspaceActivity : BaseActivity() {
             val old = tabs.removeAt(slot)
             pageHost.removeView(old.page.view)
             old.page.onClosed()
+            releaseEditorBuffer(old.data.state)
             history.remove(old.data.id)
             ahead.remove(old.data.id)
             // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
@@ -522,43 +708,155 @@ class WorkspaceActivity : BaseActivity() {
         hideOverview()
     }
 
+    /**
+     * 文件页把文件或目录改名/移动之后，同步已打开的编辑器标签。
+     *
+     * 不同步的话编辑器仍拿着旧 [java.io.File]，保存时会把旧路径的文件重新创建出来，
+     * 而改名后的文件收不到任何修改。
+     */
+    fun onFilesMoved(
+        oldPath: String,
+        newPath: String,
+    ) {
+        val oldPrefix = oldPath.trimEnd('/') + "/"
+        var touched = false
+        for (entry in tabs.toList()) {
+            if (entry.data.kind != WorkspaceTabs.EDITOR) continue
+            val path = entry.data.state.optString("path")
+            if (path.isEmpty()) continue
+            val affected = path == oldPath || path.startsWith(oldPrefix)
+            if (!affected) continue
+            val next = newPath + path.removePrefix(oldPath)
+            entry.data.state.put("path", next)
+            (entry.page as? FilesPage)?.rebindEditorPath(path, File(next))
+            touched = true
+        }
+        if (touched) persist()
+    }
+
+    /**
+     * 文件页删除了文件或目录：解除受影响编辑器的保存目标。
+     *
+     * 直接关标签会丢未保存内容，所以保留正文，只把目标置空；保存时明确提示而不是重建文件。
+     */
+    fun onFilesDeleted(path: String) {
+        val prefix = path.trimEnd('/') + "/"
+        var touched = false
+        for (entry in tabs.toList()) {
+            if (entry.data.kind != WorkspaceTabs.EDITOR) continue
+            val current = entry.data.state.optString("path")
+            if (current.isEmpty()) continue
+            if (current != path && !current.startsWith(prefix)) continue
+            (entry.page as? FilesPage)?.detachDeletedFile(current)
+            entry.data.state.remove("path")
+            entry.data.state.put("detached", true)
+            touched = true
+        }
+        if (touched) persist()
+    }
+
     /** 只读预览的正文不进 JSON 状态，按标签 key 暂存在内存里。 */
     private val editorBuffers = mutableMapOf<String, String>()
+
+    /**
+     * 文件页刚读出来的正文，等编辑器页来取。
+     *
+     * 只留一份：同一时间只会有一次「点开文件」在途，留一份足够，也不会把多个 2 MB 正文攒在内存里。
+     */
+    private var prefetchedPath: String? = null
+    private var prefetchedBody: Pair<String, java.nio.charset.Charset>? = null
+
+    /** 取走预读正文：读一次就删，避免下次打开同名旧内容。 */
+    fun takePrefetched(path: String): Pair<String, java.nio.charset.Charset>? {
+        if (prefetchedPath != path) return null
+        val body = prefetchedBody
+        prefetchedPath = null
+        prefetchedBody = null
+        return body
+    }
 
     /** 打开一段只读文本（压缩包内预览等），同样占一个编辑器标签。 */
     fun openReadOnlyEditor(
         name: String,
         content: String,
     ) {
-        val key = "ro:$name:${content.length}"
+        // 键里带上内容指纹：只按「文件名 + 长度」会让不同目录的同名同长文件
+        // 命中同一个标签，第二次打开看到的是上一个文件的内容。
+        val key = "ro:$name:${content.length}:${content.hashCode()}"
+        // 同一个文件重复点：复用已有标签，不要每次点都新建一个同名预览。
+        val existing =
+            tabs.firstOrNull {
+                it.data.kind == WorkspaceTabs.EDITOR &&
+                    it.data.state.optBoolean("readonly") &&
+                    it.data.state.optString("bufferKey") == key
+            }
+        if (existing != null) {
+            selectTab(existing.data.id)
+            hideOverview()
+            return
+        }
         editorBuffers[key] = content
         val state =
             JSONObject()
                 .put("readonly", true)
                 .put("name", name)
                 .put("bufferKey", key)
+        // 只读预览也遵守「预览标签只有一个」：在原位置替换并释放旧正文。
+        val slot = tabs.indexOfFirst { it.data.preview }
+        if (slot >= 0) {
+            val old = tabs.removeAt(slot)
+            pageHost.removeView(old.page.view)
+            old.page.onClosed()
+            releaseEditorBuffer(old.data.state)
+            history.remove(old.data.id)
+            ahead.remove(old.data.id)
+            if (activeId == old.data.id) activeId = null
+            val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview = true))
+            tabs.add(slot, entry)
+            selectTab(entry.data.id)
+            updateBar()
+            persist()
+            hideOverview()
+            return
+        }
         val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview = true))
         tabs += entry
         selectTab(entry.data.id)
         hideOverview()
     }
 
+    /** 只读预览的正文只活在这个标签里：标签关掉或顶替时把内存副本释放。 */
+    private fun releaseEditorBuffer(state: JSONObject) {
+        if (!state.optBoolean("readonly")) return
+        editorBuffers.remove(state.optString("bufferKey"))
+    }
+
     /** 编辑器页取只读正文。 */
     fun editorBuffer(key: String): String? = editorBuffers[key]
 
-    /** 预览标签转常驻。 */
-    fun promoteTab(id: String) {
-        val entry = tabs.firstOrNull { it.data.id == id } ?: return
-        if (!entry.data.preview) return
-        entry.data.preview = false
+    /** 预览标签转常驻。@return 真的转换成功时为 true。 */
+    fun promoteTab(id: String): Boolean {
+        val entry = tabs.firstOrNull { it.data.id == id } ?: return false
+        if (!PreviewPromotion.promote(entry.data)) return false
         updateBar()
         if (overview != null) fillGrid()
         persist()
+        return true
     }
 
-    /** 页面用：把自己从预览转成常驻。 */
-    fun promotePage(page: WorkspacePage) {
-        tabs.firstOrNull { it.page === page }?.let { promoteTab(it.data.id) }
+    /**
+     * 该页所在标签当前是否已是常驻（非预览）。
+     *
+     * 与 [promotePage] 配合使用（OCR low #828）：promote 对「本来就是常驻」也返回
+     * false，而这种情况不会自己变好，调用方必须能区分它，否则每次改动都要重扫一遍标签。
+     */
+    fun isPagePinned(page: WorkspacePage): Boolean =
+        tabs.firstOrNull { it.page === page }?.let { !it.data.preview } ?: false
+
+    /** 页面用：把自己从预览转成常驻。找不到标签时返回 false，调用方还能再试。 */
+    fun promotePage(page: WorkspacePage): Boolean {
+        val entry = tabs.firstOrNull { it.page === page } ?: return false
+        return promoteTab(entry.data.id)
     }
 
     /** 页面用：关闭自己所在的标签页。 */
@@ -632,6 +930,17 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun closeTab(id: String) {
+        val entry = tabs.firstOrNull { it.data.id == id } ?: return
+        val page = entry.page
+        // 脏编辑器先问过再关：标签栏的 ✕ 与「关闭当前标签」都走这里。
+        if (page is FilesPage && page.hasUnsavedEditor()) {
+            page.requestLeaveEditor { canClose -> if (canClose) closeTabNow(id) }
+            return
+        }
+        closeTabNow(id)
+    }
+
+    private fun closeTabNow(id: String) {
         val index = tabs.indexOfFirst { it.data.id == id }
         if (index < 0) return
         val entry = tabs.removeAt(index)
@@ -640,6 +949,7 @@ class WorkspaceActivity : BaseActivity() {
             .cancel()
         pageHost.removeView(entry.page.view)
         entry.page.onClosed()
+        releaseEditorBuffer(entry.data.state)
         history.remove(id)
         ahead.remove(id)
         if (activeId == id) {
@@ -660,14 +970,57 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun closeOthers(keep: String) {
-        for (entry in tabs.toList()) {
-            if (entry.data.id != keep) closeTab(entry.data.id)
+        guardDirtyEditor(exceptId = keep) {
+            for (entry in tabs.toList()) {
+                // 已经逐个确认过，直接关，别在 closeTab 里把同一页面再问一次
+                if (entry.data.id != keep) closeTabNow(entry.data.id)
+            }
+            selectTab(keep)
         }
-        selectTab(keep)
     }
 
     private fun closeAll() {
-        for (entry in tabs.toList()) closeTab(entry.data.id)
+        guardDirtyEditor {
+            // 已经逐个确认过，这里直接关，避免同一页面被再问一次
+            for (entry in tabs.toList()) closeTabNow(entry.data.id)
+        }
+    }
+
+    /**
+     * 关闭多个标签或切换根目录前，逐个处理脏编辑器；任何一个拒绝就整步中止。
+     *
+     * 之前只取第一个脏页面，确认后照常执行——其余标签的未保存内容被静默丢弃。
+     */
+    private fun guardDirtyEditor(
+        exceptId: String? = null,
+        action: () -> Unit,
+    ) {
+        val dirty =
+            tabs
+                .filter { it.data.id != exceptId }
+                .mapNotNull { it.page as? FilesPage }
+                .filter { it.hasUnsavedEditor() }
+        if (dirty.isEmpty()) {
+            action()
+            return
+        }
+        askDirty(dirty, 0, action)
+    }
+
+    /** 依次询问每一张脏页面；全部同意后才执行 [action]。 */
+    private fun askDirty(
+        dirty: List<FilesPage>,
+        index: Int,
+        action: () -> Unit,
+    ) {
+        if (index >= dirty.size) {
+            action()
+            return
+        }
+        dirty[index].requestLeaveEditor { ok ->
+            if (ok) askDirty(dirty, index + 1, action)
+            // 拒绝即中止：已经处理过的页面保持原样，后续一个都不动
+        }
     }
 
     private fun updateBar() {
@@ -704,14 +1057,39 @@ class WorkspaceActivity : BaseActivity() {
             Thread(r, "coda-workspace-state").apply { isDaemon = true }
         }
 
+    /**
+     * 异步恢复是否还在进行（#786）。
+     *
+     * 期间 tabs 里只有占位概览页，任何 persist 都会把它写进 workspace.json，
+     * 覆盖掉用户真实的标签集合，且不可逆。
+     */
+    private var restorePending = false
+
+    /** 恢复代际：切根目录时递增，旧回调不得放开新恢复的写盘闸门。 */
+    private var restoreGeneration = 0
+
+    /** 恢复期间是否有 persist 被闸门丢弃：不回填时要在恢复结束后补写一次。 */
+    private var persistDroppedDuringRestore = false
+
     private fun persist() {
+        // 恢复未完成时一律不写：宁可丢这一次状态更新，也不能覆盖真实标签。
+        // 但要记下「丢过」：如果恢复结果最终不回填（用户已手动开标签），
+        // 这些被丢弃的更新就是唯一事实，恢复结束时要补写。
+        if (restorePending) {
+            persistDroppedDuringRestore = true
+            return
+        }
         // saveState() 要读当前页面的 UI 状态，只能在主线程收；
         // 序列化与写盘挪到后台，切标签、开新标签都会走到这里，
         // 主线程同步写文件没必要。
         for (entry in tabs) entry.data.state = entry.page.saveState()
         val snapshot = tabs.map { it.data }
         val active = activeId
-        workspaceIo.execute { runCatching { WorkspaceTabs.save(root, snapshot, active) } }
+        // root 必须在排队时就取快照：switchRootNow 会先 persist() 再改 root，
+        // 后台任务真正执行时 root 可能已经是新目录，于是「新 root + 旧 tabs」
+        // 把上一个工作区的标签写进新工作区的 .coda/workspace.json（#61）。
+        val rootForSave = root
+        workspaceIo.execute { runCatching { WorkspaceTabs.save(rootForSave, snapshot, active) } }
     }
 
     // ------------------------------------------------------------ 标签总览
@@ -726,7 +1104,9 @@ class WorkspaceActivity : BaseActivity() {
                 setBackgroundColor(0x99000000.toInt())
                 layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
                 alpha = 0f
-                setOnClickListener { hideOverview() }
+                // OCR low #560：面板以 MATCH/MATCH 铺满整个 scrim 且可点击，
+                // 点击背景永远命中面板，这里的监听器不可能触发，已删除。
+                // 「关闭总览」走标题栏关闭按钮或返回键。
             }
         val panel =
             LinearLayout(this).apply {
@@ -750,7 +1130,7 @@ class WorkspaceActivity : BaseActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
             },
         )
-        header.addView(toolButton(R.drawable.ic_close_lucide) { hideOverview() })
+        header.addView(toolButton(R.drawable.ic_close_lucide, "关闭标签总览") { hideOverview() })
         panel.addView(header)
 
         val scroll =
@@ -914,11 +1294,42 @@ class WorkspaceActivity : BaseActivity() {
         head.addView(
             ImageView(this).apply {
                 setImageResource(R.drawable.ic_close_lucide)
+                contentDescription = "关闭标签"
                 setColorFilter(onSurfaceVariant)
-                val size = dp(30f)
+                // 48dp 触控区（#87）：30dp 的关闭图标很容易误触相邻卡片。
+                val size = dp(48f)
                 layoutParams = LinearLayout.LayoutParams(size, size)
-                setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+                minimumWidth = size
+                minimumHeight = size
+                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
                 setOnClickListener {
+                    // 淡出动画放到关闭确认之后（OCR #821）：脏编辑器会先弹确认，
+                    // 用户取消时卡片若已淡出就永远留在总览里不可见。
+                    // 干净标签立即淡出；脏标签等 canClose 通过再淡出并关闭。
+                    val page = entry.page
+                    if (page is FilesPage && page.hasUnsavedEditor()) {
+                        page.requestLeaveEditor { canClose ->
+                            if (canClose) {
+                                // 保存回调可能晚于总览被收起（OCR r10）：卡片已
+                                // detach 时动画只排队不执行，withEndAction 永远
+                                // 不跑，标签关不掉。detach 就直接关。
+                                if (!card.isAttachedToWindow) {
+                                    closeTabNow(entry.data.id)
+                                    return@requestLeaveEditor
+                                }
+                                card
+                                    .animate()
+                                    .scaleX(0.92f)
+                                    .scaleY(0.92f)
+                                    .alpha(0f)
+                                    .setDuration(Motion.SETTLE_MS)
+                                    .setInterpolator(Motion.standard)
+                                    .withEndAction { closeTabNow(entry.data.id) }
+                                    .start()
+                            }
+                        }
+                        return@setOnClickListener
+                    }
                     // 先让这张卡缩一下再真正关掉，避免网格里"凭空少一格"
                     card
                         .animate()
@@ -1052,7 +1463,9 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun showMenu() {
-        val items =
+        val page = activePage()
+        val pageItems = page?.menuItems().orEmpty()
+        val baseItems =
             listOf(
                 "新建标签页",
                 "标签总览",
@@ -1062,6 +1475,9 @@ class WorkspaceActivity : BaseActivity() {
                 "关闭其他标签",
                 "关闭全部标签",
             )
+        // 页面自己的菜单（Git 的提交/分支/拉取/推送、文件页的新建等）之前从未被渲染，
+        // 这些动作只能靠控制卡，入口等于不存在。这里合并进同一个菜单。
+        val items = baseItems + pageItems.filter { it !in baseItems }
         val sheet = CodaSheet(this).title(root.name.ifEmpty { "工作区" }).subtitle(root.absolutePath)
         sheet.content { column ->
             column.removeAllViews()
@@ -1086,6 +1502,7 @@ class WorkspaceActivity : BaseActivity() {
                                     "关闭当前标签" -> activeId?.let { closeTab(it) }
                                     "关闭其他标签" -> activeId?.let { closeOthers(it) }
                                     "关闭全部标签" -> closeAll()
+                                    else -> page?.onMenuItem(item)
                                 }
                             }
                         }
@@ -1204,33 +1621,62 @@ class WorkspaceActivity : BaseActivity() {
                 swipeStartX = ev.x
                 swipeStartY = ev.y
                 swipeArmed = ev.x <= dp(28f).toFloat()
+                swipeTaken = false
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                // MOVE 阶段过阈值即接管（#788）：UP 的返回值只说明有子视图
+                // 消费过 DOWN——ScrollView/可点击行/终端几乎恒真，靠它判
+                // 「没人要这个手势」等于返回手势永不触发。横向位移明确压过
+                // 纵向时给子视图发 CANCEL 收回序列，自己接管；纵向滚动先过
+                // 阈值则解除武装，列表滚动不受影响（#557 语义保留）。
+                if (swipeArmed && !swipeTaken) {
+                    val dx = ev.x - swipeStartX
+                    val dy = kotlin.math.abs(ev.y - swipeStartY)
+                    if (dy > dp(12f) && dy > dx) {
+                        swipeArmed = false
+                    } else if (dx > dp(72f) && dx > dy * 2) {
+                        swipeTaken = true
+                        val cancel =
+                            MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    }
+                }
             }
 
             MotionEvent.ACTION_UP -> {
-                if (swipeArmed) {
-                    val dx = ev.x - swipeStartX
-                    val dy = kotlin.math.abs(ev.y - swipeStartY)
-                    if (dx > dp(72f) && dx > dy * 2) slideOut()
+                if (swipeTaken) {
+                    swipeArmed = false
+                    swipeTaken = false
+                    slideOut()
+                    // 序列已被 CANCEL 收走，UP 不再发给子视图。
+                    return true
                 }
                 swipeArmed = false
             }
 
             MotionEvent.ACTION_CANCEL -> {
                 swipeArmed = false
+                swipeTaken = false
             }
         }
         return super.dispatchTouchEvent(ev)
     }
 
     private fun slideOut() {
-        container
-            .animate()
-            .translationX(container.width.toFloat())
-            .setDuration(180)
-            .withEndAction {
-                container.translationX = 0f
-                finish()
-            }.start()
+        // 边缘右滑是容器侧的退出路径：先归位再询问，避免取消后界面停在半滑出状态。
+        container.translationX = 0f
+        guardDirtyEditor {
+            container
+                .animate()
+                .translationX(container.width.toFloat())
+                .setDuration(com.coda.mobileui.Motion.STANDARD)
+                .withEndAction {
+                    container.translationX = 0f
+                    finish()
+                }.start()
+        }
     }
 
     // ---------------------------------------------------------------- 工具
@@ -1258,13 +1704,38 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun color(attr: Int): Int {
-        val value = TypedValue()
-        return if (theme.resolveAttribute(attr, value, true)) {
-            if (value.resourceId != 0) ContextCompat.getColor(this, value.resourceId) else value.data
-        } else {
-            0xFF808080.toInt()
+    /**
+     * 主题属性解析缓存（#563）。
+     *
+     * 之前每次 color(attr) 都新建 TypedValue 并重新解析：applyChromePalette 一次约 9 个，
+     * 而它在每次标签切换/关闭时都跑；tabCard/sheetRow/fillGrid 还逐行解析。
+     * 主题或配置变化时由 [invalidateThemeCache] 清空。
+     */
+    private val colorCache = HashMap<Int, Int>()
+
+    private fun color(attr: Int): Int =
+        colorCache.getOrPut(attr) {
+            val value = TypedValue()
+            if (theme.resolveAttribute(attr, value, true)) {
+                if (value.resourceId != 0) ContextCompat.getColor(this, value.resourceId) else value.data
+            } else {
+                0xFF808080.toInt()
+            }
         }
+
+    /** 主题/配置变了：丢掉解析结果，下次访问重新解析。 */
+    private fun invalidateThemeCache() {
+        colorCache.clear()
+    }
+
+    /**
+     * 深色模式切换、字体缩放等配置变化会换掉主题属性值，
+     * 缓存必须在这里失效，否则界面会留着旧配色（#563）。
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        invalidateThemeCache()
+        applyChromePalette()
     }
 
     private val surface: Int get() = color(com.google.android.material.R.attr.colorSurface)

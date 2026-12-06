@@ -11,6 +11,9 @@ import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URL
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
@@ -49,9 +52,70 @@ object WebUiHost {
 
     private var serverSocket: ServerSocket? = null
     private var running = AtomicBoolean(false)
+    @Volatile
     private var boundPort: Int = 0
+    @Volatile
     private var lastError: String? = null
+    @Volatile
     private var lastStatus: String = "未启动"
+
+    /** 连接处理池：固定 worker + 有界队列，拒绝时回 503，避免局域网把线程打爆。 */
+    private var connPool: ThreadPoolExecutor? = null
+
+    /** /api/send 的共享超时调度器：单线程守护，取消即出队（OCR r9 medium）。 */
+    private var sendTimeout: java.util.concurrent.ScheduledThreadPoolExecutor? = null
+
+    /** 已移交所有权的连接（OCR r11）：stop 丢任务时必须兜底关 socket，否则 fd 泄漏。 */
+    private val deferredSockets = java.util.Collections.synchronizedSet(mutableSetOf<java.net.Socket>())
+
+    @Synchronized
+    private fun sendTimeoutScheduler(): java.util.concurrent.ScheduledThreadPoolExecutor {
+        sendTimeout?.takeIf { !it.isShutdown }?.let { return it }
+        // OCR r12：宿主已停时拒绝再建——否则 post-stop 请求会造出一个
+        // 没人 shutdown 的调度器（核心守护线程常驻到下一次 stop）。
+        check(running.get()) { "WebUiHost 已停止" }
+        return java.util.concurrent
+            .ScheduledThreadPoolExecutor(1) { r ->
+                Thread(r, "coda-webui-send-timeout").apply { isDaemon = true }
+            }.also {
+                it.removeOnCancelPolicy = true
+                sendTimeout = it
+            }
+    }
+
+    /**
+     * 本次运行的访问凭据：32 字节随机值的十六进制。
+     *
+     * 服务绑全部网卡，`/api/state` 能读全部对话、`/api/send` 能驱动 agent 执行工具，
+     * 没有凭据就等于把这两件事开放给同一局域网。每次启动重新生成，停止即失效。
+     */
+    @Volatile
+    private var accessToken: String = ""
+
+    /** 本次运行的访问凭据；未启动时为空。 */
+    fun token(): String = accessToken
+
+    /**
+     * 带凭据的访问地址：浏览器首次用 `?token=` 换 cookie，之后不必再带。
+     * 端口为 0 说明服务没起来。
+     */
+    fun accessUrl(host: String): String =
+        if (boundPort <= 0 || accessToken.isEmpty()) {
+            ""
+        } else {
+            "http://$host:$boundPort/?${WebUiAuth.QUERY}=$accessToken"
+        }
+
+    private const val MAX_HEADER_LINE = 8 * 1024
+    private const val MAX_HEADER_COUNT = 100
+    private const val MAX_HEADER_BYTES = 32 * 1024
+    private const val MAX_BODY_BYTES = 1 * 1024 * 1024
+    private const val MAX_UNZIP_BYTES = 200L * 1024 * 1024
+    private const val MAX_UNZIP_ENTRIES = 5_000
+
+    /** 需要手动跟随的重定向状态码，含 303 See Other 与 308 Permanent Redirect（#423）。 */
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+    private const val MAX_UNZIP_ENTRY_BYTES = 50L * 1024 * 1024
 
     fun status(): String = lastStatus
 
@@ -89,6 +153,7 @@ object WebUiHost {
         var found = false
         var assetUrl: String? = null
         var assetSize = 0L
+        var assetDigest = ""
         var tag = ""
         for (i in 0 until releases.length()) {
             val rel = releases.optJSONObject(i) ?: continue
@@ -100,6 +165,7 @@ object WebUiHost {
                     tag = rel.optString("tag_name")
                     assetUrl = a.optString("url")
                     assetSize = a.optLong("size")
+                    assetDigest = a.optString("digest")
                     break
                 }
             }
@@ -117,7 +183,25 @@ object WebUiHost {
             runCatching { zip.delete() }
             return dlError
         }
-
+        // 供应链校验：大小与 GitHub 给出的 digest 必须一致，否则不进入解压。
+        if (assetSize > 0 && zip.length() != assetSize) {
+            zip.delete()
+            return "下载不完整：期望 $assetSize 字节，实际 ${zip.length()} 字节"
+        }
+        // 缺 digest 一律拒绝（OCR #819）：旧 Release/镜像/被裁剪的 API 响应
+        // 都可能不带 digest，放行等于完全不做完整性校验。
+        if (!assetDigest.startsWith("sha256:")) {
+            zip.delete()
+            return "Release 未提供 sha256 digest，无法校验资产完整性，已拒绝安装"
+        }
+        run {
+            val expected = assetDigest.removePrefix("sha256:")
+            val actual = sha256(zip)
+            if (!actual.equals(expected, ignoreCase = true)) {
+                zip.delete()
+                return "下载文件校验失败（sha256 不匹配）"
+            }
+        }
         onProgress("解压…")
         val staging = File(root(ctx), "dist.staging")
         deleteRecursive(staging)
@@ -135,17 +219,48 @@ object WebUiHost {
         val finalDir = distDir(ctx)
         val backup = File(root(ctx), "dist.bak")
         deleteRecursive(backup)
-        if (finalDir.exists()) finalDir.renameTo(backup)
-        if (!realRoot.renameTo(finalDir)) {
-            if (backup.exists()) backup.renameTo(finalDir)
-            return "写入 assets 失败（存储空间不足？）"
+        if (finalDir.exists() && !finalDir.renameTo(backup)) {
+            deleteRecursive(staging)
+            return "更新失败：无法备份旧 dist"
         }
+        if (!realRoot.renameTo(finalDir)) {
+            val rolledBack = if (backup.exists()) backup.renameTo(finalDir) else true
+            deleteRecursive(staging)
+            return if (rolledBack) "更新失败：无法写入 dist，已回滚旧版本" else "更新失败：写入与回滚都失败，需重新下载"
+        }
+        // 版本戳先写进新目录（OCR #819）：换入后再写失败会留下
+        // 「报错但新版已上线」的分裂状态。写不进就回滚旧版。
+        val stamped = runCatching { File(finalDir, "version.txt").writeText(tag) }.isSuccess
+        if (!stamped) {
+            deleteRecursive(finalDir)
+            if (backup.exists()) backup.renameTo(finalDir)
+            deleteRecursive(staging)
+            return "更新失败：写入版本号失败，已回滚旧版本"
+        }
+        runCatching { versionFile(ctx).writeText(tag) }
+            .onFailure { AppLog.w("WebUi", "写外层版本戳失败：${it.message}") }
         deleteRecursive(backup)
         deleteRecursive(staging)
-        versionFile(ctx).writeText(tag)
         onProgress("就绪（$tag）")
         return null
     }
+
+    /** 计算文件 sha256，用于 Release digest 校验。 */
+    private fun sha256(file: File): String =
+        try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            ""
+        }
 
     /** 在解压目录里定位真正包含 index.html 的根（容忍 zip 套一层目录）。 */
     private fun locateIndexRoot(dir: File): File? {
@@ -164,6 +279,7 @@ object WebUiHost {
     /**
      * 启动 HTTP 服务。资产必须已就位（[isDownloaded]），否则返回失败原因。
      */
+    @Synchronized
     fun start(ctx: Context): String? {
         if (isRunning()) return null
         if (!isDownloaded(ctx)) {
@@ -171,13 +287,28 @@ object WebUiHost {
         }
         lastError = null
         return try {
+            // 每次启动换一份凭据：停止后旧链接立即失效，不会留下长期有效的入口。
+            val fresh = ByteArray(32)
+            java.security.SecureRandom().nextBytes(fresh)
+            accessToken = fresh.joinToString("") { "%02x".format(it) }
             val ss = ServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetSocketAddress(0), 16) // 端口 0 = 系统分配
+            ss.bind(InetSocketAddress(0), 16)
+            val pool =
+                ThreadPoolExecutor(
+                    4,
+                    8,
+                    60L,
+                    TimeUnit.SECONDS,
+                    ArrayBlockingQueue(64),
+                    { runnable -> Thread(runnable, "coda-webui-conn").apply { isDaemon = true } },
+                    ThreadPoolExecutor.AbortPolicy(),
+                )
             serverSocket = ss
+            connPool = pool
             boundPort = ss.localPort
             running.set(true)
-            Thread({ acceptLoop(ss, ctx.applicationContext) }, "coda-webui-http").apply {
+            Thread({ acceptLoop(ss, pool, ctx.applicationContext) }, "coda-webui-http").apply {
                 isDaemon = true
                 start()
             }
@@ -190,15 +321,33 @@ object WebUiHost {
             lastStatus = "启动失败"
             runCatching { serverSocket?.close() }
             serverSocket = null
+            connPool?.shutdownNow()
+            connPool = null
+            // 凭据与端口一并清（OCR #819）：token() 不能为没起来的服务
+            // 广告一个看似可用的访问凭据。
+            accessToken = ""
+            boundPort = 0
             "端口绑定失败：$lastError"
         }
     }
 
+    @Synchronized
     fun stop() {
+        sendTimeout?.shutdownNow()
+        sendTimeout = null
+        // shutdownNow 丢掉在途超时与写回任务（OCR r11）：内核同时被拆时
+        // 回调可能永远不来，这里兜底关闭全部已移交连接。
+        synchronized(deferredSockets) {
+            for (sock in deferredSockets) runCatching { sock.close() }
+            deferredSockets.clear()
+        }
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
+        connPool?.shutdownNow()
+        connPool = null
         boundPort = 0
+        accessToken = ""
         lastStatus = "已停止"
         AppLog.i("WebUi", "HTTP 服务已停止")
     }
@@ -220,6 +369,7 @@ object WebUiHost {
 
     private fun acceptLoop(
         ss: ServerSocket,
+        pool: ThreadPoolExecutor,
         appCtx: Context,
     ) {
         while (running.get()) {
@@ -229,12 +379,30 @@ object WebUiHost {
                 } catch (_: Throwable) {
                     break
                 }
-            Thread({ runCatching { handle(socket, appCtx) } }, "coda-webui-conn").apply {
-                isDaemon = true
-                start()
+            try {
+                pool.execute { runCatching { handle(socket, appCtx) } }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                // 队列满时直接回 503 并关闭，形成背压，而不是无限建线程。
+                runCatching {
+                    socket.getOutputStream().write(
+                        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .toByteArray(),
+                    )
+                }
+                runCatching { socket.close() }
             }
         }
+        // 退出必须收干净（OCR #819）：accept 瞬时失败而 socket 还开着时，
+        // 只翻 running 会让下次 start 再建一套池与端口，旧的线程/端口全泄漏。
         running.set(false)
+        runCatching { ss.close() }
+        pool.shutdownNow()
+        synchronized(this) {
+            if (serverSocket === ss) serverSocket = null
+            if (connPool === pool) connPool = null
+            boundPort = 0
+            accessToken = ""
+        }
         lastStatus = "已停止"
     }
 
@@ -262,23 +430,89 @@ object WebUiHost {
         appCtx: Context,
     ) {
         socket.soTimeout = 15_000
-        socket.use { s ->
+        // 异步响应分支把关闭权交给回调/定时器；其余路径由 finally 统一关闭。
+        var deferredSocket = false
+        try {
+            val s = socket
             val input = BufferedInputStream(s.getInputStream())
             val output = s.getOutputStream()
-            val requestLine = readLine(input) ?: return
+            val requestLine =
+                try {
+                    readLine(input) ?: return
+                } catch (_: HeaderTooLarge) {
+                    respondJson(output, JSONObject().put("error", "请求头过大"), 431)
+                    return
+                }
             val parts = requestLine.trim().split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
             val rawPath = parts[1]
-            // 读完头部（Content-Length 需要它）
+            // 读完头部（Content-Length 需要它），同时限制行数、总字节与单行长度。
             var contentLength = 0
+            var headerCount = 0
+            var headerBytes = 0
+            var authorization: String? = null
+            var cookieHeader: String? = null
+            var originHeader: String? = null
             while (true) {
-                val line = readLine(input) ?: return
+                val line =
+                    try {
+                        readLine(input) ?: return
+                    } catch (_: HeaderTooLarge) {
+                        respondJson(output, JSONObject().put("error", "请求头过大"), 431)
+                        return
+                    }
                 if (line.isEmpty()) break
+                headerCount++
+                headerBytes += line.length
+                if (headerCount > MAX_HEADER_COUNT || headerBytes > MAX_HEADER_BYTES) {
+                    respondJson(output, JSONObject().put("error", "请求头过大"), 431)
+                    return
+                }
                 val idx = line.indexOf(':')
                 if (idx <= 0) continue
                 val name = line.substring(0, idx).trim().lowercase()
-                if (name == "content-length") contentLength = line.substring(idx + 1).trim().toIntOrNull() ?: 0
+                val value = line.substring(idx + 1).trim()
+                when (name) {
+                    "content-length" -> contentLength = value.toIntOrNull() ?: 0
+                    "authorization" -> authorization = value
+                    "cookie" -> cookieHeader = value
+                    "origin" -> originHeader = value
+                }
+            }
+            if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
+                respondJson(output, JSONObject().put("error", "请求体过大"), 413)
+                return
+            }
+            // 凭据校验在读 body 之前：没有凭据的请求连请求体都不该被读进内存。
+            val queryToken =
+                rawPath
+                    .substringAfter('?', "")
+                    .split('&')
+                    .firstOrNull { it.startsWith("${WebUiAuth.QUERY}=") }
+                    ?.substringAfter('=')
+                    ?.takeIf { it.isNotEmpty() }
+            if (!WebUiAuth.authorized(accessToken, authorization, queryToken, cookieHeader)) {
+                respondJson(output, JSONObject().put("error", "需要访问凭据"), 401)
+                return
+            }
+            // 跨站写操作一律拒绝：本机浏览器里的任意网页都可能向局域网端口发 POST。
+            if (method != "GET" && method != "HEAD" && originHeader != null) {
+                val originHost =
+                    runCatching { java.net.URI(originHeader).host }.getOrNull()?.lowercase()
+                // Origin: null（沙箱 iframe、data:/file: 页面、隐私浏览器）与
+                // 解析失败的 Origin 一律不可信（#773 fail-closed）：旧实现把
+                // null 当本机，跨站写防护对这些来源形同虚设。
+                val local =
+                    originHost != null &&
+                        (
+                            originHost in setOf("localhost", "127.0.0.1", "::1") ||
+                                originHost in localAddresses()
+                        )
+                if (!local) {
+                    respondJson(output, JSONObject().put("error", "跨站请求被拒绝"), 403)
+                    return
+                }
             }
             val path = rawPath.substringBefore('?')
             val body =
@@ -301,6 +535,10 @@ object WebUiHost {
                 }
 
                 method == "POST" && path == "/api/send" -> {
+                    // 异步响应接管 socket：finally 不得在 handler 返回时关闭连接，
+                    // 否则回调写回必然落在已关闭的流上（#774）。
+                    // 旗标只在所有权真正移交时置位（见下）：校验早退路径
+                    // 仍由 finally 统一关闭，否则每个被拒请求都泄漏 fd（OCR r9）。
                     val zc = ZController.get(appCtx)
                     val msg = runCatching { JSONObject(body).optString("text") }.getOrDefault("")
                     if (msg.isBlank()) {
@@ -311,13 +549,83 @@ object WebUiHost {
                         respondJson(output, JSONObject().put("error", "Agent 正在运行中，请先停止"))
                         return
                     }
-                    // 发送结果异步回来：失败的真原因必须落日志，否则网页端只看到"已提交"。
-                    withKernel(appCtx) {
-                        zc.send(msg) { ok, err ->
-                            if (!ok) AppLog.w("WebUi", "Web 发送失败：$err")
+                    // 内核未就绪时不要假装成功：调用方拿到 503 才能等待或重试。
+                    if (!zc.runtime.isRunning) {
+                        respondJson(
+                            output,
+                            JSONObject().put("error", "内核未就绪").put("kernelReady", false),
+                            503,
+                        )
+                        return
+                    }
+                    // OCR r12：stop() 之后进来的请求不能走异步移交——工厂会新建
+                    // 一个没人 shutdown 的调度器，请求还会打到已拆的内核上，
+                    // socket 要干等 30s 超时。已停直接 503，由 finally 关闭。
+                    if (!running.get()) {
+                        respondJson(output, JSONObject().put("error", "服务已停止"), 503)
+                        return
+                    }
+                    // 发送结果异步写回（#774）：latch.await 会把连接 worker 占住
+                    // 最长 30s，4核/8max 的池被几个卡顿发送占满后 /api/state
+                    // 与静态资源全被 503。改成回调里直接写响应，worker 立即归还；
+                    // 超时由独立定时器兜底，同样不占 worker。respondOnce 保证
+                    // 超时与回调竞态时只写一次响应。
+                    val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+                    // 共享超时调度器（OCR r9 medium）：每请求新建 executor 且只
+                    // shutdown 的话，已排定的 30s 任务仍会跑完，突发发送时线程
+                    // 堆积。共享单线程 + removeOnCancel，完成即取消未到期任务。
+                    val timeout = sendTimeoutScheduler()
+                    var timeoutFuture: java.util.concurrent.ScheduledFuture<*>? = null
+                    fun respondOnce(block: () -> Unit) {
+                        if (responded.compareAndSet(false, true)) {
+                            timeoutFuture?.cancel(false)
+                            // 发送回调经 mainHandler.post 派发（OCR r9 critical）：
+                            // 直接写 socket 会抛 NetworkOnMainThreadException，
+                            // 客户端只见断连不见响应。写回一律回连接池执行；
+                            // 池满/已停时退到独立线程，保证响应必达。
+                            val write = Runnable {
+                                runCatching(block).onFailure {
+                                    AppLog.w("WebUi", "发送响应写回失败：${it.message}")
+                                }
+                                deferredSockets.remove(s)
+                                runCatching { s.close() }
+                            }
+                            val dispatched =
+                                runCatching { connPool?.execute(write) ?: throw IllegalStateException("no pool") }
+                            if (dispatched.isFailure) Thread(write, "coda-webui-send-write").start()
                         }
                     }
-                    respondJson(output, JSONObject().put("ok", true))
+                    // 校验全部通过，所有权此刻移交给回调/定时器。
+                    deferredSocket = true
+                    deferredSockets.add(s)
+                    // stop() 可能恰好在此刻关掉调度器（OCR r11）：schedule 抛
+                    // RejectedExecutionException 时不能把连接晾着，直接回 503。
+                    timeoutFuture =
+                        runCatching {
+                            timeout.schedule(
+                                { respondOnce { respondJson(output, JSONObject().put("error", "发送超时"), 504) } },
+                                30,
+                                TimeUnit.SECONDS,
+                            )
+                        }.getOrElse {
+                            respondOnce { respondJson(output, JSONObject().put("error", "服务已停止"), 503) }
+                            return
+                        }
+                    try {
+                        zc.send(msg) { ok, err ->
+                            respondOnce {
+                                if (ok) {
+                                    respondJson(output, JSONObject().put("ok", true))
+                                } else {
+                                    respondJson(output, JSONObject().put("error", err.ifEmpty { "发送失败" }), 502)
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        respondOnce {
+                            respondJson(output, JSONObject().put("error", t.message ?: "发送失败"), 502)
+                        }
+                    }
                 }
 
                 method == "POST" && path == "/api/stop" -> {
@@ -355,9 +663,9 @@ object WebUiHost {
 
                 method == "GET" && path.startsWith("/api/messages") -> {
                     val zc = ZController.get(appCtx)
-                    val sid =
-                        path.removePrefix("/api/messages/").takeIf { it.isNotEmpty() }
-                            ?: zc.currentSessionId
+                    // 无尾斜杠时 removePrefix 不命中，旧写法会把整个路径当 sid，永远查不到消息。
+                    val tail = path.removePrefix("/api/messages").trimStart('/')
+                    val sid = tail.ifEmpty { zc.currentSessionId }
                     val arr = JSONArray()
                     // 非当前会话先回空：客户端用 /api/session/open 切换后由轮询拉到。
                     // 消息列表同样用快照迭代，避免主线程并发写导致 CME。
@@ -388,6 +696,8 @@ object WebUiHost {
                     respondJson(output, JSONObject().put("error", "method not allowed"), 405)
                 }
             }
+        } finally {
+            if (!deferredSocket) runCatching { socket.close() }
         }
     }
 
@@ -428,19 +738,28 @@ object WebUiHost {
         path: String,
     ) {
         val rel = path.trimStart('/').ifEmpty { "index.html" }
-        val file = File(root, rel).canonicalFile
-        if (!file.path.startsWith(root.canonicalFile.path + File.separator)) {
+        val rootCanonical = root.canonicalFile
+        var file = File(root, rel).canonicalFile
+        if (!file.path.startsWith(rootCanonical.path + File.separator)) {
             respond(output, "forbidden".toByteArray(), "text/plain", 403)
             return
         }
         if (!file.isFile) {
-            respond(output, "not found".toByteArray(), "text/plain", 404)
-            return
+            // SPA fallback：客户端路由（/settings 等）与深层页刷新在磁盘上没有对应文件，
+            // 直接 404 会让页面打不开。带扩展名的请求仍按缺失资源处理，避免把 404 的
+            // js/css 请求回成 HTML 让浏览器报 MIME 错（#419）。
+            val looksLikeAsset = rel.substringAfterLast('/').contains('.')
+            val index = File(rootCanonical, "index.html")
+            if (looksLikeAsset || !index.isFile) {
+                respond(output, "not found".toByteArray(), "text/plain", 404)
+                return
+            }
+            file = index
         }
         val mime =
             when (file.extension.lowercase()) {
                 "html" -> "text/html; charset=utf-8"
-                "js" -> "text/javascript; charset=utf-8"
+                "js", "mjs" -> "text/javascript; charset=utf-8"
                 "css" -> "text/css; charset=utf-8"
                 "svg" -> "image/svg+xml"
                 "png" -> "image/png"
@@ -450,7 +769,31 @@ object WebUiHost {
                 "map" -> "application/json"
                 else -> "application/octet-stream"
             }
-        respond(output, file.readBytes(), mime, 200)
+        respondFile(output, file, mime)
+    }
+
+    /**
+     * 流式回文件：Content-Length 用文件长度，正文按 64KB 分块拷贝。
+     * 原先 readBytes() 把整个文件（含数 MB 的 JS bundle）读进内存，
+     * 多客户端轮询时持续产生分配与 GC 压力（#418）。
+     */
+    private fun respondFile(
+        output: java.io.OutputStream,
+        file: File,
+        mime: String,
+    ) {
+        output.write(responseHead(200, mime, file.length()).toByteArray(Charsets.ISO_8859_1))
+        runCatching {
+            java.io.FileInputStream(file).use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                }
+            }
+        }
+        output.flush()
     }
 
     // ---------------------------------------------------------------- HTTP 工具
@@ -461,21 +804,46 @@ object WebUiHost {
         mime: String,
         code: Int,
     ) {
+        output.write(responseHead(code, mime, body.size.toLong()).toByteArray(Charsets.ISO_8859_1))
+        output.write(body)
+        output.flush()
+    }
+
+    /** 响应头构造，字节响应与流式文件响应共用，避免两处漂移。 */
+    private fun responseHead(
+        code: Int,
+        mime: String,
+        length: Long,
+    ): String {
         val reason =
             when (code) {
                 200 -> "OK"
+                401 -> "Unauthorized"
                 403 -> "Forbidden"
                 404 -> "Not Found"
+                405 -> "Method Not Allowed"
+                413 -> "Payload Too Large"
+                431 -> "Request Header Fields Too Large"
+                // 502/504 是发送失败与发送超时（OCR low #827）：原来都落到 else 的
+                // "Error"，状态行变成 `HTTP/1.1 504 Error`，devtools 与代理里看不出所以然。
+                502 -> "Bad Gateway"
+                503 -> "Service Unavailable"
+                504 -> "Gateway Timeout"
                 else -> "Error"
             }
-        val head =
-            "HTTP/1.1 $code $reason\r\n" +
-                "Content-Type: $mime\r\n" +
-                "Content-Length: ${body.size}\r\n" +
-                "Connection: close\r\n\r\n"
-        output.write(head.toByteArray(Charsets.ISO_8859_1))
-        output.write(body)
-        output.flush()
+        // 首次带 ?token= 进来时把凭据写进 cookie，之后前端的 fetch 就不必再带 token。
+        // HttpOnly 让页面脚本读不到，SameSite=Lax 挡住跨站 POST 自动携带。
+        val cookie =
+            if (code == 200 && accessToken.isNotEmpty()) {
+                "Set-Cookie: ${WebUiAuth.COOKIE_NAME}=$accessToken; Path=/; HttpOnly; SameSite=Lax\r\n"
+            } else {
+                ""
+            }
+        return "HTTP/1.1 $code $reason\r\n" +
+            "Content-Type: $mime\r\n" +
+            "Content-Length: $length\r\n" +
+            cookie +
+            "Connection: close\r\n\r\n"
     }
 
     private fun respondJson(
@@ -486,13 +854,22 @@ object WebUiHost {
         respond(output, json.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8", code)
     }
 
-    private fun readLine(input: InputStream): String? {
+    /** 请求头超限：由 handle 转成 431 并断开，不再继续读。 */
+    private class HeaderTooLarge : Exception()
+
+    private fun readLine(
+        input: InputStream,
+        limit: Int = MAX_HEADER_LINE,
+    ): String? {
         val sb = StringBuilder()
         while (true) {
             val b = input.read()
             if (b < 0) return if (sb.isEmpty()) null else sb.toString()
             if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b != '\r'.code) {
+                if (sb.length >= limit) throw HeaderTooLarge()
+                sb.append(b.toChar())
+            }
         }
         return sb.toString()
     }
@@ -543,7 +920,9 @@ object WebUiHost {
                 if (k != "Accept") conn.setRequestProperty(k, v)
             }
             val code = conn.responseCode
-            if (code == 302 || code == 301 || code == 307) {
+            // 303/308 同样是重定向：漏判时会落进下面的 code!=200 分支，
+            // 用户只看到误导性的 "HTTP 308"，真实原因是没跟随（#423）。
+            if (code in REDIRECT_CODES) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) return "下载重定向失败（无 Location）"
@@ -552,7 +931,12 @@ object WebUiHost {
                 val nextHeaders = mapOf("User-Agent" to "Coda-Android")
                 return httpDownload(loc, target, nextHeaders, depth + 1)
             }
-            if (code != 200) return "下载失败（HTTP $code）"
+            if (code != 200) {
+                // 非 200 也要消费 errorStream 并断开，否则底层 socket 不回收（#423）。
+                runCatching { conn.errorStream?.use { it.readBytes() } }
+                conn.disconnect()
+                return "下载失败（HTTP $code）"
+            }
             conn.inputStream.use { input ->
                 FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
             }
@@ -571,10 +955,14 @@ object WebUiHost {
     ): String? =
         try {
             target.mkdirs()
+            var total = 0L
+            var entries = 0
             ZipInputStream(java.io.FileInputStream(zip).buffered()).use { zis ->
                 val root = target.canonicalFile
                 while (true) {
                     val e = zis.nextEntry ?: break
+                    entries++
+                    if (entries > MAX_UNZIP_ENTRIES) throw IllegalStateException("压缩包条目过多")
                     val out = File(root, e.name).canonicalFile
                     if (!out.path.startsWith(root.path + File.separator)) {
                         zis.closeEntry()
@@ -584,13 +972,27 @@ object WebUiHost {
                         out.mkdirs()
                     } else {
                         out.parentFile?.mkdirs()
-                        FileOutputStream(out).use { zis.copyTo(it) }
+                        var entryBytes = 0L
+                        FileOutputStream(out).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = zis.read(buffer)
+                                if (read < 0) break
+                                entryBytes += read
+                                total += read
+                                if (entryBytes > MAX_UNZIP_ENTRY_BYTES || total > MAX_UNZIP_BYTES) {
+                                    throw IllegalStateException("压缩包解压后过大")
+                                }
+                                output.write(buffer, 0, read)
+                            }
+                        }
                     }
                     zis.closeEntry()
                 }
             }
             null
         } catch (t: Throwable) {
+            runCatching { deleteRecursive(target) }
             t.message ?: "解压失败"
         }
 
