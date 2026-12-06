@@ -177,7 +177,9 @@ const document = {
 const serialized = `${JSON.stringify(document, null, 2)}\n`;
 
 if (process.argv.includes("--check")) {
-  const current = readFileSync(outFile, "utf8");
+  // Windows runner 上 git 默认按 core.autocrlf 检出为 CRLF；比较前统一成 LF，
+  // 否则同一份文件在 Windows 上会误报「不一致」。
+  const current = readFileSync(outFile, "utf8").replace(/\r\n/g, "\n");
   if (current !== serialized) {
     console.error("PA golden fixtures 与生成规则不一致，请运行 node tools/pa-golden.mjs 重新生成");
     process.exit(1);
