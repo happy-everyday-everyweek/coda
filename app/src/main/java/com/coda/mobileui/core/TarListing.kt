@@ -19,13 +19,18 @@ internal object TarListing {
     )
 
     /**
-     * 规范化成员路径：只剥开头的 `./`，保留名字里合法的首尾空格与引号。
+     * 规范化成员路径：剥掉开头的 `./` 并折叠中间的 `/./`，保留名字里合法的首尾空格与引号。
      *
      * 行尾的 `\r` 由调用方去掉（那是 CRLF 换行的一部分，不是名字）。
      */
     fun normalizePath(raw: String): String {
         var path = raw
         while (path.startsWith("./")) path = path.substring(2)
+        // 名字中间的 `/./` 也要折叠（OCR #915）：`dir/./a.txt` 在进入某个目录后
+        // 会算出 rest="./a.txt"、dirName="."，根层就多出一个假目录，把真实条目藏进去。
+        while (path.contains("/./")) path = path.replace("/./", "/")
+        // 结尾的 `/.`（`zip -r x.zip .` 里目录条目的常见写法）等价于不带。
+        while (path.endsWith("/.")) path = path.dropLast(2)
         return path
     }
 

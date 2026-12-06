@@ -305,7 +305,10 @@ object ArchiveKit {
                     val slash = rest.indexOf('/')
                     if (slash >= 0) {
                         val dirName = rest.substring(0, slash)
-                        if (dirName.isEmpty()) continue
+                        // "." 也要跳过（OCR #915）：条目名形如 `x/./a.txt` 时
+                        // normalizePath 只剥开头，dirName 会算出 "."，根层就会多出
+                        // 一个假目录把真实条目藏进去。
+                        if (dirName.isEmpty() || dirName == ".") continue
                         if (!seenDirs.containsKey(dirName)) {
                             seenDirs[dirName] =
                                 Entry(
@@ -542,7 +545,8 @@ object ArchiveKit {
             val slash = rest.indexOf('/')
             if (slash >= 0) {
                 val dirName = rest.substring(0, slash)
-                if (dirName.isNotEmpty() && !dirs.containsKey(dirName)) {
+                // 与 zip 侧一致："." 不是真实目录（OCR #915）。
+                if (dirName.isNotEmpty() && dirName != "." && !dirs.containsKey(dirName)) {
                     // 中间目录：tar 里不一定有对应条目，先按占位建，遇到真条目再覆盖。
                     // 时间退回包自身的修改时间（与 zip 隐式目录及真实 tar 目录的
                     // 口径一致）：0L 会被渲染成 1970-01-01，与「无时间戳」无从区分。

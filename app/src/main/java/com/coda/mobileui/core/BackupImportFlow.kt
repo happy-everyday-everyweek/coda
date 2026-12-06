@@ -17,17 +17,20 @@ internal object BackupImportFlow {
         object CanStopRuntime : Precheck
 
         /** 包不可用：一个坏包不该让对话、工具、终端全部不可用。 */
-        data class Reject(val reason: String) : Precheck
+        data class Reject(
+            val reason: String,
+        ) : Precheck
     }
 
     /** 按预检结果决定是否收运行环境。失败原因非空即拒绝，且原样带回给界面提示。 */
-    fun precheck(failure: String?): Precheck =
-        if (failure == null) Precheck.CanStopRuntime else Precheck.Reject(failure)
+    fun precheck(failure: String?): Precheck = if (failure == null) Precheck.CanStopRuntime else Precheck.Reject(failure)
 
     /** 导入收尾：要不要重启应用。 */
     sealed interface Finish {
         /** 需要重启，[reason] 用于日志与文案。 */
-        data class Relaunch(val reason: String) : Finish
+        data class Relaunch(
+            val reason: String,
+        ) : Finish
 
         /** 运行环境从未被停过，进程状态一致，不必重启。 */
         object Stay : Finish
