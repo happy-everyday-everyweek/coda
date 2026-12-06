@@ -734,3 +734,116 @@ journal.close();
         );
     }
 }
+
+/// 收据生命周期对拍：Node 的 ReceiptStore 与 Rust 的 receipts 模块在同一库上
+/// 走完整条 accepted → dispatched → succeeded，对外形状逐字段一致。
+#[test]
+fn receipt_lifecycle_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("receipt-lifecycle");
+    let receipts_url = repo_root().join("platform/core/receipts.mjs");
+
+    // Node 受理并 dispatch，然后把它的收据形状打出来。
+    // 注意：body 里不能再写 import（ESM 会把 import 提到顶部，反而先于 journal 定义执行），
+    // 所以这里整段脚本自带 ReceiptStore 的 import。
+    let receipts_url = path_to_file_url(&receipts_url);
+    let journal_url = path_to_file_url(&repo_root().join("platform/core/journal.mjs"));
+    let script = format!(
+        "import {{ Journal }} from {journal_url:?};\n\
+         import {{ ReceiptStore }} from {receipts_url:?};\n\
+         const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+         journal.open();\n\
+         const store = new ReceiptStore({{ journal }});\n\
+         store.accept({{ id: \"cmd_1\", kind: \"turn.send\", source: \"android\", target: {{ nodeId: \"n1\" }}, payload: {{ text: \"hi\" }} }});\n\
+         store.dispatch(\"cmd_1\");\n\
+         const before = store.get(\"cmd_1\");\n\
+         if (before.state !== \"dispatched\") throw new Error(`expected dispatched, got ${{before.state}}`);\n\
+         journal.close();\n\
+         console.log(\"ok\");\n",
+        journal_url = journal_url,
+        receipts_url = receipts_url,
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    let rust_dispatched = journal
+        .dispatch_command("cmd_1", "2026-12-06T00:00:05.000Z")
+        .expect("rust sees dispatched");
+    assert_eq!(rust_dispatched.state, "dispatched");
+
+    // Rust 结算，Node 再读回，状态与终态标记必须一致。
+    let settled = journal
+        .settle_command(
+            "cmd_1",
+            "succeeded",
+            json!({ "ok": true }),
+            Value::Null,
+            "2026-12-06T00:00:07.000Z",
+        )
+        .expect("rust settles");
+    assert_eq!(settled.state, "succeeded");
+    let rust_json = settled.to_json();
+    drop(journal);
+
+    let node_after = {
+        let script = format!(
+            "import {{ Journal }} from {journal_url:?};\n\
+             import {{ ReceiptStore }} from {receipts_url:?};\n\
+             const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+             journal.open();\n\
+             const store = new ReceiptStore({{ journal }});\n\
+             const receipt = store.get(\"cmd_1\");\n\
+             if (receipt.state !== \"succeeded\") throw new Error(`expected succeeded, got ${{receipt.state}}`);\n\
+             if (receipt.terminal !== true) throw new Error(\"terminal must be true\");\n\
+             if (receipt.result?.ok !== true) throw new Error(\"result lost\");\n\
+             journal.close();\n\
+             console.log(JSON.stringify(receipt));\n",
+            journal_url = journal_url,
+            receipts_url = receipts_url,
+            data_dir = dir.to_string_lossy(),
+        );
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str::<Value>(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("node json")
+    };
+
+    for key in [
+        "commandId",
+        "kind",
+        "source",
+        "state",
+        "terminal",
+        "attempts",
+        "createdAt",
+        "expiresAt",
+        "settledAt",
+    ] {
+        assert_eq!(rust_json[key], node_after[key], "receipt.{key}");
+    }
+    assert_eq!(rust_json["result"]["ok"], node_after["result"]["ok"]);
+    assert_eq!(
+        rust_json["receipt"]["state"],
+        node_after["receipt"]["state"]
+    );
+    assert_eq!(rust_json["receipt"]["at"], node_after["receipt"]["at"]);
+}

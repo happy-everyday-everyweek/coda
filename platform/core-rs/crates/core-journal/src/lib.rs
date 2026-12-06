@@ -14,6 +14,7 @@
 //!
 //! 本 crate 只读写 `<dataDir>/core.sqlite`，跨进程单写权威由数据目录锁保证（S2-0204）。
 pub mod lock;
+pub mod receipts;
 pub mod rpc;
 
 use std::path::{Path, PathBuf};
@@ -22,6 +23,19 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 use core_domain::{assert_receipt_transition, validate_event, COMMAND_STATES};
+
+/// 生成短 ID（命令 ID 用）。不引 uuid：这里只需要进程内唯一，不承担安全语义。
+pub(crate) fn next_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}{count:x}")
+}
 
 /// 与 Node `journal.mjs` 的 MIGRATIONS.version 对齐；升级必须同时改两端。
 pub const SCHEMA_VERSION: i64 = 1;
