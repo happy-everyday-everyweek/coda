@@ -29,6 +29,15 @@ class UiGuardTest {
     }
 
     @Test
+    fun imeBottomOnlyCountsWhenKeyboardIsVisible() {
+        // 键盘收起后个别设备仍报上一次的 ime 高度：直接叠加会让输入栏悬空，
+        // 底部间距与其它页面不一致（#1002）。
+        assertEquals(900, EdgeToEdge.imeBottom(visible = true, bottom = 900))
+        assertEquals(0, EdgeToEdge.imeBottom(visible = false, bottom = 900))
+        assertEquals(0, EdgeToEdge.imeBottom(visible = false, bottom = 0))
+    }
+
+    @Test
     fun rightBackSwipeNeedsDistanceAndHorizontalDominance() {
         assertTrue(isRightBackSwipe(dx = 60f, dy = 10f, thresholdPx = 36f))
         assertFalse(isRightBackSwipe(dx = 20f, dy = 0f, thresholdPx = 36f))

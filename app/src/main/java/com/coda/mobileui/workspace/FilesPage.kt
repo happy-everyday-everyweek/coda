@@ -620,7 +620,7 @@ open class FilesPage(
                 ),
             ),
         )
-        rightColumn.addView(groupSpacing())
+        // 与左栏同理：操作组后不再叠加 groupSpacing，段标题只用自己的上留白（#1002）。
         // 目录列举放后台（OCR）：大目录 listFiles + 排序在主线程会明显卡顿。
         // `rightDir` 可能在列举途中被切换，用独立代际丢弃旧结果。
         val token = ++rightListGeneration
@@ -661,7 +661,7 @@ open class FilesPage(
         if (dirs.isNotEmpty()) {
             rightColumn.addView(groupHeader("目录"))
             rightColumn.addViews(cardGroup(dirs.map { rightEntryRow(it, true) }))
-            rightColumn.addView(groupSpacing())
+            // 标题自带留白：不再叠 groupSpacing（#1002）。
         }
         rightColumn.addView(groupHeader("文件"))
         if (docs.isEmpty()) {
@@ -968,7 +968,8 @@ open class FilesPage(
                 ),
             ),
         )
-        listColumn.addView(groupSpacing())
+        // 操作组后不再额外垫一层 groupSpacing：下面的「目录 / 文件」标题本身自带
+        // 上留白，再叠 20dp 会让操作区与标题之间的空白明显比路径卡一侧大（#1002）。
         // 目录列举放后台（#64）：大目录 listFiles + 排序在主线程会明显卡顿。
         // 捕获本次目录与代际，回来时目录已换就丢弃，避免旧结果覆盖新目录。
         // 逐条的子目录项数、大小、修改时间也在这里一次算好（OCR）：渲染行时
@@ -1023,7 +1024,7 @@ open class FilesPage(
         if (dirs.isNotEmpty()) {
             listColumn.addView(groupHeader("目录"))
             listColumn.addViews(cardGroup(dirs.map { entryRow(it) }))
-            listColumn.addView(groupSpacing())
+            // 标题自带留白：这里不再叠 groupSpacing，避免分组标题上下间距不一致（#1002）。
         }
         listColumn.addView(groupHeader("文件"))
         if (files.isEmpty()) {

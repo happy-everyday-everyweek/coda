@@ -109,7 +109,14 @@ private fun View.addInsetSpec(spec: InsetSpec) {
                         WindowInsetsCompat.Type.systemBars() or
                             WindowInsetsCompat.Type.displayCutout(),
                     )
-                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                // 只有输入法真的可见时才用它的高度：部分设备键盘收起后仍返回上一次
+                // 的 ime 高度，叠加后输入栏会一直悬在屏幕上方，底部间距与其它页面
+                // 不一致（#1002）。
+                val imeBottom =
+                    EdgeToEdge.imeBottom(
+                        visible = insets.isVisible(WindowInsetsCompat.Type.ime()),
+                        bottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom,
+                    )
                 var base: BasePad? = null
                 var wantTop = false
                 var wantBottom = false
@@ -128,7 +135,7 @@ private fun View.addInsetSpec(spec: InsetSpec) {
                 val top = if (wantTop) view.topInset(bars.top) + topGap else 0
                 val bottom =
                     when {
-                        wantIme -> maxOf(view.bottomInset(bars.bottom), ime.bottom)
+                        wantIme -> maxOf(view.bottomInset(bars.bottom), imeBottom)
                         wantBottom -> view.bottomInset(bars.bottom)
                         else -> 0
                     }
@@ -293,6 +300,17 @@ internal object EdgeToEdge {
         previouslyAdded: Int,
         extra: Int,
     ): Int = current - previouslyAdded + extra
+
+    /**
+     * 输入法占用的底部高度：只有键盘真的可见时才计入。
+     *
+     * 部分设备在键盘收起后仍返回上一次的 ime 高度，直接叠加会让输入栏一直
+     * 悬在屏幕上方，底部间距与其它页面不一致（#1002）。
+     */
+    fun imeBottom(
+        visible: Boolean,
+        bottom: Int,
+    ): Int = if (visible) bottom else 0
 }
 
 /**
