@@ -353,3 +353,66 @@ fn seq_gaps_are_reported_explicitly() {
     assert_eq!(report.gaps, vec![(3, 3)]);
     assert_eq!(report.replayed, 3);
 }
+
+#[test]
+fn resume_decisions_follow_node_rules() {
+    use core_journal::ResumeReason;
+
+    let dir = temp_dir("resume");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=3 {
+        journal
+            .append(event(&format!("evt_{index}"), "session", Some("s_1")))
+            .unwrap();
+    }
+
+    // 已经是最新：回放（空）。
+    let up_to_date = journal.check_resume(3, None).unwrap();
+    assert!(!up_to_date.needs_snapshot());
+    assert_eq!(up_to_date.reason(), ResumeReason::UpToDate);
+
+    // 落后但连续：回放。
+    let contiguous = journal.check_resume(1, None).unwrap();
+    assert!(!contiguous.needs_snapshot());
+    assert_eq!(contiguous.reason(), ResumeReason::Contiguous);
+
+    // 客户端领先（服务端数据被换过）：必须重取快照，不能假装能回放。
+    let ahead = journal.check_resume(9, None).unwrap();
+    assert!(ahead.needs_snapshot());
+    assert_eq!(ahead.reason(), ResumeReason::ClientAhead);
+
+    // 按会话：最新取该会话的 last_seq。
+    let scoped = journal.check_resume(3, Some("s_1")).unwrap();
+    assert_eq!(scoped.reason(), ResumeReason::UpToDate);
+}
+
+#[test]
+fn resume_reports_trimmed_when_events_were_pruned() {
+    use core_journal::ResumeReason;
+
+    let dir = temp_dir("resume-trimmed");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=4 {
+        journal
+            .append(event(&format!("evt_{index}"), "session", Some("s_1")))
+            .unwrap();
+    }
+
+    // 模拟裁剪：删掉最旧的两条，最旧变成 seq 3。
+    {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        conn.execute("DELETE FROM events WHERE seq <= 2", [])
+            .expect("trim events");
+    }
+    assert_eq!(journal.oldest_seq().unwrap(), Some(3));
+
+    // from=1 早于 oldest-1=2，中间被裁掉：重取快照。
+    let trimmed = journal.check_resume(1, None).unwrap();
+    assert!(trimmed.needs_snapshot());
+    assert_eq!(trimmed.reason(), ResumeReason::Trimmed);
+
+    // from=2 正好接上最旧的前一条：仍可回放。
+    let ok = journal.check_resume(2, None).unwrap();
+    assert!(!ok.needs_snapshot());
+    assert_eq!(ok.reason(), ResumeReason::Contiguous);
+}

@@ -829,6 +829,55 @@ fn counts(conn: &Connection) -> Result<ProjectionCounts, JournalError> {
     })
 }
 
+/// 断点续传的判定结果。`reason` 取值与 Node 逐字一致，客户端靠它决定是否重建基线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeReason {
+    UpToDate,
+    ClientAhead,
+    Trimmed,
+    Contiguous,
+}
+
+impl ResumeReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ResumeReason::UpToDate => "up-to-date",
+            ResumeReason::ClientAhead => "client-ahead",
+            ResumeReason::Trimmed => "trimmed",
+            ResumeReason::Contiguous => "contiguous",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeDecision {
+    Replay {
+        from_seq: i64,
+        latest_seq: i64,
+        reason: ResumeReason,
+    },
+    Snapshot {
+        from_seq: i64,
+        latest_seq: i64,
+        reason: ResumeReason,
+    },
+}
+
+impl ResumeDecision {
+    pub fn reason(&self) -> ResumeReason {
+        match self {
+            ResumeDecision::Replay { reason, .. } | ResumeDecision::Snapshot { reason, .. } => {
+                *reason
+            }
+        }
+    }
+
+    /// 需要重取快照而不是回放事件。
+    pub fn needs_snapshot(&self) -> bool {
+        matches!(self, ResumeDecision::Snapshot { .. })
+    }
+}
+
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
@@ -1277,6 +1326,64 @@ impl Journal {
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
         tx.commit()?;
         Ok(count as usize)
+    }
+
+    /* ------------------------------------------------------------- resume */
+
+    /// 断点续传的判定：与 Node `checkResume` 同一套规则和同一个 `reason` 取值。
+    ///
+    /// 规则顺序不能换：先比 `from_seq` 与最新，再判是否落后于最旧事件。
+    /// 换成「先判缺口」会让客户端领先（from > latest）的情况被误判成 trimmed。
+    pub fn check_resume(
+        &self,
+        from_seq: i64,
+        session_id: Option<&str>,
+    ) -> Result<ResumeDecision, JournalError> {
+        if from_seq < 0 {
+            return Err(JournalError::Validation(
+                "from_seq must be a non-negative integer".to_string(),
+            ));
+        }
+        let latest = match session_id {
+            Some(session_id) => self.session_last_seq(session_id)?.unwrap_or(0),
+            None => self.last_seq()?,
+        };
+        if from_seq == latest {
+            return Ok(ResumeDecision::Replay {
+                from_seq,
+                latest_seq: latest,
+                reason: ResumeReason::UpToDate,
+            });
+        }
+        if from_seq > latest {
+            return Ok(ResumeDecision::Snapshot {
+                from_seq,
+                latest_seq: latest,
+                reason: ResumeReason::ClientAhead,
+            });
+        }
+        if let Some(oldest) = self.oldest_seq()? {
+            // 客户端要的起点早于最旧事件的前一条：中间已被裁剪，必须重取快照。
+            if from_seq < oldest - 1 {
+                return Ok(ResumeDecision::Snapshot {
+                    from_seq,
+                    latest_seq: latest,
+                    reason: ResumeReason::Trimmed,
+                });
+            }
+        }
+        Ok(ResumeDecision::Replay {
+            from_seq,
+            latest_seq: latest,
+            reason: ResumeReason::Contiguous,
+        })
+    }
+
+    /// 最旧事件序号；空日志返回 None（与 Node `oldestSeq` 一致）。
+    pub fn oldest_seq(&self) -> Result<Option<i64>, JournalError> {
+        Ok(self
+            .conn
+            .query_row("SELECT MIN(seq) FROM events", [], |row| row.get(0))?)
     }
 
     /* ------------------------------------------------------------- recovery */

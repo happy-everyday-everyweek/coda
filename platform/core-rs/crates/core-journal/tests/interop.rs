@@ -548,3 +548,67 @@ fn replay_verification_matches_node() {
     assert_eq!(json!(rust_report.ok), node_report["ok"]);
     assert_eq!(json!(rust_report.replayed), node_report["replayed"]);
 }
+
+/// 断点续传判定对拍：四种情形下 Node `checkResume` 与 Rust `check_resume` 的 mode/reason 必须一致。
+#[test]
+fn resume_decisions_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("resume-parity");
+    run_node(
+        &dir,
+        r#"
+for (let i = 1; i <= 3; i += 1) {
+  journal.appendEvent({ kind: "session", sessionId: "s_1", ts: `2026-12-06T00:00:0${i}.000Z` });
+}
+"#,
+    );
+
+    let node_script = r#"
+const cases = [3, 1, 9].map((fromSeq) => {
+  const decision = journal.checkResume(fromSeq);
+  return { fromSeq, mode: decision.mode, reason: decision.reason };
+});
+console.log(JSON.stringify(cases));
+"#;
+    let journal_url = repo_root().join("platform/core/journal.mjs");
+    let body = format!(
+        "import {{ Journal }} from {journal_url:?};\n\
+         const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+         journal.open();\n\
+         {node_script}\n\
+         journal.close();\n",
+        journal_url = path_to_file_url(&journal_url),
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &body])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_cases: Vec<serde_json::Value> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let journal = Journal::open(&dir).expect("open journal");
+    for case in &node_cases {
+        let from_seq = case["fromSeq"].as_i64().expect("fromSeq");
+        let decision = journal.check_resume(from_seq, None).expect("check resume");
+        let mode = if decision.needs_snapshot() {
+            "snapshot"
+        } else {
+            "replay"
+        };
+        assert_eq!(json!(mode), case["mode"], "mode for fromSeq={from_seq}");
+        assert_eq!(
+            json!(decision.reason().as_str()),
+            case["reason"],
+            "reason for fromSeq={from_seq}"
+        );
+    }
+}
