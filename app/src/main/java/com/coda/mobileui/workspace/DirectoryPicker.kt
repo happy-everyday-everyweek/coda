@@ -9,6 +9,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.coda.mobileui.CodaSheet
+import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.Workspaces
 import java.io.File
 
@@ -189,6 +191,7 @@ object DirectoryPicker {
         column: LinearLayout,
     ) {
         if (dirOf(sheet) == null) track(sheet, currentDirOf(startAt), column)
+
         // OCR low #506：先赋空 lambda 再覆盖是死代码，直接声明局部渲染函数。
         fun render(col: LinearLayout) {
             // 标题/副标题由 CodaSheet 注入同一列（show/navigate 先加标题再回调
@@ -216,32 +219,43 @@ object DirectoryPicker {
                     },
                 )
             }
-            // listFiles() 对「空目录」与「无权限/IO 错误」都返回 null，不能一律当空（#505）。
-            // 目录/隐藏名过滤折进同一次遍历，不再为非目录条目物化 File 对象。
-            val listed =
-                runCatching {
-                    current.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
-                }.getOrNull()
-            if (listed == null) {
-                list.addView(entry(activity, "无法读取此目录（权限不足或存储不可用）", false) {})
-                list.addView(
-                    entry(activity, "重试", true) {
-                        render(col)
-                    },
-                )
-            } else {
-                val children = listed.sortedBy { it.name.lowercase() }
-                if (children.isEmpty()) {
-                    list.addView(entry(activity, "此目录下没有子目录", false) {})
-                }
-                for (dir in children) {
-                    list.addView(
-                        entry(activity, dir.name, true) {
-                            setDir(sheet, dir)
-                            // 同上：就地重画，caption/副标题保持不动。
-                            render(col)
-                        },
-                    )
+            // 目录列表要读存储（外置存储走 FUSE），目录条目多时单次可达上百毫秒；
+            // 原来在点击处理里同步 listFiles，连点会明显卡顿甚至在慢速/受保护存储上 ANR
+            // （OCR #992）。这里放到后台线程，只把结果回主线程刷新行容器。
+            Bg.run {
+                // listFiles() 对「空目录」与「无权限/IO 错误」都返回 null，不能一律当空（#505）。
+                // 目录/隐藏名过滤折进同一次遍历，不再为非目录条目物化 File 对象。
+                val listed =
+                    runCatching {
+                        current.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
+                    }.getOrNull()
+                val children = listed?.sortedBy { it.name.lowercase() }
+                main.post {
+                    // 用户快速连点两级时，先发的请求可能后回来：目录已经变了就丢弃，
+                    // 否则旧结果会盖掉新目录的行。宿主被关掉时行容器已不在，同样直接退出。
+                    if (dirOf(sheet) != current) return@post
+                    val rows = col.findViewWithTag<LinearLayout>(ROWS_TAG) ?: return@post
+                    if (children == null) {
+                        rows.addView(entry(activity, "无法读取此目录（权限不足或存储不可用）", false) {})
+                        rows.addView(
+                            entry(activity, "重试", true) {
+                                render(col)
+                            },
+                        )
+                    } else {
+                        if (children.isEmpty()) {
+                            rows.addView(entry(activity, "此目录下没有子目录", false) {})
+                        }
+                        for (dir in children) {
+                            rows.addView(
+                                entry(activity, dir.name, true) {
+                                    setDir(sheet, dir)
+                                    // 同上：就地重画，caption/副标题保持不动。
+                                    render(col)
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -250,6 +264,9 @@ object DirectoryPicker {
 
     /** 选择器行容器的 tag：render 只清这一层，不动 CodaSheet 注入的标题/副标题。 */
     private const val ROWS_TAG = "dir_picker_rows"
+
+    /** 回主线程刷新行容器用（目录列表在 Bg 线程读）。 */
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun dp(
         activity: Activity,
