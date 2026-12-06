@@ -184,7 +184,7 @@
       "exitCode": null,
       "timedOut": false,
       "durationMs": 12143,
-      "stdout": "\n  CodeBuddy Code HTTP Server\n\n  Endpoint    http://127.0.0.1:8799\n  Web UI      http://127.0.0.1:8799/?password=TgFubVzbdeMNmTkdUH13VNLks9FkeNRr\n\n  Password    TgFubVzbdeMNmTkdUH13VNLks9FkeNRr\n  Config      ~/.codebuddy/settings.json\n\n  Press Ctrl+C to stop the server\n\n",
+      "stdout": "\n  CodeBuddy Code HTTP Server\n\n  Endpoint    http://127.0.0.1:8799\n  Web UI      http://127.0.0.1:8799/?password=REDACTED-LOCAL-SERVER-PASSWORD\n\n  Password    REDACTED-LOCAL-SERVER-PASSWORD\n  Config      ~/.codebuddy/settings.json\n\n  Press Ctrl+C to stop the server\n\n",
       "stderr": "",
       "httpProbes": [
         {
