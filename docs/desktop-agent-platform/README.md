@@ -14,6 +14,8 @@
 | [SPEC-S2.md](./SPEC-S2.md) | 第二阶段：Rust 核心、目标、记忆、人工接管、环境与维护扩展 | 是；第二阶段产品规则以此为准 |
 | [ACCEPTANCE-S2.md](./ACCEPTANCE-S2.md) | 第二阶段真实环境、全量 Agent 和 S2-G0~G10 验收 | 是 |
 | [TODO-S2.md](./TODO-S2.md) | 第二阶段可认领任务、依赖和验收映射 | 是 |
+| [BASELINE.md](./BASELINE.md) | PR #13 基线、CI 事实与第一阶段缺口的唯一接管方 | 阶段基线 |
+| [EVIDENCE.md](./EVIDENCE.md) | 第二阶段证据目录、模板与 Gate 归属 | 证据规范 |
 
 ## 阅读顺序
 

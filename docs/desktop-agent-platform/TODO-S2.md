@@ -49,11 +49,11 @@ S2-00 基线/审查/状态模型
 
 | ID | 状态 | 任务/产出 | 验收 |
 |---|---|---|---|
-| S2-0001 | OPEN | 记录 PR #13 当前 head、CI、审查发现和“不合并”约束 | S2-DOC-001 |
-| S2-0002 | OPEN | 将第一阶段每个未验收项标记由 S2 接管；去重 TODO/Gate | S2-DOC-002 |
-| S2-0003 | OPEN | 统一任务状态：`implemented/tested/verified/released` 与 `DONE` 的门槛，清理“代码在但真机未测即 DONE” | S2-DOC-002/003 |
+| S2-0001 | IMPLEMENTED | 记录 PR #13 当前 head、CI、审查发现和“不合并”约束（见 [BASELINE.md](./BASELINE.md)） | S2-DOC-001 |
+| S2-0002 | IMPLEMENTED | 将第一阶段每个未验收项标记由 S2 接管；去重 TODO/Gate（见 [BASELINE.md](./BASELINE.md) §2） | S2-DOC-002 |
+| S2-0003 | IMPLEMENTED | 统一任务状态：`implemented/tested/verified/released` 与 `DONE` 的门槛，清理“代码在但真机未测即 DONE”（见 §0 词表） | S2-DOC-002/003 |
 | S2-0004 | OPEN | 提交 SPEC-S2/ACCEPTANCE-S2/TODO-S2 与版本变更，链接 PR #13 审查记录 | S2-DOC-001/004 |
-| S2-0005 | OPEN | 建立可追溯验收证据目录、模板和 CI artifact 命名；记录每个 Gate 的负责人 | S2-DOC-003 |
+| S2-0005 | IMPLEMENTED | 建立可追溯验收证据目录、模板和 CI artifact 命名；记录每个 Gate 的负责人（见 [EVIDENCE.md](./EVIDENCE.md)） | S2-DOC-003 |
 
 ## 4. S2-01：Canonical 契约与数据迁移
 
