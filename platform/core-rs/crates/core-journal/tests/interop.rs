@@ -1692,3 +1692,165 @@ fn terminal_contract_matches_node() {
 
     service.shutdown_all();
 }
+
+/// 扩展 RPC 方法对拍：`core.terminal.list` / `core.terminal.read` /
+/// `core.artifact.stat` / `core.artifact.readChunk` 的结果形状。
+///
+/// 这些方法名在 Node 侧标着 provisional，行为已实现并有测试；两端字段集合必须一致，
+/// 否则客户端在 Node 与 Rust 核心之间切换时会取不到字段。
+#[test]
+fn extended_rpc_shapes_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let server_url = path_to_file_url(&repo_root().join("platform/core/server.mjs"));
+    let artifacts_url = path_to_file_url(&repo_root().join("platform/core/artifacts.mjs"));
+    let dir = temp_dir("rpc-shapes");
+
+    // Node 侧：起一个真实 RPC server（只需终端/成果相关的 ctx）
+    let script = format!(
+        "import {{ createRpcServer }} from {server_url:?};\n\
+         import {{ ArtifactStore }} from {artifacts_url:?};\n\
+         const store = new ArtifactStore({{ dataDir: {data_dir:?}, chunkSize: 8 }});\n\
+         const record = store.putBuffer(Buffer.from(\"rpc-artifact-content\"), {{ name: \"a.txt\" }});\n\
+         const journal = {{ listSessions: () => [], getObject: () => null, listTurns: () => [], listRuns: () => [], listArtifacts: () => [] }};\n\
+         const server = createRpcServer({{\n\
+           journal, receipts: {{ countByState: () => ({{}}) }},\n\
+           bus: {{ subscribe: () => () => {{}}, publish: () => {{}} }},\n\
+           diagnostics: {{ log: () => {{}}, recordError: () => {{}}, snapshot: () => ({{}}) }},\n\
+           notifications: {{ list: () => [] }},\n\
+           adapters: [],\n\
+           terminal: {{ list: () => [], capabilities: () => ({{ pty: false, resize: \"unsupported\", replay: true, detach: true, reason: \"x\" }}), read: () => ({{ chunks: [], nextOffset: 0, totalBytes: 0, truncated: false, droppedBytes: 0, hasMore: false, status: \"exited\" }}) }},\n\
+           artifacts: store,\n\
+           workspaces: {{}},\n\
+         }});\n\
+         const list = await server.handleRpc({{ jsonrpc: \"2.0\", id: 1, method: \"core.terminal.list\", params: {{}} }});\n\
+         const stat = await server.handleRpc({{ jsonrpc: \"2.0\", id: 2, method: \"core.artifact.stat\", params: {{ artifactId: record.id }} }});\n\
+         const chunk = await server.handleRpc({{ jsonrpc: \"2.0\", id: 3, method: \"core.artifact.readChunk\", params: {{ artifactId: record.id, index: 0 }} }});\n\
+         const get = await server.handleRpc({{ jsonrpc: \"2.0\", id: 4, method: \"core.artifact.get\", params: {{ artifactId: record.id, maxBytes: 4 }} }});\n\
+         console.log(JSON.stringify({{\n\
+           listKeys: Object.keys(list.result).sort(),\n\
+           listCapsKeys: Object.keys(list.result.capabilities).sort(),\n\
+           statKeys: Object.keys(stat.result).sort(),\n\
+           statArtifactKeys: Object.keys(stat.result.artifact).sort(),\n\
+           chunkKeys: Object.keys(chunk.result).sort(),\n\
+           getKeys: Object.keys(get.result).sort(),\n\
+           chunkBase64: chunk.result.dataBase64,\n\
+           getContent: get.result.content,\n\
+           getTruncated: get.result.truncated,\n\
+         }}));\n",
+        server_url = server_url,
+        artifacts_url = artifacts_url,
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    // Rust 侧同样的装配
+    let journal_dir = temp_dir("rpc-shapes-rust");
+    let journal = Journal::open(&journal_dir).expect("journal");
+    let mut store = core_journal::artifacts::ArtifactStore::open(&dir, 8).expect("store");
+    let record = store
+        .put_buffer(
+            b"rpc-artifact-content",
+            core_journal::artifacts::PutOptions::default(),
+            "2026-12-06T00:00:00.000Z",
+            None,
+        )
+        .expect("put");
+    let artifact_id = record["id"].as_str().unwrap().to_string();
+    // 终端也要接上：否则 terminal.list 会（正确地）返回「服务未装配」，
+    // 那样比字段集合就变成了拿错误响应去对成功响应。
+    let terminal =
+        core_journal::terminal::TerminalService::new(64 * 1024, Some("/bin/sh".to_string()), 2_000);
+    let services = core_journal::services::CoreServices::journal_only(&journal)
+        .with_artifacts(&store)
+        .with_terminal(&terminal);
+
+    let list = call_rpc(&services, "core.terminal.list", json!({}));
+    let stat = call_rpc(
+        &services,
+        "core.artifact.stat",
+        json!({ "artifactId": artifact_id }),
+    );
+    let chunk = call_rpc(
+        &services,
+        "core.artifact.readChunk",
+        json!({ "artifactId": artifact_id, "index": 0 }),
+    );
+    let get = call_rpc(
+        &services,
+        "core.artifact.get",
+        json!({ "artifactId": artifact_id, "maxBytes": 4 }),
+    );
+
+    // 顶层字段集合必须一致
+    assert_eq!(
+        sorted_keys(&list["result"]),
+        node["listKeys"],
+        "terminal.list 字段集合"
+    );
+    assert_eq!(
+        sorted_keys(&stat["result"]),
+        node["statKeys"],
+        "artifact.stat 字段集合"
+    );
+    assert_eq!(
+        sorted_keys(&stat["result"]["artifact"]),
+        node["statArtifactKeys"],
+        "artifact.stat.artifact 字段集合"
+    );
+    assert_eq!(
+        sorted_keys(&chunk["result"]),
+        node["chunkKeys"],
+        "artifact.readChunk 字段集合"
+    );
+    assert_eq!(
+        sorted_keys(&get["result"]),
+        node["getKeys"],
+        "artifact.get 字段集合"
+    );
+
+    // 内容与截断语义必须一致
+    assert_eq!(
+        chunk["result"]["dataBase64"], node["chunkBase64"],
+        "base64 必须一致"
+    );
+    assert_eq!(
+        get["result"]["content"], node["getContent"],
+        "截断后的内容必须一致"
+    );
+    assert_eq!(get["result"]["truncated"], node["getTruncated"]);
+}
+
+/// 排序后的字段名，返回 `Value` 以便直接与 Node 侧的 JSON 数组比较。
+fn sorted_keys(value: &Value) -> Value {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    json!(keys)
+}
+
+fn call_rpc(
+    services: &core_journal::services::CoreServices<'_>,
+    method: &str,
+    params: Value,
+) -> Value {
+    core_journal::rpc::handle_with(
+        services,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+    )
+    .expect("response")
+}

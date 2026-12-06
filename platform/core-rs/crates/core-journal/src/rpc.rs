@@ -40,6 +40,13 @@ pub mod methods {
     pub const RESUME: &str = "core.resume";
     pub const SNAPSHOT: &str = "core.snapshot";
     pub const DIAGNOSTICS: &str = "core.diagnostics";
+    pub const CAPABILITY_MATRIX: &str = "core.capabilityMatrix";
+    // provisional：终端回放与成果读取（CORE-111/112），与 Node 的实现对齐。
+    pub const TERMINAL_READ: &str = "core.terminal.read";
+    pub const TERMINAL_LIST: &str = "core.terminal.list";
+    pub const ARTIFACT_STAT: &str = "core.artifact.stat";
+    pub const ARTIFACT_READ_CHUNK: &str = "core.artifact.readChunk";
+    pub const ARTIFACT_GET: &str = "core.artifact.get";
 }
 
 /// 内部错误码 → RPC 错误码，与 Node `CORE_ERROR_CODES` 逐项一致。
@@ -85,6 +92,15 @@ fn validation(message: &str) -> Value {
 /// 返回 `None` 表示这条消息是通知（无 `id`），不产生响应——
 /// 与 Node 的 `if (msg.id === undefined) return null` 等价。
 pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
+    handle_with(
+        &crate::services::CoreServices::journal_only(journal),
+        message,
+    )
+}
+
+/// 带服务容器的分派。终端/成果未接上时，对应方法明确报不可用。
+pub fn handle_with(services: &crate::services::CoreServices<'_>, message: &Value) -> Option<Value> {
+    let journal = services.journal;
     let Some(object) = message.as_object() else {
         return Some(validation("request must be a JSON object"));
     };
@@ -109,6 +125,18 @@ pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
         methods::SNAPSHOT => snapshot_response(journal, id, &params),
         methods::SUBSCRIBE => subscribe(journal, id, &params),
         methods::DIAGNOSTICS => diagnostics(journal, id),
+        methods::CAPABILITY_MATRIX => rpc_result(
+            id,
+            json!({
+                "matrix": services.capability_matrix(),
+                "protocolVersion": PROTOCOL_VERSION,
+            }),
+        ),
+        methods::TERMINAL_LIST => terminal_list(services, id),
+        methods::TERMINAL_READ => terminal_read(services, id, &params),
+        methods::ARTIFACT_STAT => artifact_stat(services, id, &params),
+        methods::ARTIFACT_READ_CHUNK => artifact_read_chunk(services, id, &params),
+        methods::ARTIFACT_GET => artifact_get(services, id, &params),
         other => rpc_error(
             id,
             errors::METHOD_NOT_FOUND,
@@ -494,4 +522,301 @@ pub fn snapshot(
             "sessions": journal.list_sessions(limit)?,
         })),
     }
+}
+
+/* ------------------------------------------------------- 终端与成果 RPC */
+
+fn unavailable(id: Value, what: &str) -> Value {
+    // 明确报不可用，而不是返回空结果：空列表会让客户端以为「确实没有」。
+    rpc_error(
+        id,
+        errors::UNSUPPORTED_CAPABILITY,
+        &format!("{what} service is not attached to this core"),
+        Some("UNSUPPORTED_CAPABILITY"),
+    )
+}
+
+fn terminal_list(services: &crate::services::CoreServices<'_>, id: Value) -> Value {
+    let Some(terminal) = services.terminal else {
+        return unavailable(id, "terminal");
+    };
+    rpc_result(
+        id,
+        json!({
+            "terminals": terminal.list(),
+            "capabilities": crate::terminal::TerminalService::capabilities(),
+        }),
+    )
+}
+
+fn terminal_read(services: &crate::services::CoreServices<'_>, id: Value, params: &Value) -> Value {
+    let Some(terminal) = services.terminal else {
+        return unavailable(id, "terminal");
+    };
+    let terminal_id = params
+        .get("terminalId")
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if terminal_id.is_empty() {
+        return rpc_error(
+            id,
+            errors::INVALID_PARAMS,
+            "core.terminal.read requires params.terminalId",
+            Some("INVALID_ARGUMENT"),
+        );
+    }
+    let from_offset = params
+        .get("fromOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_bytes = params
+        .get("maxBytes")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
+    match terminal.read(&terminal_id, from_offset, max_bytes) {
+        Ok(replay) => {
+            let view = terminal
+                .list()
+                .into_iter()
+                .find(|terminal| terminal["id"] == json!(terminal_id));
+            let mut out = replay;
+            out["terminalId"] = json!(terminal_id);
+            out["terminal"] = view.unwrap_or(Value::Null);
+            out["capabilities"] = crate::terminal::TerminalService::capabilities();
+            rpc_result(id, out)
+        }
+        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+    }
+}
+
+fn artifact_id(params: &Value, method: &str) -> Result<String, Value> {
+    let id = params
+        .get("artifactId")
+        .or_else(|| params.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if id.is_empty() {
+        return Err(json!(format!("{method} requires params.artifactId")));
+    }
+    Ok(id.to_string())
+}
+
+/// 成果富化：补齐客户端展示需要的派生字段，对齐 Node `enrichArtifact`。
+///
+/// 客户端直接插值 `node`/`environment`/`kind`，缺失会显示成空白；
+/// `meta` 是 `metadata` 的历史别名，老客户端还在读它。
+fn enrich_artifact(raw: &Value, node_name: Option<&str>, environment_name: Option<&str>) -> Value {
+    let metadata = raw
+        .get("metadata")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut out = raw.clone();
+    let kind = raw
+        .get("kind")
+        .cloned()
+        .or_else(|| metadata.get("kind").cloned())
+        .unwrap_or_else(|| json!("file"));
+    let node = raw
+        .get("node")
+        .cloned()
+        .or_else(|| raw.get("nodeId").cloned())
+        .or_else(|| node_name.map(|name| json!(name)))
+        .unwrap_or(Value::Null);
+    let environment = raw
+        .get("environment")
+        .cloned()
+        .or_else(|| environment_name.map(|name| json!(name)))
+        .unwrap_or(Value::Null);
+    out["kind"] = kind;
+    out["node"] = node;
+    out["environment"] = environment;
+    out["meta"] = raw.get("meta").cloned().unwrap_or_else(|| metadata.clone());
+    if out.get("chunkSize").is_none() {
+        out["chunkSize"] = Value::Null;
+    }
+    if out.get("chunkCount").is_none() {
+        out["chunkCount"] = Value::Null;
+    }
+    if out.get("available").is_none() {
+        out["available"] = Value::Null;
+    }
+    if out.get("cachePath").is_none() {
+        out["cachePath"] = Value::Null;
+    }
+    // diff/content 只在不大时才内联：几 MB 的 diff 塞进列表响应会拖垮客户端。
+    for key in ["diff", "content"] {
+        let inline = raw
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.len() <= 20_000)
+            .unwrap_or(false);
+        let from_meta = metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.len() <= 20_000)
+            .unwrap_or(false);
+        if inline {
+            continue;
+        }
+        if from_meta {
+            out[key] = metadata[key].clone();
+        } else {
+            out.as_object_mut().map(|object| object.remove(key));
+        }
+    }
+    out
+}
+
+fn artifact_stat(services: &crate::services::CoreServices<'_>, id: Value, params: &Value) -> Value {
+    let Some(artifacts) = services.artifacts else {
+        return unavailable(id, "artifact");
+    };
+    let artifact_id = match artifact_id(params, "core.artifact.stat") {
+        Ok(value) => value,
+        Err(message) => {
+            return rpc_error(
+                id,
+                errors::INVALID_PARAMS,
+                message.as_str().unwrap_or_default(),
+                Some("INVALID_ARGUMENT"),
+            )
+        }
+    };
+    match artifacts.stat(&artifact_id) {
+        Ok(artifact) => rpc_result(
+            id,
+            json!({ "artifact": enrich_artifact(&artifact, None, None) }),
+        ),
+        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+    }
+}
+
+fn artifact_read_chunk(
+    services: &crate::services::CoreServices<'_>,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(artifacts) = services.artifacts else {
+        return unavailable(id, "artifact");
+    };
+    let artifact_id = match artifact_id(params, "core.artifact.readChunk") {
+        Ok(value) => value,
+        Err(message) => {
+            return rpc_error(
+                id,
+                errors::INVALID_PARAMS,
+                message.as_str().unwrap_or_default(),
+                Some("INVALID_ARGUMENT"),
+            )
+        }
+    };
+    let index = params
+        .get("index")
+        .or_else(|| params.get("chunk"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match artifacts.read_chunk(&artifact_id, index) {
+        Ok(chunk) => {
+            // 线上传 base64：JSON 里塞字节数组会让体积翻好几倍。
+            let data: Vec<u8> = chunk["data"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_u64().map(|byte| byte as u8))
+                        .collect()
+                })
+                .unwrap_or_default();
+            rpc_result(
+                id,
+                json!({
+                    "artifactId": chunk["artifactId"],
+                    "index": chunk["index"],
+                    "offset": chunk["offset"],
+                    "length": chunk["length"],
+                    "last": chunk["last"],
+                    "chunkCount": chunk["chunkCount"],
+                    "sha256": chunk["sha256"],
+                    "dataBase64": base64(&data),
+                }),
+            )
+        }
+        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+    }
+}
+
+fn artifact_get(services: &crate::services::CoreServices<'_>, id: Value, params: &Value) -> Value {
+    let Some(artifacts) = services.artifacts else {
+        return unavailable(id, "artifact");
+    };
+    let artifact_id = match artifact_id(params, "core.artifact.get") {
+        Ok(value) => value,
+        Err(message) => {
+            return rpc_error(
+                id,
+                errors::INVALID_PARAMS,
+                message.as_str().unwrap_or_default(),
+                Some("INVALID_ARGUMENT"),
+            )
+        }
+    };
+    let record = match artifacts.stat(&artifact_id) {
+        Ok(record) => record,
+        Err(error) => {
+            return rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND"))
+        }
+    };
+    let available = record["available"].as_bool().unwrap_or(false);
+    // 单次最多 1 MiB：防止一次调用把内存打爆。
+    let max_bytes = params
+        .get("maxBytes")
+        .and_then(Value::as_u64)
+        .map(|value| (value as usize).min(1024 * 1024))
+        .unwrap_or(256 * 1024);
+    let size = record["size"].as_u64().unwrap_or(0);
+    let content = if available {
+        match artifacts.read_range(&artifact_id, 0, max_bytes as u64) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    rpc_result(
+        id,
+        json!({
+            "artifact": enrich_artifact(&record, None, None),
+            "content": content,
+            "truncated": available && size > max_bytes as u64,
+            "sha256": record["sha256"],
+        }),
+    )
+}
+
+/// 标准 base64（无换行）。用例里有已知向量，防止编码错位。
+pub fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let byte0 = chunk[0] as u32;
+        let byte1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let byte2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (byte0 << 16) | (byte1 << 8) | byte2;
+        out.push(TABLE[(triple >> 18) as usize & 0x3f] as char);
+        out.push(TABLE[(triple >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[triple as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

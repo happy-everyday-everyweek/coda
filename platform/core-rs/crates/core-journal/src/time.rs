@@ -9,6 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// 锁文件是两个实现共读的，`startedAt` 若写成别的格式，Node 侧解析不出来
 /// 就当成无效记录——所以这里必须真的产出 ISO，而不是「近似」。
+/// 当前 Unix 毫秒。注入时钟的场景（测试）请直接用调用方给的值。
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn now_iso() -> String {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
