@@ -22,6 +22,17 @@ export {
   summarizeForAudit,
 } from "./audit.mjs";
 export {
+  CANONICAL_MIGRATION_FORMAT,
+  CANONICAL_MIGRATION_VERSION,
+  DEFAULT_MIGRATION_NODE,
+  planCanonicalMigration,
+  dryRunCanonicalMigration,
+  importCanonicalMigration,
+  rollbackCanonicalMigration,
+  listCanonicalMigrations,
+  canonicalMigrationStatus,
+} from "./canonical-migrate.mjs";
+export {
   LEGACY_ANDROID_FORMAT,
   LEGACY_ANDROID_VERSION,
   LEGACY_SOURCE_NODE,

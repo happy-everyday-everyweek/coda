@@ -63,7 +63,7 @@ S2-00 基线/审查/状态模型
 | S2-0102 | IMPLEMENTED / TESTED(契约) | 统一 Command、Receipt、SyncCursor、Interaction 状态与版本：`contracts/receipts.mjs` 给出 canonical 收据状态（= 命令状态机）、Android 旧名 ↔ canonical 唯一映射、终端/unknown 判定与 `CONTRACT_VERSIONS` 握手 | S2-0001 | S2-CON-001/005 |
 | S2-0103 | IMPLEMENTED / TESTED(契约) | 三套 PA 真相归一到 `contracts/pa.mjs`；`contracts/pa-compat.mjs` 是唯一旧字段映射表（core 的 `profileId/text/createdAt`、sync 的 `author/lamport`）并带一次性过期告警；`core/domain.mjs` 的 PA 工厂改为 canonical 输出 | S2-0101 | S2-CON-001/003 |
 | S2-0104 | IN PROGRESS / TESTED(Node+Rust) | golden fixtures `platform/fixtures/pa-golden/golden.json`（6 场景，由 `tools/pa-golden.mjs` 生成）；Node 侧 `test/pa/golden.test.mjs`、Rust 侧 `core-rs/crates/pa-contract/tests/golden.rs` 执行同一份；Kotlin 侧与版本握手仍待补 | S2-0101/0102 | S2-CON-002/005 |
-| S2-0105 | OPEN | Android JSON/SharedPreferences、Node SQLite、sync 数据 dry-run/迁移/回滚/重复导入 | S2-0103 | S2-CON-003/004 |
+| S2-0105 | IN PROGRESS / TESTED(Node) | Node 侧通用迁移已实现：`pa/canonical-migrate.mjs` 把核心投影/同步日志/半迁移三种旧形状归一到 canonical，强制单 PA 会话，物理时间回退归一到不倒退 HLC，冲突（同 ID 不同正文、同节点同 seq、悬空 replyTo）与游标进迁移记录；dry-run 不写库、单事务 + 备份、重复导入幂等、按 migrationId 回滚并报告 orphan。Android SharedPreferences 真实导出与真机执行仍待 S2-0407 环境 | S2-0103 | S2-CON-003/004 |
 | S2-0106 | IMPLEMENTED / TESTED(契约) | 故障注入：`test/contracts/pa-faults.test.mjs` 覆盖迁移中断（无半成品、重试确定）、重复导入（零新增、游标不倒退）、游标缺口（拒绝跳号并报告 missing）、ID/seq 冲突（确定赢家、不丢消息）、旧客户端（版本不兼容显式报错、旧字段可映射不猜测） | S2-0104/0105 | S2-CON-004/005 |
 
 ## 5. S2-02：Rust 核心迁移
