@@ -64,7 +64,7 @@ S2-00 基线/审查/状态模型
 | S2-0103 | IMPLEMENTED / TESTED(契约) | 三套 PA 真相归一到 `contracts/pa.mjs`；`contracts/pa-compat.mjs` 是唯一旧字段映射表（core 的 `profileId/text/createdAt`、sync 的 `author/lamport`）并带一次性过期告警；`core/domain.mjs` 的 PA 工厂改为 canonical 输出 | S2-0101 | S2-CON-001/003 |
 | S2-0104 | IN PROGRESS / TESTED(Node+Rust) | golden fixtures `platform/fixtures/pa-golden/golden.json`（6 场景，由 `tools/pa-golden.mjs` 生成）；Node 侧 `test/pa/golden.test.mjs`、Rust 侧 `core-rs/crates/pa-contract/tests/golden.rs` 执行同一份；Kotlin 侧与版本握手仍待补 | S2-0101/0102 | S2-CON-002/005 |
 | S2-0105 | OPEN | Android JSON/SharedPreferences、Node SQLite、sync 数据 dry-run/迁移/回滚/重复导入 | S2-0103 | S2-CON-003/004 |
-| S2-0106 | OPEN | 故障注入：迁移中断、重复导入、旧客户端、游标缺口和冲突 | S2-0104/0105 | S2-CON-004/005 |
+| S2-0106 | IMPLEMENTED / TESTED(契约) | 故障注入：`test/contracts/pa-faults.test.mjs` 覆盖迁移中断（无半成品、重试确定）、重复导入（零新增、游标不倒退）、游标缺口（拒绝跳号并报告 missing）、ID/seq 冲突（确定赢家、不丢消息）、旧客户端（版本不兼容显式报错、旧字段可映射不猜测） | S2-0104/0105 | S2-CON-004/005 |
 
 ## 5. S2-02：Rust 核心迁移
 
@@ -75,7 +75,7 @@ S2-00 基线/审查/状态模型
 | S2-0203 | OPEN | Rust SQLite 事件日志、投影、事务、命令收据与恢复 | S2-0202 | S2-RUST-001/003 |
 | S2-0204 | OPEN | Rust RPC 服务、单实例锁、客户端握手、订阅/断点回放 | S2-0203 | S2-RUST-001/002 |
 | S2-0205 | OPEN | Rust Agent 进程、终端、工作区、成果与适配器宿主 | S2-0203 | S2-RUST-001 |
-| S2-0206 | OPEN | Rust PA、目标、记忆、同步模块接口，先接 canonical fixtures | S2-0202, S2-0101 | S2-RUST-001/006 |
+| S2-0206 | IN PROGRESS / TESTED(Rust) | Rust PA 模块接口先接 canonical fixtures：`crates/pa-contract` 已实现消息/HLC/校验/合并并与 Node 对拍；目标（Goal）与记忆（Memory）模块接口待 S2-06/S2-07 模型确定后加入 | S2-0202, S2-0101 | S2-RUST-001/006 |
 | S2-0207 | OPEN | Node→Rust 导出/导入、dry-run、校验、备份、单写权威切换与回滚 | S2-0203/0204/0105 | S2-RUST-002/003/004 |
 | S2-0208 | OPEN | GPUI/TUI/Web 切到 Rust 核心，验证无 Node 用户运行依赖 | S2-0204/0205 | S2-RUST-005 |
 | S2-0209 | OPEN | Node 对照回归与冻结：后续领域新功能只在 Rust | S2-0207 | S2-RUST-001/006 |
