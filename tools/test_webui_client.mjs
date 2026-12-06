@@ -319,6 +319,81 @@ test('sender refuses while agent running', async () => {
   assert.equal(r.reason, 'running');
 });
 
+// OCR #970：补齐 #684/#685 的协作路径——refresh 触发的轮询恰好在途时不能丢，
+// 以及 post 在 busy 判定之后才落地时不能串到第二次发送上。
+test('sender refresh while the poller is in flight still lands a fresh state', async () => {
+  let gate;
+  let fetches = 0;
+  let renders = 0;
+  const poller = createPoller({
+    fetchState: () => { fetches++; return new Promise((r) => { gate = r; }); },
+    render: () => { renders++; },
+    onError: () => {},
+  });
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    // send() 在 finally 清 busy 之前调 refresh：此时轮询在途，flush 必须排队而不是丢弃。
+    refresh: () => { poller.poll(); },
+  });
+  const inFlight = poller.poll();
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+  gate({ ok: true, json: async () => ({}) });
+  await inFlight;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(fetches, 2);
+  assert.equal(renders, 1);
+});
+
+test('sender returns busy without consuming the in-flight post result', async () => {
+  let gate;
+  let cleared = 0;
+  const sender = createSender({
+    post: () => new Promise((resolve) => { gate = resolve; }),
+    alert: () => {},
+    clearInput: () => { cleared++; },
+    refresh: () => {},
+  });
+  const p1 = sender.send('one');
+  const r2 = await sender.send('two');
+  assert.equal(r2.sent, false);
+  assert.equal(r2.reason, 'busy');
+  // 第一次 post 在 busy 判定之后才落地：仍按原调用返回 sent=true，且只清一次输入框。
+  gate({ ok: true, status: 200, json: async () => ({}) });
+  const r1 = await p1;
+  assert.equal(r1.sent, true);
+  assert.equal(cleared, 1);
+  assert.equal(sender.busy(), false);
+});
+
+// OCR #971：注入回调抛错不能让发送器卡在 busy 或把已分类结果变成 rejection。
+test('sender survives a throwing setBusy hook', async () => {
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => {},
+    setBusy: () => { throw new Error('boom'); },
+  });
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+  assert.equal(sender.busy(), false);
+});
+
+test('sender treats a throwing isRunning hook as not running', async () => {
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => {},
+    isRunning: () => { throw new Error('boom'); },
+  });
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+});
+
 test('sender tolerates non-JSON body', async () => {
   const alerts = [];
   const sender = createSender({

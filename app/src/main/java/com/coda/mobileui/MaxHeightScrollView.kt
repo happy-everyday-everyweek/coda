@@ -35,7 +35,14 @@ class MaxHeightScrollView
             val spec =
                 if (maxHeightPx > 0) {
                     val parentSize = MeasureSpec.getSize(heightMeasureSpec)
-                    val bound = minOf(parentSize, maxHeightPx)
+                    // UNSPECIFIED 下 size 没有意义（父容器常传 0）：不能拿它取小，
+                    // 否则 bound=0、视图被压成零高（OCR #975）。此时只受自身上限约束。
+                    val bound =
+                        if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+                            maxHeightPx
+                        } else {
+                            minOf(parentSize, maxHeightPx)
+                        }
                     val mode =
                         if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
                             MeasureSpec.EXACTLY

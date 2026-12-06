@@ -110,10 +110,12 @@ object SettingsViewBuilder {
             val isCustom = row is SettingRow.Custom && row.kind != SettingRow.Custom.KIND_HEATMAP
             // Custom 行同样是分组边界：它自带卡片，紧贴的普通行必须另起圆角，
             // 否则直角边与 Custom 卡片视觉粘连。
-            val prevIsBoundary = index == 0 || visibleRows[index - 1] is SettingRow.Header ||
-                (visibleRows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
-            val nextIsBoundary = index == visibleRows.lastIndex || visibleRows[index + 1] is SettingRow.Header ||
-                (visibleRows[index + 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
+            val prevIsBoundary =
+                index == 0 || visibleRows[index - 1] is SettingRow.Header ||
+                    (visibleRows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
+            val nextIsBoundary =
+                index == visibleRows.lastIndex || visibleRows[index + 1] is SettingRow.Header ||
+                    (visibleRows[index + 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
             val isFirstInGroup = prevIsBoundary
             val isLastInGroup = nextIsBoundary
             if (isCustom) radioGroup++

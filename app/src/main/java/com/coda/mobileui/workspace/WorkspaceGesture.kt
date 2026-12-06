@@ -1,5 +1,7 @@
 package com.coda.mobileui.workspace
 
+import kotlin.math.abs
+
 /** 一次手势应该执行的动作。 */
 internal enum class WorkspaceGestureAction {
     /** 不做任何事，手势继续交给子 View。 */
@@ -83,7 +85,7 @@ internal object WorkspaceGesturePolicy {
         }
         val drawerAction = swipeAction(dx, dy, context)
         if (drawerAction != null) return drawerAction
-        return if (dx <= -context.dragStartPx.toFloat() && -dx > dy && !context.drawerOpen) {
+        return if (dx <= -context.dragStartPx.toFloat() && abs(dx) > abs(dy) && !context.drawerOpen) {
             WorkspaceGestureAction.DragWorkspace
         } else {
             WorkspaceGestureAction.None
@@ -170,18 +172,20 @@ internal object WorkspaceGesturePolicy {
                 WorkspaceGestureAction.CloseDrawer
             }
 
-            else -> null
+            else -> {
+                null
+            }
         }
 
     private fun rightSwipe(
         dx: Float,
         dy: Float,
         context: Context,
-    ): Boolean = dx > context.edgePx && dx > dy
+    ): Boolean = dx > context.edgePx && abs(dx) > abs(dy)
 
     private fun leftSwipe(
         dx: Float,
         dy: Float,
         context: Context,
-    ): Boolean = dx < -context.edgePx.toFloat() && -dx > dy
+    ): Boolean = dx < -context.edgePx.toFloat() && abs(dx) > abs(dy)
 }

@@ -46,6 +46,12 @@ const $ = (id) => document.getElementById(id);
 const list = $('list'), input = $('input');
 // 逻辑都在 client.mjs（有 node --test 覆盖），这里只做 DOM 搬运。
 let prevMsgs = [], lastSig = '', running = false;
+// 快照代际：单飞轮询在用户操作之前发出的请求，落地时可能带回操作前的 running。
+// pollSeq 在每次请求发出时自增并记到 landingSeq；actionSeq 记最近一次用户操作的代际，
+// 只有代际不早于它的快照才允许回写运行态（OCR #882）。
+let pollSeq = 0;
+let landingSeq = 0;
+let actionSeq = 0;
 
 function nodeFor(m) {
   const div = document.createElement('div');
@@ -56,14 +62,19 @@ function nodeFor(m) {
 }
 
 function render(state) {
-  running = !!state.running;
-  $('dot').classList.toggle('on', dotOn({ ok: true, state }));
-  // 内核没起来时动作会被延后，必须显式告知，否则点了发送没反应像坏了。
-  $('state').textContent = state.kernelReady === false
-    ? '内核启动中…'
-    : (running ? 'Agent 运行中…' : (state.model ? state.model.id : '就绪'));
-  $('btnSend').style.display = running ? 'none' : '';
-  $('btnStop').style.display = running ? '' : 'none';
+  // 过期快照只更新消息列表，不回写运行态/按钮/头部文案：刚停止成功的会话若被在途
+  // 快照翻回「Agent 运行中…」，用户会以为停止失败并再点一次（OCR #882）。
+  const stale = landingSeq < actionSeq;
+  if (!stale) {
+    running = !!state.running;
+    $('dot').classList.toggle('on', dotOn({ ok: true, state }));
+    // 内核没起来时动作会被延后，必须显式告知，否则点了发送没反应像坏了。
+    $('state').textContent = state.kernelReady === false
+      ? '内核启动中…'
+      : (running ? 'Agent 运行中…' : (state.model ? state.model.id : '就绪'));
+    $('btnSend').style.display = running ? 'none' : '';
+    $('btnStop').style.display = running ? '' : 'none';
+  }
 
   const msgs = state.messages || [];
   // 签名含首条 id：/api/state 只回最后 200 条，窗口滑动后条数恒定，只看条数会永久卡住。
@@ -108,11 +119,21 @@ function onPollError() {
 // DEFERRED_RESPONSE_TIMEOUT_SECONDS），客户端必须比它晚，否则会掐断仍在合理处理中的请求。
 const REQ_TIMEOUT_MS = 35000;
 const poller = createPoller({
-  fetchState: () => fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(REQ_TIMEOUT_MS) }),
+  fetchState: () => {
+    // 记录本次请求的代际：单飞保证同一时刻只有一次在途，落地时它就是最后发出的那次。
+    landingSeq = ++pollSeq;
+    return fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(REQ_TIMEOUT_MS) });
+  },
   render,
   onError: onPollError,
 });
 const poll = () => poller.poll();
+
+// 用户操作（发送/停止完成）后消费一个代际：操作之前发出的在途快照随即过期，
+// 不再回写运行态；随后发出的轮询代际更大，仍然正常生效（OCR #882）。
+function markUserAction() {
+  actionSeq = ++pollSeq;
+}
 
 // 用户可见提示统一走这个入口：与 createSender 的 alert 注入保持一致，便于替换与测试。
 const notify = (m) => window.alert(m);
@@ -126,7 +147,7 @@ const sender = createSender({
   }),
   alert: notify,
   clearInput: () => { input.value = ''; },
-  refresh: () => { lastSig = ''; poll(); },
+  refresh: () => { markUserAction(); lastSig = ''; poll(); },
   // 在途时禁用按钮：连按 Enter 不再产生第二个必被服务端拒绝的请求。
   setBusy: (b) => { $('btnSend').disabled = b; },
   isRunning: () => running,
@@ -138,7 +159,7 @@ const stopper = createStopper({
   request: () => fetch('/api/stop', { method: 'POST', signal: AbortSignal.timeout(REQ_TIMEOUT_MS) }),
   notify,
   onNetworkError: onPollError,
-  refresh: poll,
+  refresh: () => { markUserAction(); poll(); },
 });
 
 async function stop() {

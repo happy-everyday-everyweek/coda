@@ -661,7 +661,8 @@ class ExtensionEngine private constructor(
         runCatching {
             OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
         }.recoverCatching {
-            java.nio.file.Files.isSymbolicLink(file.toPath())
+            java.nio.file.Files
+                .isSymbolicLink(file.toPath())
         }.getOrDefault(false)
 
     private fun deleteRecursive(file: File): Boolean {

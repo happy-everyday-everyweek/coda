@@ -173,27 +173,38 @@ object GatewayConfigText {
         start: Int,
     ): Int {
         when (text[start]) {
-            '"', '\'' -> return skipJsonString(text, start)
+            '"', '\'' -> {
+                return skipJsonString(text, start)
+            }
+
             '{', '[' -> {
                 var depth = 0
                 var i = start
                 while (i < text.length) {
                     when (text[i]) {
-                        '"', '\'' -> i = skipJsonString(text, i)
+                        '"', '\'' -> {
+                            i = skipJsonString(text, i)
+                        }
+
                         '{', '[' -> {
                             depth++
                             i++
                         }
+
                         '}', ']' -> {
                             depth--
                             i++
                             if (depth == 0) return i
                         }
-                        else -> i++
+
+                        else -> {
+                            i++
+                        }
                     }
                 }
                 return text.length
             }
+
             else -> {
                 var end = start + 1
                 while (end < text.length &&
@@ -230,20 +241,24 @@ object GatewayConfigText {
                     pendingKey = if (depth == 1 && next > i + 1) text.substring(i + 1, next - 1) else null
                     i = next
                 }
+
                 '{', '[' -> {
                     depth++
                     pendingKey = null
                     i++
                 }
+
                 '}', ']' -> {
                     depth--
                     pendingKey = null
                     i++
                 }
+
                 ',' -> {
                     pendingKey = null
                     i++
                 }
+
                 ':' -> {
                     // 键可能带引号（上面已记到 pendingKey），也可能像 {listen: ...}
                     // 一样完全裸写，两种都要能认出字段名。
@@ -258,7 +273,10 @@ object GatewayConfigText {
                     pendingKey = null
                     i++
                 }
-                else -> i++
+
+                else -> {
+                    i++
+                }
             }
         }
         return null

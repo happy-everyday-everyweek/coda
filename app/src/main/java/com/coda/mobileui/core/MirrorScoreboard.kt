@@ -251,10 +251,16 @@ object MirrorScoreboard {
                             okMs += elapsedMs
                         }
                     }
+
                     // 哈希失败与硬失败分开更新时间戳，两类计数器各自衰减，
                     // 互不刷新对方的年龄。
-                    Outcome.HASH_FAILED -> lastHashFailMs = now
-                    Outcome.FAILED -> lastFailMs = now
+                    Outcome.HASH_FAILED -> {
+                        lastHashFailMs = now
+                    }
+
+                    Outcome.FAILED -> {
+                        lastFailMs = now
+                    }
                 }
                 val next =
                     JSONObject()

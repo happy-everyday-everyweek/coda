@@ -43,7 +43,11 @@ object GitLanes {
 
         // 行尾释放登记：目标行已过（或父提交不在本次列表里）就当行释放，
         // 否则登记到目标行，行号到达时统一交还泳道。
-        fun scheduleRelease(parent: String, slot: Int, writtenAt: Int) {
+        fun scheduleRelease(
+            parent: String,
+            slot: Int,
+            writtenAt: Int,
+        ) {
             val target = rowOf[parent]
             val releaseAt = if (target == null || target <= writtenAt) writtenAt else target
             pendingByRow.getOrPut(releaseAt) { mutableListOf() }.add(parent to slot)

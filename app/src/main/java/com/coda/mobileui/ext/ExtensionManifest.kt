@@ -120,7 +120,9 @@ data class ExtensionManifest(
                         if (path.isNotEmpty()) taken += relativeKey(path)
                     }
 
-                    is String -> if (item.isNotBlank()) taken += relativeKey(item.trim())
+                    is String -> {
+                        if (item.isNotBlank()) taken += relativeKey(item.trim())
+                    }
                 }
             }
             val out = mutableListOf<Binary>()
@@ -204,10 +206,16 @@ data class ExtensionManifest(
          * 释放后永远执行不了，错误要等到终端 prepare 才暴露，离清单太远。这里按
          * 用途收紧，不改动 [parseMode] 的八进制解析语义（见 ExtensionManifestGuardTest）。
          */
-        private fun binaryModeOf(item: JSONObject): Int {
-            return when (val raw = item.opt("mode")) {
-                null, JSONObject.NULL -> MODE_EXECUTABLE
-                is String -> ensureExecBit(parseMode(raw, MODE_EXECUTABLE), raw)
+        private fun binaryModeOf(item: JSONObject): Int =
+            when (val raw = item.opt("mode")) {
+                null, JSONObject.NULL -> {
+                    MODE_EXECUTABLE
+                }
+
+                is String -> {
+                    ensureExecBit(parseMode(raw, MODE_EXECUTABLE), raw)
+                }
+
                 else -> {
                     AppLog.w(
                         "ExtensionManifest",
@@ -216,10 +224,12 @@ data class ExtensionManifest(
                     MODE_EXECUTABLE
                 }
             }
-        }
 
         /** 权限为 0 或没有任一可执行位时，回退 0755 并留痕。 */
-        private fun ensureExecBit(mode: Int, text: String): Int {
+        private fun ensureExecBit(
+            mode: Int,
+            text: String,
+        ): Int {
             if (mode and EXEC_BITS != 0) return mode
             if (text.isNotBlank()) {
                 AppLog.w("ExtensionManifest", "二进制权限 '$text' 不含可执行位，已改用 0755")

@@ -242,7 +242,9 @@ class StrengthSliderView
                     true
                 }
 
-                else -> super.performAccessibilityAction(action, arguments)
+                else -> {
+                    super.performAccessibilityAction(action, arguments)
+                }
             }
 
         override fun onDraw(canvas: Canvas) {

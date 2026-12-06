@@ -855,12 +855,18 @@ class CoreRuntime(
         val key = RpcFrame.idKey(id) ?: return true
         synchronized(interactiveClaimLock) {
             return when (interactiveClaims[key]) {
-                null -> true
+                null -> {
+                    true
+                }
+
                 0 -> {
                     interactiveClaims[key] = 1
                     true
                 }
-                else -> false
+
+                else -> {
+                    false
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import com.coda.mobileui.core.AppLog
 import android.app.Activity
 import android.content.Context
 import android.graphics.Typeface
@@ -322,6 +323,8 @@ internal class GitDetailView(
     // 空实现会让 Toggle 与带 key 的 Radio 变成「看着能点、点了没反应」的死交互（#545）。
     // 这里统一转发给宿主的行回调，由宿主决定改什么状态并重渲染。
 
+    private val TAG = "GitDetailView"
+
     override fun onRadioSelect(key: String) {
         onRowClick?.invoke(key)
     }
@@ -337,6 +340,9 @@ internal class GitDetailView(
             toggle(key, checked)
             return
         }
+        // 退回共享回调时 checked 会丢：宿主只拿到 key，无法知道目标状态，开关可能
+        // 停留在与落库值相反的位置（OCR #953）。至少留下告警，避免静默错配。
+        AppLog.w(TAG, "onToggle 未设置，开关 $key 的 checked=$checked 已被丢弃")
         onRowClick?.invoke(key)
     }
 

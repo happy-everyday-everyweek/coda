@@ -334,7 +334,10 @@ object DataBackup {
         }
 
     /** 导入已暂存且预检通过的包。校验放在导入路径内部，不能只依赖调用方先 validateStaged。 */
-    fun importStaged(ctx: Context, staged: StagedPackage): Int {
+    fun importStaged(
+        ctx: Context,
+        staged: StagedPackage,
+    ): Int {
         validatePackage(ctx, staged.file)
         return importPackage(ctx, staged.file)
     }
@@ -475,8 +478,11 @@ object DataBackup {
             roots += File("/data/data", it.name).path
         }
         roots += listOf("/sdcard", "/storage", "/mnt/sdcard", "/mnt/media_rw")
-        runCatching { android.os.Environment.getExternalStorageDirectory()?.path }
-            .getOrNull()
+        runCatching {
+            android.os.Environment
+                .getExternalStorageDirectory()
+                ?.path
+        }.getOrNull()
             ?.let { roots += it }
         return roots.any { target == it || target.startsWith("$it/") }
     }

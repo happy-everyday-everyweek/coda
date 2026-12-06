@@ -197,7 +197,9 @@ class ZController private constructor(
         java.util.concurrent.ConcurrentHashMap<String, MutableList<(List<ZMessage>?) -> Unit>>()
 
     /** 每次子会话读取的世代号：迟到的 settle 不能清掉新一代在途读取的标记（OCR #854）。 */
-    private val childLoadSeq = java.util.concurrent.atomic.AtomicLong()
+    private val childLoadSeq =
+        java.util.concurrent.atomic
+            .AtomicLong()
 
     /** 子会话 id → 当前在途读取的世代号（与 [childLoading] 同域，受它那把锁保护）。 */
     private val childLoadTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()

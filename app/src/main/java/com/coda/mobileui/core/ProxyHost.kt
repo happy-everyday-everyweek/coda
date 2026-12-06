@@ -320,8 +320,7 @@ object ProxyHost {
         runCatching { binSizeRecordFor(ctx).writeText(length.toString()) }
     }
 
-    private fun recordedBinSize(ctx: Context): Long? =
-        runCatching { binSizeRecordFor(ctx).readText().trim().toLongOrNull() }.getOrNull()
+    private fun recordedBinSize(ctx: Context): Long? = runCatching { binSizeRecordFor(ctx).readText().trim().toLongOrNull() }.getOrNull()
 
     /**
      * 宿主二进制是否已就位。

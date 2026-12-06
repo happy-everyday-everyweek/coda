@@ -52,6 +52,7 @@ class SendModeView
         private val selectedDotRadius = dp(13f)
         private val pillWidth = dp(64f)
         private val pillPadding = dp(16f)
+
         /** 标签区宽度，需与绘制时标签的可用宽度保持一致。 */
         private val labelAreaWidth = dp(160f)
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)

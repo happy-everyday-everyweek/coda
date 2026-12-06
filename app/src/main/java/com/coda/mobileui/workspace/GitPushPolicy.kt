@@ -66,6 +66,5 @@ internal object GitPushPolicy {
      * 校验未通过的名字不原样回显：控制字符（\u0000、\u001f、ESC 等）在终端或日志里
      * 会被当成转义序列，构成注入向量。这里剥掉所有 ISO 控制字符后再回显。
      */
-    private fun sanitizeForDisplay(name: String): String =
-        name.filter { !it.isISOControl() }.ifEmpty { "(不可见字符)" }
+    private fun sanitizeForDisplay(name: String): String = name.filter { !it.isISOControl() }.ifEmpty { "(不可见字符)" }
 }

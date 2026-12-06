@@ -214,9 +214,13 @@ internal object UpdateChecker {
         val sizeRaw = json.opt("size")
         val size: Long? =
             when {
-                sizeRaw == null -> 0L // 键缺席：API 兜底清单没有 size，按未知处理
+                sizeRaw == null -> 0L
+
+                // 键缺席：API 兜底清单没有 size，按未知处理
                 sizeRaw is Number -> sizeRaw.toLong()
+
                 sizeRaw is String -> sizeRaw.trim().toLongOrNull()
+
                 else -> null // 显式 null / 嵌套对象等非法形态
             }
         if (size == null || size < 0) {

@@ -175,9 +175,12 @@ object ZParse {
                 val output =
                     when {
                         st == null -> null
+
                         // 缺失与显式 null 都不算有效值；显式空串是真实值（表示无输出），保留。
                         st.has("output") && !st.isNull("output") -> st.optString("output")
+
                         st.has("error") && !st.isNull("error") -> st.optString("error")
+
                         else -> null
                     }
                 val duration =
@@ -283,7 +286,13 @@ object ZParse {
                     status = if (!s.isNull("status")) s.optString("status") else "idle",
                     mode = if (!s.isNull("mode")) s.optString("mode") else "build",
                     updatedAt = s.optLong("updatedAt", 0L),
-                    workspacePath = s.optJSONObject("workspace")?.takeIf { !it.isNull("workspacePath") }?.optString("workspacePath")?.takeIf { it.isNotEmpty() },
+                    workspacePath =
+                        s
+                            .optJSONObject("workspace")
+                            ?.takeIf {
+                                !it.isNull("workspacePath")
+                            }?.optString("workspacePath")
+                            ?.takeIf { it.isNotEmpty() },
                     titleSource = s.optString("titleSource").takeIf { it.isNotEmpty() },
                 )
         }
@@ -291,7 +300,8 @@ object ZParse {
     }
 
     fun parseSessionIdFromSnapshot(root: JSONObject): String? =
-        root.optJSONObject("session")
+        root
+            .optJSONObject("session")
             ?.takeIf { !it.isNull("sessionId") }
             ?.optString("sessionId")
             ?.takeIf { it.isNotEmpty() }

@@ -55,10 +55,13 @@ object WebUiHost {
     @Volatile
     private var serverSocket: ServerSocket? = null
     private var running = AtomicBoolean(false)
+
     @Volatile
     private var boundPort: Int = 0
+
     @Volatile
     private var lastError: String? = null
+
     @Volatile
     private var lastStatus: String = "未启动"
 
@@ -645,24 +648,29 @@ object WebUiHost {
                         zc.stop { ok, err ->
                             responder.respond {
                                 when {
-                                    ok ->
+                                    ok -> {
                                         respondJson(
                                             output,
                                             JSONObject().put("ok", true).put("stopped", true),
                                         )
+                                    }
+
                                     // 内核已退出 / 本就没有会话：终态已满足，按成功回，
                                     // 不弹「停止失败」（停止应当是幂等的）。
-                                    isNothingToStop(err) ->
+                                    isNothingToStop(err) -> {
                                         respondJson(
                                             output,
                                             JSONObject().put("ok", true).put("stopped", false),
                                         )
-                                    else ->
+                                    }
+
+                                    else -> {
                                         respondJson(
                                             output,
                                             JSONObject().put("error", err.ifEmpty { "停止失败" }),
                                             503,
                                         )
+                                    }
                                 }
                             }
                         }
@@ -897,17 +905,27 @@ object WebUiHost {
         val reason =
             when (code) {
                 200 -> "OK"
+
                 401 -> "Unauthorized"
+
                 403 -> "Forbidden"
+
                 404 -> "Not Found"
+
                 405 -> "Method Not Allowed"
+
                 413 -> "Payload Too Large"
+
                 431 -> "Request Header Fields Too Large"
+
                 // 502/504 是发送失败与发送超时（OCR low #827）：原来都落到 else 的
                 // "Error"，状态行变成 `HTTP/1.1 504 Error`，devtools 与代理里看不出所以然。
                 502 -> "Bad Gateway"
+
                 503 -> "Service Unavailable"
+
                 504 -> "Gateway Timeout"
+
                 else -> "Error"
             }
         // 首次带 ?token= 进来时把凭据写进 cookie，之后前端的 fetch 就不必再带 token。
@@ -942,8 +960,7 @@ object WebUiHost {
     private const val ERR_NO_SESSION = "无会话"
 
     // 提到常量，避免行为被内核/控制器侧的中文文案悄悄改掉。
-    private fun isNothingToStop(err: String): Boolean =
-        err.contains(ERR_CORE_NOT_RUNNING) || err.contains(ERR_NO_SESSION)
+    private fun isNothingToStop(err: String): Boolean = err.contains(ERR_CORE_NOT_RUNNING) || err.contains(ERR_NO_SESSION)
 
     /**
      * 一次异步响应的写回句柄（/api/send 与 /api/stop 共用）。
@@ -965,7 +982,9 @@ object WebUiHost {
         private val threadName: String,
         private val logPrefix: String,
     ) {
-        private val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val responded =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
 
         // armTimeout 在 HTTP worker 线程写、respond 可能在 OkHttp 回调/主线程/调度器
         // 线程读；没有内存屏障时可能读到陈旧的 null，导致漏掉 cancel(false)。
@@ -1001,11 +1020,12 @@ object WebUiHost {
         fun respond(block: () -> Unit) {
             if (!responded.compareAndSet(false, true)) return
             timeoutFuture?.cancel(false)
-            val write = Runnable {
-                runCatching(block).onFailure { AppLog.w("WebUi", "$logPrefix：${it.message}") }
-                host.deferredSockets.remove(socket)
-                runCatching { socket.close() }
-            }
+            val write =
+                Runnable {
+                    runCatching(block).onFailure { AppLog.w("WebUi", "$logPrefix：${it.message}") }
+                    host.deferredSockets.remove(socket)
+                    runCatching { socket.close() }
+                }
             val dispatched =
                 runCatching { host.connPool?.execute(write) ?: throw IllegalStateException("no pool") }
             if (dispatched.isFailure) Thread(write, threadName).apply { isDaemon = true }.start()

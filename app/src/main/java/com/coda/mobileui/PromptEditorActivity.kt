@@ -131,8 +131,9 @@ class PromptEditorActivity : BaseActivity() {
             // 写操作已发起：这份读结果过期，回填会覆盖刚保存/删除的内容。
             if (gen != readGeneration) return@readAsync
             // 只看真实输入标志：旋转/进程重建恢复的正文不算「加载期间输入」。
-            val typed = if (userEdited) input.text.toString() else ""
-            val d = gate.onLoaded(read, typed = typed)
+            // 采样放进 onLoaded 内部（OCR #932）：快照必须发生在处理读结果的那一刻，
+            // 提前取值会漏掉读盘期间新敲的字，导致闸门对着非空编辑框打开。
+            val d = gate.onLoaded(read) { if (userEdited) input.text.toString() else "" }
             d.applyText?.let {
                 applyingText = true
                 try {
@@ -390,7 +391,8 @@ class PromptEditorActivity : BaseActivity() {
                     } ?: run {
                         // 基线条目缺失时至少留痕（#403 配套契约）：静默跳过会让设置页
                         // 把默认状态显示成「已清空」而非「默认」。
-                        com.coda.mobileui.core.AppLog.w("PromptEditor", "恢复默认后找不到基线条目：${file.name}")
+                        com.coda.mobileui.core.AppLog
+                            .w("PromptEditor", "恢复默认后找不到基线条目：${file.name}")
                     }
                     setResult(RESULT_OK)
                     finish()

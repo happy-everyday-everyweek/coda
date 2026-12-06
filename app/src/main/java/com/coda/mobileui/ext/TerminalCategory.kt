@@ -175,6 +175,7 @@ private class TerminalProviderImpl(
 
     @Volatile
     private var resolvedShell: String = ""
+
     @Volatile
     private var resolvedEntries: List<String> = emptyList()
 

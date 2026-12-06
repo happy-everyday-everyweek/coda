@@ -49,18 +49,23 @@ object MarkdownRender {
     fun create(ctx: Context): Markwon {
         val app = ctx.applicationContext
         val store = SettingsStore.get(app)
-        val key = Key(
-            uiMode = app.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
-            accentIndex = store.accentIndex,
-            autoColor = store.autoColor,
-        )
+        val key =
+            Key(
+                uiMode = app.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK,
+                accentIndex = store.accentIndex,
+                autoColor = store.autoColor,
+            )
         val instance = cached
         if (instance != null && key == cachedKey) return instance
         return synchronized(this) {
             val reused = cached?.takeIf { key == cachedKey }
-            if (reused != null) reused else build(app, key).also {
-                cached = it
-                cachedKey = key
+            if (reused != null) {
+                reused
+            } else {
+                build(app, key).also {
+                    cached = it
+                    cachedKey = key
+                }
             }
         }
     }
@@ -73,10 +78,16 @@ object MarkdownRender {
      * 动态取色不可用时才是用户选的主题，自动取色时保持默认（其调色同样只在
      * Activity 层，插件能解析到的是 md3 默认色板，与页面渲染主区域一致）。
      */
-    private fun build(app: Context, key: Key): Markwon {
+    private fun build(
+        app: Context,
+        key: Key,
+    ): Markwon {
         val themed: Context =
-            if (key.autoColor) app
-            else ContextThemeWrapper(app, SettingsStore.ACCENT_THEMES[key.accentIndex])
+            if (key.autoColor) {
+                app
+            } else {
+                ContextThemeWrapper(app, SettingsStore.ACCENT_THEMES[key.accentIndex])
+            }
         return Markwon
             .builder(themed)
             .usePlugin(StrikethroughPlugin.create())

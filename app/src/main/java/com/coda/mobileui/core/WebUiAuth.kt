@@ -27,8 +27,14 @@ internal object WebUiAuth {
     ): Boolean {
         if (expected.isEmpty() || provided.isNullOrEmpty()) return false
         // 空入参之外没有数据依赖的提前返回：长度差异也走完整的摘要比较。
-        val a = java.security.MessageDigest.getInstance("SHA-256").digest(expected.toByteArray())
-        val b = java.security.MessageDigest.getInstance("SHA-256").digest(provided.toByteArray())
+        val a =
+            java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(expected.toByteArray())
+        val b =
+            java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(provided.toByteArray())
         return java.security.MessageDigest.isEqual(a, b)
     }
 

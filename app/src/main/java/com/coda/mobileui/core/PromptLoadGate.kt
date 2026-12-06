@@ -57,36 +57,18 @@ class PromptLoadGate {
     }
 
     /**
-     * 放弃输入框里与磁盘冲突的内容，交出磁盘文本让界面回填。
-     *
-     * 专配 [Decision.needsReload]：needsReload 只是提示，用户若选择「放弃我的输入、
-     * 用磁盘内容」，调它拿 [Decision.applyText] 回填即可，不必重新读盘。
-     * 重新读盘救不了这个场景——只要输入框还有字，[onLoaded] 永远拒绝回填。
-     *
-     * 磁盘基线尚未建立（从未读盘成功、也没保存过）时不开闸：此时 [initial] 还是
-     * 默认空串，回填空串再开闸，用户一保存就把磁盘上整份提示词删成空——
-     * 保持关闸、要求重读。
-     */
-    fun discardTyped(): Decision {
-        if (!hasBaseline) {
-            canSave = false
-            return Decision(applyText = null, needsReload = true, error = null)
-        }
-        canSave = true
-        return Decision(applyText = initial, needsReload = false, error = null)
-    }
-
-    /**
      * 处理一次读取结果。
      *
-     * [typed] 是此刻输入框里的内容。非空说明用户在异步加载期间已经打了字，
-     * 这时既不回填也不开闸：回填会冲掉用户输入，开闸会让保存把整份提示词
-     * 覆盖成那几个字。
+     * [typedProvider] 必须**在此刻**再采样输入框内容（OCR #932）：非空说明用户在
+     * 异步加载期间已经打了字，这时既不回填也不开闸——回填会冲掉用户输入，开闸会
+     * 让保存把整份提示词覆盖成那几个字。以前由调用方先取快照再传进来，一旦某处
+     * 提前采样，快照与处理之间新敲的字就看不见，闸门会对着仍有输入的编辑框打开。
      */
     fun onLoaded(
         read: PromptRead,
-        typed: String,
+        typedProvider: () -> String,
     ): Decision {
+        val typed = typedProvider()
         if (!read.ok) {
             canSave = false
             return Decision(applyText = null, needsReload = typed.isNotEmpty(), error = read.error ?: "读取失败")

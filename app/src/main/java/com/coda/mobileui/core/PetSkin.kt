@@ -276,26 +276,43 @@ data class PetSkin(
         fun needClip(path: String, name: String?) {
             if (!name.isNullOrEmpty() && name !in clips) problems.add("$path -> clip '$name'")
         }
+
         // 必填引用：字段缺失时解析器留下的是空串，运行期会退化成「永远空白」，
         // 所以空值本身也要报，而不像 needClip/needPose 那样把空值当未声明。
-        fun requireClip(path: String, name: String?) {
+        fun requireClip(
+            path: String,
+            name: String?,
+        ) {
             if (name.isNullOrEmpty()) problems.add("$path 缺少必填 clip") else needClip(path, name)
         }
-        fun requirePose(path: String, name: String?) {
+
+        fun requirePose(
+            path: String,
+            name: String?,
+        ) {
             if (name.isNullOrEmpty()) problems.add("$path 缺少必填 pose") else needPose(path, name)
         }
+
         // @ 前缀是引擎内部事件（PetActor.emit），不是皮肤声明的引用，不参与校验。
-        fun needEffect(path: String, name: String?) {
+        fun needEffect(
+            path: String,
+            name: String?,
+        ) {
             if (!name.isNullOrEmpty() && !name.startsWith("@") && name !in effects) {
                 problems.add("$path -> effect '$name'")
             }
         }
+
         // 没有任何 glyphs 的皮肤（例如测试用的最小 manifest）本来就不走字形渲染，
         // 此时所有字形引用都无从校验，跳过而不是把每个引用都报成缺失。
-        fun needGlyph(path: String, name: String?) {
+        fun needGlyph(
+            path: String,
+            name: String?,
+        ) {
             if (glyphs.isEmpty() || name.isNullOrEmpty() || name.startsWith("@")) return
             if (name !in glyphs) problems.add("$path -> glyph '$name'")
         }
+
         fun checkParticles(
             path: String,
             list: List<ParticleSpec>,

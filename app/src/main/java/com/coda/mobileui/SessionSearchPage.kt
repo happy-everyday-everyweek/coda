@@ -199,8 +199,10 @@ class SessionSearchPage(
     /** 输入去抖（毫秒）：连打时合并成一次搜索。 */
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 180L
+
         /** 首屏最多渲染的会话行数（OCR medium）：宽查询不再一次性 inflate 全部历史。 */
         const val INITIAL_RESULT_LIMIT = 50
+
         /** 每次点「显示更多」追加的行数。 */
         const val RESULT_LIMIT_STEP = 50
     }

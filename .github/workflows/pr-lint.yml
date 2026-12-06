@@ -51,8 +51,12 @@ jobs:
       - name: detekt 生成 checkstyle 报告
         run: |
           set +e
+          # 必须用仓库的 detekt.yml（与 tools/lint.sh 一致）：默认配置会把
+          # MagicNumber / LongMethod / TooGenericExceptionCaught 这类度量规则全部
+          # 当问题报（全仓近 4000 条），淹没真正该看的吞异常、抛泛型异常等缺陷。
           java -jar build/lint/detekt.jar \
             --input app/src \
+            --config detekt.yml \
             --report xml:build/lint/detekt.xml \
             --max-issues -1
           status=$?

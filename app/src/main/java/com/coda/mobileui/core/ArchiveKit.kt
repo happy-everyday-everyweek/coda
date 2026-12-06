@@ -157,8 +157,7 @@ object ArchiveKit {
     /** 失败指纹有效期：超时的指纹视为不存在，瞬时故障（短暂锁文件、IO 抖动）可自愈。 */
     private const val READ_FAILURE_TTL_MS = 60_000L
 
-    private fun readFailureKey(file: File): ReadFailureKey =
-        ReadFailureKey(file.absolutePath, file.length(), file.lastModified())
+    private fun readFailureKey(file: File): ReadFailureKey = ReadFailureKey(file.absolutePath, file.length(), file.lastModified())
 
     private fun markReadFailure(file: File) {
         // 只在读取失败这条罕见路径上写：条目数按失败过的包计，超过上限整体清空
@@ -195,25 +194,40 @@ object ArchiveKit {
         file: File,
         env: LinuxEnv?,
         kind: Kind? = null,
-    ): String? =
-        when (resolveKind(file, kind)) {
-            // 先判文件还在不在（OCR low #834）：tar 分支原来只要容器就绪就直接报可读，
-            // 列目录时会走到失败的 tar -tvf 再返回空列表，界面表现成「包是空的」。
-            Kind.TAR, Kind.TAR_GZ ->
-                when {
-                    !file.isFile -> "压缩包文件不存在"
-                    env == null -> "运行环境尚未就绪，暂时无法读取该压缩包"
-                    hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
-                    else -> null
-                }
+    ): String? {
+        // 拆成按格式各自判断的小函数（OCR lint）：单个 when 里混排多行/单行分支时，
+        // 括号与空行规则互相拉扯，容易改出语法错误；这里按 kind 分派，分支各自收敛。
+        return when (resolveKind(file, kind)) {
+            Kind.TAR, Kind.TAR_GZ -> tarUnavailableReason(file, env)
             Kind.UNKNOWN -> "不支持的压缩包格式"
             Kind.GZ -> "单个 gzip 文件不支持按目录浏览"
-            else ->
-                when {
-                    !file.isFile -> "压缩包文件不存在"
-                    hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
-                    else -> null
-                }
+            else -> zipUnavailableReason(file)
+        }
+    }
+
+    /** tar 系不可读的原因；null 表示可读。 */
+    private fun tarUnavailableReason(
+        file: File,
+        env: LinuxEnv?,
+    ): String? =
+        when {
+            // 先判文件还在不在（OCR low #834）：tar 分支原来只要容器就绪就直接报可读，
+            // 列目录时会走到失败的 tar -tvf 再返回空列表，界面表现成「包是空的」。
+            !file.isFile -> "压缩包文件不存在"
+
+            env == null -> "运行环境尚未就绪，暂时无法读取该压缩包"
+
+            hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
+
+            else -> null
+        }
+
+    /** zip 系不可读的原因；null 表示可读。 */
+    private fun zipUnavailableReason(file: File): String? =
+        when {
+            !file.isFile -> "压缩包文件不存在"
+            hadReadFailure(file) -> "压缩包读取失败，可能已损坏或格式不支持"
+            else -> null
         }
 
     /**
@@ -374,6 +388,7 @@ object ArchiveKit {
             // 包本身打不开（损坏/截断）：与 listZip 同口径记指纹，让
             // unavailableReason 报「读取失败」而不是继续当可读包。
             // 成员缺失/超上限的 null 在上面按定向 return 抛出，不落到这里。
+            AppLog.w("ArchiveKit", "读取压缩包失败：${file.name}（${e.message}）")
             markReadFailure(file)
             null
         }
@@ -403,6 +418,7 @@ object ArchiveKit {
 
     /** 缓存上限：压缩包可能很大，只留最近几个包的成员表。 */
     private const val TAR_CACHE_MAX = 4
+
     /** tar -tvf 输出上限：约 16MB 详细列表，足够几十万条目；超出按无法浏览。 */
     private const val TAR_LISTING_MAX_BYTES = 16 * 1024 * 1024
 
@@ -455,6 +471,9 @@ object ArchiveKit {
                 Thread.currentThread().interrupt()
                 null
             } catch (e: Exception) {
+                // 先来者异常退出（磁盘/容器故障）：这里按「列不出来」处理，但留下根因，
+                // 否则列表变空时无法判断是包真的空还是并发任务挂了。
+                AppLog.w("ArchiveKit", "等待并发列举失败：${file.name}（${e.message}）")
                 null
             }
         }
@@ -592,7 +611,13 @@ object ArchiveKit {
             }
             // 按字节判上限，不是字符数：UTF-8 中文一个字符占三字节，
             // 用 output.length 比较会让实际内存占用达到上限的三倍。
-            if (result.output.toByteArray(Charsets.UTF_8).size.toLong() > maxBytes) return null
+            if (result.output
+                    .toByteArray(Charsets.UTF_8)
+                    .size
+                    .toLong() > maxBytes
+            ) {
+                return null
+            }
             result.output
         }.getOrNull()
 

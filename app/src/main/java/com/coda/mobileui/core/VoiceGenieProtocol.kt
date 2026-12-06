@@ -48,11 +48,10 @@ object VoiceGenieProtocol {
      * 替换成 U+FFFD，违背「字符串不是 UTF-8 报 ProtocolError」的约定。
      * 这里用 REPORT 模式直接从 ByteBuffer 解（免一次数组拷贝），坏序列抛协议错误。
      */
-    private fun strictUtf8(
-        bytes: ByteArray,
-    ): String {
+    private fun strictUtf8(bytes: ByteArray): String {
         val decoder =
-            Charsets.UTF_8.newDecoder()
+            Charsets.UTF_8
+                .newDecoder()
                 .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                 .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
         return try {

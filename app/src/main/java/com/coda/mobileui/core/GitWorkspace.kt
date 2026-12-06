@@ -32,8 +32,7 @@ object GitWorkspace {
      */
     private val cache =
         object : LinkedHashMap<String, Pair<Long, Info?>>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Info?>>): Boolean =
-                size > CACHE_MAX
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Info?>>): Boolean = size > CACHE_MAX
         }
 
     /** invalidate() 每次递增；inspect 用它判断读盘期间缓存是否被清空。 */
@@ -46,7 +45,13 @@ object GitWorkspace {
      * 已由 [CACHE_MAX] 兜底。
      */
     private fun cacheKey(path: String): String =
-        runCatching { File(path).absoluteFile.toPath().normalize().toString() }.getOrElse { path }
+        runCatching {
+            File(path)
+                .absoluteFile
+                .toPath()
+                .normalize()
+                .toString()
+        }.getOrElse { path }
 
     /** 探测工作区 Git 信息；路径为空或不在 Git 仓库里时返回 null。 */
     fun inspect(path: String?): Info? {
@@ -160,12 +165,20 @@ object GitWorkspace {
         return when {
             // 只剥 refs/heads/ 前缀，保留 feature/login 这类多段分支名；
             // 用 substringAfterLast('/') 会把它截成 login。
-            head.startsWith("ref:") ->
-                head.removePrefix("ref:")
+            head.startsWith("ref:") -> {
+                head
+                    .removePrefix("ref:")
                     .trim()
                     .let { if (it.startsWith("refs/heads/")) it.removePrefix("refs/heads/") else it }
-            head.isEmpty() -> null
-            else -> head.take(7)
+            }
+
+            head.isEmpty() -> {
+                null
+            }
+
+            else -> {
+                head.take(7)
+            }
         }
     }
 
@@ -205,7 +218,11 @@ object GitWorkspace {
             if (line.startsWith("[")) {
                 remoteName =
                     if (line.startsWith("[remote ")) {
-                        line.removePrefix("[remote ").substringBefore(']').trim().trim('"')
+                        line
+                            .removePrefix("[remote ")
+                            .substringBefore(']')
+                            .trim()
+                            .trim('"')
                     } else {
                         null
                     }

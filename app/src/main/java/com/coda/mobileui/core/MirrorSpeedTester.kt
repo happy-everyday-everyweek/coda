@@ -94,9 +94,11 @@ object MirrorSpeedTester {
      */
     private class LiveLinks {
         private val conns: MutableSet<HttpURLConnection> =
-            java.util.concurrent.ConcurrentHashMap.newKeySet()
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet()
         private val sockets: MutableSet<java.net.Socket> =
-            java.util.concurrent.ConcurrentHashMap.newKeySet()
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet()
 
         fun add(conn: HttpURLConnection) {
             conns.add(conn)

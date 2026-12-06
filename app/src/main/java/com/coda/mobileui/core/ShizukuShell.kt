@@ -142,7 +142,10 @@ object ShizukuShell {
             // 取消协程 / 中断线程不能被当作普通命令失败吞掉：前者会让已取消的作用域
             // 继续跑满超时，后者丢失中断标记。原样抛回调用方。
             when (t) {
-                is kotlinx.coroutines.CancellationException -> throw t
+                is kotlinx.coroutines.CancellationException -> {
+                    throw t
+                }
+
                 is InterruptedException -> {
                     Thread.currentThread().interrupt()
                     throw t
@@ -152,24 +155,24 @@ object ShizukuShell {
     }
 
     /** 读取原始设置值：`null` 或空串表示系统里没有任何启用记录。 */
-    private fun readRawEnabledAccessibility(): Result<String> =
-        exec("settings get secure enabled_accessibility_services")
+    private fun readRawEnabledAccessibility(): Result<String> = exec("settings get secure enabled_accessibility_services")
 
     /** 只拆出合法条目；含空格/换行等无法安全回写的条目会被过滤。 */
     private fun parseEnabledAccessibility(raw: String): List<String> =
-        raw.split(':')
+        raw
+            .split(':')
             .map { it.trim() }
             .filter { it.isNotEmpty() && it != "null" && COMPONENT.matches(it) }
 
     /** 原始设置里是否有被过滤掉、但仍属有效记录的条目（有则不能回写过滤后的列表）。 */
     private fun hasUnparsableEnabledAccessibility(raw: String): Boolean =
-        raw.split(':')
+        raw
+            .split(':')
             .map { it.trim() }
             .any { it.isNotEmpty() && it != "null" && !COMPONENT.matches(it) }
 
     /** 当前已启用的无障碍服务列表（过滤掉非法项，避免把设置里的脏数据拼进命令）。 */
-    private fun readEnabledAccessibility(): Result<List<String>> =
-        readRawEnabledAccessibility().map { parseEnabledAccessibility(it) }
+    private fun readEnabledAccessibility(): Result<List<String>> = readRawEnabledAccessibility().map { parseEnabledAccessibility(it) }
 
     /** 打开指定无障碍服务，参数形如 `com.coda.mobileui/com.coda.mobileui.XxxService`。 */
     fun enableAccessibility(service: String): Result<String> {

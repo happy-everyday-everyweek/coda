@@ -1,5 +1,6 @@
 package com.coda.mobileui
 
+import com.coda.mobileui.core.AppLog
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -173,8 +174,7 @@ private val topInsetFallbackCache = WeakHashMap<Pair<Activity, Int>, Int>()
  * 的导航栏高度会报 0，这时改用资源里的导航栏高度（bottomSafeInsetPx），
  * 避免内容压到屏幕最下面、被导航栏遮住。
  */
-private fun View.bottomInset(reported: Int): Int =
-    if (reported > 0) reported else context.bottomSafeInsetPx()
+private fun View.bottomInset(reported: Int): Int = if (reported > 0) reported else context.bottomSafeInsetPx()
 
 /**
  * 顶部避让高度：系统状态栏与刘海/挖孔取较大者。
@@ -234,6 +234,9 @@ private object SystemBarDimens {
             val id = Resources.getSystem().getIdentifier("status_bar_height", "dimen", "android")
             if (id > 0) id else null
         } catch (t: Throwable) {
+            // 反射查找在部分 ROM 上会抛（资源被裁剪/改名）：回退到无避让，但要留痕，
+            // 否则「状态栏没避让」无从判断是系统没给还是这里吞了（OCR detekt）。
+            AppLog.w("EdgeToEdge", "读取状态栏高度失败: ${t.message}")
             null
         }
 
@@ -242,6 +245,7 @@ private object SystemBarDimens {
             val id = Resources.getSystem().getIdentifier("navigation_bar_height", "dimen", "android")
             if (id > 0) id else null
         } catch (t: Throwable) {
+            AppLog.w("EdgeToEdge", "读取导航栏高度失败: ${t.message}")
             null
         }
 }
@@ -300,7 +304,14 @@ internal object EdgeToEdge {
  * 已知约束：快照之后任何对 padding 的修改都会在下次分发被回退成基线值
  * （本文件没有提供刷新基线的 API）；这类 View 需要与避让机制互斥使用。
  */
-private data class BasePad(val top: Int, val right: Int, val bottom: Int, val start: Int, val end: Int)
+private data class BasePad(
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val start: Int,
+    val end: Int,
+)
+
 private val basePads = WeakHashMap<View, BasePad>()
 private fun View.basePad(): BasePad =
     basePads.getOrPut(this) { BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd) }

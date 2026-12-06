@@ -297,9 +297,10 @@ class PetView(
         val h = rows.size
         if (w <= 0) return
         // 颜色串固定来自皮肤/特效配置，逐帧 parseColor 太贵；结果按串缓存。
-        val color = colorCache.getOrPut(d.color) {
-            runCatching { android.graphics.Color.parseColor(d.color) }.getOrDefault(0xFFFFFFFF.toInt())
-        }
+        val color =
+            colorCache.getOrPut(d.color) {
+                runCatching { android.graphics.Color.parseColor(d.color) }.getOrDefault(0xFFFFFFFF.toInt())
+            }
         paint.color = color
         paint.alpha = (d.alpha.coerceIn(0.0, 1.0) * 255).toInt()
         val left = baseLeft + d.x * u

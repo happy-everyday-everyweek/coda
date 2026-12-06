@@ -442,8 +442,7 @@ class OAuthSheet(
                 ?.let { h ->
                     val port = parsed.port
                     "${parsed.scheme ?: "https"}://$h" + if (port != -1) ":$port" else ""
-                }
-                .orEmpty()
+                }.orEmpty()
         cookies.removeAllCookies {
             runCatching {
                 // API 33+ 按站点清理；拼不出 origin 或低版本没有 deleteOrigin 时
@@ -949,7 +948,10 @@ class OAuthSheet(
      * 沿用 renderAuthorize 的清列与 WebView 销毁逻辑，但跳过 prepare/begin：
      * 重试入口只有用户点「重新准备网关」或主按钮这一个。
      */
-    private fun renderIdleAuthorize(column: LinearLayout, notice: String) {
+    private fun renderIdleAuthorize(
+        column: LinearLayout,
+        notice: String,
+    ) {
         // 与 renderAuthorize 一致：先移出视图树再销毁（destroy 要求已脱离视图系统）。
         webView?.let { view ->
             (view.parent as? ViewGroup)?.removeView(view)

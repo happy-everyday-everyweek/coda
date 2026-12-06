@@ -24,9 +24,12 @@ internal object RpcFrame {
             // 响应/应答权就会串到错误的条目上。整数类型直接精确转换；
             // 浮点只在「恰为 2^53 以内的整数」时归一，其余保留原文本形式
             // （register 与 claim 两侧对同一原始值归一，key 仍一致）。
-            is Number ->
+            is Number -> {
                 when (raw) {
-                    is Int, is Long, is Short, is Byte -> raw.toLong().toString()
+                    is Int, is Long, is Short, is Byte -> {
+                        raw.toLong().toString()
+                    }
+
                     else -> {
                         val d = raw.toDouble()
                         if (d.isFinite() &&
@@ -39,8 +42,11 @@ internal object RpcFrame {
                         }
                     }
                 }
+            }
 
-            else -> raw.toString()
+            else -> {
+                raw.toString()
+            }
         }
     }
 

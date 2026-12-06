@@ -446,7 +446,11 @@ object AutomationSchedule {
         // 现在显式拒绝，让用户改用 cron 规则（computeCronNext 支持多值）。
         // 分钟与小时各自的范围不同（0-59 / 0-23）：统一按 0-59 校验会让
         // hour=25 落库，之后 atTime(25, …) 直接抛 DateTimeException。
-        fun single(idx: Int, min: Int, max: Int): Int? {
+        fun single(
+            idx: Int,
+            min: Int,
+            max: Int,
+        ): Int? {
             val values = expand(idx, min, max) ?: return null
             if (values.size != 1) {
                 throw AutomationException(

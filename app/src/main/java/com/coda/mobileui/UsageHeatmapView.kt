@@ -409,12 +409,19 @@ internal fun quantileLeveler(
         val rank = distinct.withIndex().associate { (i, v) -> v to i }
         return { v ->
             when {
-                v <= 0 -> 0
-                distinct.size == 1 -> 4
+                v <= 0 -> {
+                    0
+                }
+
+                distinct.size == 1 -> {
+                    4
+                }
+
                 distinct.size < 4 -> {
                     val i = rank[v] ?: 0
                     (2 + i * 2 / (distinct.size - 1)).coerceIn(2, 4)
                 }
+
                 else -> {
                     val i = rank[v] ?: 0
                     (1 + i * 3 / (distinct.size - 1)).coerceIn(1, 4)

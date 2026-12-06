@@ -33,6 +33,7 @@ class CodaBotRuntime(
 
     @Volatile
     private var bridge: PyObject? = null
+
     /** 最近一次 send 的错误回调：桥只创建一次，异步错误要投递给当前调用方。 */
     @Volatile
     private var currentErrorCallback: ((String) -> Unit)? = null
@@ -101,7 +102,12 @@ class CodaBotRuntime(
         codingAgent.addListener(hostListener)
     }
 
-    fun send(text: String, replyToId: String = "", messageId: String = "", errorCallback: (String) -> Unit) {
+    fun send(
+        text: String,
+        replyToId: String = "",
+        messageId: String = "",
+        errorCallback: (String) -> Unit,
+    ) {
         if (profile.plannerModel.isBlank() || profile.replyModel.isBlank()) {
             errorCallback("请先在 Coda Bot 设置中选择规划模型和回复模型")
             return
@@ -143,7 +149,8 @@ class CodaBotRuntime(
                         if (callback != null) {
                             callback(message)
                         } else {
-                            com.coda.mobileui.core.AppLog.w("CodaBot", "Python 回调错误：$message")
+                            com.coda.mobileui.core.AppLog
+                                .w("CodaBot", "Python 回调错误：$message")
                         }
                     }
 
@@ -505,7 +512,9 @@ class CodaBotRuntime(
         // 摘要要带上是哪个会话，多个会话同时活跃时规划模型才能分辨。
         val title =
             runCatching { codingAgent.sessionSnapshot().firstOrNull { it.id == sessionId }?.title }
-                .getOrNull().orEmpty().ifBlank { sessionId }
+                .getOrNull()
+                .orEmpty()
+                .ifBlank { sessionId }
         sendEvent("Coding Agent 会话「$title」在最近 ${eventWindowMs / 1000} 秒内另有 $count 次事件已合并，请复核该会话当前状态。")
     }
 

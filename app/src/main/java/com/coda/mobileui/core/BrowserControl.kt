@@ -54,6 +54,7 @@ object BrowserControl {
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "coda-browser").apply { isDaemon = true }
         }
+
     // 这些字段在主线程（创建/销毁引擎）与 worker（命令执行）两条线程上读写，
     // 不加 @Volatile 的话 worker 可能长期读到旧引用（OCR high）。
     @Volatile
@@ -348,8 +349,9 @@ object BrowserControl {
         return when (method) {
             // 这三条会阻塞等待页面，统一由 executeBlocking 在后台线程处理，
             // 放到主线程里等 onPageFinished 会让主线程等自己，20 秒后 ANR。
-            "navigate", "reload", "waitFor" ->
+            "navigate", "reload", "waitFor" -> {
                 errorResult(params, "internal_error", "该命令应由 executeBlocking 处理", started)
+            }
 
             "back" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -372,7 +374,6 @@ object BrowserControl {
                     } ?: pageStateFallback()
                 okResult(params, started) { it.put("state", state) }
             }
-
 
             "snapshot" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -489,8 +490,9 @@ object BrowserControl {
                 }
             }
 
-            "waitFor" ->
+            "waitFor" -> {
                 errorResult(params, "internal_error", "该命令应由 executeBlocking 处理", started)
+            }
 
             "screenshot" -> {
                 val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
@@ -535,8 +537,9 @@ object BrowserControl {
             // ---- 会话簿记/环境类命令：与内核参考后端（packages/adapters/src/
             // browser/index.ts）保持同一口径，不再一律 ok 空转（OCR high）----
             // nameSession 在参考实现里就是纯确认（无宿主侧副作用），保留 ok。
-            "nameSession" ->
+            "nameSession" -> {
                 okResult(params, started) { it.put("tab", tabSummary()) }
+            }
 
             // 参考后端对 close/closeSession/finalize/finalizeTabs/markDeliverable/
             // markHandoff/turnEnded/browserVisibilitySet 一律 capability_unsupported。
@@ -714,7 +717,10 @@ object BrowserControl {
      * 状态字段虽已更新，但视图没有 resize，调用方须如实报错（OCR medium），
      * 否则 pageState/tabSummary 报的视口与视图实际尺寸不一致。
      */
-    private fun applyViewport(width: Int, height: Int): Boolean {
+    private fun applyViewport(
+        width: Int,
+        height: Int,
+    ): Boolean {
         viewportWidth = width
         viewportHeight = height
         val view = web ?: return true
@@ -734,7 +740,7 @@ object BrowserControl {
                 }
             }
         if (!dispatched) {
-            AppLog.w("BrowserControl", "视口尺寸派发到主线程失败，视图未实际调整为 ${width}x${height}")
+            AppLog.w("BrowserControl", "视口尺寸派发到主线程失败，视图未实际调整为 ${width}x$height")
             return false
         }
         return true
@@ -748,8 +754,7 @@ object BrowserControl {
      * 内核生成的 ref 形如 `r1`；直接把任意字符串塞进 `[data-coda-ref="..."]` 里，
      * 一个引号就能闭合选择器并注入任意脚本。
      */
-    private fun isSafeRefValue(ref: String): Boolean =
-        ref.isEmpty() || REF_PATTERN.matches(ref)
+    private fun isSafeRefValue(ref: String): Boolean = ref.isEmpty() || REF_PATTERN.matches(ref)
 
     /**
      * 取可用的引擎；不可用时返回 null，让调用方的「未就绪」分支真正可达（#229）。
@@ -1031,7 +1036,9 @@ object BrowserControl {
         // 与 onMain 同一套硬化（OCR #819）：超时要撤任务并留日志，
         // 不能把「没跑成」与「合法 null」混为一谈；结果经 latch 建立
         // happens-before，异常也要可见。
-        val holder = java.util.concurrent.atomic.AtomicReference<T?>(null)
+        val holder =
+            java.util.concurrent.atomic
+                .AtomicReference<T?>(null)
         val latch = CountDownLatch(1)
         val task =
             Runnable {
@@ -1069,7 +1076,9 @@ object BrowserControl {
             return true
         }
         val latch = CountDownLatch(1)
-        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val started =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
         val task =
             Runnable {
                 started.set(true)

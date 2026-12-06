@@ -3,6 +3,7 @@ package com.coda.mobileui
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatDelegate
+import com.coda.mobileui.core.AppLog
 
 /**
  * 用户设置存储。
@@ -13,6 +14,14 @@ import androidx.appcompat.app.AppCompatDelegate
 class SettingsStore private constructor(
     context: Context,
 ) {
+    init {
+        // 三个色板列表必须等长（OCR #895）：否则名字/主题/图标会按不同索引取值，
+        // 表现为主色名与主题颜色对不上，且没有任何报错。这里启动即失败，暴露问题。
+        require(ACCENT_NAMES.size == ACCENT_COLORS.size && ACCENT_COLORS.size == ACCENT_THEMES.size) {
+            "ACCENT_NAMES/ACCENT_COLORS/ACCENT_THEMES 必须等长：${ACCENT_NAMES.size}/${ACCENT_COLORS.size}/${ACCENT_THEMES.size}"
+        }
+    }
+
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -26,7 +35,12 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_AUTO_COLOR, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_COLOR, value).apply()
 
-    /** 自定义主色（对应 ACCENT_THEMES 的下标）。读写都在合法范围内收口。 */
+    /**
+     * 自定义主色（对应 ACCENT_THEMES 的下标）。读写都在合法范围内收口。
+     *
+     * ACCENT_NAMES / ACCENT_COLORS / ACCENT_THEMES 必须等长且下标对齐（OCR #895）：
+     * 名称取 NAMES、主题取 THEMES、图标套件按同一下标 +1，任一处漏加都会静默错位。
+     */
     var accentIndex: Int
         get() = prefs.getInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
         set(value) = prefs.edit().putInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices)).apply()
@@ -80,26 +94,46 @@ class SettingsStore private constructor(
      * 旧格式（无 [ 前缀）按逗号读一次作为迁移，写入起一律 JSON。
      */
     var slashRecent: List<String>
-        get() {
-            val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
-            if (raw.isEmpty()) return emptyList()
-            val items =
-                if (raw.startsWith("[")) {
-                    runCatching {
-                        val arr = org.json.JSONArray(raw)
-                        (0 until arr.length()).map { arr.optString(it) }
-                    }.getOrDefault(emptyList())
-                } else {
-                    raw.split(',')
-                }
-            return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
-        }
+        get() =
+            // 读也进锁（OCR #897）：addSlashRecent 是读-改-写，无锁读会看到写之间的
+            // 中间态（旧值/新值交替），同一调用方前后两次读到的列表可能不一致。
+            synchronized(slashLock) {
+                val raw = (prefs.getString(KEY_SLASH_RECENT, "") ?: "").trim()
+                if (raw.isEmpty()) return emptyList()
+                val items =
+                    if (raw.startsWith("[")) {
+                        runCatching {
+                            val arr = org.json.JSONArray(raw)
+                            (0 until arr.length()).map { arr.optString(it) }
+                        }.getOrElse { t ->
+                            // 损坏的 JSON 不能静默当成空历史（OCR #979）：下一次
+                            // addSlashRecent 会把空列表写回去，用户的命令历史永久丢失。
+                            // 至少留下日志，便于事后定位是哪个版本写坏的值。
+                            AppLog.w("SettingsStore", "slash_recent JSON 解析失败，按空历史处理: $t")
+                            emptyList()
+                        }
+                    } else {
+                        // 旧格式（逗号分隔）只可能出现在从未写过 JSON 的安装上；读一次后
+                        // 立刻回写 JSON（OCR #980），含逗号的命令不会被反复拆开、越读越乱。
+                        val migrated = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+                        val arr = org.json.JSONArray()
+                        migrated.forEach { arr.put(it) }
+                        prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+                        migrated
+                    }
+                items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+            }
         set(value) {
             // 与 addSlashRecent 共用 slashLock：两条写路径互斥，读-改-写不被覆盖（OCR R1）。
             // addSlashRecent 在持锁状态下走本 setter，synchronized 可重入，不会自锁。
             synchronized(slashLock) {
                 val arr = org.json.JSONArray()
-                value.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5).forEach { arr.put(it) }
+                value
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .take(5)
+                    .forEach { arr.put(it) }
                 prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
             }
         }
@@ -124,10 +158,13 @@ class SettingsStore private constructor(
                 else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
             }
 
-    /** 自定义主色的十六进制文本（仅用于回显）。非法格式一律当空串收口（OCR R1）。 */
+    /**
+     * 自定义主色的十六进制文本（仅用于回显）。非法格式一律当空串收口（OCR R1）。
+     * 读写在 [normalizeHex] 里归一：去空白、大写、去 #、8 位色值取后 6 位（OCR #896）。
+     */
     var customAccentHex: String
-        get() = prefs.getString(KEY_ACCENT_HEX, "")?.takeIf { it.matches(HEX_REGEX) } ?: ""
-        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, value.takeIf { it.matches(HEX_REGEX) } ?: "").apply()
+        get() = normalizeHex(prefs.getString(KEY_ACCENT_HEX, "") ?: "")
+        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, normalizeHex(value)).apply()
 
     // ---------------------------------------------------------------- 宠物
 
@@ -213,6 +250,20 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_WEB_UI_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_WEB_UI_ENABLED, value).apply()
 
+    /**
+     * 归一化自定义色值（OCR #896）：去空白、转大写、去掉 `#`，8 位 #AARRGGBB 丢掉
+     * alpha 取后 6 位；不合法的值归一成空串（表示未自定义）。
+     *
+     * 以前直接拿原值与正则比：粘贴 ` #aabbcc ` 或 8 位色值都会被静默存成 ""，
+     * 用户自定义的颜色看起来「没生效」。这里先归一化再校验，合法形式不再丢失。
+     */
+    private fun normalizeHex(raw: String): String {
+        val text = raw.trim().uppercase().removePrefix("#")
+        val rgb = if (text.length == 8) text.substring(2) else text
+        // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
+        return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
+    }
+
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
         when {
@@ -237,10 +288,36 @@ class SettingsStore private constructor(
      * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
      * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
      */
+    /** 记录会话已被看到（时间取当前时刻，不修剪）。 */
+    fun markSessionSeen(sessionId: String) {
+        markSessionSeen(sessionId, System.currentTimeMillis(), null)
+    }
+
+    /**
+     * 记录会话已被看到（显式时间戳，不修剪）。
+     *
+     * 拆成显式重载而不是默认参数（OCR #899）：`at` 由调用方自己决定时不能被
+     * 「默认取现在」的签名悄悄接管，Java 调用方也能看到两个明确入口。
+     */
     fun markSessionSeen(
         sessionId: String,
-        at: Long = System.currentTimeMillis(),
-        liveSessionIds: Collection<String>? = null,
+        at: Long,
+    ) {
+        markSessionSeen(sessionId, at, null)
+    }
+
+    /** 记录会话已被看到并顺带修剪（时间取当前时刻）。 */
+    fun markSessionSeen(
+        sessionId: String,
+        liveSessionIds: Collection<String>?,
+    ) {
+        markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds)
+    }
+
+    fun markSessionSeen(
+        sessionId: String,
+        at: Long,
+        liveSessionIds: Collection<String>?,
     ) {
         synchronized(slashLock) {
             val key = KEY_SESSION_SEEN + sessionId
@@ -288,10 +365,16 @@ class SettingsStore private constructor(
                 if (k != currentKey && k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
             }
         } else if (seenKeys.size > MAX_SEEN_MARKS) {
-            seenKeys
-                .sortedBy { prefs.getLong(it, 0L) }
-                .take(seenKeys.size - MAX_SEEN_MARKS)
-                .forEach { if (it != currentKey) editor.remove(it) }
+            // 按时间戳从旧到新修剪，且被跳过的 currentKey 不占用删除名额（OCR #901）：
+            // 以前 take(excess) 会因跳过当前 key 少删一条，库里短暂留下 MAX+1 条；
+            // 排序键相同的条目再按 key 排，避免依赖 HashMap 的迭代顺序（多进程不确定）。
+            var toRemove = seenKeys.size - MAX_SEEN_MARKS
+            for (key in seenKeys.sortedWith(compareBy({ prefs.getLong(it, 0L) }, { it }))) {
+                if (toRemove <= 0) break
+                if (key == currentKey) continue
+                editor.remove(key)
+                toRemove--
+            }
         }
     }
 
@@ -311,8 +394,10 @@ class SettingsStore private constructor(
         private const val KEY_AUTO_COLOR = "auto_color"
         private const val KEY_ACCENT = "accent"
         private const val KEY_ACCENT_HEX = "accent_hex"
+
         /** 合法的自定义主色：#RRGGBB（# 可省）。存非法文本会让回显与实际主题不一致（OCR R1）。 */
-        private val HEX_REGEX = Regex("^#?[0-9a-fA-F]{6}$")
+        /** 归一化后的 6 位色值（不带 #），自定义主色用（OCR #896）。 */
+        private val RGB_REGEX = Regex("^[0-9A-F]{6}$")
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"

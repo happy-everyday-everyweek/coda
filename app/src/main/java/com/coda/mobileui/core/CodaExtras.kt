@@ -282,8 +282,7 @@ object CodaExtras {
     private fun jsonValueOrNull(v: Any?): Any? = if (v == null || v == JSONObject.NULL) null else v
 
     /** optString 遇到 JSON null 会返回字面串 "null"，这里统一过滤成 null（#239）。 */
-    private fun JSONObject.optText(name: String): String? =
-        if (isNull(name)) null else optString(name).takeIf { it.isNotEmpty() }
+    private fun JSONObject.optText(name: String): String? = if (isNull(name)) null else optString(name).takeIf { it.isNotEmpty() }
 
     fun anyToText(v: Any?): String =
         when (v) {

@@ -1112,8 +1112,7 @@ class LinuxEnv(
     // ---------------------------------------------------------------- 工具
 
     /** GitHub 登录名只允许字母、数字与连字符；其余字符一律剔除，避免写进 YAML/gitconfig 时注入。 */
-    private fun sanitizeLogin(login: String): String =
-        login.filter { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' }
+    private fun sanitizeLogin(login: String): String = login.filter { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' }
 
     private fun writeFile(
         file: File,

@@ -19,9 +19,12 @@ class EditorPage(
     // 计算属性：宿主会改写 state["path"]（onFilesMoved）或移除 path（onFilesDeleted），
     // 固定快照会让标签总览与持久化读到过期的旧文件名。
     override val title: String
-        get() = state.optString("name").ifEmpty {
-            state.optString("path").substringAfterLast('/')
-        }.ifEmpty { "编辑器" }
+        get() =
+            state
+                .optString("name")
+                .ifEmpty {
+                    state.optString("path").substringAfterLast('/')
+                }.ifEmpty { "编辑器" }
 
     override val editorOnly: Boolean = true
 

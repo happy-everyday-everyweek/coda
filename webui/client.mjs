@@ -175,12 +175,22 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
   let busy = false;
   const busyTo = (v) => {
     busy = v;
-    if (setBusy) setBusy(v);
+    // 与 alert/clearInput/refresh 一致：注入的 setBusy 抛错不能让 busy 卡死，
+    // 也不能把已分类的返回值变成 rejection（否则调用方可能重发已送达的消息）。
+    if (setBusy) {
+      try { setBusy(v); } catch (_) {}
+    }
   };
   async function send(raw) {
     const text = (raw || '').trim();
     if (!text) return { sent: false, reason: 'empty' };
-    if (isRunning && isRunning()) return { sent: false, reason: 'running' };
+    // isRunning 同样是注入回调：它抛错时若直接冒泡，send() 会变成一个没有
+    // 分类的 rejection，调用方既不知道消息是否发出、也拿不到 'running' 语义。
+    let running = false;
+    try {
+      running = !!(isRunning && isRunning());
+    } catch (_) {}
+    if (running) return { sent: false, reason: 'running' };
     if (busy) return { sent: false, reason: 'busy' };
     busyTo(true);
     try {

@@ -795,8 +795,10 @@ object Git {
         val acceptable =
             target == base ||
                 target.path.startsWith(base.path + File.separator) ||
-                (target.name == ".git" &&
-                    target == base.parentFile?.parentFile)
+                (
+                    target.name == ".git" &&
+                        target == base.parentFile?.parentFile
+                )
         return if (acceptable) target else gitDir
     }
 
@@ -824,16 +826,25 @@ object Git {
                     target == base ||
                         target.path.startsWith(base.path + File.separator) ||
                         // 嵌套在主仓库里的 worktree/子模块
-                        ((target.name == ".git" || target.parentFile?.name == ".git" ||
-                            target.parentFile?.parentFile?.name == ".git") &&
-                            target.parentFile?.parentFile?.parentFile == base.parentFile) ||
+                        (
+                            (
+                                target.name == ".git" || target.parentFile?.name == ".git" ||
+                                    target.parentFile?.parentFile?.name == ".git"
+                            ) &&
+                                target.parentFile?.parentFile?.parentFile == base.parentFile
+                        ) ||
                         // linked worktree：gitdir 形如 <main>/.git/worktrees/<name>。
                         // 原来比较的是 worktrees 目录的父级与 base 的父级，永远对不上，
                         // 主仓库与工作区为兄弟目录时修复路径不可达（OCR medium）。
                         // 这里改为比较主仓库目录与工作区目录（二者同父）。
-                        (target.parentFile?.name == "worktrees" &&
-                            target.parentFile?.parentFile?.name == ".git" &&
-                            target.parentFile?.parentFile?.parentFile?.parentFile == base.parentFile)
+                        (
+                            target.parentFile?.name == "worktrees" &&
+                                target.parentFile?.parentFile?.name == ".git" &&
+                                target.parentFile
+                                    ?.parentFile
+                                    ?.parentFile
+                                    ?.parentFile == base.parentFile
+                        )
                 if (!inside) return null
                 return target
             }

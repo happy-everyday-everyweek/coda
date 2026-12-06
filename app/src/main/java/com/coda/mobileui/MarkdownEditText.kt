@@ -218,6 +218,7 @@ internal object MarkdownSpans {
     // 3) 强调区间与行内代码相交时整段跳过（旧实现只跳过「完全位于代码内」的，
     //    `*a `code` b*` 会把代码一起吞进斜体）。
     private val TRIPLE = Regex("(?<!\\\\)\\*\\*\\*([^*\\n]+)\\*\\*\\*")
+
     // OCR medium：强调标记两侧若紧贴单词字符，按 CommonMark 应保持字面量——
     // 否则 snake_case_name / foo__bar__baz 这类技术词会被斜体/粗体吞掉中段。
     // 星号路径不加尾部 (?!\*) 守卫：那会让「粗体紧邻斜体」（**粗体***斜体*，

@@ -50,7 +50,13 @@ internal object DiffBudget {
         // 整个 cap 结果物化成一串 String，1.5M 字符的短行文本就是几十万个对象，
         // 而这里本来就是为了限制主线程上的这部分开销。
         if (cap.newlines + 1 <= MAX_DIFF_LINES) return TrimmedText(cap.text, true)
-        return TrimmedText(cap.text.lineSequence().take(MAX_DIFF_LINES).joinToString("\n"), true)
+        return TrimmedText(
+            cap.text
+                .lineSequence()
+                .take(MAX_DIFF_LINES)
+                .joinToString("\n"),
+            true,
+        )
     }
 
     /** capUtf8 的结果：截断后的文本、其中 `\n` 个数，以及是否完整容纳了整个输入。 */

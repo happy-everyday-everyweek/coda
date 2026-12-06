@@ -62,7 +62,13 @@ class CodaBotAvatar @JvmOverloads constructor(
     /** 上一次解码实际采用的目标尺寸；onSizeChanged 里与当前目标比较。 */
     private var decodedTarget = 0
 
-    /** 解码请求令牌：发出新请求即自增，旧请求的结果回来时直接丢弃。 */
+    /**
+     * 解码请求令牌：发出新请求即自增，旧请求的结果回来时直接丢弃。
+     *
+     * 主线程写、解码线程读（任务开头的跳过检查），必须 @Volatile 才能保证读到新值，
+     * 否则过期任务仍会白跑两次磁盘读加整图解码（OCR #954）。
+     */
+    @Volatile
     private var decodeToken = 0
 
     private companion object {
@@ -175,12 +181,16 @@ class CodaBotAvatar @JvmOverloads constructor(
                             // 流打不开或数据损坏：不静默吞掉，留一条诊断痕迹。
                             AppLog.w(TAG, "头像解码返回空 uri=$uri")
                             setImageDrawable(null)
+                            // 这次目标尺寸并没有真正解出图：清掉记录，下一次同尺寸的
+                            // onSizeChanged 才有机会重试（OCR #955）。
+                            decodedTarget = 0
                         }
                     }.onFailure {
                         // 权限被收回、文件被删、图损坏……都记一条，否则头像
                         // 消失时无从排查。
                         AppLog.w(TAG, "头像加载失败 uri=$uri: ${it.message}")
                         setImageDrawable(null)
+                        decodedTarget = 0
                     }
             }
         }

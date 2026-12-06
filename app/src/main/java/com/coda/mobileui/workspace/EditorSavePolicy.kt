@@ -175,7 +175,11 @@ internal object EditorSavePolicy {
      * 把链接本身换掉（OCR medium）。
      */
     private fun resolveRealTarget(target: File): File? =
-        if (runCatching { java.nio.file.Files.isSymbolicLink(target.toPath()) }.getOrDefault(false)) {
+        if (runCatching {
+                java.nio.file.Files
+                    .isSymbolicLink(target.toPath())
+            }.getOrDefault(false)
+        ) {
             runCatching { target.canonicalFile }.getOrNull()
         } else {
             target

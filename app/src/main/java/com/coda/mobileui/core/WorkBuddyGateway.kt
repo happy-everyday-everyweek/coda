@@ -258,7 +258,16 @@ object WorkBuddyGateway {
                 guestPath(ctx, tmp),
             )
         return try {
-            val proc = env.builder(argv, mapOf("HOME" to "/root")).start()
+            // 输出必须排空（OCR #942）：bootstrap 若打印超过管道缓冲（~64KB），
+            // 写满后会阻塞在 write 上永远生成不完配置，表现为每次都在 8s 后超时。
+            // 配置是从文件读的，输出重定向到同一临时目录下的日志即可（Android 的
+            // ProcessBuilder.Redirect 没有 DISCARD，不能照搬 Java 9 的写法）。
+            val proc =
+                env
+                    .builder(argv, mapOf("HOME" to "/root"))
+                    .redirectErrorStream(true)
+                    .redirectOutput(File(tmp.parentFile, "bootstrap.out"))
+                    .start()
             // 它生成配置后会立刻尝试监听；给它一点时间拿到文件即可。
             val deadline = System.currentTimeMillis() + 8_000
             while (System.currentTimeMillis() < deadline) {
@@ -637,7 +646,12 @@ object WorkBuddyGateway {
                 "（网关没有任何输出）"
             } else {
                 // 再脱敏一次作为兜底：日志文件可能来自旧版本（未脱敏落盘）。
-                "：\n" + text.takeLast(lines).map(::redactSecrets).joinToString("\n").take(2500)
+                "：\n" +
+                    text
+                        .takeLast(lines)
+                        .map(::redactSecrets)
+                        .joinToString("\n")
+                        .take(2500)
             }
         }.getOrDefault("")
 }

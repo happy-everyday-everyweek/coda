@@ -67,8 +67,14 @@ internal object ChatSourceParsers {
                         val part = parts?.opt(i)
                         when {
                             // 缺失位置或 JSON null 不是附件，不计降级。
-                            part == null || part == JSONObject.NULL -> null
-                            part is String -> part.takeIf { it.isNotBlank() }
+                            part == null || part == JSONObject.NULL -> {
+                                null
+                            }
+
+                            part is String -> {
+                                part.takeIf { it.isNotBlank() }
+                            }
+
                             else -> {
                                 // 非文本 part（图片/asset 指针）转不成文本，显式计数；
                                 // 不能靠 optString 把它拉平成一段无意义的 JSON 塞进正文。

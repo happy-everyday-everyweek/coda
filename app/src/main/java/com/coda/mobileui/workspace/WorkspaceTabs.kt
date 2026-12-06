@@ -79,9 +79,10 @@ object WorkspaceTabs {
                 AppLog.w("WorkspaceTabs", "标签状态版本 ${saved.optInt("version")} 高于本构建 $VERSION，已留证并跳过")
                 // 留证文件必须唯一（OCR low #828）：固定名会被下一次坏文件覆盖，
                 // 反而丢掉「当时那份」的现场。
-                val renamed = runCatching {
-                    file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis()))
-                }.getOrDefault(false)
+                val renamed =
+                    runCatching {
+                        file.renameTo(File(file.parentFile, file.name + ".bad." + System.currentTimeMillis()))
+                    }.getOrDefault(false)
                 if (!renamed) AppLog.w("WorkspaceTabs", "新版本状态文件留证失败，后续 save 可能覆盖新格式数据")
                 return mutableListOf<WorkspaceTab>() to null
             }

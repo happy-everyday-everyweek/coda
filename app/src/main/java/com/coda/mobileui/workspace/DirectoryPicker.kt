@@ -196,10 +196,11 @@ object DirectoryPicker {
             // 选择器自己的行单独放一层容器、只清这层；宿主重建整列时容器随之重建。
             val list =
                 col.findViewWithTag<LinearLayout>(ROWS_TAG)
-                    ?: LinearLayout(activity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        tag = ROWS_TAG
-                    }.also { col.addView(it) }
+                    ?: LinearLayout(activity)
+                        .apply {
+                            orientation = LinearLayout.VERTICAL
+                            tag = ROWS_TAG
+                        }.also { col.addView(it) }
             list.removeAllViews()
             val current = dirOf(sheet) ?: currentDirOf(startAt)
             list.addView(pathLabel(activity, current))

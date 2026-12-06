@@ -24,7 +24,9 @@ internal object AssetLocks {
         try {
             target.canonicalPath
         } catch (e: java.io.IOException) {
-            // 归一化后再退化为绝对路径，避免同一文件的两种写法落到不同的锁上
+            // 归一化后再退化为绝对路径，避免同一文件的两种写法落到不同的锁上。
+            // 留一条日志：路径归一化失败本身说明目标不存在或权限异常，排查锁失效时需要。
+            AppLog.w("AssetLocks", "canonicalPath 失败，退回绝对路径：${target.path}（${e.message}）")
             target.absoluteFile.normalize().path
         }
 

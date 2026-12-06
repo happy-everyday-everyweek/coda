@@ -115,7 +115,8 @@ abstract class WorkspacePage(
         val value = TypedValue()
         if (host.theme.resolveAttribute(systemAttr, value, true)) {
             if (value.resourceId != 0) {
-                return androidx.core.content.ContextCompat.getColor(host, value.resourceId)
+                return androidx.core.content.ContextCompat
+                    .getColor(host, value.resourceId)
             }
             if (value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT) {
                 return value.data

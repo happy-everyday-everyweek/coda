@@ -164,10 +164,11 @@ private fun releasePress(v: View) {
     // 容器宿主的 alpha 仍不动——它可能被切页淡入等外部动画占用（#541），
     // 内容层走 fadeContent。
     val leafAlpha = if (v is ViewGroup) null else restoredAlphaOf(v)
-    val settle = v
-        .animate()
-        .scaleX(1f)
-        .scaleY(1f)
+    val settle =
+        v
+            .animate()
+            .scaleX(1f)
+            .scaleY(1f)
     if (leafAlpha != null) settle.alpha(leafAlpha)
     settle
         .setDuration(Motion.SETTLE_MS)
@@ -396,6 +397,11 @@ internal fun View.exitTo(
                 }
 
                 override fun onAnimationCancel(animation: Animator) {
+                    // 取消不是终态：视图会停在中间透明度/位移，而 after() 可能只做清理，
+                    // 结果就是半透明的残影留在界面上。像 enterFrom 一样先落到终态
+                    // （完全淡出 + 位移到位）再收尾（OCR #952）。
+                    view.alpha = 0f
+                    view.translationY = offsetYPx
                     clearAnimatorListener()
                     fire()
                 }

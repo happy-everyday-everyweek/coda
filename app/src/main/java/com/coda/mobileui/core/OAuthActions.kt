@@ -291,8 +291,7 @@ object OAuthActions {
      * 两个字段都可能是布尔或字符串，[JSONObject.optBoolean] 两者都能解析；
      * 字段缺失或为显式 null 时取默认 true，不会被误判成失败。
      */
-    private fun explicitlyFailed(json: JSONObject): Boolean =
-        !json.optBoolean("success", true) || !json.optBoolean("ok", true)
+    private fun explicitlyFailed(json: JSONObject): Boolean = !json.optBoolean("success", true) || !json.optBoolean("ok", true)
 
     /**
      * 把插件返回的英文说明压成中文；认不出的原样带出，至少不丢信息。
@@ -313,16 +312,28 @@ object OAuthActions {
                 text.contains("invalid credential") ||
                 text.contains("invalid_grant") ||
                 text.contains("token not found") ||
-                text.contains("credential not found") -> "凭据已失效，需要重新授权"
+                text.contains("credential not found") -> {
+                "凭据已失效，需要重新授权"
+            }
+
             // 账号不存在与「插件没实现」是两类问题，同样要在泛化分支之前。
-            text.contains("no matching account") || text.contains("account not found") ->
+            text.contains("no matching account") || text.contains("account not found") -> {
                 "没有找到该账号，可能已失效"
+            }
+
             // 剩下的 not found 才按路由/端点不存在解释。
-            text.contains("not found") -> "该动作在当前插件版本里不可用"
+            text.contains("not found") -> {
+                "该动作在当前插件版本里不可用"
+            }
+
             // 参数类错误单独说明，不要混进「重新授权」那条。
-            text.contains("invalid parameter") || text.contains("invalid request") ->
+            text.contains("invalid parameter") || text.contains("invalid request") -> {
                 "请求参数不被接受：$raw"
-            else -> raw
+            }
+
+            else -> {
+                raw
+            }
         }
     }
 }

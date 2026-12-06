@@ -23,7 +23,7 @@ class PromptLoadGateTest {
     @Test
     fun `读到内容且用户没动过时可以保存并回填`() {
         val g = PromptLoadGate()
-        val d = g.onLoaded(PromptRead(text = "disk body", error = null), typed = "")
+        val d = g.onLoaded(PromptRead(text = "disk body", error = null), typedProvider = { "" })
         assertEquals("disk body", d.applyText)
         assertEquals("disk body", g.initial)
         assertTrue(g.canSave)
@@ -32,16 +32,27 @@ class PromptLoadGateTest {
     @Test
     fun `加载期间用户打了字就不回填也不开保存闸门`() {
         val g = PromptLoadGate()
-        val d = g.onLoaded(PromptRead(text = "disk body", error = null), typed = "我打的字")
+        val d = g.onLoaded(PromptRead(text = "disk body", error = null), typedProvider = { "我打的字" })
         assertNull("不能把磁盘内容盖到用户输入上", d.applyText)
         assertFalse("闸门必须继续关着，否则保存会覆盖整份提示词", g.canSave)
         assertTrue("要提示用户重新加载", d.needsReload)
     }
 
     @Test
+    fun `onLoaded 在判定时采样输入而不是使用调用方快照`() {
+        val g = PromptLoadGate()
+        var calls = 0
+        // 采样必须发生在 onLoaded 内部：调用方若提前取值，快照与判定之间新敲的字会漏掉。
+        val d = g.onLoaded(PromptRead(text = "disk", error = null)) { calls++; "晚到的输入" }
+        assertEquals(1, calls)
+        assertNull(d.applyText)
+        assertFalse(g.canSave)
+    }
+
+    @Test
     fun `加载期间的输入不算已修改`() {
         val g = PromptLoadGate()
-        g.onLoaded(PromptRead(text = "disk body", error = null), typed = "我打的字")
+        g.onLoaded(PromptRead(text = "disk body", error = null), typedProvider = { "我打的字" })
         // 基线仍然记下磁盘内容：否则「放弃修改」会拿空串比对。
         assertEquals("disk body", g.initial)
     }
@@ -49,7 +60,7 @@ class PromptLoadGateTest {
     @Test
     fun `读失败不开保存闸门`() {
         val g = PromptLoadGate()
-        val d = g.onLoaded(PromptRead(text = null, error = "权限不足"), typed = "")
+        val d = g.onLoaded(PromptRead(text = null, error = "权限不足"), typedProvider = { "" })
         assertFalse(g.canSave)
         assertNull(d.applyText)
         assertEquals("权限不足", d.error)
@@ -58,7 +69,7 @@ class PromptLoadGateTest {
     @Test
     fun `读失败时用户已经打了字也不开闸门`() {
         val g = PromptLoadGate()
-        val d = g.onLoaded(PromptRead(text = null, error = "IO 错误"), typed = "abc")
+        val d = g.onLoaded(PromptRead(text = null, error = "IO 错误"), typedProvider = { "abc" })
         assertFalse(g.canSave)
         assertTrue(d.needsReload)
     }
@@ -67,7 +78,7 @@ class PromptLoadGateTest {
     fun `文件不存在是合法的空内容可以保存`() {
         val g = PromptLoadGate()
         // 不存在与读失败必须分开：前者是正常的「还没设置」。
-        val d = g.onLoaded(PromptRead(text = "", error = null), typed = "")
+        val d = g.onLoaded(PromptRead(text = "", error = null), typedProvider = { "" })
         assertTrue(g.canSave)
         assertEquals("", d.applyText)
         assertFalse(d.needsReload)
@@ -76,9 +87,9 @@ class PromptLoadGateTest {
     @Test
     fun `重试成功后闸门打开`() {
         val g = PromptLoadGate()
-        g.onLoaded(PromptRead(text = null, error = "IO 错误"), typed = "")
+        g.onLoaded(PromptRead(text = null, error = "IO 错误"), typedProvider = { "" })
         assertFalse(g.canSave)
-        val d = g.onLoaded(PromptRead(text = "ok", error = null), typed = "")
+        val d = g.onLoaded(PromptRead(text = "ok", error = null), typedProvider = { "" })
         assertTrue(g.canSave)
         assertEquals("ok", d.applyText)
     }
@@ -86,7 +97,7 @@ class PromptLoadGateTest {
     @Test
     fun `保存成功后基线更新为新内容`() {
         val g = PromptLoadGate()
-        g.onLoaded(PromptRead(text = "old", error = null), typed = "")
+        g.onLoaded(PromptRead(text = "old", error = null), typedProvider = { "" })
         g.onSaved("new")
         assertEquals("new", g.initial)
         assertTrue(g.canSave)
@@ -95,7 +106,7 @@ class PromptLoadGateTest {
     @Test
     fun `恢复默认后闸门仍然开着且基线为空`() {
         val g = PromptLoadGate()
-        g.onLoaded(PromptRead(text = "custom", error = null), typed = "")
+        g.onLoaded(PromptRead(text = "custom", error = null), typedProvider = { "" })
         g.onSaved("")
         assertEquals("", g.initial)
         assertTrue(g.canSave)

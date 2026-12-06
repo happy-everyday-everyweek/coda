@@ -23,16 +23,26 @@ internal class LogSink(
     private var running = true
 
     /** 写失败与到达上限各只提示一次，避免每批都刷。 */
-    private val writeFailed = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val capped = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val writeFailed =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
+    private val capped =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
-    private val droppedCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val droppedCount =
+        java.util.concurrent.atomic
+            .AtomicLong(0)
 
     /** start() 只允许成功一次；close() 先于 start() 时改走同步排空。 */
-    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val started =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
     /** close() 只执行一次，重复调用直接返回。 */
-    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val closed =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
     // 构造期不发布 this（OCR #819）：属性初始化里 start() 会让写线程
     // 在对象构造完成前跑起来。由调用方显式 start。

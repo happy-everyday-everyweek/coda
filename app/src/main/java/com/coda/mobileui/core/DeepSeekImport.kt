@@ -77,12 +77,6 @@ internal object DeepSeekImport {
     )
 
     /**
-     * 按 current_message_id 回溯当前分支，返回从根到该消息的有序链。
-     *
-     * 缺失时取 message_id 最大的那条作结尾（导出约定：id 递增）。
-     * 用 seen 集合防环：真实导出里出现过父子互指，不设上限会死循环。
-     */
-    /**
      * 取消息 id 的字符串形式（OCR #732）。
      *
      * 导出包里的 message_id/parent_id 既可能是整数也可能是字符串；统一按字符串
@@ -109,6 +103,12 @@ internal object DeepSeekImport {
             else -> null
         }
 
+    /**
+     * 按 current_message_id 回溯当前分支，返回从根到该消息的有序链。
+     *
+     * 缺失时取 message_id 最大的那条作结尾（导出约定：id 递增）。
+     * 用 seen 集合防环：真实导出里出现过父子互指，不设上限会死循环。
+     */
     fun branchChain(
         messages: List<JSONObject>,
         currentMessageId: Int?,
@@ -272,7 +272,9 @@ internal object DeepSeekImport {
             val role =
                 when (m.optString("role").uppercase()) {
                     "USER" -> "user"
+
                     "ASSISTANT" -> "assistant"
+
                     // SYSTEM/TOOL 等角色内核 schema 不接受，不能默认改写成 assistant。
                     else -> return@forEach
                 }
