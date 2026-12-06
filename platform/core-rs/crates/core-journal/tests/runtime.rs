@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use core_journal::runtime::{self, StartError};
+use core_journal::{Journal, NewEvent};
 use serde_json::json;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -85,4 +86,90 @@ fn core_exposes_instance_identity() {
         .expect("inspect")
         .expect("lock");
     assert_eq!(json!(core.instance_id()), owner["instanceId"]);
+}
+
+#[test]
+fn startup_runs_recovery_so_unfinished_work_is_not_left_running() {
+    use core_journal::receipts::AcceptCommand;
+    let dir = temp_dir("startup-recovery");
+    {
+        // 模拟上一轮进程：留下一个 dispatched 的命令和一个 running 的回合。
+        let mut journal = Journal::open(&dir).expect("open");
+        journal
+            .append(NewEvent::new(
+                "evt_session",
+                "session",
+                Some("s_1"),
+                "2026-12-06T00:00:00.000Z",
+                json!({ "session": { "id": "s_1", "state": "running" } }),
+            ))
+            .expect("append session");
+        journal
+            .append(NewEvent::new(
+                "evt_turn",
+                "turn",
+                Some("s_1"),
+                "2026-12-06T00:00:01.000Z",
+                json!({ "turn": { "id": "t_1", "sessionId": "s_1", "state": "running" } }),
+            ))
+            .expect("append turn");
+        journal
+            .accept_command(AcceptCommand {
+                id: Some("cmd_1".to_string()),
+                kind: "turn.send".to_string(),
+                source: "ui".to_string(),
+                target: json!({ "sessionId": "s_1" }),
+                payload: json!({}),
+                created_at: "2026-12-06T00:00:00.000Z".to_string(),
+                expires_at: "2029-01-01T00:00:00.000Z".to_string(),
+                supersedes: None,
+            })
+            .expect("accept");
+        journal
+            .dispatch_command("cmd_1", "2026-12-06T00:00:02.000Z")
+            .expect("dispatch");
+    }
+
+    // 启动时带上恢复：否则客户端会看到永远卡在 running 的回合。
+    let core = core_journal::runtime::start_with(
+        &dir,
+        core_journal::runtime::StartOptions::new(Some(30_000)),
+        "2030-01-01T00:00:00.000Z",
+    )
+    .expect("start with recovery");
+
+    let report = core
+        .recovery_report()
+        .expect("startup must produce a recovery report");
+    assert_eq!(report.commands.unknown, vec!["cmd_1".to_string()]);
+    assert_eq!(report.turns.len(), 1);
+    assert!(report.replay.ok, "恢复后投影应一致");
+
+    // 恢复后的状态必须真的写进库里，而不是只写在报告里。
+    assert_eq!(
+        core.journal()
+            .receipt_row("cmd_1")
+            .expect("read")
+            .expect("exists")
+            .state,
+        "unknown"
+    );
+    assert_eq!(
+        core.journal().list_turns("s_1").expect("turns")[0]["state"],
+        json!("unknown")
+    );
+}
+
+#[test]
+fn start_can_skip_recovery_and_reports_why() {
+    let dir = temp_dir("skip-recovery");
+    let mut core = core_journal::runtime::start_with(
+        &dir,
+        core_journal::runtime::StartOptions::new(Some(30_000)).without_recovery(),
+        "2030-01-01T00:00:00.000Z",
+    )
+    .expect("start without recovery");
+    // 显式跳过时报告为 None，而不是编一个「恢复成功」的假报告。
+    assert!(core.recovery_report().is_none());
+    assert!(core.replay().expect("replay").ok);
 }

@@ -13,7 +13,41 @@
 use std::path::Path;
 
 use crate::lock::{self, LockConflict, LockGuard};
-use crate::{Journal, JournalError};
+use crate::recovery::{self, RecoveryReport};
+use crate::{Journal, JournalError, ReplayVerification};
+
+/// 启动选项。默认与 Node `createCore` 一致：做恢复。
+#[derive(Clone, Copy, Debug)]
+pub struct StartOptions {
+    /// 陈旧锁的 mtime 容忍度；None 表示只靠进程存活判定。
+    pub stale_ms: Option<u64>,
+    /// 启动时是否跑崩溃恢复。默认 true——不恢复就带着「未确认」的状态对外服务，
+    /// 客户端会看到永远卡在 running 的回合。
+    pub recover: bool,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        StartOptions {
+            stale_ms: Some(lock::DEFAULT_STALE_MS),
+            recover: true,
+        }
+    }
+}
+
+impl StartOptions {
+    pub fn new(stale_ms: Option<u64>) -> Self {
+        StartOptions {
+            stale_ms,
+            recover: true,
+        }
+    }
+
+    pub fn without_recovery(mut self) -> Self {
+        self.recover = false;
+        self
+    }
+}
 
 /// 已启动的核心：持有锁与已打开的日志。
 ///
@@ -22,6 +56,7 @@ use crate::{Journal, JournalError};
 pub struct Core {
     journal: Journal,
     lock: LockGuard,
+    recovery: Option<RecoveryReport>,
 }
 
 impl std::fmt::Debug for Core {
@@ -55,6 +90,18 @@ impl Core {
     pub fn stale_reason(&self) -> Option<&'static str> {
         self.lock.stale_reason()
     }
+
+    /// 启动时产生的恢复报告；`without_recovery` 时为 None。
+    pub fn recovery_report(&self) -> Option<&RecoveryReport> {
+        self.recovery.as_ref()
+    }
+
+    /// 启动后投影与事件日志是否一致。不一致说明数据被外部改过，
+    /// 调用方应当告警而不是继续当作正常。
+    pub fn replay(&mut self) -> Result<ReplayVerification, JournalError> {
+        // verify_replay 需要 &mut：它内部要开事务做只读重放（不删数据、不修数据）。
+        self.journal.verify_replay()
+    }
 }
 
 /// 启动失败的原因。
@@ -64,6 +111,8 @@ pub enum StartError {
     Locked(LockConflict),
     /// 拿到锁之后，打开日志失败（锁已被自动释放，不会留下陈旧锁）。
     Journal(JournalError),
+    /// 恢复失败。此时已释放锁，不留下半恢复状态被当成正常服务。
+    Recovery(JournalError),
     Io(String),
 }
 
@@ -72,6 +121,7 @@ impl std::fmt::Display for StartError {
         match self {
             StartError::Locked(conflict) => write!(f, "{conflict}"),
             StartError::Journal(error) => write!(f, "cannot open journal: {error}"),
+            StartError::Recovery(error) => write!(f, "recovery failed: {error}"),
             StartError::Io(message) => write!(f, "cannot start core: {message}"),
         }
     }
@@ -79,11 +129,20 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// 启动核心：**先拿锁，再开库**。
+/// 启动核心：**先拿锁，再开库，再恢复**。
 ///
 /// `stale_ms` 为 None 表示不做 mtime 陈旧判定（与 Node 传非有限值等价）。
 pub fn start(data_dir: &Path, stale_ms: Option<u64>) -> Result<Core, StartError> {
-    let lock = match lock::acquire(data_dir, stale_ms, None)
+    start_with(
+        data_dir,
+        StartOptions::new(stale_ms),
+        &crate::time::now_iso(),
+    )
+}
+
+/// 带选项启动；`now` 由调用方注入，便于测试固定时间轴。
+pub fn start_with(data_dir: &Path, options: StartOptions, now: &str) -> Result<Core, StartError> {
+    let lock = match lock::acquire(data_dir, options.stale_ms, None)
         .map_err(|error| StartError::Io(error.to_string()))?
     {
         Ok(lock) => lock,
@@ -91,8 +150,25 @@ pub fn start(data_dir: &Path, stale_ms: Option<u64>) -> Result<Core, StartError>
     };
     // 从这里开始任何失败都靠 LockGuard 的 Drop 释放锁，
     // 不会把一个没人持有的 core.lock 留给下次启动。
-    match Journal::open(data_dir) {
-        Ok(journal) => Ok(Core { journal, lock }),
-        Err(error) => Err(StartError::Journal(error)),
-    }
+    let mut journal = match Journal::open(data_dir) {
+        Ok(journal) => journal,
+        Err(error) => return Err(StartError::Journal(error)),
+    };
+
+    // 拿到锁之后、对外服务之前先恢复：带着「未确认」状态开张，
+    // 客户端会看到永远卡在 running 的回合。
+    let recovery = if options.recover {
+        match recovery::recover(&mut journal, now, 5000) {
+            Ok(report) => Some(report),
+            Err(error) => return Err(StartError::Recovery(error)),
+        }
+    } else {
+        None
+    };
+
+    Ok(Core {
+        journal,
+        lock,
+        recovery,
+    })
 }
