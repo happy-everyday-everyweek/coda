@@ -51,6 +51,12 @@ internal object AssetLocks {
             lock.lock()
         } else {
             while (true) {
+                // 先查取消再等锁（OCR #981）：锁空闲时 tryLock 会立刻成功，若把取消检查
+                // 放在失败之后，进入方法前就已取消的 worker 仍会拿到锁并完整执行 block，
+                // 与「取消后不再干活」的语义相反。
+                if (cancel.isCancelled) {
+                    throw java.util.concurrent.CancellationException("等待资产锁时已取消：${target.name}")
+                }
                 val acquired =
                     try {
                         lock.tryLock(200, java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -60,9 +66,6 @@ internal object AssetLocks {
                         throw java.util.concurrent.CancellationException("等待资产锁时被中断：${target.name}")
                     }
                 if (acquired) break
-                if (cancel.isCancelled) {
-                    throw java.util.concurrent.CancellationException("等待资产锁时已取消：${target.name}")
-                }
             }
         }
         try {
