@@ -261,8 +261,8 @@ private object SystemBarDimens {
  * 重复调用天然幂等：基线不含已加的避让，直接叠加目标值即可。
  *
  * 注意基线只在首次见到该 View 时快照、之后不刷新：登记之后代码再改这个
- * View 的 padding，会被下一次避让计算回退成基线值——这类调用方需要自行
- * 在改完 padding 后重新登记（重新调用本 helper 不会刷新基线）。
+ * View 的 padding，会被下一次避让计算回退成基线值——这类调用方需要在改完
+ * padding 后调用 [resnapshotSafeInsetBaseline]（重复调用本 helper 不会刷新基线）。
  */
 fun View.padForTopSafeInset() {
     val extra = context.topSafeInsetPx()
@@ -301,8 +301,9 @@ internal object EdgeToEdge {
  * 直接 setPadding(bars.top) 会把 XML 的 paddingTop=12dp 静默丢掉，
  * 后续代码加的 padding 也会被下一次分发清掉。
  *
- * 已知约束：快照之后任何对 padding 的修改都会在下次分发被回退成基线值
- * （本文件没有提供刷新基线的 API）；这类 View 需要与避让机制互斥使用。
+ * 已知约束：快照之后任何对 padding 的修改都会在下次分发被回退成基线值。
+ * 需要改 padding 的调用方（适配器复用、展开/收起动画）在改完后调用
+ * [resnapshotSafeInsetBaseline]，或先用 [clearSafeInsetBaseline] 清掉再改。
  */
 private data class BasePad(
     val top: Int,
@@ -315,6 +316,26 @@ private data class BasePad(
 private val basePads = WeakHashMap<View, BasePad>()
 private fun View.basePad(): BasePad =
     basePads.getOrPut(this) { BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd) }
+
+/**
+ * 重新快照这个 View 的「原始」内边距（OCR #907）。
+ *
+ * 基线默认只在首次登记时取一次，之后任何对 padding 的修改都会在下次 inset 分发时
+ * 被回退——适配器复用的列表项、展开/收起动画这类确实会改 padding 的调用方，
+ * 必须在改完之后调用本方法，让新的 padding 成为基线。
+ *
+ * 快照取的是**当前** padding，所以调用前要保证当前值不含避让量：先调用
+ * [clearSafeInsetBaseline] 再改 padding，或直接在本 View 的 padding 被重置为
+ * XML 值之后调用。
+ */
+fun View.resnapshotSafeInsetBaseline() {
+    basePads[this] = BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd)
+}
+
+/** 丢掉这个 View 的基线快照，下次避让计算会重新按当时的 padding 取基线。 */
+fun View.clearSafeInsetBaseline() {
+    basePads.remove(this)
+}
 
 /** 在基线 padding 上叠加安全区；用相对方向 API 保住 RTL 解析。 */
 private fun View.padRelative(base: BasePad, top: Int, bottom: Int) {

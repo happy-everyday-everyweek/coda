@@ -9,6 +9,11 @@ import android.view.animation.PathInterpolator
  * 原则是「安静、短、跟手」：反馈类 ≤160ms，结构类 240–340ms。
  * 抽屉、胶囊这类跟手后落位的运动用 glide（iOS 式长尾减速），
  * 不用线性插值——线性走完会显得生硬，尾部也没有缓慢收住的感觉。
+ *
+ * 曲线统一用平台自带的 [PathInterpolator]：它从 API 21 起可用，而本应用
+ * `minSdk = 26`（见 app/build.gradle.kts），不存在低版本设备在首次触摸时
+ * 触发 NoClassDefFoundError 的可能（OCR #886 的担心在本工程不成立），
+ * 因此不需要再引 androidx 的兼容实现。
  */
 object Motion {
     /** 淡入淡出、图标切换。 */
