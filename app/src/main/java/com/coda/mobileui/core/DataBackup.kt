@@ -34,12 +34,16 @@ object DataBackup {
      */
     private val SKIP_FILES_TOP = setOf("core", "tmp", "cache")
 
-    private const val ENTRY_MANIFEST = "manifest.json"
-    private const val ENTRY_PROVIDERS = "provider_config.json"
-    private const val ENTRY_PROVIDER_META = "coda-provider-meta.json"
-    private const val ENTRY_ASR_PROVIDERS = "coda-asr-providers.json"
-    private const val ENTRY_GLOBAL_PROMPT = "prompts/global-AGENTS.md"
-    private const val ENTRY_WORKSPACE_PROMPT = "prompts/workspace-AGENTS.md"
+    // 条目名统一由 BackupCategory 提供（OCR #918）：导出侧重抄一份字面量时，
+    // 任何一次改名都会让分类判定与打包静默错位，包里的条目不再属于任何分类。
+    private const val ENTRY_MANIFEST = BackupCategory.ENTRY_MANIFEST
+    private const val ENTRY_PROVIDERS = BackupCategory.ENTRY_PROVIDER_CONFIG
+    private const val ENTRY_PROVIDER_META = BackupCategory.ENTRY_PROVIDER_META
+    private const val ENTRY_ASR_PROVIDERS = BackupCategory.ENTRY_ASR_PROVIDERS
+    private const val ENTRY_GLOBAL_PROMPT = BackupCategory.ENTRY_GLOBAL_PROMPT
+    private const val ENTRY_WORKSPACE_PROMPT = BackupCategory.ENTRY_WORKSPACE_PROMPT
+    private const val ENTRY_SYMLINKS = BackupCategory.ENTRY_SYMLINKS
+    private const val ENTRY_FILE_MODES = BackupCategory.ENTRY_FILE_MODES
 
     /** 文本条目上限；导入时用流式限长读取，不信任 ZipEntry 自报的大小。 */
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -66,6 +70,9 @@ object DataBackup {
     ): Int {
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         var count = 0
+        // 导出端也累计未压缩字节数：导入端按解压后大小判上限，不在这里拦就会
+        // 写出一个能被创建、却永远导入失败的包。
+        var totalBytes = 0L
         // 实际写进包的路径集合：清单只能引用这里面的条目，否则部分包恢复时
         // 会出现悬空链接或对不存在的文件 chmod。
         val exportedPaths = mutableSetOf<String>()
@@ -75,10 +82,13 @@ object DataBackup {
                 text: String,
             ) {
                 if (!BackupCategory.shouldExport(name, selected)) return
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                checkExportLimit(name, bytes.size.toLong(), count, totalBytes)
                 zip.putNextEntry(ZipEntry(name))
-                zip.write(text.toByteArray(Charsets.UTF_8))
+                zip.write(bytes)
                 zip.closeEntry()
                 exportedPaths += name
+                totalBytes += bytes.size
                 count++
             }
 
@@ -89,10 +99,15 @@ object DataBackup {
                 file: File,
             ) {
                 if (!BackupCategory.shouldExport(name, selected)) return
+                val size = file.length()
+                // 导出端与导入端同口径：超过单文件上限的条目写进包里也会在导入时被拒。
+                if (size > MAX_FILE_BYTES) throw IllegalStateException("文件过大，无法备份：$name")
+                checkExportLimit(name, size, count, totalBytes)
                 zip.putNextEntry(ZipEntry(name))
                 file.inputStream().use { it.copyTo(zip) }
                 zip.closeEntry()
                 exportedPaths += name
+                totalBytes += size
                 if (file.canExecute()) execEntries += name
                 count++
             }
@@ -121,9 +136,13 @@ object DataBackup {
 
             // 设置：收集全部 SharedPreferences，而不只是内置的两份。
             val prefNames = LinkedHashSet(PREFS)
+            // 与 validatePackage 同一正则：第三方 prefs 文件名可能含空格、冒号、
+            // 非 ASCII 等字符，导出后必被导入端拒绝，等于产出无法恢复的备份。
             File(ctx.filesDir.parentFile, "shared_prefs")
                 .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
-                ?.forEach { prefNames += it.name.removeSuffix(".xml") }
+                ?.map { it.name.removeSuffix(".xml") }
+                ?.filter { PREFS_NAME.matches(it) }
+                ?.forEach { prefNames += it }
             prefNames.forEach { name ->
                 val obj = JSONObject()
                 ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all.forEach { (k, v) ->
@@ -159,14 +178,15 @@ object DataBackup {
             // 两份清单必须在所有文件条目之后写入：恢复时先落文件，再按清单补执行位与链接。
             // 只收录已导出路径：部分包里留下未导出路径会造成悬空链接与 chmod 失败。
             val keptExec = BackupCategory.filterManifest(execEntries, exportedPaths)
-            if (keptExec.isNotEmpty()) putText("file-modes.txt", keptExec.joinToString("\n"))
+            if (keptExec.isNotEmpty()) putText(ENTRY_FILE_MODES, keptExec.joinToString("\n"))
             val keptLinks =
                 symlinks.filter { (path, target) ->
                     if (!BackupCategory.shouldExport(path, selected)) return@filter false
                     // 目标也要过滤（OCR #823）：保留的链接指向未导出分类会重建
                     // 悬空链接。相对目标按链接自身包路径解析后必须仍在导出集合里；
-                    // 绝对系统目标（rootfs 内）按原样保留。
-                    if (target.startsWith("/")) return@filter true
+                    // 绝对系统目标（rootfs 内）按原样保留，但指向宿主私有目录/外部
+                    // 存储的绝对目标导入端必拒，这里也不导出。
+                    if (target.startsWith("/")) return@filter !isHostAbsoluteLink(ctx, target)
                     val parent = path.substringBeforeLast('/', "")
                     val joined = if (parent.isEmpty()) target else "$parent/$target"
                     val resolved = TarListing.normalizePath(joined)
@@ -176,7 +196,7 @@ object DataBackup {
                         (resolved in exportedPaths || exportedPaths.any { it.startsWith("$resolved/") })
                 }
             if (keptLinks.isNotEmpty()) {
-                putText("symlinks.txt", keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
+                putText(ENTRY_SYMLINKS, keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
             }
 
             val global = AgentPrompt.globalFile(ctx)
@@ -198,6 +218,17 @@ object DataBackup {
             putText(ENTRY_MANIFEST, manifest.toString(2))
         }
         return count
+    }
+
+    /** 导出端上限校验：与导入端同一组上限，避免写出「能导出、不能导入」的包。 */
+    private fun checkExportLimit(
+        name: String,
+        size: Long,
+        count: Int,
+        totalBytes: Long,
+    ) {
+        if (count + 1 > MAX_ENTRIES) throw IllegalStateException("备份条目过多")
+        if (totalBytes + size > MAX_TOTAL_BYTES) throw IllegalStateException("备份内容超过上限：$name")
     }
 
     /**
@@ -306,8 +337,14 @@ object DataBackup {
             e.message ?: "无法读取备份文件"
         }
 
-    /** 导入已暂存且预检通过的包。 */
-    fun importStaged(ctx: Context, staged: StagedPackage): Int = importPackage(ctx, staged.file)
+    /** 导入已暂存且预检通过的包。校验放在导入路径内部，不能只依赖调用方先 validateStaged。 */
+    fun importStaged(
+        ctx: Context,
+        staged: StagedPackage,
+    ): Int {
+        validatePackage(ctx, staged.file)
+        return importPackage(ctx, staged.file)
+    }
 
     /** 预检整个包；所有检查都在覆盖用户数据之前完成。 */
     private fun validatePackage(
@@ -357,7 +394,7 @@ object DataBackup {
             if (header.optString("app") != "coda" || header.optInt("schema", 0) !in 1..SCHEMA) {
                 throw IllegalStateException("不是受支持的 Coda 备份")
             }
-            val links = names.firstOrNull { it.name == "symlinks.txt" }
+            val links = names.firstOrNull { it.name == ENTRY_SYMLINKS }
             if (links != null) {
                 if (links.size > MAX_TEXT_BYTES) throw IllegalStateException("链接清单过大")
                 val text = String(zip.getInputStream(links).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
@@ -378,14 +415,32 @@ object DataBackup {
                         // 绝对目标只对 Linux rootfs 有意义（proot 按 guest 根重解析，
                         // OCR #823）：files/、databases/、no-backup/ 下的绝对链接会
                         // 指向恢复根之外，后续文件操作或内核可能跟随它。
-                        if (!parts[0].startsWith("files/linux/")) {
+                        if (!parts[0].startsWith(BackupCategory.ROOTFS_PREFIX)) {
                             throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
+                        }
+                        // 宿主侧跟随该链接会越出 rootfs（OCR #823）：宿主私有目录与
+                        // 外部存储的绝对路径在 guest 根里没有意义，直接拒绝。
+                        if (isHostAbsoluteLink(ctx, link)) {
+                            throw IllegalStateException("链接目标指向宿主路径")
                         }
                     } else {
                         val base = destination.first.canonicalFile
                         val resolved = File(File(base, destination.second).parentFile, link).canonicalFile
                         if (!inside(resolved, base)) throw IllegalStateException("链接目标越出恢复目录")
                     }
+                }
+            }
+            // 可执行位清单与链接清单同口径校验：路径必须落在 files/、databases/、
+            // no-backup/ 之内，否则 applyModes 会作用到恢复根之外（OCR #823）。
+            val modes = names.firstOrNull { it.name == ENTRY_FILE_MODES }
+            if (modes != null) {
+                if (modes.size > MAX_TEXT_BYTES) throw IllegalStateException("可执行位清单过大")
+                val text = String(zip.getInputStream(modes).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
+                text.lineSequence().filter { it.isNotBlank() }.forEach { entry ->
+                    val destination =
+                        destinationFor(ctx, entry)
+                            ?: throw IllegalStateException("可执行位清单包含非法路径")
+                    if (safeRelative(destination.second) == null) throw IllegalStateException("可执行位清单包含非法路径")
                 }
             }
         }
@@ -407,6 +462,34 @@ object DataBackup {
         target: File,
         base: File,
     ): Boolean = target == base || target.path.startsWith(base.path + File.separator)
+
+    /**
+     * 绝对链接目标是否落在宿主私有目录或外部存储下。
+     *
+     * 这类目标在 proot 里按 guest 根解析，但宿主侧就是一个真实的绝对路径：
+     * 应用内的文件浏览、打包、配置读取一旦跟随链接，就会读到应用私有数据
+     * 或写到恢复根之外（OCR #823）。guest 根里不存在这些宿主路径，直接拒绝。
+     */
+    private fun isHostAbsoluteLink(
+        ctx: Context,
+        target: String,
+    ): Boolean {
+        if (!target.startsWith("/")) return false
+        val roots = mutableListOf<String>()
+        ctx.filesDir.parentFile?.let {
+            roots += it.path
+            // /data/data/<pkg> 在设备上是 /data/user/0/<pkg> 的别名，两种写法都要拦。
+            roots += File("/data/data", it.name).path
+        }
+        roots += listOf("/sdcard", "/storage", "/mnt/sdcard", "/mnt/media_rw")
+        runCatching {
+            android.os.Environment
+                .getExternalStorageDirectory()
+                ?.path
+        }.getOrNull()
+            ?.let { roots += it }
+        return roots.any { target == it || target.startsWith("$it/") }
+    }
 
     private fun safeRelative(name: String): String? {
         if (name.isBlank() || name.startsWith("/") || name.contains('\u0000')) return null
@@ -442,6 +525,9 @@ object DataBackup {
         val present = mutableSetOf<BackupCategory>()
         // 供应商三件套的缓冲（OCR r12）：循环内只收集，循环后单锁原子应用。
         val providerPayloads = mutableMapOf<String, String>()
+        // 两份文件清单同样缓冲：包内顺序不可信，必须等所有文件条目落盘后再应用。
+        var modesText: String? = null
+        var linksText: String? = null
         ZipFile(packageFile).use { zip ->
             val entries = zip.entries().asSequence().toList()
             entries.forEach { e ->
@@ -511,11 +597,11 @@ object DataBackup {
                                 }
 
                                 name == "file-modes.txt" -> {
-                                    applyModes(ctx, String(bytes, Charsets.UTF_8)).also { count++ }
+                                    modesText = String(bytes, Charsets.UTF_8)
                                 }
 
                                 name == "symlinks.txt" -> {
-                                    restoreSymlinks(ctx, String(bytes, Charsets.UTF_8)).also { count++ }
+                                    linksText = String(bytes, Charsets.UTF_8)
                                 }
 
                                 name == ENTRY_GLOBAL_PROMPT -> {
@@ -531,6 +617,17 @@ object DataBackup {
                 }
                 if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份解压总量超过上限")
             }
+        }
+        // 清单在全部文件条目之后应用（OCR #823）：手工包可能把清单排在前面，
+        // 那样 chmod 会作用在尚不存在的路径上、链接也会随后续写入被覆盖。
+        // 先补执行位，再建链接，与导出时的写入顺序一致。
+        modesText?.let {
+            applyModes(ctx, it)
+            count++
+        }
+        linksText?.let {
+            restoreSymlinks(ctx, it)
+            count++
         }
         // OCR r12：三件套在同一把写锁里经临时文件+改名落盘（ProviderStore
         // 的原子写路径），锁内先写齐再作废缓存——在途 load 不可能看到混合态，
@@ -580,12 +677,19 @@ object DataBackup {
         ctx: Context,
         text: String,
     ) {
-        val base = ctx.filesDir.canonicalFile
-        text.lineSequence().filter { it.startsWith("files/") }.forEach { entry ->
-            val target = File(ctx.filesDir, entry.removePrefix("files/")).canonicalFile
-            if (target.path.startsWith(base.path + File.separator)) {
-                runCatching { Os.chmod(target.absolutePath, 493) } // 0755
-            }
+        text.lineSequence().filter { it.isNotBlank() }.forEach { entry ->
+            // 与 validatePackage 同口径：清单路径必须落在可识别的恢复根内；
+            // databases/、no-backup/ 下的执行位导出端也记录了，这里一并恢复。
+            val resolved =
+                destinationFor(ctx, entry)
+                    ?: throw IllegalStateException("可执行位清单包含非法路径：$entry")
+            val base = resolved.first.canonicalFile
+            val rel = resolved.second
+            if (safeRelative(rel) == null) throw IllegalStateException("可执行位清单包含非法路径：$entry")
+            val target = File(base, rel).canonicalFile
+            if (!inside(target, base)) throw IllegalStateException("可执行位清单包含非法路径：$entry")
+            // chmod 失败直接中止（OCR #823）：静默吞掉会让导入显示成功、工具却不可执行。
+            Os.chmod(target.absolutePath, 493) // 0755
         }
     }
 
@@ -615,6 +719,9 @@ object DataBackup {
             // 与 validatePackage 同口径（OCR #823）：绝对目标只允许 rootfs 子树。
             if (link.startsWith("/") && !entry.startsWith("files/linux/")) {
                 throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
+            }
+            if (link.startsWith("/") && isHostAbsoluteLink(ctx, link)) {
+                throw IllegalStateException("链接目标指向宿主路径")
             }
             raw.parentFile?.mkdirs()
             if (raw.exists() || isSymlink(raw)) {

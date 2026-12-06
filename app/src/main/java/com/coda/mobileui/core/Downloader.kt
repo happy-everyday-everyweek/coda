@@ -342,7 +342,11 @@ if (req.resume) {
         } catch (e: Exception) {
             // 只捕获预期内的失败：连接重置、TLS 失败、磁盘写满都要留痕迹，
             // Error 不再被降级成「下载失败」。
-            AppLog.w(TAG, "下载异常 ${req.url}：${e.javaClass.simpleName}: ${e.message}")
+            // disconnect 触发的 IOException 属于用户取消，不能降级成可换源的 IO（#807）。
+            val cancelled = cancel?.isCancelled == true
+            if (!cancelled) {
+                AppLog.w(TAG, "下载异常 ${req.url}：${e.javaClass.simpleName}: ${e.message}")
+            }
             // 同上（#808）：分块的稀疏文件不能用单连接记录描述。
             if (req.resume && !chunked) {
                 // 网络抖动不该让近百 MB 前功尽弃：保留字节与记录，下次续传。
@@ -361,9 +365,11 @@ if (req.resume) {
                         )
                     }
                 }
-            } else {
+            } else if (!chunked) {
+                // 分块的 part 是预分配的稀疏文件，删掉会让 schema-2 断点彻底失效。
                 runCatching { tmp.delete() }
             }
+            if (cancelled) return Result(DownloadOutcome.Kind.CANCELLED, detail = "已取消")
             return Result(DownloadOutcome.Kind.IO, detail = "${e.javaClass.simpleName}: ${e.message}")
         } finally {
             runCatching { conn?.disconnect() }
@@ -525,7 +531,11 @@ if (req.resume) {
             }
             return Result(DownloadOutcome.Kind.CANCELLED, detail = "已取消")
         } catch (e: Exception) {
-            AppLog.w(TAG, "单连接重下异常 ${req.url}：${e.javaClass.simpleName}: ${e.message}")
+            // disconnect 触发的 IOException 属于用户取消，不能降级成可换源的 IO。
+            val cancelled = cancel?.isCancelled == true
+            if (!cancelled) {
+                AppLog.w(TAG, "单连接重下异常 ${req.url}：${e.javaClass.simpleName}: ${e.message}")
+            }
             if (req.resume) {
                 runCatching {
                     if (tmp.isFile) {
@@ -546,6 +556,7 @@ if (req.resume) {
             } else {
                 runCatching { tmp.delete() }
             }
+            if (cancelled) return Result(DownloadOutcome.Kind.CANCELLED, detail = "已取消")
             return Result(DownloadOutcome.Kind.IO, detail = "${e.javaClass.simpleName}: ${e.message}")
         } finally {
             runCatching { conn?.disconnect() }
@@ -613,9 +624,12 @@ if (req.resume) {
                 val t = File(sidecar.parentFile, sidecar.name + ".tmp")
                 t.writeText(text)
                 if (!t.renameTo(sidecar)) {
-                    sidecar.delete()
-                    t.renameTo(sidecar)
+                    // 不要先删旧记录：删掉后 rename 再失败就彻底没有状态可续。
+                    t.copyTo(sidecar, overwrite = true)
+                    runCatching { t.delete() }
                 }
+            }.onFailure {
+                AppLog.w(TAG, "分块断点写入失败 ${sidecar.name}：${it.javaClass.simpleName}: ${it.message}")
             }
         }
 
@@ -771,6 +785,8 @@ if (req.resume) {
         var conn: HttpURLConnection? = null
         try {
             conn = open(req)
+            // OCR #819：登记在途连接，取消时 disconnect 让阻塞中的 read 立刻退出。
+            cancel?.attach(conn)
             val code = conn.responseCode
             val httpKind = DownloadOutcome.ofHttp(code)
             if (httpKind != DownloadOutcome.Kind.OK) {
@@ -786,6 +802,10 @@ if (req.resume) {
         } catch (e: CancellationException) {
             return TextResult(DownloadOutcome.Kind.CANCELLED, detail = "已取消")
         } catch (e: Exception) {
+            // disconnect 触发的 IOException 属于用户取消，不能降级成可换源的 IO。
+            if (cancel?.isCancelled == true) {
+                return TextResult(DownloadOutcome.Kind.CANCELLED, detail = "已取消")
+            }
             AppLog.w(TAG, "取文本失败 ${req.url}：${e.javaClass.simpleName}: ${e.message}")
             return TextResult(DownloadOutcome.Kind.IO, detail = "${e.javaClass.simpleName}: ${e.message}")
         } finally {

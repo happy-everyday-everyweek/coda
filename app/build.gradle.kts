@@ -26,10 +26,12 @@ android {
         // 每次构建都变号，增量构建会反复失效。代价是本地包不能覆盖安装 CI 包，
         // 需要覆盖时显式传号：
         //   -PcodaVersionCode=$(python3 tools/version-code.py --channel dev)
-        versionCode = (project.findProperty("codaVersionCode") as String?)?.toInt()
-            ?: System.getenv("CODA_VERSION_CODE")?.toIntOrNull()
+        versionCode = (
+            project.findProperty("codaVersionCode")?.toString()?.toIntOrNull()
+                ?: System.getenv("CODA_VERSION_CODE")?.toIntOrNull()
+        )?.also { require(it > 0) { "versionCode must be positive, got $it" } }
             ?: 28
-        versionName = (project.findProperty("codaVersionName") as String?) ?: "0.8.4-core"
+        versionName = project.findProperty("codaVersionName")?.toString() ?: "0.8.4-core"
         // Personal Agent 内核只提供 Python 3.12 的 64 位 Chaquopy 运行时。
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -143,6 +145,14 @@ chaquopy {
 val syncMaibotCore by tasks.registering(Exec::class) {
     workingDir = rootProject.projectDir
     commandLine("bash", "tools/sync-maibot-core.sh")
+    // 声明输入：否则只要 build/maibot-core 存在，任务就永远 UP-TO-DATE，
+    // 脚本或内核源码（含 requirements-lite.txt）改动都会被忽略，打包进去的是过期的 Python 载荷。
+    // 脚本支持用 MAIBOT_CORE_SOURCE 覆盖源树，这里按同一来源声明输入。
+    inputs.file(rootProject.file("tools/sync-maibot-core.sh"))
+    inputs.dir(
+        System.getenv("MAIBOT_CORE_SOURCE")?.let { rootProject.file(it) }
+            ?: rootProject.file("kernel/maibot-lite"),
+    )
     outputs.dir(layout.buildDirectory.dir("maibot-core"))
 }
 
@@ -152,11 +162,11 @@ tasks.named("preBuild").configure {
 
 // Chaquopy 的源码合并任务直接读 build/maibot-core；Gradle 9 要求显式声明这层依赖，
 // 否则会以「使用了别的任务的输出却没声明依赖」直接失败（CI 在 mergeDebugPythonSources 上报过）。
+// 按 Chaquopy 具体的任务名形态匹配（merge/extract/install + …PythonSources/Assets/Requirements），
+// 不再用裸的 "Python" 子串，避免把名字里恰含 Python 的无关任务也挂上依赖。
+val pythonCoreTask = Regex("^(merge|extract|install).*Python(Sources|Assets|Requirements)$")
 tasks.configureEach {
-    val usesCoreSources =
-        name.contains("Python") &&
-            (name.startsWith("merge") || name.startsWith("extract") || name.startsWith("install"))
-    if (usesCoreSources) dependsOn(syncMaibotCore)
+    if (pythonCoreTask.matches(name)) dependsOn(syncMaibotCore)
 }
 
 // 显式声明构建工具链，不再依赖构建机的 JAVA_HOME（#1）。
@@ -199,21 +209,44 @@ dependencies {
 
 // release 必须用正式密钥签名：仓库内 keystore/coda-debug.jks 的口令是公开的 "android"，
 // 任何人都能用它签出一个「可覆盖安装」的包，用它发 release 等于没有签名防线。
-// OCR #819：不能只拦 package/assemble——bundleRelease 等其它 release 产物任务
-// 会绕过检查，用公开口令的 debug 密钥签出 AAB。改为匹配一切 release 打包/
-// 捆绑任务（package*Release / assemble*Release / bundle*Release），debug 与测试不受影响。
+// OCR #819：不能只拦 package/assemble——bundleRelease 等其它 release 产物任务会绕过检查，
+// 用公开口令的 debug 密钥签出 AAB。这里匹配一切 release 打包/签署任务（package* / assemble* /
+// bundle* / sign* 且以 Release / ReleaseBundle / ReleaseApk 结尾），覆盖此前漏网的
+// signReleaseBundle、packageReleaseBundle；并在执行前校验全部签名环境变量与密钥库文件，
+// debug 与测试不受影响。
+val signingProjectDir = project.projectDir
 tasks
     .matching {
-        it.name.startsWith("package") && it.name.endsWith("Release") ||
-            it.name.startsWith("assemble") && it.name.endsWith("Release") ||
-            it.name.startsWith("bundle") && it.name.endsWith("Release")
+        val n = it.name
+        (n.startsWith("package") || n.startsWith("assemble") ||
+            n.startsWith("bundle") || n.startsWith("sign")) &&
+            (n.endsWith("Release") || n.endsWith("ReleaseBundle") || n.endsWith("ReleaseApk"))
     }.configureEach {
         doFirst {
-            if (System.getenv("CODA_KEYSTORE_PATH").isNullOrBlank()) {
+            val ksPath = System.getenv("CODA_KEYSTORE_PATH")
+            val missing =
+                listOf(
+                    "CODA_KEYSTORE_PATH" to ksPath,
+                    "CODA_KEYSTORE_PASSWORD" to System.getenv("CODA_KEYSTORE_PASSWORD"),
+                    "CODA_KEY_ALIAS" to System.getenv("CODA_KEY_ALIAS"),
+                    "CODA_KEY_PASSWORD" to System.getenv("CODA_KEY_PASSWORD"),
+                ).filter { it.second.isNullOrBlank() }.map { it.first }
+            if (missing.isNotEmpty()) {
                 throw GradleException(
-                    "release 构建需要正式签名：请设置 CODA_KEYSTORE_PATH / CODA_KEYSTORE_PASSWORD / " +
-                        "CODA_KEY_ALIAS / CODA_KEY_PASSWORD。仓库内 debug 密钥口令公开，不能用于 release；" +
+                    "release 构建需要正式签名：缺少环境变量 ${missing.joinToString(" / ")}。" +
+                        "仓库内 debug 密钥口令公开，不能用于 release；" +
                         "本机需要可安装的调试包请用 assembleDebug。",
+                )
+            }
+            val resolvedPath = ksPath!!
+            // 不能写 java.io.File：Gradle Kotlin DSL 里 `java` 会先命中 Project 的
+            // java 扩展访问器，`java.io` 变成未解析引用（CI 脚本编译错误）。
+            // kotlin-dsl 默认隐式 import java.io.*，直接用 File 即可。
+            val ks = File(resolvedPath)
+            val ksFile = if (ks.isAbsolute) ks else File(signingProjectDir, resolvedPath)
+            if (!ksFile.isFile) {
+                throw GradleException(
+                    "release 构建需要正式签名：CODA_KEYSTORE_PATH 指向的密钥库不存在：$resolvedPath",
                 )
             }
         }

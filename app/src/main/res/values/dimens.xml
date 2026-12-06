@@ -29,7 +29,13 @@
     -->
     <dimen name="chat_inset_start">16dp</dimen>
 
-    <!-- 设置分组卡片：圆角只出现在分组首行的上边与末行的下边，中间行为直角。 -->
+    <!--
+        设置分组卡片：圆角只出现在分组首行的上边与末行的下边，中间行为直角。
+
+        这是 corner_card 的语义别名（引用同一个档位，值自动跟随），
+        不是新增档位。设置页卡片一律用它取圆角，不要直接引 corner_card；
+        真正的档位值只在上面 corner_* 四档里调整。
+    -->
     <dimen name="settings_card_corner">@dimen/corner_card</dimen>
     <!-- 分组内相邻行之间的断开缝（与页面背景同色的细线）。 -->
     <dimen name="settings_card_gap">3dp</dimen>
@@ -37,9 +43,9 @@
         卡片左右外边距。
 
         行为要与「标题文字」对齐，所以这里只负责卡片自身的左右间距；
-        卡片内文字的左缘 = 这个值 + content_padding_h。
-        标题（detail_title / 卡片标题）的水平边距也取同一个和值，
-        见下面的 content_inset_total。
+        卡片内文字的左缘 = 这个值 + 卡片内距（settings_card_text_inset）。
+        标题（detail_title / 卡片标题）的水平边距取的是
+        settings_card_margin + content_padding_h，见下面的 content_inset_total。
     -->
     <dimen name="settings_card_margin">16dp</dimen>
 
@@ -50,6 +56,12 @@
         margin 决定卡片边缘落在页面哪里（是否与标题对齐），
         这个值决定文字离卡片边缘多远（卡片内部排版）。
         曾经把两者绑成同一个参数，结果传 0 时文字直接贴住卡片边缘。
+
+        这是设置卡片专用的内距，不要和 content_padding_h 混用：
+        content_padding_h 管的是「一层容器」的留白（CodaSheet 内容区等），
+        这里管的是「卡片内部」的留白，两者职责不同、值也不同（16 vs 20）。
+        使用处固定在 SettingsViewBuilder（row_inner / category_inner 的
+        setPadding），改动这个值会直接影响所有设置卡片内文字的位置。
     -->
     <dimen name="settings_card_text_inset">16dp</dimen>
 
@@ -73,6 +85,16 @@
         标题在最外层，它要让文字与卡片内的文字对齐，就必须把这两层都算进来。
         写成一个具名 dimen 而不是让各处自己相加：以后调任何一个数，
         标题都会自动跟着对齐，不会出现「改了行距忘了改标题」。
+
+        【⚠ 硬编码，必须手动同步】XML 不支持算术，本值不会自动跟随上两个量。
+        当前 36dp = settings_card_margin(16dp) + content_padding_h(20dp)。
+        改动上面任一值时，这里必须按新和值同步修改，否则标题与卡片文字错位。
+
+        【已知偏差】设置卡片内文字的左缘是
+        settings_card_margin + settings_card_text_inset = 32dp，比标题的
+        36dp 少 4dp（settings_card_text_inset 16dp ≠ content_padding_h 20dp）。
+        这是把「卡片内距」从 content_padding_h 拆出去后遗留的（commit 45339bce），
+        如需完全对齐，取一个方向统一两个内距值，而不是只改本值硬凑。
     -->
     <dimen name="content_inset_total">36dp</dimen>
 

@@ -2,12 +2,15 @@
 <!--
   二级页退出时，下层（主界面）回到正常大小并恢复亮度。
 
-  与 settings_out 严格对称：1.06 → 1.0、0.85 → 1.0、同为 180ms。
+  与 settings_out 严格对称：1.06 → 1.0、0.85 → 1.0、同为 240ms。
+  插值器用 fast_out_linear_in：它是 settings_out 里 fast_out_slow_in 的
+  时间反向（快速启动、线性收尾），out/back 两段拼起来速度才对得上，
+  与 settings_pop_out 对 settings_in 的反向处理是同一套做法。
   缩放而不是平移的理由见 settings_out：放大只往屏幕外扩，
   恢复时也是往里收，全程不会让出任何边缘。
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:interpolator/linear_out_slow_in">
+    android:interpolator="@android:interpolator/fast_out_linear_in">
     <scale
         android:duration="@integer/motion_standard"
         android:fromXScale="1.06"

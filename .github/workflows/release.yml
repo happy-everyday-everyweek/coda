@@ -60,7 +60,9 @@ jobs:
           # 仓库内固定密钥（keystore/coda-debug.jks）的证书摘要，核对步骤用它比对。
           echo "CODA_SIGNER_SHA256=05011c837e7fd75ae390c9f5d627f4618324676896ff0fbe04146607db841c35" >> "$GITHUB_ENV"
 
-      - uses: pnpm/action-setup@v4
+      # 第三方 action 锁定到完整 commit SHA（不可变、可审计）；v4 为 annotated tag，
+      # SHA 取其指向的 commit（b906aff…），后面行内注释保留原 ref 便于核对。
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10.33.2
 
@@ -82,23 +84,34 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # dtolnay/rust-toolchain 的 stable 分支为可变 ref，锁定到当时的 commit SHA。
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android
 
+      # 这里刻意不用 .github/actions/setup-android-sdk：本 job 的「取源码」会切到
+      # workflow_dispatch 输入的任意 Tag（ref: github.event.inputs.tag || github.ref），
+      # 而本地 action 从工作区解析——旧 Tag 的树里没有这个 composite action，复用它会
+      # 让「重跑一条旧 Tag」（本流程明确支持的场景）以误导性的「Can't find action.yml」
+      # 失败。保留内联副本以兼容历史 Tag；其余 workflow 用共享 action。
+      #
       # 不用 android-actions/setup-android：它的 sdkmanager --licenses 在新版 cmdline-tools
       # 下会停在交互确认（Accept? y/N）并让整步失败。这里改用 runner 预装的 cmdline-tools。
       - name: 准备 Android SDK
         run: |
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
+          # glob 不匹配、或 ANDROID_HOME 为空时，ls/find 都会非 0；兜住，让下面
+          # 「未找到 sdkmanager」的明确报错能走到，而不是一个裸退出码。
+          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)"
           if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)"
+            SDKMANAGER="$(find "${ANDROID_HOME:-}" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1 || true)"
           fi
           echo "sdkmanager: $SDKMANAGER"
+          [ -n "$SDKMANAGER" ] || { echo "未找到 sdkmanager（ANDROID_HOME=$ANDROID_HOME）" >&2; exit 1; }
           ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
           # 见 build.yml 同段说明：装失败就当场失败，不要 || true 吞掉（OCR low #26）。
-          if ! "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
-            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ] || [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+          # platforms;android-36 供 compileSdk=36 的 android.jar 与 aapt2 链接使用。
+          if ! "$SDKMANAGER" "build-tools;36.0.0" "platforms;android-36" "ndk;28.2.13676358" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
+            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
               cat "$RUNNER_TEMP/sdk-install.log" >&2
               exit 1
             fi

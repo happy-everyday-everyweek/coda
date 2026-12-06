@@ -1,7 +1,9 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
+import java.io.IOException
 
 /**
  * 皮肤库。
@@ -15,6 +17,9 @@ import java.io.File
 object PetSkins {
     private const val TAG = "PetSkins"
 
+    /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
+    private const val MAX_MANIFEST_BYTES = 1 shl 20
+
     /** assets 下的七个内置形象，顺序与原项目设置页一致。 */
     private val BUILTIN = listOf("clawd", "sprig", "mochi", "peep", "bristle", "deepy", "whalegirl")
 
@@ -24,6 +29,14 @@ object PetSkins {
     @Volatile
     private var cache: List<PetSkin>? = null
 
+    /**
+     * 已成功完成过一次内置加载（哪怕一份都没读出来）。assets 是打包时固化的，
+     * 空结果不会自愈：没有这个标志的话，全部内置加载失败后每次 all()/resolve()
+     * 都会在调用线程上重开七个资产再重复打一遍告警。
+     */
+    @Volatile
+    private var builtinLoaded = false
+
     /** 默认形象：原项目的默认是 Clawd。 */
     val defaultId: String = "clawd"
 
@@ -31,9 +44,15 @@ object PetSkins {
      * 全部可用皮肤：七个内置 + filesDir/pet 下的自定义。
      *
      * 自定义 manifest 解析失败的会被跳过（不会让设置页炸掉）；id 与内置重名时优先用自定义那份。
+     *
+     * 线程契约：本函数含 listFiles、逐文件 stat、readText 与 JSON 解析等同步阻塞
+     * I/O，**切勿在主线程调用**——UI 反复调用会掉帧甚至 ANR。UI 侧请先调度到
+     * 后台线程（如 viewModelScope.launch(Dispatchers.IO)）再消费结果。
      */
     fun all(ctx: Context): List<PetSkin> {
-        cache?.let { if (it.isNotEmpty()) return mergeCustom(ctx, it) }
+        // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
+        // 别在每次 UI 调用里重复重开资产重打告警。
+        cache?.let { if (builtinLoaded) return mergeCustom(ctx, it) }
         val loaded = ArrayList<PetSkin>(BUILTIN.size)
         for (name in BUILTIN) {
             // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
@@ -48,6 +67,7 @@ object PetSkins {
             loaded.add(skin)
         }
         cache = loaded
+        builtinLoaded = true
         return mergeCustom(ctx, loaded)
     }
 
@@ -60,15 +80,48 @@ object PetSkins {
     private class CustomEntry(
         val signature: String,
         val skins: List<PetSkin>,
+        /** 合并后的完整列表：指纹没变时原样返回，避免每次调用都新建实例。 */
+        val merged: List<PetSkin>,
     )
 
     @Volatile
     private var customEntry: CustomEntry? = null
 
+    /**
+     * 指纹重扫的最小间隔：signatureOf 要 listFiles + 每文件两次 stat，
+     * all()/resolve() 会被 UI 反复调用（#338），每次都重扫等于在主线程上
+     * 连续打文件系统。节流窗口内沿用手头指纹；窗口外才真正重扫。
+     */
+    private const val SIGNATURE_THROTTLE_MS = 1_500L
+
+    /**
+     * 节流指纹状态：时间戳与签名一次性发布为一个不可变值，避免并发读取到
+     * 「新时间戳 + 旧签名」的错位组合（OCR #820 的原子发布纪律）。
+     */
+    private class SignatureState(
+        val at: Long,
+        val value: String,
+    )
+
+    @Volatile
+    private var signatureState: SignatureState? = null
+
+    /** 节流窗口内的指纹缓存；窗口外重新 stat 目录。 */
+    private fun signatureOfThrottled(dir: File): String {
+        val now = SystemClock.elapsedRealtime()
+        signatureState?.let { if (now - it.at < SIGNATURE_THROTTLE_MS) return it.value }
+        val sig = signatureOf(dir)
+        signatureState = SignatureState(now, sig)
+        return sig
+    }
 
     private fun signatureOf(dir: File): String {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json", true) } ?: return ""
-        return files.sortedBy { it.name }.joinToString("|") { "${it.name}:${it.length()}:${it.lastModified()}" }
+        // 内容摘要也纳入指纹：只靠长度 + 修改时间时，保大小与 mtime 的改写会让
+        // 指纹不变，mergeCustom 继续返回缓存，改过的皮肤永远不出现。
+        return files.sortedBy { it.name }.joinToString("|") { f ->
+            "${f.name}:${f.length()}:${f.lastModified()}:${f.inputStream().readBytes().contentHashCode()}"
+        }
     }
 
     private fun mergeCustom(
@@ -77,30 +130,43 @@ object PetSkins {
     ): List<PetSkin> {
         val dir = File(ctx.filesDir, "pet")
         if (!dir.isDirectory) return base
-        val sig = signatureOf(dir)
-        customEntry?.let { if (it.signature == sig) return applyCustom(base, it.skins) }
+        val sig = signatureOfThrottled(dir)
+        customEntry?.let { if (it.signature == sig) return it.merged }
         val custom = ArrayList<PetSkin>()
         dir
             .listFiles { f -> f.isFile && f.name.endsWith(".json", true) }
             ?.sortedBy { it.name }
             ?.forEach { file ->
-                runCatching { PetSkin.fromJson(file.readText()) }
-                    .onSuccess { parsed ->
-                        // 同 id 去重（文件名排序后先到先得）：重复 id 会让皮肤列表
-                        // 出现重复条目，选择状态也会不一致。
+                // 超大 manifest 直接拒读：readText 无上限，一个膨胀的自定义文件
+                // 就能把解析路径拖进 OOM（那属于 Error，不能当普通解析失败吞掉）。
+                if (file.length() > MAX_MANIFEST_BYTES) {
+                    AppLog.w(TAG, "自定义皮肤 ${file.name} 过大（${file.length()} B），跳过")
+                    return@forEach
+                }
+                try {
+                    PetSkin.fromJson(file.readText())
+                } catch (e: Exception) {
+                    // 解析失败不能静默（OCR low #829）：加载期校验让一批以前能解析的
+                    // 自定义皮肤开始抛异常，用户只会看到它从列表里消失，却查不到原因。
+                    // 只捕 Exception：OOM/StackOverflow 这类 Error 要如实抛出，不能
+                    // 记条日志就当成「这份皮肤坏了」。
+                    AppLog.w(TAG, "自定义皮肤 ${file.name} 解析失败：${e.message}")
+                    return@forEach
+                }
+                    // 同 id 去重（文件名排序后先到先得）：重复 id 会让皮肤列表
+                    // 出现重复条目，选择状态也会不一致。
+                    .let { parsed ->
                         if (custom.none { it.id == parsed.id }) {
                             custom.add(parsed)
                         } else {
                             AppLog.w(TAG, "自定义皮肤 id 重复，跳过 ${file.name}：${parsed.id}")
                         }
                     }
-                    // 解析失败不能静默（OCR low #829）：加载期校验让一批以前能解析的
-                    // 自定义皮肤开始抛异常，用户只会看到它从列表里消失，却查不到原因。
-                    .onFailure { AppLog.w(TAG, "自定义皮肤 ${file.name} 解析失败：${it.message}") }
             }
-        // 解析完成后一次性发布签名+列表。
-        customEntry = CustomEntry(sig, custom)
-        return applyCustom(base, custom)
+        // 解析完成后一次性发布签名+列表+合并结果，指纹未变时三次调用返回同一实例。
+        val entry = CustomEntry(sig, custom, applyCustom(base, custom))
+        customEntry = entry
+        return entry.merged
     }
 
     /** 自定义覆盖同 id 的内置项，其余追加在后。 */
@@ -134,16 +200,37 @@ object PetSkins {
             }
     }
 
+    /**
+     * 有上限地读取资产：边读边累计字节数，超过 [MAX_MANIFEST_BYTES] 立即抛错，
+     * 避免 readText 直接物化一个无界字符串（内置资产一旦膨胀就 OOM）。
+     */
+    private fun readAssetLimited(
+        ctx: Context,
+        path: String,
+    ): String {
+        val out = StringBuilder()
+        ctx.assets.open(path).use { input ->
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > MAX_MANIFEST_BYTES) {
+                    throw IOException("$path 超过大小上限")
+                }
+                out.append(buf, 0, n)
+            }
+        }
+        return out.toString()
+    }
+
     /** 读一份内置 manifest。读不到是真错误（assets 应该随包提供），抛出来便于定位。 */
     private fun loadAsset(
         ctx: Context,
         name: String,
     ): PetSkin {
-        val raw =
-            ctx.assets
-                .open("pet/$name.json")
-                .bufferedReader()
-                .use { it.readText() }
+        val raw = readAssetLimited(ctx, "pet/$name.json")
         val skin = PetSkin.fromJson(raw)
         val title = TITLE_OVERRIDE[name]
         return if (title != null && skin.title == skin.id) {

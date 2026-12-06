@@ -54,19 +54,31 @@ enum class BackupCategory(
             }
 
     companion object {
+        // 条目名集中在这里（OCR #918）：导出侧 DataBackup 原先各自重抄一份字面量，
+        // 任何一次改名都会让「导出写 A、分类判 B」静默错位——包里的条目不再属于
+        // 任何分类，导入时被 shouldRestore 丢掉。现在两边都引用这里的常量。
+        const val ENTRY_MANIFEST = "manifest.json"
+        const val ENTRY_SYMLINKS = "symlinks.txt"
+        const val ENTRY_FILE_MODES = "file-modes.txt"
+        const val ENTRY_PROVIDER_CONFIG = "provider_config.json"
+        const val ENTRY_PROVIDER_META = "coda-provider-meta.json"
+        const val ENTRY_ASR_PROVIDERS = "coda-asr-providers.json"
+        const val ENTRY_GLOBAL_PROMPT = "prompts/global-AGENTS.md"
+        const val ENTRY_WORKSPACE_PROMPT = "prompts/workspace-AGENTS.md"
+
         // OCR #819：of() 每个 zip 条目/文件都要查一次，恢复与统计可达几十万次；
         // 计算属性每次访问都新建 setOf 纯属分配浪费。常量集合提升到 companion。
-        private val PROVIDER_ENTRIES = setOf("provider_config.json", "coda-provider-meta.json", "coda-asr-providers.json")
-        private val PROMPT_ENTRIES = setOf("prompts/global-AGENTS.md", "prompts/workspace-AGENTS.md")
+        private val PROVIDER_ENTRIES = setOf(ENTRY_PROVIDER_CONFIG, ENTRY_PROVIDER_META, ENTRY_ASR_PROVIDERS)
+        private val PROMPT_ENTRIES = setOf(ENTRY_GLOBAL_PROMPT, ENTRY_WORKSPACE_PROMPT)
         private val EMPTY_ENTRIES = emptySet<String>()
         /** 默认全选：保持现有全量备份行为不变。 */
         val DEFAULT: Set<BackupCategory> = entries.toSet()
 
         /** Linux rootfs 在包内的路径前缀。 */
-        private const val ROOTFS_PREFIX = "files/linux/"
+        const val ROOTFS_PREFIX = "files/linux/"
 
         /** 必须始终写入的元数据条目，不受勾选影响。 */
-        private val ALWAYS = setOf("manifest.json", "symlinks.txt", "file-modes.txt")
+        private val ALWAYS = setOf(ENTRY_MANIFEST, ENTRY_SYMLINKS, ENTRY_FILE_MODES)
 
         /**
          * 条目属于哪个分类；元数据与未知条目返回 null。
@@ -124,7 +136,11 @@ enum class BackupCategory(
             exported: Set<String>,
         ): List<String> =
             entries.filter { e ->
-                e in exported || exported.any { it.startsWith("$e/") }
+                // 精确命中先短路；前缀只构造一次——清单条目数与导出集合相乘，
+                // 原来每次 startsWith 比较都要新建一个 "$e/" 字符串。
+                if (e in exported) return@filter true
+                val prefix = "$e/"
+                exported.any { it.startsWith(prefix) }
             }
 
         /** 写进 manifest 的分类清单。 */

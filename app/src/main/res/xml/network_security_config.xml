@@ -10,7 +10,17 @@
   其余域名维持默认的强制 HTTPS，不因为放行回环而放宽外网。
 -->
 <network-security-config>
+    <!-- 显式声明默认策略：白名单之外的域名一律禁止明文。
+         不写 base-config 时走平台隐式默认（targetSdk >= 28 才是禁明文），
+         targetSdk 万一被调低，或 manifest 加了 usesCleartextTraffic="true"，
+         明文就会悄悄对全部外部域名放开——不依赖 targetSdk 的隐式默认值。 -->
+    <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
+        <!-- 回环地址是全设备共享的，明文通道可被同机其他 App 抢占端口（或抢在
+             网关启动前绑定）冒充网关，截走 App 发出的上游密钥、对话内容与
+             管理面板指令。客户端目前只带固定 Bearer 令牌（见 WorkBuddyGateway
+             的 API_KEY，非按安装生成），不能把安全完全押在这条放行上——
+             若要彻底消除该面，需网关侧令牌/来源校验加固或改用本地 TLS。 -->
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">::1</domain>

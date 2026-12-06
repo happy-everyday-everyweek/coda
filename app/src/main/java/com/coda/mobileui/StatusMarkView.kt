@@ -11,6 +11,7 @@ import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.util.Log
 import android.view.Choreographer
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -40,12 +41,34 @@ class StatusMarkView
 
         /** 主色（环、弧、叉；running 通常传主题色）。 */
         var inkColor: Int = 0xFF888888.toInt()
+            set(value) {
+                field = value
+                // 当前正在使用主色（pending / running / cancelled）时立即生效，避免等下一次 setStatus
+                if (status != "done" && status != "failed") {
+                    glyphColor = value
+                    invalidate()
+                }
+            }
 
         /** done 状态的勾与淡底色。 */
         var doneColor: Int = 0xFF22C55E.toInt()
+            set(value) {
+                field = value
+                if (status == "done") {
+                    glyphColor = value
+                    invalidate()
+                }
+            }
 
         /** failed 状态的叉与淡底色。 */
         var errorColor: Int = 0xFFEF4444.toInt()
+            set(value) {
+                field = value
+                if (status == "failed") {
+                    glyphColor = value
+                    invalidate()
+                }
+            }
 
         // ---------- 当前动画值 ----------
         private var mode = 0f
@@ -79,6 +102,14 @@ class StatusMarkView
             }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val segmentPath = Path()
+        private val measurePath = PathMeasure()
+
+        // 虚线环效果缓存：仅在 dash / gap / 相位真正变化时重建，避免每帧无谓分配
+        private val dashIntervals = floatArrayOf(0.01f, 0f)
+        private var dashEffect: DashPathEffect? = null
+        private var dashEffectDash = Float.NaN
+        private var dashEffectGap = Float.NaN
+        private var dashEffectPhase = Float.NaN
 
         // ---------- 缓动（对齐原版曲线） ----------
         private val morphEase: Interpolator = PathInterpolator(0.77f, 0f, 0.175f, 1f)
@@ -97,7 +128,8 @@ class StatusMarkView
                     if (lastFrameNs != 0L && cPx > 0f) {
                         val dtSec = (frameTimeNanos - lastFrameNs) / 1_000_000_000f
                         travelPx -= dtSec * cPx / 1.1f
-                        if (travelPx < -cPx) travelPx += cPx
+                        // 单帧可能因后台 / GC 卡顿跨越多个周期，需归一化到 (-cPx, 0]
+                        while (travelPx <= -cPx) travelPx += cPx
                     }
                     lastFrameNs = frameTimeNanos
                     invalidate()
@@ -116,6 +148,10 @@ class StatusMarkView
             animate: Boolean = false,
         ) {
             if (value == status && !animate) return
+            if (value !in STATUS_VALUES) {
+                // 未知值（如误写 "canceled"）原本会静默落入虚线环分支，这里显式提示便于排查
+                Log.w(TAG, "setStatus: 未知状态 \"$value\"，将按虚线环（pending）绘制")
+            }
             status = value
             val solid = value == "running" || value == "done" || value == "failed"
             val targetArc = if (value == "running") ARC else 1f
@@ -181,7 +217,7 @@ class StatusMarkView
                             },
                         )
                     }
-                anims.add(stop)
+                track(stop)
                 stop.start()
             }
 
@@ -190,8 +226,21 @@ class StatusMarkView
         }
 
         private fun cancelAnims() {
-            for (a in anims) a.cancel()
+            // 快照遍历：a.cancel() 会同步触发 onAnimationEnd，进而从 anims 中移除自身
+            for (a in ArrayList(anims)) a.cancel()
             anims.clear()
+        }
+
+        /** 登记动画器：结束时自动从 anims 移除，避免列表随视图生命周期无限增长。 */
+        private fun track(a: ValueAnimator) {
+            anims.add(a)
+            a.addListener(
+                object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        anims.remove(animation)
+                    }
+                },
+            )
         }
 
         private fun animateValue(
@@ -211,7 +260,7 @@ class StatusMarkView
                         invalidate()
                     }
                 }
-            anims.add(a)
+            track(a)
             a.start()
         }
 
@@ -230,7 +279,7 @@ class StatusMarkView
                         invalidate()
                     }
                 }
-            anims.add(a)
+            track(a)
             a.start()
         }
 
@@ -253,12 +302,13 @@ class StatusMarkView
                         invalidate()
                     }
                 }
-            anims.add(a)
+            track(a)
             a.start()
         }
 
         private fun startSpin() {
-            if (spinning) return
+            // 未 attach 时启动只会让帧回调自我续命（泄漏 + 空转），交给 onAttachedToWindow 再启动
+            if (spinning || !isAttachedToWindow) return
             spinning = true
             lastFrameNs = 0L
             Choreographer.getInstance().postFrameCallback(frameCallback)
@@ -322,7 +372,13 @@ class StatusMarkView
             crossPath.lineTo(cxPx + 3.5f * s, cyPx + 3.5f * s)
             crossPath.moveTo(cxPx + 3.5f * s, cyPx - 3.5f * s)
             crossPath.lineTo(cxPx - 3.5f * s, cyPx + 3.5f * s)
-            crossLenPx = PathMeasure(crossPath, false).length
+            // crossPath 由两条对角线（两个 contour）组成，PathMeasure.length 只覆盖首条，需累加全部
+            crossLenPx =
+                PathMeasure(crossPath, false).let { pm ->
+                    var total = pm.length
+                    while (pm.nextContour()) total += pm.length
+                    total
+                }
             invalidate()
         }
 
@@ -349,7 +405,20 @@ class StatusMarkView
             if (gap <= 0.05f) {
                 strokePaint.pathEffect = null
             } else {
-                strokePaint.pathEffect = DashPathEffect(floatArrayOf(dash.coerceAtLeast(0.01f), gap), travelPx)
+                val dashNow = dash.coerceAtLeast(0.01f)
+                if (dashEffect == null ||
+                    dashEffectDash != dashNow ||
+                    dashEffectGap != gap ||
+                    dashEffectPhase != travelPx
+                ) {
+                    dashIntervals[0] = dashNow
+                    dashIntervals[1] = gap
+                    dashEffect = DashPathEffect(dashIntervals, travelPx)
+                    dashEffectDash = dashNow
+                    dashEffectGap = gap
+                    dashEffectPhase = travelPx
+                }
+                strokePaint.pathEffect = dashEffect
             }
             canvas.drawArc(ringRect, -90f, 359.99f, false, strokePaint)
             strokePaint.pathEffect = null
@@ -372,7 +441,14 @@ class StatusMarkView
                 return
             }
             segmentPath.reset()
-            PathMeasure(path, false).getSegment(0f, length * progress.coerceIn(0f, 1f), segmentPath, true)
+            // getSegment 只遍历当前 contour：crossPath 有两条对角线，需逐个 contour 追加
+            measurePath.setPath(path, false)
+            var remaining = length * progress.coerceIn(0f, 1f)
+            do {
+                val seg = minOf(remaining, measurePath.length)
+                if (seg > 0f) measurePath.getSegment(0f, seg, segmentPath, true)
+                remaining -= measurePath.length
+            } while (remaining > 0f && measurePath.nextContour())
             canvas.drawPath(segmentPath, strokePaint)
         }
 
@@ -382,6 +458,9 @@ class StatusMarkView
         ): Int = (color and 0x00FFFFFF) or ((a.coerceIn(0f, 1f) * 255f).toInt() shl 24)
 
         private companion object {
+            const val TAG = "StatusMarkView"
+            val STATUS_VALUES = setOf("pending", "running", "done", "failed", "cancelled")
+
             /** 弧停止时相位滑行的时长：与同批 morph/ring 的 300ms 对齐。 */
             const val STOP_ALIGN_MS = 300L
             const val BOX = 24f

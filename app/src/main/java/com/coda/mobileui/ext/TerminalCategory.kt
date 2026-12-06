@@ -31,7 +31,7 @@ object TerminalCategory : ExtensionCategory {
     /** 是否以登录 shell 执行：`1` / `0`。 */
     const val ENV_LOGIN = "ZCODE_TERMINAL_LOGIN"
 
-    /** 需要追加到 PATH 的目录，按系统路径分隔符拼接。 */
+    /** 需要追加到 PATH 的目录，按目标 shell 方言的分隔符拼接（cmd 用 `;`，其余用 `:`）。 */
     const val ENV_PATH = "ZCODE_TERMINAL_PATH"
 
     override val id: String = ID
@@ -144,7 +144,9 @@ interface TerminalCapability : ExtensionCapability {
                 TerminalCategory.ENV_LOGIN to if (loginShell) "1" else "0",
             )
         if (pathEntries.isNotEmpty()) {
-            out[TerminalCategory.ENV_PATH] = pathEntries.joinToString(File.pathSeparator)
+            // 分隔符取决于目标 shell 的方言，而不是宿主 JVM（cmd 用 ';'）。
+            val separator = if (dialect == "cmd") ";" else ":"
+            out[TerminalCategory.ENV_PATH] = pathEntries.joinToString(separator)
         }
         return out
     }
@@ -167,10 +169,14 @@ private class TerminalProviderImpl(
     private val pathEntrySpecs: List<String>,
     override val loginShell: Boolean,
 ) : TerminalProvider {
+    @Volatile
     override var available: Boolean = false
         private set
 
+    @Volatile
     private var resolvedShell: String = ""
+
+    @Volatile
     private var resolvedEntries: List<String> = emptyList()
 
     override val shellPath: String get() = resolvedShell
@@ -178,6 +184,10 @@ private class TerminalProviderImpl(
     override val pathEntries: List<String> get() = resolvedEntries
 
     override fun prepare(): PrepareResult {
+        // 重新 prepare 时先回到未就绪状态，避免失败后残留上一次的成功结果。
+        available = false
+        resolvedShell = ""
+        resolvedEntries = emptyList()
         // 判断与建路径必须用同一个 trim 过的值（OCR low #827）：isAbsoluteSpec 内部会
         // trim，这里若用原串构造 File，「 /system/bin/sh」这样的值会被判成绝对路径，
         // 然后拿带空格的名字去查文件，报出误导性的「shell 不存在」。
@@ -202,6 +212,11 @@ private class TerminalProviderImpl(
                 "TerminalCategory",
                 "PATH 条目无法解析，已跳过：${missing.joinToString("、")}（运行目录 ${runtimeDir.absolutePath}）",
             )
+            // 所有声明的条目都解析不出来时，注入的 PATH 是空的，随包工具必然找不到，
+            // 与其对外宣告一个残缺的能力，不如让宿主知道这次 prepare 失败。
+            if (resolved.isEmpty()) {
+                return PrepareResult.Failed("PATH 条目全部无法解析：${missing.joinToString("、")}")
+            }
         }
         resolvedEntries = resolved
         available = true
@@ -209,11 +224,16 @@ private class TerminalProviderImpl(
     }
 
     override fun release() {
+        // release 后不该再留着上一次解析出的路径，否则宿主可能继续引用已卸载拓展的 shell。
         available = false
+        resolvedShell = ""
+        resolvedEntries = emptyList()
     }
 
     private fun resolveDir(spec: String): File? {
-        val dir = if (TerminalCategory.isAbsoluteSpec(spec)) File(spec) else File(runtimeDir, spec)
+        // 判断与建路径用同一个 trim 过的值，避免带空白的条目被判成绝对路径后又按原串查找。
+        val trimmed = spec.trim()
+        val dir = if (TerminalCategory.isAbsoluteSpec(trimmed)) File(trimmed) else File(runtimeDir, trimmed)
         return if (dir.isDirectory) dir else null
     }
 }

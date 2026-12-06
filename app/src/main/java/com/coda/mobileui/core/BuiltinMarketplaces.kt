@@ -19,14 +19,25 @@ object BuiltinMarketplaces {
         if (v.isEmpty()) return ""
         // 协议前缀：https:// http:// ssh:// git://
         val scheme = v.indexOf("://")
-        if (scheme >= 0) v = v.substring(scheme + 3)
+        val hasScheme = scheme >= 0
+        if (hasScheme) v = v.substring(scheme + 3)
         // ssh 的 git@host:owner/repo 与 https 的 user@host/owner/repo
         val at = v.lastIndexOf('@')
         if (at >= 0) v = v.substring(at + 1)
-        // 去掉主机段：只在后面还跟着路径时才裁，避免把裸别名当成主机。
+        // 去掉主机段：先剥掉协议相对写法的前导斜杠，再只在后面还跟着路径时才裁，避免把裸别名当成主机。
+        v = v.trimStart('/')
         val colon = v.indexOf(':')
         if (colon >= 0) {
-            v = v.substring(colon + 1)
+            val after = v.substring(colon + 1)
+            val slash = after.indexOf('/')
+            // host:port/owner/repo —— 带协议时冒号是端口，端口后才是路径；
+            // scp 形式（无协议）没有端口，冒号后全是路径，纯数字 owner 也不能误裁。
+            v =
+                if (hasScheme && slash > 0 && after.substring(0, slash).all { it.isDigit() }) {
+                    after.substring(slash + 1)
+                } else {
+                    after
+                }
         } else {
             val slash = v.indexOf('/')
             if (slash > 0) {
@@ -34,6 +45,7 @@ object BuiltinMarketplaces {
                 if (host.contains('.') || host == "localhost") v = v.substring(slash + 1)
             }
         }
+        v = v.substringBefore('?').substringBefore('#')
         v = v.trim('/')
         if (v.endsWith(".git")) v = v.removeSuffix(".git")
         return v.trim('/')

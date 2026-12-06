@@ -185,6 +185,11 @@ object CodaBotStore {
             if (read.isFailure || bad > 0) {
                 lastReadPartial = true
                 AppLog.w("CodaBot", "历史读取不完整：坏行 $bad，异常 ${read.exceptionOrNull()?.message}")
+            } else if (legacyFile(ctx).isFile) {
+                // 上次部分迁移保留了旧文件，说明还有解不出的记录没进 jsonl；
+                // 后续读取仍要标记为不完整，避免丢失对调用方不可见（OCR #824 续）。
+                lastReadPartial = true
+                AppLog.w("CodaBot", "旧聊天记录仍保留未迁移，历史可能不完整")
             }
             return result
         }
@@ -226,11 +231,25 @@ object CodaBotStore {
     ): Boolean {
         val legacy = legacyFile(ctx)
         if (!legacy.isFile) return true
+        var partial = false
         val list =
-            parsed ?: run {
+            if (parsed != null) {
+                // 来自 messages()：partial 由它刚置好的 lastReadPartial 决定。
+                partial = lastReadPartial
+                parsed
+            } else {
                 val items = runCatching { JSONArray(legacy.readText()) }.getOrNull() ?: return false
                 val out = mutableListOf<CodaBotMessage>()
-                for (i in 0 until items.length()) decode(items.optJSONObject(i))?.let { out += it }
+                var failed = 0
+                for (i in 0 until items.length()) {
+                    val decoded = decode(items.optJSONObject(i))
+                    if (decoded != null) out += decoded else failed++
+                }
+                // 有解不出的记录时中止迁移，保留原文件，避免把解不出的消息永久销毁（#824）。
+                if (failed > 0) {
+                    AppLog.w("CodaBot", "旧聊天记录有 $failed 条无法解析，已保留原文件")
+                    return false
+                }
                 out
             }
         if (!saveMessages(ctx, list)) {
@@ -239,7 +258,7 @@ object CodaBotStore {
         }
         // 部分解码时不删旧文件（OCR #824）：新历史只含解得出的那部分，
         // 删掉原件等于把解不出的消息永久销毁。
-        if (lastReadPartial) {
+        if (partial) {
             AppLog.w("CodaBot", "旧聊天记录部分解码，迁移后保留原文件 ${legacy.absolutePath}")
             return true
         }
@@ -265,6 +284,17 @@ object CodaBotStore {
         }
         return runCatching {
             java.io.FileOutputStream(messageFile(ctx), true).use { out ->
+                // 上次写到一半被杀时文件末尾没有换行，直接追加会把新记录拼到残行上，
+                // 解析器整行丢弃、新旧两条一起丢（OCR #824）。先补一个换行。
+                val needsSeparator =
+                    out.channel.size() > 0L &&
+                        runCatching {
+                            java.io.RandomAccessFile(messageFile(ctx), "r").use { raf ->
+                                raf.seek(raf.length() - 1)
+                                raf.read() != '\n'.code
+                            }
+                        }.getOrDefault(true)
+                if (needsSeparator) out.write("\n".toByteArray())
                 out.write((encode(message).toString() + "\n").toByteArray())
             }
         }.onFailure {
@@ -281,11 +311,20 @@ object CodaBotStore {
         // 不做「改名失败就 writeText 原地写」的回退（OCR #824）：那会在
         // 进程被杀时毁掉原件，与上面的保证矛盾。tmp 名带纳秒防并发互写，
         // finally 清理残留（与 ProviderStore.writeTextAtomic 同一套）。
+        // 清理进程被杀后残留的临时文件（OCR #824）：目录里只会堆积 <name>.<nanos>.tmp。
+        file.parentFile
+            ?.listFiles { f -> f.name.startsWith(file.name + ".") && f.name.endsWith(".tmp") }
+            ?.forEach { runCatching { it.delete() } }
         val tmp = File(file.parentFile, file.name + "." + System.nanoTime() + ".tmp")
         val ok =
             runCatching {
                 try {
-                    tmp.writeText(text)
+                    // writeText 不 fsync，断电可能留下 0 字节或截断的 jsonl；
+                    // 先写临时文件并落盘，再改名（OCR #824）。
+                    java.io.FileOutputStream(tmp).use { out ->
+                        out.write(text.toByteArray())
+                        out.fd.sync()
+                    }
                     if (!tmp.renameTo(file)) throw java.io.IOException("替换 ${file.name} 失败")
                 } finally {
                     if (tmp.exists()) runCatching { tmp.delete() }
@@ -303,11 +342,16 @@ object CodaBotStore {
 
     fun exportMessages(ctx: Context): String {
         val profile = profile(ctx)
+        // 先取历史并记下 partial：部分记录解析失败时导出内容并不完整，
+        // 不能让调用方误以为拿到的是全量（OCR #824）。
+        val history = messages(ctx)
+        val partial = lastReadPartial
         // 带上时间，导出后还能还原对话顺序；之前只有「名字：内容」。
         val format = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
         return buildString {
             append(profile.name).append(" 的聊天记录\n\n")
-            messages(ctx).forEach {
+            if (partial) append("（注意：部分历史记录无法解析，导出内容可能不完整）\n\n")
+            history.forEach {
                 append(format.format(java.util.Date(it.timestamp)))
                 append(" ")
                 append(if (it.fromUser) profile.userName else profile.name)

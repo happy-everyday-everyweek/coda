@@ -29,13 +29,12 @@ class PetBar(
     private val bubble = TextView(context)
     private val row = LinearLayout(context)
 
-    /** 展开与收起时回调，方便外面把上下间距一起收掉。 */
+    /** 显示时回调，方便外面把上下间距一起展开。 */
     var onShownChanged: ((Boolean) -> Unit)? = null
 
-    private var shown = true
     private var pendingDismiss: Runnable? = null
 
-    /** 承载本条的容器。收起时整块隐藏，避免它的 padding 留下空隙。 */
+    /** 承载本条的容器。常驻显示，挂上后保持可见。 */
     private var host: ViewGroup? = null
 
     init {
@@ -102,10 +101,6 @@ class PetBar(
      * 会显得很吵。已经在运行中时走这条路径，只把气泡文字换掉。
      */
     fun updateText(text: String) {
-        if (!shown) {
-            showRunning(text)
-            return
-        }
         pendingDismiss?.let { removeCallbacks(it) }
         pendingDismiss = null
         bubble.text = text
@@ -115,25 +110,17 @@ class PetBar(
     }
 
     /**
-     * 按当前内容重算高度并直接套用（不动画）。
+     * 把高度交回 WRAP_CONTENT，让正常测量流程按当前内容重算（不动画）。
      *
-     * 展开时用的是动画，动画结束时已经切成 WRAP_CONTENT；
-     * 但显示期间文字变了（"读取文件" → "编辑文件：PetBar.kt"）时，还需要再量一次。
+     * 显示期间文字变了（"读取文件" → "编辑文件：PetBar.kt"）时行数会变，
+     * 固定高度会裁掉第二行。这里不手动 measure：测量结果没人用，真正生效的是
+     * WRAP_CONTENT + requestLayout；在布局流程之外量还可能和父容器算出的尺寸不一致。
      */
     private fun relayoutToContent() {
-        if (!shown) return
         post {
-            if (!shown) return@post
-            val parent = parent as? View
-            val available = (parent?.width ?: 0) - paddingStart - paddingEnd
-            val widthSpec =
-                if (available > 0) {
-                    MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST)
-                } else {
-                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-                }
-            measure(widthSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            layoutParams.height = LayoutParams.WRAP_CONTENT
+            if (layoutParams.height != LayoutParams.WRAP_CONTENT) {
+                layoutParams.height = LayoutParams.WRAP_CONTENT
+            }
             requestLayout()
         }
     }
@@ -166,7 +153,6 @@ class PetBar(
         pendingDismiss = null
         clearBubble()
         pet.setMood(PetMood.IDLE, animate = false)
-        onShownChanged?.invoke(false)
     }
 
     private fun clearTextLater(delayMs: Long) {
@@ -176,10 +162,16 @@ class PetBar(
                 pendingDismiss = null
                 // 只清文字，宠物继续；它自己会从 done/error 回到空闲
                 clearBubble()
-                onShownChanged?.invoke(false)
             }
         pendingDismiss = r
         postDelayed(r, delayMs)
+    }
+
+    /** 离开窗口时取消还没到点的清字任务，别让它留在队列里，等重新附着后再把新气泡清掉。 */
+    override fun onDetachedFromWindow() {
+        pendingDismiss?.let { removeCallbacks(it) }
+        pendingDismiss = null
+        super.onDetachedFromWindow()
     }
 
     /** 清掉气泡文字，并把行高收回仅宠物的高度。 */
@@ -277,14 +269,14 @@ class PetBar(
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    /** 塞进容器时用，初始高度为 0（收起态）。 */
+    /** 塞进容器时用。宠物条常驻，挂上即按内容高度展开可见。 */
     fun attachTo(
         parent: ViewGroup,
         index: Int = -1,
     ) {
         host = parent
-        parent.visibility = View.GONE
-        val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0)
+        parent.visibility = View.VISIBLE
+        val lp = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         if (index >= 0) parent.addView(this, index, lp) else parent.addView(this, lp)
     }
 }

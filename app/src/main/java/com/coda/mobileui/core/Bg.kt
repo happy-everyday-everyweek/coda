@@ -59,9 +59,13 @@ object Bg {
             ArrayBlockingQueue(QUEUE_CAPACITY),
             factory,
         ) { _, executor ->
-            val n = overflow.incrementAndGet()
-            // 池已关闭时也要留痕：CallerRunsPolicy 在这种情况下会静默丢任务。
-            AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n，shutdown=${executor.isShutdown}）")
+            if (executor.isShutdown) {
+                // 池已关闭（进程退出阶段）被拒：和「队列满」分开记，避免误报成溢出。
+                AppLog.w(TAG, "后台池已关闭，丢弃任务")
+            } else {
+                val n = overflow.incrementAndGet()
+                AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n）")
+            }
         }
     // 核心线程也要能被回收（OCR low #827）：corePoolSize == maximumPoolSize 时
     // 不打开这个开关，30s 的 keepAlive 对核心线程完全不生效，16 条线程会活到进程结束。
@@ -72,23 +76,28 @@ object Bg {
     /** 因队列满而被丢弃的任务数。用于诊断与设置页展示。 */
     fun overflowCount(): Int = overflow.get()
 
-    /** 提交一个后台任务，语义等同原来的 `Thread { block() }.start()`。 */
+    /**
+     * 提交一个后台任务，语义等同原来的 `Thread { block() }.start()`。
+     *
+     * 池不提供超时与取消，也拿不到 Future：block 必须自身有界（网络读写设超时、
+     * 不无限等待）。一个永久阻塞的任务会一直占住 16 条线程之一，叠加「队列满即丢弃」
+     * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
+     */
     fun run(block: () -> Unit) {
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
+                // 连 Error（OOM、StackOverflowError）一起兜住，否则仍会走那条杀进程的路径。
                 try {
                     block()
-                } catch (e: Exception) {
-                    AppLog.e(TAG, "后台任务失败", e)
+                } catch (t: Throwable) {
+                    AppLog.e(TAG, "后台任务失败", t)
                 }
             }
         } catch (e: Exception) {
-            // 池已关闭（进程退出阶段）或拒绝策略抛异常：记录后放弃，不把异常抛给调用方。
+            // 自定义拒绝策略只记录不抛：队列满、池关闭都在策略里处理掉了，正常不会走到这里。
+            // 仅作兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
             AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
         }
     }
-
-    /** 池是否已关闭。只用于状态查询：池本身不对外开放，避免被谁 shutdown 掉。 */
-
 }

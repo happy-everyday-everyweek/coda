@@ -27,6 +27,7 @@ import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.R
 import com.coda.mobileui.applyBottomInsetWithIme
 import com.coda.mobileui.applyTopSystemBarInset
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.padForBottomSafeInset
@@ -43,6 +44,8 @@ import kotlin.math.roundToInt
  * 页面内容由各标签自行渲染，容器负责装配、切换、历史前进后退与状态存取。
  */
 class WorkspaceActivity : BaseActivity() {
+    private val tag = "WorkspaceActivity"
+
     companion object {
         /** 底栏内容高度；构建与名义回退共用，避免两处数字漂移（OCR low #828）。 */
         private const val BOTTOM_BAR_DP = 52f
@@ -238,13 +241,18 @@ class WorkspaceActivity : BaseActivity() {
         then: (T) -> Unit,
         onError: (() -> Unit)? = null,
     ) {
-        worker.execute {
-            val outcome = runCatching(work)
-            main.post {
-                if (isFinishing || isDestroyed) return@post
-                outcome
-                    .onSuccess { value -> then(value) }
-                    .onFailure { onError?.invoke() }
+        // onDestroy 之后线程池已 shutdown：迟到的提交直接丢弃，不能崩在主线程。
+        // runCatching 必须包住真正的提交本身——先探测再提交是 TOCTOU，
+        // shutdown 可能正好落在两次调用之间（OCR 复核 medium）。
+        runCatching {
+            worker.execute {
+                val outcome = runCatching(work)
+                main.post {
+                    if (isFinishing || isDestroyed) return@post
+                    outcome
+                        .onSuccess { value -> then(value) }
+                        .onFailure { onError?.invoke() }
+                }
             }
         }
     }
@@ -271,17 +279,37 @@ class WorkspaceActivity : BaseActivity() {
         envState = 1
         envWaiters += then
         showStatus("正在准备环境")
-        worker.execute {
-            val ok =
-                runCatching { env.ensureReady { text -> main.post { showStatus(text) } } }
-                    .getOrDefault(false)
-            main.post {
-                envState = if (ok) 2 else -1
-                hideStatus()
-                val waiters = envWaiters.toList()
-                envWaiters.clear()
-                for (waiter in waiters) waiter(ok)
-                if (!ok) toast("环境未就绪")
+        // 同 background()：runCatching 包住真正的提交本身，shutdown 后的迟到提交
+        // 丢弃而不是抛 RejectedExecutionException（探测再提交是 TOCTOU，OCR 复核）。
+        val submitted =
+            runCatching {
+                worker.execute {
+                    val ok =
+                        runCatching { env.ensureReady { text -> main.post { showStatus(text) } } }
+                            .getOrDefault(false)
+                    main.post {
+                        // destroy 后 worker 任务仍可能跑完（shutdown 不中断在途任务）：
+                        // 这里若照常回调，waiter 们会去碰已 detach 的视图。
+                        if (isFinishing || isDestroyed) return@post
+                        envState = if (ok) 2 else -1
+                        hideStatus()
+                        val waiters = envWaiters.toList()
+                        envWaiters.clear()
+                        for (waiter in waiters) waiter(ok)
+                        if (!ok) toast("环境未就绪")
+                    }
+                }
+            }.isSuccess
+        if (!submitted) {
+            // 提交被拒（onDestroy 已 shutdown）：环境标回失败可重试。
+            envState = -1
+            // 排队的 waiter 必须逐个以「失败」回调（OCR #957）：直接 clear() 会让
+            // 传了 then 的调用方（页面在跑命令前等环境）永远等不到续跑。
+            val waiters = envWaiters.toList()
+            envWaiters.clear()
+            for (waiter in waiters) {
+                runCatching { waiter(false) }
+                    .onFailure { AppLog.w(tag, "环境失败回调抛异常：${it.message}") }
             }
         }
     }
@@ -686,25 +714,58 @@ class WorkspaceActivity : BaseActivity() {
         // 预览标签在原位置替换，标签顺序不跳。
         val slot = if (preview) tabs.indexOfFirst { it.data.preview } else -1
         if (slot >= 0) {
-            val old = tabs.removeAt(slot)
-            pageHost.removeView(old.page.view)
-            old.page.onClosed()
-            releaseEditorBuffer(old.data.state)
-            history.remove(old.data.id)
-            ahead.remove(old.data.id)
-            // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
-            if (activeId == old.data.id) activeId = null
+            val old = tabs[slot]
+            // 被顶替的预览标签可能有未保存编辑（改动即转常驻，但 200ms 判脏去抖
+            // 与在途保存都没承诺转成功）：同 closeTab 一致先问过再扔（OCR medium）。
+            // 移除必须放进确认后的路径：先 remove 再问的话，用户一拒绝
+            // 标签就从 tabs 里消失了而视图还挂在 pageHost 上，状态对不上。
+            val oldPage = old.page as? FilesPage
+            if (oldPage != null && oldPage.hasUnsavedEditor()) {
+                oldPage.requestLeaveEditor { canLeave ->
+                    if (!canLeave) return@requestLeaveEditor
+                    // 询问期间标签集合可能已变：按 id 重新定位，不能沿用旧 slot。
+                    val index = tabs.indexOfFirst { it.data.id == old.data.id }
+                    if (index < 0) return@requestLeaveEditor
+                    tabs.removeAt(index)
+                    replacePreviewSlot(index, old, state, preview, path)
+                }
+                return
+            }
+            tabs.removeAt(slot)
+            replacePreviewSlot(slot, old, state, preview, path)
+        } else {
             val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
-            tabs.add(slot, entry)
+            tabs += entry
             selectTab(entry.data.id)
-            updateBar()
-            persist()
             hideOverview()
-            return
+        }
+    }
+
+    /** 预览标签确认丢弃后真正换上新标签；脏询问被拒绝时不会走到这里。 */
+    private fun replacePreviewSlot(
+        slot: Int,
+        old: OpenTab,
+        state: JSONObject,
+        preview: Boolean,
+        path: String,
+    ) {
+        pageHost.removeView(old.page.view)
+        old.page.onClosed()
+        releaseEditorBuffer(old.data.state)
+        history.remove(old.data.id)
+        ahead.remove(old.data.id)
+        // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
+        if (activeId == old.data.id) activeId = null
+        // 询问期间用户可能开过别的预读正文：旧的一定要让位，不能让新文件读到旧内容。
+        if (prefetchedPath != null && prefetchedPath != path) {
+            prefetchedPath = null
+            prefetchedBody = null
         }
         val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
-        tabs += entry
+        tabs.add(slot, entry)
         selectTab(entry.data.id)
+        updateBar()
+        persist()
         hideOverview()
     }
 
@@ -1082,14 +1143,44 @@ class WorkspaceActivity : BaseActivity() {
         // saveState() 要读当前页面的 UI 状态，只能在主线程收；
         // 序列化与写盘挪到后台，切标签、开新标签都会走到这里，
         // 主线程同步写文件没必要。
-        for (entry in tabs) entry.data.state = entry.page.saveState()
-        val snapshot = tabs.map { it.data }
+        for (entry in tabs) {
+            // 原地更新而不是换对象（OCR #964）：页面在构造时捕获了 state 引用
+            // （EditorPage.title/subtitle、GitPage、OverviewPage 都直接读它），
+            // 一旦换成新 JSONObject，宿主后续的改动（onFilesMoved 改 path、
+            // onFilesDeleted 删 path）就落在新对象上，页面标题永远停在首次持久化
+            // 之前的值。保留同一实例、只替换内容，页面与标签栏读到的才是同一份。
+            val fresh = entry.page.saveState()
+            val target = entry.data.state
+            if (fresh === target) continue
+            val stale =
+                target
+                    .keys()
+                    .asSequence()
+                    .toList()
+                    .filter { !fresh.has(it) }
+            stale.forEach { target.remove(it) }
+            fresh.keys().asSequence().forEach { key -> target.put(key, fresh.opt(key)) }
+        }
+        // 快照必须深拷贝（OCR #991）：tabs.map { it.data } 里装的是同一批 state 引用，
+        // 后台线程序列化时主线程仍会改它们（openEditor 写 markdown、文件移动改 path）。
+        // org.json 不是线程安全的，并发改+序列化会抛异常或写出撕裂的快照。
+        // 拷贝在主线程完成，后台只碰这份独立副本。
+        val snapshot =
+            tabs.map { tab ->
+                val copy =
+                    runCatching { JSONObject(tab.data.state.toString()) }.getOrElse {
+                        AppLog.w(tag, "标签 ${tab.data.id} 的状态无法深拷贝，按空状态保存：${it.message}")
+                        JSONObject()
+                    }
+                tab.data.copy(state = copy)
+            }
         val active = activeId
         // root 必须在排队时就取快照：switchRootNow 会先 persist() 再改 root，
         // 后台任务真正执行时 root 可能已经是新目录，于是「新 root + 旧 tabs」
         // 把上一个工作区的标签写进新工作区的 .coda/workspace.json（#61）。
         val rootForSave = root
-        workspaceIo.execute { runCatching { WorkspaceTabs.save(rootForSave, snapshot, active) } }
+        // onDestroy 后 workspaceIo 已 shutdown：放弃这次写盘，不能崩在主线程。
+        runCatching { workspaceIo.execute { runCatching { WorkspaceTabs.save(rootForSave, snapshot, active) } } }
     }
 
     // ------------------------------------------------------------ 标签总览

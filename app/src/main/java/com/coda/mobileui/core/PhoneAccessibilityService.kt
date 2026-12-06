@@ -103,9 +103,12 @@ class PhoneAccessibilityService : AccessibilityService() {
         // OCR #819：被过滤的容器也会整棵递归，必须另设访问预算，
         // 否则 includeInvisible=false 时 maxNodes 约束不住遍历规模。
         val visited = intArrayOf(0)
+        // 遍历截断标记：depth/visited/counter 任一触顶都算截断，
+        // 否则 includeInvisible=false 过滤掉大量节点时会出现「树不完整但 truncated=false」。
+        val truncated = booleanArrayOf(false)
         val nodes = JSONArray()
         try {
-            appendChildren(root, nodes, 0, maxDepth, counter, visited, maxNodes, includeInvisible)
+            appendChildren(root, nodes, 0, maxDepth, counter, visited, maxNodes, includeInvisible, truncated)
         } catch (e: Exception) {
             // 异常降级必须可见：部分结果与完整结果不能长得一样。
             AppLog.w("PhoneAccessibility", "dumpUi 遍历中断，返回部分结果：${e.message}")
@@ -115,7 +118,7 @@ class PhoneAccessibilityService : AccessibilityService() {
             runCatching { root.recycle() }
         }
         out.put("nodeCount", counter[0])
-        out.put("truncated", counter[0] >= maxNodes)
+        out.put("truncated", truncated[0])
         out.put("nodes", nodes)
         return out
     }
@@ -129,10 +132,22 @@ class PhoneAccessibilityService : AccessibilityService() {
         visited: IntArray,
         maxNodes: Int,
         includeInvisible: Boolean,
+        truncated: BooleanArray,
     ) {
-        if (depth > maxDepth || counter[0] >= maxNodes || visited[0] >= maxNodes) return
+        if (depth > maxDepth) {
+            // 只有确实还有子节点才算截断；叶子节点到此为止是完整的。
+            if (node.childCount > 0) truncated[0] = true
+            return
+        }
+        if (counter[0] >= maxNodes || visited[0] >= maxNodes) {
+            truncated[0] = true
+            return
+        }
         for (i in 0 until node.childCount) {
-            if (counter[0] >= maxNodes || visited[0] >= maxNodes) return
+            if (counter[0] >= maxNodes || visited[0] >= maxNodes) {
+                truncated[0] = true
+                return
+            }
             val child = node.getChild(i) ?: continue
             visited[0]++
             try {
@@ -140,7 +155,7 @@ class PhoneAccessibilityService : AccessibilityService() {
                 if (obj != null) counter[0]++
                 // 即使当前节点被过滤，也必须继续遍历它的后代：布局容器本身通常没有文本。
                 val kids = JSONArray()
-                appendChildren(child, kids, depth + 1, maxDepth, counter, visited, maxNodes, includeInvisible)
+                appendChildren(child, kids, depth + 1, maxDepth, counter, visited, maxNodes, includeInvisible, truncated)
                 if (obj != null) {
                     if (kids.length() > 0) obj.put("children", kids)
                     into.put(obj)
@@ -163,9 +178,12 @@ class PhoneAccessibilityService : AccessibilityService() {
         node.getBoundsInScreen(rect)
         if (!includeInvisible && (rect.width() <= 0 || rect.height() <= 0)) return null
         val obj = JSONObject()
-        val text = node.text?.toString()?.take(200)
+        // 密码/OTP 输入框的文本与描述可能是敏感信息，读屏导出必须脱敏（OCR 安全）。
+        val password = node.isPassword
+        if (password) obj.put("password", true)
+        val text = if (password) null else node.text?.toString()?.take(200)
         if (!text.isNullOrEmpty()) obj.put("text", text)
-        val desc = node.contentDescription?.toString()?.take(160)
+        val desc = if (password) null else node.contentDescription?.toString()?.take(160)
         if (!desc.isNullOrEmpty()) obj.put("desc", desc)
         val rid = node.viewIdResourceName?.substringAfterLast('/')
         if (!rid.isNullOrEmpty()) obj.put("id", rid)
@@ -256,7 +274,8 @@ class PhoneAccessibilityService : AccessibilityService() {
             // 包括 StackOverflowError 在内的任何失败都按 false 返回，不能让进程崩溃。
             false
         } finally {
-            runCatching { target?.recycle() }
+            // target 可能恰好就是 root（根节点本身可编辑）：避免同一实例回收两次。
+            if (target !== root) runCatching { target?.recycle() }
             runCatching { root?.recycle() }
         }
     }
@@ -267,8 +286,10 @@ class PhoneAccessibilityService : AccessibilityService() {
         while (n != null) {
             if (n.isEditable) return n
             // 沿 parent 上行拿到的每个节点都是新实例，走过的要回收（OCR #819）。
+            // root 归调用方持有，绝不能在这里回收：否则 setText 回退到
+            // findFirstEditable(root) 时根节点已失效。
             val parent = n.parent
-            runCatching { n.recycle() }
+            if (n !== root) runCatching { n.recycle() }
             n = parent
         }
         return null
@@ -282,25 +303,37 @@ class PhoneAccessibilityService : AccessibilityService() {
         stack.addLast(root to 0)
         var visited = 0
         var found: AccessibilityNodeInfo? = null
-        while (stack.isNotEmpty() && visited < 900) {
-            val (node, depth) = stack.removeLast()
-            visited++
-            if (node.isEditable && node.isVisibleToUser) {
-                found = node
-                break
-            }
-            val canDescend = depth < 50
-            if (canDescend) {
-                for (i in 0 until node.childCount) {
-                    val child = node.getChild(i) ?: continue
-                    stack.addLast(child to depth + 1)
+        // 异常中断时也要清栈：getChild/isEditable/isVisibleToUser 都可能抛，
+        // 否则栈里剩余的节点实例会全部泄漏。
+        var current: AccessibilityNodeInfo? = null
+        try {
+            while (stack.isNotEmpty() && visited < 900) {
+                val (node, depth) = stack.removeLast()
+                current = node
+                visited++
+                if (node.isEditable && node.isVisibleToUser) {
+                    found = node
+                    current = null
+                    break
                 }
+                val canDescend = depth < 50
+                if (canDescend) {
+                    for (i in 0 until node.childCount) {
+                        val child = node.getChild(i) ?: continue
+                        stack.addLast(child to depth + 1)
+                    }
+                }
+                if (node !== root) runCatching { node.recycle() }
+                current = null
             }
-            if (node !== root) runCatching { node.recycle() }
-        }
-        while (stack.isNotEmpty()) {
-            val (node, _) = stack.removeLast()
-            if (node !== root) runCatching { node.recycle() }
+        } finally {
+            // 异常时当前节点尚未回收，一并处理（root 归调用方持有）。
+            val cur = current
+            if (cur != null && cur !== root) runCatching { cur.recycle() }
+            while (stack.isNotEmpty()) {
+                val (node, _) = stack.removeLast()
+                if (node !== root) runCatching { node.recycle() }
+            }
         }
         return found
     }
@@ -340,11 +373,15 @@ class PhoneAccessibilityService : AccessibilityService() {
         val callback =
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    val buffer = screenshot.hardwareBuffer
+                    // hardwareBuffer 访问本身也可能抛：必须放在 try 内，
+                    // 且 countDown 放在最外层 finally，否则等待方会一直阻塞到超时。
+                    var buffer: android.hardware.HardwareBuffer? = null
                     try {
+                        val b = screenshot.hardwareBuffer
+                        buffer = b
                         val bmp =
                             Bitmap
-                                .wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                .wrapHardwareBuffer(b, screenshot.colorSpace)
                                 ?.copy(Bitmap.Config.ARGB_8888, false)
                         if (bmp != null) {
                             if (abandoned.get()) {
@@ -361,7 +398,7 @@ class PhoneAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                     } finally {
                         // 系统级图形缓冲无论成功失败都要释放。
-                        runCatching { buffer.close() }
+                        buffer?.let { runCatching { it.close() } }
                         latch.countDown()
                     }
                 }

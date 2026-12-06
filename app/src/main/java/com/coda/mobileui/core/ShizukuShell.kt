@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.pm.PackageManager
+import android.util.Log
 import rikka.shizuku.Shizuku
 
 /**
@@ -12,17 +13,26 @@ import rikka.shizuku.Shizuku
 object ShizukuShell {
     const val REQUEST_CODE = 4217
 
-    fun available(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    private const val TAG = "ShizukuShell"
+
+    // runCatching 会把 binder 死亡、SecurityException 等一并吞成 false，与「未安装/未授权」
+    // 无法区分；至少把异常打出来，授权问题才有据可查。
+    fun available(): Boolean =
+        runCatching { Shizuku.pingBinder() }
+            .onFailure { Log.w(TAG, "Shizuku pingBinder 失败", it) }
+            .getOrDefault(false)
 
     fun isReady(): Boolean =
         available() &&
             runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }
+                .onFailure { Log.w(TAG, "Shizuku checkSelfPermission 失败", it) }
                 .getOrDefault(false)
 
     /** 申请授权；Shizuku 自己会弹确认框，这里不重复解释。 */
     fun requestPermission() {
         if (!available() || isReady()) return
         runCatching { Shizuku.requestPermission(REQUEST_CODE) }
+            .onFailure { Log.w(TAG, "Shizuku requestPermission 失败", it) }
     }
 
     /** 把 Activity 的授权结果转成布尔值，供调用方继续执行。 */
@@ -42,6 +52,12 @@ object ShizukuShell {
 
     /** 合法的组件名：包名/类名，只允许字母数字下划线与点。 */
     private val COMPONENT = Regex("^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$")
+
+    /** 合法的虚拟显示规格：宽x高，可带 /dpi；用于拦截拼进 shell 的注入字符。 */
+    private val DISPLAY_SPEC = Regex("^\\d+x\\d+(/\\d+)?$")
+
+    /** 无障碍服务列表 read-modify-write 的串行锁：并发启停时避免读旧值后互相覆盖。 */
+    private val accessibilityWriteLock = Any()
 
     /** 单条命令输出读取期限：settings/input 正常毫秒级返回，30s 已极宽裕。 */
     private const val EXEC_TIMEOUT_MS = 30_000L
@@ -80,7 +96,7 @@ object ShizukuShell {
             try {
                 // OCR #819：readText/waitFor 都可能被挂死的远端命令卡住——tap/swipe/key
                 // 是交互热路径，不能无限等。读输出放独立线程，主调用侧带期限收口；
-                // 超时/中断都 destroy 进程并按失败返回，绝不把调用线程钉死。
+                // 超时 destroy 进程并按失败返回，协程取消/线程中断则原样抛出，绝不把调用线程钉死。
                 val outRef = java.util.concurrent.atomic.AtomicReference<String>("")
                 val errRef = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
                 val reader =
@@ -94,19 +110,18 @@ object ShizukuShell {
                 reader.start()
                 reader.join(EXEC_TIMEOUT_MS)
                 if (reader.isAlive) {
-                    runCatching { process.destroy() }
+                    // destroy() 只发 SIGTERM，读线程可能仍卡在 readText() 上泄漏；
+                    // 强制终止子进程让读线程尽快解阻，随后 finally 关流才不会和它抢管道。
+                    runCatching { process.destroyForcibly() }
                     reader.join(500)
                     throw IllegalStateException("命令输出读取超时（${EXEC_TIMEOUT_MS / 1000}s），已终止")
                 }
                 errRef.get()?.let { throw it }
                 val output = outRef.get()
-                // waitFor 同样给期限：stdout EOF 后远端进程仍可能不退出。
-                val waitDeadline = System.currentTimeMillis() + 5_000L
-                while (process.isAlive && System.currentTimeMillis() < waitDeadline) {
-                    Thread.sleep(20)
-                }
-                if (process.isAlive) {
-                    runCatching { process.destroy() }
+                // waitFor 直接带期限：stdout EOF 后远端进程仍可能不退出。
+                // 用带超时的 waitFor 取代轮询 sleep，不再让一个线程每 20ms 空转唤醒。
+                if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    runCatching { process.destroyForcibly() }
                     throw IllegalStateException("命令未在期限内退出，已终止：${output.trim().take(200)}")
                 }
                 val code = process.waitFor()
@@ -121,22 +136,43 @@ object ShizukuShell {
                 runCatching { process.inputStream.close() }
                 runCatching { process.errorStream.close() }
                 runCatching { process.outputStream.close() }
-                if (process.isAlive) runCatching { process.destroy() }
+                if (process.isAlive) runCatching { process.destroyForcibly() }
+            }
+        }.onFailure { t ->
+            // 取消协程 / 中断线程不能被当作普通命令失败吞掉：前者会让已取消的作用域
+            // 继续跑满超时，后者丢失中断标记。原样抛回调用方。
+            when (t) {
+                is kotlinx.coroutines.CancellationException -> {
+                    throw t
+                }
+
+                is InterruptedException -> {
+                    Thread.currentThread().interrupt()
+                    throw t
+                }
             }
         }
     }
 
+    /** 读取原始设置值：`null` 或空串表示系统里没有任何启用记录。 */
+    private fun readRawEnabledAccessibility(): Result<String> = exec("settings get secure enabled_accessibility_services")
+
+    /** 只拆出合法条目；含空格/换行等无法安全回写的条目会被过滤。 */
+    private fun parseEnabledAccessibility(raw: String): List<String> =
+        raw
+            .split(':')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "null" && COMPONENT.matches(it) }
+
+    /** 原始设置里是否有被过滤掉、但仍属有效记录的条目（有则不能回写过滤后的列表）。 */
+    private fun hasUnparsableEnabledAccessibility(raw: String): Boolean =
+        raw
+            .split(':')
+            .map { it.trim() }
+            .any { it.isNotEmpty() && it != "null" && !COMPONENT.matches(it) }
+
     /** 当前已启用的无障碍服务列表（过滤掉非法项，避免把设置里的脏数据拼进命令）。 */
-    private fun readEnabledAccessibility(): Result<List<String>> {
-        val raw =
-            exec("settings get secure enabled_accessibility_services")
-                .getOrElse { return Result.failure(it) }
-        return Result.success(
-            raw.split(':')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && it != "null" && COMPONENT.matches(it) },
-        )
-    }
+    private fun readEnabledAccessibility(): Result<List<String>> = readRawEnabledAccessibility().map { parseEnabledAccessibility(it) }
 
     /** 打开指定无障碍服务，参数形如 `com.coda.mobileui/com.coda.mobileui.XxxService`。 */
     fun enableAccessibility(service: String): Result<String> {
@@ -146,16 +182,19 @@ object ShizukuShell {
         // 直接 put 会覆盖整个列表，把用户在系统设置里开过的其它无障碍服务一起关掉；
         // 这里先读现有列表再追加，本应用已在列表里时不重复添加。
         // 读失败必须中止：把「读不到」当成「列表为空」会写掉用户已启用的其它服务。
-        val list =
-            readEnabledAccessibility().getOrElse {
-                return Result.failure(IllegalStateException("读取无障碍服务列表失败，已放弃写入", it))
-            }
-        val merged = if (list.contains(service)) list else list + service
-        return exec(
-            // && 串联（#760）：分号只查末条退出码，服务列表写失败仍报成功。
-            "settings put secure enabled_accessibility_services '${merged.joinToString(":")}' && " +
-                "settings put secure accessibility_enabled 1",
-        )
+        // 读+写整体加锁，与 disableAccessibility 互斥，避免并发启停时后写者覆盖前者。
+        return synchronized(accessibilityWriteLock) {
+            val list =
+                readEnabledAccessibility().getOrElse {
+                    return Result.failure(IllegalStateException("读取无障碍服务列表失败，已放弃写入", it))
+                }
+            val merged = if (list.contains(service)) list else list + service
+            exec(
+                // && 串联（#760）：分号只查末条退出码，服务列表写失败仍报成功。
+                "settings put secure enabled_accessibility_services '${merged.joinToString(":")}' && " +
+                    "settings put secure accessibility_enabled 1",
+            )
+        }
     }
 
     /**
@@ -168,19 +207,30 @@ object ShizukuShell {
         if (!COMPONENT.matches(service)) {
             return Result.failure(IllegalArgumentException("非法的服务组件名：$service"))
         }
-        val current =
-            readEnabledAccessibility().getOrElse {
-                return Result.failure(IllegalStateException("读取无障碍服务列表失败，已放弃写入", it))
+        return synchronized(accessibilityWriteLock) {
+            val raw =
+                readRawEnabledAccessibility().getOrElse {
+                    return Result.failure(IllegalStateException("读取无障碍服务列表失败，已放弃写入", it))
+                }
+            // 设置里有被过滤掉、但可能仍属有效的条目时，回写过滤后的列表会把它们丢掉，
+            // 进一步还可能把 rest 误判为空而清空设置、关掉 accessibility_enabled。
+            // 这种情况下放弃本次修改，绝不动用户仍启用的其它服务。
+            if (hasUnparsableEnabledAccessibility(raw)) {
+                return Result.failure(
+                    IllegalStateException("无障碍设置含无法识别的条目，已放弃写入以免误关其它服务"),
+                )
             }
-        val rest = current.filter { it != service }
-        val command =
-            if (rest.isEmpty()) {
-                "settings put secure enabled_accessibility_services null && " +
-                    "settings put secure accessibility_enabled 0"
-            } else {
-                "settings put secure enabled_accessibility_services '${rest.joinToString(":")}'"
-            }
-        return exec(command)
+            val current = parseEnabledAccessibility(raw)
+            val rest = current.filter { it != service }
+            val command =
+                if (rest.isEmpty()) {
+                    "settings put secure enabled_accessibility_services null && " +
+                        "settings put secure accessibility_enabled 0"
+                } else {
+                    "settings put secure enabled_accessibility_services '${rest.joinToString(":")}'"
+                }
+            exec(command)
+        }
     }
 
     fun tap(
@@ -222,8 +272,13 @@ object ShizukuShell {
      * 副屏起来后可以用 [launchOnDisplay] 把某个组件放上去，配合 tap/swipe 做 GUI 操作，
      * 主屏保持不被占用。
      */
-    fun enableVirtualDisplay(spec: String = "1280x720/160"): Result<String> =
-        exec("settings put global overlay_display_devices \"$spec\"")
+    fun enableVirtualDisplay(spec: String = "1280x720/160"): Result<String> {
+        // spec 会直接拼进 sh -c 的双引号里，非法字符可借此跳出引号执行任意命令。
+        if (!DISPLAY_SPEC.matches(spec)) {
+            return Result.failure(IllegalArgumentException("非法的显示规格：$spec"))
+        }
+        return exec("settings put global overlay_display_devices \"$spec\"")
+    }
 
     fun disableVirtualDisplay(): Result<String> =
         exec("settings put global overlay_display_devices null")
@@ -232,5 +287,11 @@ object ShizukuShell {
     fun launchOnDisplay(
         component: String,
         displayId: Int = 1,
-    ): Result<String> = exec("am start --display $displayId -n $component")
+    ): Result<String> {
+        // component 直接拼进 shell，未校验时 `;`、`$()` 等可注入任意命令。
+        if (!COMPONENT.matches(component)) {
+            return Result.failure(IllegalArgumentException("非法的组件名：$component"))
+        }
+        return exec("am start --display $displayId -n $component")
+    }
 }

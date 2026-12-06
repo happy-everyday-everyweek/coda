@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 图标配色（深色模式）：底盘压深，角色提亮。 -->
-    <color name="icon_bg_auto">#1C1C1C</color>
+    <color name="icon_bg_auto">#202020</color>
     <color name="icon_role_auto">#D8D8D8</color>
-    <color name="icon_bg_black">#131313</color>
+    <color name="icon_bg_black">#2A2A2A</color>
     <color name="icon_role_black">#727272</color>
     <color name="icon_bg_blue">#154496</color>
     <color name="icon_role_blue">#739CE2</color>

@@ -19,9 +19,34 @@ internal object RpcFrame {
         if (raw == null || raw == JSONObject.NULL) return null
         return when (raw) {
             // 1 与 1.0 要落到同一个 key：JSON 解析可能把整数给成 Double。
-            is Number -> raw.toLong().toString()
+            // 但不能一律 toLong()：小数会截断（1.5 折成 1）、超 Long 范围会饱和
+            // （1e19 折成 Long.MAX_VALUE），不同的 id 塌缩到同一个 key，
+            // 响应/应答权就会串到错误的条目上。整数类型直接精确转换；
+            // 浮点只在「恰为 2^53 以内的整数」时归一，其余保留原文本形式
+            // （register 与 claim 两侧对同一原始值归一，key 仍一致）。
+            is Number -> {
+                when (raw) {
+                    is Int, is Long, is Short, is Byte -> {
+                        raw.toLong().toString()
+                    }
 
-            else -> raw.toString()
+                    else -> {
+                        val d = raw.toDouble()
+                        if (d.isFinite() &&
+                            kotlin.math.floor(d) == d &&
+                            kotlin.math.abs(d) <= 9.007199254740992E15
+                        ) {
+                            d.toLong().toString()
+                        } else {
+                            raw.toString()
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                raw.toString()
+            }
         }
     }
 
@@ -51,7 +76,13 @@ internal object RpcFrame {
     const val VALUE_KEY = "value"
 
     /** 载荷是不是被包装过的非对象结果。 */
-    fun isWrapped(data: JSONObject): Boolean = data.optBoolean(WRAPPED_KEY)
+    fun isWrapped(data: JSONObject): Boolean =
+        // 只认完整包装形状（标记 + 原值，且没有别的键，OCR #920）：真实业务对象
+        // 恰好带一个 "__scalar": true 键时，不能被当成标量包装——否则 unwrapped()
+        // 返回 null，调用方会静默丢掉真正的载荷。
+        data.length() == 2 &&
+            data.optBoolean(WRAPPED_KEY) &&
+            data.has(VALUE_KEY)
 
     /** 取被包装的原值；不是包装结果时返回 null。 */
     fun unwrapped(data: JSONObject): Any? = if (isWrapped(data)) data.opt(VALUE_KEY) else null

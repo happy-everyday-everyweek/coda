@@ -55,9 +55,20 @@ object AsrTester {
     class Recorder(
         private val ctx: Context,
     ) {
+        @Volatile
         private var record: android.media.AudioRecord? = null
+
+        @Volatile
         private var file: File? = null
+
+        @Volatile
         private var worker: Thread? = null
+
+        /** teardown 的多路径并发保护：快照并清空三个句柄必须原子。 */
+        private val teardownLock = Any()
+
+        /** 等读线程退出的上限；超时只是丢尾部音频，不能把调用方永久挂住。 */
+        private val joinTimeoutMs = 5_000L
 
         /** 目标采样率。8k 在部分机型不支持，16k 是转写端点的通用输入。 */
         private val sampleRate = 16_000
@@ -116,11 +127,13 @@ object AsrTester {
                     null
                 }
             // 一次性模式先占 44 字节，停止时回填真实长度，避免整段留在内存。
+            // 先登记 record/file 再启动：启动中途失败时 catch 里的 teardown 才能按
+            // 字段统一释放并复位，不会留下指向已释放对象的悬空引用。
+            record = rec
+            file = if (liveSink == null) f else null
             return try {
                 out?.write(ByteArray(44))
                 rec.startRecording()
-                record = rec
-                file = if (liveSink == null) f else null
                 worker =
                     Thread {
                         val buf = ByteArray(bufSize)
@@ -151,26 +164,20 @@ object AsrTester {
             } catch (e: Throwable) {
                 AppLog.i(TAG, "录音启动失败：${e.javaClass.simpleName}: ${e.message}")
                 // 启动到一半失败也要还回录音器，否则麦克风句柄一直被占，后续录音全部失败。
-                runCatching { rec.release() }
                 runCatching { out?.close() }
-                f.delete()
+                // 统一走 teardown：释放录音器、删掉临时 wav 并复位 record/file/worker，
+                // 避免字段还指着已释放/已删除的对象，也避免 wav 永远留在缓存里。
+                teardown(deleteFile = true)
                 false
             }
         }
 
         /** 停止录音并返回音频文件；没有有效录音则返回 null。 */
         fun stop(): File? {
-            val rec = record ?: return null
-            val f = file
-            record = null
-            file = null
-            // 先 stop 再 join：读线程阻塞在 read() 里，只有 stop 才能让它返回。
-            // 先 join 只能干等到超时，随后 release 时线程还在读，属于资源竞争。
-            runCatching { rec.stop() }
-            worker?.join(1500)
-            worker = null
-            runCatching { rec.release() }
-            if (f == null || !f.exists()) return null
+            if (record == null) return null
+            // teardown 会等读线程真正退出后再 release，之后再回填 wav 头才安全。
+            val f = teardown(deleteFile = false) ?: return null
+            if (!f.exists()) return null
             // 回填 RIFF 头：data 段长度 = 总长 - 44。
             val ok =
                 runCatching {
@@ -192,19 +199,59 @@ object AsrTester {
         /** 放弃录音并清理临时文件。 */
         fun cancel() {
             stopQuietly()
-            file?.delete()
-            file = null
         }
 
         private fun stopQuietly() {
-            val rec = record
-            record = null
-            // 同 stop()：先停才能让阻塞中的 read 返回，否则 join 只能等满超时。
+            teardown(deleteFile = true)
+        }
+
+        /**
+         * 统一的收尾：停音轨、等读线程真正退出、释放录音器，并复位三个字段。
+         *
+         * [deleteFile] 为 true 时连同临时 wav 一起删掉（取消 / 重新开始）；
+         * [stop] 需要保留文件用于上传，所以传 false 并自己接管。
+         * 返回值是这一轮登记的文件（可能为 null），供 [stop] 回填头。
+         */
+        private fun teardown(deleteFile: Boolean): File? {
+            // 快照与清空必须原子：teardown 会被 stop/cancel/close/超时任务等多条路径调用，
+            // 两个线程都可能在另一方置空之前读到同一个 handle，进而重复 stop/release。
+            val rec: android.media.AudioRecord?
+            val f: File?
+            val w: Thread?
+            synchronized(teardownLock) {
+                rec = record
+                f = file
+                w = worker
+                record = null
+                file = null
+                worker = null
+            }
+            // 先 stop 再 join：读线程阻塞在 read() 里，只有 stop 才能让它返回。
+            // 先 join 只能干等到超时，随后 release 时线程还在读，属于资源竞争。
             runCatching { rec?.stop() }
-            worker?.join(800)
-            worker = null
-            rec?.let {
-                runCatching { it.release() }
+            joinWorker(w)
+            runCatching { rec?.release() }
+            if (deleteFile) runCatching { f?.delete() }
+            return f
+        }
+
+        /**
+         * 等读线程真正退出后再 release / 回填头。
+         *
+         * 原来只 join 固定时长（1500/800ms）：慢线程可能还在 read() 或
+         * FileOutputStream.write() 里，此时释放录音器或改写 wav 头会造成
+         * 截断损坏甚至 use-after-release。stop() 之后 read() 会返回，
+         * 这里不设超时，确保线程确实结束。
+         */
+        private fun joinWorker(w: Thread?) {
+            if (w != null && w !== Thread.currentThread()) {
+                // 有界等待兜底：stop() 被平台拒绝或读线程卡死时，无界 join 会把调用方
+                // （stop/cancel/close 都走这里）永久挂住，麦克风也一直不释放。
+                // 句柄已经在本轮 teardown 里接管，超时最多丢尾部音频，好过卡死。
+                runCatching { w.join(joinTimeoutMs) }
+                if (w.isAlive) {
+                    AppLog.w(TAG, "读线程 ${joinTimeoutMs}ms 内未退出，继续释放（尾部音频可能被截断）")
+                }
             }
         }
 
@@ -282,6 +329,13 @@ object AsrTester {
             return Result.Fail("供应商未填写模型名")
         }
         val url = endpoint(provider.baseUrl)
+        // 非 HTTPS 端点会明文发送 Bearer 密钥和整段录音，必须在发请求前拒绝。
+        // 这里放在 transcribe（网络请求入口），而不在 endpoint()：后者还被设置页
+        // 用于展示目标地址，抛异常会让界面直接崩掉。
+        if (!url.startsWith("https://", ignoreCase = true)) {
+            runCatching { audio.delete() }
+            return Result.Fail("转写端点必须使用 HTTPS：$url")
+        }
         val started = System.currentTimeMillis()
         return try {
             val body =
@@ -501,17 +555,23 @@ object AsrTester {
         /** 收尾并返回全文。 */
         fun finish(): Result {
             val s = session ?: return Result.Fail("实时会话未建立")
-            failure?.let {
-                s.cancel()
-                return Result.Fail(it.message ?: "${it.javaClass.simpleName}")
-            }
             return try {
+                failure?.let {
+                    runCatching { s.cancel() }
+                    return Result.Fail(it.message ?: "${it.javaClass.simpleName}")
+                }
                 val started = System.currentTimeMillis()
                 val text = s.finish()
                 Result.Ok(text, "doubao-voice", System.currentTimeMillis() - started)
             } catch (e: Throwable) {
                 AppLog.i(TAG, "实时识别收尾失败：${e.javaClass.simpleName}: ${e.message}")
+                // s.finish() 抛异常时也要关会话，否则连接和网络资源不会释放。
+                runCatching { s.cancel() }
                 Result.Fail(e.message ?: "实时识别失败")
+            } finally {
+                // 无论成功、失败还是取消都清空引用：重复调用 feed/finish/cancel
+                // 不能再去操作一个已结束/已取消的会话。
+                session = null
             }
         }
 
@@ -557,6 +617,8 @@ object AsrTester {
         }
         // 走到这里还没取到 text/results/segments：如果它其实是 JSON，那就是业务错误
         // （HTTP 200 + {"error":{...}} 或 {"code":...}），不能把整段 JSON 当识别结果（#196）。
+        // 但只有「解析成功且确实带 error/code」才算错误：response_format=text 的合法
+        // 转写文本可能恰好以 { 或 [ 开头，解析失败时应当原样返回，不能因此判失败。
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val obj = runCatching { JSONObject(trimmed) }.getOrNull()
             // has("code") 放进对 obj 本身的 takeIf（#756）：安全调用链不会把
@@ -564,7 +626,9 @@ object AsrTester {
             val err =
                 obj?.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
                     ?: obj?.takeIf { it.has("code") }?.optString("message")?.takeIf { it.isNotBlank() }
-            throw IllegalStateException(err ?: "转写服务返回了无法识别的 JSON 响应")
+            if (obj != null && (err != null || obj.has("error") || obj.has("code"))) {
+                throw IllegalStateException(err ?: "转写服务返回了无法识别的 JSON 响应")
+            }
         }
         // 真的是裸文本（response_format=text 的返回），原样用。
         return trimmed

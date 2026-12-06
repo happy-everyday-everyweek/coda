@@ -122,6 +122,14 @@ open class FilesPage(
      */
     private var editorCharset: java.nio.charset.Charset = Charsets.UTF_8
 
+    /**
+     * 读入时严格解码失败，正文里是 U+FFFD 替换字符（OCR）。
+     *
+     * 这种正文按任何编码写回都会把替换字符固化到磁盘，原文不可逆丢失；
+     * 因此只允许查看，保存入口必须先拦住。
+     */
+    private var editorLossyDecode = false
+
     /** 行号槽与缩进参考线的合并刷新：按键后不必立刻整篇重建。 */
     private val chromeTick = Runnable { refreshChromeHeavy() }
 
@@ -229,7 +237,7 @@ open class FilesPage(
         readInto(
             file,
             onFail = { toast(it) },
-            done = { text, charset -> showEditor(file, text, saved.optBoolean("markdown"), charset) },
+            done = { text, charset, lossy -> showEditor(file, text, saved.optBoolean("markdown"), charset, lossy) },
         )
     }
 
@@ -362,12 +370,8 @@ open class FilesPage(
 
     private fun rightPath(): String = rightDir?.absolutePath ?: current.absolutePath
 
-    private fun rightFiles(): List<File> {
-        val dir = rightDir ?: current
-        return runCatching {
-            dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })).orEmpty()
-        }.getOrDefault(emptyList())
-    }
+    /** 右栏目录列举的代际（OCR）：右栏切目录后旧结果作废，不能覆盖新目录。 */
+    private var rightListGeneration = 0
 
     override fun onShown() {
         // 编辑器页没有 listColumn：先判编辑器，否则这个短路会让切回编辑标签永远
@@ -421,7 +425,7 @@ open class FilesPage(
         readInto(
             file,
             onFail = { if (token == reloadGeneration && editing === file) toast(it) },
-            done = { text, charset ->
+            done = { text, charset, lossy ->
                 // 读在途时用户可能已打字（变脏）、切换文件或关掉编辑器：
                 // 迟到的结果直接丢弃，不能覆盖更新的内容。
                 // OCR r12：读之前的 flush 只关了那一段窗口——读+解码在途时
@@ -430,13 +434,15 @@ open class FilesPage(
                 if (token != reloadGeneration || editing !== file || dirty) return@readInto
                 originalText = text
                 editorCharset = charset
+                editorLossyDecode = lossy
                 loadedMtime = mtime
                 suppressEdits = true
                 editorInput.setText(text)
                 suppressEdits = false
                 runHighlight()
+                refreshEditorTitle()
                 editorInput.post { refreshEditorChrome() }
-                toast("已重新载入磁盘内容")
+                toast(if (lossy) "已重新载入磁盘内容（编码无法识别，保存已禁用）" else "已重新载入磁盘内容")
             },
         )
     }
@@ -507,6 +513,10 @@ open class FilesPage(
         if (::editor.isInitialized && editor.visibility == View.VISIBLE) {
             // 编辑器页不该出现「新建文件」这类与当前内容无关的动作。
             listOf("保存", "关闭编辑器", "刷新")
+        } else if (archive != null) {
+            // 包内浏览：目录类动作（新建/回到工作区目录）会把内容写到包外的父目录，
+            // 必须只给包内动作（OCR）。
+            listOf("退出压缩包", "上一级", "刷新")
         } else {
             listOf("回到工作区目录", "上一级", "刷新", "新建文件", "新建文件夹", if (dualPane) "切换为单栏" else "双栏显示")
         }
@@ -515,6 +525,11 @@ open class FilesPage(
         when (label) {
             "保存" -> {
                 saveEditor()
+            }
+
+            "退出压缩包" -> {
+                // 包内菜单专用：回到压缩包所在的真实目录。
+                exitArchive()
             }
 
             "关闭编辑器" -> {
@@ -526,7 +541,20 @@ open class FilesPage(
             }
 
             "上一级" -> {
-                current.parentFile?.let { open(it) }
+                val pack = archive
+                if (pack != null) {
+                    // 包内「上一级」按包内路径返回：改 current 再重渲染会被包内分支
+                    // 直接短路掉，看起来像没反应（OCR）。
+                    if (archivePath.isEmpty()) {
+                        exitArchive()
+                    } else {
+                        archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
+                        if (archivePath.isNotEmpty()) archivePath += "/"
+                        renderList()
+                    }
+                } else {
+                    current.parentFile?.let { open(it) }
+                }
             }
 
             "刷新" -> {
@@ -570,6 +598,8 @@ open class FilesPage(
         if (!dualPane || !::rightColumn.isInitialized) return
         val dir = rightDir ?: current
         rightColumn.removeAllViews()
+        // 与左栏一致：骨架（标题、操作）先立住，列举只替换下方的条目区，
+        // 大目录也不会让右栏整块空白。
         rightColumn.addView(groupHeader("右栏"))
         rightColumn.addViews(
             cardGroup(
@@ -591,9 +621,43 @@ open class FilesPage(
             ),
         )
         rightColumn.addView(groupSpacing())
-        val files = rightFiles()
-        val dirs = files.filter { it.isDirectory }
-        val docs = files.filterNot { it.isDirectory }
+        // 目录列举放后台（OCR）：大目录 listFiles + 排序在主线程会明显卡顿。
+        // `rightDir` 可能在列举途中被切换，用独立代际丢弃旧结果。
+        val token = ++rightListGeneration
+        val loading = hint("正在读取目录…")
+        rightColumn.addView(loading)
+        host.background(
+            work = {
+                runCatching {
+                    dir
+                        .listFiles()
+                        ?.map { it to it.isDirectory }
+                        ?.sortedWith(compareBy({ !it.second }, { it.first.name.lowercase() }))
+                }.getOrNull()
+            },
+            then = then@{ items ->
+                if (token != rightListGeneration || (rightDir ?: current) != dir) return@then
+                rightColumn.removeView(loading)
+                renderRightEntries(items)
+            },
+            onError = onError@{
+                if (token != rightListGeneration) return@onError
+                rightColumn.removeView(loading)
+                rightColumn.addView(hint("无法读取此目录"))
+                rightColumn.addView(tail())
+            },
+        )
+    }
+
+    /** 右栏条目渲染：只在主线程调用，数据已由后台读好。 */
+    private fun renderRightEntries(items: List<Pair<File, Boolean>>?) {
+        if (items == null) {
+            rightColumn.addView(hint("无法读取此目录"))
+            rightColumn.addView(tail())
+            return
+        }
+        val dirs = items.filter { it.second }.map { it.first }
+        val docs = items.filterNot { it.second }.map { it.first }
         if (dirs.isNotEmpty()) {
             rightColumn.addView(groupHeader("目录"))
             rightColumn.addViews(cardGroup(dirs.map { rightEntryRow(it, true) }))
@@ -606,13 +670,6 @@ open class FilesPage(
             rightColumn.addViews(cardGroup(docs.map { rightEntryRow(it, false) }))
         }
         rightColumn.addView(tail())
-        rightColumn.alpha = 0f
-        rightColumn
-            .animate()
-            .alpha(1f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
     }
 
     private fun rightEntryRow(
@@ -713,6 +770,7 @@ open class FilesPage(
                 when (outcome) {
                     "ok" -> {
                         host.onFilesMoved(file.absolutePath, target.absolutePath)
+                        rebindBrowsedPaths(file.absolutePath, target)
                         toast("已移动到 ${dir.name}")
                     }
 
@@ -750,18 +808,44 @@ open class FilesPage(
     ): String {
         if (target.exists()) return "exists"
         if (file.renameTo(target)) return "ok"
+        val copied = copyIntoTarget(file, target)
+        if (copied != "ok") return copied
+        return if (file.deleteRecursively()) "ok" else "copied-not-removed"
+    }
+
+    /**
+     * 复制成 [target]，但只在 target 确由本次操作创建时才保留它（OCR）。
+     *
+     * 直接 `copyRecursively(target, overwrite = false)` 会在目标被别处并发创建时抛异常，
+     * 旧实现在 catch 里 `target.deleteRecursively()` 就把别人的数据删了。这里改成
+     * 先复制到同目录的唯一临时名，成功后再改名到 target：改名失败说明 target 已被
+     * 别处占用，只删自己的临时副本，不碰 target。
+     *
+     * @return "ok" / "exists"（目标被别处创建）/ "fail"
+     */
+    private fun copyIntoTarget(
+        file: File,
+        target: File,
+    ): String {
+        val parent = target.parentFile ?: return "fail"
+        val tmp = File(parent, ".${target.name}.coda-${System.nanoTime()}.tmp")
         val copied =
             try {
-                file.copyRecursively(target, overwrite = false)
+                file.copyRecursively(tmp, overwrite = false)
             } catch (t: Throwable) {
-                runCatching { target.deleteRecursively() }
+                runCatching { tmp.deleteRecursively() }
                 return "fail"
             }
         if (!copied) {
-            runCatching { target.deleteRecursively() }
+            runCatching { tmp.deleteRecursively() }
             return "fail"
         }
-        return if (file.deleteRecursively()) "ok" else "copied-not-removed"
+        if (!tmp.renameTo(target)) {
+            // 目标在复制期间被别处创建/占用：只清理本次的临时副本。
+            runCatching { tmp.deleteRecursively() }
+            return if (target.exists()) "exists" else "fail"
+        }
+        return "ok"
     }
 
     private fun copyFileToDir(
@@ -784,22 +868,11 @@ open class FilesPage(
         host.background(
             work = {
                 // 与移动同理：检查放进任务里，失败时清掉半成品（#510）。
+                // 复制走临时名 + 改名，失败只删自己的临时副本，不误删并发创建的目标（OCR）。
                 if (target.exists()) {
                     "exists"
                 } else {
-                    val ok =
-                        try {
-                            file.copyRecursively(target, overwrite = false)
-                        } catch (t: Throwable) {
-                            runCatching { target.deleteRecursively() }
-                            false
-                        }
-                    if (ok) {
-                        "ok"
-                    } else {
-                        runCatching { target.deleteRecursively() }
-                        "fail"
-                    }
+                    copyIntoTarget(file, target)
                 }
             },
             then = { outcome ->
@@ -838,6 +911,40 @@ open class FilesPage(
         renderList()
     }
 
+    /**
+     * 重命名/移动/删除命中正在浏览的目录时，把 current / rightDir 重新绑到有效位置（OCR）。
+     *
+     * 不重绑的话它们仍指向旧路径：列表渲染成空目录，「上一级」也回不到真正的上级。
+     * [newFile] 为 null 表示删除，退回仍然存在的父目录；否则落到新路径下对应的子路径。
+     */
+    private fun rebindBrowsedPaths(
+        oldPath: String,
+        newFile: File?,
+    ) {
+        current = rebindPath(current, oldPath, newFile)
+        rightDir = rightDir?.let { rebindPath(it, oldPath, newFile) }
+    }
+
+    private fun rebindPath(
+        path: File,
+        oldPath: String,
+        newFile: File?,
+    ): File {
+        val old = runCatching { File(oldPath).canonicalPath }.getOrDefault(oldPath)
+        val here = runCatching { path.canonicalPath }.getOrDefault(path.absolutePath)
+        if (here != old && !here.startsWith(old.trimEnd('/') + "/")) return path
+        val candidate =
+            if (newFile != null) {
+                val rel = here.removePrefix(old).trimStart('/')
+                if (rel.isEmpty()) newFile else File(newFile, rel)
+            } else {
+                var anc = path.parentFile
+                while (anc != null && !anc.exists()) anc = anc.parentFile
+                anc ?: host.root
+            }
+        return if (candidate.isDirectory) candidate else (candidate.parentFile ?: host.root)
+    }
+
     private fun renderList() {
         if (!::listColumn.isInitialized) return
         listColumn.removeAllViews()
@@ -864,6 +971,8 @@ open class FilesPage(
         listColumn.addView(groupSpacing())
         // 目录列举放后台（#64）：大目录 listFiles + 排序在主线程会明显卡顿。
         // 捕获本次目录与代际，回来时目录已换就丢弃，避免旧结果覆盖新目录。
+        // 逐条的子目录项数、大小、修改时间也在这里一次算好（OCR）：渲染行时
+        // 再 stat / 读子目录，会让整屏条目变成成百上千次主线程 IO。
         val dirSnapshot = current
         val token = ++listGeneration
         val loading = hint("正在读取目录…")
@@ -871,7 +980,20 @@ open class FilesPage(
         host.background(
             work = {
                 runCatching {
-                    dirSnapshot.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                    dirSnapshot
+                        .listFiles()
+                        ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                        ?.map { f ->
+                            val isDir = runCatching { f.isDirectory }.getOrDefault(false)
+                            EntryInfo(
+                                file = f,
+                                isDir = isDir,
+                                isArchive = !isDir && ArchiveKit.isArchive(f),
+                                childCount = if (isDir) runCatching { f.list()?.size ?: 0 }.getOrDefault(0) else 0,
+                                length = runCatching { f.length() }.getOrDefault(0L),
+                                modifiedAt = runCatching { f.lastModified() }.getOrDefault(0L),
+                            )
+                        }
                 }.getOrNull()
             },
             then = then@{ children ->
@@ -890,24 +1012,24 @@ open class FilesPage(
     }
 
     /** 目录内容渲染：只在主线程调用，数据已由后台读好。 */
-    private fun renderChildren(children: List<File>?) {
+    private fun renderChildren(children: List<EntryInfo>?) {
         if (children == null) {
             listColumn.addView(hint("无法读取此目录"))
             listColumn.addView(tail())
             return
         }
-        val dirs = children.filter { it.isDirectory }
-        val files = children.filterNot { it.isDirectory }
+        val dirs = children.filter { it.isDir }
+        val files = children.filterNot { it.isDir }
         if (dirs.isNotEmpty()) {
             listColumn.addView(groupHeader("目录"))
-            listColumn.addViews(cardGroup(dirs.map { entryRow(it, true) }))
+            listColumn.addViews(cardGroup(dirs.map { entryRow(it) }))
             listColumn.addView(groupSpacing())
         }
         listColumn.addView(groupHeader("文件"))
         if (files.isEmpty()) {
             listColumn.addView(hint("此目录下没有文件"))
         } else {
-            listColumn.addViews(cardGroup(files.map { entryRow(it, false) }))
+            listColumn.addViews(cardGroup(files.map { entryRow(it) }))
         }
         listColumn.addView(tail())
         // 目录切换是整块内容替换，屏幕上没有任何过渡会像是没响应。
@@ -1068,6 +1190,9 @@ open class FilesPage(
         archive = pack
         archiveKind = kind
         archivePath = ""
+        // 作废在途的目录列举（OCR）：旧目录的 listFiles 结果若在打开包之后返回，
+        // 会通过 token/current 守卫，把目录行混进刚渲染的包内列表。
+        listGeneration++
         renderList()
     }
 
@@ -1125,6 +1250,7 @@ open class FilesPage(
         readOnlyPreview = true
         markdownMode = false
         editorCharset = Charsets.UTF_8
+        editorLossyDecode = false
         originalText = content
         previewBytes = content.toByteArray(Charsets.UTF_8).size.toLong()
         dirty = false
@@ -1148,9 +1274,19 @@ open class FilesPage(
             return
         }
         toast("正在解压…")
+        // 在主线程先取快照：archive / archiveKind 是界面状态，后台直接读有竞态。
+        val browsedPack = archive
+        val browsedKind = archiveKind
         host.background(
             work = {
-                val kind = ArchiveKit.kindOf(pack)
+                // 复用进入包时已判定的类型（OCR）：后缀不认识、按内容 sniff 成 ZIP 的包，
+                // 只用 kindOf 会得到 UNKNOWN 并落到 tar 分支，解 zip 必然失败。
+                // 只有正在浏览的就是这个包时才可信 archiveKind；否则退回后缀/内容探测。
+                val kind =
+                    (if (browsedPack == pack) browsedKind else ArchiveKit.Kind.UNKNOWN)
+                        .takeIf { it != ArchiveKit.Kind.UNKNOWN }
+                        ?: ArchiveKit.kindOf(pack).takeIf { it != ArchiveKit.Kind.UNKNOWN }
+                        ?: if (ArchiveKit.looksLikeZip(pack)) ArchiveKit.Kind.ZIP else ArchiveKit.Kind.UNKNOWN
                 if (kind == ArchiveKit.Kind.ZIP) {
                     extractZip(pack, target)
                 } else {
@@ -1343,14 +1479,13 @@ open class FilesPage(
         )
     }
 
-    private fun entryRow(
-        file: File,
-        isDir: Boolean,
-    ): View {
+    private fun entryRow(info: EntryInfo): View {
+        val file = info.file
+        val isDir = info.isDir
         val icon =
             when {
                 isDir -> R.drawable.ic_folder
-                ArchiveKit.isArchive(file) -> R.drawable.ic_archive
+                info.isArchive -> R.drawable.ic_archive
                 else -> fileIcon(file.name)
             }
         val selected = dualPane && selectedFile == file
@@ -1358,14 +1493,13 @@ open class FilesPage(
             when {
                 selected -> "✓ 已选"
                 isDir -> null
-                else -> readableSize(file.length())
+                else -> readableSize(info.length)
             }
         val detail =
             if (isDir) {
-                val count = runCatching { file.list()?.size ?: 0 }.getOrDefault(0)
-                "$count 项 · ${timeFormat.format(Date(file.lastModified()))}"
+                "${info.childCount} 项 · ${timeFormat.format(Date(info.modifiedAt))}"
             } else {
-                "${readableSize(file.length())} · ${timeFormat.format(Date(file.lastModified()))}"
+                "${readableSize(info.length)} · ${timeFormat.format(Date(info.modifiedAt))}"
             }
         return cardRow(
             icon,
@@ -1378,7 +1512,7 @@ open class FilesPage(
                     isDir -> open(file)
 
                     // 已知压缩包也要尊重用户按后缀设置的默认打开方式。
-                    ArchiveKit.isArchive(file) -> openFileSmart(file)
+                    info.isArchive -> openFileSmart(file)
 
                     // 双栏时先选中，再点一次才打开；避免一碰就跳走，选不中文件。
                     dualPane && selectedFile != file -> pickFile(file)
@@ -1513,7 +1647,10 @@ open class FilesPage(
             val ok = runCatching { file.renameTo(target) }.getOrDefault(false)
             if (ok) {
                 host.onFilesMoved(file.absolutePath, target.absolutePath)
+                // 改名的正是正在浏览的目录（或它的上级）时，重新绑定，避免停在旧路径。
+                rebindBrowsedPaths(file.absolutePath, target)
                 renderList()
+                renderRightPane()
             } else {
                 toast("重命名失败")
             }
@@ -1555,7 +1692,10 @@ open class FilesPage(
             val ok = runCatching { file.renameTo(target) }.getOrDefault(false)
             if (ok) {
                 host.onFilesMoved(file.absolutePath, target.absolutePath)
+                // 被移动的若是正在浏览的目录（或它的上级），把 current / rightDir 绑到新位置。
+                rebindBrowsedPaths(file.absolutePath, target)
                 renderList()
+                renderRightPane()
             } else {
                 toast("移动失败")
             }
@@ -1587,7 +1727,11 @@ open class FilesPage(
                 then = { ok ->
                     if (ok) {
                         host.onFilesDeleted(file.absolutePath)
+                        // 删掉的若是正在浏览的目录（或它的上级），退回仍然存在的父目录，
+                        // 否则列表会停在已经不存在的路径上。
+                        rebindBrowsedPaths(file.absolutePath, null)
                         renderList()
+                        renderRightPane()
                     } else {
                         toast("删除失败")
                     }
@@ -2364,6 +2508,8 @@ open class FilesPage(
         if (readOnlyPreview) parts += "只读"
         // 非 UTF-8 显式标出来：保存会按这个编码写回，用户需要能看见。
         if (editorCharset != Charsets.UTF_8) parts += editorCharset.name()
+        // 有损解码：正文含替换字符、保存已被禁用，标题上持续标出来。
+        if (editorLossyDecode) parts += "编码不可识别"
         val base = parts.joinToString(" · ")
         editorTitle.text = if (dirty) "$base •" else base
     }
@@ -2858,14 +3004,20 @@ open class FilesPage(
                     if (!openWithSystem(file)) tryArchiveByContent(file) { showInfo(file, note) }
                 },
                 // 正文已经读出来了，交给编辑器标签直接用，避免同一文件读两遍。
-                done = { text, charset ->
-                    host.openEditor(
-                        file.absolutePath,
-                        preview = true,
-                        markdown = isMarkdownFile(file),
-                        prefetchedText = text,
-                        prefetchedCharset = charset,
-                    )
+                done = { text, charset, lossy ->
+                    if (lossy) {
+                        // 编码无法识别：不预读，交给编辑器页自己重读一遍，让它记录
+                        // 「不可安全保存」；把带替换字符的正文预读过去会绕过这层保护。
+                        host.openEditor(file.absolutePath, preview = true, markdown = isMarkdownFile(file))
+                    } else {
+                        host.openEditor(
+                            file.absolutePath,
+                            preview = true,
+                            markdown = isMarkdownFile(file),
+                            prefetchedText = text,
+                            prefetchedCharset = charset,
+                        )
+                    }
                 },
             )
             return
@@ -3031,45 +3183,66 @@ open class FilesPage(
     private fun readInto(
         file: File,
         onFail: (String) -> Unit,
-        done: (String, java.nio.charset.Charset) -> Unit,
+        done: (String, java.nio.charset.Charset, Boolean) -> Unit,
     ) {
         host.background(
             work = {
                 runCatching { file.readBytes() }
                     .fold(
                         { bytes ->
-                            val (text, charset) = decodeText(bytes)
-                            Read(text, "", charset)
+                            val decoded = decodeText(bytes)
+                            Read(decoded.text, "", decoded.charset, decoded.lossy)
                         },
                         { Read(null, "无法读取，可能是二进制文件", Charsets.UTF_8) },
                     )
             },
             then = { result ->
                 val content = result.text
-                if (content == null) onFail(result.note) else done(content, result.charset)
+                if (content == null) onFail(result.note) else done(content, result.charset, result.lossy)
             },
         )
     }
 
-    /** 按 BOM、UTF-8、GBK 的顺序识别编码；都不成立时按 UTF-8 带替换解码。 */
-    private fun decodeText(bytes: ByteArray): Pair<String, java.nio.charset.Charset> {
+    /** 解码结果；[lossy] 表示严格解码全失败、正文含 U+FFFD 替换字符（OCR）。 */
+    private data class Decoded(
+        val text: String,
+        val charset: java.nio.charset.Charset,
+        val lossy: Boolean,
+    )
+
+    /**
+     * 按 BOM、UTF-8、GBK 的顺序识别编码；都不成立时按 UTF-8 带替换解码并标记 lossy。
+     *
+     * lossy 必须一路传到编辑器：带 U+FFFD 的正文若按 UTF-8 写回，磁盘原文会被
+     * 替换字符覆盖且不可逆，保存入口要据此拒绝写盘（OCR）。
+     */
+    private fun decodeText(bytes: ByteArray): Decoded {
         if (bytes.size >= 3 &&
             bytes[0] == 0xEF.toByte() &&
             bytes[1] == 0xBB.toByte() &&
             bytes[2] == 0xBF.toByte()
         ) {
-            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8) to Charsets.UTF_8
+            val body = bytes.copyOfRange(3, bytes.size)
+            val strict = strictlyDecode(body, Charsets.UTF_8)
+            return if (strict != null) {
+                Decoded(strict, Charsets.UTF_8, false)
+            } else {
+                // BOM 说是 UTF-8、正文却有非法字节：仍展示替换后的内容，但不许写回。
+                Decoded(String(body, Charsets.UTF_8), Charsets.UTF_8, true)
+            }
         }
-        strictlyDecode(bytes, Charsets.UTF_8)?.let { return it to Charsets.UTF_8 }
+        strictlyDecode(bytes, Charsets.UTF_8)?.let { return Decoded(it, Charsets.UTF_8, false) }
         val gbk =
             runCatching {
                 java.nio.charset.Charset
                     .forName("GBK")
             }.getOrNull()
         if (gbk != null) {
-            strictlyDecode(bytes, gbk)?.let { return it to gbk }
+            strictlyDecode(bytes, gbk)?.let { return Decoded(it, gbk, false) }
         }
-        return String(bytes, Charsets.UTF_8) to Charsets.UTF_8
+        // 两种严格解码都失败：不是可确定的文本编码（其他旧编码或近二进制内容）。
+        // 带替换的结果只用于查看，lossy=true 让保存被拒绝，避免 U+FFFD 回写毁掉原文。
+        return Decoded(String(bytes, Charsets.UTF_8), Charsets.UTF_8, true)
     }
 
     /** 严格解码：遇到非法字节返回 null，而不是悄悄替换成 U+FFFD。 */
@@ -3091,6 +3264,7 @@ open class FilesPage(
         content: String,
         markdown: Boolean = false,
         charset: java.nio.charset.Charset = Charsets.UTF_8,
+        lossy: Boolean = false,
     ) {
         editing = file
         // 重开同一文件也要作废在途重载：editing === file 挡不住这种情况。
@@ -3101,6 +3275,7 @@ open class FilesPage(
         detachedName = ""
         externalConflict = false
         editorCharset = charset
+        editorLossyDecode = lossy
         originalText = content
         loadedMtime = runCatching { file.lastModified() }.getOrDefault(0L)
         sizeCachePath = null
@@ -3119,6 +3294,7 @@ open class FilesPage(
         editorTitle.text = if (markdown) "${file.name} · Markdown" else file.name
         // 统一由标题函数拼装，避免覆盖 Markdown 标识或脏点。
         refreshEditorTitle()
+        if (lossy) toast("文件编码无法识别，已按只读查看；保存会损坏原文，已禁用")
         runHighlight()
         // 当前行底、行号与参考线要靠布局里的行位置，等这一帧量完再上一次。
         editorInput.post { refreshEditorChrome() }
@@ -3133,6 +3309,13 @@ open class FilesPage(
     private fun saveEditor(onDone: ((Boolean) -> Unit)? = null) {
         // 关标签/切工作区都会走这里，先把去抖中的判脏落实（#791）。
         flushDirty()
+        // 有损解码的正文含 U+FFFD：写回会把替换字符固化到磁盘、原文不可逆丢失，
+        // 在进入保存策略前直接拦住（OCR）。
+        if (editorLossyDecode) {
+            toast("文件编码无法识别，保存会损坏原文，已阻止保存")
+            onDone?.invoke(false)
+            return
+        }
         val verdict =
             EditorSavePolicy.decide(
                 EditorSavePolicy.State(
@@ -3376,6 +3559,7 @@ open class FilesPage(
         detachedFile = false
         detachedName = ""
         externalConflict = false
+        editorLossyDecode = false
         originalText = ""
         editorRules = null
         dirty = false
@@ -3440,10 +3624,26 @@ open class FilesPage(
             .show()
     }
 
+    /**
+     * 目录列举阶段在后台算好的条目信息（OCR）。
+     *
+     * 渲染行时用的子目录项数、大小、修改时间全部来自这里：否则每渲染一条就要在
+     * 主线程上 stat / 读一次子目录，条目多的目录会成百上千次阻塞 IO。
+     */
+    private data class EntryInfo(
+        val file: File,
+        val isDir: Boolean,
+        val isArchive: Boolean,
+        val childCount: Int,
+        val length: Long,
+        val modifiedAt: Long,
+    )
+
     private data class Read(
         val text: String?,
         val note: String,
         val charset: java.nio.charset.Charset = Charsets.UTF_8,
+        val lossy: Boolean = false,
     )
 
     internal companion object {

@@ -106,16 +106,19 @@ internal object ChatImportRegistry {
         head: String,
     ): Adapter? {
         explicitFormat?.trim()?.lowercase()?.let { want ->
-            adapters.firstOrNull { it.id == want }?.let { return it }
+            // 显式指定但未注册：直接按 null 拒绝，不降级到内容猜测——
+            // 静默选错导入器比明确报「不识别」更糟。
+            return adapters.firstOrNull { it.id == want }
         }
         adapters.firstOrNull { a -> a.markers.any { m -> entryNames.any { it.contains(m) } } }?.let { return it }
         // 按字节而不是字符截断（OCR #822）：多字节内容下 take(HEAD_BYTES)
-        // 实际放进来的字节数远超文档说的 64KB 预算。
+        // 实际放进来的字节数远超文档说的 64KB 预算。只转一次并复用，
+        // head 是试读内容可能很大，为测大小与为截断各转一遍是双倍分配。
+        val bytes = head.toByteArray(Charsets.UTF_8)
         val prefix =
-            if (head.toByteArray(Charsets.UTF_8).size <= HEAD_BYTES) {
+            if (bytes.size <= HEAD_BYTES) {
                 head
             } else {
-                val bytes = head.toByteArray(Charsets.UTF_8)
                 String(bytes, 0, HEAD_BYTES, Charsets.UTF_8)
             }
         return adapters.firstOrNull { a -> a.headMarkers.any { prefix.contains(it) } }

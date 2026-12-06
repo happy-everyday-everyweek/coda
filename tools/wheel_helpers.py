@@ -44,6 +44,9 @@ def _sorted_files(out: pathlib.Path) -> list[pathlib.Path]:
 def write_record_and_zip(out: pathlib.Path, dist_info: str, target: pathlib.Path) -> None:
     """按确定顺序写 RECORD 并打包：条目排序、时间戳固定、RECORD 自身哈希留空。"""
     di = out / dist_info
+    # 先清掉上一轮残留的 RECORD：否则 _sorted_files 会把旧 RECORD 计入，
+    # RECORD 里出现重复的自引用行，且旧哈希对不上新内容。
+    (di / "RECORD").unlink(missing_ok=True)
     records: list[str] = []
     for path in _sorted_files(out):
         records.append(record_line(str(path.relative_to(out)), path.read_bytes()))

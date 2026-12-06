@@ -98,12 +98,21 @@ object HooksCore {
             refs += File(dir, ".zcode/config.json").absolutePath
         }
         val seen = mutableSetOf<String>()
+        // 内核按「去重且存在」的候选列表下标赋 discoveryOrder（for (const [discoveryOrder, ref]
+        // of refs.entries())），与文件是否含 hooks、是否解析成功都无关。用 projectSources.size
+        // 会在跳过前置候选时整体错位，导致声明/包摘要与内核不一致、已授予的信任静默失效。
+        var discoveryOrder = 0
+        // 相对路径的基准必须和 path 用同一套规范化：path 已经解析过符号链接，基准却只有
+        // 词法规范化时，/sdcard 与 /storage/emulated/0 这类等价写法会算出 ../.. 的假路径，
+        // 摘要随之分叉（内核两侧都走 resolve，天然在同一套写法里）。
+        val relBase = canonicalWorkspace(wp)
         for (rawPath in refs) {
             // 身份用 canonical 路径：符号链接与 ./ ../ 等价拼写不再被当成两个文件。
             val path = canonicalFile(File(rawPath))
             if (!seen.add(path)) continue
             val f = File(path)
             if (!f.exists()) continue
+            val order = discoveryOrder++
             val parsed =
                 try {
                     JSONObject(f.readText())
@@ -117,13 +126,13 @@ object HooksCore {
                 errors += "配置不符合 hooks 结构: $path"
                 continue
             }
-            val rel = relativePath(wp, path)
+            val rel = relativePath(relBase, path)
             val kind = if (File(path).name == "zcode.json") "zcode.json" else ".zcode/config.json"
             projectSources +=
                 HookSource(
                     canonicalPath = path,
                     relPath = rel.ifEmpty { File(path).name },
-                    discoveryOrder = projectSources.size,
+                    discoveryOrder = order,
                     configFileKind = kind,
                     explicit = false,
                     editable = path == canonicalFile(File(File(wp, ".zcode"), "config.json")),
@@ -236,11 +245,16 @@ object HooksCore {
                 // 两侧都规范化再比：历史记录里可能存的是带尾斜杠或符号链接的写法。
                 if (canonicalWorkspace(r.optString("workspaceIdentity")) == wanted) {
                     val d = r.optString("hookDeclarationDigest")
-                    if (d.length == 64) out += d
+                    // 内核 schema 是 ^[a-f0-9]{64}$；只校验长度会把大写/非十六进制的
+                    // 脏数据当成已信任展示，而执行层永远拒绝。
+                    if (SHA256_HEX.matches(d)) out += d
                 }
             }
             out
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+            // 只兜运行期异常（IO/解析）；Error 不应被静默吞掉。
+            // 内核把读不出的 store 判 corrupt 并 fail-closed，这里没有 corrupt 出口，
+            // 返回空集与之同为 fail-closed。
             emptySet()
         }
     }
@@ -466,17 +480,30 @@ object HooksCore {
     /** 宽松解析 hooks 配置（events 结构）；结构不合法返回 null。 */
     private fun parseHooksConfig(raw: Any?): JSONObject? {
         val o = raw as? JSONObject ?: return null
-        val events = o.optJSONObject("events") ?: return o
+        // 内核 workspaceHooksConfigSchema 里 enabled 必须是布尔：放行字符串/数字会让
+        // 内核整体拒收的声明仍参与摘要，信任判断随之分叉。
+        if (o.has("enabled") && o.opt("enabled") !is Boolean) return null
+        // events 缺省合法（内核 optional）；但存在却不是对象时内核会整体拒收，
+        // 不能把它当成「没有事件」静默返回一个空来源。
+        val events =
+            o.optJSONObject("events")
+                ?: if (o.has("events")) return null else return o
         for (k in events.keys()) {
+            // 内核 events 是 strict 对象，未知事件名直接判非法；静默丢弃会让用户
+            // 写错事件名时钩子无声消失，还留下与内核不一致的部分摘要。
+            if (!EVENT_NAMES.contains(k)) return null
             val arr = events.optJSONArray(k) ?: return null
             for (i in 0 until arr.length()) {
                 val m = arr.optJSONObject(i) ?: return null
-                if (m.optJSONArray("hooks") == null) return null
-                val hs = m.optJSONArray("hooks")!!
+                val hs = m.optJSONArray("hooks") ?: return null
                 for (j in 0 until hs.length()) {
                     val h = hs.optJSONObject(j) ?: return null
                     val t = h.optString("type")
                     if (t != "command" && t != "process") return null
+                    // 内核 command 是 z.string().min(1)：空串/非字符串都判非法。
+                    val command = h.opt("command")
+                    if (command !is String || command.isEmpty()) return null
+                    if (h.has("enabled") && h.opt("enabled") !is Boolean) return null
                 }
             }
         }
@@ -496,9 +523,13 @@ object HooksCore {
         for (r in roots) {
             if (r == null) continue
             if (r.has("enabled") && r.optBoolean("enabled")) enabled = true
-            if (r.has("timeoutMs") && !r.isNull("timeoutMs")) timeoutMs = r.optLong("timeoutMs", timeoutMs)
+            // 内核用 Math.max(1, Math.round(timeoutMs))：小数要四舍五入而不是截断，
+            // 否则 timeoutMs: 60000.7 会解析出 60000，摘要与内核不一致。
+            if (r.has("timeoutMs") && !r.isNull("timeoutMs")) {
+                timeoutMs = Math.round(r.optDouble("timeoutMs", timeoutMs.toDouble()))
+            }
             if (r.has("maxOutputBytes") && !r.isNull("maxOutputBytes")) {
-                maxOutputBytes = r.optLong("maxOutputBytes", maxOutputBytes)
+                maxOutputBytes = Math.round(r.optDouble("maxOutputBytes", maxOutputBytes.toDouble()))
             }
         }
         return RuntimeRoot(enabled, Math.max(1L, timeoutMs), Math.max(1L, maxOutputBytes))
@@ -761,4 +792,5 @@ object HooksCore {
     }
 
     private val HEX = "0123456789abcdef".toCharArray()
+    private val SHA256_HEX = Regex("^[a-f0-9]{64}$")
 }

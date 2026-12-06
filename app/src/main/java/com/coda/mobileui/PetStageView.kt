@@ -55,24 +55,27 @@ class PetStageView(
         val store = SettingsStore.get(ctx)
         // 先按页面判断该不该出现：总开关、该页场景开关、以及"只显示气泡"三者都得成立
         if (!store.petSettingsVisible(pageKey) || store.petBubbleOnly) {
+            // GONE 本身已让本视图不占高度，再改 layoutParams 会在下次可见时留下高度 0 的残留
             visibility = View.GONE
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0)
             return
         }
         visibility = View.VISIBLE
         pet.skin = PetSkins.resolve(ctx, store.petSkinId)
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 
-        hint.text = hintFor(store.petSkinId)
+        hint.text = hintFor()
         // 设置页里它只是趴在旁边看着，不占用运行状态
         pet.setMood(PetMood.IDLE, animate = false)
         pet.setOnClickListener {
             // 原项目的"来回蹭"交互：播 manifest 里 interactions.pet 那一段
             pet.pet()
         }
+        // 可点却没有无障碍标签时，TalkBack 只会念「按钮」，用户无从知道点了会发生什么
+        // （OCR #888）。用与可见提示一致的文案，屏幕阅读器与视觉提示不再分叉。
+        pet.contentDescription = hintFor()
     }
 
-    private fun hintFor(skinId: String): String = "点一下，它会动一动"
+    private fun hintFor(): String = "点一下，它会动一动"
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
