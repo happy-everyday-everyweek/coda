@@ -52,7 +52,7 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | 上述四类的跨端向量 | 已完成 | `fixtures/contract-golden/golden.json` + `test/contracts/golden-contracts.test.mjs` + `crates/core-domain/tests/golden.rs`；CI 用 `--check` 防过期 |
 | 会话/审批向量 | 未开始 | 依赖存储层（S2-0203），随投影一起补 |
 | Rust 命令收据与游标判定 | 已完成 | `crates/core-domain`（状态机/映射/游标，与 Node 同 fixtures） |
-| Rust SQLite 事件日志/投影 | 部分完成 | `crates/core-journal`：seq 不变量、事件+投影同事务、`rebuild_projection`、`replay_from` 缺口检测、收据持久化，7 个用例通过；turns/runs/interactions/artifacts/commands 投影与恢复流程待补 |
+| Rust SQLite 事件日志/投影 | 部分完成 | `crates/core-journal`：建表语句与 Node v1 **逐字一致**（Node 的 v1 用不带 `IF NOT EXISTS` 的 `CREATE TABLE`，谁先建库都不能让对方迁移失败）；seq 不变量、事件+投影同事务、`rebuild_projection`、`replay_from` 缺口检测、收据存 `objects(kind='receipt')`；7 个不变量用例 + 2 个 Node↔Rust 互操作用例（真实调用 node：Node 写→Rust 读→Rust 追加→Node 再读）通过。turns/runs/interactions/artifacts/commands 投影与恢复流程待补 |
 | Rust RPC、单实例锁、订阅回放 | 未开始 | — |
 | Node→Rust dry-run/导入/回滚 | 未开始 | — |
 | 许可审核 | 部分完成 | `tools/rust-license-audit.mjs`：SPDX 表达式（含括号与 WITH 例外）判定 + workspace 成员许可一致性 + 依赖数量，已接入 CI `rust` job。不做漏洞扫描与 license 文本归档，因此不等于 cargo-deny |

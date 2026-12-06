@@ -108,7 +108,7 @@ impl Journal {
         let path = data_dir.join("core.sqlite");
         let conn = Connection::open(&path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        let journal = Journal { conn, path };
+        let mut journal = Journal { conn, path };
         journal.migrate()?;
         Ok(journal)
     }
@@ -117,42 +117,15 @@ impl Journal {
         &self.path
     }
 
-    fn migrate(&self) -> Result<(), JournalError> {
+    /// 建表语句必须与 Node `platform/core/journal.mjs` 的 MIGRATIONS v1 **逐字一致**。
+    /// 两个实现共用同一个 `<dataDir>/core.sqlite`，谁先建库都不能让对方迁移失败：
+    /// Node 的 v1 用的是不带 `IF NOT EXISTS` 的 `CREATE TABLE`，所以这里也不能只建自己用到的那几张表。
+    fn migrate(&mut self) -> Result<(), JournalError> {
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS schema_migrations (
               version INTEGER PRIMARY KEY,
               applied_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS meta (
-              key TEXT PRIMARY KEY,
-              value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS events (
-              seq INTEGER PRIMARY KEY,
-              id TEXT NOT NULL UNIQUE,
-              kind TEXT NOT NULL,
-              session_id TEXT,
-              ts TEXT NOT NULL,
-              payload TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, seq);
-
-            CREATE TABLE IF NOT EXISTS sessions (
-              session_id TEXT PRIMARY KEY,
-              node_id TEXT,
-              state TEXT NOT NULL DEFAULT 'idle',
-              last_seq INTEGER NOT NULL DEFAULT 0,
-              updated_at TEXT,
-              json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS receipts (
-              command_id TEXT PRIMARY KEY,
-              state TEXT NOT NULL,
-              updated_at TEXT NOT NULL
             );
             "#,
         )?;
@@ -161,31 +134,131 @@ impl Journal {
                 .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
                     row.get(0)
                 })?;
-        if applied.unwrap_or(0) < SCHEMA_VERSION {
-            self.conn.execute(
-                "INSERT OR REPLACE INTO schema_migrations(version, applied_at) VALUES(?, ?)",
-                params![SCHEMA_VERSION, "migration"],
-            )?;
+        if applied.unwrap_or(0) >= SCHEMA_VERSION {
+            return Ok(());
         }
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+
+            CREATE TABLE events (
+              seq INTEGER PRIMARY KEY,
+              id TEXT NOT NULL UNIQUE,
+              kind TEXT NOT NULL,
+              session_id TEXT,
+              ts TEXT NOT NULL,
+              payload TEXT NOT NULL
+            );
+            CREATE INDEX idx_events_session ON events(session_id, seq);
+
+            CREATE TABLE sessions (
+              session_id TEXT PRIMARY KEY,
+              node_id TEXT,
+              state TEXT NOT NULL DEFAULT 'idle',
+              last_seq INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_sessions_updated ON sessions(updated_at DESC);
+
+            CREATE TABLE runs (
+              run_id TEXT PRIMARY KEY,
+              session_id TEXT,
+              state TEXT NOT NULL,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_runs_session ON runs(session_id);
+
+            CREATE TABLE turns (
+              turn_id TEXT PRIMARY KEY,
+              session_id TEXT,
+              run_id TEXT,
+              state TEXT NOT NULL,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_turns_session ON turns(session_id, state);
+
+            CREATE TABLE interactions (
+              request_id TEXT PRIMARY KEY,
+              session_id TEXT,
+              state TEXT NOT NULL,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_interactions_session ON interactions(session_id, state);
+
+            CREATE TABLE artifacts (
+              artifact_id TEXT PRIMARY KEY,
+              session_id TEXT,
+              sha256 TEXT,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_artifacts_session ON artifacts(session_id);
+
+            CREATE TABLE notifications (
+              notification_id TEXT PRIMARY KEY,
+              session_id TEXT,
+              type TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              read INTEGER NOT NULL DEFAULT 0,
+              json TEXT NOT NULL
+            );
+            CREATE INDEX idx_notifications_created ON notifications(created_at DESC);
+
+            CREATE TABLE objects (
+              kind TEXT NOT NULL,
+              id TEXT NOT NULL,
+              json TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (kind, id)
+            );
+
+            CREATE TABLE commands (
+              command_id TEXT PRIMARY KEY,
+              kind TEXT NOT NULL,
+              source TEXT NOT NULL,
+              target TEXT NOT NULL,
+              payload TEXT NOT NULL,
+              state TEXT NOT NULL,
+              supersedes TEXT,
+              superseded_by TEXT,
+              created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              dispatched_at TEXT,
+              settled_at TEXT,
+              attempts INTEGER NOT NULL DEFAULT 0,
+              result TEXT,
+              error TEXT
+            );
+            CREATE INDEX idx_commands_state ON commands(state, created_at);
+            "#,
+        )?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(?, 'migration')",
+            params![SCHEMA_VERSION],
+        )?;
+        // 与 Node 同名同义：事件序号在 meta 里，两个实现读同一个键。
+        tx.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('event_seq', '0')",
             [],
         )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
-            params![SCHEMA_VERSION.to_string()],
-        )?;
+        tx.commit()?;
         Ok(())
     }
 
+    /// 与 Node 的 `migrationVersion()` 同源：都读 `schema_migrations` 的最大版本。
     pub fn schema_version(&self) -> Result<i64, JournalError> {
-        let raw: String = self.conn.query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )?;
-        raw.parse::<i64>()
-            .map_err(|_| JournalError::Storage(format!("invalid schema_version: {raw}")))
+        let applied: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(applied.unwrap_or(0))
     }
 
     pub fn last_seq(&self) -> Result<i64, JournalError> {
@@ -430,15 +503,25 @@ impl Journal {
 
     /* ------------------------------------------------------------- receipts */
 
+    /// 收据存 `objects(kind='receipt')`：Node v1 schema 里没有独立 receipts 表，
+    /// 用通用 objects 表两个实现都能读，不必为一个状态再加一张表。
     pub fn receipt(&self, command_id: &str) -> Result<Option<String>, JournalError> {
-        Ok(self
+        let raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT state FROM receipts WHERE command_id = ?",
+                "SELECT json FROM objects WHERE kind = 'receipt' AND id = ?",
                 params![command_id],
                 |row| row.get(0),
             )
-            .optional()?)
+            .optional()?;
+        Ok(raw.and_then(|text| {
+            serde_json::from_str::<Value>(&text).ok().and_then(|value| {
+                value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        }))
     }
 
     /// 记录收据状态：迁移合法性交给 `core-domain`，存储层不自行判断「已终态」。
@@ -467,9 +550,9 @@ impl Journal {
         }
         assert_receipt_transition(&current, state).map_err(JournalError::Validation)?;
         self.conn.execute(
-            "INSERT INTO receipts(command_id, state, updated_at) VALUES(?, ?, ?)
-             ON CONFLICT(command_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at",
-            params![command_id, state, at],
+            "INSERT INTO objects(kind, id, json, updated_at) VALUES('receipt', ?, ?, ?)
+             ON CONFLICT(kind, id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+            params![command_id, json!({ "state": state }).to_string(), at],
         )?;
         Ok(())
     }

@@ -1,0 +1,151 @@
+//! S2-0203：Node 与 Rust 共用同一个 `core.sqlite` 的互操作验证。
+//!
+//! ADR-0006 要求「单写权威 + 冻结 schema」：迁移期两个实现读同一个库，
+//! 所以建表语句必须逐字一致，且任一端写入的事件另一端都能读到。
+//! 这里直接调 `node` 跑真实的 Node 实现，而不是在 Rust 里模拟它的行为。
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use core_journal::{Journal, NewEvent};
+use serde_json::json;
+
+fn repo_root() -> PathBuf {
+    // crates/core-journal → crates → core-rs → platform → repo
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "coda-journal-interop-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn node_available() -> bool {
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// 用真实的 Node 实现打开同一个数据目录并执行一段脚本。
+fn run_node(dir: &Path, body: &str) {
+    let journal_url = repo_root().join("platform/core/journal.mjs");
+    let script = format!(
+        "import {{ pathToFileURL }} from 'node:url';\n\
+         import {{ Journal }} from {journal_url:?};\n\
+         const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+         journal.open();\n\
+         {body}\n\
+         journal.close();\n",
+        journal_url = path_to_file_url(&journal_url),
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+#[test]
+fn rust_reads_events_written_by_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用，互操作用例需要真实 Node 实现");
+        return;
+    }
+    let dir = temp_dir("node-first");
+
+    // 1. Node 建库并写两条事件（它就是当前的写权威）。
+    run_node(
+        &dir,
+        r#"
+const first = journal.appendEvent({ kind: "session", sessionId: "s_1", payload: { state: "idle" } });
+const second = journal.appendEvent({ kind: "message", sessionId: "s_1", payload: { text: "hi" } });
+console.log(JSON.stringify({ first: first.seq, second: second.seq }));
+"#,
+    );
+
+    // 2. Rust 打开同一个库：schema 版本、seq、事件内容都要对得上。
+    let mut journal = Journal::open(&dir).expect("rust opens node-created db");
+    assert_eq!(journal.schema_version().unwrap(), 1);
+    assert_eq!(journal.last_seq().unwrap(), 2);
+    let events = journal.read_since(0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "session");
+    assert_eq!(events[1].payload["text"], json!("hi"));
+
+    // 3. Rust 追加一条，seq 必须接着 Node 的走。
+    let appended = journal
+        .append(NewEvent::new(
+            "evt_rust_1",
+            "session",
+            Some("s_1"),
+            "2026-12-06T01:00:00.000Z",
+            json!({ "state": "running" }),
+        ))
+        .expect("rust appends into node db");
+    assert_eq!(appended.seq, 3);
+    drop(journal);
+
+    // 4. Node 再打开，必须能看到 Rust 写的那条，且 seq 连续。
+    run_node(
+        &dir,
+        r#"
+const events = journal.readSince(0, { limit: 10 });
+if (events.length !== 3) throw new Error(`expected 3 events, got ${events.length}`);
+const last = events[events.length - 1];
+if (last.seq !== 3) throw new Error(`expected seq 3, got ${last.seq}`);
+if (last.payload.state !== "running") throw new Error("payload mismatch");
+console.log("node saw rust event", last.id);
+"#,
+    );
+}
+
+#[test]
+fn rust_schema_is_accepted_by_node_migrations() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("rust-first");
+    {
+        let mut journal = Journal::open(&dir).expect("rust creates db");
+        journal
+            .append(NewEvent::new(
+                "evt_1",
+                "session",
+                Some("s_1"),
+                "2026-12-06T00:00:00.000Z",
+                json!({ "state": "idle" }),
+            ))
+            .unwrap();
+    }
+
+    // Rust 先建库时，Node 的 MIGRATIONS 必须认为 v1 已应用、不再重复建表。
+    run_node(
+        &dir,
+        r#"
+if (journal.schemaVersion() !== 1) throw new Error("schema version mismatch");
+const events = journal.readSince(0, { limit: 10 });
+if (events.length !== 1) throw new Error(`expected 1 event, got ${events.length}`);
+console.log("node read", events[0].seq);
+"#,
+    );
+}
