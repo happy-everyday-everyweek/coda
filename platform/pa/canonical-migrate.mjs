@@ -365,7 +365,8 @@ export function rollbackCanonicalMigration({ store, migrationId, now = nowIso } 
 
   const result = store.transaction(() => {
     const removed = store.deleteMessages(insertedIds);
-    if (record.cursorBefore === null || record.cursorBefore === undefined) store.metaSet("pa.cursor", "");
+    // 迁移前没有游标就删掉键，而不是留一个空串冒充「有游标」。
+    if (record.cursorBefore === null || record.cursorBefore === undefined) store.metaDelete("pa.cursor");
     else store.metaSet("pa.cursor", record.cursorBefore);
     const next = store.updateMigration(migrationId, {
       status: "rolled_back",

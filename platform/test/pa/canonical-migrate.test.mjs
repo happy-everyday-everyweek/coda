@@ -212,6 +212,7 @@ test("S2-0105: 回滚只撤本次插入，保留之后的消息并报告 orphan"
     const rolled = rollbackCanonicalMigration({ store, migrationId: applied.migrationId });
     assert.equal(rolled.ok, true);
     assert.equal(rolled.removed, 2);
+    assert.equal(store.metaGet("pa.cursor"), null, "迁移前没有游标，回滚后不应留空串");
     assert.deepEqual(rolled.orphans, [later.id]);
     assert.equal(store.countMessages(), 1, "迁移之后的消息保留");
     assert.equal(store.getMessage(later.id).id, later.id);

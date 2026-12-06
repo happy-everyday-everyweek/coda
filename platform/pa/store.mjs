@@ -242,6 +242,11 @@ export function createPaStore({ dataDir = null, dbPath = null, now = () => new D
       ).run(key, String(value));
     },
 
+    metaDelete(key) {
+      ensureOpen();
+      return Number(db.prepare("DELETE FROM pa_meta WHERE key = ?").run(key).changes);
+    },
+
     appendAudit(entry) {
       ensureOpen();
       if (!entry || typeof entry !== "object") throw new Error("appendAudit requires an entry");
