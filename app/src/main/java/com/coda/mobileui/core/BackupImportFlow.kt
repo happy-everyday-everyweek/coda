@@ -5,10 +5,33 @@ package com.coda.mobileui.core
  *
  * 单独抽出来是为了把两条约束固定下来：坏包不能停运行环境，导入结束必须重启应用。
  * 两者都影响用户能不能继续用对话与终端，不该散落在界面代码里靠记忆维持。
+ *
+ * 两个决策都用带名字的结果类型表达，而不是布尔值（OCR #908）：参数是「失败原因」，
+ * 返回布尔时 `shouldStopRuntime(failure)` 读起来像「因为失败所以停」，与真实语义
+ * 正好相反；一旦有人把判空改成 `!= null`，坏包就会拆掉运行环境。
  */
 internal object BackupImportFlow {
-    /** 预检失败时绝不能停运行环境：一个坏包不该让对话、工具、终端全部不可用。 */
-    fun shouldStopRuntime(precheckFailure: String?): Boolean = precheckFailure == null
+    /** 预检结论：能不能收掉运行环境。 */
+    sealed interface Precheck {
+        /** 包可用，可以停运行环境后导入。 */
+        object CanStopRuntime : Precheck
+
+        /** 包不可用：一个坏包不该让对话、工具、终端全部不可用。 */
+        data class Reject(val reason: String) : Precheck
+    }
+
+    /** 按预检结果决定是否收运行环境。失败原因非空即拒绝，且原样带回给界面提示。 */
+    fun precheck(failure: String?): Precheck =
+        if (failure == null) Precheck.CanStopRuntime else Precheck.Reject(failure)
+
+    /** 导入收尾：要不要重启应用。 */
+    sealed interface Finish {
+        /** 需要重启，[reason] 用于日志与文案。 */
+        data class Relaunch(val reason: String) : Finish
+
+        /** 运行环境从未被停过，进程状态一致，不必重启。 */
+        object Stay : Finish
+    }
 
     /**
      * 导入结束是否需要重启应用。
@@ -18,6 +41,16 @@ internal object BackupImportFlow {
      * 停在半途的进程里核心是停的、界面还按旧值显示。
      *
      * 也就是说只要运行环境已经被停过（预检通过才会停），无论结果如何都得重启。
+     * 这里把「已停过」作为唯一判据显式写出来（OCR #909）：调用方不再自己拼
+     * `mustRelaunch(runtimeStopped = true)` 这种恒真调用，也就不存在漏传或传错的机会。
      */
-    fun mustRelaunch(runtimeStopped: Boolean): Boolean = runtimeStopped
+    fun finish(
+        runtimeStopped: Boolean,
+        importError: String?,
+    ): Finish =
+        when {
+            !runtimeStopped -> Finish.Stay
+            importError == null -> Finish.Relaunch("导入完成，需重启以加载新数据")
+            else -> Finish.Relaunch("导入失败（$importError），需重启以恢复一致状态")
+        }
 }

@@ -1,6 +1,6 @@
 package com.coda.mobileui.core
 
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,28 +13,39 @@ import org.junit.Test
 class BackupImportFlowTest {
     @Test
     fun `broken package never stops the runtime`() {
-        assertFalse(BackupImportFlow.shouldStopRuntime("备份缺少 manifest.json"))
-        assertFalse(BackupImportFlow.shouldStopRuntime("无法读取备份文件"))
+        val a = BackupImportFlow.precheck("备份缺少 manifest.json")
+        val b = BackupImportFlow.precheck("无法读取备份文件")
+        assertTrue(a is BackupImportFlow.Precheck.Reject)
+        assertTrue(b is BackupImportFlow.Precheck.Reject)
+        // 原因要能原样带回界面，否则用户只看到一句笼统的「导入失败」。
+        assertEquals("无法读取备份文件", (b as BackupImportFlow.Precheck.Reject).reason)
     }
 
     @Test
     fun `valid package is allowed to stop the runtime`() {
-        assertTrue(BackupImportFlow.shouldStopRuntime(null))
+        assertTrue(BackupImportFlow.precheck(null) is BackupImportFlow.Precheck.CanStopRuntime)
     }
 
     @Test
     fun `successful import relaunches`() {
-        assertTrue(BackupImportFlow.mustRelaunch(runtimeStopped = true))
+        val finish = BackupImportFlow.finish(runtimeStopped = true, importError = null)
+        assertTrue(finish is BackupImportFlow.Finish.Relaunch)
     }
 
     @Test
     fun `failed import relaunches too`() {
         // 失败同样发生在运行环境已停之后，不能把用户留在核心停着的进程里。
-        assertTrue(BackupImportFlow.mustRelaunch(runtimeStopped = true))
+        val finish = BackupImportFlow.finish(runtimeStopped = true, importError = "磁盘已满")
+        assertTrue(finish is BackupImportFlow.Finish.Relaunch)
+        assertTrue((finish as BackupImportFlow.Finish.Relaunch).reason.contains("磁盘已满"))
     }
 
     @Test
     fun `nothing to restore when the runtime was never stopped`() {
-        assertFalse(BackupImportFlow.mustRelaunch(runtimeStopped = false))
+        assertTrue(BackupImportFlow.finish(runtimeStopped = false, importError = null) is BackupImportFlow.Finish.Stay)
+        // 预检没过时运行环境没被停过，即便后续报错也不需要重启。
+        assertTrue(
+            BackupImportFlow.finish(runtimeStopped = false, importError = "x") is BackupImportFlow.Finish.Stay,
+        )
     }
 }

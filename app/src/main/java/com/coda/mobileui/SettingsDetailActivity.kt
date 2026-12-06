@@ -2016,11 +2016,10 @@ class SettingsDetailActivity :
                 com.coda.mobileui.core.DataBackup
                     .validateStaged(this, staged)
             runOnUiThread {
-                if (!com.coda.mobileui.core.BackupImportFlow
-                        .shouldStopRuntime(precheckFailure)
-                ) {
+                val precheck = com.coda.mobileui.core.BackupImportFlow.precheck(precheckFailure)
+                if (precheck is com.coda.mobileui.core.BackupImportFlow.Precheck.Reject) {
                     staged.close()
-                    snack("导入失败：${precheckFailure ?: "备份不可用"}（未改动任何数据）")
+                    snack("导入失败：${precheck.reason}（未改动任何数据）")
                     return@runOnUiThread
                 }
                 // 预检通过才收运行环境：进程还在跑时写 rootfs 与数据库，既可能写坏配置，
@@ -2047,9 +2046,11 @@ class SettingsDetailActivity :
                         // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
                         // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
                         // 走到这里说明预检已通过、运行环境已经被停过。
-                        val relaunch =
-                            com.coda.mobileui.core.BackupImportFlow
-                                .mustRelaunch(runtimeStopped = true)
+                        val finish =
+                            com.coda.mobileui.core.BackupImportFlow.finish(
+                                runtimeStopped = true,
+                                importError = if (count != null && count > 0) null else err,
+                            )
                         val message =
                             if (count != null && count > 0) {
                                 "已导入，应用将重启以完全生效"
@@ -2059,7 +2060,10 @@ class SettingsDetailActivity :
                         android.widget.Toast
                             .makeText(this, message, Toast.LENGTH_LONG)
                             .show()
-                        if (relaunch) window.decorView.postDelayed({ relaunchApp() }, 900)
+                        if (finish is com.coda.mobileui.core.BackupImportFlow.Finish.Relaunch) {
+                            AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
+                            window.decorView.postDelayed({ relaunchApp() }, 900)
+                        }
                     }
                 }.start()
             }
