@@ -70,67 +70,88 @@ class PaGoldenTest {
 
         for (index in 0 until scenarios.length()) {
             val scenario = scenarios.getJSONObject(index)
-            val name = scenario.getString("name")
             val local = messages(scenario.getJSONArray("local"), profileId)
             val incoming = messages(scenario.getJSONArray("incoming"), profileId)
-            val expect = scenario.getJSONObject("expect")
-
-            val result = PaMerge.merge(local, incoming)
-
-            assertEquals(
-                "$name: 全序",
-                expect.getJSONArray("order").toString(),
-                result.view.map { it.message.id }.let { JSONArray(it).toString() },
-            )
-            assertEquals("$name: added", expect.getInt("added"), result.added)
-            assertEquals("$name: duplicates", expect.getInt("duplicates"), result.duplicates)
-            assertEquals("$name: nextCursor", if (expect.isNull("nextCursor")) null else expect.getString("nextCursor"), result.nextCursor)
-
-            val expectedView = expect.getJSONArray("view")
-            assertEquals("$name: view 数量", expectedView.length(), result.view.size)
-            for (i in 0 until expectedView.length()) {
-                val expected = expectedView.getJSONObject(i)
-                val actual = result.view[i]
-                assertEquals("$name: view[$i].id", expected.getString("id"), actual.message.id)
-                assertEquals(
-                    "$name: view[$i].replyTo",
-                    if (expected.isNull("replyTo")) null else expected.getString("replyTo"),
-                    actual.message.replyTo,
-                )
-                assertEquals(
-                    "$name: view[$i].replyToResolved",
-                    if (expected.isNull("replyToResolved")) null else expected.getBoolean("replyToResolved"),
-                    actual.replyToResolved,
-                )
-                assertEquals("$name: view[$i].replyToMissing", expected.getBoolean("replyToMissing"), actual.replyToMissing)
-            }
-
-            assertEquals("$name: orphans", expect.getJSONArray("orphans").toString(), JSONArray(result.orphans).toString())
-            assertEquals(
-                "$name: idConflicts",
-                expect.getJSONArray("idConflicts").toString(),
-                JSONArray(result.idConflicts.map { JSONObject().put("id", it.id).put("kept", it.kept) }).toString(),
-            )
-            assertEquals(
-                "$name: seqConflicts",
-                expect.getJSONArray("seqConflicts").toString(),
-                JSONArray(
-                    result.seqConflicts.map {
-                        JSONObject()
-                            .put("sourceNode", it.sourceNode)
-                            .put("seq", it.seq)
-                            .put("ids", JSONArray(it.ids))
-                            .put("kept", JSONArray(it.ids))
-                    },
-                ).toString(),
-            )
-            assertEquals(
-                "$name: rejectedIds",
-                expect.getJSONArray("rejectedIds").toString(),
-                JSONArray(result.rejectedIds).toString(),
-            )
+            assertScenario(scenario, PaMerge.merge(local, incoming))
         }
     }
+
+    /** 逐字段对比一个场景：把断言拆开，避免单个方法过长。 */
+    private fun assertScenario(
+        scenario: JSONObject,
+        result: PaMerge.Result,
+    ) {
+        val name = scenario.getString("name")
+        val expect = scenario.getJSONObject("expect")
+
+        assertEquals(
+            "$name: 全序",
+            expect.getJSONArray("order").toString(),
+            JSONArray(result.view.map { it.message.id }).toString(),
+        )
+        assertEquals("$name: added", expect.getInt("added"), result.added)
+        assertEquals("$name: duplicates", expect.getInt("duplicates"), result.duplicates)
+        assertEquals("$name: nextCursor", nextCursor(expect), result.nextCursor)
+        assertView(name, expect.getJSONArray("view"), result)
+        assertEquals("$name: orphans", expect.getJSONArray("orphans").toString(), JSONArray(result.orphans).toString())
+        assertConflicts(name, expect, result)
+        assertEquals(
+            "$name: rejectedIds",
+            expect.getJSONArray("rejectedIds").toString(),
+            JSONArray(result.rejectedIds).toString(),
+        )
+    }
+
+    private fun nextCursor(expect: JSONObject): String? = if (expect.isNull("nextCursor")) null else expect.getString("nextCursor")
+
+    private fun assertView(
+        name: String,
+        expectedView: JSONArray,
+        result: PaMerge.Result,
+    ) {
+        assertEquals("$name: view 数量", expectedView.length(), result.view.size)
+        for (i in 0 until expectedView.length()) {
+            val expected = expectedView.getJSONObject(i)
+            val actual = result.view[i]
+            assertEquals("$name: view[$i].id", expected.getString("id"), actual.message.id)
+            assertEquals("$name: view[$i].replyTo", optionalString(expected, "replyTo"), actual.message.replyTo)
+            assertEquals(
+                "$name: view[$i].replyToResolved",
+                if (expected.isNull("replyToResolved")) null else expected.getBoolean("replyToResolved"),
+                actual.replyToResolved,
+            )
+            assertEquals("$name: view[$i].replyToMissing", expected.getBoolean("replyToMissing"), actual.replyToMissing)
+        }
+    }
+
+    private fun optionalString(
+        json: JSONObject,
+        key: String,
+    ): String? = if (json.isNull(key)) null else json.getString(key)
+
+    private fun assertConflicts(
+        name: String,
+        expect: JSONObject,
+        result: PaMerge.Result,
+    ) {
+        assertEquals(
+            "$name: idConflicts",
+            expect.getJSONArray("idConflicts").toString(),
+            JSONArray(result.idConflicts.map { JSONObject().put("id", it.id).put("kept", it.kept) }).toString(),
+        )
+        assertEquals(
+            "$name: seqConflicts",
+            expect.getJSONArray("seqConflicts").toString(),
+            JSONArray(result.seqConflicts.map { seqConflictJson(it) }).toString(),
+        )
+    }
+
+    private fun seqConflictJson(conflict: PaMerge.SeqConflict): JSONObject =
+        JSONObject()
+            .put("sourceNode", conflict.sourceNode)
+            .put("seq", conflict.seq)
+            .put("ids", JSONArray(conflict.ids))
+            .put("kept", JSONArray(conflict.ids))
 
     @Test
     fun mergeIsOrderIndependent() {
