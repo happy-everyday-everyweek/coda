@@ -37,6 +37,10 @@ class OverviewPage(
 
     /** 任务区块单独成容器：controller 状态变化时只重建它，不动位置卡片与提交列表（#548）。 */
     private var taskBox: LinearLayout? = null
+
+    /** 位置卡片与提交列表各自成容器（OCR #968）：刷新只重建这两块，静态外壳与滚动位置不动。 */
+    private var locationBox: LinearLayout? = null
+    private var commitsBox: LinearLayout? = null
     private var lastTodos: List<ZParse.ZTodo>? = null
     private var snapshot: Snapshot? = null
     private var loading = false
@@ -72,8 +76,54 @@ class OverviewPage(
     override fun build(): View {
         val scroll = scrolling()
         body = scrollColumn(scroll)
+        buildShell()
         render()
         return scroll
+    }
+
+    /**
+     * 搭一次静态外壳（OCR #968）。
+     *
+     * 原来 refresh() 在开始时与完成时各调一次 render()，而 render() 会
+     * `body.removeAllViews()`：一次刷新把整列拆了重建两遍，滚动位置回到顶部，
+     * 与 controller 状态无关的区块也白白重建。现在外壳只搭一次，刷新只重填
+     * 位置卡片与提交列表两个容器。
+     */
+    private fun buildShell() {
+        body.removeAllViews()
+        val location = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        locationBox = location
+        body.addView(location)
+        body.addView(groupSpacing())
+        body.addView(groupHeader("任务"))
+        // 任务区块装进独立容器：controller 状态变化时只替换它的子视图。
+        val box = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        taskBox = box
+        body.addView(box)
+        renderTasksOnly(controller.todos)
+        body.addView(groupSpacing())
+        body.addView(groupHeader("最近提交"))
+        val commits = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        commitsBox = commits
+        body.addView(commits)
+        body.addView(groupSpacing())
+        body.addView(groupHeader("打开"))
+        body.addViews(
+            cardGroup(
+                listOf(
+                    cardRow(R.drawable.ic_folder, "文件", "浏览与管理工作区文件") {
+                        host.openPage(WorkspaceTabs.FILES)
+                    },
+                    cardRow(R.drawable.ic_branch, "Git", "提交图与分支操作") {
+                        host.openPage(WorkspaceTabs.GIT)
+                    },
+                    cardRow(R.drawable.ic_terminal, "终端", "在工作区里开一个终端") {
+                        host.openPage(WorkspaceTabs.TERMINAL)
+                    },
+                ),
+            ),
+        )
+        body.addView(groupSpacing())
     }
 
     override fun onShown() {
@@ -196,39 +246,13 @@ class OverviewPage(
 
     private fun render() {
         if (!::body.isInitialized) return
-        body.removeAllViews()
-        body.addView(locationCard())
-        // 错误文案已经在 locationCard 里作为卡片说明渲染过（OCR low #828），
-        // 这里再挂一条 hint 会让同一句话出现两次。
-
-        body.addView(groupSpacing())
-        body.addView(groupHeader("任务"))
-        // 任务区块装进独立容器：controller 状态变化时只替换它的子视图。
-        val box = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
-        taskBox = box
-        body.addView(box)
-        renderTasksOnly(controller.todos)
-        body.addView(groupSpacing())
-        body.addView(groupHeader("最近提交"))
+        // 只重填与数据相关的两块（OCR #968）：静态外壳、任务区块与滚动位置都不动。
+        val location = locationBox ?: return
+        location.removeAllViews()
+        location.addView(locationCard())
+        val commits = commitsBox ?: return
+        commits.removeAllViews()
         renderCommits()
-        body.addView(groupSpacing())
-        body.addView(groupHeader("打开"))
-        body.addViews(
-            cardGroup(
-                listOf(
-                    cardRow(R.drawable.ic_folder, "文件", "浏览与管理工作区文件") {
-                        host.openPage(WorkspaceTabs.FILES)
-                    },
-                    cardRow(R.drawable.ic_branch, "Git", "提交图与分支操作") {
-                        host.openPage(WorkspaceTabs.GIT)
-                    },
-                    cardRow(R.drawable.ic_terminal, "终端", "在工作区里开一个终端") {
-                        host.openPage(WorkspaceTabs.TERMINAL)
-                    },
-                ),
-            ),
-        )
-        body.addView(groupSpacing())
     }
 
     private fun locationCard(): View {
@@ -279,9 +303,10 @@ class OverviewPage(
     }
 
     private fun renderCommits() {
+        val target = commitsBox ?: return
         val list = snapshot?.commits.orEmpty()
         if (list.isEmpty()) {
-            body.addView(hint(if (loading) "读取中…" else "没有可展示的提交"))
+            target.addView(hint(if (loading) "读取中…" else "没有可展示的提交"))
             return
         }
         val formatter = commitTime
@@ -300,7 +325,7 @@ class OverviewPage(
                     showCommit(commit)
                 }
             }
-        body.addViews(cardGroup(rows))
+        target.addViews(cardGroup(rows))
     }
 
     private fun showCommit(commit: Git.Commit) {
