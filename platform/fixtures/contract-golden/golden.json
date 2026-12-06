@@ -1,0 +1,970 @@
+{
+  "format": "coda.contract.golden",
+  "version": 1,
+  "generatedBy": "tools/contract-golden.mjs",
+  "events": {
+    "kinds": [
+      "message",
+      "reasoning",
+      "tool",
+      "plan",
+      "error",
+      "subagent",
+      "status",
+      "interaction",
+      "terminal",
+      "artifact",
+      "notification",
+      "session",
+      "turn",
+      "run"
+    ],
+    "coreScoped": [
+      "notification",
+      "session"
+    ],
+    "cases": [
+      {
+        "name": "session-without-sessionId",
+        "event": {
+          "kind": "session",
+          "sessionId": null,
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": []
+      },
+      {
+        "name": "message-without-sessionId",
+        "event": {
+          "kind": "message",
+          "sessionId": null,
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": [
+          "missing sessionId"
+        ]
+      },
+      {
+        "name": "tool-with-sessionId",
+        "event": {
+          "kind": "tool",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 7,
+          "ts": ""
+        },
+        "errors": []
+      },
+      {
+        "name": "unknown-kind",
+        "event": {
+          "kind": "nope",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": [
+          "invalid kind"
+        ]
+      },
+      {
+        "name": "zero-seq",
+        "event": {
+          "kind": "message",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 0,
+          "ts": ""
+        },
+        "errors": [
+          "invalid seq"
+        ]
+      },
+      {
+        "name": "fractional-seq",
+        "event": {
+          "kind": "message",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 1.5,
+          "ts": ""
+        },
+        "errors": [
+          "invalid seq"
+        ]
+      },
+      {
+        "name": "not-an-object",
+        "event": "message",
+        "errors": [
+          "event must be object"
+        ]
+      }
+    ]
+  },
+  "commands": {
+    "kinds": [
+      "session.create",
+      "session.resume",
+      "session.fork",
+      "turn.send",
+      "turn.steer",
+      "turn.stop",
+      "interaction.answer",
+      "model.set",
+      "workspace.create",
+      "terminal.open",
+      "terminal.resize",
+      "terminal.close",
+      "artifact.put",
+      "pa.send",
+      "device.pair"
+    ],
+    "states": [
+      "accepted",
+      "dispatched",
+      "succeeded",
+      "failed",
+      "expired",
+      "superseded",
+      "unknown"
+    ],
+    "transitions": [
+      {
+        "from": "accepted",
+        "to": "accepted",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "accepted",
+        "to": "succeeded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "failed",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "expired",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "superseded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "unknown",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "dispatched",
+        "to": "accepted",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "succeeded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "failed",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "expired",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "superseded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "unknown",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "succeeded",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "failed",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "expired",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "superseded",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "unknown",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      }
+    ]
+  },
+  "receipts": {
+    "states": [
+      "accepted",
+      "dispatched",
+      "succeeded",
+      "failed",
+      "expired",
+      "superseded",
+      "unknown"
+    ],
+    "androidNames": {
+      "STARTED": "dispatched",
+      "DONE": "succeeded",
+      "FAILED": "failed",
+      "UNKNOWN": "unknown"
+    },
+    "pairs": [
+      {
+        "from": "android",
+        "input": "STARTED",
+        "expect": "dispatched"
+      },
+      {
+        "from": "android",
+        "input": "DONE",
+        "expect": "succeeded"
+      },
+      {
+        "from": "android",
+        "input": "FAILED",
+        "expect": "failed"
+      },
+      {
+        "from": "android",
+        "input": "UNKNOWN",
+        "expect": "unknown"
+      },
+      {
+        "from": "canonical",
+        "input": "accepted",
+        "expect": "STARTED",
+        "terminal": false
+      },
+      {
+        "from": "canonical",
+        "input": "dispatched",
+        "expect": "STARTED",
+        "terminal": false
+      },
+      {
+        "from": "canonical",
+        "input": "succeeded",
+        "expect": "DONE",
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "failed",
+        "expect": "FAILED",
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "expired",
+        "expect": null,
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "superseded",
+        "expect": null,
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "unknown",
+        "expect": "UNKNOWN",
+        "terminal": true
+      }
+    ],
+    "unknown": [
+      {
+        "input": "DONE ",
+        "canonical": null
+      },
+      {
+        "input": "succeeded",
+        "canonical": "succeeded"
+      },
+      {
+        "input": "",
+        "canonical": null
+      },
+      {
+        "input": null,
+        "canonical": null
+      }
+    ],
+    "transitions": [
+      {
+        "from": "accepted",
+        "to": "accepted",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "accepted",
+        "to": "succeeded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "failed",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "expired",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "superseded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "unknown",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "dispatched",
+        "to": "accepted",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "succeeded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "failed",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "expired",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "superseded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "unknown",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "succeeded",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "failed",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "expired",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "superseded",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "unknown",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      }
+    ]
+  },
+  "cursors": {
+    "schemaVersion": 1,
+    "advance": [
+      {
+        "name": "advance-by-one",
+        "remoteSeq": 0,
+        "seq": 1,
+        "outcome": {
+          "advanced": true,
+          "skipped": false,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 1
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "advance-from-middle",
+        "remoteSeq": 5,
+        "seq": 6,
+        "outcome": {
+          "advanced": true,
+          "skipped": false,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 6
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "gap",
+        "remoteSeq": 5,
+        "seq": 9,
+        "outcome": {
+          "advanced": false,
+          "skipped": false,
+          "gap": 3,
+          "expected": 6,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "already-seen",
+        "remoteSeq": 5,
+        "seq": 3,
+        "outcome": {
+          "advanced": false,
+          "skipped": true,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "duplicate",
+        "remoteSeq": 5,
+        "seq": 5,
+        "outcome": {
+          "advanced": false,
+          "skipped": true,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "invalid-zero",
+        "remoteSeq": 0,
+        "seq": 0,
+        "outcome": null,
+        "error": {
+          "code": "INVALID_SEQ",
+          "message": "seq must be a positive integer"
+        },
+        "resumable": true
+      },
+      {
+        "name": "invalid-negative",
+        "remoteSeq": 0,
+        "seq": -2,
+        "outcome": null,
+        "error": {
+          "code": "INVALID_SEQ",
+          "message": "seq must be a positive integer"
+        },
+        "resumable": true
+      }
+    ],
+    "parse": [
+      {
+        "name": "valid",
+        "json": "{\"schemaVersion\":1,\"peerId\":\"peer_1\",\"remoteSeq\":4}",
+        "ok": true,
+        "code": null,
+        "remoteSeq": 4
+      },
+      {
+        "name": "bad-json",
+        "json": "{not json",
+        "ok": false,
+        "code": "CURSOR_PARSE_FAILED",
+        "remoteSeq": null
+      },
+      {
+        "name": "not-object",
+        "json": "3",
+        "ok": false,
+        "code": "CURSOR_PARSE_FAILED",
+        "remoteSeq": null
+      },
+      {
+        "name": "schema-mismatch",
+        "json": "{\"schemaVersion\":2,\"peerId\":\"peer_1\",\"remoteSeq\":4}",
+        "ok": false,
+        "code": "CURSOR_SCHEMA_MISMATCH",
+        "remoteSeq": null
+      },
+      {
+        "name": "missing-peer",
+        "json": "{\"schemaVersion\":1,\"remoteSeq\":4}",
+        "ok": false,
+        "code": "CURSOR_INVALID",
+        "remoteSeq": null
+      },
+      {
+        "name": "negative-seq",
+        "json": "{\"schemaVersion\":1,\"peerId\":\"peer_1\",\"remoteSeq\":-1}",
+        "ok": false,
+        "code": "CURSOR_INVALID",
+        "remoteSeq": null
+      }
+    ]
+  }
+}

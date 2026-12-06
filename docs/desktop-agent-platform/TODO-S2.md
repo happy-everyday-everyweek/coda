@@ -62,7 +62,7 @@ S2-00 基线/审查/状态模型
 | S2-0101 | IMPLEMENTED / TESTED(契约) | 唯一 PA schema、排序/HLC、消息/附件/来源/回复语义：HLC 与码点序比较收敛到 `platform/contracts/hlc.mjs`，消息 shape/校验在 `platform/contracts/pa.mjs`；`pa/schema.mjs` 仅再导出 | S2-0001 | S2-CON-001/002 |
 | S2-0102 | IMPLEMENTED / TESTED(契约) | 统一 Command、Receipt、SyncCursor、Interaction 状态与版本：`contracts/receipts.mjs` 给出 canonical 收据状态（= 命令状态机）、Android 旧名 ↔ canonical 唯一映射、终端/unknown 判定与 `CONTRACT_VERSIONS` 握手 | S2-0001 | S2-CON-001/005 |
 | S2-0103 | IMPLEMENTED / TESTED(契约) | 三套 PA 真相归一到 `contracts/pa.mjs`；`contracts/pa-compat.mjs` 是唯一旧字段映射表（core 的 `profileId/text/createdAt`、sync 的 `author/lamport`）并带一次性过期告警；`core/domain.mjs` 的 PA 工厂改为 canonical 输出 | S2-0101 | S2-CON-001/003 |
-| S2-0104 | IMPLEMENTED / TESTED(Node+Rust+JVM) | golden fixtures `platform/fixtures/pa-golden/golden.json`（6 场景，由 `tools/pa-golden.mjs` 生成）；Node `test/pa/golden.test.mjs`、Rust `core-rs/crates/pa-contract/tests/golden.rs`、Kotlin `app/src/test/.../PaGoldenTest.kt` 执行同一份并逐字段相等；版本握手在 `contracts/receipts.mjs` 的 `checkContractVersions` + `test/contracts/receipts.test.mjs` | S2-0101/0102 | S2-CON-002/005 |
+| S2-0104 | IMPLEMENTED / TESTED(Node+Rust+JVM) | PA 向量：`fixtures/pa-golden/golden.json`（6 场景，`tools/pa-golden.mjs` 生成），Node/Rust/Kotlin 执行同一份并逐字段相等。事件/命令/收据/游标向量：`fixtures/contract-golden/golden.json`（`tools/contract-golden.mjs` 生成，含状态机 49 组迁移、收据双向映射 11 组、游标前进/缺口/解析用例），Node `test/contracts/golden-contracts.test.mjs` 与 Rust `core-rs/crates/core-domain/tests/golden.rs` 对拍，CI 两步 `--check` 防过期。版本握手在 `contracts/receipts.mjs` 的 `checkContractVersions` + `test/contracts/receipts.test.mjs` | S2-0101/0102 | S2-CON-002/005 |
 | S2-0105 | IN PROGRESS / TESTED(Node) | Node 侧通用迁移已实现：`pa/canonical-migrate.mjs` 把核心投影/同步日志/半迁移三种旧形状归一到 canonical，强制单 PA 会话，物理时间回退归一到不倒退 HLC，冲突（同 ID 不同正文、同节点同 seq、悬空 replyTo）与游标进迁移记录；dry-run 不写库、单事务 + 备份、重复导入幂等、按 migrationId 回滚并报告 orphan。Android SharedPreferences 真实导出与真机执行仍待 S2-0407 环境 | S2-0103 | S2-CON-003/004 |
 | S2-0106 | IMPLEMENTED / TESTED(契约) | 故障注入：`test/contracts/pa-faults.test.mjs` 覆盖迁移中断（无半成品、重试确定）、重复导入（零新增、游标不倒退）、游标缺口（拒绝跳号并报告 missing）、ID/seq 冲突（确定赢家、不丢消息）、旧客户端（版本不兼容显式报错、旧字段可映射不猜测） | S2-0104/0105 | S2-CON-004/005 |
 
@@ -71,8 +71,8 @@ S2-00 基线/审查/状态模型
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
 | S2-0201 | IN PROGRESS | ADR 已写（[ADR-0006](../../platform/docs/adr/ADR-0006-rust-core-migration.md)：迁移顺序、单写权威、pin 与回滚）；crate workspace 已建立（`platform/core-rs`，成员 `crates/pa-contract`），工具链 pin 在 `rust-toolchain.toml`（1.75.0），CI 增加 rust job；日志/RPC/supervisor/adapters/sync 其余 crate 与 cargo-deny 许可审核待补 | S2-0001 | S2-RUST-007 |
-| S2-0202 | IN PROGRESS / TESTED(Rust) | `pa-contract` crate 实现 canonical PA 消息、HLC、校验与确定性合并（serde），与 Node 执行同一份 golden fixtures 并逐字段相等 | S2-0101/0102 | S2-RUST-001 |
-| S2-0203 | OPEN | Rust SQLite 事件日志、投影、事务、命令收据与恢复 | S2-0202 | S2-RUST-001/003 |
+| S2-0202 | IMPLEMENTED / TESTED(Rust) | `pa-contract` crate：canonical PA 消息、HLC、校验与确定性合并（serde）。`core-domain` crate：事件校验、命令状态机、收据双向映射、同步游标（无 IO）。两者都与 Node 执行同一份 fixtures 并逐字段相等 | S2-0101/0102 | S2-RUST-001 |
+| S2-0203 | IN PROGRESS / TESTED(domain) | 收据状态机与游标已用 Rust 实现并与 Node 对拍（`crates/core-domain`）；SQLite 事件日志、投影、事务与恢复未开始——存储实现要在 ADR-0006 未决问题 1（rusqlite 还是自带绑定，许可与三平台交叉编译成本）确定后再做，且必须先有会话/审批向量 | S2-0202 | S2-RUST-001/003 |
 | S2-0204 | OPEN | Rust RPC 服务、单实例锁、客户端握手、订阅/断点回放 | S2-0203 | S2-RUST-001/002 |
 | S2-0205 | OPEN | Rust Agent 进程、终端、工作区、成果与适配器宿主 | S2-0203 | S2-RUST-001 |
 | S2-0206 | IN PROGRESS / TESTED(Rust) | Rust PA 模块接口先接 canonical fixtures：`crates/pa-contract` 已实现消息/HLC/校验/合并并与 Node 对拍；目标（Goal）与记忆（Memory）模块接口待 S2-06/S2-07 模型确定后加入 | S2-0202, S2-0101 | S2-RUST-001/006 |

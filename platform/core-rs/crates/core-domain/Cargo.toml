@@ -1,0 +1,10 @@
+[package]
+name = "core-domain"
+version = "0.1.0"
+edition = "2021"
+description = "Coda 核心领域判定（S2-0102/0104）：事件、命令状态机、收据映射、同步游标"
+
+# S2-0202/0203 起点：存储层落地前，先把「不需要 IO 的领域判定」从 Node 参考实现搬到 Rust，
+# 并与 Node 执行同一份 fixtures/contract-golden/golden.json。禁止在此 crate 里自造状态语义。
+[dependencies]
+serde_json = "1"

@@ -33,6 +33,7 @@
     "test:sync": "node --test \"test/sync/**/*.test.mjs\" \"test/security/**/*.test.mjs\"",
     "test:pa": "node --test \"test/pa/**/*.test.mjs\"",
     "smoke": "node tools/smoke-clients.mjs",
-    "pa:migrate": "node tools/pa-migrate.mjs"
+    "pa:migrate": "node tools/pa-migrate.mjs",
+    "contracts:golden": "node tools/contract-golden.mjs"
   }
 }

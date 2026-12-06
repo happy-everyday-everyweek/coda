@@ -47,7 +47,11 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | crate workspace 与工具链 pin | 已完成 | `core-rs/Cargo.toml`、`rust-toolchain.toml`、CI `platform.yml` 的 `rust` job |
 | canonical PA 领域模型（Rust） | 已完成 | `crates/pa-contract/src/lib.rs`（HLC、校验、确定性合并、canonical JSON） |
 | Node/Rust 同 fixtures 对拍 | 已完成 | `fixtures/pa-golden/golden.json` + `test/pa/golden.test.mjs` + `crates/pa-contract/tests/golden.rs` |
-| Rust SQLite 事件日志/投影/收据 | 未开始 | — |
+| 事件/命令/收据/游标领域判定（Rust） | 已完成 | `crates/core-domain/src/lib.rs`：`validate_event`、`assert_command_transition`、收据双向映射、`advance_cursor`/`parse_cursor`；无 IO |
+| 上述四类的跨端向量 | 已完成 | `fixtures/contract-golden/golden.json` + `test/contracts/golden-contracts.test.mjs` + `crates/core-domain/tests/golden.rs`；CI 用 `--check` 防过期 |
+| 会话/审批向量 | 未开始 | 依赖存储层（S2-0203），随投影一起补 |
+| Rust 命令收据与游标判定 | 已完成 | `crates/core-domain`（状态机/映射/游标，与 Node 同 fixtures） |
+| Rust SQLite 事件日志/投影 | 未开始 | 存储实现与 `rusqlite` 取舍见未决问题 1 |
 | Rust RPC、单实例锁、订阅回放 | 未开始 | — |
 | Node→Rust dry-run/导入/回滚 | 未开始 | — |
 | 许可审核（cargo-deny） | 未开始 | — |
@@ -64,5 +68,6 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 ## 未决问题
 
 1. Rust 存储层用 `rusqlite` 还是自带绑定？需要评估 license、静态链接与三平台交叉编译成本。
-2. 迁移期间的 fixtures 覆盖范围：《会话/事件/命令/审批/PA/游标》六类都要有向量，目前只有 PA 一类。
+2. 迁移期间的 fixtures 覆盖范围：《会话/事件/命令/审批/PA/游标》六类都要有向量。
+   已完成 PA、事件、命令、收据（对应审批的状态侧）、游标；会话与审批内容向量依赖存储层投影，随 S2-0203 补。
 3. 切换的产品形态：默认 Rust、Node 兜底，还是显式选项？涉及 S2-0303 的升级与回滚设计。
