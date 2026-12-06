@@ -52,7 +52,7 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | 上述四类的跨端向量 | 已完成 | `fixtures/contract-golden/golden.json` + `test/contracts/golden-contracts.test.mjs` + `crates/core-domain/tests/golden.rs`；CI 用 `--check` 防过期 |
 | 会话/审批向量 | 未开始 | 依赖存储层（S2-0203），随投影一起补 |
 | Rust 命令收据与游标判定 | 已完成 | `crates/core-domain`（状态机/映射/游标，与 Node 同 fixtures） |
-| RPC 富化快照 | 未开始 | Node 的 `core.snapshot` 还会并入 messages/interactions/terminals/artifacts/notifications/capabilities；Rust 侧目前只给日志层快照。terminals 依赖 S2-0205 | 
+| RPC 富化快照 | 未开始 | Node 的 `core.snapshot` 还会并入 messages/interactions/terminals/artifacts/notifications/capabilities；Rust 侧目前只给日志层快照。terminals 依赖 S2-0205 |
 | 命令收据 | 完成（存储侧） | `core-journal::receipts`：受理幂等、过期直接落终态、dispatched 才可结算、`unknown` 为合法终态、supersede 放开 accepted；对外形状与 Node `rowToReceipt` 逐字段一致（互操作覆盖 Node 受理→Rust 结算→Node 读回） |
 | RPC 消息分派 | 部分完成 | `core-journal::rpc`：信封校验顺序、通知不回包、未知方法 -32601、错误码映射、`core.hello` 版本协商、`core.resume` 响应形状、`core.snapshot`、会话列表与 `core.subscribe`（含 fromSeq 断点语义）均与 Node 一致（互操作对拍同一批请求）；传输层（stdio/WebSocket）与其余方法待补 |
 | 断点续传判定 | 完成（RPC 前身） | `check_resume`/`oldest_seq` 与 Node `checkResume` 同规则同 reason 取值（up-to-date/client-ahead/trimmed/contiguous），互操作对拍覆盖四种情形 |
