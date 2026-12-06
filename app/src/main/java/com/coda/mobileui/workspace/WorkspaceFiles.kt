@@ -27,13 +27,17 @@ object WorkspaceFiles {
 
     /** URI 生成失败的两种原因，调用方据此决定提示文案（#554）。 */
     sealed class Result {
-        data class Ok(val uri: Uri) : Result()
+        data class Ok(
+            val uri: Uri,
+        ) : Result()
 
         /** 文件不在 file_paths.xml 声明的根内：换个方式打开即可。 */
         object OutOfScope : Result()
 
         /** Provider 配置/运行期错误：所有文件都会失败，需要日志与明确提示。 */
-        data class ProviderError(val reason: String) : Result()
+        data class ProviderError(
+            val reason: String,
+        ) : Result()
     }
 
     /**
@@ -49,9 +53,13 @@ object WorkspaceFiles {
 
     /** 根目录解析结果；[Broken] 表示配置本身不可用（不是「文件不在范围内」）。 */
     private sealed class RootsState {
-        data class Ready(val roots: List<File>) : RootsState()
+        data class Ready(
+            val roots: List<File>,
+        ) : RootsState()
 
-        data class Broken(val reason: String) : RootsState()
+        data class Broken(
+            val reason: String,
+        ) : RootsState()
     }
 
     private fun sharedRoots(context: Context): RootsState {

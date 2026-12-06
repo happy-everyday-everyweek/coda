@@ -1,6 +1,5 @@
 package com.coda.mobileui.workspace
 
-import com.coda.mobileui.core.AppLog
 import android.app.Activity
 import android.content.Context
 import android.graphics.Typeface
@@ -19,6 +18,7 @@ import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.SettingsActionListener
 import com.coda.mobileui.SettingsViewBuilder
+import com.coda.mobileui.core.AppLog
 import com.google.android.material.card.MaterialCardView
 
 /**
@@ -246,7 +246,9 @@ internal class GitDetailView(
             // 但空值不能静默（OCR low #831）：原来直接吞掉，用户点确定毫无反应，
             // 看起来像按钮坏了。这里给出提示，调用方就不必再重复判空。
             if (value.isEmpty()) {
-                android.widget.Toast.makeText(activity, "不能为空", android.widget.Toast.LENGTH_SHORT).show()
+                android.widget.Toast
+                    .makeText(activity, "不能为空", android.widget.Toast.LENGTH_SHORT)
+                    .show()
             } else {
                 onConfirm(value)
             }
@@ -323,7 +325,7 @@ internal class GitDetailView(
     // 空实现会让 Toggle 与带 key 的 Radio 变成「看着能点、点了没反应」的死交互（#545）。
     // 这里统一转发给宿主的行回调，由宿主决定改什么状态并重渲染。
 
-    private val TAG = "GitDetailView"
+    private val tag = "GitDetailView"
 
     override fun onRadioSelect(key: String) {
         onRowClick?.invoke(key)
@@ -342,7 +344,7 @@ internal class GitDetailView(
         }
         // 退回共享回调时 checked 会丢：宿主只拿到 key，无法知道目标状态，开关可能
         // 停留在与落库值相反的位置（OCR #953）。至少留下告警，避免静默错配。
-        AppLog.w(TAG, "onToggle 未设置，开关 $key 的 checked=$checked 已被丢弃")
+        AppLog.w(tag, "onToggle 未设置，开关 $key 的 checked=$checked 已被丢弃")
         onRowClick?.invoke(key)
     }
 

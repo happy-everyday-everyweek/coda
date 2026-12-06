@@ -44,6 +44,7 @@ class SettingsStore private constructor(
     var accentIndex: Int
         get() = prefs.getInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
         set(value) = prefs.edit().putInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices)).apply()
+
     /** 界面字号档位（对应 FONT_SCALES 的下标）。 */
     var fontScaleIndex: Int
         get() = prefs.getInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
@@ -63,10 +64,12 @@ class SettingsStore private constructor(
     var codeFontSizeIndex: Int
         get() = prefs.getInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
         set(value) = prefs.edit().putInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices)).apply()
+
     /** 浅色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeLightIndex: Int
         get() = prefs.getInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
         set(value) = prefs.edit().putInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices)).apply()
+
     /** 深色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeDarkIndex: Int
         get() = prefs.getInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
@@ -115,13 +118,23 @@ class SettingsStore private constructor(
                     } else {
                         // 旧格式（逗号分隔）只可能出现在从未写过 JSON 的安装上；读一次后
                         // 立刻回写 JSON（OCR #980），含逗号的命令不会被反复拆开、越读越乱。
-                        val migrated = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+                        val migrated =
+                            raw
+                                .split(',')
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .distinct()
+                                .take(5)
                         val arr = org.json.JSONArray()
                         migrated.forEach { arr.put(it) }
                         prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
                         migrated
                     }
-                items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+                items
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .take(5)
             }
         set(value) {
             // 与 addSlashRecent 共用 slashLock：两条写路径互斥，读-改-写不被覆盖（OCR R1）。
@@ -137,6 +150,7 @@ class SettingsStore private constructor(
                 prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
             }
         }
+
     /** 记录一次斜杠命令使用。读-改-写加锁，并发调用不互相覆盖。 */
     fun addSlashRecent(name: String) {
         synchronized(slashLock) {
@@ -281,13 +295,7 @@ class SettingsStore private constructor(
 
     /** 会话最近一次被看到的时间（抽屉里的「已完成」标记据此判断未读）。 */
     fun sessionSeenAt(sessionId: String): Long = prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
-    /**
-     * 记录会话已被看到。
-     *
-     * 顺手修剪失效条目：只保留 [liveSessionIds]（当前会话列表）里的标记，
-     * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
-     * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
-     */
+
     /** 记录会话已被看到（时间取当前时刻，不修剪）。 */
     fun markSessionSeen(sessionId: String) {
         markSessionSeen(sessionId, System.currentTimeMillis(), null)
@@ -314,6 +322,13 @@ class SettingsStore private constructor(
         markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds)
     }
 
+    /**
+     * 记录会话已被看到。
+     *
+     * 顺手修剪失效条目：只保留 [liveSessionIds]（当前会话列表）里的标记，
+     * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
+     * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
+     */
     fun markSessionSeen(
         sessionId: String,
         at: Long,
@@ -386,8 +401,10 @@ class SettingsStore private constructor(
 
     companion object {
         private const val PREFS_NAME = "zcode_ui_settings"
+
         /** 已读标记的数量上限：超出时按时间淘汰最旧的。 */
         private const val MAX_SEEN_MARKS = 500
+
         /** 已读标记修剪的最小间隔；流式输出期间抽屉重绘很频繁，逐次修剪没有意义。 */
         private const val SEEN_PRUNE_INTERVAL_MS = 5_000L
         private const val KEY_THEME_MODE = "theme_mode"
@@ -395,7 +412,6 @@ class SettingsStore private constructor(
         private const val KEY_ACCENT = "accent"
         private const val KEY_ACCENT_HEX = "accent_hex"
 
-        /** 合法的自定义主色：#RRGGBB（# 可省）。存非法文本会让回显与实际主题不一致（OCR R1）。 */
         /** 归一化后的 6 位色值（不带 #），自定义主色用（OCR #896）。 */
         private val RGB_REGEX = Regex("^[0-9A-F]{6}$")
         private const val KEY_FONT_SCALE = "font_scale"

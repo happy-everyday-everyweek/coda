@@ -1,6 +1,5 @@
 package com.coda.mobileui
 
-import com.coda.mobileui.core.AppLog
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -10,6 +9,7 @@ import android.os.Build
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.OnApplyWindowInsetsListener
+import com.coda.mobileui.core.AppLog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat

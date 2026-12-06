@@ -43,7 +43,11 @@ class PromptLoadGateTest {
         val g = PromptLoadGate()
         var calls = 0
         // 采样必须发生在 onLoaded 内部：调用方若提前取值，快照与判定之间新敲的字会漏掉。
-        val d = g.onLoaded(PromptRead(text = "disk", error = null)) { calls++; "晚到的输入" }
+        val d =
+            g.onLoaded(PromptRead(text = "disk", error = null)) {
+                calls++
+                "晚到的输入"
+            }
         assertEquals(1, calls)
         assertNull(d.applyText)
         assertFalse(g.canSave)
