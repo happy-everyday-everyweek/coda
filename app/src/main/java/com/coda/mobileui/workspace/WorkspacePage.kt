@@ -714,11 +714,12 @@ abstract class WorkspacePage(
                 }
             isClickable = true
             isFocusable = true
-            contentDescription = action.label
+            // 读屏名称由里面的文字给出：再设 contentDescription 会把同一句话念两遍。
             addView(
                 ImageView(host).apply {
                     setImageResource(action.iconRes)
                     setColorFilter(onSurfaceVariant)
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     val size = dp(18f)
                     layoutParams = LinearLayout.LayoutParams(size, size).apply { rightMargin = dp(6f) }
                 },
