@@ -269,7 +269,10 @@ object ZWorkflowKit {
                     ZSubagent(
                         childSessionId = child,
                         toolCallId = stringOrNull(o, "toolCallId").takeIf { it.isNotEmpty() },
-                        subagentType = o.optString("subagentType"),
+                        // 与同一构造器其余字符串字段一致（OCR #989）：optString 对
+                        // 显式 null 会还回字面量 "null"，生成 subagentType == "null"
+                        // 的畸形子代理。
+                        subagentType = stringOrNull(o, "subagentType"),
                         title = stringOrNull(o, "title"),
                         summary = stringOrNull(o, "summary").takeIf { it.isNotEmpty() },
                         status = stringOrNull(o, "status"),
@@ -444,7 +447,7 @@ object ZWorkflowKit {
                 if (out.isEmpty()) {
                     // 连续多行前置 task 只保留最后一条，覆盖前先留痕（OCR #936）。
                     if (pendingTask != null) {
-                        AppLog.w(TAG, "前置 task 被后一条覆盖：${pendingTask}")
+                        AppLog.w(TAG, "前置 task 被后一条覆盖：$pendingTask")
                     }
                     pendingTask = task
                 } else {

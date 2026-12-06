@@ -27,6 +27,7 @@ import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.R
 import com.coda.mobileui.applyBottomInsetWithIme
 import com.coda.mobileui.applyTopSystemBarInset
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.padForBottomSafeInset
@@ -43,6 +44,8 @@ import kotlin.math.roundToInt
  * 页面内容由各标签自行渲染，容器负责装配、切换、历史前进后退与状态存取。
  */
 class WorkspaceActivity : BaseActivity() {
+    private val tag = "WorkspaceActivity"
+
     companion object {
         /** 底栏内容高度；构建与名义回退共用，避免两处数字漂移（OCR low #828）。 */
         private const val BOTTOM_BAR_DP = 52f
@@ -1134,7 +1137,19 @@ class WorkspaceActivity : BaseActivity() {
         // 序列化与写盘挪到后台，切标签、开新标签都会走到这里，
         // 主线程同步写文件没必要。
         for (entry in tabs) entry.data.state = entry.page.saveState()
-        val snapshot = tabs.map { it.data }
+        // 快照必须深拷贝（OCR #991）：tabs.map { it.data } 里装的是同一批 state 引用，
+        // 后台线程序列化时主线程仍会改它们（openEditor 写 markdown、文件移动改 path）。
+        // org.json 不是线程安全的，并发改+序列化会抛异常或写出撕裂的快照。
+        // 拷贝在主线程完成，后台只碰这份独立副本。
+        val snapshot =
+            tabs.map { tab ->
+                val copy =
+                    runCatching { JSONObject(tab.data.state.toString()) }.getOrElse {
+                        AppLog.w(tag, "标签 ${tab.data.id} 的状态无法深拷贝，按空状态保存：${it.message}")
+                        JSONObject()
+                    }
+                tab.data.copy(state = copy)
+            }
         val active = activeId
         // root 必须在排队时就取快照：switchRootNow 会先 persist() 再改 root，
         // 后台任务真正执行时 root 可能已经是新目录，于是「新 root + 旧 tabs」
