@@ -13,14 +13,17 @@
 //! 但面向本机目标的 `build`/`test`/`clippy` 不受影响）。
 //!
 //! 本 crate 只读写 `<dataDir>/core.sqlite`，跨进程单写权威由数据目录锁保证（S2-0204）。
+pub mod artifacts;
 pub mod lock;
 pub mod receipts;
 pub mod recovery;
 pub mod restart;
 pub mod rpc;
 pub mod runtime;
+pub mod sha256;
 pub mod stdio;
 pub mod time;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -1394,6 +1397,72 @@ impl Journal {
             }
         }
         Ok(sessions)
+    }
+
+    /// 直接写 artifacts 投影（不追加事件），对齐 Node `upsertArtifact`。
+    ///
+    /// 成果是**内容**而不是**对话**：写文件不产生对话事件，但列表查询要能看到它。
+    /// 合并规则与 Node 一致：已有记录为底、新字段覆盖、去掉 null/undefined 字段。
+    pub fn upsert_artifact(&mut self, input: Value) -> Result<Value, JournalError> {
+        let object = input.as_object().cloned().ok_or_else(|| {
+            JournalError::Validation("artifact must be a plain object".to_string())
+        })?;
+        let id = object
+            .get("id")
+            .or_else(|| object.get("artifactId"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| JournalError::Validation("artifact id is required".to_string()))?
+            .to_string();
+
+        let existing = self.object_json("artifact", &id)?;
+        let mut merged = match existing {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        // prune：null 字段不写入（Node 的 prune 会跳过 undefined，这里把 null 视为同义，
+        // 否则「字段没变」和「字段被清空」会在两端产生不同的 json）。
+        for (key, value) in object {
+            if value.is_null() {
+                continue;
+            }
+            merged.insert(key, value);
+        }
+        merged.insert("id".to_string(), Value::String(id.clone()));
+
+        let record = Value::Object(merged);
+        let session_id = record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(|value| value.to_string());
+        let sha256 = record
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(|value| value.to_string());
+        self.conn.execute(
+            "INSERT INTO artifacts(artifact_id, session_id, sha256, json) VALUES(?, ?, ?, ?)
+             ON CONFLICT(artifact_id) DO UPDATE SET session_id = excluded.session_id, sha256 = excluded.sha256, json = excluded.json",
+            params![id, session_id, sha256, record.to_string()],
+        )?;
+        Ok(self.object_json("artifact", &id)?.unwrap_or(record))
+    }
+
+    /// 按会话列成果，按 id 升序（对齐 Node `listArtifacts`）。
+    pub fn list_artifacts(&self, session_id: &str) -> Result<Vec<Value>, JournalError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT json FROM artifacts WHERE session_id = ? ORDER BY artifact_id ASC")?;
+        let rows =
+            statement.query_map(params![session_id], |row| row.get::<_, Option<String>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(raw) = row? {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    out.push(value);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 按表名读一行 JSON（artifact/notification 这类只读用途）。

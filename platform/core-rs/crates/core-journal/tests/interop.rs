@@ -1297,3 +1297,255 @@ fn restart_backoff_matches_node() {
         }
     }
 }
+
+/// 工作区路径规则对拍：同一批输入分别交给 Node `normalizeWorkspacePath`/`isPathInside`
+/// 与 Rust 实现，结果必须逐项一致（路径折叠规则最容易写得「看着对」）。
+#[test]
+fn workspace_paths_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let workspace_url = path_to_file_url(&repo_root().join("platform/core/workspace.mjs"));
+    let cases = [
+        "/srv/app",
+        "/srv//app/./sub/",
+        "/srv/app/../..",
+        "/srv/app/../other",
+        "/",
+        "C:\\work",
+        "c:/work/sub/",
+        "c:\\",
+        "\\\\host\\share\\dir\\..",
+    ];
+    let script = format!(
+        "import {{ normalizeWorkspacePath, isPathInside }} from {workspace_url:?};\n\
+         const cases = {cases:?};\n\
+         const out = cases.map((path) => {{\n\
+           const platform = /^[a-zA-Z]:[\\\\/]|^\\\\\\\\/.test(path) ? \"win32\" : \"linux\";\n\
+           let normalized = null, error = null;\n\
+           try {{ normalized = normalizeWorkspacePath(path, {{ platform }}); }} catch (e) {{ error = e.code ?? \"ERROR\"; }}\n\
+           return {{ path, normalized, error }};\n\
+         }});\n\
+         const inside = [\n\
+           [\"/a/b\", \"/a/bc\"], [\"/a/b\", \"/a/b/c\"], [\"/a/b\", \"/a/b\"], [\"/a/b\", \"/a\"],\n\
+           [\"C:\\\\\\\\a\", \"C:\\\\\\\\a\\\\\\\\b\"], [\"C:\\\\\\\\a\", \"C:\\\\\\\\ab\"],\n\
+         ].map(([root, target]) => isPathInside(root, target, {{ platform: root.includes(\":\") ? \"win32\" : \"linux\" }}));\n\
+         console.log(JSON.stringify({{ out, inside }}));\n",
+        workspace_url = workspace_url,
+        cases = cases,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    for (index, case) in cases.iter().enumerate() {
+        let windows =
+            case.starts_with('\\') || (case.as_bytes().len() >= 2 && case.as_bytes()[1] == b':');
+        let rust = core_journal::workspace::normalize_workspace_path(case, windows);
+        let node_row = &node["out"][index];
+        match rust {
+            Ok(normalized) => {
+                assert_eq!(
+                    json!(normalized),
+                    node_row["normalized"],
+                    "normalize({case}) 与 Node 不一致"
+                );
+                assert!(
+                    node_row["error"].is_null(),
+                    "Node 报了错而 Rust 没有：{case}"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    !node_row["error"].is_null(),
+                    "Rust 拒绝了 {case}（{error}）但 Node 接受了：{}",
+                    node_row["normalized"]
+                );
+            }
+        }
+    }
+
+    let inside_cases: [(&str, &str, bool); 6] = [
+        ("/a/b", "/a/bc", false),
+        ("/a/b", "/a/b/c", true),
+        ("/a/b", "/a/b", true),
+        ("/a/b", "/a", false),
+        ("C:\\a", "C:\\a\\b", true),
+        ("C:\\a", "C:\\ab", false),
+    ];
+    for (index, (root, target, _)) in inside_cases.iter().enumerate() {
+        let rust = core_journal::workspace::is_path_inside(root, target, root.contains(':'))
+            .expect("inside check");
+        assert_eq!(
+            json!(rust),
+            node["inside"][index],
+            "isPathInside({root}, {target})"
+        );
+    }
+}
+
+/// 成果存储对拍：Node 写、Rust 读，再 Rust 写、Node 读。
+///
+/// 两端共用同一个数据目录，所以 blob 路径、index.json 布局、分块数、续传元数据
+/// 必须完全一致——否则切换实现后客户端会看到「成果还在但内容拿不到」。
+#[test]
+fn artifact_store_is_shared_with_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("artifact-parity");
+    let artifacts_url = path_to_file_url(&repo_root().join("platform/core/artifacts.mjs"));
+    let chunk_size = 256u64;
+    let data: Vec<u8> = (0..1000u32).map(|index| (index % 251) as u8).collect();
+
+    // Node 侧写入两条：一条同内容重复（验证去重），一条不同内容。
+    let script = format!(
+        "import {{ ArtifactStore }} from {artifacts_url:?};\n\
+         const store = new ArtifactStore({{ dataDir: {data_dir:?}, chunkSize: {chunk_size} }});\n\
+         const data = Buffer.from({data:?});\n\
+         const a = store.putBuffer(data, {{ name: \"node-a.bin\", sessionId: \"ses_1\" }});\n\
+         const b = store.putBuffer(Buffer.from(\"second\"), {{ name: \"node-b.txt\", sessionId: \"ses_2\" }});\n\
+         const c = store.putBuffer(data, {{ name: \"node-c.bin\", sessionId: null }});\n\
+         console.log(JSON.stringify({{ a, b, c, resume: store.resumeMetadata(a.id, {{ receivedBytes: 300 }}), stat: store.stat(a.id) }}));\n",
+        artifacts_url = artifacts_url,
+        data_dir = dir.to_string_lossy(),
+        chunk_size = chunk_size,
+        data = data,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let mut store = core_journal::artifacts::ArtifactStore::open(&dir, chunk_size).expect("open");
+    let id_a = node["a"]["id"].as_str().unwrap().to_string();
+
+    // 1) Rust 必须看到 Node 写的记录与分块信息
+    let stat = store.stat(&id_a).expect("stat");
+    assert_eq!(stat["sha256"], node["a"]["sha256"], "sha256 必须一致");
+    assert_eq!(stat["size"], node["a"]["size"]);
+    assert_eq!(stat["chunkCount"], node["a"]["chunkCount"]);
+    assert_eq!(stat["blobPath"], node["a"]["blobPath"], "blob 路径必须一致");
+    assert_eq!(stat["available"], json!(true));
+
+    // 2) 分块读出必须还原 Node 写入的原文
+    let mut joined = Vec::new();
+    let chunk_count = stat["chunkCount"].as_u64().unwrap();
+    for index in 0..chunk_count {
+        let chunk = store.read_chunk(&id_a, index).expect("chunk");
+        assert_eq!(chunk["sha256"], node["a"]["sha256"]);
+        for value in chunk["data"].as_array().expect("bytes") {
+            joined.push(value.as_u64().unwrap() as u8);
+        }
+    }
+    assert_eq!(joined, data, "Rust 读出的内容必须与 Node 写入的一致");
+
+    // 3) 续传元数据逐字段一致
+    let resume = store.resume_metadata(&id_a, 300).expect("resume");
+    for key in [
+        "size",
+        "chunkSize",
+        "chunkCount",
+        "receivedBytes",
+        "nextChunk",
+        "chunkOffset",
+        "remainingBytes",
+        "complete",
+    ] {
+        assert_eq!(resume[key], node["resume"][key], "resume.{key}");
+    }
+
+    // 4) Node 的同内容去重：两条记录共享一个 blob，Rust 也必须这样看
+    let id_c = node["c"]["id"].as_str().unwrap().to_string();
+    assert_eq!(node["a"]["sha256"], node["c"]["sha256"]);
+    assert_eq!(
+        store.get(&id_a).unwrap()["blobPath"],
+        store.get(&id_c).unwrap()["blobPath"]
+    );
+    // 删掉其中一条，共享 blob 必须保留
+    assert!(store.remove(&id_a).expect("remove"));
+    assert!(
+        store.get(&id_c).unwrap()["available"].as_bool().unwrap(),
+        "仍有成果引用该 blob，内容不能删"
+    );
+
+    // 5) 反向：Rust 写、Node 读
+    let opts = core_journal::artifacts::PutOptions {
+        name: "rust.txt".to_string(),
+        session_id: Some("ses_1".to_string()),
+        ..Default::default()
+    };
+    let rust_record = store
+        .put_buffer(b"written by rust", opts, "2026-12-06T00:00:00.000Z", None)
+        .expect("put");
+    let rust_id = rust_record["id"].as_str().unwrap().to_string();
+
+    let read_back = format!(
+        "import {{ ArtifactStore }} from {artifacts_url:?};\n\
+         const store = new ArtifactStore({{ dataDir: {data_dir:?}, chunkSize: {chunk_size} }});\n\
+         const record = store.get({rust_id:?});\n\
+         const chunk = store.readChunk({rust_id:?}, 0);\n\
+         const verify = store.verify({rust_id:?});\n\
+         const list = store.list({{ sessionId: \"ses_1\" }}).map((r) => r.id);\n\
+         const flat = {{ ...chunk, data: Array.from(chunk.data) }};\n\
+         console.log(JSON.stringify({{ record, chunk: flat, verify, list }}));\n",
+        artifacts_url = artifacts_url,
+        data_dir = dir.to_string_lossy(),
+        chunk_size = chunk_size,
+        rust_id = rust_id,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &read_back])
+        .output()
+        .expect("run node read-back");
+    assert!(
+        output.status.success(),
+        "node read-back failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let back: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+    assert_eq!(back["record"]["name"], json!("rust.txt"));
+    assert_eq!(back["record"]["sha256"], rust_record["sha256"]);
+    assert_eq!(
+        back["verify"]["ok"],
+        json!(true),
+        "Node 校验 Rust 写入的内容必须通过"
+    );
+    let bytes: Vec<u8> = back["chunk"]["data"]
+        .as_array()
+        .expect("bytes")
+        .iter()
+        .map(|value| value.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(
+        bytes,
+        b"written by rust".to_vec(),
+        "Node 读出 Rust 写入的原文"
+    );
+    assert!(
+        back["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == &json!(rust_id)),
+        "Rust 写入的成果必须出现在 Node 的会话列表里"
+    );
+}
