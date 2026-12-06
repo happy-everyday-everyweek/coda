@@ -372,3 +372,64 @@ console.log(JSON.stringify(seqs));
         .collect();
     assert_eq!(seqs, vec![1, 3]);
 }
+
+/// interaction 投影对拍：默认 state 是 pending，第二次事件只改 answeredAt/state 时不得丢原字段。
+#[test]
+fn interaction_projection_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("interaction-parity");
+    run_node(
+        &dir,
+        r#"
+journal.appendEvent({ kind: "interaction", sessionId: "s_1", payload: { requestId: "req_1", turnId: "t_1", kind: "approval", prompt: "run tests?" }, ts: "2026-12-06T00:00:00.000Z" });
+journal.appendEvent({ kind: "interaction", sessionId: "s_1", payload: { requestId: "req_1", state: "answered", answeredAt: "2026-12-06T00:00:05.000Z" }, ts: "2026-12-06T00:00:05.000Z" });
+console.log(JSON.stringify(journal.getInteraction("req_1")));
+"#,
+    );
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal.rebuild_projection().expect("rebuild projection");
+    let rust = journal
+        .interaction_json("req_1")
+        .expect("interaction json")
+        .expect("interaction exists");
+
+    let node: serde_json::Value = {
+        let journal_url = repo_root().join("platform/core/journal.mjs");
+        let body = format!(
+            "import {{ Journal }} from {journal_url:?};\n\
+             const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+             journal.open();\n\
+             console.log(JSON.stringify(journal.getInteraction(\"req_1\")));\n\
+             journal.close();\n",
+            journal_url = path_to_file_url(&journal_url),
+            data_dir = dir.to_string_lossy(),
+        );
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", &body])
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json")
+    };
+
+    for key in [
+        "id",
+        "sessionId",
+        "state",
+        "turnId",
+        "kind",
+        "prompt",
+        "answeredAt",
+        "createdAt",
+    ] {
+        assert_eq!(rust[key], node[key], "interaction.{key}");
+    }
+}

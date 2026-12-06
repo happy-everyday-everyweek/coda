@@ -123,6 +123,7 @@ fn project_event(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<
     match event.kind.as_str() {
         "turn" => return project_turn(tx, event),
         "run" => return project_run(tx, event),
+        "interaction" => return project_interaction(tx, event),
         "session" => {}
         _ => {}
     }
@@ -506,6 +507,109 @@ fn json_to_text(value: Value) -> Option<String> {
     }
 }
 
+/// `interaction` 事件 → interactions 表。语义对齐 Node `upsertInteraction`：
+/// 默认 state 是 pending，且**没有** updatedAt 默认值——多补一个字段就会与 Node 漂移。
+fn project_interaction(
+    tx: &rusqlite::Transaction<'_>,
+    event: &StoredEvent,
+) -> Result<(), JournalError> {
+    let payload = &event.payload;
+    let mut input = match payload.get("request").filter(|value| value.is_object()) {
+        Some(request) => request.clone(),
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in [
+                "requestId",
+                "turnId",
+                "interactionKind",
+                "kind",
+                "state",
+                "prompt",
+                "answeredAt",
+            ] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert(
+                "sessionId".to_string(),
+                event
+                    .session_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            Value::Object(map)
+        }
+    };
+    if input.get("id").is_none() {
+        if let Some(id) = payload.get("requestId").cloned() {
+            input["id"] = id;
+        }
+    }
+
+    let Some(object) = input.as_object() else {
+        return Err(JournalError::Validation(
+            "interaction must be a plain object".to_string(),
+        ));
+    };
+    let id = object
+        .get("id")
+        .or_else(|| object.get("requestId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return Err(JournalError::Validation(
+            "interaction id is required".to_string(),
+        ));
+    }
+
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT json FROM interactions WHERE request_id = ?",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut merged = existing
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in object {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.insert("id".to_string(), Value::String(id.clone()));
+    for (key, default) in [
+        ("state", Value::String("pending".to_string())),
+        ("createdAt", Value::String(event.ts.clone())),
+    ] {
+        let missing = merged.get(key).map(Value::is_null).unwrap_or(true);
+        if missing {
+            merged.insert(key.to_string(), default);
+        }
+    }
+
+    let session_id = merged
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let state = merged
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_string();
+    let json = Value::Object(merged).to_string();
+
+    tx.execute(
+        "INSERT INTO interactions(request_id, session_id, state, json) VALUES(?, ?, ?, ?)
+         ON CONFLICT(request_id) DO UPDATE SET session_id = excluded.session_id, \
+         state = excluded.state, json = excluded.json",
+        params![id, session_id, state, json],
+    )?;
+    Ok(())
+}
+
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
@@ -862,6 +966,18 @@ impl Journal {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    pub fn interaction_json(&self, request_id: &str) -> Result<Option<Value>, JournalError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM interactions WHERE request_id = ?",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     pub fn turn_json(&self, turn_id: &str) -> Result<Option<Value>, JournalError> {
