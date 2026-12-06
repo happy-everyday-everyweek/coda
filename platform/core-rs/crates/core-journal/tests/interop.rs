@@ -1011,3 +1011,68 @@ fn stdio_transport_matches_node() {
         );
     }
 }
+
+/// 跨实现单实例：Node 启动核心后，Rust 启动必须被锁挡住（S2-RUST-002）。
+#[test]
+fn rust_refuses_to_start_while_node_core_runs() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("cross-instance");
+    let index_url = path_to_file_url(&repo_root().join("platform/core/index.mjs"));
+    // Node 启动核心、打印 ready 后等待 stdin 关闭才退出——期间一直持锁。
+    let script = format!(
+        "import {{ createCore }} from {index_url:?};\n\
+         const core = createCore({{ dataDir: {data_dir:?} }});\n\
+         console.log(\"ready\");\n\
+         process.stdin.resume();\n\
+         process.stdin.on(\"end\", async () => {{ await core.close(); process.exit(0); }});\n",
+        index_url = index_url,
+        data_dir = dir.to_string_lossy(),
+    );
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    {
+        use std::io::{BufRead, BufReader};
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read ready");
+        assert_eq!(line.trim(), "ready", "node core should announce itself");
+    }
+
+    // Node 还活着并持锁：Rust 必须被拒。
+    let error = core_journal::runtime::start(&dir, Some(30_000)).expect_err("rust must not start");
+    let message = error.to_string();
+    assert!(
+        message.contains("another core instance"),
+        "expected lock conflict, got: {message}"
+    );
+
+    // 收尾：关掉 Node 的 stdin 让它退出并释放锁。
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait node");
+    assert!(output.status.success(), "node exit: {:?}", output.status);
+
+    // Node 正常 close() 会主动释放锁，所以这里应当没有陈旧锁残留：
+    // Rust 是干净获取，staleReason 必须为 None。
+    // （dead-process 只用于「进程崩溃、锁文件还在」的情形，两者不能混为一谈。）
+    assert!(
+        core_journal::lock::inspect(&dir)
+            .expect("inspect")
+            .is_none(),
+        "node close() must remove its lock"
+    );
+    let core =
+        core_journal::runtime::start(&dir, Some(30_000)).expect("rust starts after node exits");
+    assert!(
+        core.stale_reason().is_none(),
+        "clean shutdown 不应产生陈旧原因"
+    );
+}

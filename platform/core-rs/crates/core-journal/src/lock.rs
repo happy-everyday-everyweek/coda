@@ -59,6 +59,10 @@ impl LockGuard {
     /// 释放锁：只有 instanceId 仍是自己时才删除，
     /// 避免把后来者的锁误删（Node 的 `release` 同样比对 instanceId）。
     pub fn release(self) -> bool {
+        self.release_inner()
+    }
+
+    fn release_inner(&self) -> bool {
         match read_lock(&self.lock_path) {
             Ok(Some(existing)) => {
                 if existing.instance_id() != Some(self.instance_id.as_str()) {
@@ -68,6 +72,15 @@ impl LockGuard {
             }
             _ => false,
         }
+    }
+}
+
+/// 离开作用域即释放，避免 panic 或提前 return 把锁泄漏给后续启动。
+///
+/// 重复释放在这里是无害的：instanceId 已经不在文件里，`release_inner` 会拒绝删除。
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
 
