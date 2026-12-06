@@ -244,3 +244,40 @@ fn receipts_follow_the_command_state_machine() {
         "unexpected: {skip}"
     );
 }
+
+#[test]
+fn session_filtered_read_matches_node_semantics() {
+    let dir = temp_dir("read-session");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+    journal
+        .append(event("evt_2", "session", Some("s_2")))
+        .unwrap();
+    journal
+        .append(event("evt_3", "message", Some("s_1")))
+        .unwrap();
+
+    let all = journal.read_since(0, 10).unwrap();
+    assert_eq!(all.len(), 3);
+
+    // 过滤在 SQL 里做：只返回该会话的事件，limit 也按过滤后的行数算。
+    let only_s1 = journal.read_session_since("s_1", 0, 10).unwrap();
+    assert_eq!(
+        only_s1.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    let one = journal.read_session_since("s_1", 0, 1).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].seq, 1);
+
+    let empty = journal.read_session_since("s_missing", 0, 10).unwrap();
+    assert!(empty.is_empty());
+
+    let invalid = journal.read_session_since("  ", 0, 10).unwrap_err();
+    assert!(
+        matches!(invalid, JournalError::Validation(_)),
+        "unexpected: {invalid}"
+    );
+}

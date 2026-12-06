@@ -343,3 +343,32 @@ fn receipts_are_shared_with_node() {
         ),
     );
 }
+
+/// 会话过滤读的事件集合必须与 Node 完全一致（含顺序与条数）。
+#[test]
+fn session_filtered_read_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("read-filter-parity");
+    run_node(
+        &dir,
+        r#"
+journal.appendEvent({ kind: "session", sessionId: "s_1", ts: "2026-12-06T00:00:00.000Z" });
+journal.appendEvent({ kind: "session", sessionId: "s_2", ts: "2026-12-06T00:00:01.000Z" });
+journal.appendEvent({ kind: "message", sessionId: "s_1", ts: "2026-12-06T00:00:02.000Z" });
+const seqs = journal.readSince(0, { limit: 10, sessionId: "s_1" }).map((event) => event.seq);
+console.log(JSON.stringify(seqs));
+"#,
+    );
+
+    let journal = Journal::open(&dir).expect("open journal");
+    let seqs: Vec<i64> = journal
+        .read_session_since("s_1", 0, 10)
+        .expect("filtered read")
+        .into_iter()
+        .map(|event| event.seq)
+        .collect();
+    assert_eq!(seqs, vec![1, 3]);
+}

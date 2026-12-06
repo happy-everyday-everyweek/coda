@@ -768,6 +768,31 @@ impl Journal {
     }
 
     pub fn read_since(&self, from_seq: i64, limit: i64) -> Result<Vec<StoredEvent>, JournalError> {
+        self.read_since_in(from_seq, limit, None)
+    }
+
+    /// 按会话过滤读事件：Node `readSince(fromSeq, { sessionId })` 的等价物。
+    /// 过滤发生在 SQL 层，`limit` 也按过滤后的行数算——与 Node 一致。
+    pub fn read_session_since(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>, JournalError> {
+        if session_id.trim().is_empty() {
+            return Err(JournalError::Validation(
+                "session_id is required for a filtered read".to_string(),
+            ));
+        }
+        self.read_since_in(from_seq, limit, Some(session_id))
+    }
+
+    fn read_since_in(
+        &self,
+        from_seq: i64,
+        limit: i64,
+        session_id: Option<&str>,
+    ) -> Result<Vec<StoredEvent>, JournalError> {
         if from_seq < 0 {
             return Err(JournalError::Validation(
                 "from_seq must be >= 0".to_string(),
@@ -776,23 +801,25 @@ impl Journal {
         if limit < 1 {
             return Err(JournalError::Validation("limit must be >= 1".to_string()));
         }
-        let mut statement = self.conn.prepare(
-            "SELECT id, seq, kind, session_id, ts, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-        )?;
-        let rows = statement.query_map(params![from_seq, limit], |row| {
-            let payload: String = row.get(5)?;
-            Ok(StoredEvent {
-                id: row.get(0)?,
-                seq: row.get(1)?,
-                kind: row.get(2)?,
-                session_id: row.get(3)?,
-                ts: row.get(4)?,
-                payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
-            })
-        })?;
+        let select = "SELECT id, seq, kind, session_id, ts, payload FROM events WHERE seq > ?";
         let mut events = Vec::new();
-        for row in rows {
-            events.push(row?);
+        match session_id {
+            Some(session_id) => {
+                let sql = format!("{select} AND session_id = ? ORDER BY seq ASC LIMIT ?");
+                let mut statement = self.conn.prepare(&sql)?;
+                let rows = statement.query_map(params![from_seq, session_id, limit], map_event)?;
+                for row in rows {
+                    events.push(row?);
+                }
+            }
+            None => {
+                let sql = format!("{select} ORDER BY seq ASC LIMIT ?");
+                let mut statement = self.conn.prepare(&sql)?;
+                let rows = statement.query_map(params![from_seq, limit], map_event)?;
+                for row in rows {
+                    events.push(row?);
+                }
+            }
         }
         Ok(events)
     }
@@ -950,4 +977,17 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+/// 行 → 事件。三处查询共用，避免列顺序各自写一遍。
+fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
+    let payload: String = row.get(5)?;
+    Ok(StoredEvent {
+        id: row.get(0)?,
+        seq: row.get(1)?,
+        kind: row.get(2)?,
+        session_id: row.get(3)?,
+        ts: row.get(4)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+    })
 }
