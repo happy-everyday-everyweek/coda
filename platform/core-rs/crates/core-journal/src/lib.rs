@@ -124,6 +124,8 @@ fn project_event(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<
         "turn" => return project_turn(tx, event),
         "run" => return project_run(tx, event),
         "interaction" => return project_interaction(tx, event),
+        "artifact" => return project_artifact(tx, event),
+        "notification" => return project_notification(tx, event),
         "session" => {}
         _ => {}
     }
@@ -610,6 +612,182 @@ fn project_interaction(
     Ok(())
 }
 
+/// `artifact` 事件 → artifacts 表。Node 这里没有 state/createdAt 默认值，
+/// 只有 id 与两个冗余列（session_id、sha256）用于索引。
+fn project_artifact(
+    tx: &rusqlite::Transaction<'_>,
+    event: &StoredEvent,
+) -> Result<(), JournalError> {
+    let payload = &event.payload;
+    let mut input = match payload.get("artifact").filter(|value| value.is_object()) {
+        Some(artifact) => artifact.clone(),
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in ["artifactId", "sha256", "kind", "name", "sizeBytes"] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert(
+                "sessionId".to_string(),
+                event
+                    .session_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            Value::Object(map)
+        }
+    };
+    if input.get("id").is_none() {
+        if let Some(id) = payload.get("artifactId").cloned() {
+            input["id"] = id;
+        }
+    }
+
+    let Some(object) = input.as_object() else {
+        return Err(JournalError::Validation(
+            "artifact must be a plain object".to_string(),
+        ));
+    };
+    let id = object
+        .get("id")
+        .or_else(|| object.get("artifactId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return Err(JournalError::Validation(
+            "artifact id is required".to_string(),
+        ));
+    }
+
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT json FROM artifacts WHERE artifact_id = ?",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut merged = existing
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in object {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.insert("id".to_string(), Value::String(id.clone()));
+
+    let session_id = merged
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let sha256 = merged
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let json = Value::Object(merged).to_string();
+
+    tx.execute(
+        "INSERT INTO artifacts(artifact_id, session_id, sha256, json) VALUES(?, ?, ?, ?)
+         ON CONFLICT(artifact_id) DO UPDATE SET session_id = excluded.session_id, sha256 = excluded.sha256, json = excluded.json",
+        params![id, session_id, sha256, json],
+    )?;
+    Ok(())
+}
+
+/// `notification` 事件 → notifications 表。字段有默认值（type=info、title=""、
+/// level=info、read=false）；冲突时 Node 只更新 read 与 json，不改 type/created_at。
+fn project_notification(
+    tx: &rusqlite::Transaction<'_>,
+    event: &StoredEvent,
+) -> Result<(), JournalError> {
+    let payload = &event.payload;
+    let base = match payload
+        .get("notification")
+        .filter(|value| value.is_object())
+    {
+        Some(notification) => notification.clone(),
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in [
+                "notificationId",
+                "notificationType",
+                "type",
+                "title",
+                "body",
+                "level",
+            ] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert(
+                "sessionId".to_string(),
+                event
+                    .session_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            Value::Object(map)
+        }
+    };
+
+    let Some(object) = base.as_object() else {
+        return Err(JournalError::Validation(
+            "notification must be a plain object".to_string(),
+        ));
+    };
+    let id = object
+        .get("id")
+        .or_else(|| object.get("notificationId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return Err(JournalError::Validation(
+            "notification id is required".to_string(),
+        ));
+    }
+
+    let pick =
+        |key: &str| -> Option<Value> { object.get(key).filter(|value| !value.is_null()).cloned() };
+    let record = json!({
+        "id": id,
+        "type": pick("type").or_else(|| pick("notificationType")).unwrap_or_else(|| json!("info")),
+        "sessionId": pick("sessionId").unwrap_or(Value::Null),
+        "title": pick("title").unwrap_or_else(|| json!("")),
+        "body": object.get("body").cloned().unwrap_or(Value::Null),
+        "level": pick("level").unwrap_or_else(|| json!("info")),
+        "read": object.get("read").and_then(Value::as_bool).unwrap_or(false),
+        "createdAt": pick("createdAt").unwrap_or_else(|| Value::String(event.ts.clone())),
+    });
+
+    let session_id = record
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kind = record
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("info")
+        .to_string();
+    let created_at = record
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or(&event.ts)
+        .to_string();
+    let read = record.get("read").and_then(Value::as_bool).unwrap_or(false);
+
+    tx.execute(
+        "INSERT INTO notifications(notification_id, session_id, type, created_at, read, json) VALUES(?, ?, ?, ?, ?, ?)
+         ON CONFLICT(notification_id) DO UPDATE SET read = excluded.read, json = excluded.json",
+        params![id, session_id, kind, created_at, if read { 1 } else { 0 }, record.to_string()],
+    )?;
+    Ok(())
+}
+
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
@@ -966,6 +1144,28 @@ impl Journal {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// 按表名读一行 JSON（artifact/notification 这类只读用途）。
+    pub fn object_json(&self, table: &str, id: &str) -> Result<Option<Value>, JournalError> {
+        let (table, id_column) = match table {
+            "artifact" => ("artifacts", "artifact_id"),
+            "notification" => ("notifications", "notification_id"),
+            other => {
+                return Err(JournalError::Validation(format!(
+                    "unsupported table: {other}"
+                )))
+            }
+        };
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                &format!("SELECT json FROM {table} WHERE {id_column} = ?"),
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     pub fn interaction_json(&self, request_id: &str) -> Result<Option<Value>, JournalError> {

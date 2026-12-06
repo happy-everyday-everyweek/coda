@@ -433,3 +433,77 @@ console.log(JSON.stringify(journal.getInteraction("req_1")));
         assert_eq!(rust[key], node[key], "interaction.{key}");
     }
 }
+
+/// artifact / notification 投影对拍。
+#[test]
+fn artifact_and_notification_projections_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("artifact-notification-parity");
+    run_node(
+        &dir,
+        r#"
+const fixed = "2026-12-06T00:00:00.000Z";
+journal.appendEvent({ kind: "artifact", sessionId: "s_1", payload: { artifactId: "a_1", sha256: "deadbeef", name: "log.txt" }, ts: fixed });
+journal.appendEvent({ kind: "notification", sessionId: "s_1", payload: { notificationId: "n_1", title: "done", type: "turn", level: "info" }, ts: fixed });
+const all = journal.listNotifications({ limit: 10 });
+console.log(JSON.stringify({ artifact: journal.getArtifact("a_1"), notification: all.find((n) => n.id === "n_1") }));
+"#,
+    );
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal.rebuild_projection().expect("rebuild projection");
+
+    let node: serde_json::Value = {
+        let journal_url = repo_root().join("platform/core/journal.mjs");
+        let body = format!(
+            "import {{ Journal }} from {journal_url:?};\n\
+             const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+             journal.open();\n\
+             const all = journal.listNotifications({{ limit: 10 }});\n\
+             console.log(JSON.stringify({{ artifact: journal.getArtifact(\"a_1\"), notification: all.find((n) => n.id === \"n_1\") }}));\n\
+             journal.close();\n",
+            journal_url = path_to_file_url(&journal_url),
+            data_dir = dir.to_string_lossy(),
+        );
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", &body])
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json")
+    };
+
+    let rust_artifact = journal
+        .object_json("artifact", "a_1")
+        .expect("artifact json")
+        .expect("artifact exists");
+    let rust_notification = journal
+        .object_json("notification", "n_1")
+        .expect("notification json")
+        .expect("notification exists");
+
+    for key in ["id", "sessionId", "sha256", "name"] {
+        assert_eq!(rust_artifact[key], node["artifact"][key], "artifact.{key}");
+    }
+    for key in [
+        "id",
+        "sessionId",
+        "type",
+        "title",
+        "level",
+        "read",
+        "createdAt",
+    ] {
+        assert_eq!(
+            rust_notification[key], node["notification"][key],
+            "notification.{key}"
+        );
+    }
+}
