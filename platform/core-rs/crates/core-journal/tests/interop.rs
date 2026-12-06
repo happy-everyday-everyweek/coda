@@ -292,6 +292,35 @@ journal.close();
     ] {
         assert_eq!(rust_turn[key], node["turn"][key], "turn.{key}");
     }
+
+    // 只比 json 会漏掉列填充错误：json 里 sessionId 是对的，
+    // 但 turns.session_id / runs.session_id 可能一直是 NULL（按会话查询就全空）。
+    // 这里直接把列读出来断言，防止那类缺陷再次静默存在。
+    let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+    let turn_session: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM turns WHERE turn_id = 't_1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("turn session_id column");
+    assert_eq!(
+        turn_session.as_deref(),
+        Some("s_1"),
+        "turns.session_id 列必须被填充"
+    );
+    let run_session: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM runs WHERE run_id = 'r_1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("run session_id column");
+    assert_eq!(
+        run_session.as_deref(),
+        Some("s_1"),
+        "runs.session_id 列必须被填充"
+    );
 }
 
 /// 收据是两端共享的状态：Node 建命令、Rust 标 dispatched、Node 再读，必须看到同一个状态。
@@ -1075,4 +1104,107 @@ fn rust_refuses_to_start_while_node_core_runs() {
         core.stale_reason().is_none(),
         "clean shutdown 不应产生陈旧原因"
     );
+}
+
+/// 崩溃恢复对拍：同样的库状态分别交给 Node `recoverCoreSync` 与 Rust `recovery::recover`，
+/// 报告计数必须一致。
+#[test]
+fn crash_recovery_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let journal_url = path_to_file_url(&repo_root().join("platform/core/journal.mjs"));
+    let receipts_url = path_to_file_url(&repo_root().join("platform/core/receipts.mjs"));
+    let recovery_url = path_to_file_url(&repo_root().join("platform/core/recovery.mjs"));
+
+    // 两个目录灌入完全相同的初始状态，避免「谁先恢复」互相污染。
+    let dirs = [temp_dir("recovery-node"), temp_dir("recovery-rust")];
+    for dir in &dirs {
+        let setup = format!(
+            "import {{ Journal }} from {journal_url:?};\n\
+             import {{ ReceiptStore }} from {receipts_url:?};\n\
+             const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+             journal.open();\n\
+             journal.appendEvent({{ kind: \"session\", sessionId: \"s_1\", ts: \"2026-12-06T00:00:00.000Z\", \
+               payload: {{ session: {{ id: \"s_1\", state: \"running\", nodeId: \"n1\" }} }} }});\n\
+             journal.appendEvent({{ kind: \"turn\", sessionId: \"s_1\", ts: \"2026-12-06T00:00:01.000Z\", \
+               payload: {{ turn: {{ id: \"t_1\", sessionId: \"s_1\", state: \"running\" }} }} }});\n\
+             const store = new ReceiptStore({{ journal }});\n\
+             store.accept({{ id: \"cmd_sent\", kind: \"turn.send\", source: \"ui\", target: {{ sessionId: \"s_1\" }}, \
+               payload: {{}}, createdAt: \"2026-12-06T00:00:00.000Z\", expiresAt: \"2029-01-01T00:00:00.000Z\" }});\n\
+             store.dispatch(\"cmd_sent\");\n\
+             store.accept({{ id: \"cmd_expired\", kind: \"turn.send\", source: \"ui\", target: {{ sessionId: \"s_1\" }}, \
+               payload: {{}}, createdAt: \"2026-12-06T00:00:00.000Z\", expiresAt: \"2029-06-01T00:00:00.000Z\" }});\n\
+             journal.close();\n",
+            journal_url = journal_url,
+            receipts_url = receipts_url,
+            data_dir = dir.to_string_lossy(),
+        );
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", &setup])
+            .output()
+            .expect("run node setup");
+        assert!(
+            output.status.success(),
+            "node setup failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Node 侧恢复并打印计数。
+    let node_script = format!(
+        "import {{ Journal }} from {journal_url:?};\n\
+         import {{ ReceiptStore }} from {receipts_url:?};\n\
+         import {{ recoverCoreSync }} from {recovery_url:?};\n\
+         const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+         journal.open();\n\
+         // 必须把同一个 clock 也传给 ReceiptStore：它内部的 now() 决定过期判定，
+         // 只给 recoverCoreSync 传 clock 是不够的（两边会拿不同时刻比 expiresAt）。
+         const receipts = new ReceiptStore({{ journal, clock: () => new Date(\"2030-01-01T00:00:00.000Z\") }});\n\
+         const report = recoverCoreSync({{ journal, receipts, clock: () => new Date(\"2030-01-01T00:00:00.000Z\") }});\n\
+         console.log(JSON.stringify(report.counts));\n\
+         journal.close();\n",
+        journal_url = journal_url,
+        receipts_url = receipts_url,
+        recovery_url = recovery_url,
+        data_dir = dirs[0].to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &node_script])
+        .output()
+        .expect("run node recovery");
+    assert!(
+        output.status.success(),
+        "node recovery failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_counts: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node counts");
+
+    // Rust 侧在同一初始状态的另一份库上恢复。
+    let mut journal = Journal::open(&dirs[1]).expect("open rust journal");
+    let report = core_journal::recovery::recover(&mut journal, "2030-01-01T00:00:00.000Z", 200)
+        .expect("recover");
+    let rust_counts = report.counts();
+
+    for key in [
+        "commandsUnknown",
+        "commandsExpired",
+        "turnsUnknown",
+        "runsUnknown",
+        "sessionsUpdated",
+        "replayOk",
+    ] {
+        assert_eq!(
+            rust_counts[key], node_counts[key],
+            "report.counts.{key}\nrust={rust_counts}\nnode={node_counts}"
+        );
+    }
+    // 时间轴说明：受理时用真实当前时间（2026），所以两条命令都不会在受理阶段过期；
+    // 恢复时钟设到 2030，于是 cmd_expired 在「停机期间」过期，cmd_sent 是已发出未落结果。
+    // 具体到这一份数据：一条已发出、一条停机期间过期、一个活动回合、一个活动会话。
+    assert_eq!(rust_counts["commandsUnknown"], json!(1));
+    assert_eq!(rust_counts["commandsExpired"], json!(1));
+    assert_eq!(rust_counts["turnsUnknown"], json!(1));
 }

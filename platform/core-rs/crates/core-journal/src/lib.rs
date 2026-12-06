@@ -15,6 +15,7 @@
 //! 本 crate 只读写 `<dataDir>/core.sqlite`，跨进程单写权威由数据目录锁保证（S2-0204）。
 pub mod lock;
 pub mod receipts;
+pub mod recovery;
 pub mod rpc;
 pub mod runtime;
 pub mod stdio;
@@ -373,7 +374,7 @@ fn project_turn(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<(
         "turn_id",
         "queued",
         event.ts.as_str(),
-        &[("turn_id", "sessionId"), ("run_id", "runId")],
+        &[("session_id", "sessionId"), ("run_id", "runId")],
     )
 }
 
@@ -414,7 +415,7 @@ fn project_run(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<()
         "run_id",
         "queued",
         event.ts.as_str(),
-        &[("run_id", "sessionId")],
+        &[("session_id", "sessionId")],
     )
 }
 
@@ -1283,10 +1284,59 @@ impl Journal {
         Ok(out)
     }
 
+    /// 全部会话（含 archived）。恢复流程必须看得到归档会话——
+    /// 归档不等于「里面的活动回合可以不管」。
+    pub fn all_sessions(&self, limit: i64) -> Result<Vec<Value>, JournalError> {
+        self.sessions_inner(limit, true)
+    }
+
+    /// 某会话下的回合（读投影 json，不重放事件）。
+    pub fn list_turns(&self, session_id: &str) -> Result<Vec<Value>, JournalError> {
+        self.list_projection_rows(
+            "SELECT json FROM turns WHERE session_id = ? ORDER BY rowid",
+            session_id,
+        )
+    }
+
+    /// 某会话下的运行。
+    pub fn list_runs(&self, session_id: &str) -> Result<Vec<Value>, JournalError> {
+        self.list_projection_rows(
+            "SELECT json FROM runs WHERE session_id = ? ORDER BY rowid",
+            session_id,
+        )
+    }
+
+    fn list_projection_rows(
+        &self,
+        sql: &str,
+        session_id: &str,
+    ) -> Result<Vec<Value>, JournalError> {
+        let mut statement = self.conn.prepare(sql)?;
+        let rows = statement.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let text = row?;
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) if value.is_object() => out.push(value),
+                // 投影行损坏就当没有：恢复流程宁可少改一行，也不要拿坏数据去覆盖。
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// 会话列表，形状对齐 Node `listSessions`：
     /// 行里的 json 展开在外层，再用行上的 id/nodeId/state/lastSeq/updatedAt 覆盖，
     /// 这样即使 json 里是旧值，客户端看到的也是当前值。
     pub fn list_sessions(&self, limit: i64) -> Result<Vec<Value>, JournalError> {
+        self.sessions_inner(limit, false)
+    }
+
+    fn sessions_inner(
+        &self,
+        limit: i64,
+        include_archived: bool,
+    ) -> Result<Vec<Value>, JournalError> {
         if limit < 1 {
             return Err(JournalError::Validation(
                 "limit must be a positive integer".to_string(),
@@ -1337,7 +1387,8 @@ impl Journal {
                 .get("archived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !archived {
+            // 恢复流程要看得到归档会话：归档不等于「里面的活动回合可以不管」。
+            if include_archived || !archived {
                 sessions.push(value);
             }
         }

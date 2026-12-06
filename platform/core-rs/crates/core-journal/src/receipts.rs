@@ -332,6 +332,40 @@ impl Journal {
             .ok_or_else(|| JournalError::Storage(format!("command vanished: {old_id}")))
     }
 
+    /// 恢复专用的结算：**不走**状态机校验，也不要求先 dispatched。
+    ///
+    /// 契约状态机规定 `accepted` 只能 → `dispatched`，但崩溃恢复必须能把
+    /// 「停机期间就过期、从未发出」的命令直接收成 `expired`——它不可能是
+    /// dispatched，也没有副作用需要担心。Node 的 `recoverAfterCrash` 同样用内部
+    /// `#settleRow` 绕过校验，这里与它保持一致。
+    ///
+    /// 除恢复外不要调用它：普通路径必须走 `settle_command`。
+    fn settle_after_crash(
+        &mut self,
+        id: &str,
+        state: &str,
+        error: Value,
+        at: &str,
+    ) -> Result<(), JournalError> {
+        if !TERMINAL_STATES.contains(&state) {
+            return Err(JournalError::Validation(format!(
+                "crash settle requires a terminal state, got {state}"
+            )));
+        }
+        let Some(existing) = self.receipt_row(id)? else {
+            return Err(JournalError::Validation(format!("unknown command: {id}")));
+        };
+        if existing.is_terminal() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE commands SET state = ?, settled_at = ?, result = ?, error = ?
+             WHERE command_id = ?",
+            params![state, at, Value::Null.to_string(), error.to_string(), id],
+        )?;
+        Ok(())
+    }
+
     fn supersede_within(
         &mut self,
         old_id: &str,
@@ -367,5 +401,62 @@ fn json_text(raw: Option<String>, fallback: Value) -> Value {
     match raw {
         Some(text) if !text.is_empty() => serde_json::from_str(&text).unwrap_or(fallback),
         _ => fallback,
+    }
+}
+
+/// 崩溃恢复结果：与 Node `recoverAfterCrash` 的返回同形。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrashRecovery {
+    /// 已发给外部但结果没落库：一律 unknown，绝不盲目重放副作用。
+    pub unknown: Vec<String>,
+    /// 停机期间就已经过期的命令。
+    pub expired: Vec<String>,
+    /// 还没发出去、也没过期：保持 accepted，等下次正常派发。
+    pub pending: Vec<String>,
+}
+
+impl Journal {
+    /// 崩溃恢复：收据侧的三种归类。
+    ///
+    /// 关键不变量：**`dispatched` 一律进 `unknown`，不冒充 succeeded 也不冒充 failed**。
+    /// 副作用可能已经发生，我们不能凭「没记到结果」就断言它没发生。
+    pub fn recover_receipts_after_crash(
+        &mut self,
+        now: &str,
+        reason: &str,
+    ) -> Result<CrashRecovery, JournalError> {
+        let rows: Vec<(String, String, String)> = {
+            let mut statement = self.conn.prepare(
+                "SELECT command_id, state, expires_at FROM commands
+                 WHERE state IN ('accepted', 'dispatched') ORDER BY rowid",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut recovery = CrashRecovery::default();
+        for (command_id, state, expires_at) in rows {
+            if state == "dispatched" {
+                self.settle_after_crash(&command_id, "unknown", json!({ "reason": reason }), now)?;
+                recovery.unknown.push(command_id);
+            } else if expires_at.as_str() <= now {
+                self.settle_after_crash(
+                    &command_id,
+                    "expired",
+                    json!({ "reason": "expired while core was down" }),
+                    now,
+                )?;
+                recovery.expired.push(command_id);
+            } else {
+                recovery.pending.push(command_id);
+            }
+        }
+        Ok(recovery)
     }
 }
