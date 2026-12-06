@@ -72,9 +72,11 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
    许可为 MIT（`libsqlite3-sys` 同），`bundled` 免去系统预装 sqlite3、三平台行为一致，
    代价是编译期多一个 C 源。已实测在 pin 的 1.75.0 上可 `build`/`test`/`clippy`，
    `crates/core-journal` 的 7 个不变量用例全部通过。
-   一个必须记住的坑：`cargo fetch` 会解析全部目标平台，其中 wasm 分支会带出要求 `edition2024`
-   的 `getrandom 0.4.3`，在 1.75.0 上报错；面向本机目标的 `build`/`test`/`clippy` 不受影响。
-   因此 CI 只用后者，不要加 `cargo fetch --all-targets` 这类步骤，除非先升 pin。
+   一个必须记住的坑：不带平台过滤的 `cargo fetch` / `cargo metadata` 会解析**所有**目标平台，
+   wasm 分支会带出要求 `edition2024` 的 `getrandom 0.4.3`，在 1.75.0 上直接解析失败；
+   面向本机目标的 `build`/`test`/`clippy` 不受影响。因此凡是读元数据的工具都要带
+   `--filter-platform <host triple>`（许可审计脚本已这么做，CI 上真实踩过一次），
+   或者在升 pin 之前不要加 `cargo fetch --all-targets` 这类步骤。
 2. 迁移期间的 fixtures 覆盖范围：《会话/事件/命令/审批/PA/游标》六类都要有向量。
    已完成 PA、事件、命令、收据（对应审批的状态侧）、游标；会话与审批内容向量依赖存储层投影，随 S2-0203 补。
 3. 切换的产品形态：默认 Rust、Node 兜底，还是显式选项？涉及 S2-0303 的升级与回滚设计。

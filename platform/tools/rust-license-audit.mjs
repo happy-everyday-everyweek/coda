@@ -184,8 +184,30 @@ export function auditLicenses(metadata, { allow = ALLOWED_LICENSES, workspaceLic
   return { ok: issues.length === 0, issues, rows, dependencyCount: rows.filter((row) => row.scope === "dependency").length };
 }
 
+/** 本机目标三元组：审计只关心真正会被编译进来的依赖。 */
+function hostTriple() {
+  const verbose = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
+  const line = verbose.split("\n").find((entry) => entry.startsWith("host:"));
+  if (!line) throw new Error("cannot determine host triple from rustc -vV");
+  return line.slice("host:".length).trim();
+}
+
+/**
+ * 读 metadata。
+ * 必须带 `--filter-platform`：不带时 cargo 会解析**所有**目标平台，
+ * 于是 wasm 分支的 `getrandom 0.4.3`（manifest 要求 edition2024）会让 pin 在 1.75.0 的
+ * cargo 直接解析失败——明明本机根本不编译它。这一点在 CI 上真实踩过。
+ */
 function loadMetadata() {
-  const base = ["metadata", "--format-version", "1", "--manifest-path", manifestPath];
+  const base = [
+    "metadata",
+    "--format-version",
+    "1",
+    "--manifest-path",
+    manifestPath,
+    "--filter-platform",
+    hostTriple(),
+  ];
   try {
     return JSON.parse(execFileSync("cargo", base, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
   } catch {
