@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 交给智能体处理
+    url: https://github.com/happy-everyday-everyweek/coda/issues/new
+    about: 在正文里 @happyhappyeveryeveryday，即可交由 Superagent 评估与处理。
