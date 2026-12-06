@@ -99,3 +99,26 @@ class CommandReceiptsTest {
         assertTrue(CommandReceipts.fromJsonArray(null).isEmpty())
     }
 }
+
+/** S2-0102：Android 收据状态与 canonical 状态机必须同名同义。 */
+class ReceiptStateMappingTest {
+    @Test
+    fun androidNamesMapToCanonicalStates() {
+        assertEquals("dispatched", CommandReceipts.State.STARTED.canonicalName)
+        assertEquals("succeeded", CommandReceipts.State.DONE.canonicalName)
+        assertEquals("failed", CommandReceipts.State.FAILED.canonicalName)
+        assertEquals("unknown", CommandReceipts.State.UNKNOWN.canonicalName)
+    }
+
+    @Test
+    fun canonicalRoundTrips() {
+        for (state in CommandReceipts.State.values()) {
+            assertEquals(state, CommandReceipts.State.fromCanonical(state.canonicalName))
+        }
+        assertEquals(CommandReceipts.State.STARTED, CommandReceipts.State.fromCanonical("accepted"))
+        assertEquals(CommandReceipts.State.FAILED, CommandReceipts.State.fromCanonical("expired"))
+        assertEquals(CommandReceipts.State.FAILED, CommandReceipts.State.fromCanonical("superseded"))
+        assertNull(CommandReceipts.State.fromCanonical("RUNNING"))
+        assertNull(CommandReceipts.State.fromCanonical(null))
+    }
+}

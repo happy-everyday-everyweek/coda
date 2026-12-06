@@ -27,6 +27,14 @@
 - 事件写入与投影更新必须在同一事务边界内（`core/journal.mjs`）。
 - 重放同一 `commandId` 幂等：重复投递返回原收据，不产生新副作用。
 
+### 3.1 收据状态与契约版本（S2-0102）
+
+- 收据状态就是命令状态机（`contracts/receipts.mjs` 的 `RECEIPT_STATES = COMMAND_STATES`），不另立词汇。
+- Android 桥的历史名字只经 `toCanonicalReceiptState` / `toAndroidReceiptState` 转换；
+  `accepted`（已持久化、未执行）在 Android 侧只能先 `begin()`，不得直接当 `DONE`。
+- 终端收据不可改写；`unknown` 只能显式核对后收敛，且必须留痕。
+- 跨端契约版本集中在 `CONTRACT_VERSIONS`；握手不匹配返回结构化 `mismatches`，不静默丢字段或猜语义。
+
 ## 4. 统一事件（`contracts/events.mjs`）
 
 `message | reasoning | tool | plan | error | subagent | status | interaction | terminal | artifact | notification | session | turn | run`

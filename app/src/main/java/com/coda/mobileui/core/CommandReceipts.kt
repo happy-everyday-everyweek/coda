@@ -22,11 +22,42 @@ class CommandReceipts(
     private val journal: CommandReceiptJournal? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
+    /**
+     * 收据状态（S2-0102）。
+     *
+     * canonical 状态是 `contracts/receipts.mjs` 的命令状态机
+     * （accepted → dispatched → succeeded|failed|expired|superseded|unknown）；
+     * 这里的名字是 Android 桥的历史叫法，只经 [canonicalName] / [fromCanonical] 转换，
+     * 不得在别处再判断状态含义。
+     */
     enum class State {
         STARTED,
         DONE,
         FAILED,
         UNKNOWN,
+        ;
+
+        /** canonical 名字：STARTED→dispatched，DONE→succeeded，FAILED→failed，UNKNOWN→unknown。 */
+        val canonicalName: String
+            get() =
+                when (this) {
+                    STARTED -> "dispatched"
+                    DONE -> "succeeded"
+                    FAILED -> "failed"
+                    UNKNOWN -> "unknown"
+                }
+
+        companion object {
+            /** canonical → Android 名字；`accepted` 表示「已持久化未执行」，只能对应 STARTED。 */
+            fun fromCanonical(name: String?): State? =
+                when (name) {
+                    "accepted", "dispatched" -> STARTED
+                    "succeeded" -> DONE
+                    "failed", "expired", "superseded" -> FAILED
+                    "unknown" -> UNKNOWN
+                    else -> null
+                }
+        }
     }
 
     data class Record(

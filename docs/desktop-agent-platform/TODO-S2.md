@@ -60,7 +60,7 @@ S2-00 基线/审查/状态模型
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
 | S2-0101 | IMPLEMENTED / TESTED(契约) | 唯一 PA schema、排序/HLC、消息/附件/来源/回复语义：HLC 与码点序比较收敛到 `platform/contracts/hlc.mjs`，消息 shape/校验在 `platform/contracts/pa.mjs`；`pa/schema.mjs` 仅再导出 | S2-0001 | S2-CON-001/002 |
-| S2-0102 | OPEN | 统一 Command、Receipt、SyncCursor、Interaction 状态与版本 | S2-0001 | S2-CON-001/005 |
+| S2-0102 | IMPLEMENTED / TESTED(契约) | 统一 Command、Receipt、SyncCursor、Interaction 状态与版本：`contracts/receipts.mjs` 给出 canonical 收据状态（= 命令状态机）、Android 旧名 ↔ canonical 唯一映射、终端/unknown 判定与 `CONTRACT_VERSIONS` 握手 | S2-0001 | S2-CON-001/005 |
 | S2-0103 | IMPLEMENTED / TESTED(契约) | 三套 PA 真相归一到 `contracts/pa.mjs`；`contracts/pa-compat.mjs` 是唯一旧字段映射表（core 的 `profileId/text/createdAt`、sync 的 `author/lamport`）并带一次性过期告警；`core/domain.mjs` 的 PA 工厂改为 canonical 输出 | S2-0101 | S2-CON-001/003 |
 | S2-0104 | IN PROGRESS / TESTED(Node+Rust) | golden fixtures `platform/fixtures/pa-golden/golden.json`（6 场景，由 `tools/pa-golden.mjs` 生成）；Node 侧 `test/pa/golden.test.mjs`、Rust 侧 `core-rs/crates/pa-contract/tests/golden.rs` 执行同一份；Kotlin 侧与版本握手仍待补 | S2-0101/0102 | S2-CON-002/005 |
 | S2-0105 | OPEN | Android JSON/SharedPreferences、Node SQLite、sync 数据 dry-run/迁移/回滚/重复导入 | S2-0103 | S2-CON-003/004 |
