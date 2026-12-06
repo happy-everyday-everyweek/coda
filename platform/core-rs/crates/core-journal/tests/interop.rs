@@ -616,9 +616,11 @@ console.log(JSON.stringify(cases));
 /// RPC 契约对拍：同一批请求分别喂给 Node `createRpcServer` 与 Rust `rpc::handle`，
 /// 逐项比对 result.type/reason/gap 或 error.code。
 ///
-/// 不含「需要重取快照」的那条：Node 的快照分支依赖完整 ctx（receipts/bus/…），
-/// 本用例只搭了 journal，会抛 INTERNAL——那是测试搭建问题而非行为差异。
-/// 快照判定的等价性由 `resume_decisions_match_node` 在 checkResume 层覆盖。
+/// Node 侧只提供 journal 与空的外设桩（notifications/terminal/artifacts 属 S2-0205，
+/// Rust 侧尚未移植），这样快照基线部分也能参与对拍。
+/// 限定：Node 的 `core.snapshot` 还会并入 messages/interactions/terminals/artifacts/
+/// notifications/capabilities 这些富化字段，Rust 侧目前只给日志层快照——这一差距如实记录在
+/// ADR/TODO 里，不在本用例中掩盖。
 #[test]
 fn rpc_dispatch_matches_node() {
     if !node_available() {
@@ -649,13 +651,23 @@ import {{ Journal }} from {journal_url:?};
 import {{ createRpcServer }} from {server_url:?};
 const journal = new Journal({{ dataDir: {data_dir:?} }});
 journal.open();
-const server = createRpcServer({{ journal }});
+// 只提供 journal + 空的外设桩：Node 的 makeSnapshot 会读
+// notifications/terminal/artifacts（属 S2-0205 的 Rust 侧尚未移植的模块），
+// 这里给空实现，让快照基线部分可以参与对拍。
+const server = createRpcServer({{
+  journal,
+  notifications: {{ list: () => [] }},
+  terminal: {{ list: () => [], read: () => ({{ chunks: [], truncated: false }}) }},
+  artifacts: {{ list: () => [] }},
+}});
 const requests = [
   {{ jsonrpc: "2.0", id: 1, method: "core.hello", params: {{ protocolVersion: 1 }} }},
   {{ jsonrpc: "2.0", id: 2, method: "core.hello", params: {{ protocolVersion: 99 }} }},
   {{ jsonrpc: "2.0", id: 3, method: "core.resume", params: {{ fromSeq: 1 }} }},
+  {{ jsonrpc: "2.0", id: 4, method: "core.resume", params: {{ fromSeq: 9 }} }},
   {{ jsonrpc: "2.0", id: 5, method: "core.nope" }},
   {{ jsonrpc: "2.0", id: 6, method: "core.resume", params: {{ fromSeq: -1 }} }},
+  {{ jsonrpc: "2.0", id: 7, method: "core.subscribe", params: {{}} }},
 ];
 const out = [];
 for (const request of requests) {{
@@ -670,6 +682,7 @@ for (const request of requests) {{
     nextSeq: response?.result?.nextSeq ?? null,
     hasMore: response?.result?.hasMore ?? null,
     eventCount: Array.isArray(response?.result?.events) ? response.result.events.length : null,
+    subscribed: response?.result?.subscribed ?? null,
     protocolVersion: response?.result?.protocolVersion ?? null,
   }});
 }}
@@ -697,8 +710,10 @@ journal.close();
         json!({ "jsonrpc": "2.0", "id": 1, "method": "core.hello", "params": { "protocolVersion": 1 } }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "core.hello", "params": { "protocolVersion": 99 } }),
         json!({ "jsonrpc": "2.0", "id": 3, "method": "core.resume", "params": { "fromSeq": 1 } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "core.resume", "params": { "fromSeq": 9 } }),
         json!({ "jsonrpc": "2.0", "id": 5, "method": "core.nope" }),
         json!({ "jsonrpc": "2.0", "id": 6, "method": "core.resume", "params": { "fromSeq": -1 } }),
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "core.subscribe", "params": {} }),
     ];
 
     for (request, node_row) in requests.iter().zip(node_rows.iter()) {
@@ -718,6 +733,7 @@ journal.close();
             "latestSeq",
             "nextSeq",
             "hasMore",
+            "subscribed",
         ] {
             let rust_value = result.get(key).cloned().unwrap_or(Value::Null);
             assert_eq!(rust_value, node_row[key], "result.{key} for {request}");

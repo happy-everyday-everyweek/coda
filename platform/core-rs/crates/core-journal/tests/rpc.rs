@@ -169,3 +169,56 @@ fn core_error_codes_map_like_node() {
     assert_eq!(rpc::rpc_code_for("CLOSED"), errors::INTERNAL);
     assert_eq!(rpc::rpc_code_for("SOMETHING_NEW"), errors::INTERNAL);
 }
+
+#[test]
+fn subscribe_without_from_seq_returns_baseline_snapshot() {
+    let journal = journal_with_events("subscribe-baseline", 2);
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::SUBSCRIBE, "params": {} }),
+    )
+    .expect("response");
+    assert_eq!(response["result"]["type"], json!("snapshot"));
+    assert_eq!(response["result"]["subscribed"], json!(true));
+    assert_eq!(response["result"]["push"], json!("events"));
+    assert_eq!(response["result"]["seq"], json!(2));
+}
+
+#[test]
+fn subscribe_with_from_seq_resumes_like_resume() {
+    let journal = journal_with_events("subscribe-resume", 3);
+
+    let events = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::SUBSCRIBE, "params": { "fromSeq": 1 } }),
+    )
+    .expect("response");
+    assert_eq!(events["result"]["type"], json!("events"));
+    assert_eq!(events["result"]["resumed"], json!(true));
+    assert_eq!(
+        events["result"]["events"].as_array().map(|a| a.len()),
+        Some(2)
+    );
+
+    // 客户端领先：给快照并标记 resumed=false，客户端才知道要重建基线。
+    let snapshot = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": methods::SUBSCRIBE, "params": { "fromSeq": 9 } }),
+    )
+    .expect("response");
+    assert_eq!(snapshot["result"]["type"], json!("snapshot"));
+    assert_eq!(snapshot["result"]["resumed"], json!(false));
+    assert_eq!(snapshot["result"]["gap"], json!(true));
+}
+
+#[test]
+fn subscribe_to_unknown_session_is_not_found() {
+    let journal = journal_with_events("subscribe-missing", 1);
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::SUBSCRIBE, "params": { "sessionId": "s_missing" } }),
+    )
+    .expect("response");
+    // 订阅不存在的会话必须明确报错，不能给一份空快照让客户端以为订阅成功。
+    assert_eq!(response["error"]["code"], json!(errors::NOT_FOUND));
+}

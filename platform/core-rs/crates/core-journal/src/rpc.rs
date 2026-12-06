@@ -36,6 +36,7 @@ pub mod errors {
 /// 核心方法名。版本化契约，客户端不得自造。
 pub mod methods {
     pub const HELLO: &str = "core.hello";
+    pub const SUBSCRIBE: &str = "core.subscribe";
     pub const RESUME: &str = "core.resume";
     pub const SNAPSHOT: &str = "core.snapshot";
     pub const DIAGNOSTICS: &str = "core.diagnostics";
@@ -106,6 +107,7 @@ pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
         methods::HELLO => hello(id, &params),
         methods::RESUME => resume(journal, id, &params),
         methods::SNAPSHOT => snapshot_response(journal, id, &params),
+        methods::SUBSCRIBE => subscribe(journal, id, &params),
         other => rpc_error(
             id,
             errors::METHOD_NOT_FOUND,
@@ -198,7 +200,6 @@ fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
                 "reason": decision.reason().as_str(),
                 "fromSeq": from_seq,
                 "seq": latest_seq,
-                "latestSeq": latest_seq,
                 "gap": true,
             }),
         );
@@ -233,6 +234,110 @@ fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
             "nextSeq": next_seq,
             "events": events.iter().map(event_json).collect::<Vec<_>>(),
             "hasMore": next_seq < latest_seq,
+        }),
+    )
+}
+
+/// `core.subscribe`：建立订阅基线。
+///
+/// 与 `core.resume` 共享同一套断点语义（C-01）：带 `fromSeq` 时连续回放、有缺口给快照；
+/// 不带 `fromSeq` 时给一份快照并声明后续事件走推送。
+fn subscribe(journal: &Journal, id: Value, params: &Value) -> Value {
+    let session_id = params.get("sessionId").and_then(Value::as_str);
+    if let Some(session_id) = session_id {
+        // 订阅一个不存在的会话是客户端错误，必须明确报 NOT_FOUND，
+        // 不能悄悄返回一份空快照让客户端以为订阅成功。
+        match journal.session_json(session_id) {
+            Ok(None) => {
+                return rpc_error(
+                    id,
+                    errors::NOT_FOUND,
+                    &format!("unknown session: {session_id}"),
+                    Some("NOT_FOUND"),
+                )
+            }
+            Ok(Some(_)) => {}
+            Err(error) => return journal_error(id, error),
+        }
+    }
+    let from_seq = params.get("fromSeq").and_then(Value::as_i64).unwrap_or(0);
+    if from_seq < 0 {
+        return invalid_params(id, "fromSeq must be a non-negative integer");
+    }
+    let limit = params.get("limit").and_then(Value::as_i64);
+    let generated_at = crate::time::now_iso();
+
+    if from_seq > 0 {
+        let decision = match journal.check_resume(from_seq, session_id) {
+            Ok(decision) => decision,
+            Err(error) => return journal_error(id, error),
+        };
+        if decision.needs_snapshot() {
+            let snapshot_limit = limit.unwrap_or(200).max(1);
+            let snapshot = match snapshot(journal, &generated_at, snapshot_limit, session_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return journal_error(id, error),
+            };
+            return rpc_result(
+                id,
+                json!({
+                    "type": "snapshot",
+                    "reason": decision.reason().as_str(),
+                    "fromSeq": from_seq,
+                    "seq": snapshot["seq"],
+                    "snapshot": snapshot,
+                    "gap": true,
+                    "resumed": false,
+                }),
+            );
+        }
+        let event_limit = limit.unwrap_or(1000).max(1);
+        let events = match session_id {
+            Some(session_id) => journal.read_session_since(session_id, from_seq, event_limit),
+            None => journal.read_since(from_seq, event_limit),
+        };
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => return journal_error(id, error),
+        };
+        let latest_seq = match decision {
+            ResumeDecision::Replay { latest_seq, .. }
+            | ResumeDecision::Snapshot { latest_seq, .. } => latest_seq,
+        };
+        let next_seq = events.last().map(|event| event.seq).unwrap_or(latest_seq);
+        return rpc_result(
+            id,
+            json!({
+                "type": "events",
+                "reason": decision.reason().as_str(),
+                "fromSeq": from_seq,
+                "seq": next_seq,
+                "latestSeq": latest_seq,
+                "nextSeq": next_seq,
+                "events": events.iter().map(event_json).collect::<Vec<_>>(),
+                "resumed": true,
+                "hasMore": next_seq < latest_seq,
+            }),
+        );
+    }
+
+    let snapshot = match snapshot(
+        journal,
+        &generated_at,
+        limit.unwrap_or(200).max(1),
+        session_id,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return journal_error(id, error),
+    };
+    rpc_result(
+        id,
+        json!({
+            "type": "snapshot",
+            "seq": snapshot["seq"],
+            "snapshot": snapshot,
+            "subscribed": true,
+            "push": "events",
         }),
     )
 }
