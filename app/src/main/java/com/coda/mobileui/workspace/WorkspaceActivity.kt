@@ -301,9 +301,16 @@ class WorkspaceActivity : BaseActivity() {
                 }
             }.isSuccess
         if (!submitted) {
-            // 提交被拒（onDestroy 已 shutdown）：放掉排队的 waiter，环境标回失败可重试。
+            // 提交被拒（onDestroy 已 shutdown）：环境标回失败可重试。
             envState = -1
+            // 排队的 waiter 必须逐个以「失败」回调（OCR #957）：直接 clear() 会让
+            // 传了 then 的调用方（页面在跑命令前等环境）永远等不到续跑。
+            val waiters = envWaiters.toList()
             envWaiters.clear()
+            for (waiter in waiters) {
+                runCatching { waiter(false) }
+                    .onFailure { AppLog.w(tag, "环境失败回调抛异常：${it.message}") }
+            }
         }
     }
 
