@@ -5484,27 +5484,46 @@ class MainActivity : BaseActivity() {
                 .avatarSkinId
         sheet.content { column ->
             column.removeAllViews()
-            com.coda.mobileui.core.PetSkins.all(this).forEach { skin ->
-                column.addView(
-                    TextView(this).apply {
-                        text = (if (skin.id == chosen) "✓ " else "") + skin.title
-                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-                        setTextColor(
-                            com.google.android.material.color.MaterialColors.getColor(
-                                window.decorView,
-                                com.google.android.material.R.attr.colorOnSurface,
-                                android.graphics.Color.DKGRAY,
-                            ),
+            // PetSkins.all 要 listFiles + 逐文件 stat/readText/JSON 解析，不能挂在
+            // 渲染路径上（OCR #922）：先画一行占位，后台读完再补行。
+            val loading =
+                TextView(this).apply {
+                    text = "正在加载形象…"
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setPadding(dp(8), dp(14), dp(8), dp(14))
+                }
+            column.addView(loading)
+            com.coda.mobileui.core.Bg.run {
+                val skins =
+                    com.coda.mobileui.core.PetSkins
+                        .all(this@MainActivity)
+                runOnUiThread {
+                    // 卡片可能已被关掉：占位行还在才继续填。
+                    if (loading.parent == null) return@runOnUiThread
+                    column.removeView(loading)
+                    skins.forEach { skin ->
+                        column.addView(
+                            TextView(this@MainActivity).apply {
+                                text = (if (skin.id == chosen) "✓ " else "") + skin.title
+                                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                                setTextColor(
+                                    com.google.android.material.color.MaterialColors.getColor(
+                                        window.decorView,
+                                        com.google.android.material.R.attr.colorOnSurface,
+                                        android.graphics.Color.DKGRAY,
+                                    ),
+                                )
+                                setPadding(dp(8), dp(14), dp(8), dp(14))
+                                isClickable = true
+                                setOnClickListener {
+                                    chosen = skin.id
+                                    sheet.dismiss()
+                                    askPersonaThenStart(chosen, then)
+                                }
+                            },
                         )
-                        setPadding(dp(8), dp(14), dp(8), dp(14))
-                        isClickable = true
-                        setOnClickListener {
-                            chosen = skin.id
-                            sheet.dismiss()
-                            askPersonaThenStart(chosen, then)
-                        }
-                    },
-                )
+                    }
+                }
             }
         }
         sheet.secondaryAction("取消") { sheet.dismiss() }
