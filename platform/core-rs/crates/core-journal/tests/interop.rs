@@ -936,3 +936,78 @@ fn snapshot_and_session_list_match_node() {
     // Node 的 seq 是 latestSeq；Rust 用 last_seq 表值，两者必须相同。
     assert_eq!(snapshot["seq"], node["snapshot"]["seq"]);
 }
+
+/// 传输层对拍：把同一段 NDJSON（含空行、通知、坏 JSON）喂给 Node `runStdioCore`
+/// 与 Rust `stdio::serve`，逐行比对响应。
+#[test]
+fn stdio_transport_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("stdio-parity");
+    let journal = Journal::open(&dir).expect("open journal");
+    drop(journal);
+
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"core.hello\",\"params\":{\"protocolVersion\":1}}\n\
+                 \n\
+                 {\"jsonrpc\":\"2.0\",\"method\":\"core.hello\"}\n\
+                 not json\n\
+                 {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"core.diagnostics\"}\n";
+
+    // Node 侧：runStdioCore 从 stdin 读、往 stdout 写。
+    let index_url = path_to_file_url(&repo_root().join("platform/core/index.mjs"));
+    let script = format!(
+        "import {{ runStdioCore }} from {index_url:?};\n\
+         await runStdioCore({{ dataDir: {data_dir:?} }});\n",
+        index_url = index_url,
+        data_dir = dir.to_string_lossy(),
+    );
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write input");
+    }
+    // 关掉 stdin，Node 会在 close 时收尾退出。
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("node line json"))
+        .collect();
+
+    let journal = Journal::open(&dir).expect("reopen journal");
+    let mut rust_output = Vec::new();
+    core_journal::stdio::serve(&journal, &mut std::io::Cursor::new(input), &mut rust_output)
+        .expect("serve");
+    let rust_lines: Vec<Value> = String::from_utf8(rust_output)
+        .expect("utf8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("rust line json"))
+        .collect();
+
+    // 通知不产出，所以两边的行数都应当是 4（hello、坏 JSON、diagnostics 共 3 条 + …）；
+    // 直接比较条数即可发现「通知被写成了空响应」这类偏差。
+    assert_eq!(rust_lines.len(), node_lines.len(), "response line count");
+
+    for (index, (rust, node)) in rust_lines.iter().zip(node_lines.iter()).enumerate() {
+        assert_eq!(rust["id"], node["id"], "id of response {index}");
+        assert_eq!(
+            rust["error"]["code"], node["error"]["code"],
+            "error.code of response {index}"
+        );
+    }
+}
