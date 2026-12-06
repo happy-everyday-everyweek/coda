@@ -34,12 +34,16 @@ object DataBackup {
      */
     private val SKIP_FILES_TOP = setOf("core", "tmp", "cache")
 
-    private const val ENTRY_MANIFEST = "manifest.json"
-    private const val ENTRY_PROVIDERS = "provider_config.json"
-    private const val ENTRY_PROVIDER_META = "coda-provider-meta.json"
-    private const val ENTRY_ASR_PROVIDERS = "coda-asr-providers.json"
-    private const val ENTRY_GLOBAL_PROMPT = "prompts/global-AGENTS.md"
-    private const val ENTRY_WORKSPACE_PROMPT = "prompts/workspace-AGENTS.md"
+    // 条目名统一由 BackupCategory 提供（OCR #918）：导出侧重抄一份字面量时，
+    // 任何一次改名都会让分类判定与打包静默错位，包里的条目不再属于任何分类。
+    private const val ENTRY_MANIFEST = BackupCategory.ENTRY_MANIFEST
+    private const val ENTRY_PROVIDERS = BackupCategory.ENTRY_PROVIDER_CONFIG
+    private const val ENTRY_PROVIDER_META = BackupCategory.ENTRY_PROVIDER_META
+    private const val ENTRY_ASR_PROVIDERS = BackupCategory.ENTRY_ASR_PROVIDERS
+    private const val ENTRY_GLOBAL_PROMPT = BackupCategory.ENTRY_GLOBAL_PROMPT
+    private const val ENTRY_WORKSPACE_PROMPT = BackupCategory.ENTRY_WORKSPACE_PROMPT
+    private const val ENTRY_SYMLINKS = BackupCategory.ENTRY_SYMLINKS
+    private const val ENTRY_FILE_MODES = BackupCategory.ENTRY_FILE_MODES
 
     /** 文本条目上限；导入时用流式限长读取，不信任 ZipEntry 自报的大小。 */
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -174,7 +178,7 @@ object DataBackup {
             // 两份清单必须在所有文件条目之后写入：恢复时先落文件，再按清单补执行位与链接。
             // 只收录已导出路径：部分包里留下未导出路径会造成悬空链接与 chmod 失败。
             val keptExec = BackupCategory.filterManifest(execEntries, exportedPaths)
-            if (keptExec.isNotEmpty()) putText("file-modes.txt", keptExec.joinToString("\n"))
+            if (keptExec.isNotEmpty()) putText(ENTRY_FILE_MODES, keptExec.joinToString("\n"))
             val keptLinks =
                 symlinks.filter { (path, target) ->
                     if (!BackupCategory.shouldExport(path, selected)) return@filter false
@@ -192,7 +196,7 @@ object DataBackup {
                         (resolved in exportedPaths || exportedPaths.any { it.startsWith("$resolved/") })
                 }
             if (keptLinks.isNotEmpty()) {
-                putText("symlinks.txt", keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
+                putText(ENTRY_SYMLINKS, keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
             }
 
             val global = AgentPrompt.globalFile(ctx)
@@ -390,7 +394,7 @@ object DataBackup {
             if (header.optString("app") != "coda" || header.optInt("schema", 0) !in 1..SCHEMA) {
                 throw IllegalStateException("不是受支持的 Coda 备份")
             }
-            val links = names.firstOrNull { it.name == "symlinks.txt" }
+            val links = names.firstOrNull { it.name == ENTRY_SYMLINKS }
             if (links != null) {
                 if (links.size > MAX_TEXT_BYTES) throw IllegalStateException("链接清单过大")
                 val text = String(zip.getInputStream(links).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
@@ -411,7 +415,7 @@ object DataBackup {
                         // 绝对目标只对 Linux rootfs 有意义（proot 按 guest 根重解析，
                         // OCR #823）：files/、databases/、no-backup/ 下的绝对链接会
                         // 指向恢复根之外，后续文件操作或内核可能跟随它。
-                        if (!parts[0].startsWith("files/linux/")) {
+                        if (!parts[0].startsWith(BackupCategory.ROOTFS_PREFIX)) {
                             throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
                         }
                         // 宿主侧跟随该链接会越出 rootfs（OCR #823）：宿主私有目录与
@@ -428,7 +432,7 @@ object DataBackup {
             }
             // 可执行位清单与链接清单同口径校验：路径必须落在 files/、databases/、
             // no-backup/ 之内，否则 applyModes 会作用到恢复根之外（OCR #823）。
-            val modes = names.firstOrNull { it.name == "file-modes.txt" }
+            val modes = names.firstOrNull { it.name == ENTRY_FILE_MODES }
             if (modes != null) {
                 if (modes.size > MAX_TEXT_BYTES) throw IllegalStateException("可执行位清单过大")
                 val text = String(zip.getInputStream(modes).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
