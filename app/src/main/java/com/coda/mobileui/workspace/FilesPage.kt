@@ -69,8 +69,14 @@ open class FilesPage(
     private var rightSlot: View? = null
     private var dividerView: View? = null
 
-    /** 是否启用双栏。手机上默认单栏；平板或设置项开启后用双栏。 */
-    private var dualPane = false
+    /**
+     * 是否启用双栏。
+     *
+     * 双栏是默认布局（#1005）：之前按 `smallestScreenWidthDp >= 600` 判定，手机永远
+     * 落到单栏，用户看到的「双栏不见了」就是这个默认值。手机上切到单栏的选择会随
+     * 标签状态保存，下次回来仍是他自己选的布局，不会被默认值覆盖。
+     */
+    private var dualPane = true
 
     private enum class Side { LEFT, RIGHT }
 
@@ -167,8 +173,9 @@ open class FilesPage(
             editor.post { loadFileFromState() }
             return shell
         }
-        // 平板（sw >= 600dp）默认双栏；手机仍是单栏，可以用菜单切换。
-        dualPane = host.resources.configuration.smallestScreenWidthDp >= 600
+        // 默认双栏（#1005）；用户在菜单里切过单栏就把那个选择记在状态里，
+        // 切回来时沿用，不再被默认值顶回去。
+        if (saved.has("dualPane")) dualPane = saved.optBoolean("dualPane", true)
         split =
             LinearLayout(host).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -336,14 +343,15 @@ open class FilesPage(
         applyPaneIndicator()
     }
 
-    /** 活动栏用浅底色标出来：新建、复制、移动的落点由它决定，不能是隐藏状态。 */
+    /**
+     * 活动栏用浅色主题色底标出来：新建、复制、移动的落点由它决定，不能是隐藏状态。
+     *
+     * 不能用 surfaceContainerLow：卡片本身就是这一档颜色，栏底同色会让活动栏里的
+     * 卡片整块消失（双栏成为默认布局后手机上到处可见）。改成压低透明度的主色，
+     * 与编辑器当前行底同一套取色。
+     */
     private fun applyPaneIndicator() {
-        val activeColor =
-            com.google.android.material.color.MaterialColors.getColor(
-                host,
-                com.google.android.material.R.attr.colorSurfaceContainerLow,
-                android.graphics.Color.TRANSPARENT,
-            )
+        val activeColor = tintAlpha(primary, 0.08f)
         leftSlot?.setBackgroundColor(
             if (dualPane && activeSide == Side.LEFT) activeColor else android.graphics.Color.TRANSPARENT,
         )
@@ -480,6 +488,9 @@ open class FilesPage(
             JSONObject()
                 .put("path", current.absolutePath)
                 .put("rightPath", rightDir?.absolutePath ?: "")
+                // 布局选择要记住（#1005）：默认值改成双栏后，用户手动切到单栏
+                // 如果不持久化，切标签回来又会变回双栏。
+                .put("dualPane", dualPane)
         // 编辑器页持久化的必须是被编辑文件，不是工作区根：否则重启后标签被当成
         // 「文件已不存在」，用户的标签直接消失。
         val editorVisible = ::editor.isInitialized && editor.visibility == View.VISIBLE
@@ -601,26 +612,20 @@ open class FilesPage(
         // 与左栏一致：骨架（标题、操作）先立住，列举只替换下方的条目区，
         // 大目录也不会让右栏整块空白。
         rightColumn.addView(groupHeader("右栏"))
-        rightColumn.addViews(
-            cardGroup(
+        // 与左栏同一套骨架（#1005）：新建动作独立成操作区，「上一级」并入列表首项。
+        rightColumn.addView(
+            actionArea(
                 listOf(
-                    cardRow(R.drawable.ic_arrow_up, "上一级") {
-                        dir.parentFile?.let {
-                            rightDir = it
-                            renderRightPane()
-                        }
-                    },
-                    cardRow(R.drawable.ic_file_add, "新建文件") {
+                    Action(R.drawable.ic_file_add, "新建文件") {
                         // newFile 作用在当前目录；双栏时先在右栏选中，再让用户切过去确认。
                         rightDir = dir
                         switchSide(Side.RIGHT)
                         newFile()
                     },
-                    cardRow(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
+                    Action(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
                 ),
             ),
         )
-        // 与左栏同理：操作组后不再叠加 groupSpacing，段标题只用自己的上留白（#1002）。
         // 目录列举放后台（OCR）：大目录 listFiles + 排序在主线程会明显卡顿。
         // `rightDir` 可能在列举途中被切换，用独立代际丢弃旧结果。
         val token = ++rightListGeneration
@@ -643,26 +648,26 @@ open class FilesPage(
             onError = onError@{
                 if (token != rightListGeneration) return@onError
                 rightColumn.removeView(loading)
-                rightColumn.addView(hint("无法读取此目录"))
-                rightColumn.addView(tail())
+                // 与左栏同理：读取失败也要保留「上一级」，右栏才退得出去。
+                renderRightEntries(null)
             },
         )
     }
 
     /** 右栏条目渲染：只在主线程调用，数据已由后台读好。 */
     private fun renderRightEntries(items: List<Pair<File, Boolean>>?) {
+        // 与左栏一致：「上一级」并入「目录」组首项，不再单独占一张卡片（#1005）。
+        rightColumn.addView(groupHeader("目录"))
         if (items == null) {
+            rightColumn.addViews(cardGroup(listOf(rightParentRow())))
             rightColumn.addView(hint("无法读取此目录"))
             rightColumn.addView(tail())
             return
         }
         val dirs = items.filter { it.second }.map { it.first }
         val docs = items.filterNot { it.second }.map { it.first }
-        if (dirs.isNotEmpty()) {
-            rightColumn.addView(groupHeader("目录"))
-            rightColumn.addViews(cardGroup(dirs.map { rightEntryRow(it, true) }))
-            // 标题自带留白：不再叠 groupSpacing（#1002）。
-        }
+        rightColumn.addViews(cardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it, true) }))
+        // 标题自带留白：不再叠 groupSpacing（#1002）。
         rightColumn.addView(groupHeader("文件"))
         if (docs.isEmpty()) {
             rightColumn.addView(hint("此目录下没有文件"))
@@ -670,6 +675,27 @@ open class FilesPage(
             rightColumn.addViews(cardGroup(docs.map { rightEntryRow(it, false) }))
         }
         rightColumn.addView(tail())
+    }
+
+    /** 右栏的「上一级」：并入「目录」组首项，行为只改右栏位置。 */
+    private fun rightParentRow(): View {
+        val dir = rightDir ?: current
+        val parent = dir.parentFile
+        return cardRow(
+            R.drawable.ic_arrow_up,
+            "..",
+            parent?.absolutePath ?: "已是设备根目录",
+            null,
+            minHeightDp = 48,
+            click = {
+                if (parent == null) {
+                    toast("已是设备根目录")
+                } else {
+                    rightDir = parent
+                    renderRightPane()
+                }
+            },
+        )
     }
 
     private fun rightEntryRow(
@@ -956,20 +982,11 @@ open class FilesPage(
         // 双栏时给左栏一个标题，与右栏的「右栏」对称；单栏不需要。
         if (dualPane) listColumn.addView(groupHeader("左栏"))
         listColumn.addView(pathCard())
-        listColumn.addView(groupSpacing())
-        listColumn.addViews(
-            cardGroup(
-                listOf(
-                    cardRow(R.drawable.ic_arrow_up, "上一级") {
-                        current.parentFile?.let { open(it) } ?: toast("已是设备根目录")
-                    },
-                    cardRow(R.drawable.ic_file_add, "新建文件") { newFile() },
-                    cardRow(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
-                ),
-            ),
-        )
-        // 操作组后不再额外垫一层 groupSpacing：下面的「目录 / 文件」标题本身自带
-        // 上留白，再叠 20dp 会让操作区与标题之间的空白明显比路径卡一侧大（#1002）。
+        // 新建文件 / 新建文件夹独立成操作区（#1005）：它们原本是卡片行，与目录条目
+        // 连成一片，看不出是「对当前目录的动作」而不是「目录里的内容」。
+        listColumn.addView(actionArea(newActions()))
+        // 「上一级」不再单独占一张醒目的卡片，改成列表首项（见 renderChildren），
+        // 与 MT 管理器的「..」同一套做法：要返回时往上翻到第一项。
         // 目录列举放后台（#64）：大目录 listFiles + 排序在主线程会明显卡顿。
         // 捕获本次目录与代际，回来时目录已换就丢弃，避免旧结果覆盖新目录。
         // 逐条的子目录项数、大小、修改时间也在这里一次算好（OCR）：渲染行时
@@ -1006,26 +1023,29 @@ open class FilesPage(
             onError = onError@{
                 if (token != listGeneration) return@onError
                 listColumn.removeView(loading)
-                listColumn.addView(hint("无法读取此目录"))
-                listColumn.addView(tail())
+                // 读取抛异常时也走同一套渲染：至少保留「上一级」，用户退得出去。
+                renderChildren(null)
             },
         )
     }
 
     /** 目录内容渲染：只在主线程调用，数据已由后台读好。 */
     private fun renderChildren(children: List<EntryInfo>?) {
+        // 「上一级」作为列表首项（#1005）：它本质上是「回到上一层目录」，与列表里的
+        // 目录条目同一类动作，单独占一张卡片反而成了页面上最抢眼的东西。
+        // 收进「目录」组首项后，要返回时往上翻一屏即可，与 MT 管理器的「..」一致。
+        // 读不了目录时同样要给这一项：否则用户只能靠菜单才退得出去。
+        listColumn.addView(groupHeader("目录"))
         if (children == null) {
+            listColumn.addViews(cardGroup(listOf(parentRow())))
             listColumn.addView(hint("无法读取此目录"))
             listColumn.addView(tail())
             return
         }
         val dirs = children.filter { it.isDir }
         val files = children.filterNot { it.isDir }
-        if (dirs.isNotEmpty()) {
-            listColumn.addView(groupHeader("目录"))
-            listColumn.addViews(cardGroup(dirs.map { entryRow(it) }))
-            // 标题自带留白：这里不再叠 groupSpacing，避免分组标题上下间距不一致（#1002）。
-        }
+        listColumn.addViews(cardGroup(listOf(parentRow()) + dirs.map { entryRow(it) }))
+        // 标题自带留白：这里不再叠 groupSpacing，避免分组标题上下间距不一致（#1002）。
         listColumn.addView(groupHeader("文件"))
         if (files.isEmpty()) {
             listColumn.addView(hint("此目录下没有文件"))
@@ -1093,26 +1113,8 @@ open class FilesPage(
                 listOf("${kind.label} 压缩包 · ${entries.size} 项 · ${readableSize(pack.length())}"),
             ),
         )
-        listColumn.addView(groupSpacing())
-        // cardGroup 返回的是一组卡片（首尾圆角不同），要整组加进去
-        listColumn.addViews(
-            cardGroup(
-                listOf(
-                    cardRow(R.drawable.ic_arrow_up, "上一级") {
-                        if (archivePath.isEmpty()) {
-                            // 包根再往上就回到压缩包所在的真实目录
-                            exitArchive()
-                        } else {
-                            archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
-                            if (archivePath.isNotEmpty()) archivePath += "/"
-                            renderList()
-                        }
-                    },
-                    cardRow(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) },
-                ),
-            ),
-        )
-        listColumn.addView(groupSpacing())
+        // 与目录页同一套骨架（#1005）：动作独立成操作区，「上一级」并入列表首项。
+        listColumn.addView(actionArea(listOf(Action(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) })))
         if (entries.isEmpty()) {
             // 「读不了」与「确实是空的」必须分开说：容器没就绪时 tar 分支只能返回空列表，
             // 复用「没有条目」会让用户以为文件损坏或内容丢了。
@@ -1120,17 +1122,17 @@ open class FilesPage(
             val message =
                 unavailable
                     ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
+            // 空包/读不了时也要留「上一级」：否则列表里没有出口，只能靠菜单退出。
+            listColumn.addView(groupHeader("目录"))
+            listColumn.addViews(cardGroup(listOf(archiveParentRow())))
             listColumn.addView(hint(message))
             listColumn.addView(tail())
             return
         }
         val dirs = entries.filter { it.isDir }
         val files = entries.filterNot { it.isDir }
-        if (dirs.isNotEmpty()) {
-            listColumn.addView(groupHeader("目录"))
-            listColumn.addViews(cardGroup(dirs.map { archiveEntryRow(pack, it) }))
-            listColumn.addView(groupSpacing())
-        }
+        listColumn.addView(groupHeader("目录"))
+        listColumn.addViews(cardGroup(listOf(archiveParentRow()) + dirs.map { archiveEntryRow(pack, it) }))
         listColumn.addView(groupHeader("文件"))
         if (files.isEmpty()) {
             listColumn.addView(hint("此目录下没有文件"))
@@ -1147,6 +1149,34 @@ open class FilesPage(
             .setDuration(Motion.PANEL_MS)
             .setInterpolator(Motion.standard)
             .start()
+    }
+
+    /** 压缩包内的「上一级」：并入「目录」组首项，包根再往上就退出压缩包。 */
+    private fun archiveParentRow(): View {
+        val atRoot = archivePath.isEmpty()
+        val parentLabel =
+            if (atRoot) {
+                "退出压缩包"
+            } else {
+                "/" + archivePath.trimEnd('/').substringBeforeLast('/')
+            }
+        return cardRow(
+            R.drawable.ic_arrow_up,
+            "..",
+            parentLabel,
+            null,
+            minHeightDp = 48,
+            click = {
+                if (atRoot) {
+                    // 包根再往上就回到压缩包所在的真实目录
+                    exitArchive()
+                } else {
+                    archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
+                    if (archivePath.isNotEmpty()) archivePath += "/"
+                    renderList()
+                }
+            },
+        )
     }
 
     /** 压缩包内的一行：目录直接进入，文件点了看内容（与目录页点文件的行为一致）。 */
@@ -1477,6 +1507,31 @@ open class FilesPage(
             current.name.ifEmpty { current.absolutePath },
             listOf(current.absolutePath),
             click = { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } },
+        )
+    }
+
+    /** 新建动作：独立操作区的内容，作用在当前活动栏的目录上。 */
+    private fun newActions(): List<Action> =
+        listOf(
+            Action(R.drawable.ic_file_add, "新建文件") { newFile() },
+            Action(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
+        )
+
+    /**
+     * 列表首项的「上一级」：与目录条目同形，但用「..」表达层级而不是目录名。
+     *
+     * 不写「上一级」三个字：它在列表里要和真实目录区分开，`..` 是文件管理器的通用
+     * 写法，副标题给出父目录路径，长按/读屏也能知道返回的是哪里。
+     */
+    private fun parentRow(): View {
+        val parent = current.parentFile
+        return cardRow(
+            R.drawable.ic_arrow_up,
+            "..",
+            parent?.absolutePath ?: "已是设备根目录",
+            null,
+            minHeightDp = 48,
+            click = { parent?.let { open(it) } ?: toast("已是设备根目录") },
         )
     }
 

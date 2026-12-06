@@ -29,6 +29,17 @@ internal fun LinearLayout.addViews(views: List<View>) {
 }
 
 /**
+ * 操作区是否改成竖排（#1005）。
+ *
+ * 双栏成为默认布局后，手机每栏只有半屏；两个带图标的动作横排会把文字压成省略号，
+ * 看不出是「新建文件」还是「新建文件夹」。宽度不足时竖排，各自占满一行。
+ */
+internal fun actionAreaStacks(
+    availablePx: Int,
+    stackBelowPx: Int,
+): Boolean = availablePx in 1 until stackBelowPx
+
+/**
  * 标签页内容的公共基类。
  *
  * 页面自己负责搭视图与刷新数据，容器只负责装配、切换与状态存取。
@@ -614,5 +625,114 @@ abstract class WorkspacePage(
     protected fun groupSpacing(): View =
         View(host).apply {
             layoutParams = LinearLayout.LayoutParams(MATCH, dp(20f))
+        }
+
+    // ------------------------------------------------------------ 操作区
+
+    /** 操作区里的一项：图标、文字与点击动作。 */
+    protected class Action(
+        val iconRes: Int,
+        val label: String,
+        val click: () -> Unit,
+    )
+
+    /**
+     * 操作区：与列表条目分开的一排并列按钮（#1005）。
+     *
+     * 文件页的「新建文件 / 新建文件夹」原本和目录条目一样是卡片行，紧贴在路径卡
+     * 下面，看上去就是列表里的两个特殊条目。改成独立的一排描边按钮后，操作与
+     * 浏览分成两块，也不会再和「目录 / 文件」两段卡片连成一片。
+     *
+     * 宽度不够时（双栏在手机上每栏只有半屏）自动改成一列：横排会把「新建文件夹」
+     * 压成省略号，按钮看不出是什么。
+     */
+    protected fun actionArea(actions: List<Action>): View =
+        ActionArea().apply {
+            layoutParams =
+                LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                    marginStart = dp(16f)
+                    marginEnd = dp(16f)
+                    topMargin = dp(12f)
+                    bottomMargin = dp(4f)
+                }
+            actions.forEach { addView(actionButton(it)) }
+        }
+
+    /** 横排放不下就竖排的操作区容器；布局方向在测量时按实际宽度定。 */
+    private inner class ActionArea : LinearLayout(host) {
+        private val gap = dp(8f)
+        private val stackBelow = dp(300f)
+
+        override fun onMeasure(
+            widthMeasureSpec: Int,
+            heightMeasureSpec: Int,
+        ) {
+            val available = MeasureSpec.getSize(widthMeasureSpec)
+            val target =
+                if (actionAreaStacks(available, stackBelow)) {
+                    LinearLayout.VERTICAL
+                } else {
+                    LinearLayout.HORIZONTAL
+                }
+            if (target != orientation) {
+                orientation = target
+                for (i in 0 until childCount) {
+                    // 只改 LayoutParams 的字段、不重新赋值：setLayoutParams 会
+                    // requestLayout，在测量途中再请求布局会多跑一轮。
+                    val lp = getChildAt(i).layoutParams as LinearLayout.LayoutParams
+                    if (target == LinearLayout.VERTICAL) {
+                        lp.width = MATCH
+                        lp.height = WRAP
+                        lp.weight = 0f
+                        lp.topMargin = if (i == 0) 0 else gap
+                    } else {
+                        lp.width = 0
+                        lp.height = WRAP
+                        lp.weight = 1f
+                        lp.topMargin = 0
+                    }
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    private fun actionButton(action: Action): View =
+        LinearLayout(host).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            // 横排时等分整行宽度：两个动作各占一半，不会一长一短。
+            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+            minimumHeight = dp(44f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            background =
+                android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = dp(22f).toFloat()
+                    setColor(surfaceContainerLow)
+                    setStroke(dp(1f), outline)
+                }
+            isClickable = true
+            isFocusable = true
+            contentDescription = action.label
+            addView(
+                ImageView(host).apply {
+                    setImageResource(action.iconRes)
+                    setColorFilter(onSurfaceVariant)
+                    val size = dp(18f)
+                    layoutParams = LinearLayout.LayoutParams(size, size).apply { rightMargin = dp(6f) }
+                },
+            )
+            addView(
+                TextView(host).apply {
+                    text = action.label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(onSurface)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            setOnClickListener { action.click() }
+            pressFeedback(pressedAlpha = 0.6f)
         }
 }
