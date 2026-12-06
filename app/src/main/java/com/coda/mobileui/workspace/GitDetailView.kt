@@ -18,6 +18,7 @@ import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.SettingsActionListener
 import com.coda.mobileui.SettingsViewBuilder
+import com.coda.mobileui.core.AppLog
 import com.google.android.material.card.MaterialCardView
 
 /**
@@ -37,11 +38,17 @@ internal class GitDetailView(
     private val subtitleView: TextView
     private val container: LinearLayout
 
+    /** 内容滚动区：保存为字段，换页时才能把上一页的滚动位置归零。 */
+    private val scroll: ScrollView
+
     /** 顶栏返回。 */
     var onBack: (() -> Unit)? = null
 
     /** 列表行被点击，key 由调用方定义。 */
     var onRowClick: ((String) -> Unit)? = null
+
+    /** 开关行被翻转，checked 为翻转后的目标态；宿主需要方向信息时走这个专用回调。 */
+    var onToggle: ((String, Boolean) -> Unit)? = null
 
     private val margin = resources.getDimensionPixelSize(R.dimen.settings_card_margin)
 
@@ -90,7 +97,7 @@ internal class GitDetailView(
             }
         addView(subtitleView)
 
-        val scroll =
+        scroll =
             ScrollView(activity).apply {
                 layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                 isFillViewport = true
@@ -99,7 +106,14 @@ internal class GitDetailView(
         container =
             LinearLayout(activity).apply {
                 orientation = VERTICAL
-                layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                // container 挂在 ScrollView（FrameLayout）下，布局参数按 FrameLayout
+                // 显式给出：不写限定时这里解析成外层类的 LinearLayout.LayoutParams，
+                // 父子类型不一致只能依赖 addView 的兜底转换，语义不明确。
+                layoutParams =
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
                 setPadding(0, 0, 0, dp(24f))
             }
         scroll.addView(container)
@@ -133,6 +147,7 @@ internal class GitDetailView(
     fun showLoading(text: String) {
         inputConfirm = null
         container.removeAllViews()
+        resetScroll()
         container.addView(hint(text))
         fadeContentIn()
     }
@@ -141,18 +156,22 @@ internal class GitDetailView(
     fun showRows(rows: List<SettingRow>) {
         inputConfirm = null
         container.removeAllViews()
+        resetScroll()
         SettingsViewBuilder.render(activity, container, rows, this)
         fadeContentIn()
     }
 
     /** 在已渲染的内容后面追加一张代码卡。 */
     fun appendCode(text: String) {
+        // 追加内容即脱离输入页：清掉确定处理器，避免旧的 EditText/闭包仍可触发。
+        inputConfirm = null
         container.addView(codeBlock(text))
     }
 
     fun showCode(text: String) {
         inputConfirm = null
         container.removeAllViews()
+        resetScroll()
         container.addView(codeBlock(text))
         fadeContentIn()
     }
@@ -170,6 +189,10 @@ internal class GitDetailView(
         if (clear) {
             inputConfirm = null
             container.removeAllViews()
+            resetScroll()
+        } else {
+            // 追加模式同样脱离输入页：清掉确定处理器，避免旧闭包被陈旧触发。
+            inputConfirm = null
         }
         container.addView(
             DiffView(activity).apply {
@@ -203,6 +226,7 @@ internal class GitDetailView(
         onConfirm: (String) -> Unit,
     ) {
         container.removeAllViews()
+        resetScroll()
         val edit =
             EditText(activity).apply {
                 setText(initial)
@@ -222,7 +246,9 @@ internal class GitDetailView(
             // 但空值不能静默（OCR low #831）：原来直接吞掉，用户点确定毫无反应，
             // 看起来像按钮坏了。这里给出提示，调用方就不必再重复判空。
             if (value.isEmpty()) {
-                android.widget.Toast.makeText(activity, "不能为空", android.widget.Toast.LENGTH_SHORT).show()
+                android.widget.Toast
+                    .makeText(activity, "不能为空", android.widget.Toast.LENGTH_SHORT)
+                    .show()
             } else {
                 onConfirm(value)
             }
@@ -238,6 +264,14 @@ internal class GitDetailView(
 
     /** 输入页专属的确定处理器；离开输入页时清空，避免陈旧闭包持有旧 EditText。 */
     private var inputConfirm: (() -> Unit)? = null
+
+    /**
+     * 整页内容被替换时把滚动位置归零：[scroll] 是同一个实例、跨页复用，
+     * 不复位的话从长页跳到短页会停在旧页的滚动深度上。
+     */
+    private fun resetScroll() {
+        scroll.scrollTo(0, 0)
+    }
 
     private fun codeBlock(text: String): View {
         val body =
@@ -291,6 +325,8 @@ internal class GitDetailView(
     // 空实现会让 Toggle 与带 key 的 Radio 变成「看着能点、点了没反应」的死交互（#545）。
     // 这里统一转发给宿主的行回调，由宿主决定改什么状态并重渲染。
 
+    private val tag = "GitDetailView"
+
     override fun onRadioSelect(key: String) {
         onRowClick?.invoke(key)
     }
@@ -299,6 +335,16 @@ internal class GitDetailView(
         key: String,
         checked: Boolean,
     ) {
+        // 开关行自带方向信息：设了专用回调就把 checked 原样交给宿主；
+        // 没设时维持原行为，退回共享的 onRowClick（宿主自己决定状态并重渲染）。
+        val toggle = onToggle
+        if (toggle != null) {
+            toggle(key, checked)
+            return
+        }
+        // 退回共享回调时 checked 会丢：宿主只拿到 key，无法知道目标状态，开关可能
+        // 停留在与落库值相反的位置（OCR #953）。至少留下告警，避免静默错配。
+        AppLog.w(tag, "onToggle 未设置，开关 $key 的 checked=$checked 已被丢弃")
         onRowClick?.invoke(key)
     }
 

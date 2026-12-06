@@ -52,7 +52,9 @@ object CodaBotTiming {
         detail: String,
         action: String,
     ): WaitOutcome =
-        if (timedOut) {
+        // timedOut 且回调已带回结果（并发竞态：结果恰好在超时边界落地）时，
+        // 仍要采纳已知结论——否则已成功的结果会被报成 pending（OCR medium）。
+        if (timedOut && !ok) {
             WaitOutcome(
                 ok = false,
                 pending = true,

@@ -2,10 +2,12 @@
 <!--
   二级页退出：向右滑出并淡出。
 
-  与进入对称：位移 12%、180ms（比进入快一点，退出预期是「立刻回去」）。
-  alpha 终点是 0.9 而不是 0，理由与 settings_in 的起点同理——
-  留一点不透明度，窗口就不会在滑走前先变成一块透明的存在，
-  下层始终铺满，右侧也不会出现透底的缝。
+  与进入对称：位移 12%、时长取 @integer/motion_standard（退出预期是「立刻回去」）。
+  alpha 终点是 0 而不是 0.9：退出时下层（主界面）已经铺满整屏，
+  淡到 0 不会露出任何空档——settings_in 把起点抬到 0.9 防的是进入初期
+  屏幕左侧还没有不透明内容，这个前提在退出时不存在。
+  反过来，若终点停在 0.9，240ms 走完时窗口带着约 90% 不透明度被直接移除，
+  旧内容会在恢复页上闪出残影。
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
     android:interpolator="@android:interpolator/fast_out_linear_in">
@@ -16,5 +18,5 @@
     <alpha
         android:duration="@integer/motion_standard"
         android:fromAlpha="1.0"
-        android:toAlpha="0.9" />
+        android:toAlpha="0" />
 </set>

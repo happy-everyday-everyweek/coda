@@ -81,7 +81,12 @@ object AppIconManager {
     ): Boolean {
         var allOk = true
         for ((alias, state) in planFor(slot)) {
-            val ok = runCatching { set(alias, state) }.getOrElse { false }
+            // 失败必须带上根因：清单缺失、SecurityException、设备策略拦截在
+            // 现场排查时靠日志区分，吞掉 Throwable 只剩 false 无法定位。
+            val ok =
+                runCatching { set(alias, state) }
+                    .onFailure { AppLog.e(TAG, "设置组件 $alias 状态 $state 失败", it) }
+                    .getOrElse { false }
             if (!ok) {
                 allOk = false
                 if (state == STATE_ENABLED) return false
@@ -90,7 +95,15 @@ object AppIconManager {
         return allOk
     }
 
-    /** 启用第 slot 套图标（0=自动取色，1..8 对应色板顺序）。 */
+    /**
+     * 启用第 slot 套图标（0=自动取色，1..8 对应色板顺序）。
+     *
+     * 整个「读偏好→写 9 步组件计划→记账」必须串行：并发两路不同槽位会把
+     * 对方刚启用的目标又禁掉，可能落成桌面零入口（#817 同款事故），或留下
+     * KEY_APPLIED 指向已禁用目标的坏记账、永久击穿 shouldSkip 快路径。
+     * 单例对象上加 @Synchronized 代价最小（快路径只有一次 prefs 读加一次 binder 调）。
+     */
+    @Synchronized
     fun apply(
         context: Context,
         slot: Int,
@@ -107,13 +120,24 @@ object AppIconManager {
             applyWith(target) { alias, state ->
                 val component = ComponentName(packageName, "$packageName.$alias")
                 manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
-                true
+                // setComponentEnabledSetting 返回 void，对未声明或被策略拦截的组件可能静默失败；
+                // 回读实际状态确认启用真正落地，避免误判成功后把其余别名全禁用（#817）。
+                manager.getComponentEnabledSetting(component) == state
             }
-        if (allOk) {
+        // 槽位是否记账只看目标别名有没有真正启用落地：非目标别名禁用失败（清单缺失、
+        // 策略拦截）只留下一个重复入口，若因此永不记账，每次页面创建都会重跑 9 步计划、
+        // 反复刷新启动器图标，而且永远不可能成功。
+        val targetLanded =
+            runCatching { manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED }.getOrDefault(false)
+        if (targetLanded) {
             prefs.edit().putInt(KEY_APPLIED, target).apply()
+            if (!allOk) {
+                // 图标选择本身已生效，只是个别旧别名没禁掉：记日志即可，不回滚也不阻塞记账
+                AppLog.w(TAG, "图标切换已生效，部分别名禁用未落地（槽位 $target）")
+            }
         } else {
-            // 有别名没设置成功：不记为已应用，下次进入页面还会再试一次
-            AppLog.w(TAG, "图标切换未全部成功，槽位 $target 不记为已应用")
+            // 目标启用没落地：不记为已应用，下次进入页面还会再试一次
+            AppLog.w(TAG, "目标别名启用未落地，槽位 $target 不记为已应用")
         }
     }
 
@@ -122,6 +146,8 @@ object AppIconManager {
      *
      * 从未设置过的组件处于 COMPONENT_ENABLED_STATE_DEFAULT，此时以清单声明为准：
      * 只有 LauncherAuto 是 enabled="true"。
+     * DISABLED_USER/DISABLED_UNTIL_USED 同样是禁用（用户或系统按住不放），
+     * 不能落进 DEFAULT 分支被当成启用。
      */
     private fun isEnabled(
         manager: PackageManager,
@@ -130,6 +156,7 @@ object AppIconManager {
         when (manager.getComponentEnabledSetting(component)) {
             STATE_ENABLED -> true
             STATE_DISABLED -> false
-            else -> component.className.endsWith(".LauncherAuto")
+            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT -> component.className.endsWith(".${ALIASES.first()}")
+            else -> false // 3 = DISABLED_USER、4 = DISABLED_UNTIL_USED
         }
 }

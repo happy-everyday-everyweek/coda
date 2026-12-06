@@ -86,16 +86,52 @@ object MirrorSpeedTester {
         val error: String? = null,
     )
 
+    /**
+     * 在途网络连接的登记簿。
+     *
+     * 阻塞的 socket connect/read 与 DNS 解析都不响应线程中断，光靠 `shutdownNow()`
+     * 只能在两次阻塞之间生效。收尾（取消/早停/等满超时）时主动断开这里的连接，线程才会真正停下。
+     */
+    private class LiveLinks {
+        private val conns: MutableSet<HttpURLConnection> =
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet()
+        private val sockets: MutableSet<java.net.Socket> =
+            java.util.concurrent.ConcurrentHashMap
+                .newKeySet()
+
+        fun add(conn: HttpURLConnection) {
+            conns.add(conn)
+        }
+
+        fun remove(conn: HttpURLConnection) {
+            conns.remove(conn)
+        }
+
+        fun add(socket: java.net.Socket) {
+            sockets.add(socket)
+        }
+
+        fun remove(socket: java.net.Socket) {
+            sockets.remove(socket)
+        }
+
+        fun abort() {
+            conns.forEach { runCatching { it.disconnect() } }
+            sockets.forEach { runCatching { it.close() } }
+        }
+    }
+
     /** 从 prefix 里取出主机与端口（`https://host:8443/path` → host to 8443）。 */
     private fun hostOf(prefix: String): Pair<String, Int>? {
         // OCR #819：畸形 prefix 会让 URL() 抛 MalformedURLException——它在 ping 的
         // try 之外，逃进 executor future 后整条镜像被静默丢弃。这里吞成 null，
         // 由调用方标成失败结果；默认端口按协议推导，http 镜像不再被探到 443 上。
         val url = runCatching { URL(prefix) }.getOrNull() ?: return null
-        val authority = url.authority ?: return null
-        val host = authority.substringBefore(':')
-        val defaultPort = if (url.protocol.equals("http", ignoreCase = true)) 80 else 443
-        val port = authority.substringAfter(':', defaultPort.toString()).toIntOrNull() ?: defaultPort
+        // 用 URL 已解析好的 host/port：手工切 authority 会把 userinfo（user@host）
+        // 和 IPv6 字面量（[::1]:443）切坏。host 在部分平台仍带方括号，这里统一剥掉。
+        val host = url.host.removeSurrounding("[", "]")
+        val port = if (url.port > 0) url.port else url.defaultPort.takeIf { it > 0 } ?: 443
         if (host.isBlank()) return null
         return host to port
     }
@@ -116,6 +152,7 @@ object MirrorSpeedTester {
         cancel: Downloader.Cancel? = null,
     ): List<PingResult> {
         val pool = Executors.newFixedThreadPool(PING_CONCURRENCY)
+        val live = LiveLinks()
         return try {
             // 取消穿透（OCR r11）：任务体内先查，等待循环也查——退出页面后
             // 不再把整批探测跑完。
@@ -123,22 +160,31 @@ object MirrorSpeedTester {
                 mirrors.map { m ->
                     pool.submit(
                         Callable {
-                            if (cancel?.isCancelled == true) null else ping(m, timeoutMs)
+                            if (cancel?.isCancelled == true) null else ping(m, timeoutMs, live)
                         },
                     )
                 }
-            futures
-                .mapNotNull { f ->
+            mirrors
+                .zip(futures)
+                .mapNotNull { (m, f) ->
                     if (cancel?.isCancelled == true) {
                         f.cancel(true)
                         null
                     } else {
-                        runCatching { f.get(timeoutMs + 3_000L, TimeUnit.MILLISECONDS) }.getOrNull()
+                        // 超时/异常也要产出失败结果并撤销任务：否则该镜像从结果里消失，
+                        // 日志分不清是超时还是没探，被弃的任务还继续占着池线程。
+                        runCatching { f.get(timeoutMs + 3_000L, TimeUnit.MILLISECONDS) }.getOrElse {
+                            f.cancel(true)
+                            PingResult(m, false, error = "ping 超时")
+                        }
                     }
                 }
                 // 通的按延迟升序在前；不通的排后面（调用方会滤掉）。
                 .sortedWith(compareBy({ !it.ok }, { it.latencyMs }))
         } finally {
+            // 阻塞 connect/DNS 不响应中断：不管是否取消，收尾时主动断开仍在途的
+            // 连接，线程才会真的停，不会继续占着 socket 卡住池线程。
+            live.abort()
             pool.shutdownNow()
         }
     }
@@ -146,6 +192,7 @@ object MirrorSpeedTester {
     private fun ping(
         mirror: GhMirror,
         timeoutMs: Int,
+        live: LiveLinks,
     ): PingResult {
         val (host, port) =
             hostOf(mirror.prefix)
@@ -153,7 +200,12 @@ object MirrorSpeedTester {
         val t0 = System.currentTimeMillis()
         return try {
             java.net.Socket().use { s ->
-                s.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+                live.add(s)
+                try {
+                    s.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+                } finally {
+                    live.remove(s)
+                }
             }
             PingResult(mirror, true, System.currentTimeMillis() - t0)
         } catch (t: Throwable) {
@@ -179,15 +231,20 @@ object MirrorSpeedTester {
         val picked = AtomicBoolean(false)
         val pickedResult = java.util.concurrent.atomic.AtomicReference<Result?>(null)
         val pool = Executors.newFixedThreadPool(CONCURRENCY)
+        val live = LiveLinks()
         try {
             val futures =
                 shuffled.map { m ->
                     pool.submit(
                         Callable {
                             if (picked.get() || cancel?.isCancelled == true) return@Callable null
-                            val r = probe(m, url, cancel)
+                            val r = probe(m, url, cancel, live)
                             if (r.ok && r.sustainedBps >= firstPick) {
-                                pickedResult.set(r)
+                                // 并发探测可能同时跨过阈值：原子「留最快」更新，
+                                // 否则后到的慢结果会覆盖先到的快结果，最快镜像反而丢失。
+                                pickedResult.updateAndGet { cur ->
+                                    if (cur == null || r.sustainedBps > cur.sustainedBps) r else cur
+                                }
                                 picked.set(true)
                             }
                             r
@@ -198,11 +255,14 @@ object MirrorSpeedTester {
             // OCR r12：单次 get 可阻塞 ~21s，取消只在 get 之间查等于没查——
             // 改成 200ms 短轮询，每轮先查 cancel，取消后立即撤任务退出。
             val waitMs = WINDOW_MS + 15_000L
+            // deadline 整批共用：只算一次，否则每条 future 重新计时，
+            // 一条卡住的探测就能把整批拖到远超预期。
+            val deadline = System.currentTimeMillis() + waitMs
             for (f in futures) {
                 var r: Result? = null
-                val deadline = System.currentTimeMillis() + waitMs
                 while (true) {
-                    if (cancel?.isCancelled == true) break
+                    // 早停：别的探测已达标时不必再等这条，答案由 pickedResult 补进来。
+                    if (cancel?.isCancelled == true || picked.get()) break
                     val left = deadline - System.currentTimeMillis()
                     if (left <= 0) break
                     r = runCatching { f.get(minOf(left, 200L), TimeUnit.MILLISECONDS) }.getOrNull()
@@ -218,6 +278,9 @@ object MirrorSpeedTester {
             // 触发早停的那条可能排在后面没被取到：补进来，否则最快镜像反而丢失。
             pickedResult.get()?.let { best -> if (done.none { it.mirror == best.mirror }) done.add(best) }
         } finally {
+            // 阻塞 read/connect 不响应中断：无论取消、早停还是等满超时，收尾时主动
+            // 断开仍在途的连接，线程才会真的停，不会返回后继续占着 socket 下载。
+            live.abort()
             pool.shutdownNow()
             // OCR #819：阻塞 socket read 不响应中断，等 10s 基本烧满到读超时——
             // 早停路径拿着答案白等 10s。调用方不需要池排空即可用结果，只给 300ms 收尾。
@@ -231,6 +294,7 @@ object MirrorSpeedTester {
         mirror: GhMirror,
         url: String,
         cancel: Downloader.Cancel? = null,
+        live: LiveLinks,
     ): Result {
         val full = GhMirrors.wrap(mirror.prefix, url)
         val start = System.currentTimeMillis()
@@ -247,6 +311,8 @@ object MirrorSpeedTester {
                     setRequestProperty("Range", "bytes=0-${PROBE_BYTES - 1}")
                     setRequestProperty("User-Agent", "Coda-Android")
                 }
+            // 登记在途连接：取消/早停时由 LiveLinks 主动 disconnect 打断阻塞的 read。
+            live.add(conn)
             try {
                 val code = conn.responseCode
                 // 只接受 200/206：其余状态码（401/403/416/3xx/5xx）都没有可用的数据流。
@@ -285,6 +351,7 @@ object MirrorSpeedTester {
                     return Result(mirror, false, error = readError)
                 }
             } finally {
+                live.remove(conn)
                 conn.disconnect()
             }
             val elapsed = System.currentTimeMillis() - start
@@ -313,10 +380,17 @@ object MirrorSpeedTester {
 
         fun avg(range: IntRange): Long {
             if (range.isEmpty()) return 0
-            val a = samples.getOrNull(range.first) ?: return 0
             val b = samples.getOrNull(range.last) ?: return 0
-            val dt = (b.timeMs - a.timeMs).coerceAtLeast(50)
-            return (b.bytes - a.bytes) * 1000 / dt
+            // 单样本段首尾相同、自比恒为 0：向前借一个样本作起点，首段则以 (0, 0) 为起点，
+            // 否则短样本的早期/中期速度被判成 0，unstable / rampUp 检测被静默关掉。
+            val base =
+                if (range.last > range.first) {
+                    samples.getOrNull(range.first) ?: return 0
+                } else {
+                    samples.getOrNull(range.first - 1) ?: Sample(0, 0)
+                }
+            val dt = (b.timeMs - base.timeMs).coerceAtLeast(50)
+            return (b.bytes - base.bytes) * 1000 / dt
         }
 
         val n = samples.size

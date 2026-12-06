@@ -23,12 +23,18 @@ data class PromptRead(
  */
 class PromptLoadGate {
     /** 进入页面时的磁盘内容，用于判断有没有未保存的修改。 */
+    @Volatile
     var initial: String = ""
         private set
 
     /** 是否允许保存。 */
+    @Volatile
     var canSave: Boolean = false
         private set
+
+    /** 磁盘基线（[initial]）是否已建立：读盘成功或保存过才算；未建立时 [initial] 是默认空串。 */
+    @Volatile
+    private var hasBaseline: Boolean = false
 
     /** 加载结果的处理决定。 */
     data class Decision(
@@ -40,16 +46,29 @@ class PromptLoadGate {
     )
 
     /**
+     * 每次读取前必须先调用：立即关闸。
+     *
+     * 没有它，重新加载（重试、回到页面刷新）在「已开闸 → 新读取完成」的窗口里
+     * 仍允许保存，用户此刻按保存就会把旧编辑器内容整个写盘——正是本类要拦的覆盖。
+     * 读盘结束前的任何窗口都不应开着保存。
+     */
+    fun onLoadStarted() {
+        canSave = false
+    }
+
+    /**
      * 处理一次读取结果。
      *
-     * [typed] 是此刻输入框里的内容。非空说明用户在异步加载期间已经打了字，
-     * 这时既不回填也不开闸：回填会冲掉用户输入，开闸会让保存把整份提示词
-     * 覆盖成那几个字。
+     * [typedProvider] 必须**在此刻**再采样输入框内容（OCR #932）：非空说明用户在
+     * 异步加载期间已经打了字，这时既不回填也不开闸——回填会冲掉用户输入，开闸会
+     * 让保存把整份提示词覆盖成那几个字。以前由调用方先取快照再传进来，一旦某处
+     * 提前采样，快照与处理之间新敲的字就看不见，闸门会对着仍有输入的编辑框打开。
      */
     fun onLoaded(
         read: PromptRead,
-        typed: String,
+        typedProvider: () -> String,
     ): Decision {
+        val typed = typedProvider()
         if (!read.ok) {
             canSave = false
             return Decision(applyText = null, needsReload = typed.isNotEmpty(), error = read.error ?: "读取失败")
@@ -58,6 +77,7 @@ class PromptLoadGate {
         // 基线无论如何都记下磁盘内容：否则「放弃修改」会拿空串比对，
         // 用户加载期间打的字会被当成未修改而静默丢掉。
         initial = text
+        hasBaseline = true
         if (typed.isNotEmpty()) {
             canSave = false
             return Decision(applyText = null, needsReload = true, error = null)
@@ -69,6 +89,7 @@ class PromptLoadGate {
     /** 保存成功：新内容成为新的基线。 */
     fun onSaved(text: String) {
         initial = text
+        hasBaseline = true
         canSave = true
     }
 

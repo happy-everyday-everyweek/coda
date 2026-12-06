@@ -70,10 +70,18 @@
 app_path=$0
 
 # Need this for daisy-chained symlinks.
+# Bound the loop so a cyclic symlink chain (a -> b -> a, or a self-link) fails
+# fast instead of spinning forever; 40 mirrors the kernel ELOOP limit.
+iter=0
 while
     APP_HOME=${app_path%"${app_path##*/}"}  # leaves a trailing /; empty if no leading path
     [ -h "$app_path" ]
 do
+    iter=$(( iter + 1 ))
+    [ "$iter" -lt 40 ] || {
+        echo "ERROR: too many levels of symbolic links: $app_path" >&2
+        exit 1
+    }
     ls=$( ls -ld "$app_path" )
     link=${ls#*' -> '}
     case $link in             #(
@@ -170,9 +178,19 @@ fi
 
 # For Cygwin or MSYS, switch paths to Windows format before running java
 if "$cygwin" || "$msys" ; then
-    APP_HOME=$( cygpath --path --mixed "$APP_HOME" )
+    converted=$( cygpath --path --mixed "$APP_HOME" ) || {
+        warn "cygpath failed for APP_HOME; keeping it unchanged"
+        converted=$APP_HOME
+    }
+    [ -n "$converted" ] || converted=$APP_HOME
+    APP_HOME=$converted
 
-    JAVACMD=$( cygpath --unix "$JAVACMD" )
+    converted=$( cygpath --unix "$JAVACMD" ) || {
+        warn "cygpath failed for JAVACMD; keeping it unchanged"
+        converted=$JAVACMD
+    }
+    [ -n "$converted" ] || converted=$JAVACMD
+    JAVACMD=$converted
 
     # Now convert the arguments - kludge to limit ourselves to /bin/sh
     for arg do
@@ -184,7 +202,12 @@ if "$cygwin" || "$msys" ; then
               *)    false ;;
             esac
         then
-            arg=$( cygpath --path --ignore --mixed "$arg" )
+            converted=$( cygpath --path --ignore --mixed "$arg" ) || {
+                warn "cygpath failed for an argument; keeping it unchanged"
+                converted=$arg
+            }
+            [ -n "$converted" ] || converted=$arg
+            arg=$converted
         fi
         # Roll the args list around exactly as many times as the number of
         # args, so each arg winds up back in the position where it started, but
@@ -237,6 +260,20 @@ fi
 # This will of course break if any of these variables contains a newline or
 # an unmatched quote.
 #
+# Reject those inputs before the eval below: a newline is silently split into
+# extra arguments (and slips past the line-oriented sed), and an unmatched
+# quote corrupts the argument list. Quotes are counted (not probed via xargs,
+# whose quote handling and exit status vary between implementations), and any
+# odd count is rejected.
+opts="$DEFAULT_JVM_OPTS $JAVA_OPTS $GRADLE_OPTS"
+if [ "$opts" != "$( printf '%s' "$opts" | tr '\n' ' ' )" ] ; then
+    die "ERROR: JVM options must not contain newlines"
+fi
+single=$( printf '%s' "$opts" | tr -cd "'" | wc -c )
+double=$( printf '%s' "$opts" | tr -cd '"' | wc -c )
+if [ $(( single % 2 )) -ne 0 ] || [ $(( double % 2 )) -ne 0 ] ; then
+    die "ERROR: JVM options contain an unmatched quote"
+fi
 
 eval "set -- $(
         printf '%s\n' "$DEFAULT_JVM_OPTS $JAVA_OPTS $GRADLE_OPTS" |

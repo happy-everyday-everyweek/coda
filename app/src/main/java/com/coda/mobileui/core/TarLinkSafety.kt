@@ -37,6 +37,11 @@ internal object TarLinkSafety {
      * [member] 是链接成员在归档里的路径，[target] 是链接指向的路径。
      * 绝对目标一律拒绝：即便它字面上指向 root 内部，解压时那里也可能还不存在，
      * 或者已被前一个成员换成别的链接，语义不可靠。
+     *
+     * 判定是纯字符串运算：函数不读取、也不拼接 [root]，它只标出结论相对的
+     * 参照根，因此要求 [root] 是绝对路径，相对根按不安全处理（fail-closed）。
+     * [symlinkTargets] 必须视为只读：同一份表会按对象身份缓存索引（见 [preparedFor]），
+     * 解压过程中原地 clear 后重填会让缓存返回旧索引。
      */
     fun linkStaysInside(
         root: String,
@@ -45,6 +50,9 @@ internal object TarLinkSafety {
         symlinkMembers: Set<String> = emptySet(),
         symlinkTargets: Map<String, String> = emptyMap(),
     ): Boolean {
+        // 不读 root 也不拼 root，只以它为参照；相对根会让「是否越界」失去参照，
+        // 直接判不安全，避免调用方误以为结果相对的是某个非绝对根。
+        if (!root.startsWith("/")) return false
         if (target.isEmpty() || target.startsWith("/")) return false
         if (!memberSafe(member)) return false
         // 关键：基准是链接自身的父目录，不是解压根。
@@ -57,10 +65,17 @@ internal object TarLinkSafety {
         // 拿不到目标表时退回 fail-closed：经过链接就拒绝。
         // 成员集合里有、目标表里却没有的链接：表不完整时不能装作它是普通目录
         // （OCR medium fail-open）。把缺目标的成员按「指向根外」处理，直接拒绝。
-        if (symlinkMembers.any { it !in symlinkTargets }) {
+        // missing 只由 (成员集合, 目标表) 决定，按身份缓存，避免每个链接成员
+        // 全量扫一遍成员集合（n 条链接 × m 个成员的 O(n·m)）。
+        val missing = missingTargets(symlinkMembers, symlinkTargets)
+        if (missing.isNotEmpty()) {
+            // 先按「去 . 与空段、但保留 ..」的字面形状查：`d/s/../x` 确实穿过了
+            // 缺失链接 d/s，先消 `..` 会把这一步穿过藏掉（OCR 复审 high）。
             val cleaned = joined.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
-            val missing = symlinkMembers.filter { it !in symlinkTargets }.toSet()
             if (traversesSymlink(cleaned, missing)) return false
+            // 再做词法规范化后查一次：`q/../d/s/pwn` 的 `..` 让链接不出现在
+            // 字面前缀里（OCR high fail-open），规范化结果才看得见它。上跳出根同样拒绝。
+            if (traversesSymlink(normalize(joined) ?: return false, missing)) return false
         }
         val normalized =
             if (symlinkTargets.isEmpty()) {
@@ -70,6 +85,9 @@ internal object TarLinkSafety {
             }
         // 规范化后为空表示落在根本身：链接指向目录自身没有意义，也不安全。
         if (normalized.isEmpty()) return false
+        // 已知链接展开后，物理路径仍压在缺目标的成员下面：等于穿过了那条无法核实
+        // 的链接（a -> d 时 a/s/x 实际就是 d/s/x），同样拒绝。
+        if (missing.isNotEmpty() && traversesSymlink(normalized, missing)) return false
         return !normalized.startsWith("/") && normalized.split('/').none { it == ".." }
     }
 
@@ -111,6 +129,19 @@ internal object TarLinkSafety {
         fun budgetFor(path: String): Int = baseBudget + path.length * 4
     }
 
+    /**
+     * 缺目标成员的差集缓存（OCR medium 性能）：linkStaysInside 对每个链接成员
+     * 都要判一次，逐次全量差集是 O(n·m)。同样按身份缓存，并记下两侧 size
+     * 指纹，源被原地增删时能识别出失效（只是少一次误命中，判据仍然 fail-closed）。
+     */
+    private class MissingEntry(
+        val members: Set<String>,
+        val targets: Map<String, String>,
+        val membersSize: Int,
+        val targetsSize: Int,
+        val missing: Set<String>,
+    )
+
     // 源与结果必须同一对象原子发布（OCR r11 high）：两个独立 @Volatile
     // 字段在并发解压时会被交叉写，读到「B 的源配 A 的索引」等于给错的
     // 归档做越界判定（缺别名即 fail-open）。
@@ -118,21 +149,70 @@ internal object TarLinkSafety {
     // 链接表，只软引用源 map 时索引仍被单例强持，内存目标落空；且源被
     // 回收后每次身份比对都 miss 重建。源用强引用做身份键（与 Prepared
     // 同生共死），整个 entry 经 SoftReference 持有，内存吃紧一起回收。
+    // sourceSize 是廉价的内容指纹：同一个 map 实例被 clear 重填后 size 变了
+    // 就能识破，不必拿过期索引做判定（OCR medium 缓存契约）。
     private class PreparedEntry(
         val source: Map<String, String>,
+        val sourceSize: Int,
         val prepared: Prepared,
     )
 
     @Volatile
     private var preparedRef: java.lang.ref.SoftReference<PreparedEntry>? = null
 
+    @Volatile
+    private var missingRef: java.lang.ref.SoftReference<MissingEntry>? = null
+
+    /**
+     * 求缺目标成员集合，按（成员集合, 目标表）身份 + size 缓存。
+     *
+     * 两个参数在缓存生命周期内必须视为只读：同一实例被原地改写时，
+     * size 指纹只能挡住增删，等量替换仍会命中旧结果，因此调用方要
+     * 保证每份归档用新构建的集合（见 [linkStaysInside] 的说明）。
+     */
+    private fun missingTargets(
+        symlinkMembers: Set<String>,
+        symlinkTargets: Map<String, String>,
+    ): Set<String> {
+        missingRef?.get()?.let {
+            if (it.members === symlinkMembers &&
+                it.targets === symlinkTargets &&
+                it.membersSize == symlinkMembers.size &&
+                it.targetsSize == symlinkTargets.size
+            ) {
+                return it.missing
+            }
+        }
+        val missing = HashSet<String>()
+        for (m in symlinkMembers) {
+            if (m !in symlinkTargets) missing.add(m)
+        }
+        // 空集合共用不可变实例，调用方的 isEmpty 快路径不必再分配。
+        val result: Set<String> = if (missing.isEmpty()) emptySet() else missing
+        missingRef =
+            java.lang.ref.SoftReference(
+                MissingEntry(symlinkMembers, symlinkTargets, symlinkMembers.size, symlinkTargets.size, result),
+            )
+        return result
+    }
+
+    /**
+     * 取该目标表对应的预构建索引。
+     *
+     * 缓存按 `symlinkTargets` 的**对象身份**命中，只附加一次 O(1) 的 size 指纹；
+     * 调用方必须把传进来的 map 当作只读快照：每份归档新建一份 map，不要在
+     * 解压过程中原地 clear 后重填。原地重填若 size 恰好不变，身份比对仍会
+     * 命中旧索引，新加/改动的链接会被漏掉（fail-open）。
+     */
     private fun preparedFor(symlinkTargets: Map<String, String>): Prepared? {
         preparedRef?.get()?.let {
-            if (it.source === symlinkTargets) return if (it.prepared.indexed != null) it.prepared else null
+            if (it.source === symlinkTargets && it.sourceSize == symlinkTargets.size) {
+                return if (it.prepared.indexed != null) it.prepared else null
+            }
         }
         // 失败结果同样缓存（indexed=null）：歧义归档不能每个成员都重建一遍。
         val built = buildPrepared(symlinkTargets) ?: Prepared(null, 0)
-        preparedRef = java.lang.ref.SoftReference(PreparedEntry(symlinkTargets, built))
+        preparedRef = java.lang.ref.SoftReference(PreparedEntry(symlinkTargets, symlinkTargets.size, built))
         return if (built.indexed != null) built else null
     }
 
@@ -265,6 +345,9 @@ internal object TarLinkSafety {
      *
      * 硬链接目标必须是**归档内已列举的成员**：名字不在列表里说明它指向归档外，
      * 或者指向一个我们无法核实的中间链接。两种都拒绝。
+     *
+     * [root] 与 [linkStaysInside] 同：只标出参照根，函数不读取、不拼接它，
+     * 因此同样要求它是绝对路径。
      */
     fun hardLinkStaysInside(
         root: String,
@@ -273,6 +356,7 @@ internal object TarLinkSafety {
         knownMembers: Set<String>,
         symlinkMembers: Set<String> = emptySet(),
     ): Boolean {
+        require(root.startsWith("/")) { "root 必须是绝对路径：$root" }
         if (!memberSafe(member) || !memberSafe(target)) return false
         // 与 symlinks 集合同一套组件规范化（去 . 与空段）：只去尾部斜杠时
         // `a/./s` 拼出的键对不上集合里的 `a/s`，指向符号链接成员的硬链接

@@ -55,6 +55,9 @@ internal class GitCanvasView(
         set(value) {
             field = value
             rebuildLanes()
+            // 提交集变了，worldWidth/worldHeight 跟着变；不重新夹一次偏移，
+            // 视口可能落在新图外面，刷新后只看到空白直到用户拖动。
+            clampOffsets()
             // 自绘画布对读屏默认是一个无名 View（#87）。
             // 这里先给一份整体摘要，让 TalkBack 至少能报出「有多少提交、最新一条是什么」；
             // 逐节点的虚拟视图（ExploreByTouchHelper）尚未实现。
@@ -270,6 +273,14 @@ internal class GitCanvasView(
     private var rowOf: Map<String, Int> = emptyMap()
     private var laneCount = 1
 
+    /**
+     * 预计算的父子边，按 childRow、parentRow 交替存放。
+     *
+     * 绘制时不能只遍历可视行：子节点在视口上方、父节点仍可见的长合并边也要画，
+     * 否则滚到顶部时这些线会凭空消失。这里在重建泳道时一并算好，绘制只做区间筛选。
+     */
+    private var edgePairs = IntArray(0)
+
     private var scale = 1f
     private var minScale = 0.3f
     private var maxScale = 2.5f
@@ -300,6 +311,27 @@ internal class GitCanvasView(
         rowOf = layout.rowOf
         laneOf = layout.laneOf
         laneCount = layout.laneCount
+        rebuildEdges()
+    }
+
+    private fun rebuildEdges() {
+        // 先数一遍有效父边，再一次性填进 IntArray，避免每个边建一个对象。
+        var count = 0
+        for (commit in commits) {
+            for (parent in commit.parents) {
+                if (rowOf.containsKey(parent)) count++
+            }
+        }
+        val out = IntArray(count * 2)
+        var i = 0
+        commits.forEachIndexed { row, commit ->
+            for (parent in commit.parents) {
+                val parentRow = rowOf[parent] ?: continue
+                out[i++] = row
+                out[i++] = parentRow
+            }
+        }
+        edgePairs = out
     }
 
     // ---------------------------------------------------------------- 视口
@@ -311,7 +343,13 @@ internal class GitCanvasView(
         oldh: Int,
     ) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (!positioned || oldw != w) applyFit()
+        if (!positioned || oldw != w) {
+            applyFit()
+        } else {
+            // 只有高度变化（键盘、分屏、底部卡片伸缩）：不重新铺满，
+            // 但 offsetY 可能已经落到新可视区外，按新高度再夹一次。
+            clampOffsets()
+        }
     }
 
     /** 重新按宽度铺满，并（可选）把某个提交放到视野中央。 */
@@ -438,23 +476,29 @@ internal class GitCanvasView(
         from: Int,
         to: Int,
     ) {
-        for (row in from..to) {
-            val commit = commits[row]
-            val lane = laneOf.getOrElse(row) { 0 }
+        // 遍历预计算的父子边，只要线段与可视行区间有交叠就画：
+        // 子节点在 from 上方、父节点仍在视口内的长合并边也不能漏。
+        var i = 0
+        while (i < edgePairs.size) {
+            val childRow = edgePairs[i]
+            val parentRow = edgePairs[i + 1]
+            i += 2
+            val lo = if (childRow < parentRow) childRow else parentRow
+            val hi = if (childRow < parentRow) parentRow else childRow
+            if (hi < from || lo > to) continue
+            val commit = commits[childRow]
+            val lane = laneOf.getOrElse(childRow) { 0 }
             val startX = leftPad + lane * laneWidth + laneWidth / 2f
-            val startY = row * rowHeight + rowHeight / 2f
+            val startY = childRow * rowHeight + rowHeight / 2f
             linePaint.color = withAlpha(laneColorOf(commit), 0.75f)
-            for (parent in commit.parents) {
-                val parentRow = rowOf[parent] ?: continue
-                val parentLane = laneOf.getOrElse(parentRow) { lane }
-                val endX = leftPad + parentLane * laneWidth + laneWidth / 2f
-                val endY = parentRow * rowHeight + rowHeight / 2f
-                path.reset()
-                path.moveTo(startX, startY)
-                val bend = (endY - startY) / 2f
-                path.cubicTo(startX, startY + bend, endX, endY - bend, endX, endY)
-                canvas.drawPath(path, linePaint)
-            }
+            val parentLane = laneOf.getOrElse(parentRow) { lane }
+            val endX = leftPad + parentLane * laneWidth + laneWidth / 2f
+            val endY = parentRow * rowHeight + rowHeight / 2f
+            path.reset()
+            path.moveTo(startX, startY)
+            val bend = (endY - startY) / 2f
+            path.cubicTo(startX, startY + bend, endX, endY - bend, endX, endY)
+            canvas.drawPath(path, linePaint)
         }
     }
 
@@ -487,7 +531,9 @@ internal class GitCanvasView(
                 canvas.drawRoundRect(rowRect, dp(10f), dp(10f), highlightPaint)
             }
 
-            nodePaint.color = withAlpha(laneColorOf(commit), if (factor < 1f) 0.35f else 1f)
+            // 直接跟随 factor：压暗动画从 1 平滑降到 0.28，
+            // 写死 0.35 会让非候选节点在动画一开始就跳一下。
+            nodePaint.color = withAlpha(laneColorOf(commit), factor)
             canvas.drawCircle(centerX, midY, nodeRadius, nodePaint)
             if (candidate) {
                 // 候选：一圈更亮的环，和"已选中"的实心环区分开；跟随压暗进度淡入。
@@ -794,14 +840,22 @@ internal class GitCanvasView(
     override fun onDetachedFromWindow() {
         selectedAnim?.cancel()
         selectedAnim = null
+        // 直接取消会停在中间值：重新 attach 后 selected/dimOthers 的 setter 遇到相同值
+        // 会提前返回、不再重启动画，选中环就冻住、小地图也可能一直留着。
+        // 所以这里把各动画状态复位到稳定值。
+        selectedProgress = 1f
         pulseAnim?.cancel()
         pulseAnim = null
+        pulseProgress = 1f
+        pulseHash = null
         dimAnim?.cancel()
         dimAnim = null
+        dimProgress = if (dimOthers) 1f else 0f
         flingAnim?.cancel()
         flingAnim = null
         miniAnim?.cancel()
         miniAnim = null
+        miniAlpha = 0f
         removeCallbacks(hideMiniRunnable)
         velocity?.recycle()
         velocity = null

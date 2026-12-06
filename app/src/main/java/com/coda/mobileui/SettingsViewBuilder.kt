@@ -80,7 +80,20 @@ object SettingsViewBuilder {
                 cardMargin
             }
 
-        rows.forEachIndexed { index, row ->
+        // 未知 kind 的 Custom 行 buildRow 只会返回 null，但在这之前它已经推进了
+        // radioGroup、并把相邻行当成分组边界——不可见的行会悄悄切断单选互斥与卡片分组，
+        // 还会多插一条断开缝。先在入口过滤掉，后续分组/边界计算只看到真正会渲染的行。
+        val visibleRows =
+            rows.filterNot { row ->
+                if (row is SettingRow.Custom && !row.isRenderable()) {
+                    android.util.Log.w("SettingsView", "unknown custom row kind: ${row.kind}")
+                    true
+                } else {
+                    false
+                }
+            }
+
+        visibleRows.forEachIndexed { index, row ->
             if (row is SettingRow.Header) {
                 radioGroup++
                 val header = inflater.inflate(R.layout.view_settings_header, container, false)
@@ -97,27 +110,29 @@ object SettingsViewBuilder {
             val isCustom = row is SettingRow.Custom && row.kind != SettingRow.Custom.KIND_HEATMAP
             // Custom 行同样是分组边界：它自带卡片，紧贴的普通行必须另起圆角，
             // 否则直角边与 Custom 卡片视觉粘连。
-            val prevIsBoundary = index == 0 || rows[index - 1] is SettingRow.Header ||
-                (rows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
-            val nextIsBoundary = index == rows.lastIndex || rows[index + 1] is SettingRow.Header ||
-                (rows[index + 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
+            val prevIsBoundary =
+                index == 0 || visibleRows[index - 1] is SettingRow.Header ||
+                    (visibleRows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
+            val nextIsBoundary =
+                index == visibleRows.lastIndex || visibleRows[index + 1] is SettingRow.Header ||
+                    (visibleRows[index + 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
             val isFirstInGroup = prevIsBoundary
             val isLastInGroup = nextIsBoundary
             if (isCustom) radioGroup++
             val prevIsCustom =
                 index > 0 &&
-                    (rows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
+                    (visibleRows[index - 1] as? SettingRow.Custom)?.let { it.kind != SettingRow.Custom.KIND_HEATMAP } == true
             if (!isFirstInGroup && !isCustom && !prevIsCustom) {
                 val gap = inflater.inflate(R.layout.view_settings_gap, container, false)
                 // 断开缝要跟卡片同宽：卡片此时可能有 0 或 16dp 的左右外距，
                 // 让缝也带上同样的外距，否则缝会比卡片宽出一截，
                 // 分组之间看起来就是「一条线横穿整屏」。
-                if (horizontalInsetPx >= 0) {
-                    (gap.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
-                        lp.marginStart = horizontalInsetPx
-                        lp.marginEnd = horizontalInsetPx
-                        gap.layoutParams = lp
-                    }
+                // insetH 已覆盖两种情况：显式传入时用它，未传（-1）时回落到卡片外距，
+                // 所以这里不能再按 horizontalInsetPx >= 0 判断，否则默认路径的缝会比卡片宽。
+                (gap.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
+                    lp.marginStart = insetH
+                    lp.marginEnd = insetH
+                    gap.layoutParams = lp
                 }
                 container.addView(gap)
             }
@@ -155,13 +170,14 @@ object SettingsViewBuilder {
         // 空 key 不回调：那是「无动作」的行，回调空串会让宿主误处理。
         radioRows.forEach { (rowView, radio, group) ->
             rowView.setOnClickListener {
+                val key = rowView.getTag(R.id.tag_setting_key) as? String
+                // 空 key / 无回调是「无动作」行：必须在改动同组选中态之前退出，
+                // 否则点一下会把真实选中项在视觉上清掉，而设置值仍停留在原项。
+                if (key.isNullOrEmpty() || listener == null) return@setOnClickListener
                 radioRows.forEach { (_, other, otherGroup) ->
                     if (otherGroup == group) other.isChecked = other === radio
                 }
-                val key = rowView.getTag(R.id.tag_setting_key) as? String
-                if (!key.isNullOrEmpty() && listener != null) {
-                    listener.onRadioSelect(key)
-                }
+                listener.onRadioSelect(key)
             }
         }
     }
@@ -237,13 +253,17 @@ object SettingsViewBuilder {
                         switch.visibility = View.VISIBLE
                         switch.isChecked = row.checked
                         switch.isClickable = false
-                        // 上报值以控件当前状态为准：闭包捕获渲染时的 row.checked
-                        // 在连续点击/宿主不重建时会反复上报同一个目标值。
-                        setOnClickListener {
-                            switch.toggle()
-                            if (listener != null && row.key.isNotEmpty()) {
+                        if (listener != null && row.key.isNotEmpty()) {
+                            // 上报值以控件当前状态为准：闭包捕获渲染时的 row.checked
+                            // 在连续点击/宿主不重建时会反复上报同一个目标值。
+                            setOnClickListener {
+                                switch.toggle()
                                 listener.onToggleChange(row.key, switch.isChecked)
                             }
+                        } else {
+                            // 空 key / 无回调的行不可交互，否则开关会翻到与落盘值不符的状态。
+                            isClickable = false
+                            isFocusable = false
                         }
                     }
             }
@@ -321,6 +341,10 @@ object SettingsViewBuilder {
                 }
             }
         }
+
+    /** 该 Custom 行是否会真正渲染出视图；未知 kind 在 buildRow 里返回 null。 */
+    private fun SettingRow.Custom.isRenderable(): Boolean =
+        kind == SettingRow.Custom.KIND_HEATMAP || kind == SettingRow.Custom.KIND_PET_STAGE
 
     /** 组首只给上圆角、组末只给下圆角，组内其余行是直角。 */
     private fun applyGroupShape(

@@ -50,10 +50,26 @@ class CoreRuntime(
     @Volatile
     var events: Events? = null
 
+    // 生命周期字段会被启动/停止/等待线程与任意调用线程读写（isRunning、isStarting、call），
+    // 没有共同锁时必须 @Volatile，否则调用方可能看到过期状态（进程还活着却 isRunning=false）。
+    @Volatile
     private var process: Process? = null
+
+    @Volatile
     private var writer: OutputStreamWriter? = null
+
     private val startLock = Object()
+
+    @Volatile
     private var starting = false
+
+    /** 停止代际：stopCore 自增，启动线程发布进程前核对，避免停止后仍在跑的启动线程再发布进程。 */
+    private val stopGen = AtomicInteger(0)
+
+    /** 正在退出的旧进程：stopCore 已清掉运行引用但进程尚未确认死亡，start() 等它退干净再拉新进程。 */
+    @Volatile
+    private var dying: Process? = null
+
     private val startObservers = mutableListOf<(Boolean, String) -> Unit>()
     private val startSeq = AtomicInteger(0)
 
@@ -89,6 +105,7 @@ class CoreRuntime(
     private var logFile: File? = null
 
     /** 日志落盘走后台批量写，不在调用线程（可能是主线程）上同步 IO。 */
+    @Volatile
     private var logWriter: LogSink? = null
 
     val isRunning: Boolean
@@ -151,8 +168,11 @@ class CoreRuntime(
         // 清单里每一项都要核对：只看 .ready 与 zcode 的话，lib/ 被清掉或写半截时
         // 内核会被启动进损坏状态，而且不会重新解包。
         val blocker = reuseBlocker(manifest)
+        // 清单为空说明读取失败（见 readPayloadManifest），此时无法校验任何文件，
+        // 必须重新解包，而不是凭裸 MARKER 复用可能残缺的旧结果。
         val reuse =
-            blocker == null &&
+            manifest.isNotEmpty() &&
+                blocker == null &&
                 runCatching { marker.readText().trim() }.getOrNull() == stamp &&
                 bin.isFile && bin.length() > 10_000_000L && builtin.isFile &&
                 (declared == null || declared.first == bin.length())
@@ -208,7 +228,12 @@ class CoreRuntime(
                     val size = parts.getOrNull(1)?.toLongOrNull()
                     if (parts.size >= 3 && size != null) parts[0] to (size to parts[2].lowercase()) else null
                 }.toMap()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            // 不能把读取失败当成「空清单」静默放行：空清单会让戳记退化成裸 MARKER，
+            // reuseBlocker/verifyPayload 的循环也全部空转，缺文件或半截文件会被当成
+            // 校验通过而直接复用。这里如实记日志，并由 ensureExtracted 在清单不可用时
+            // 强制重新解包（从当前 APK 重新拷贝），而不是复用可能残缺的旧结果。
+            log("!! 载荷清单读取失败，将强制重新解包: $t")
             emptyMap()
         }
 
@@ -297,21 +322,31 @@ class CoreRuntime(
 
     /** 启动 app-server；并发调用只会启动一次，结果通知所有等待者。 */
     fun start(onResult: (Boolean, String) -> Unit) {
-        synchronized(startLock) {
-            if (isRunning) {
-                onResult(true, "已在运行")
-                return
+        val (seq, gen) =
+            synchronized(startLock) {
+                // 上一轮停止的进程可能还在退出中：此时拉新进程会出现两个内核同时跑。
+                val d = dying
+                if (d != null && d.isAlive) {
+                    onResult(false, "核心正在停止，请稍候再启动")
+                    return
+                }
+                if (isRunning) {
+                    onResult(true, "已在运行")
+                    return
+                }
+                if (starting) {
+                    startObservers += onResult
+                    return
+                }
+                starting = true
+                // 代际与 starting 一起在锁内取：stopCore 自增后本次启动必定看到新值。
+                startSeq.incrementAndGet() to stopGen.get()
             }
-            if (starting) {
-                startObservers += onResult
-                return
-            }
-            starting = true
-        }
-        val seq = startSeq.incrementAndGet()
         Thread({
             var ok = false
             var msg = "启动失败"
+            // 本线程拉起的进程：异常清理只收自己这一个，不能误清后续代际发布的进程。
+            var launched: Process? = null
             try {
                 log(
                     "[core] start #$seq 来源: " +
@@ -345,7 +380,6 @@ class CoreRuntime(
                     pb.directory(workDir)
                     pb.redirectErrorStream(false)
                     val env = pb.environment()
-                    env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
                     env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
                     env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
                     env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
@@ -387,46 +421,76 @@ class CoreRuntime(
                             }
                         }
                     }
+                    // 必须在终端环境合并之后设置：LinuxEnv.env() 会显式把 LD_LIBRARY_PATH
+                    // 置空（防止 proot/终端继承内核库目录），先设置会被这份空值覆盖。内核
+                    // 自己要用 core/lib 解析 libz.so.1 等随包 .so，空掉会让它启动即
+                    // "CANNOT LINK EXECUTABLE ... library libz.so.1 not found" 退出（#880）。
+                    // 终端进程的清理由 LinuxEnv.builder()/probe() 各自负责，不依赖这里。
+                    env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
                     val p = pb.start()
-                    process = p
-                    writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
-                    Thread({ readLoop(p) }, "zcore-out").start()
-                    Thread({ errLoop(p) }, "zcore-err").start()
-                    Thread({
-                        val code =
-                            try {
-                                p.waitFor()
-                            } catch (_: Throwable) {
-                                -1
+                    launched = p
+                    // 发布进程与 stopCore 互斥：否则本线程可能在 stopCore 清掉引用之后
+                    // 才把进程挂上去，形成「已停止却还在运行」的状态。
+                    val published =
+                        synchronized(startLock) {
+                            if (stopGen.get() == gen) {
+                                process = p
+                                writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
+                                true
+                            } else {
+                                false
                             }
-                        val isCurrent = process === p
-                        if (isCurrent) {
-                            process = null
-                            writer = null
-                            // 退出时把在途请求全部失败，否则调用方永久停在加载中。
-                            failAllPending("核心进程已退出")
                         }
-                        log(
-                            "[core] 进程退出，" + describeExit(code) +
-                                if (isCurrent) "" else "（非当前进程，忽略）",
-                        )
-                        if (isCurrent) mainHandler.post { events?.onExit(code) }
-                    }, "zcore-wait").start()
-                    ok = true
-                    msg = "已启动"
-                    log("[core] app-server 已启动")
+                    if (!published) {
+                        // 启动过程中收到停止：不发布，直接收掉刚拉起的进程，避免留下孤儿内核。
+                        log("[core] 启动过程中收到停止，丢弃新进程")
+                        runCatching {
+                            p.destroy()
+                            if (p.isAlive) p.destroyForcibly()
+                        }
+                        msg = "已停止"
+                    } else {
+                        Thread({ readLoop(p) }, "zcore-out").start()
+                        Thread({ errLoop(p) }, "zcore-err").start()
+                        Thread({
+                            val code =
+                                try {
+                                    p.waitFor()
+                                } catch (_: Throwable) {
+                                    -1
+                                }
+                            val isCurrent = process === p
+                            if (isCurrent) {
+                                process = null
+                                writer = null
+                                // 退出时把在途请求全部失败，否则调用方永久停在加载中。
+                                failAllPending("核心进程已退出")
+                            }
+                            log(
+                                "[core] 进程退出，" + describeExit(code) +
+                                    if (isCurrent) "" else "（非当前进程，忽略）",
+                            )
+                            if (isCurrent) mainHandler.post { events?.onExit(code) }
+                        }, "zcore-wait").start()
+                        ok = true
+                        msg = "已启动"
+                        log("[core] app-server 已启动")
+                    }
                 }
             } catch (t: Throwable) {
                 log("!! 启动失败: $t")
                 msg = "启动失败: ${t.message}"
                 // pb.start() 之后的任何一步抛异常（writer 创建、线程启动）都会留下一个
                 // 活着的内核进程：isRunning 为 true 但所有 call 都失败，状态与能力不一致。
-                // 这里把已启动的进程收掉并清空引用，让状态回到「没在运行」。
+                // 这里把本线程拉起的进程收掉并清空引用，让状态回到「没在运行」；只动自己
+                // 发布的进程，避免清掉后续代际已发布的进程。
                 runCatching {
-                    val leaked = process
+                    val leaked = launched
                     if (leaked != null) {
-                        process = null
-                        writer = null
+                        if (process === leaked) {
+                            process = null
+                            writer = null
+                        }
                         leaked.destroy()
                         if (leaked.isAlive) leaked.destroyForcibly()
                         failAllPending("核心启动失败")
@@ -449,10 +513,18 @@ class CoreRuntime(
     }
 
     fun stopCore() {
-        val p = process
-        process = null
-        val w = writer
-        writer = null
+        val (p, w) =
+            synchronized(startLock) {
+                // 停止代际自增：在途启动线程发布进程前会核对，本方法执行后它不会再挂上新进程。
+                stopGen.incrementAndGet()
+                val cur = process
+                process = null
+                val curWriter = writer
+                writer = null
+                // 引用已清空但进程可能还活着：记下来，start() 在它退干净前不拉新进程。
+                if (cur != null) dying = cur
+                cur to curWriter
+            }
         try {
             w?.close()
         } catch (_: Throwable) {
@@ -460,6 +532,25 @@ class CoreRuntime(
         try {
             p?.destroy()
         } catch (_: Throwable) {
+        }
+        // destroy 只发 SIGTERM：被卡在系统调用里的内核会活下来，isRunning 已报 false
+        // 却还占着资源，随后的 start() 就会拉起第二个内核。这里起一条看门狗线程
+        // 等它退出，超时升级 destroyForcibly；不阻塞调用线程（stopCore 会从主线程调用）。
+        if (p != null) {
+            // 与自检超时共用同一个量级：停止看门狗没有自己的常量，别引用不存在的
+            // STOP_TIMEOUT_MS（编译错误）。
+            val stopTimeoutMs = 10_000L
+            Thread({
+                try {
+                    if (!p.waitFor(stopTimeoutMs, TimeUnit.MILLISECONDS)) {
+                        runCatching { if (p.isAlive) p.destroyForcibly() }
+                        log("[core] 停止超时（${stopTimeoutMs}ms），SIGTERM 无响应，已强制终止")
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (dying === p) dying = null
+                }
+            }, "zcore-stop-watchdog").start()
         }
         // destroy 只杀进程，不保证 Java 侧这两条管道立即回收；显式关闭，
         // 与 readLoop/errLoop 的 use{} 一起构成完整的 fd 释放路径。
@@ -664,6 +755,9 @@ class CoreRuntime(
         params: JSONObject,
     ): Boolean {
         val handler = events ?: return false
+        // 先登记应答归属，再交给宿主：宿主在回调里直接 respond() 或超时后迟到应答，
+        // 都必须落在这张表的判定里，避免同一 id 出现两帧应答。
+        registerInteractiveClaim(id)
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             return handler.onInteractiveReverse(id, method, params)
         }
@@ -731,10 +825,60 @@ class CoreRuntime(
             }
         }
 
+    // ---------------------------------------------------------------- 交互式反向请求应答归属
+
+    /**
+     * 交互式反向请求的应答归属表：同一 id 只允许第一帧应答落地。
+     *
+     * 宿主可能在 delegateInteractive 超时、已按默认应答之后才返回并调用 respond()；
+     * 没有归属判定时同一 id 会收到默认 + 宿主两帧，触发第二次弹窗/决策。
+     * 值 0=等待应答，1=已应答；只淘汰已应答条目以限制驻留。
+     */
+    private val interactiveClaims = HashMap<String, Int>()
+
+    private val interactiveClaimLock = Object()
+
+    /** 登记一条交由宿主应答的交互式反向请求（幂等，已应答的 id 不会重新打开）。 */
+    private fun registerInteractiveClaim(id: Any) {
+        val key = RpcFrame.idKey(id) ?: return
+        synchronized(interactiveClaimLock) {
+            if (interactiveClaims[key] != 1) interactiveClaims[key] = 0
+            if (interactiveClaims.size > INTERACTIVE_CLAIM_KEEP) {
+                // 只清已应答的：等待中的条目是挡住迟到应答的闸门，不能被清掉。
+                interactiveClaims.entries.removeAll { it.value == 1 }
+            }
+        }
+    }
+
+    /** 抢占某条交互式请求的应答权：未登记过的 id 一律放行（respond 也用于非交互式反向请求）。 */
+    private fun claimInteractiveResponse(id: Any): Boolean {
+        val key = RpcFrame.idKey(id) ?: return true
+        synchronized(interactiveClaimLock) {
+            return when (interactiveClaims[key]) {
+                null -> {
+                    true
+                }
+
+                0 -> {
+                    interactiveClaims[key] = 1
+                    true
+                }
+
+                else -> {
+                    false
+                }
+            }
+        }
+    }
+
     fun respond(
         id: Any,
         result: JSONObject,
     ) {
+        if (!claimInteractiveResponse(id)) {
+            log("[proto] 交互式反向请求 $id 已有应答，忽略重复应答")
+            return
+        }
         writeFrame(JSONObject().put("id", id).put("result", result))
     }
 
@@ -744,6 +888,10 @@ class CoreRuntime(
         code: Int,
         message: String,
     ) {
+        if (!claimInteractiveResponse(id)) {
+            log("[proto] 交互式反向请求 $id 已有应答，忽略重复错误应答")
+            return
+        }
         writeFrame(
             JSONObject().put("id", id).put(
                 "error",
@@ -804,14 +952,16 @@ class CoreRuntime(
         logFile = f
         // 换新 sink 前先关旧的（OCR #819）：否则替换路径也漏线程。
         runCatching { logWriter?.close() }
-        logWriter = LogSink(f).also { it.start() }
         // 建文件之前写过的行只在内存里，这里先补写进文件。启动来源、解包结论都发生在建文件之前，
         // 只落盘之后的行会让日志正好缺掉最关键的开头一段，事后只能靠猜。
+        // 必须在启动 LogSink 之前补写：writeText 会截断文件，若 worker 线程已在追加
+        // 并发 log() 的行，这些行会被覆盖丢失，backlog 与 worker 写入也会互相竞争。
         val backlog = synchronized(logLock) { logBuf.toString() }
         try {
             f.writeText(backlog)
         } catch (_: Throwable) {
         }
+        logWriter = LogSink(f).also { it.start() }
         log("[log] 日志文件: ${f.absolutePath}")
         log("[log] 应用版本 ${appVersion()}，载荷标记 $MARKER")
     }
@@ -865,6 +1015,9 @@ class CoreRuntime(
 
         /** 交互式代理回执的等待上限；与自检超时同一组常量（OCR low #827）。 */
         private const val INTERACTIVE_DELEGATE_TIMEOUT_MS = 120_000L
+
+        /** 交互式应答归属表的上限：超过后清掉已应答条目，避免长期驻留。 */
+        private const val INTERACTIVE_CLAIM_KEEP = 256
 
         /**
          * 解包标记前缀。清单内容一变，标记跟着变，上一版的解包结果自然失效。

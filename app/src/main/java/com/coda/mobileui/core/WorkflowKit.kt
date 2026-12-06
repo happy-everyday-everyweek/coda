@@ -28,8 +28,11 @@ data class ZWorkflowRun(
     val toolCallId: String?,
     val parentSessionId: String?,
 ) {
+    // 终态白名单：内核动态工作流的状态词只有 completed/errored/pending/running/stopped
+    // （见 contracts 的 DynamicWorkflowRunLifecycleStatus），终态恰是前三个。
+    // 未知/缺失状态（""、"null"）一律按非终态处理，不再把畸形 run 误报成已结束。
     val isTerminal: Boolean
-        get() = status != "pending" && status != "running"
+        get() = status == "completed" || status == "errored" || status == "stopped"
 }
 
 /** 工作流阶段（GetWorkflowRun 模型面的 <phases> 块）。 */
@@ -67,6 +70,8 @@ data class ZWorkflowActor(
  * （格式与内核 get-workflow-run-format-roster.ts 一致）。
  */
 object ZWorkflowKit {
+    private const val TAG = "ZWorkflowKit"
+
     // ---------------------------------------------------------------- 识别
 
     /** 工作流一族的工具名（对齐桌面端 packages/ui/src/lib/workflowToolNames.ts）。 */
@@ -255,16 +260,22 @@ object ZWorkflowKit {
             if (arr == null) return
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val child = o.optString("childSessionId")
+                // optString 对显式 null 会还回字面量 "null"：isEmpty() 拦不住，
+                // 会拼出 childSessionId == "null" 的幻影子代理。子代理的字符串
+                // 字段统一走 stringOrNull（OCR r1 high），显式 null 当缺席。
+                val child = stringOrNull(o, "childSessionId")
                 if (child.isEmpty()) continue
                 out +=
                     ZSubagent(
                         childSessionId = child,
-                        toolCallId = o.optString("toolCallId").takeIf { it.isNotEmpty() },
-                        subagentType = o.optString("subagentType"),
-                        title = o.optString("title"),
-                        summary = o.optString("summary").takeIf { it.isNotEmpty() },
-                        status = o.optString("status"),
+                        toolCallId = stringOrNull(o, "toolCallId").takeIf { it.isNotEmpty() },
+                        // 与同一构造器其余字符串字段一致（OCR #989）：optString 对
+                        // 显式 null 会还回字面量 "null"，生成 subagentType == "null"
+                        // 的畸形子代理。
+                        subagentType = stringOrNull(o, "subagentType"),
+                        title = stringOrNull(o, "title"),
+                        summary = stringOrNull(o, "summary").takeIf { it.isNotEmpty() },
+                        status = stringOrNull(o, "status"),
                         startedAt = o.optLong("startedAt", 0L),
                         endedAt = o.optLong("endedAt", 0L),
                     )
@@ -281,17 +292,20 @@ object ZWorkflowKit {
         val out = ArrayList<ZWorkflowRun>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("runId")
+            // runId/name/status 等同走 stringOrNull（OCR r1 high）：显式 null 的
+            // name 会变成 "null" 字符串、绕过 id.take(12) 回落；null 的 status
+            // 会让 isTerminal 误判成已结束。
+            val id = stringOrNull(o, "runId")
             if (id.isEmpty()) continue
             out +=
                 ZWorkflowRun(
                     runId = id,
-                    name = o.optString("name").takeIf { it.isNotEmpty() } ?: id.take(12),
-                    status = o.optString("status"),
+                    name = stringOrNull(o, "name").takeIf { it.isNotEmpty() } ?: id.take(12),
+                    status = stringOrNull(o, "status"),
                     updatedAt = o.optLong("updatedAt", 0L),
                     spentTokens = o.optLong("spentTokens", 0L),
-                    toolCallId = o.optString("toolCallId").takeIf { it.isNotEmpty() },
-                    parentSessionId = o.optString("parentSessionId").takeIf { it.isNotEmpty() },
+                    toolCallId = stringOrNull(o, "toolCallId").takeIf { it.isNotEmpty() },
+                    parentSessionId = stringOrNull(o, "parentSessionId").takeIf { it.isNotEmpty() },
                 )
         }
         return out
@@ -344,11 +358,14 @@ object ZWorkflowKit {
             if (cells.isEmpty()) continue
             val head = cells[0]
             val dot = head.indexOf('.')
+            // 索引兜底用「上一个阶段 + 1」而不是 out.size + 1（OCR #937）：行首编号
+            // 解析失败（"1x. Foo"）时 out.size + 1 可能与前面显式编号撞车，两个阶段
+            // 共用同一 index。编号本身不参与下游渲染，取下一个可用值即可。
             val index =
                 if (dot > 0) {
-                    head.substring(0, dot).trim().toIntOrNull() ?: (out.size + 1)
+                    head.substring(0, dot).trim().toIntOrNull() ?: ((out.lastOrNull()?.index ?: 0) + 1)
                 } else {
-                    out.size + 1
+                    (out.lastOrNull()?.index ?: 0) + 1
                 }
             val name = if (dot > 0) head.substring(dot + 1).trim() else head
             var state = ""
@@ -373,7 +390,13 @@ object ZWorkflowKit {
 
                     runningMatch != null -> {
                         settled = runningMatch.groupValues[1].toIntOrNull() ?: 0
-                        running = runningMatch.groupValues[2].toIntOrNull() ?: 0
+                        // 内核 roster：终局阶段的计数列是 "N settled, M unfinished"——
+                        // unfinished 是进程死掉留下的残留（roster 的 terminal 分支），
+                        // 不是在跑。只有单词是 "running" 才计入 stepsRunning，
+                        // 否则 "3 settled, 2 unfinished" 会被当成 2 步在跑、进度虚高。
+                        if (runningMatch.groupValues[3] == "running") {
+                            running = runningMatch.groupValues[2].toIntOrNull() ?: 0
+                        }
                     }
 
                     settledMatch != null -> {
@@ -386,6 +409,12 @@ object ZWorkflowKit {
                         duration = cell
                     }
                 }
+            }
+            // 没有状态词、也没有任何已识别数值列的行（标题行、分隔行、格式异常行）
+            // 不产出阶段（OCR #937）：它会被 currentPhase 的兜底当成「当前阶段」
+            // 渲染出来，用户看到的是一个并不存在的步骤。
+            if (state.isEmpty() && rounds == 0 && settled == 0 && running == 0 && duration.isEmpty()) {
+                continue
             }
             out += ZWorkflowPhase(index, name, state, rounds, settled, running, duration)
         }
@@ -408,8 +437,18 @@ object ZWorkflowKit {
             if (raw.isBlank()) continue
             val trimmed = raw.trim()
             if (trimmed.startsWith("task:")) {
+                // 比基础缩进更深的 task 行是上一条演员的附注，不是任务（OCR #936）：
+                // 先按缩进判定，否则附注会被改写成 actor.task。
+                if (indentOf(raw) > baseIndent) {
+                    AppLog.w(TAG, "忽略附注样式的 task 行：$trimmed")
+                    continue
+                }
                 val task = trimmed.removePrefix("task:").trim()
                 if (out.isEmpty()) {
+                    // 连续多行前置 task 只保留最后一条，覆盖前先留痕（OCR #936）。
+                    if (pendingTask != null) {
+                        AppLog.w(TAG, "前置 task 被后一条覆盖：$pendingTask")
+                    }
                     pendingTask = task
                 } else {
                     val last = out.removeAt(out.size - 1)
@@ -479,12 +518,20 @@ object ZWorkflowKit {
                 )
             pendingTask = null
         }
+        // 最后一个演员之后再没有演员行时，前置 task 没有归属：显式丢弃并记录，
+        // 而不是静默丢失（OCR #936）。
+        if (pendingTask != null) {
+            AppLog.w(TAG, "末尾的 task 没有对应演员，已丢弃：$pendingTask")
+        }
         return out
     }
 
     /** 当前步骤：优先 current，否则最近一个非 ahead 的阶段。 */
     fun currentPhase(phases: List<ZWorkflowPhase>): ZWorkflowPhase? =
-        phases.firstOrNull { it.isCurrent } ?: phases.lastOrNull { it.state != "ahead" }
+        phases.firstOrNull { it.isCurrent }
+            // 状态必须非空（OCR #938）：parsePhases 已不再产出无状态阶段，这里再收一道，
+            // 避免别处构造的畸形阶段被当成「当前步骤」展示。
+            ?: phases.lastOrNull { it.state.isNotEmpty() && it.state != "ahead" }
 
     /** 某个阶段（步骤）上的子智能体。 */
     fun actorsOfPhase(
@@ -557,8 +604,10 @@ object ZWorkflowKit {
         actorAddress: String,
         actorSessionId: String?,
     ): ZWorkflowLive? {
-        val phase = payload.optString("phaseName").takeIf { it.isNotEmpty() }
-        val actorName = payload.optString("actorName").takeIf { it.isNotEmpty() }
+        // phaseName/actorName 的显式 null 同样走 stringOrNull（OCR r1 high）：
+        // optString 的字面量 "null" 会渲染成「进入 null」并写进 UI 状态。
+        val phase = stringOrNull(payload, "phaseName").takeIf { it.isNotEmpty() }
+        val actorName = stringOrNull(payload, "actorName").takeIf { it.isNotEmpty() }
         val settled = eventType == "run-settled"
         val line =
             when (eventType) {

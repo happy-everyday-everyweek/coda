@@ -23,24 +23,61 @@ object GitWorkspace {
     /** 缓存时长：抽屉重绘较频繁，避免每次都读盘。 */
     private const val TTL_MS = 3000L
 
-    private val cache = HashMap<String, Pair<Long, Info?>>()
+    /** 条目上限：长期运行时工作区会不断增多，LRU 淘汰避免无界增长。 */
+    private const val CACHE_MAX = 64
+
+    /**
+     * 缓存：key 用规范化后的绝对路径（见 [cacheKey]）。
+     * accessOrder=true 配合 removeEldestEntry 构成简单的 LRU。
+     */
+    private val cache =
+        object : LinkedHashMap<String, Pair<Long, Info?>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Info?>>): Boolean = size > CACHE_MAX
+        }
+
+    /** invalidate() 每次递增；inspect 用它判断读盘期间缓存是否被清空。 */
+    private var generation = 0L
+
+    /**
+     * 缓存 key：绝对路径 + 词法规范化，让 `/a/b`、`/a/b/`、`/a/./b` 命中同一项。
+     * 不用 canonicalPath：cached() 在主线程热路径上，realpath 会为每个可见会话做系统调用，
+     * 与 #678「主线程不为每个可见会话做磁盘工作」的初衷相悖；符号链接别名最多各占一项，
+     * 已由 [CACHE_MAX] 兜底。
+     */
+    private fun cacheKey(path: String): String =
+        runCatching {
+            File(path)
+                .absoluteFile
+                .toPath()
+                .normalize()
+                .toString()
+        }.getOrElse { path }
 
     /** 探测工作区 Git 信息；路径为空或不在 Git 仓库里时返回 null。 */
     fun inspect(path: String?): Info? {
         if (path.isNullOrEmpty()) return null
+        val key = cacheKey(path)
         val now = System.currentTimeMillis()
         // HashMap 不是线程安全的：抽屉与工作区页会并发查同一份缓存，读也要进锁。
         synchronized(cache) {
-            cache[path]?.let { (at, info) -> if (now - at < TTL_MS) return info }
+            cache[key]?.let { (at, info) -> if (now - at < TTL_MS) return info }
         }
-        val info = read(File(path))
-        synchronized(cache) { cache[path] = now to info }
+        val readGeneration = synchronized(cache) { generation }
+        val info = read(File(key))
+        synchronized(cache) {
+            // 读盘期间若发生 invalidate()，这版快照可能已过时，不要再写回缓存。
+            // 时间戳在读盘之后再取，避免慢读把条目一进来就记成过期。
+            if (generation == readGeneration) cache[key] = System.currentTimeMillis() to info
+        }
         return info
     }
 
     /** 丢弃缓存（提交、切分支后刷新用）。 */
     fun invalidate() {
-        synchronized(cache) { cache.clear() }
+        synchronized(cache) {
+            cache.clear()
+            generation++
+        }
     }
 
     /**
@@ -52,14 +89,19 @@ object GitWorkspace {
      */
     fun cached(path: String?): Info? {
         if (path.isNullOrEmpty()) return null
-        synchronized(cache) { return cache[path]?.second }
+        val key = cacheKey(path)
+        synchronized(cache) { return cache[key]?.second }
     }
 
-    /** 缓存条目是否已过 TTL（OCR #822）：过期时调用方应触发后台 inspect。 */
+    /**
+     * 缓存条目是否已过 TTL（OCR #822）：过期时调用方应触发后台 inspect。
+     * 未缓存也返回 true：否则没进过缓存的路径永远不会被后台刷新。
+     */
     fun cachedStale(path: String?): Boolean {
         if (path.isNullOrEmpty()) return false
+        val key = cacheKey(path)
         synchronized(cache) {
-            val (at, _) = cache[path] ?: return false
+            val (at, _) = cache[key] ?: return true
             return System.currentTimeMillis() - at >= TTL_MS
         }
     }
@@ -121,9 +163,22 @@ object GitWorkspace {
     private fun readBranch(gitDir: File): String? {
         val head = runCatching { File(gitDir, "HEAD").readText().trim() }.getOrNull() ?: return null
         return when {
-            head.startsWith("ref:") -> head.removePrefix("ref:").trim().substringAfterLast('/')
-            head.isEmpty() -> null
-            else -> head.take(7)
+            // 只剥 refs/heads/ 前缀，保留 feature/login 这类多段分支名；
+            // 用 substringAfterLast('/') 会把它截成 login。
+            head.startsWith("ref:") -> {
+                head
+                    .removePrefix("ref:")
+                    .trim()
+                    .let { if (it.startsWith("refs/heads/")) it.removePrefix("refs/heads/") else it }
+            }
+
+            head.isEmpty() -> {
+                null
+            }
+
+            else -> {
+                head.take(7)
+            }
         }
     }
 
@@ -163,7 +218,11 @@ object GitWorkspace {
             if (line.startsWith("[")) {
                 remoteName =
                     if (line.startsWith("[remote ")) {
-                        line.removePrefix("[remote ").substringBefore(']').trim().trim('"')
+                        line
+                            .removePrefix("[remote ")
+                            .substringBefore(']')
+                            .trim()
+                            .trim('"')
                     } else {
                         null
                     }
@@ -172,13 +231,14 @@ object GitWorkspace {
             // OCR #819：startsWith("url") 会把 urlfoo = … 这类无关键也当成远端。
             // git config 键大小写不敏感，按 '=' 切开精确比较；值剥掉行内注释与包裹引号。
             if (remoteName != null && line.substringBefore('=').trim().equals("url", ignoreCase = true)) {
+                // 先按引号形式取值：引号内的 # / ; 是 URL 的一部分，不能当成注释截断。
+                val raw = line.substringAfter('=', "").trim()
                 val url =
-                    line
-                        .substringAfter('=', "")
-                        .substringBefore('#')
-                        .substringBefore(';')
-                        .trim()
-                        .removeSurrounding("\"")
+                    if (raw.startsWith("\"")) {
+                        raw.substringAfter('"').substringBefore('"')
+                    } else {
+                        raw.substringBefore('#').substringBefore(';').trim()
+                    }
                 if (url.isEmpty()) continue
                 if (remoteName == "origin" && originUrl == null) originUrl = url
                 if (firstUrl == null) firstUrl = url

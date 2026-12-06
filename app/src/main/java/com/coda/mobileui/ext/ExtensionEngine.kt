@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.system.Os
+import android.system.OsConstants
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -199,7 +200,8 @@ class ExtensionEngine private constructor(
                 } catch (e: Throwable) {
                     // 单个包失败只记录在该条目上，不能中断其余包的扫描。
                     entry.error = e.message ?: e.toString()
-                    entry.provider?.release()
+                    // release 自己也可能抛：这里再兜一层，否则异常会逃出 collect()。
+                    runCatching { entry.provider?.release() }
                     entry.provider = null
                     AppLog.e("ExtensionEngine", "装载扩展失败：${manifest.id}", e)
                 }
@@ -210,7 +212,9 @@ class ExtensionEngine private constructor(
 
     private fun loadEntry(entry: Entry) {
         // 旧 provider 必须先释放：重复启用时直接置 null 会泄漏它持有的句柄与线程。
-        entry.provider?.release()
+        // release 本身也可能抛：兜住异常并始终清空字段，否则异常会逃出 scan()/loadDeferred()，
+        // 中断整轮扫描，旧 provider 还会继续被引用。
+        runCatching { entry.provider?.release() }
         entry.provider = null
         entry.error = null
         val category = categories[entry.manifest.category]
@@ -235,24 +239,31 @@ class ExtensionEngine private constructor(
             entry.error = "不符合分类契约"
             return
         }
-        if (!releaseBinaries(entry)) {
-            provider.release()
-            entry.error = "二进制释放失败"
-            return
-        }
-        // prepare 现在带回具体原因，直接展示给用户，不再笼统报「装载失败」（#476）。
-        val prepared =
-            try {
-                provider.prepare()
-            } catch (e: Exception) {
-                PrepareResult.Failed("${e.javaClass.simpleName}: ${e.message}")
+        // 从这里起局部 provider 还没挂到 entry 上：调用方的 catch 只清 entry.provider，
+        // 兜不住它，所以失败或异常都必须就地释放。
+        var attached = false
+        try {
+            if (!releaseBinaries(entry)) {
+                entry.error = "二进制释放失败"
+                return
             }
-        if (!prepared.isOk) {
-            provider.release()
-            entry.error = prepared.reasonOrNull ?: "拓展装载失败"
-            return
+            // prepare 现在带回具体原因，直接展示给用户，不再笼统报「装载失败」（#476）。
+            // 捕获 Throwable：只捕 Exception 时其它 Throwable 会带着局部 provider 逃逸。
+            val prepared =
+                try {
+                    provider.prepare()
+                } catch (e: Throwable) {
+                    PrepareResult.Failed("${e.javaClass.simpleName}: ${e.message}")
+                }
+            if (!prepared.isOk) {
+                entry.error = prepared.reasonOrNull ?: "拓展装载失败"
+                return
+            }
+            entry.provider = provider
+            attached = true
+        } finally {
+            if (!attached) runCatching { provider.release() }
         }
-        entry.provider = provider
     }
 
     private fun unloadEntry(entry: Entry) {
@@ -356,12 +367,14 @@ class ExtensionEngine private constructor(
     }
 
     private fun releaseBuiltinPackages() {
+        // list 失败（异常或 null）时不能据此判断「asset 里已经没有这个内置包」，
+        // 否则下面反向清理会误删仍在用的目录；失败就整轮跳过。
         val ids =
             try {
-                ctx.assets.list(BUILTIN_ASSET_DIR)?.toList() ?: emptyList()
+                ctx.assets.list(BUILTIN_ASSET_DIR)?.toList()
             } catch (_: Throwable) {
-                emptyList()
-            }
+                null
+            } ?: return
         for (id in ids) {
             val assetPath = "$BUILTIN_ASSET_DIR/$id"
             val manifestText =
@@ -384,6 +397,16 @@ class ExtensionEngine private constructor(
             } else {
                 AppLog.w("ExtensionEngine", "释放内置扩展不完整：$id")
                 deleteRecursive(dest)
+            }
+        }
+        // 应用升级移除或重命名内置扩展后，builtinRoot 里的旧目录不会再被上面刷新，
+        // 却仍会被 collect(builtinRoot, true) 扫描装载，等于已下线的代码继续运行。
+        // 按当前 asset id 反向清理陈旧目录；list 成功才走到这里，失败已在上面整轮跳过。
+        val idSet = ids.toSet()
+        val stale = builtinRoot.listFiles()?.filter { it.isDirectory && it.name !in idSet } ?: emptyList()
+        for (dir in stale) {
+            if (!deleteRecursive(dir)) {
+                AppLog.w("ExtensionEngine", "清理陈旧内置扩展目录失败：${dir.name}")
             }
         }
     }
@@ -507,15 +530,25 @@ class ExtensionEngine private constructor(
         val staging = File(packageRoot, ".${manifest.id}.partial-${System.nanoTime()}")
         try {
             deleteRecursive(staging)
-            copyDir(sourceDir, staging)
-            if (dest.exists() && !deleteRecursive(dest)) {
+            // 顶层目录先解析成真实路径：copyDir 会拒绝源树内部的符号链接，
+            // 不能把用户选中的软链目录本身也当成链接拒掉。
+            copyDir(sourceDir.canonicalFile, staging)
+            // 替换不是原子的：先删 dest 再 rename，删到一半或 rename 失败都会让用户
+            // 丢掉已安装扩展。改成先改名备份，失败时用备份回滚。
+            val backup = File(packageRoot, ".${manifest.id}.backup-${System.nanoTime()}")
+            val hadDest = dest.exists()
+            if (hadDest && !dest.renameTo(backup)) {
                 deleteRecursive(staging)
                 return null
             }
             if (!staging.renameTo(dest)) {
+                if (hadDest && !backup.renameTo(dest)) {
+                    AppLog.e("ExtensionEngine", "回滚旧扩展目录失败：${manifest.id}")
+                }
                 deleteRecursive(staging)
                 return null
             }
+            if (hadDest) deleteRecursive(backup)
         } catch (e: Throwable) {
             AppLog.e("ExtensionEngine", "安装扩展失败：${manifest.id}", e)
             deleteRecursive(staging)
@@ -606,6 +639,11 @@ class ExtensionEngine private constructor(
     ) {
         // 每一步失败都必须抛（OCR #819）：静默跳过会让「拷贝成功」的假象
         // 删掉旧版本再把半截 staging 换上线。
+        // 源树内部的符号链接一律拒绝：跟随可能递归进自身（栈/磁盘耗尽），
+        // 也可能把源目录之外的文件复制进扩展包。扩展包不需要链接；直接抛错，
+        // 不静默跳过，否则又留下「拷贝成功」的假象，与上面的约定一致。
+        // 顶层 source 由 install 先 canonical 化，因此这里只命中源树内部条目。
+        if (isSymlink(source)) throw java.io.IOException("扩展包含符号链接，拒绝拷贝：$source")
         if (source.isDirectory) {
             if (!dest.isDirectory && !dest.mkdirs()) throw java.io.IOException("建目录失败：$dest")
             val children = source.listFiles() ?: throw java.io.IOException("列目录失败：$source")
@@ -617,6 +655,15 @@ class ExtensionEngine private constructor(
             FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
         }
     }
+
+    /** 不跟随链接判断文件自身是否符号链接；lstat 不可用时退回 NIO。 */
+    private fun isSymlink(file: File): Boolean =
+        runCatching {
+            OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
+        }.recoverCatching {
+            java.nio.file.Files
+                .isSymbolicLink(file.toPath())
+        }.getOrDefault(false)
 
     private fun deleteRecursive(file: File): Boolean {
         var ok = true

@@ -80,6 +80,9 @@ class GitPage(
     private var picked: Git.Commit? = null
     private var busy = false
 
+    /** 整次读失败（环境未就绪或读抛错）：卡片据此显示失败与「重试」，而不是一直「正在读取」。 */
+    private var loadFailed = false
+
     /** 一次只跑一个 Git 写操作：拉取/提交/切分支同时跑会撞 index.lock。 */
     private data class WriteOp(
         val label: String,
@@ -295,10 +298,19 @@ class GitPage(
         }
         if (busy) return
         busy = true
+        // 发起读时记下代际：回调回来时页面已切走/关闭就丢弃这次结果（#534）。
+        val token = generation
+        loadFailed = false
         host.ensureEnv { ready ->
             if (!ready) {
                 busy = false
-                rebuildControl()
+                // 读期间入队的写不能就此搁死（OCR #825 配套）。
+                if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                // 环境没就绪也是读失败：卡片要能看出失败并重试，而不是一直「正在读取」。
+                if (token == generation) {
+                    loadFailed = true
+                    rebuildControl()
+                }
                 return@ensureEnv
             }
             host.background(
@@ -325,10 +337,12 @@ class GitPage(
                         )
                     }
                 },
-                then = { result ->
+                then = then@{ result ->
                     busy = false
                     // 读期间入队的写现在可以启动（OCR #825 配套）。
                     if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    // 页面已切走/关闭：这次读的结果属于上一个页面，丢弃（#534）。
+                    if (token != generation) return@then
                     val firstLoad = snapshot == null
                     snapshot = result
                     // 选中项按哈希在新列表里重新认领，刷新不该把用户的选中丢掉。
@@ -353,9 +367,12 @@ class GitPage(
                     }
                     rebuildControl()
                 },
-                onError = {
+                onError = onError@{
                     busy = false
                     if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    if (token != generation) return@onError
+                    // 读彻底失败：区分于「正在读取」，卡片给出重试入口。
+                    loadFailed = true
                     rebuildControl()
                 },
             )
@@ -438,7 +455,9 @@ class GitPage(
                 actions = listOf("取消" to { cancelMerge() }),
             )
         }
-        if (mergeTarget != null) {
+        // 有冲突时 mergeTarget 仍保留（冲突卡要显示源→目标），必须让冲突分支优先，
+        // 否则会退回「确认合并」——再点一次只会重复冲突。
+        if (mergeTarget != null && conflictText.isEmpty()) {
             return Control(
                 title = "确认合并",
                 subtitle = "$mergeSource 合并到 $mergeTarget",
@@ -466,7 +485,12 @@ class GitPage(
         }
         return when {
             current == null -> {
-                Control("正在读取仓库", host.root.absolutePath, emptyList())
+                if (loadFailed) {
+                    // 读失败不能一直停在「正在读取」：明确告诉用户失败，并给出重试入口。
+                    Control("读取仓库失败", "没能读到仓库状态，可以重试", listOf("重试" to { refresh() }))
+                } else {
+                    Control("正在读取仓库", host.root.absolutePath, emptyList())
+                }
             }
 
             !current.repo -> {
@@ -758,19 +782,18 @@ class GitPage(
     private fun abortMerge() {
         // 合并前已经切到了目标分支，中止只撤销合并本身；分支留在目标上，
         // 这是 git 的正常结果，不额外切回去（切回去会额外改一次工作区）。
-        host.background(
-            work = { Git.mergeAbort(host.env, host.root) },
-            then = {
-                toast("已中止合并")
-                resetMerge()
-                rebuildControl()
-                refresh()
-            },
-            onError = {
-                toast("中止合并失败")
-                rebuildControl()
-            },
-        )
+        // 走写队列：git merge --abort 会改写 index，必须与其它写串行，避免撞 index.lock；
+        // 队列顺带用入队时的代际判断页面是否已切走（#534）。
+        enqueueWrite("中止合并", { Git.mergeAbort(host.env, host.root) }) { result ->
+            if (!result.ok) {
+                showResult("中止合并", result)
+                return@enqueueWrite
+            }
+            toast("已中止合并")
+            resetMerge()
+            rebuildControl()
+            refresh()
+        }
     }
 
     /** 冲突交给 Agent：在工作区里新开一个会话，把上下文写清楚再发过去。 */
@@ -1288,7 +1311,13 @@ class GitPage(
         val token = generation
         writeQueue.addLast(
             WriteOp(label, action) { result ->
-                if (token == generation) done(result)
+                if (token == generation) {
+                    done(result)
+                } else {
+                    // 页面已切走：UI 不再更新，但本页的瞬时状态必须复位，
+                    // 否则回来时仍停在「正在合并…」、没有可点的按钮，画布也一直变暗（#534）。
+                    resetMerge()
+                }
             },
         )
         // 读还在途时不启动写（OCR #825）：git status 自己也拿 index.lock，
@@ -1315,8 +1344,9 @@ class GitPage(
         val op = writeQueue.removeFirstOrNull()
         if (op == null) {
             writing = false
-            // 不动 busy（OCR #825）：它可能属于在途的读，写队列排空无权清掉，
-            // 否则另一个 refresh 会与读并发。
+            // 队列排空即代表没有在途写，busy 必须一起清掉：否则之后所有 refresh()
+            // 都会在 `if (busy) return` 处静默返回，写过一次之后页面就永久陈旧（#533）。
+            busy = false
             // 写期间被挂起的刷新在这里补跑：此时仓库已静止，读到的才是一致状态（#533）。
             if (refreshPending) {
                 refreshPending = false

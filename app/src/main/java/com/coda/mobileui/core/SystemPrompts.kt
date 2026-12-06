@@ -52,14 +52,22 @@ object SystemPrompts {
      * 内核预置但用户没动过的文件被报成已修改；用户改成纯空白反被报成默认；
      * 读取失败被 getOrDefault("") 吞成空串，同样显示默认。
      *
-     * 现在以「首次见到时的内容摘要」为基线：内核释放模板后第一次被读到时记下基线，
-     * 之后内容摘要变了才算已修改。基线存在 SharedPreferences 里，跨进程重启保留。
+     * 现在以内核写出的 `.template-baselines.json` 摘要清单为基线（见 [PromptBaseline]）：
+     * 内容摘要命中清单里的历次默认版本才算默认，之外的变化都算已修改。
      * 读取失败单独成一态，不再与「默认」混同。
+     *
+     * **阻塞 I/O，不得在主线程调用**：与 [statuses] 一样要读文件并算摘要，
+     * 但只读这一份，不再像旧实现那样整表重算（#173）。
+     * 清单缺失等未知态复用 [PromptBaseline.label] 的「待内核初始化」，
+     * 不在这里另拼一份，避免两处文案漂移。
      */
     fun summary(
         ctx: Context,
         item: Item,
-    ): String = statuses(ctx)[item.file] ?: "待内核初始化"
+    ): String {
+        val templateDir = dir(ctx)
+        return PromptBaseline.label(statusOf(templateDir, baselineManifest(templateDir), item.file))
+    }
 
     /**
      * 一次算出全部模板的状态（#743）。
@@ -71,9 +79,22 @@ object SystemPrompts {
      */
     fun statuses(ctx: Context): Map<String, String> {
         val dir = dir(ctx)
+        val manifest = baselineManifest(dir)
+        val out = LinkedHashMap<String, String>()
+        all.forEach { item ->
+            out[item.file] = PromptBaseline.label(statusOf(dir, manifest, item.file))
+        }
+        return out
+    }
+
+    /**
+     * 读内核写出的基线清单（[PromptBaseline.MANIFEST]）。
+     *
+     * 「文件不存在」是预期的（内核还没跑过），「存在但读不出/解析坏」是故障，
+     * 两者都会落到「待内核初始化」，不留日志就完全无法区分。
+     */
+    private fun baselineManifest(dir: File): Map<String, Set<String>> {
         val manifestFile = File(dir, PromptBaseline.MANIFEST)
-        // 「文件不存在」是预期的（内核还没跑过），「存在但读不出/解析坏」是故障，
-        // 两者都会落到「待内核初始化」，不留日志就完全无法区分。
         val manifestText =
             if (!manifestFile.isFile) {
                 null
@@ -87,44 +108,45 @@ object SystemPrompts {
         if (manifestText != null && manifest.isEmpty()) {
             AppLog.w("SystemPrompts", "模板基线清单无法解析，状态暂按未知显示")
         }
-        val out = LinkedHashMap<String, String>()
-        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        all.forEach { item ->
-            val file = File(dir, item.file)
-            val exists = file.isFile
-            // 文件不存在（恢复默认后的正常态）时清掉陈旧基线（OCR #826）：
-            // 不清的话，内核升级后重新释放的模板内容与旧基线不符，
-            // 用户没动过也会被显示成「已修改」。清了键，下次观察从新模板重建。
-            if (!exists) {
-                val key = baselineKey(item)
-                if (prefs.contains(key)) prefs.edit().remove(key).apply()
-            }
-            val text =
-                if (!exists) {
-                    null
-                } else {
-                    runCatching { file.readText() }.getOrElse {
-                        AppLog.w("SystemPrompts", "读取模板失败 ${item.file}：${it.message ?: it.javaClass.simpleName}")
-                        null
-                    }
-                }
-            // 文件不存在与读失败都用 text == null 表达，靠 exists 区分。
-            val digest = text?.let { PromptBaseline.sha256(it) }
-            val status = PromptBaseline.statusOf(exists, text, digest, manifest[item.file])
-            out[item.file] = PromptBaseline.label(status)
-        }
-        return out
+        return manifest
     }
 
+    /** 单份模板的状态；[summary] 与 [statuses] 共用，避免两条判定路径漂移。 */
+    private fun statusOf(
+        dir: File,
+        manifest: Map<String, Set<String>>,
+        fileName: String,
+    ): PromptBaseline.Status {
+        val file = File(dir, fileName)
+        val exists = file.isFile
+        val text =
+            if (!exists) {
+                null
+            } else {
+                runCatching { file.readText() }.getOrElse {
+                    AppLog.w("SystemPrompts", "读取模板失败 $fileName：${it.message ?: it.javaClass.simpleName}")
+                    null
+                }
+            }
+        // 文件不存在与读失败都用 text == null 表达，靠 exists 区分。
+        val digest = text?.let { PromptBaseline.sha256(it) }
+        return PromptBaseline.statusOf(exists, text, digest, manifest[fileName])
+    }
+
+    private const val PREFS = "system_prompts_state"
+
+    /** 旧版 prefs 基线键名：只剩 [resetBaseline] 的历史键清理在用。 */
+    private fun baselineKey(item: Item): String = "baseline_" + item.file
+
     /**
-     * 用户点「恢复默认」后调用：清掉这一项的基线记录（#740）。
+     * 清理旧版 prefs 基线键。
      *
-     * 不能重读文件再算摘要：恢复默认走的是 `AgentPrompt.save(file, "")`，
-     * 那条路径会**删除**文件，readText 必然失败，旧实现在这里直接 return，
-     * 基线永远停在上次的自定义内容上。等内核重新释放默认模板后，
-     * 摘要与陈旧基线不符，设置页反而把默认状态显示成「已修改」。
+     * 基线判定已改由内核写出的 `.template-baselines.json` 清单给出（见 [PromptBaseline]），
+     * `baseline_*` 键不再参与 [statuses] 的状态判定，本函数对状态显示**没有实际影响**，
+     * 只是清掉升级前遗留的历史键，别留无主数据。
      *
-     * 清掉键之后，下次读到内核释放的模板会重新建立基线，语义正确。
+     * 保留它只因调用方（PromptEditorActivity 的「恢复默认」）还在引用；等调用方
+     * 不再依赖它时，应连 [PREFS]/[baselineKey] 一起删除（需改调用方，超出单文件范围）。
      */
     fun resetBaseline(
         ctx: Context,
@@ -134,9 +156,4 @@ object SystemPrompts {
             .remove(baselineKey(item))
             .apply()
     }
-
-    private const val PREFS = "system_prompts_state"
-
-    /** 基线键名只在这里拼一次：读写两处共用，改规则时不必两处同步。 */
-    private fun baselineKey(item: Item): String = "baseline_" + item.file
 }

@@ -26,7 +26,10 @@ internal object ChatSourceParsers {
         val mapping = conversation.optJSONObject("mapping") ?: JSONObject()
         val keys = mapping.keys().asSequence().toList()
         val byId = keys.associateWith { mapping.optJSONObject(it) }
-        val current = conversation.optString("current_node").takeIf { it.isNotEmpty() }
+        // current_node 可能指向导出里不存在的节点（截断/部分导出）：那样回溯会在
+        // 第一轮就 break，chain 为空、offChain 把每个消息节点都算成折叠分支。
+        // 只有确实存在于 mapping 里的 id 才能当主链尾。
+        val current = conversation.optString("current_node").takeIf { it.isNotEmpty() && byId[it] != null }
         val tailId =
             current ?: keys.maxByOrNull { id ->
                 byId[id]?.optJSONObject("message")?.optDouble("create_time", 0.0) ?: 0.0
@@ -60,7 +63,26 @@ internal object ChatSourceParsers {
             val parts = m.optJSONObject("content")?.optJSONArray("parts")
             val text =
                 (0 until (parts?.length() ?: 0))
-                    .mapNotNull { parts!!.optString(it).takeIf { s -> s.isNotBlank() } }
+                    .mapNotNull { i ->
+                        val part = parts?.opt(i)
+                        when {
+                            // 缺失位置或 JSON null 不是附件，不计降级。
+                            part == null || part == JSONObject.NULL -> {
+                                null
+                            }
+
+                            part is String -> {
+                                part.takeIf { it.isNotBlank() }
+                            }
+
+                            else -> {
+                                // 非文本 part（图片/asset 指针）转不成文本，显式计数；
+                                // 不能靠 optString 把它拉平成一段无意义的 JSON 塞进正文。
+                                d.attachmentSkipped++
+                                null
+                            }
+                        }
+                    }
                     .joinToString("\n\n")
             val ts = (m.optDouble("create_time", 0.0) * 1000).toLong().takeIf { it > 0 }
             when (role) {
@@ -89,8 +111,11 @@ internal object ChatSourceParsers {
     /**
      * Claude Code 转录：逐行事件（JSONL）。
      *
-     * 含 reasoning、工具调用与结果、base64 截图。截图降级为占位并计数——
+     * 含 reasoning、工具调用与结果、base64 截图。截图降级为占位——
      * 通道不接受附件，即使字节就在事件里也传不进去。
+     *
+     * 本函数只搬内容块，不累加降级计数：计数在 [Interchange.toMessages] 里做，
+     * 调用方必须把同一个 [d] 实例也传给 toMessages，否则降级数会报成 0。
      */
     fun claudeCode(
         events: List<JSONObject>,
@@ -157,8 +182,13 @@ internal object ChatSourceParsers {
                     steps.add(Interchange.Step(blocks))
                 } else {
                     flush()
-                    pendingUser = blocks.filterIsInstance<Interchange.Block.Text>().joinToString("\n\n") { it.text }
+                    val texts = blocks.filterIsInstance<Interchange.Block.Text>()
+                    val extras = blocks.filterNot { it is Interchange.Block.Text }
+                    pendingUser = texts.joinToString("\n\n") { it.text }
                     pendingTs = ts
+                    // 用户消息里的图片/工具结果等非文本块不能静默丢弃：
+                    // 挂到本轮 step 上，让 toMessages 照常产出占位并计数降级。
+                    if (extras.isNotEmpty()) steps.add(Interchange.Step(extras))
                 }
             } else {
                 steps.add(Interchange.Step(blocks))
@@ -176,7 +206,9 @@ internal object ChatSourceParsers {
     /**
      * Codex 转录：rollout-*.jsonl。
      *
-     * encrypted_content 是密文推理，拿不到明文，占位并计数；summary 照常导入。
+     * encrypted_content 是密文推理，拿不到明文，只保留占位；summary 照常导入。
+     * 降级计数与 [claudeCode] 一样在 [Interchange.toMessages] 里累加，
+     * 调用方须传入同一个 [d]。
      */
     fun codex(
         events: List<JSONObject>,
@@ -222,8 +254,13 @@ internal object ChatSourceParsers {
                     if (blocks.isEmpty()) return@forEach
                     if (role == "user") {
                         flush()
-                        pendingUser = blocks.filterIsInstance<Interchange.Block.Text>().joinToString("\n\n") { it.text }
+                        val texts = blocks.filterIsInstance<Interchange.Block.Text>()
+                        val extras = blocks.filterNot { it is Interchange.Block.Text }
+                        pendingUser = texts.joinToString("\n\n") { it.text }
                         pendingTs = ts
+                        // 同 Claude Code：用户消息里的密文推理等非文本块也要进 step，
+                        // 否则 reasoningEncrypted 等降级计数会少报。
+                        if (extras.isNotEmpty()) steps.add(Interchange.Step(extras))
                     } else {
                         steps.add(Interchange.Step(blocks))
                     }

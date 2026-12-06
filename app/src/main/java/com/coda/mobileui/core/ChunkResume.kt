@@ -35,26 +35,25 @@ internal object ChunkResume {
         if (saved.url != url || saved.total != total || saved.ranges != chunks) return false
         // 文件必须在，且长度正好等于总长：短了说明字节丢了，长了说明这不是本次的文件。
         if (!partExists || partBytes != total) return false
+        // 每块 done 必须落在 [0, length]（OCR #913）：解码时已按这个口径校验，
+        // 但采纳是「信不信这份断点」的最后一道闸，不能依赖上游。超量值只有一个现实
+        // 来源——损坏/被篡改的 sidecar；按「已完成」采信会让对应块被整块跳过，
+        // 零洞文件照样通过长度校验上线。发现即丢弃断点重下。
+        if (saved.done.size != chunks.size) return false
+        if (saved.done.withIndex().any { (i, d) -> d < 0L || d > chunks[i].length }) return false
         // 必须有**同一类型**的标识可比，且它一致。
         //
         // 只判「两边各自都有标识」是不够的：记录里是 ETag 而本次只拿到 Last-Modified
         // （或反过来）时，两个相等分支都不会触发，于是无从比对却照样采纳。
         // 镜像/CDN 各边缘节点返回的头部并不一致，这种错位是现实场景，
         // 而 sha256 是可选的——错位的字节会被静默拼成成品。
-        val etagMatch =
-            !saved.etag.isNullOrBlank() && !etag.isNullOrBlank() && saved.etag == etag
-        val mtimeMatch =
-            !saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank() &&
-                saved.lastModified == lastModified
-        if (!etagMatch && !mtimeMatch) return false
-        // 有可比项但其中某一项明确不一致：远端变过，同样不能续。
-        if (!saved.etag.isNullOrBlank() && !etag.isNullOrBlank() && saved.etag != etag) return false
-        if (!saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank() &&
-            saved.lastModified != lastModified
-        ) {
-            return false
-        }
-        return true
+        val etagComparable = !saved.etag.isNullOrBlank() && !etag.isNullOrBlank()
+        val mtimeComparable = !saved.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank()
+        if (!etagComparable && !mtimeComparable) return false
+        // 强校验优先：ETag 可比时以它为准（RFC 7232 里它是强校验器），
+        // Last-Modified 允许因镜像/边缘节点而异；ETag 无从比对时才退回 Last-Modified。
+        if (etagComparable) return saved.etag == etag
+        return saved.lastModified == lastModified
     }
 
     /**

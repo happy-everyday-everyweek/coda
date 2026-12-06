@@ -7,6 +7,7 @@ Android 轮子。这里用 kernel/maibot-lite/rpds 的实现充当该分发，�
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import sys
@@ -45,7 +46,14 @@ try:
 
     # 输出锚定仓库根：从其他 CWD 调用时不能把轮子写进陌生目录。
     target = root / "app" / "wheels" / f"rpds_py-{VERSION}-py3-none-any.whl"
-    wheel_helpers.write_record_and_zip(out, dist_info, target)
+    # 先写同目录的唯一临时文件，成功后 os.replace 原子落位：并发构建不会
+    # 互相截断 target，失败的构建也不会在 app/wheels 留下半截 .whl。
+    tmp_target = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        wheel_helpers.write_record_and_zip(out, dist_info, tmp_target)
+        os.replace(tmp_target, target)
+    finally:
+        tmp_target.unlink(missing_ok=True)
     print(target)
 finally:
     shutil.rmtree(out, ignore_errors=True)

@@ -56,6 +56,8 @@ internal object ChunkedFetch {
      *
      * [open] 由调用方提供「给定 Range 起点与终点，返回一条已连接的 HttpURLConnection」，
      * 这样引擎不必知道 UA、代理、超时这些请求参数怎么组装。
+     *
+     * [progress] 会从多个工作线程并发回调，实现必须线程安全。
      */
     fun run(
         part: File,
@@ -67,6 +69,12 @@ internal object ChunkedFetch {
         open: (from: Long, to: Long) -> HttpURLConnection,
     ): Outcome {
         if (chunks.isEmpty()) return Outcome(DownloadOutcome.Kind.IO, detail = "没有可下载的分块")
+        // done 与 chunks 是两个独立入参，长度不符说明调用方拼错了进度数组：
+        // 短了后面 done.get(i) 会越界，长了 reportAggregated 按 done 长度遍历会越界，
+        // 两种都在工作线程里炸成看不懂的 IndexOutOfBounds。入口直接拒绝。
+        if (done.length() != chunks.size) {
+            return Outcome(DownloadOutcome.Kind.IO, detail = "进度数组长度 ${done.length()} 与分块数 ${chunks.size} 不一致")
+        }
         // 预分配之前先核对 part 的真实长度（#815）：不符就把各块进度清零。
         prepare(part, total, done)
         // OCR #819：setLength 抛异常（满盘/配额/不支持预分配）时 RAF 必须也被关掉，
@@ -122,9 +130,16 @@ internal object ChunkedFetch {
                     }
                 }
             val futures = tasks.map { pool.submit(it) }
-            futures.forEach { f ->
+            var interruptedWait = false
+            for (f in futures) {
                 try {
                     f.get()
+                } catch (e: InterruptedException) {
+                    // 等待被中断（执行器/宿主退出）：恢复中断位，且中断不是下载失败，
+                    // 不能记成 IO 去触发换源重下；在跑的块交给 finally 收口。
+                    Thread.currentThread().interrupt()
+                    interruptedWait = true
+                    break
                 } catch (e: Exception) {
                     // 任务内部已经把原因记进 failure；这里只兜住执行器层面的异常。
                     failure.compareAndSet(null, Outcome(DownloadOutcome.Kind.IO, detail = "${e.javaClass.simpleName}"))
@@ -136,6 +151,9 @@ internal object ChunkedFetch {
             if (cancelled.get() || cancel?.isCancelled == true) {
                 return Outcome(DownloadOutcome.Kind.CANCELLED, bytes = gotSoFar, detail = "已取消")
             }
+            if (interruptedWait) {
+                return Outcome(DownloadOutcome.Kind.CANCELLED, bytes = gotSoFar, detail = "等待分块时被中断")
+            }
             failure.get()?.let { return it }
             val got = ChunkPlan.totalDone(chunks, (0 until chunks.size).map { done.get(it) })
             if (!ChunkPlan.allDone(chunks, (0 until chunks.size).map { done.get(it) })) {
@@ -144,7 +162,24 @@ internal object ChunkedFetch {
             return Outcome(DownloadOutcome.Kind.OK, bytes = got)
         } finally {
             pool.shutdownNow()
-            runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
+            // 工作线程可能阻塞在不可中断的 socket 读上（shutdownNow 只置中断位），
+            // 提前 close RAF 会与它的 seek/write 并发：写入抛 IOException，文件留成半截。
+            // 必须等它们真正退出再关盘，但要设硬上限，避免一个卡死的读把 run() 永久挂住。
+            var interrupted = false
+            var waited = 0L
+            while (waited < MAX_DRAIN_MS) {
+                val terminated =
+                    try {
+                        pool.awaitTermination(DRAIN_SLICE_MS, TimeUnit.MILLISECONDS)
+                    } catch (e: InterruptedException) {
+                        // 被中断不代表工作线程已退出：记下标志继续等，关盘前必须等干净。
+                        interrupted = true
+                        false
+                    }
+                if (terminated) break
+                waited += DRAIN_SLICE_MS
+            }
+            if (interrupted) Thread.currentThread().interrupt()
             runCatching { raf?.close() }
         }
     }
@@ -240,7 +275,9 @@ internal object ChunkedFetch {
                         speeds.set(c.index, if (window > 0) (written - lastReportBytes) * 1000L / window else 0L)
                         lastReportAt = at
                         lastReportBytes = written
-                        reportAggregated(chunksSize = done.length(), done = done, speeds = speeds, total = total, p = progress)
+                        // 聚合长度必须与 speeds 一致：done 是外部传入的，长度不受这里控制，
+                        // 用 done.length() 遍历 speeds 会越界，把整单报成假 IO 失败。
+                        reportAggregated(chunksSize = speeds.length(), done = done, speeds = speeds, total = total, p = progress)
                     }
                 }
                 if (left > 0) {
@@ -248,7 +285,7 @@ internal object ChunkedFetch {
                 }
             }
             speeds.set(c.index, 0L)
-            reportAggregated(done.length(), done, speeds, total, progress)
+            reportAggregated(speeds.length(), done, speeds, total, progress)
         } finally {
             runCatching { conn?.disconnect() }
         }
@@ -269,7 +306,9 @@ internal object ChunkedFetch {
             sum += done.get(i).coerceAtLeast(0)
             speed += speeds.get(i).coerceAtLeast(0)
         }
-        p.onBytes(sum.coerceAtMost(total), total, speed)
+        // 进度回调由多个工作线程并发调用，且这里仍在 try 里：回调自身抛异常
+        // （UI/统计代码的 bug）不能把整单下载判成 IO 失败去换镜像重下。
+        runCatching { p.onBytes(sum.coerceAtMost(total), total, speed) }
     }
 
     /**
@@ -296,4 +335,8 @@ internal object ChunkedFetch {
     private const val BUF_BYTES = 256 * 1024
     private const val MAX_EMPTY_READS = 64
     private const val REPORT_INTERVAL_MS = 250L
+
+    /** 关闭 RAF 前等工作线程退出的单次等待片与硬上限。 */
+    private const val DRAIN_SLICE_MS = 2_000L
+    private const val MAX_DRAIN_MS = 10_000L
 }

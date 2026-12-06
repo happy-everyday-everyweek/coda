@@ -87,6 +87,17 @@ class LinuxEnv(
         private const val LOCK_TIMEOUT_MS = 180_000L
         private const val PROBE_TIMEOUT_SECONDS = 20L
 
+        /** DNS 解析结果的复用窗口：避免每条容器命令都做一次 ConnectivityManager 的 IPC 往返。 */
+        private const val DNS_CACHE_MS = 30_000L
+
+        /**
+         * 缺了就等于环境残废的符号链接（当前归档里只有 `/bin/sh`）。
+         *
+         * 解包时这类链接创建失败不能只记一笔日志：探针只跑 `/bin/true`，缺 sh 的
+         * rootfs 照样能通过自检，装上去就是一个起不来的终端。
+         */
+        private val CRITICAL_LINKS = setOf("bin/sh")
+
         /**
          * 最小绑定集：只保留设备节点与进程文件系统。
          *
@@ -185,6 +196,16 @@ class LinuxEnv(
     private val link2symlinkMark: File = File(home, LINK2SYMLINK_MARK)
     private val minimalBindsMark: File = File(home, MINIMAL_BINDS_MARK)
 
+    /**
+     * 最近一次解析到的 DNS 与时间。
+     *
+     * builder() 每条命令都会走 ensureResolvConf()，网络不变时没必要每次都做一遍
+     * ConnectivityManager.allNetworks + getLinkProperties 的 IPC 往返；这里按
+     * [DNS_CACHE_MS] 复用上一次结果，网络切换后最多延迟一个缓存周期跟上。
+     */
+    @Volatile
+    private var dnsCache: Pair<Long, List<String>>? = null
+
     val prootPath: String get() = File(binDir, "proot").absolutePath
 
     private val loaderPath: String get() = File(binDir, "loader").absolutePath
@@ -214,27 +235,50 @@ class LinuxEnv(
         AppLog.i("LinuxEnv", "开始装配环境：wanted=$wanted，已有根文件系统=${rootfs.isDirectory}")
 
         home.mkdirs()
-        if (!lockDir.mkdirs()) {
+        // mkdirs 返回 false 有两种含义：锁目录已被别的装配持有，或者连 home 都建不出来
+        // （存储满、被卸载）。后者再等 LOCK_TIMEOUT_MS 也不会好转，直接失败，别空转。
+        var locked = lockDir.mkdirs()
+        if (!locked && !lockDir.isDirectory) {
+            AppLog.e("LinuxEnv", "无法创建装配锁目录：${lockDir.absolutePath}")
+            onProgress("Linux 环境装配失败：应用存储不可写")
+            return false
+        }
+        if (!locked && reclaimStaleLock()) {
+            locked = lockDir.mkdirs()
+        }
+        if (!locked) {
             onProgress("Linux 环境正在装配，等待完成…")
             val deadline = System.currentTimeMillis() + LOCK_TIMEOUT_MS
             while (lockDir.exists() && System.currentTimeMillis() < deadline) {
+                // 等待期间持有者也可能崩溃退出：锁一旦超过有效期就收回接着装配，
+                // 而不是等满 LOCK_TIMEOUT_MS 后返回 false、让环境永久卡住。
+                if (reclaimStaleLock()) {
+                    locked = lockDir.mkdirs()
+                    break
+                }
                 try {
                     Thread.sleep(300)
                 } catch (_: InterruptedException) {
                     break
                 }
             }
-            // 等到的环境必须正是本次要的版本：并发装配时对方可能装的是旧资产，
-            // 只看 isReady 会启动到过期 rootfs，随后所有依赖新版本的操作都会莫名失败。
-            return isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
+            if (!locked) {
+                // 等到的环境必须正是本次要的版本：并发装配时对方可能装的是旧资产，
+                // 只看 isReady 会启动到过期 rootfs，随后所有依赖新版本的操作都会莫名失败。
+                return isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
+            }
         }
 
         return try {
             tmpDir.mkdirs()
             onProgress("释放 Linux 引导程序…")
             releaseBootstrap()
+            // 解包与四档探测是装配里耗时最长的两段：每段开始前刷新锁的时间戳，
+            // 免得等待方把还在正常跑的装配误判成失效锁收回。
+            touchLock()
             onProgress("装配 Linux 环境（首次约需数十秒）…")
             extractRootfs()
+            touchLock()
             // 分级探测：从功能最全到最保守依次试，第一档能起来就按它启动。
             // 组合是 --link2symlink 有无乘绑定集完整与否，共四档。任一档通过即可，
             // 这样宿主上某个可选绑定路径不可用也不会让整个终端消失。
@@ -244,7 +288,12 @@ class LinuxEnv(
                     LaunchPlan(link2symlink = true, minimalBinds = true),
                     LaunchPlan(link2symlink = false, minimalBinds = false),
                     LaunchPlan(link2symlink = false, minimalBinds = true),
-                ).firstOrNull { probe(it) }
+                ).firstOrNull {
+                    val ok = probe(it)
+                    // 每次探测最长 20 秒；逐档刷新锁时间戳，避免慢设备上被等待方误判为失效锁。
+                    touchLock()
+                    ok
+                }
             if (plan == null) {
                 AppLog.e("LinuxEnv", "四档启动探测全部失败，环境不可用")
                 onProgress("Linux 环境自检未通过，将退回内置终端")
@@ -268,6 +317,27 @@ class LinuxEnv(
         }
     }
 
+    /** 刷新装配锁的时间戳：持有者还在跑就别让等待方按失效锁收回。 */
+    private fun touchLock() {
+        runCatching { lockDir.setLastModified(System.currentTimeMillis()) }
+    }
+
+    /**
+     * 收回失效的装配锁。
+     *
+     * 进程被杀时 finally 里的 delete 不会执行，锁会永久留在盘上：之后每次
+     * ensureReady 都白等满 LOCK_TIMEOUT_MS 再返回 false，环境等于永久不可用。
+     * 锁目录的 mtime 由持有者在各装配阶段刷新（见 touchLock），超过
+     * [LOCK_TIMEOUT_MS] 没更新即视为失效。
+     */
+    private fun reclaimStaleLock(): Boolean {
+        val age = System.currentTimeMillis() - lockDir.lastModified()
+        if (age <= LOCK_TIMEOUT_MS) return false
+        if (!lockDir.delete()) return false
+        AppLog.w("LinuxEnv", "收回失效的装配锁（${age}ms 未更新）：${lockDir.absolutePath}")
+        return true
+    }
+
     /**
      * 把 GitHub 令牌同步进容器，并写容器内的 Git 全局配置。
      *
@@ -280,7 +350,10 @@ class LinuxEnv(
     fun syncGitHubCredentials() {
         if (!rootfs.isDirectory) return
         val token = GitHub.token(ctx)
-        val login = GitHub.loginName(ctx).orEmpty()
+        // 登录名来自 GitHub API / SharedPreferences，会被原样拼进 hosts.yml 的
+        // `user:` 与 .gitconfig 的 `name`/`email`。带换行或 YAML/gitconfig 元字符的
+        // 名字等于往这两个文件里注入额外的键/段，落盘前只保留用户名的合法字符。
+        val login = sanitizeLogin(GitHub.loginName(ctx).orEmpty())
 
         if (!token.isNullOrEmpty()) {
             val hosts =
@@ -501,6 +574,10 @@ class LinuxEnv(
 
     /** 当前生效网络的 DNS 地址；取不到时回落到公共 DNS。 */
     private fun currentDnsServers(): List<String> {
+        val now = System.currentTimeMillis()
+        dnsCache?.let { (at, servers) ->
+            if (now - at < DNS_CACHE_MS) return servers
+        }
         val fromSystem: List<String> =
             runCatching {
                 val cm =
@@ -513,13 +590,16 @@ class LinuxEnv(
         val usable = fromSystem.filter { it.isNotBlank() }.distinct()
         // IPv6 链路本地地址在 proot 内不一定可达，优先用 IPv4。
         val ipv4 = usable.filter { !it.contains(':') }
-        return if (ipv4.isNotEmpty()) {
-            ipv4
-        } else if (usable.isNotEmpty()) {
-            usable
-        } else {
-            listOf("223.5.5.5", "119.29.29.29")
-        }
+        val resolved =
+            if (ipv4.isNotEmpty()) {
+                ipv4
+            } else if (usable.isNotEmpty()) {
+                usable
+            } else {
+                listOf("223.5.5.5", "119.29.29.29")
+            }
+        dnsCache = now to resolved
+        return resolved
     }
 
     /** 一次容器内命令的执行结果。 */
@@ -747,6 +827,14 @@ class LinuxEnv(
             val relative = full.removePrefix("./").trimStart('/')
             val isRegular = type == '0' || type == '\u0000' || type == '7'
 
+            // 归档约定只含常规文件、目录与符号链接（见 untar 注释）。GNU 长名/长链接
+            // ('L'/'K') 与 pax 扩展头 ('x'/'g') 都携带数据块，且会改写后续成员的名字与
+            // 属性；本解析器不认它们，硬跳过去只会把数据块当成下一个头，整包解析错位。
+            // 遇到就明确失败，让 extractRootfs 回滚，好过静默解出一份错位的 rootfs。
+            if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
+                throw IllegalStateException("不支持的归档成员类型：$type（$relative）")
+            }
+
             val target =
                 if (relative.isEmpty() || relative.split('/').contains("..")) {
                     null
@@ -778,10 +866,24 @@ class LinuxEnv(
                         ) {
                             target.parentFile?.mkdirs()
                             target.delete()
-                            runCatching { Os.symlink(hostSafe, target.absolutePath) }
-                            extractedLinks.add(
-                                relative.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/"),
-                            )
+                            val linkFailure =
+                                runCatching { Os.symlink(hostSafe, target.absolutePath) }.exceptionOrNull()
+                            if (linkFailure == null) {
+                                extractedLinks.add(
+                                    relative.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/"),
+                                )
+                            } else {
+                                // 没建成的链接不能登记：记成「已解出」后，后续祖先经过它的
+                                // 成员会被 ancestorTraversalSafe 全部拒掉；失败本身又没日志，
+                                // 最后就是探针能过、实际缺链接的残废环境。
+                                AppLog.w(
+                                    "LinuxEnv",
+                                    "创建符号链接失败：$relative -> $hostSafe（${linkFailure.message ?: linkFailure.javaClass.simpleName}）",
+                                )
+                                if (relative in CRITICAL_LINKS) {
+                                    throw IllegalStateException("关键符号链接创建失败：$relative -> $hostSafe")
+                                }
+                            }
                         } else {
                             AppLog.w("LinuxEnv", "跳过越界的符号链接：$relative -> $linkName")
                         }
@@ -795,10 +897,23 @@ class LinuxEnv(
                         consumed = true
                         runCatching { Os.chmod(target.absolutePath, mode) }
                     }
+
+                    type == '1' -> {
+                        // 硬链接成员：应用私有目录里不还原跨成员硬链接，但要留痕，
+                        // 不能像以前那样静默丢弃。
+                        AppLog.w("LinuxEnv", "跳过硬链接成员：$relative -> $linkName")
+                    }
+
+                    else -> {
+                        // 其余类型（设备、管道等）同样不支持，留痕后按 size 跳过数据块。
+                        AppLog.w("LinuxEnv", "跳过不支持的归档成员：$relative（type=$type）")
+                    }
                 }
             }
 
-            val payload = if (isRegular) size else 0L
+            // 数据块是否存在只看 size，与类型无关：常规文件已由 copyExactly 消费，
+            // 其余成员（含被跳过/被拒绝的）都要按 size 跳过，padding 也按 size 计算。
+            val payload = size
             if (!consumed && payload > 0) skipExactly(input, payload, buffer)
             val padding = (512L - (payload % 512L)) % 512L
             if (padding > 0) skipExactly(input, padding, buffer)
@@ -812,7 +927,12 @@ class LinuxEnv(
         var offset = 0
         while (offset < buffer.size) {
             val read = input.read(buffer, offset, buffer.size - offset)
-            if (read < 0) return false
+            if (read < 0) {
+                // 干净的归档末尾只会落在块边界上；读到半个头说明归档被截断，
+                // 当成正常结束会把残缺的 rootfs 当完整环境装上去、还会写 marker。
+                if (offset > 0) throw IllegalStateException("归档数据不完整")
+                return false
+            }
             offset += read
         }
         return true
@@ -877,7 +997,9 @@ class LinuxEnv(
         while (remaining > 0) {
             val chunk = minOf(remaining, buffer.size.toLong()).toInt()
             val read = input.read(buffer, 0, chunk)
-            if (read < 0) return
+            // 和 copyExactly 一致：跳过时撞上 EOF 同样是归档被截断，
+            // 不能悄悄停下让调用方把残缺 rootfs 当成完整解包。
+            if (read < 0) throw IllegalStateException("归档数据不完整")
             remaining -= read
         }
     }
@@ -989,22 +1111,36 @@ class LinuxEnv(
 
     // ---------------------------------------------------------------- 工具
 
+    /** GitHub 登录名只允许字母、数字与连字符；其余字符一律剔除，避免写进 YAML/gitconfig 时注入。 */
+    private fun sanitizeLogin(login: String): String = login.filter { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' }
+
     private fun writeFile(
         file: File,
         text: String,
         mode: Int,
     ) {
         file.parentFile?.mkdirs()
-        // #10：凭据类文件（0600）不能先 writeText 再 chmod——默认 umask 下
-        // 有一个短暂的 0644 窗口，容器内其它进程/adb 能抢到明文 token。
-        // 先以 0600 创建（已存在也先收紧）再写内容，最后显式 chmod 兜底。
-        if (mode == MODE_PRIVATE) {
-            runCatching {
-                if (!file.exists()) file.createNewFile()
-                Os.chmod(file.absolutePath, MODE_PRIVATE)
+        // 凭据与配置都是整份重写：直接 writeText 中途被杀会留下截断的 hosts.yml，
+        // gh 会一直坏到下次同步。先写同目录的临时文件再 rename，替换才是原子的。
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        try {
+            // #10：凭据类文件（0600）不能先 writeText 再 chmod——默认 umask 下
+            // 有一个短暂的 0644 窗口，容器内其它进程/adb 能抢到明文 token。
+            // 临时文件同样先以 0600 创建（已存在也先收紧）再写内容。
+            if (mode == MODE_PRIVATE) {
+                runCatching {
+                    if (!tmp.exists()) tmp.createNewFile()
+                    Os.chmod(tmp.absolutePath, MODE_PRIVATE)
+                }
             }
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) {
+                // rename 失败（目标被占用等）时退回原地写，至少保证内容落盘。
+                file.writeText(text)
+            }
+        } finally {
+            tmp.delete()
         }
-        file.writeText(text)
         runCatching { Os.chmod(file.absolutePath, mode) }
     }
 

@@ -57,15 +57,19 @@ internal object UpdateInstaller {
         val dir = File(ctx.filesDir, "updates").apply { mkdirs() }
         // 文件名带版本号，避免上一版的半成品被当成这一版。
         val target = File(dir, "coda-${result.versionCode}.apk")
+        // 与 AssetFetcher/Downloader 保持一致：空串等同「没有哈希」（OCR r10 medium）。
+        // parseManifest 会把空 sha256 归一成 null，但 Result 也可能在别处构造；
+        // 这里统一归一一次，下面的判断与 spec 都用这个值，避免「空串」被当成有哈希。
+        val sha = result.sha256?.takeIf { it.isNotBlank() }
         // 「已就位先校验、坏了删掉重下」是 AssetFetcher.ensure 的第 1 步，
         // 这里不再重复实现一遍缓存判断（两处各写一份必然漂移），spec 也只构造一次。
         // OCR #819：无哈希且大小未知时，ensure 的复用校验退化成「文件非空」，
         // 上次中断留下的截断包会直接混过复用。先删掉既有文件，强制走完整下载。
-        if (result.sha256 == null && result.apkSize <= 0L && target.exists()) {
+        if (sha == null && result.apkSize <= 0L && target.exists()) {
             onLog("既有更新包缺少哈希与大小凭据，删除后重新下载")
             runCatching { target.delete() }
         }
-        val spec = specFor(result)
+        val spec = specFor(result, sha)
         val ok =
             try {
                 AssetFetcher.ensure(
@@ -81,6 +85,11 @@ internal object UpdateInstaller {
                 // Bg.run 块，否则 UI 完成回调被跳过，面板永远停在「下载中」。
                 onLog("下载已取消")
                 return null
+            } catch (e: Exception) {
+                // 其余异常同样必须收敛成 null（OCR r10 medium）：I/O、加锁、镜像排序
+                // 等意外失败若逃出去，Bg.run 只记日志、不补完成回调，面板同样卡住。
+                onLog("下载失败：${e.javaClass.simpleName}: ${e.message}")
+                return null
             }
         if (!ok) return null
 
@@ -89,7 +98,7 @@ internal object UpdateInstaller {
         // 上一次中断留下的截断包能混过复用与这里的大小检查（apkSize<=0 时
         // sizeOk 恒真）。无哈希 + 大小未知的组合下先删掉既有文件强制重下，
         // 再核对大小与完整 zip 结构（中央目录可遍历且含 AndroidManifest）。
-        if (result.sha256 == null) {
+        if (sha == null) {
             val sizeOk = result.apkSize <= 0L || target.length() == result.apkSize
             val zipOk =
                 runCatching {
@@ -125,14 +134,16 @@ internal object UpdateInstaller {
         return host.isNotBlank() && !host.contains(' ')
     }
 
-    private fun specFor(result: UpdateChecker.Result) =
-        AssetFetcher.Spec(
-            // 更新包不在 APK 内，assetPath 给一个必然不存在的名字，让 AssetFetcher 跳过释放步骤。
-            assetPath = "updates/not-bundled",
-            remoteUrl = result.apkUrl,
-            sha256 = result.sha256,
-            size = result.apkSize,
-        )
+    private fun specFor(
+        result: UpdateChecker.Result,
+        sha: String?,
+    ) = AssetFetcher.Spec(
+        // 更新包不在 APK 内，assetPath 给一个必然不存在的名字，让 AssetFetcher 跳过释放步骤。
+        assetPath = "updates/not-bundled",
+        remoteUrl = result.apkUrl,
+        sha256 = sha,
+        size = result.apkSize,
+    )
 
     /**
      * 交给系统安装器。
@@ -140,6 +151,10 @@ internal object UpdateInstaller {
      * REQUEST_INSTALL_PACKAGES 权限在 Android 8+ 需要用户先允许「安装未知应用」，
      * 没允许时系统会弹自己的引导页，这里不用额外判断——判断了也拦不住，系统
      * 自己的流程更准确。
+     *
+     * 同步阻塞（OCR r10 medium）：签名校验要先由 PackageManager 解析整个 APK
+     * （getPackageArchiveInfo）并计算证书指纹，几十 MB 的更新包会明显卡住调用线程。
+     * 调用方必须在后台线程执行，只有最后的 startActivity 该回主线程。
      */
     fun install(
         ctx: Context,
@@ -148,6 +163,7 @@ internal object UpdateInstaller {
         if (!apk.isFile || apk.length() == 0L) return false
         // 安装前比对签名者：清单里的 sha256 与 apkUrl 同源，被劫持的镜像能一起改写，
         // 只有「签名证书与本应用一致」这条不来自网络的约束能挡住伪造更新。
+        // 下面两步都是同步解析 APK 的重活（见 KDoc，OCR r10 medium），必须在后台线程。
         val mine = ownSigner(ctx)
         val theirs = archiveSigner(ctx, apk)
         if (!UpdateTrust.signerMatches(mine, theirs)) {
@@ -282,17 +298,20 @@ internal object UpdateInstaller {
         val files = dir.listFiles() ?: return
         val newest =
             files
+                .filter { it.isFile }
                 .mapNotNull { f -> APK_NAME.matchEntire(f.name)?.groupValues?.get(1)?.toIntOrNull()?.let { it to f } }
                 .filter { it.first >= keepVersionCode }
                 .maxByOrNull { it.first }
                 ?.second
         files.forEach { f ->
-            if (!shouldKeepApk(f.name, keepVersionCode)) {
-                runCatching { f.delete() }
-            } else if (newest != null && f != newest && apkVersionOf(f.name) != keepVersionCode) {
-                // 高于当前版本但不是最高版本的中间包：永远轮不到安装，删。
-                runCatching { f.delete() }
-            }
+            // 只清理本模块产出的 APK（OCR r10 medium）：`.part`/`.dlstate`/`.tmp` 属于
+            // Downloader，删掉会毁掉断点与在途传输，它们的生命周期归 sweepStaleParts；
+            // 目录等非普通文件也不动。
+            if (!f.isFile) return@forEach
+            val version = apkVersionOf(f.name) ?: return@forEach
+            // 保留当前版本，以及高于当前版本里版本号最高的那一个；其余旧包、中间包删。
+            if (version == keepVersionCode || f == newest) return@forEach
+            runCatching { f.delete() }
         }
     }
 

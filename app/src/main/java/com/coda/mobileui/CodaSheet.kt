@@ -233,7 +233,15 @@ class CodaSheet(
         // 叠层的代价远小于丢回调的泄漏。上一轮的在途关闭由 abandonClosingSheet
         // 派发旧链收尾。
         abandonClosingSheet()
+        // 旧链的关闭回调里可能又调用了一次 show()（OCR high）：那次已经建好
+        // 新卡片并把 isShowing 置回 true，这里必须收手，否则下面会再建一个
+        // 根视图并覆盖 root/panel，第一个视图树泄漏、状态错乱。
+        if (isShowing) return
         generation += 1
+        // 每次 show 都是新的 rootView（零内边距）。上一轮留下的 imeInset 会让
+        // insets 回调里的相等判断跳过补齐，键盘直接盖住内容（OCR high）。
+        // 复位为 0，让新视图按当前实际高度重新应用。
+        imeInset = 0
         val decor = activity.window.decorView as ViewGroup
         val screenH = activity.resources.displayMetrics.heightPixels
         statusBarH = statusBarHeightPx()
@@ -964,6 +972,9 @@ class CodaSheet(
      * 改成 sheet.navigate { 在这里描述新一页 }。
      */
     fun navigate(block: CodaSheet.() -> Unit) {
+        // 关闭动画期间 liveContentCol 还在、代际也已经翻到关闭那一代，
+        // 此时换页会把内容重建到正在下沉的卡片上（OCR medium）。
+        if (!isShowing) return
         val col = liveContentCol ?: return
         // 过渡期间再来一次会叠加两个 postDelayed，内容次序会乱，直接忽略。
         if (navigating) return
@@ -1001,8 +1012,15 @@ class CodaSheet(
         col.postDelayed({
             // 卡片已被关掉，或同一实例又换了一代：这次过渡没有接收者了。
             // 过期 runnable 不得动 navigating（OCR #822）：它可能属于新一代
-            // 在途过渡，清掉会击穿连点守卫。两条清理路径都已复位该旗标。
-            if (!shouldApplyDismiss(myGen, generation) || !col.isAttachedToWindow) {
+            // 在途过渡，清掉会击穿连点守卫。
+            if (!shouldApplyDismiss(myGen, generation)) {
+                return@postDelayed
+            }
+            if (!col.isAttachedToWindow) {
+                // 同一代内视图已脱离窗口（如外层把整棵树摘掉）：没有接收者，
+                // 但这条过渡的旗标必须放开，否则 navigating 永远为 true，
+                // 之后再也换不了页（OCR medium）。
+                navigating = false
                 return@postDelayed
             }
             try {

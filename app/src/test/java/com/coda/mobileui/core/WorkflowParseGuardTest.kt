@@ -99,6 +99,65 @@ class WorkflowParseGuardTest {
         assertEquals(null, again[1].task)
     }
 
+    // ------------------------------------------------------------ #936 / #937 / #938
+    @Test
+    fun phantomPhaseWithoutStateIsDropped() {
+        // 标题行/分隔行/格式异常行没有状态词也没有数值列，不能被当成阶段产出：
+        // 它会满足 currentPhase 的「非 ahead」兜底，被渲染成当前步骤。
+        val output =
+            """
+            <phases>
+              Phases
+              1. plan  done  2 rounds
+              ----------
+              2. build  current
+            </phases>
+            """.trimIndent()
+        val phases = ZWorkflowKit.parsePhases(output)
+        assertEquals(2, phases.size)
+        assertEquals(listOf("plan", "build"), phases.map { it.name })
+        assertEquals("build", ZWorkflowKit.currentPhase(phases)?.name)
+    }
+
+    @Test
+    fun malformedIndexDoesNotCollideWithExplicitOne() {
+        val output =
+            """
+            <phases>
+              2. B  done
+              1x. Foo  current
+            </phases>
+            """.trimIndent()
+        val phases = ZWorkflowKit.parsePhases(output)
+        assertEquals(2, phases.size)
+        assertEquals(3, phases[1].index)
+    }
+
+    @Test
+    fun currentPhaseIgnoresEmptyState() {
+        // 别处构造的畸形阶段（state 为空）不得被当成当前步骤。
+        val phases =
+            listOf(
+                ZWorkflowPhase(1, "a", "done", 0, 0, 0, ""),
+                ZWorkflowPhase(2, "b", "", 0, 0, 0, ""),
+            )
+        assertEquals("a", ZWorkflowKit.currentPhase(phases)?.name)
+    }
+
+    @Test
+    fun deeperIndentedTaskIsAnnotationNotTask() {
+        val output =
+            """
+            <subagents>
+              worker  w@1  executing
+                task: this is an annotation
+            </subagents>
+            """.trimIndent()
+        val actors = ZWorkflowKit.parseActors(output)
+        assertEquals(1, actors.size)
+        assertEquals("更深缩进的 task 是附注，不能改写成演员任务", null, actors[0].task)
+    }
+
     // ------------------------------------------------------------ #449 / #450
     @Test
     fun voiceGenieDataFieldCarriesContentNotLength() {

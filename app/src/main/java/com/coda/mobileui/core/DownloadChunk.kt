@@ -31,12 +31,19 @@ internal object ChunkPlan {
         val from: Long,
         val to: Long,
     ) {
+        init {
+            // 非法区间构造时直接拒绝：remaining/resumeFrom/totalDone 都默认 length
+            // 非负，from > to 的坏块留到用时只会变成 coerceIn 的 IllegalArgumentException，
+            // 报错点离病灶更远。
+            require(from >= 0 && to >= from) { "invalid chunk range: $from..$to" }
+        }
+
         val length: Long get() = to - from + 1
 
         fun rangeHeader(): String = "bytes=$from-$to"
 
-        /** 这块还差多少字节。记录超量时夹到 0，不返回负数。 */
-        fun remaining(done: Long): Long = (length - done).coerceAtLeast(0)
+        /** 这块还差多少字节。done 先夹进 [0, length]（负数与超量都是并发上报的中间态），结果不越出 [0, length]。 */
+        fun remaining(done: Long): Long = (length - done.coerceIn(0, length)).coerceAtLeast(0)
 
         /** 块内续传的起点：块起点 + 已完成。 */
         fun resumeFrom(done: Long): Long = from + done.coerceIn(0, length)
@@ -86,7 +93,9 @@ internal object ChunkPlan {
      * 总进度 = 各块已完成之和。
      *
      * 对缺失记录按 0 算（块还没开始上报），对超量记录夹到块长（否则进度会超过
-     * 100%），对负数按 0 算。这三种异常都可能出现在并发上报的中间态。
+     * 100%），对负数按 0 算。这里只是展示层的夹取：ChunkedFetch 的写入量被
+     * `minOf(buf.size, left)` 约束，单块 done 不会真的超过块长，超量值的现实来源
+     * 是损坏的 sidecar。可信性判定在 [ChunkResume.adopt]（OCR #913），不靠这里兜底。
      */
     fun totalDone(
         chunks: List<Chunk>,

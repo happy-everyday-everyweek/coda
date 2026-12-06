@@ -38,6 +38,15 @@ class LatticeLoaderView
         private var offsetMs = 0L
         private var startAt = 0L
         private var animating = false
+
+        // 帧回调是否已投递：start() 投递时置位、doFrame 顶部复位。onTick 里
+        // stop+start 成对时 start 已重新投递，doFrame 若只看 animating 会再挂
+        // 一份，同一帧排两份回调、每帧跑两次——必须靠它区分这两种状态。
+        private var frameScheduled = false
+
+        // 生命周期（不可见/离窗）主动暂停时置位：恢复可见只续播这类暂停，
+        // 显式 stop() 与从未 start() 的视图保持静止（!animating 无法区分二者）。
+        private var pausedByLifecycle = false
         private var lastTickDs = -1L
 
         /** 每 0.1 秒回调一次已用时长（毫秒）。 */
@@ -54,6 +63,7 @@ class LatticeLoaderView
             startAt = SystemClock.uptimeMillis()
             if (!animating) {
                 animating = true
+                frameScheduled = true
                 Choreographer.getInstance().postFrameCallback(frameCallback)
             }
         }
@@ -76,6 +86,7 @@ class LatticeLoaderView
             object : Choreographer.FrameCallback {
                 override fun doFrame(frameTimeNanos: Long) {
                     if (!animating) return
+                    frameScheduled = false
                     invalidate()
                     val t = elapsed()
                     val ds = t / 100
@@ -83,13 +94,49 @@ class LatticeLoaderView
                         lastTickDs = ds
                         onTick?.invoke(t)
                     }
-                    Choreographer.getInstance().postFrameCallback(this)
+                    // onTick 里可能触发 stop()（或 stop+start 成对）：无条件重挂会让回调
+                    // 在停止后复活；stop+start 时 start 已重新投递（frameScheduled 已
+                    // 置位），这里再挂会同一帧排队两份、每帧跑两次。必须双守卫。
+                    if (animating && !frameScheduled) {
+                        frameScheduled = true
+                        Choreographer.getInstance().postFrameCallback(this)
+                    }
                 }
             }
 
         override fun onDetachedFromWindow() {
             super.onDetachedFromWindow()
             stop()
+        }
+
+        // 自身/祖先 GONE 或 INVISIBLE 时停帧循环：纯装饰动画没人看得见还在
+        // 每帧 invalidate 是白耗 CPU。只续播生命周期自己暂停的动画：显式
+        // stop() 与从未 start() 的视图回 VISIBLE 时保持静止，不被暗中复活。
+        override fun onVisibilityChanged(
+            changedView: View,
+            visibility: Int,
+        ) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility != VISIBLE) {
+                pausedByLifecycle = animating
+                stop()
+            } else if (pausedByLifecycle && isAttachedToWindow) {
+                pausedByLifecycle = false
+                start(offsetMs)
+            }
+        }
+
+        // 窗口整体不可见（熄屏、activity 退后台但视图仍持有）同样暂停；
+        // 恢复续播的条件与 onVisibilityChanged 一致，只限生命周期自己暂停的。
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility != VISIBLE) {
+                pausedByLifecycle = animating
+                stop()
+            } else if (pausedByLifecycle && isAttachedToWindow) {
+                pausedByLifecycle = false
+                start(offsetMs)
+            }
         }
 
         override fun onMeasure(
@@ -105,7 +152,8 @@ class LatticeLoaderView
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val t = elapsed().toFloat()
+            // Long 域传参：Float 在 >2^24ms 后 ms 级量化，长驻 loader 的脉冲会抖。
+            val t = elapsed()
             val ox = paddingLeft.toFloat()
             val oy = paddingTop.toFloat()
             var idx = 0
@@ -126,12 +174,15 @@ class LatticeLoaderView
         }
 
         private fun cellAlpha(
-            t: Float,
+            t: Long,
             unit: Int,
         ): Float {
-            val ti = t - unit * dMs
-            if (ti < 0f) return idle
-            return pulse(ti % cycleMs / cycleMs)
+            // 相位全程留在 Long 域：Float 只有 24 位尾数，运行超过 ~4.6h 后
+            // ms 级量化（一天后 ≈16ms）会占掉 864ms 周期的一大截，长时
+            // 常驻的脉冲会肉眼可见地抖动。回卷后再转 Float。
+            val ti = t - unit * dMs.toLong()
+            if (ti < 0L) return idle
+            return pulse((ti % cycleMs.toLong()).toFloat() / cycleMs)
         }
 
         /** 关键帧 0/100% idle、18/42% peak、62% idle。 */

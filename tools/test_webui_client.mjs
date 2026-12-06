@@ -1,5 +1,5 @@
 // webui/client.mjs 的单元测试：node --test tools/test_webui_client.mjs
-// 覆盖 #682 截断后签名失效、#683 增量渲染与滚动、#684 单飞与乱序、#685 发送态、#686 指示灯。
+// 覆盖 #682 截断后签名失效、#683 增量渲染与滚动、#684 单飞串行、#685 发送态、#686 指示灯。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -7,6 +7,11 @@ import {
   planRender,
   createPoller,
   createSender,
+  createStopper,
+  stopErrorMessage,
+  readJson,
+  failureMessage,
+  httpFailureMessage,
   dotOn,
   nextDelay,
 } from '../webui/client.mjs';
@@ -89,12 +94,19 @@ test('poller drops overlapping call while one is in flight', async () => {
   assert.equal(calls.length, 1, 'second poll must not issue a request');
   resolveFirst({ ok: true, json: async () => ({ messages: [msg('a', 'x')] }) });
   await p1;
-  assert.equal(seen.length, 1);
+  // 被丢弃的刷新在上一轮完成后自动补发一次。轮询等待刷新真正落地，
+  // 而不是依赖单次 setTimeout(0) 恰好冲掉整条微任务链（链上一变长就会误判）。
+  for (let i = 0; i < 20 && (calls.length < 2 || seen.length < 2); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(calls.length, 2, 'dropped refresh must be re-issued once');
+  assert.equal(seen.length, 2);
 });
 
 // #861/#863：单飞就等于串行，因此不需要序号记账。
-// 这里断言两件事：在途期间的调用被丢弃，且上一次完成后不会饿死。
-test('poller serializes polls: one request at a time, then keeps polling', async () => {
+// 这里断言两件事：在途期间的调用被丢弃，且被丢弃的刷新会在上一轮落地后自动补刷
+// （send()/stop() 的立即刷新若撞上在途请求，不会拖到下一个定时 tick）。
+test('poller serializes polls and re-polls a dropped refresh', async () => {
   const seen = [];
   const gates = [];
   const fetchState = () => {
@@ -107,11 +119,34 @@ test('poller serializes polls: one request at a time, then keeps polling', async
   assert.equal(gates.length, 1, '同一时刻只能有一个在飞请求');
   gates[0]({ ok: true, json: async () => ({ tag: 'first', messages: [] }) });
   await p1;
-  const p2 = poller.poll();
-  assert.equal(gates.length, 2, '上一次完成后必须能继续轮询');
+  // 被丢弃的刷新记为 pending，上一轮落地后自动补发一次，而不是等定时器。
+  assert.equal(gates.length, 2, '被丢弃的刷新必须在上一轮完成后自动补发');
   gates[1]({ ok: true, json: async () => ({ tag: 'second', messages: [] }) });
-  await p2;
+  // 让补刷的 fetch/json 微任务全部落地。
+  await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(seen, ['first', 'second']);
+});
+
+// 在途请求失败时，被丢弃的刷新同样要在 finally 里补发一次，而不是失败后饿死。
+test('poller re-polls a dropped refresh after the in-flight request fails', async () => {
+  let rejectFirst;
+  let calls = 0;
+  const fetchState = () => {
+    calls++;
+    if (calls === 1) return new Promise((_, rej) => { rejectFirst = rej; });
+    return Promise.resolve({ ok: true, json: async () => ({ messages: [] }) });
+  };
+  const seen = [];
+  const errs = [];
+  const poller = createPoller({ fetchState, render: (s) => seen.push(s), onError: (e) => errs.push(e) });
+  const p1 = poller.poll();
+  assert.deepEqual(await poller.poll(), { skipped: true });
+  rejectFirst(new Error('offline'));
+  await p1;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(errs.length, 1, '在途失败必须经 onError 上报');
+  assert.equal(calls, 2, '失败落地后仍要补发被丢弃的刷新');
+  assert.equal(seen.length, 1, '补刷成功后渲染一次');
 });
 
 test('poller treats non-ok response as error, keeps last state untouched', async () => {
@@ -211,6 +246,20 @@ test('sender clears input only after success', async () => {
   assert.deepEqual(cleared, [1]);
 });
 
+test('sender passes trimmed text to post and refreshes after success', async () => {
+  const bodies = [];
+  let refreshed = 0;
+  const sender = createSender({
+    post: async (text) => { bodies.push(text); return { ok: true, status: 200, json: async () => ({ ok: true }) }; },
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => { refreshed++; },
+  });
+  await sender.send('  hi  ');
+  assert.deepEqual(bodies, ['hi']);
+  assert.equal(refreshed, 1);
+});
+
 test('sender blocks a second send while in flight', async () => {
   let gate;
   let posts = 0;
@@ -270,6 +319,81 @@ test('sender refuses while agent running', async () => {
   assert.equal(r.reason, 'running');
 });
 
+// OCR #970：补齐 #684/#685 的协作路径——refresh 触发的轮询恰好在途时不能丢，
+// 以及 post 在 busy 判定之后才落地时不能串到第二次发送上。
+test('sender refresh while the poller is in flight still lands a fresh state', async () => {
+  let gate;
+  let fetches = 0;
+  let renders = 0;
+  const poller = createPoller({
+    fetchState: () => { fetches++; return new Promise((r) => { gate = r; }); },
+    render: () => { renders++; },
+    onError: () => {},
+  });
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    // send() 在 finally 清 busy 之前调 refresh：此时轮询在途，flush 必须排队而不是丢弃。
+    refresh: () => { poller.poll(); },
+  });
+  const inFlight = poller.poll();
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+  gate({ ok: true, json: async () => ({}) });
+  await inFlight;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(fetches, 2);
+  assert.equal(renders, 1);
+});
+
+test('sender returns busy without consuming the in-flight post result', async () => {
+  let gate;
+  let cleared = 0;
+  const sender = createSender({
+    post: () => new Promise((resolve) => { gate = resolve; }),
+    alert: () => {},
+    clearInput: () => { cleared++; },
+    refresh: () => {},
+  });
+  const p1 = sender.send('one');
+  const r2 = await sender.send('two');
+  assert.equal(r2.sent, false);
+  assert.equal(r2.reason, 'busy');
+  // 第一次 post 在 busy 判定之后才落地：仍按原调用返回 sent=true，且只清一次输入框。
+  gate({ ok: true, status: 200, json: async () => ({}) });
+  const r1 = await p1;
+  assert.equal(r1.sent, true);
+  assert.equal(cleared, 1);
+  assert.equal(sender.busy(), false);
+});
+
+// OCR #971：注入回调抛错不能让发送器卡在 busy 或把已分类结果变成 rejection。
+test('sender survives a throwing setBusy hook', async () => {
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => {},
+    setBusy: () => { throw new Error('boom'); },
+  });
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+  assert.equal(sender.busy(), false);
+});
+
+test('sender treats a throwing isRunning hook as not running', async () => {
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => {},
+    refresh: () => {},
+    isRunning: () => { throw new Error('boom'); },
+  });
+  const r = await sender.send('x');
+  assert.equal(r.sent, true);
+});
+
 test('sender tolerates non-JSON body', async () => {
   const alerts = [];
   const sender = createSender({
@@ -281,4 +405,123 @@ test('sender tolerates non-JSON body', async () => {
   const r = await sender.send('x');
   assert.equal(r.sent, false);
   assert.match(alerts[0], /502/);
+});
+
+// ---------------------------------------------------------------- #685 停止提示
+test('stopErrorMessage stays silent on a successful stop', () => {
+  assert.equal(stopErrorMessage({ ok: true, status: 200 }, {}), '');
+  // body 解析成 null 时按空对象处理，不能因访问 .error 抛错。
+  assert.equal(stopErrorMessage({ ok: true, status: 200 }, null), '');
+});
+
+test('stopErrorMessage reports HTTP failure with status', () => {
+  assert.equal(stopErrorMessage({ ok: false, status: 503 }, {}), '停止失败（HTTP 503）');
+});
+
+test('stopErrorMessage prefers the server error field', () => {
+  assert.equal(stopErrorMessage({ ok: false, status: 503 }, { error: '正在运行中' }), '正在运行中');
+  assert.equal(stopErrorMessage({ ok: true, status: 200 }, { error: '正在运行中' }), '正在运行中');
+});
+
+test('stopErrorMessage handles a missing response defensively', () => {
+  // 唯一调用方总传真实 Response，这里固定住防御分支，避免以后误删或误改。
+  assert.equal(stopErrorMessage(undefined, {}), '停止失败（HTTP ?）');
+});
+
+test('httpFailureMessage prefers server error, then status', () => {
+  assert.equal(httpFailureMessage('发送失败', { ok: false, status: 502 }, {}), '发送失败（HTTP 502）');
+  assert.equal(httpFailureMessage('发送失败', { ok: false, status: 502 }, { error: 'boom' }), 'boom');
+  assert.equal(httpFailureMessage('发送失败', { ok: true, status: 200 }, {}), '');
+});
+
+// ---------------------------------------------------------------- 停止编排（createStopper）
+test('stopper notifies on HTTP failure and still refreshes', async () => {
+  const notes = [];
+  let refreshed = 0;
+  const stopper = createStopper({
+    request: async () => ({ ok: false, status: 503, json: async () => ({ error: '内核未就绪' }) }),
+    notify: (m) => notes.push(m),
+    onNetworkError: () => { throw new Error('HTTP 失败不应置断线态'); },
+    refresh: () => { refreshed++; },
+  });
+  const r = await stopper.stop();
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped, false);
+  assert.deepEqual(notes, ['内核未就绪']);
+  assert.equal(refreshed, 1);
+});
+
+test('stopper stays silent and mirrors the server stopped flag on success', async () => {
+  const notes = [];
+  let refreshed = 0;
+  const stopper = createStopper({
+    request: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, stopped: true }) }),
+    notify: (m) => notes.push(m),
+    refresh: () => { refreshed++; },
+  });
+  const r = await stopper.stop();
+  assert.equal(r.ok, true);
+  assert.equal(r.stopped, true);
+  assert.deepEqual(notes, []);
+  assert.equal(refreshed, 1);
+});
+
+test('stopper reports ok but stopped=false for an idempotent no-op', async () => {
+  const notes = [];
+  const stopper = createStopper({
+    request: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, stopped: false }) }),
+    notify: (m) => notes.push(m),
+    refresh: () => {},
+  });
+  const r = await stopper.stop();
+  // 无事可停：请求成功但服务端 stopped=false，不能冒充「已停」。
+  assert.equal(r.ok, true);
+  assert.equal(r.stopped, false);
+  assert.deepEqual(notes, []);
+});
+
+test('stopper marks offline and notifies on network error', async () => {
+  const notes = [];
+  let offline = 0;
+  let refreshed = 0;
+  const stopper = createStopper({
+    request: async () => { throw new Error('offline'); },
+    notify: (m) => notes.push(m),
+    onNetworkError: () => { offline++; },
+    refresh: () => { refreshed++; },
+  });
+  const r = await stopper.stop();
+  assert.equal(r.ok, false);
+  assert.equal(r.stopped, false);
+  assert.deepEqual(notes, ['停止失败：offline']);
+  assert.equal(offline, 1);
+  assert.equal(refreshed, 1);
+});
+
+test('stopper does not misclassify a throwing notifier as a network error', async () => {
+  let offline = 0;
+  const stopper = createStopper({
+    request: async () => ({ ok: false, status: 503, json: async () => ({ error: '失败' }) }),
+    notify: () => { throw new Error('alert blocked'); },
+    onNetworkError: () => { offline++; },
+    refresh: () => {},
+  });
+  // notifier 在 try 之外调用：它抛错向外传播，但绝不能被算成网络异常。
+  await assert.rejects(stopper.stop(), /alert blocked/);
+  assert.equal(offline, 0);
+});
+
+// ---------------------------------------------------------------- readJson / 网络错误文案
+test('readJson parses JSON and tolerates non-JSON bodies', async () => {
+  assert.deepEqual(await readJson({ json: async () => ({ ok: true }) }), { ok: true });
+  assert.deepEqual(await readJson({ json: async () => { throw new Error('bad json'); } }), {});
+  // `null` 是合法 JSON：Response.json() 会成功返回 null（不抛错），必须兜成空对象，
+  // 否则 createSender 里的 `j.error` 会抛 TypeError、把本可按状态码诊断的失败盖成网络错误。
+  assert.deepEqual(await readJson({ json: async () => null }), {});
+});
+
+test('failureMessage formats network errors consistently', () => {
+  assert.equal(failureMessage('停止失败', new Error('offline')), '停止失败：offline');
+  assert.equal(failureMessage('发送失败', null), '发送失败：网络错误');
+  assert.equal(failureMessage('切换失败', {}), '切换失败：网络错误');
 });

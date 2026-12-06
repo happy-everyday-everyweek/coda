@@ -37,11 +37,12 @@ class LanguageRules(
      * 反引号是否作为可跨行字符串（JS/TS 的模板串）。
      *
      * 这类契约放在规则对象上（OCR low #828）：词法分析器原来按 `name` 字符串比较，
-     * 改个显示名或新增一种语言就会静默丢掉行为。新增语言可以直接传参覆盖默认值。
+     * 改个显示名或新增一种语言就会静默丢掉行为。所以这里不再从显示名推导，
+     * 默认一律 false，由各语言工厂显式传入。
      */
-    val backquoteTemplate: Boolean = name == "JavaScript" || name == "TypeScript",
-    /** 三引号是否作为可跨行字符串（Kotlin/Python）。同上。 */
-    val tripleQuoted: Boolean = name == "Kotlin" || name == "Python",
+    val backquoteTemplate: Boolean = false,
+    /** 三引号是否作为可跨行字符串（Kotlin/Python/Groovy）。同上，由工厂显式传入。 */
+    val tripleQuoted: Boolean = false,
 ) {
     // 按长度分桶的懒索引（OCR r10）：大小写敏感热路径不再为每个标识符
     // subSequence().toString() 复制字符串，长度筛后通常 0~2 个候选逐字符比。
@@ -96,13 +97,15 @@ object CodeHighlighter {
         ext == "sql" -> "sql"
         // OCR low #498：build.gradle.kts 的 ext 是 kts，前面的 kts 分支已命中，
         // 这里的 lower 判断不可达，已删除。
-        ext == "gradle" -> "kotlin"
+        // 裸 .gradle 是 Groovy DSL，不是 Kotlin（OCR medium）：用 Groovy 规则高亮。
+        ext == "gradle" -> "groovy"
         else -> null
     }
 
     private fun buildRules(lang: String): LanguageRules = when (lang) {
         "kotlin" -> kotlin()
         "java" -> java()
+        "groovy" -> groovy()
         "javascript" -> javascript()
         "typescript" -> typescript()
         "python" -> python()
@@ -157,7 +160,9 @@ object CodeHighlighter {
         // 只移除尾部失效的 span，公共前缀原样保留（#495）。
         // 原先每次清空全部再重建，接近上限的文件每敲一次键就要新建数千个 span。
         val existing = editable.getSpans(0, n, TokenMarker::class.java)
-        val firstChanged = if (plan.remove.isEmpty()) n else plan.remove[0].start
+        // 不假设 remove 按起点有序（OCR medium）：取最小起点当阈值，
+        // 否则 diff 一旦返回未排序的移除项，真正的首个变更点之后还有更早的残留 span。
+        val firstChanged = plan.remove.minOfOrNull { it.start } ?: n
         // 长度变过时 span 已被 Editable 平移，旧 token 坐标不能当阈值（#778）。
         val from =
             HighlightCache.removeFrom(
@@ -341,6 +346,7 @@ object CodeHighlighter {
                 "Iterable",
                 "Collection",
             ),
+            tripleQuoted = true,
         )
 
     private fun java() =
@@ -420,6 +426,89 @@ object CodeHighlighter {
             ),
         )
 
+    /**
+     * Groovy 规则（build.gradle 这类文件）：注释、字符串形式与 Java 一致，
+     * 另加 `def` 等 Groovy 关键字；三引号串与 Kotlin/Python 同样跨行。
+     */
+    private fun groovy() =
+        LanguageRules(
+            "Groovy",
+            "//",
+            "/*",
+            "*/",
+            setOf(
+                "package",
+                "import",
+                "class",
+                "interface",
+                "trait",
+                "enum",
+                "extends",
+                "implements",
+                "def",
+                "as",
+                "in",
+                "assert",
+                "public",
+                "protected",
+                "private",
+                "static",
+                "final",
+                "abstract",
+                "synchronized",
+                "volatile",
+                "transient",
+                "native",
+                "if",
+                "else",
+                "switch",
+                "case",
+                "default",
+                "for",
+                "while",
+                "do",
+                "return",
+                "break",
+                "continue",
+                "throw",
+                "throws",
+                "try",
+                "catch",
+                "finally",
+                "new",
+                "this",
+                "super",
+                "null",
+                "true",
+                "false",
+                "instanceof",
+            ),
+            setOf(
+                "String",
+                "Object",
+                "Closure",
+                "GString",
+                "BigDecimal",
+                "BigInteger",
+                "Integer",
+                "Long",
+                "Double",
+                "Float",
+                "Boolean",
+                "Character",
+                "Byte",
+                "Short",
+                "List",
+                "Map",
+                "Set",
+                "Range",
+                "File",
+                "Collections",
+                "Arrays",
+            ),
+            tripleQuoted = true,
+        )
+
     private fun javascript() =
         LanguageRules(
             "JavaScript",
@@ -490,6 +579,7 @@ object CodeHighlighter {
                 "Uint8Array",
                 "console",
             ),
+            backquoteTemplate = true,
         )
 
     private fun typescript() =
@@ -518,6 +608,7 @@ object CodeHighlighter {
                     "override",
                 ),
             javascript().types + setOf("any", "unknown", "never", "void", "string", "number", "boolean", "object"),
+            backquoteTemplate = true,
         )
 
     private fun python() =
@@ -595,6 +686,7 @@ object CodeHighlighter {
                 "sorted",
                 "sum",
             ),
+            tripleQuoted = true,
         )
 
     private fun json() =

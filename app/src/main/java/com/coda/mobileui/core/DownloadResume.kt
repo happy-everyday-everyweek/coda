@@ -59,6 +59,9 @@ internal object ResumeProbe {
         val totalText = body.substring(slash + 1).trim()
         val total = if (totalText == "*") 0L else (totalText.toLongOrNull() ?: return null)
         if (total < 0) return null
+        // 总长已知时闭区间终点必须小于 total（最后一个合法字节下标是 total-1）；
+        // 形如 `bytes 0-100/100` 的越界区间不可信，直接作废。
+        if (total > 0 && (from >= total || to >= total)) return null
         return Range(from, total, to)
     }
 
@@ -147,19 +150,22 @@ internal data class ResumeState(
         ): Verdict {
             if (state.url != url) return Verdict.DISCARD_URL
             if (state.done <= 0 && fileBytes <= 0) return Verdict.DISCARD_EMPTY
-            val hadValidator = !state.etag.isNullOrBlank() || !state.lastModified.isNullOrBlank()
-            val hasValidator = !etag.isNullOrBlank() || !lastModified.isNullOrBlank()
-            if (!hadValidator || !hasValidator) return Verdict.DISCARD_NO_VALIDATOR
-            if (!state.etag.isNullOrBlank() && !etag.isNullOrBlank() && state.etag != etag) {
-                return Verdict.DISCARD_REMOTE_CHANGED
-            }
-            if (!state.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank() &&
-                state.lastModified != lastModified
-            ) {
+            // 必须存在「两侧都有」的同一类校验标识才能比对：只有 ETag 对上
+            // Last-Modified 是比不了的，否则远端已变也会被放行拼出坏文件。
+            val canCompareEtag = !state.etag.isNullOrBlank() && !etag.isNullOrBlank()
+            val canCompareLastModified =
+                !state.lastModified.isNullOrBlank() && !lastModified.isNullOrBlank()
+            if (!canCompareEtag && !canCompareLastModified) return Verdict.DISCARD_NO_VALIDATOR
+            if (canCompareEtag && state.etag != etag) return Verdict.DISCARD_REMOTE_CHANGED
+            if (canCompareLastModified && state.lastModified != lastModified) {
                 return Verdict.DISCARD_REMOTE_CHANGED
             }
             if (fileBytes < state.done) return Verdict.DISCARD_FILE_MISMATCH
-            if (state.total > 0 && fileBytes >= state.total) return Verdict.ALREADY_COMPLETE
+            if (state.total > 0) {
+                if (fileBytes == state.total) return Verdict.ALREADY_COMPLETE
+                // 比总长还多说明文件被拼接污染或不属于这份负载，作废而不是当成已完成上线。
+                if (fileBytes > state.total) return Verdict.DISCARD_FILE_MISMATCH
+            }
             return Verdict.RESUME
         }
 
@@ -209,9 +215,15 @@ internal data class ResumeState(
          * 不同目标不冲突，也不把 URL 里的字符带进文件名。
          */
         fun partNameFor(targetName: String): String {
+            // 只取 basename 并挡掉 "."/".."：调用方若把服务端元数据（如
+            // Content-Disposition）里的 `../` 或路径分隔符带进来，直接拼进
+            // 文件名会让临时文件逃出下载目录。
+            val base =
+                File(targetName).name.takeIf { it.isNotEmpty() && it != "." && it != ".." }
+                    ?: "download"
             val digest = MessageDigest.getInstance("SHA-256").digest(targetName.toByteArray())
             val tag = digest.take(4).joinToString("") { "%02x".format(it) }
-            return "$targetName.$tag.part"
+            return "$base.$tag.part"
         }
 
         /** sidecar 落在临时文件旁边，名字由临时名派生。 */
@@ -229,15 +241,21 @@ internal data class ResumeState(
         ): Boolean =
             runCatching {
                 sidecar.parentFile?.mkdirs()
-                val tmp = File(sidecar.parentFile, sidecar.name + ".tmp")
+                // 每次写用唯一临时名：固定名会让同一任务的并发写者撞在一起，
+                // 互相覆盖后 rename 出半截/混合的 sidecar。
+                val tmp = File(sidecar.parentFile, sidecar.name + "." + System.nanoTime() + ".tmp")
                 tmp.writeText(state.encode())
-                if (tmp.renameTo(sidecar)) {
-                    true
-                } else {
-                    // 目标已存在时某些文件系统不允许覆盖 rename，先删再试。
-                    sidecar.delete()
-                    tmp.renameTo(sidecar)
-                }
+                val saved =
+                    if (tmp.renameTo(sidecar)) {
+                        true
+                    } else {
+                        // 目标已存在时某些文件系统不允许覆盖 rename，先删再试。
+                        sidecar.delete()
+                        tmp.renameTo(sidecar)
+                    }
+                // 唯一临时名若不清理，反复失败会堆积残留文件。
+                if (!saved) tmp.delete()
+                saved
             }.getOrDefault(false)
 
         fun load(sidecar: File): ResumeState? =

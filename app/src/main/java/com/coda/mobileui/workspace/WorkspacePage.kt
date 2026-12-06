@@ -11,9 +11,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.R
+import com.coda.mobileui.core.AppLog
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.shape.ShapeAppearanceModel
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /** 布局宽度常量。 */
 internal const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
@@ -69,36 +71,78 @@ abstract class WorkspacePage(
 
     // ------------------------------------------------------------ 视图工具
 
-    protected fun dp(value: Float): Int = (value * host.resources.displayMetrics.density).toInt()
+    /**
+     * dp 转 px。
+     *
+     * 直接 toInt() 会把不足 1dp 的值截成 0（例如 0.7dp 的分隔线在 mdpi 上直接消失），
+     * 所以先四舍五入，正数再兜一个 1px 下限。
+     */
+    protected fun dp(value: Float): Int {
+        val px = (value * host.resources.displayMetrics.density).roundToInt()
+        return if (value > 0f) px.coerceAtLeast(1) else px
+    }
 
     protected fun color(attr: Int): Int {
         val value = TypedValue()
-        return if (host.theme.resolveAttribute(attr, value, true)) {
+        if (host.theme.resolveAttribute(attr, value, true)) {
             if (value.resourceId != 0) {
-                androidx.core.content.ContextCompat
+                return androidx.core.content.ContextCompat
                     .getColor(host, value.resourceId)
-            } else {
-                value.data
             }
+            // 解析出来的也可能是维度/浮点等非颜色属性，直接当 ARGB 用会得到无意义的颜色。
+            if (value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT) {
+                return value.data
+            }
+            AppLog.w("WorkspacePage", "主题属性不是颜色值，改用系统主题色兜底：${attrName(attr)}")
         } else {
-            0xFF808080.toInt()
+            AppLog.w("WorkspacePage", "主题里解析不到属性，改用系统主题色兜底：${attrName(attr)}")
         }
+        return fallbackColor(attr)
     }
 
-    protected val surface: Int get() = color(com.google.android.material.R.attr.colorSurface)
+    /**
+     * 属性解析失败时的兜底色。
+     *
+     * 原先写死 0xFF808080：深色主题下偏暗、浅色主题下又和调色板对不上。这里按属性性质
+     * 取系统主题色（表面类用 colorBackground，文字/描边类用 textColorPrimary），都随主题走；
+     * 系统主题色也取不到时才退回中灰。
+     */
+    private fun fallbackColor(attr: Int): Int {
+        val surfaceLike =
+            attr == com.google.android.material.R.attr.colorSurface ||
+                attr == com.google.android.material.R.attr.colorSurfaceContainerLow
+        val systemAttr = if (surfaceLike) android.R.attr.colorBackground else android.R.attr.textColorPrimary
+        val value = TypedValue()
+        if (host.theme.resolveAttribute(systemAttr, value, true)) {
+            if (value.resourceId != 0) {
+                return androidx.core.content.ContextCompat
+                    .getColor(host, value.resourceId)
+            }
+            if (value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT) {
+                return value.data
+            }
+        }
+        return 0xFF808080.toInt()
+    }
 
-    protected val onSurface: Int get() = color(com.google.android.material.R.attr.colorOnSurface)
+    /** 属性名；日志里比一串 0x 数字更好定位。 */
+    private fun attrName(attr: Int): String =
+        runCatching { host.resources.getResourceName(attr) }.getOrDefault("0x${Integer.toHexString(attr)}")
 
-    protected val onSurfaceVariant: Int
-        get() = color(com.google.android.material.R.attr.colorOnSurfaceVariant)
+    // 主题色只解析一次：长列表每行都要取色，逐次 resolveAttribute 会重复分配 TypedValue（OCR r1）。
 
-    protected val primary: Int get() = color(androidx.appcompat.R.attr.colorPrimary)
+    protected val surface: Int by lazy { color(com.google.android.material.R.attr.colorSurface) }
+
+    protected val onSurface: Int by lazy { color(com.google.android.material.R.attr.colorOnSurface) }
+
+    protected val onSurfaceVariant: Int by lazy { color(com.google.android.material.R.attr.colorOnSurfaceVariant) }
+
+    protected val primary: Int by lazy { color(androidx.appcompat.R.attr.colorPrimary) }
 
     /** 卡片底色：与设置页卡片同一档。 */
-    protected val surfaceContainerLow: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerLow)
+    protected val surfaceContainerLow: Int by lazy { color(com.google.android.material.R.attr.colorSurfaceContainerLow) }
 
-    protected val outline: Int get() = color(com.google.android.material.R.attr.colorOutlineVariant)
+    protected val outline: Int by lazy { color(com.google.android.material.R.attr.colorOutlineVariant) }
 
     protected fun column(): LinearLayout =
         LinearLayout(host).apply {
@@ -250,12 +294,22 @@ abstract class WorkspacePage(
         }
         if (click != null) {
             row.setOnClickListener { click() }
-            row.pressFeedback()
         }
         if (longClick != null) {
             row.setOnLongClickListener {
                 longClick()
                 true
+            }
+        }
+        if (click != null || longClick != null) {
+            // 只有长按的行原本既不进焦点、也没有按下反馈（OCR r1）：
+            // DPAD/读屏够不到，长按时也看不出有没有生效。
+            row.isFocusable = true
+            row.pressFeedback()
+            if (click == null) {
+                // pressFeedback 会把行置成可点；长按行没有点击动作，保持不可点，
+                // 免得读屏念成「可点按」而点下去没反应（长按本身由 LONG_CLICKABLE 承担）。
+                row.isClickable = false
             }
         }
         return row
@@ -354,25 +408,54 @@ abstract class WorkspacePage(
                     intArrayOf(it.leftMargin, it.topMargin, it.rightMargin, it.bottomMargin, it.marginStart, it.marginEnd)
                 }
                 row.removeAllViews()
-                inner.forEach { child -> card.addView(child, ViewGroup.LayoutParams(MATCH, WRAP)) }
+                // 子视图自带的 LayoutParams（宽高、边距、对齐、权重）要跟着搬；
+                // 一律换成 MATCH/WRAP 会让源卡片里带权重或边距的内容铺错（OCR r1）。
+                inner.forEach { child ->
+                    card.addView(child, child.layoutParams ?: ViewGroup.LayoutParams(MATCH, WRAP))
+                }
+                // 源卡片自身的视觉与状态也要搬（OCR r1）：底色/描边/阴影/透明度/可用性/
+                // 可见性/无障碍描述，否则调用方给的警示底色之类的状态会丢。
+                card.setCardBackgroundColor(row.cardBackgroundColor)
+                card.strokeWidth = row.strokeWidth
+                card.strokeColor = row.strokeColor
+                card.cardElevation = row.cardElevation
+                card.alpha = row.alpha
+                card.isEnabled = row.isEnabled
+                card.visibility = row.visibility
+                if (row.contentDescription != null) {
+                    card.contentDescription = row.contentDescription
+                }
                 card.setContentPadding(padL, padT, padR, padB)
                 if (margins != null) {
                     (card.layoutParams as? ViewGroup.MarginLayoutParams)?.let { outer ->
-                        outer.setMargins(margins[0], margins[1], margins[2], margins[3])
-                        outer.marginStart = margins[4]
-                        outer.marginEnd = margins[5]
+                        // 源卡片的零边距不该把 groupCard 默认的 16dp 左右留白冲掉（OCR r1），
+                        // 所以只有源值非零才覆盖对应轴；没设过的相对边距会落到 left/right 上、
+                        // 同样读出 0，这里一并跳过。
+                        if (margins[0] != 0) outer.leftMargin = margins[0]
+                        if (margins[1] != 0) outer.topMargin = margins[1]
+                        if (margins[2] != 0) outer.rightMargin = margins[2]
+                        if (margins[3] != 0) outer.bottomMargin = margins[3]
+                        if (margins[4] != 0) outer.marginStart = margins[4]
+                        if (margins[5] != 0) outer.marginEnd = margins[5]
                         card.layoutParams = outer
                     }
                 }
                 if (wasClickable || click != null) {
-                    card.isClickable = true
-                    card.isFocusable = true
                     if (click != null) {
+                        card.isClickable = true
+                        card.isFocusable = true
                         card.setOnClickListener(click)
-                    } else {
+                    } else if (row.hasOnClickListeners()) {
                         // 反射被 hidden-API 拦下时不能静默丢交互（OCR r10）：
-                        // 外壳把事件转发回原卡片，由它自己的监听器处理。
+                        // 原卡片确实挂着监听器，外壳把事件转发回原卡片，由它自己的监听器处理。
+                        card.isClickable = true
+                        card.isFocusable = true
                         card.setOnClickListener { row.performClick() }
+                        AppLog.w("WorkspacePage", "读不到卡片的点击监听器，外壳改为转发事件给原卡片")
+                    } else {
+                        // 原卡片只是被置成了可点、实际没有监听器：再装个空转发，外壳就成了
+                        // 读屏念得出、DPAD 聚得着、点了却没反应的控件（OCR r1），不如不开放点击。
+                        AppLog.w("WorkspacePage", "卡片可点但没有点击监听器，外壳不再接受点击")
                     }
                 }
                 if (longClick != null) {
@@ -495,15 +578,22 @@ abstract class WorkspacePage(
                 .build()
     }
 
-    /** 卡片里的一行：可选图标、标题、副标题、尾部文字。内边距按设置页口径。 */
+    /**
+     * 卡片里的一行：可选图标、标题、副标题、尾部文字。内边距按设置页口径。
+     *
+     * 参数顺序必须与 [listRow] 一致：`click` 放到最后。Kotlin 的尾随 lambda 只会
+     * 绑定到最后一个函数参数，之前 `longClick` 在后，调用点写成
+     * `cardRow(...) { ... }` 时 lambda 静默变成了长按监听，点按完全没反应
+     * （文件页的「上一级 / 新建文件 / 新建文件夹」即因此失效，#1002）。
+     */
     protected fun cardRow(
         iconRes: Int?,
         titleText: String,
         subtitleText: String? = null,
         trailing: String? = null,
         minHeightDp: Int = 48,
-        click: (() -> Unit)? = null,
         longClick: (() -> Unit)? = null,
+        click: (() -> Unit)? = null,
     ): LinearLayout =
         buildRow(
             iconRes = iconRes,

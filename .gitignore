@@ -18,7 +18,7 @@ app/src/main/assets/core/kernel.stamp
 # IDE
 .idea/
 *.iml
-captures/
+.idea/captures/
 .externalNativeBuild/
 .cxx/
 

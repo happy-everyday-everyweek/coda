@@ -10,5 +10,5 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <files-path name="internal_files" path="." />
     <external-files-path name="external_files" path="." />
-    <external-path name="sdcard" path="." />
+    <external-path name="sdcard" path="Coda" />
 </paths>

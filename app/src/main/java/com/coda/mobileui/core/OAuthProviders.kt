@@ -28,7 +28,8 @@ object OAuthProviders {
         val vendor: String,
         val pluginId: String,
         val version: String,
-        val asset: String,
+        /** 默认按命名约定从 pluginId+version 推导；命名不规则时才需要显式覆盖（OCR R1）。 */
+        val asset: String = "${pluginId}_${version}_linux_arm64.zip",
         val size: Long,
         /** 附件的 SHA-256（小写十六进制）：长度相同但内容被改过的包也要拒（OCR #820）。 */
         val sha256: String,
@@ -45,7 +46,8 @@ object OAuthProviders {
     /**
      * 全部供应商。顺序即界面顺序，把用户最可能用到的放前面。
      *
-     * 版本与校验值来自仓库 release-assets 的实际产物，升级插件时同步改这四条路径类字段。
+     * 版本与校验值来自仓库 release-assets 的实际产物，升级插件时同步改 version、size、
+     * sha256 三条（asset 按命名约定从 pluginId+version 自动推导，OCR R1）。
      */
     val all: List<Provider> =
         listOf(
@@ -55,7 +57,6 @@ object OAuthProviders {
                 vendor = "腾讯",
                 pluginId = "workbuddy-provider",
                 version = "0.16.5",
-                asset = "workbuddy-provider_0.16.5_linux_arm64.zip",
                 size = 2_952_859L,
                 sha256 = "8a15e0c189f4d22719b9c2f6bbab2513b58eb34cd038f7a7de0bc5dde36363a7",
                 note = "国内版与国际版统一入口，签到、积分与故障转移由插件负责",
@@ -67,7 +68,6 @@ object OAuthProviders {
                 vendor = "腾讯国际版",
                 pluginId = "workbuddy-ai-provider",
                 version = "0.1.17",
-                asset = "workbuddy-ai-provider_0.1.17_linux_arm64.zip",
                 size = 2_938_717L,
                 sha256 = "738a3598b8e8b823ff735760d026b0e24d290aa61dad2c7193b60b761a1e77db",
                 note = "独立国际站点，扫码登录",
@@ -79,7 +79,6 @@ object OAuthProviders {
                 vendor = "GitHub",
                 pluginId = "copilot-provider",
                 version = "0.1.9",
-                asset = "copilot-provider_0.1.9_linux_arm64.zip",
                 size = 2_889_990L,
                 sha256 = "28156e9704ddb133b619c11793ba760490ab3a4d6c575f0a829716570a843fd3",
                 note = "设备码授权，无需密码，订阅额度直连",
@@ -90,7 +89,6 @@ object OAuthProviders {
                 vendor = "智谱 BigModel",
                 pluginId = "zcode-provider",
                 version = "0.1.32",
-                asset = "zcode-provider_0.1.32_linux_arm64.zip",
                 size = 2_999_216L,
                 sha256 = "ce75d7ff550f7bc7eb9c7886608b793924d552a26de119eded6f1dda17296f80",
                 note = "Coding Plan 订阅，授权后按 Anthropic 协议转出",
@@ -101,7 +99,6 @@ object OAuthProviders {
                 vendor = "阿里 Qoder 国内版",
                 pluginId = "qoderwork-provider",
                 version = "0.9.44",
-                asset = "qoderwork-provider_0.9.44_linux_arm64.zip",
                 size = 2_928_644L,
                 sha256 = "66eed0cab70c200f094e476b08c8dd438013a7346f8456763e0470d91b970bde",
                 note = "设备授权，登录后自动领取试用",
@@ -112,7 +109,6 @@ object OAuthProviders {
                 vendor = "阿里 Qoder 国际版",
                 pluginId = "qoder-ai-provider",
                 version = "0.1.24",
-                asset = "qoder-ai-provider_0.1.24_linux_arm64.zip",
                 size = 2_961_918L,
                 sha256 = "59b06300fba5672fb05ef9e8a557e7410563919ce16d56e6f0c3d4d707643a45",
                 note = "设备授权，含每日签到",
@@ -123,7 +119,6 @@ object OAuthProviders {
                 vendor = "字节跳动",
                 pluginId = "traework-provider",
                 version = "0.2.14",
-                asset = "traework-provider_0.2.14_linux_arm64.zip",
                 size = 2_961_476L,
                 sha256 = "31eded5c8df7673991dfb23a3571b38a09118ed83860ff3f05e881ef2570a6e8",
                 note = "浏览器授权，无需安装桌面端",
@@ -135,7 +130,6 @@ object OAuthProviders {
                 vendor = "Cursor",
                 pluginId = "cursor-provider",
                 version = "0.1.6",
-                asset = "cursor-provider_0.1.6_linux_arm64.zip",
                 size = 3_598_253L,
                 sha256 = "4494db85a7582041bd7fa37dfb7d8f10a695547b6e7cd6bd93a9cf83b6579a75",
                 note = "会话凭据授权，走 Connect-RPC 转译",
@@ -143,15 +137,33 @@ object OAuthProviders {
         )
 
     /**
-     * 按 id 查表。用预先建好的索引而不是 firstOrNull 线性扫描：
-     * 重复 id 会在 [registryIssues] 里被显式报出，而不是静默取第一条（#346）。
+     * 按 id 查表。用预先建好的索引而不是 firstOrNull 线性扫描（#346）。
+     *
+     * 返回 null 表示没有这个 id：能力判定（[usesWorkBuddyGateway]、[usesBrowserLoginSubmit]）
+     * 对未知 id 一律按「非专项能力」兜底并记一条警告，而不是抛异常——session 里存的
+     * providerId 来自落库时点的表，注册表日后收缩/改名后旧会话仍要能走完通用链路。
+     *
+     * 重复 id 在索引里取第一条，并由 [registryIssues] 显式报出，不会静默合并（#346）。
      */
     fun byId(id: String): Provider? = index[id]
 
-    private val index: Map<String, Provider> = all.associateBy { it.id }
+    /**
+     * id → 表项索引。重复 id 保留第一条（first-wins）：
+     * 索引是对象初始化器的一部分，若在构建时对重复抛异常，任何首次访问
+     * （包括 [registryIssues] 自己）都会以 ExceptionInInitializerError 崩掉，
+     * 「自检返回问题列表」的约定反而落空。重复交给 [registryIssues] 报出。
+     */
+    private val index: Map<String, Provider> =
+        buildMap {
+            all.forEach { p -> putIfAbsent(p.id, p) }
+        }
+
+    /** sha256 字段的合法形态：64 位小写十六进制。 */
+    private val SHA256_HEX = Regex("^[0-9a-f]{64}$")
 
     /**
-     * 注册表自检：id/pluginId 唯一、asset 与 pluginId+version 对得上、modelPrefix 可区分。
+     * 注册表自检：id/pluginId 唯一、asset 与 pluginId+version 对得上、modelPrefix 可区分，
+     * 以及装插件要用的三个字段本身合法（asset 非空、size 为正、sha256 是 64 位小写十六进制）。
      *
      * 这些约束原先没有任何校验，写错一条表项只会表现为「某家供应商莫名不工作」。
      * 返回人类可读的问题列表，空列表表示自检通过（#346）。
@@ -169,12 +181,27 @@ object OAuthProviders {
             // 前缀必须同时对上 pluginId 与 version（OCR low #829）：只比 pluginId 时，
             // 升了 version 却忘改 asset/size 会静默通过自检，正是这次审计要抓的配置错误。
             val expectedPrefix = "${p.pluginId}_${p.version}_"
+            if (p.asset.isEmpty()) {
+                issues += "asset 为空：${p.id}"
+            }
             if (!p.asset.startsWith(expectedPrefix)) {
                 issues += "asset 与 pluginId+version 不匹配：${p.id} → ${p.asset}（应为 ${expectedPrefix}…）"
             }
             if (!p.asset.endsWith("_linux_arm64.zip")) {
                 issues += "asset 架构后缀异常：${p.id} → ${p.asset}"
             }
+            // 这三个字段是装插件的闸门（size 与 sha256 挡住等长恶意替换，OCR #820），
+            // 写错只会在安装时才炸——趁自检把格式/取值先抓出来。
+            if (p.size <= 0) {
+                issues += "size 非法（须为正数）：${p.id} → ${p.size}"
+            }
+            if (!SHA256_HEX.matches(p.sha256)) {
+                issues += "sha256 不是 64 位小写十六进制：${p.id} → ${p.sha256}"
+            }
+            // 盲区（OCR R1）：上面只验格式/取值，抓不住「升 version 忘重新导出产物」
+            // 的过期元数据——随包安装路径（ProxyHost.ensurePlugin 的 assets 分支）根本
+            // 不读 size/sha256，只有少见的下载兜底会在安装时才 fail-safe。要真正拦住
+            // 得靠 CI/单测拿 release 实际产物回比（OAuthProvidersRegistryTest），自检无能为力。
         }
         // 前缀两两之间不能相等；包含关系是允许的（ownerOf 按最长匹配处理）。
         val prefixes = all.map { modelPrefix(it) }
@@ -184,6 +211,8 @@ object OAuthProviders {
         return issues
     }
 
+    private const val TAG = "OAuthProviders"
+
     /**
      * 这个供应商是否走独立的 WorkBuddy 网关（[WorkBuddyGateway]）。
      *
@@ -191,7 +220,15 @@ object OAuthProviders {
      * 它自带账号池调度（权重选号、熔断、冷却、积分保底），而插件版是「粘性单账号」，
      * 池子再完善也只有一个号可轮换。其余六家仍走 CLIProxyAPI + 插件，不受影响。
      */
-    fun usesWorkBuddyGateway(id: String): Boolean = byId(id)?.gateway == Gateway.WORKBUDDY
+    fun usesWorkBuddyGateway(id: String): Boolean {
+        val p = byId(id)
+        if (p == null) {
+            // 未知 id（手误、表项被删）按「非 WorkBuddy」兜底走通用链路并记警告：
+            // 这里若抛异常，旧会话轮询会直接崩；静默不记又查不出配置错误。
+            AppLog.w(TAG, "usesWorkBuddyGateway：未知的供应商 id：$id，按通用链路兜底")
+        }
+        return p?.gateway == Gateway.WORKBUDDY
+    }
 
     /**
      * 这个供应商是否走「浏览器授权 + 粘贴回调地址」的自有链路。
@@ -205,7 +242,14 @@ object OAuthProviders {
      * 通用链路（`<pluginId>-auth-url` + get-auth-status 轮询）对它无效，
      * 必须走插件自己的 /browser-login/start 与 bridge 页。
      */
-    fun usesBrowserLoginSubmit(id: String): Boolean = byId(id)?.browserLoginSubmit == true
+    fun usesBrowserLoginSubmit(id: String): Boolean {
+        val p = byId(id)
+        if (p == null) {
+            // 同 [usesWorkBuddyGateway]：未知 id 兜底为 false 并记警告，让配置错误可查。
+            AppLog.w(TAG, "usesBrowserLoginSubmit：未知的供应商 id：$id，按通用链路兜底")
+        }
+        return p?.browserLoginSubmit == true
+    }
 
     /**
      * 模型名归属：命中多个前缀时归最长的那一家。

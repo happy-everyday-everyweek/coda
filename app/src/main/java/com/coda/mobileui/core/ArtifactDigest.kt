@@ -33,7 +33,10 @@ internal object ArtifactDigest {
         return normalize(text.removePrefix("sha256:"))
     }
 
-    /** 严格比对：期望缺失或与 [SHA1_LEN] 长度相同时一律拒绝。 */
+    /**
+     * 严格比对：期望或实际摘要缺失、格式非法（非 64 位十六进制）时一律拒绝。
+     * 长度/字符集校验由 [normalize] 完成，比较过程不提前退出。
+     */
     fun matches(
         expected: String?,
         actual: String?,

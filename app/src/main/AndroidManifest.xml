@@ -2,17 +2,18 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Agent 能力所需的网络与存储权限：模型请求走网络；修改本地文件走外置存储。
-         #4：旧存储权限按 API 分段声明——WRITE 在 API 29+ 无效（scoped storage），
-         READ 在 API 33+ 被 READ_MEDIA_* 取代；maxSdkVersion 防止未来升 targetSdk
-         后带着已废弃权限上架。当前 targetSdk 28（有意选择，见 lint 配置），
-         运行时仍走 legacy 外部存储模型。 -->
+         #4：旧存储权限按 API 分段声明——READ 与 WRITE 的 maxSdkVersion 统一为 32：
+         targetSdk 28 时 API 29-32 仍走 legacy 外部存储模型，WRITE 并非无效，
+         与 READ 对齐才不会出现“能读不能写”；API 33+ 两者均被 READ_MEDIA_*
+         取代。maxSdkVersion 防止未来升 targetSdk 后带着已废弃权限上架。
+         当前 targetSdk 28（有意选择，见 lint 配置）。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="32" />
     <!-- API 33+ 的媒体读取（附件选择器走 SAF 不需要，但直接路径访问需要）。 -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
@@ -43,7 +44,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true"
+            android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".SettingsActivity"
@@ -79,6 +80,11 @@
           应用图标套件：图标颜色跟随主色，通过 activity-alias 暴露多套图标，
           运行时只启用其中一个（PackageManager.setComponentEnabledSetting）。
           默认启用“自动取色”套件，其余在需要时切换。
+
+          不变量：MainActivity 本身不带 MAIN/LAUNCHER 过滤器，桌面入口全部由
+          这些 alias 提供。运行时切换必须“先启用目标 alias，再禁用其余”，
+          目标启用失败要立即中止，任何时刻都至少保住一个可用入口——
+          否则应用会从桌面/启动器列表里彻底消失（切换实现在 AppIconManager）。
         -->
         <activity-alias
             android:name=".LauncherAuto"
@@ -225,7 +231,12 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
-        <!-- Shizuku 的权限代理：授权后应用可借 shell 身份执行系统命令。 -->
+        <!-- Shizuku 的权限代理：授权后应用可借 shell 身份执行系统命令。
+             exported="true" 是 Shizuku 库的硬性要求：服务端（shell/root 身份，
+             不同 UID）要能向这个 provider 注入 binder。本 provider 只被动接收
+             binder，不做 URI 共享，grantUriPermissions 必须保持默认 false。
+             调用方鉴权（按 UID 授权）在 Shizuku 服务端完成，库版本升级时
+             需要重新确认这一约定。 -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"

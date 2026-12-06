@@ -35,22 +35,31 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
-          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
-          cache: gradle
+          # 只装 JDK，不启用内置缓存：它的键按「本仓库全部构建文件哈希」计算，
+          # 任一构建文件改动（如 #880 的 gradle.kts 修复）都会让键失配、缓存全丢，
+          # 冷缓存下插件/依赖解析全部直连官方源，一次网络抖动就整个构建起不来。
+          # 下面的 actions/cache 用固定前缀 + restore-keys 回落：键失配仍能接到
+          # 最近一次缓存；前缀与 setup-java 旧键兼容，dev 的历史缓存可直接续用。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
 
       - name: 准备 Android SDK
-        run: |
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
-          ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          # 安装失败不能用 || true 吞掉（OCR low #26）：错误会延迟到编译步骤才暴露，
-          # 表现为 aapt2 找不到。这里落到日志，再按关键产物是否存在判断真实结果。
-          if ! "$SDKMANAGER" "build-tools;36.0.0" > "$RUNNER_TEMP/sdk-install.log" 2>&1; then
-            if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]; then
-              cat "$RUNNER_TEMP/sdk-install.log" >&2
-              exit 1
-            fi
-          fi
+        id: sdk
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          build-tools: "36.0.0"
+          # compileSdk=36 需要 android.jar；显式装 platform，别指望 runner 镜像自带
+          # 或 AGP 临时下载，保证构建可复现。
+          platforms: "36"
 
       - name: 风格检查（变更文件）
         run: |
@@ -64,11 +73,9 @@ jobs:
           node tools/check-style.mjs $FILES
       - name: 编译 Kotlin 与生成 Python 包
         run: |
-          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          [ -x "$AAPT2" ] || AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           ./gradlew :app:compileDebugKotlin \
             -x installDebugPythonRequirements \
-            -Pandroid.aapt2FromMavenOverride="$AAPT2" \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
             --stacktrace
       - uses: actions/setup-node@v4
         with:
@@ -86,11 +93,9 @@ jobs:
       - name: 运行 Kotlin 单元测试
         id: unit-tests
         run: |
-          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
-          [ -x "$AAPT2" ] || AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
           ./gradlew :app:testDebugUnitTest \
             -x installDebugPythonRequirements \
-            -Pandroid.aapt2FromMavenOverride="$AAPT2" \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
             --stacktrace
       # 失败时上传测试报告：只有命令行摘要看不到断言消息与堆栈，排查全靠猜。
       # OCR #819：v4 artifact 同一 run 内不可变，re-run 会 409 撞名，把真正的
@@ -173,20 +178,31 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
-          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
-          cache: gradle
+          # 同 compile job：内置缓存键随构建文件变化，改用显式缓存 + 前缀回落。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: 准备 Android SDK 与 NDK
-        run: |
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)"
-          ( set +o pipefail; yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 ) || true
-          "$SDKMANAGER" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null 2>&1
-          echo "NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+        id: sdk
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          build-tools: "36.0.0"
+          # 打包要 aapt2 链接资源，需要对应的 platform（compileSdk=36）。
+          platforms: "36"
+          ndk: "28.2.13676358"
 
       - name: 构建 Android 轮子
         run: tools/build-android-wheels.sh
@@ -210,9 +226,8 @@ jobs:
 
       - name: 构建 APK
         run: |
-          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           ./gradlew :app:assembleDebug \
-            -Pandroid.aapt2FromMavenOverride="$AAPT2" \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
             --stacktrace
 
       - uses: actions/upload-artifact@v4

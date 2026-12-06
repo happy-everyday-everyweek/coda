@@ -64,13 +64,20 @@ data class ExtensionManifest(
         /** 释放权限：0755（Kotlin 不支持八进制字面量，写成十进制 493）。 */
         const val MODE_EXECUTABLE = 493
 
+        /** 三个可执行位（owner/group/other 的 x，OCR r10 medium）。 */
+        private const val EXEC_BITS = 0b001001001
+
         /** id 用作目录名与存储键，限制在安全字符集内。 */
         fun isValidId(id: String): Boolean =
             id.isNotEmpty() && id.length <= 96 &&
                 // "." 与 ".." 会被当成当前目录/上级目录，释放路径会跑到扩展目录之外；
                 // 以点开头的隐藏名也一并排除，避免和临时文件混在一起。
                 !id.startsWith(".") &&
-                id.all { it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' }
+                // 只用显式 ASCII 白名单（OCR r10 medium）：isLetterOrDigit 是 Unicode 语义，
+                // 西里尔/希腊同形字符与全角数字都能混过校验，被原样当成目录名与存储键；
+                // 同一个可见 id 的 NFC/NFD 变体还会各自占一个目录。收紧后字符数等于字节数，
+                // 96 的长度上限也不会再越过文件名 255 字节的限制。
+                id.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-' || it == '_' }
 
         /** 解析清单；id 或分类缺失即视为非法清单。 */
         fun parse(text: String): ExtensionManifest? {
@@ -102,6 +109,22 @@ data class ExtensionManifest(
 
         private fun parseBinaries(arr: JSONArray?): List<Binary> {
             if (arr == null) return emptyList()
+            // 先占位所有二进制的落盘路径（OCR r10 medium）：链接可能与「后面声明的」
+            // 二进制路径重名，单趟扫描看不到后者，而 releaseLinks 是先 delete 再建链，
+            // 后写的条目会静默覆盖已释放的文件，结果取决于数组顺序。
+            val taken = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                when (val item = arr.opt(i)) {
+                    is JSONObject -> {
+                        val path = item.optString("path", "").trim()
+                        if (path.isNotEmpty()) taken += relativeKey(path)
+                    }
+
+                    is String -> {
+                        if (item.isNotBlank()) taken += relativeKey(item.trim())
+                    }
+                }
+            }
             val out = mutableListOf<Binary>()
             for (i in 0 until arr.length()) {
                 when (val item = arr.opt(i)) {
@@ -111,8 +134,12 @@ data class ExtensionManifest(
                         out +=
                             Binary(
                                 path = path,
-                                mode = parseMode(item.optString("mode", ""), MODE_EXECUTABLE),
-                                links = parseLinks(item.optJSONArray("links")),
+                                mode = binaryModeOf(item),
+                                links =
+                                    filterConflictingLinks(
+                                        parseLinks(item.optJSONArray("links")),
+                                        taken,
+                                    ),
                             )
                     }
 
@@ -123,6 +150,32 @@ data class ExtensionManifest(
             }
             return out
         }
+
+        /**
+         * 链接目标去重，并与二进制路径互斥。
+         *
+         * 冲突的链接（同一条目里重复、与任一二进制路径重名、与其他二进制的链接重名）
+         * 直接丢弃并留痕：留着会让后释放的链接删掉先释放的文件（OCR r10 medium）。
+         */
+        private fun filterConflictingLinks(
+            links: List<String>,
+            taken: MutableSet<String>,
+        ): List<String> {
+            if (links.isEmpty()) return links
+            val out = mutableListOf<String>()
+            for (link in links) {
+                // 归一化与 ExtensionEngine.releaseLinks 一致：先认反斜杠、再去掉前导 '/'。
+                if (taken.add(relativeKey(link))) {
+                    out += link
+                } else {
+                    AppLog.w("ExtensionManifest", "链接目标与已有路径冲突，已丢弃：$link")
+                }
+            }
+            return out
+        }
+
+        /** 与 ExtensionEngine.releaseBinaries/releaseLinks 相同的相对路径归一化，用于冲突判定。 */
+        private fun relativeKey(path: String): String = path.replace('\\', '/').trimStart('/')
 
         /**
          * JSONArray → 非空字符串列表的单一实现（OCR low #474）：
@@ -140,6 +193,49 @@ data class ExtensionManifest(
 
         /** 别名链接：多调用二进制以多个名字出现，每个名字都是释放后的路径。 */
         private fun parseLinks(arr: JSONArray?): List<String> = stringsOf(arr)
+
+        /**
+         * 读取二进制条目声明的权限。
+         *
+         * 只接受 JSON 字符串形式的八进制文本（`"0755"`）。optString 会把数字 755
+         * 原样转成文本再按八进制解析成 493，而 493 又含非法八进制位、只能回退——
+         * 作者写的是十进制还是八进制无从判断（OCR r10 medium）。类型不符不猜，
+         * 按默认 0755 处理并留痕。
+         *
+         * 落在 binaries 里的条目必须是可执行文件（OCR r10 medium）：`"0"`/`"0644"`
+         * 释放后永远执行不了，错误要等到终端 prepare 才暴露，离清单太远。这里按
+         * 用途收紧，不改动 [parseMode] 的八进制解析语义（见 ExtensionManifestGuardTest）。
+         */
+        private fun binaryModeOf(item: JSONObject): Int =
+            when (val raw = item.opt("mode")) {
+                null, JSONObject.NULL -> {
+                    MODE_EXECUTABLE
+                }
+
+                is String -> {
+                    ensureExecBit(parseMode(raw, MODE_EXECUTABLE), raw)
+                }
+
+                else -> {
+                    AppLog.w(
+                        "ExtensionManifest",
+                        "mode 必须是八进制字符串（如 \"0755\"），收到 ${raw?.javaClass?.simpleName}，已改用 0755",
+                    )
+                    MODE_EXECUTABLE
+                }
+            }
+
+        /** 权限为 0 或没有任一可执行位时，回退 0755 并留痕。 */
+        private fun ensureExecBit(
+            mode: Int,
+            text: String,
+        ): Int {
+            if (mode and EXEC_BITS != 0) return mode
+            if (text.isNotBlank()) {
+                AppLog.w("ExtensionManifest", "二进制权限 '$text' 不含可执行位，已改用 0755")
+            }
+            return MODE_EXECUTABLE
+        }
 
         /** 权限按八进制文本解析（清单里写 `"0755"`）；非法或超出 0777 时回退到默认值。 */
         internal fun parseMode(

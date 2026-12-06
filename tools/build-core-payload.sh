@@ -65,6 +65,9 @@ stream_digest() {
 # 的许可证登记步骤改写，算进指纹会让 stamp 永远对不上、每次都全量重建，还会弄脏工作树。
 kernel_inputs_fingerprint() {
   {
+    # 目标平台决定 SEA 二进制的内容：同一份源码换 CODA_SEA_TARGET 也必须重编，
+    # 否则跳过判定会复用上一目标编出的 $ASSETS/zcode。它同时进入 CI 缓存键。
+    printf 'sea-target %s\n' "$SEA_TARGET"
     printf 'script %s\n' "$(file_digest "$ROOT/tools/build-core-payload.sh")"
     printf 'node-base %s\n' "$(file_digest "$NODE_BASE")"
     # 这些文件换了内容就是换了载荷的运行时输入，必须让跳过判定失效。
@@ -129,6 +132,17 @@ write_payload_manifest() {
     payload_line zcode.cjs
     payload_line node
     payload_line rg
+    # provider 配置与 lib/*.so* 也是随包载荷，指纹里算了它们，清单却漏了：应用拿不到
+    # 摘要把它们纳入解包后核对，改了配置或共享库也可能继续沿用旧解包结果。lib 递归列出，
+    # 与指纹的 *.so* 口径保持一致；payload_line 失败仍走 exit 1 让下面的清理分支接住。
+    payload_line provider/zcode-builtin.json
+    if [ -d "$ASSETS/lib" ]; then
+      find "$ASSETS/lib" -type f -name '*.so*' -print0 \
+        | LC_ALL=C sort -z \
+        | while IFS= read -r -d '' path; do
+            payload_line "${path#"$ASSETS"/}"
+          done
+    fi
   ) > "$tmp" || {
     rm -f "$tmp"
     echo "!! 载荷清单生成失败，保留上一份 payload.txt" >&2
@@ -136,6 +150,25 @@ write_payload_manifest() {
   }
   mv -f "$tmp" "$ASSETS/payload.txt"
   echo "   已写出载荷清单 payload.txt"
+}
+
+# 从 kernel.stamp 里取某个键的值。stamp 格式：第 1 行输入指纹，随后每行 "<键> <sha256>"。
+# 按空白切分后精确比较键名，避免 zcode 与 zcode.cjs 这类前缀互相误匹配。
+stamp_field() {
+  awk -v k="$1" '$1 == k { print $2; exit }' "$STAMP" 2>/dev/null
+}
+
+# 写 kernel.stamp：输入指纹 + 两份产物（zcode / zcode.cjs）的内容摘要。跳过重建前会比对
+# 产物摘要：上一轮若在 cp/chmod 中途失败，旧戳记仍匹配没变的输入，只靠指纹会把半截或
+# 权限没设好的产物当可用载荷。临时文件 + mv 原子写入，失败不会留下半截 stamp。
+write_stamp() {
+  local tmp="$ASSETS/kernel.stamp.tmp.$$"
+  {
+    printf '%s\n' "$INPUTS_FINGERPRINT"
+    printf 'zcode %s\n' "$(file_digest "$ASSETS/zcode")"
+    printf 'zcode.cjs %s\n' "$(file_digest "$ASSETS/zcode.cjs")"
+  } > "$tmp"
+  mv -f "$tmp" "$STAMP"
 }
 
 
@@ -168,9 +201,39 @@ fi
 # 缓存载荷，跳过时取回的就是上一次用同样输入构建出来的产物，不存在陈旧二进制的问题。
 INPUTS_FINGERPRINT="$(kernel_inputs_fingerprint)"
 STAMP="$ASSETS/kernel.stamp"
+
+# 并发保护：同一 checkout 的两次构建会交错 rm/cp/mv 与 stamp 写入，产出的清单/stamp
+# 可能描述来自不同构建的文件。用 flock 把从跳过判定到回填、写戳记的整段串行化。
+# 锁文件放系统临时目录（按仓库绝对路径区分），不在仓库里留下未跟踪文件；进程退出时
+# 文件描述符关闭，锁自动释放。没有 flock 的平台（如 macOS 默认）退化为仅提示。
+if command -v flock >/dev/null 2>&1; then
+  LOCK_FILE="${TMPDIR:-/tmp}/zcode-kernel-payload.$(printf '%s' "$ROOT" | cksum | cut -d ' ' -f1).lock"
+  exec 9>"$LOCK_FILE"
+  if ! flock -w 900 9; then
+    echo "!! 等待内核载荷构建锁超时（另一个构建可能仍在进行）：$LOCK_FILE" >&2
+    exit 1
+  fi
+else
+  echo "   警告：未找到 flock，跳过并发构建保护" >&2
+fi
+
+# 随包发布的可执行文件必须带可执行位。指纹只按内容计算，本地检出或手工 chmod 清掉
+# 可执行位不会改变指纹；若跳过重建，就会把不可用的二进制原样打进载荷，或沿用上一轮
+# 在 chmod 前失败留下的产物。已是可执行位时不动（不改权限、不弄脏工作树），缺了才补回。
+for exe in "$ASSETS/zcode" "$ASSETS/zcode.cjs" "$ASSETS/node" "$ASSETS/rg"; do
+  if [ -f "$exe" ] && [ ! -x "$exe" ]; then
+    echo "   恢复可执行位：$exe"
+    run chmod 0755 "$exe"
+  fi
+done
+
+# 跳过条件：输入指纹一致，且两份产物的内容摘要与 stamp 里记的一致。只比指纹的话，
+# 上一轮在 cp/chmod 中途失败留下的半截产物仍会被当成可用载荷并写进清单。
 if [ "${DRY_RUN:-0}" != "1" ] && [ "${FORCE_REBUILD:-0}" != "1" ] \
   && [ -f "$STAMP" ] && [ -f "$ASSETS/zcode" ] && [ -f "$ASSETS/zcode.cjs" ] \
-  && [ "$(head -n 1 "$STAMP")" = "$INPUTS_FINGERPRINT" ]; then
+  && [ "$(head -n 1 "$STAMP")" = "$INPUTS_FINGERPRINT" ] \
+  && [ "$(stamp_field zcode)" = "$(file_digest "$ASSETS/zcode")" ] \
+  && [ "$(stamp_field zcode.cjs)" = "$(file_digest "$ASSETS/zcode.cjs")" ]; then
   echo "== 内核源码与基础镜像均未变更，跳过重建"
   echo "   输入指纹 : $INPUTS_FINGERPRINT"
   write_payload_manifest
@@ -315,7 +378,7 @@ run chmod 0755 "$ASSETS/zcode" "$ASSETS/zcode.cjs"
 
 if [ "${DRY_RUN:-0}" != "1" ]; then
   write_payload_manifest
-  printf '%s\n' "$INPUTS_FINGERPRINT" > "$STAMP"
+  write_stamp
 fi
 
 if [ "${DRY_RUN:-0}" != "1" ]; then

@@ -83,6 +83,26 @@ class RpcFrameTest {
     }
 
     @Test
+    fun `object result carrying the sentinel key is not treated as wrapped`() {
+        // 业务对象恰好带 __scalar 键时不能被当成标量包装，否则 unwrapped 返回 null、
+        // 真正的载荷被静默丢掉（OCR #920）。
+        val frame = JSONObject().put("result", JSONObject().put("__scalar", true).put("a", 1))
+        val data = RpcFrame.payload(frame)
+        assertFalse(RpcFrame.isWrapped(data))
+        assertEquals(1, data.optInt("a"))
+    }
+
+    @Test
+    fun `wrapper with extra keys is not a wrapped scalar`() {
+        val data =
+            JSONObject()
+                .put(RpcFrame.WRAPPED_KEY, true)
+                .put(RpcFrame.VALUE_KEY, "x")
+                .put("extra", 1)
+        assertFalse(RpcFrame.isWrapped(data))
+    }
+
+    @Test
     fun `missing result yields an empty object`() {
         val data = RpcFrame.payload(JSONObject())
         assertEquals(0, data.length())

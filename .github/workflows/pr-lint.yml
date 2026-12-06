@@ -31,32 +31,47 @@ jobs:
         run: |
           mkdir -p build/lint
           curl -fsSL -o build/lint/ktlint.jar \
-            https://mirrors.huaweicloud.com/repository/maven/com/pinterest/ktlint/ktlint-cli/1.8.0/ktlint-cli-1.8.0-all.jar
+            https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/1.8.0/ktlint-cli-1.8.0-all.jar
           curl -fsSL -o build/lint/detekt.jar \
             https://github.com/detekt/detekt/releases/download/v1.23.8/detekt-cli-1.23.8-all.jar
 
       - name: ktlint 生成 checkstyle 报告
-        continue-on-error: true
         run: |
+          set +e
           java -jar build/lint/ktlint.jar \
             --reporter=checkstyle,output=build/lint/ktlint.xml \
-            app/src || true
-          test -f build/lint/ktlint.xml || printf '<?xml version="1.0" encoding="UTF-8"?>\n<checkstyle version="8.0"/>\n' > build/lint/ktlint.xml
+            "app/src/**/*.kt"
+          status=$?
+          if [ ! -f build/lint/ktlint.xml ]; then
+            echo "::warning::ktlint 未生成报告（exit=$status），本次未执行有效检查"
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n<checkstyle version="8.0"/>\n' > build/lint/ktlint.xml
+          fi
+          exit 0
 
       - name: detekt 生成 checkstyle 报告
-        continue-on-error: true
         run: |
+          set +e
+          # 必须用仓库的 detekt.yml（与 tools/lint.sh 一致）：默认配置会把
+          # MagicNumber / LongMethod / TooGenericExceptionCaught 这类度量规则全部
+          # 当问题报（全仓近 4000 条），淹没真正该看的吞异常、抛泛型异常等缺陷。
           java -jar build/lint/detekt.jar \
             --input app/src \
+            --config detekt.yml \
             --report xml:build/lint/detekt.xml \
-            --max-issues -1 || true
-          test -f build/lint/detekt.xml || printf '<?xml version="1.0" encoding="UTF-8"?>\n<checkstyle version="8.0"/>\n' > build/lint/detekt.xml
+            --max-issues -1
+          status=$?
+          if [ ! -f build/lint/detekt.xml ]; then
+            echo "::warning::detekt 未生成报告（exit=$status），本次未执行有效检查"
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n<checkstyle version="8.0"/>\n' > build/lint/detekt.xml
+          fi
+          exit 0
 
       - uses: reviewdog/action-setup@v1
         with:
           reviewdog_version: latest
 
       - name: reviewdog 发布 ktlint 结果
+        if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -65,6 +80,7 @@ jobs:
             -level=warning -fail-level=none < build/lint/ktlint.xml
 
       - name: reviewdog 发布 detekt 结果
+        if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
