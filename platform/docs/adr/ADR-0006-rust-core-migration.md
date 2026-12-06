@@ -32,7 +32,8 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 3. **工具链与依赖必须精确 pin。**
    `core-rs/rust-toolchain.toml` 固定到 1.75.0 并带 rustfmt/clippy；依赖只允许 `serde` / `serde_json` 这一类
    无运行时负担的库，新增依赖必须在 PR 中给出 license 与体积理由（S2-RUST-007 的第一层）。
-   `cargo metadata` / `cargo deny` 级别的许可审核**尚未接入 CI**，属于未完成项，不得据此标 S2-RUST-007 通过。
+   许可审核目前只有自建的 SPDX 判定（`tools/rust-license-audit.mjs`，已接入 CI）：它拦得住「引入了不允许的许可」，
+   但不做漏洞扫描、不归档 license 文本，因此 S2-RUST-007 只能算部分完成，不得据此宣称通过。
 4. **单写权威靠外部锁与启动握手保证，不靠「记得别同时开」。**
    切换时 Rust 必须先获取数据目录锁、Node 必须已停止；锁与写者信息落到可审计文件（S2-RUST-002/003）。
    该机制尚未实现，`core-rs` 目前**不读写任何用户数据目录**，因此当前不构成双写风险。
@@ -54,7 +55,7 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | Rust SQLite 事件日志/投影 | 未开始 | 存储实现与 `rusqlite` 取舍见未决问题 1 |
 | Rust RPC、单实例锁、订阅回放 | 未开始 | — |
 | Node→Rust dry-run/导入/回滚 | 未开始 | — |
-| 许可审核（cargo-deny） | 未开始 | — |
+| 许可审核 | 部分完成 | `tools/rust-license-audit.mjs`：SPDX 表达式（含括号与 WITH 例外）判定 + workspace 成员许可一致性 + 依赖数量，已接入 CI `rust` job。不做漏洞扫描与 license 文本归档，因此不等于 cargo-deny |
 | 三平台无 Node 运行依赖 | 未开始 | — |
 
 ## 后果

@@ -34,6 +34,7 @@
     "test:pa": "node --test \"test/pa/**/*.test.mjs\"",
     "smoke": "node tools/smoke-clients.mjs",
     "pa:migrate": "node tools/pa-migrate.mjs",
-    "contracts:golden": "node tools/contract-golden.mjs"
+    "contracts:golden": "node tools/contract-golden.mjs",
+    "rust:licenses": "node tools/rust-license-audit.mjs"
   }
 }

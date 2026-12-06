@@ -2,6 +2,7 @@
 name = "pa-contract"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 description = "Coda canonical PA 契约（S2-0101/0104）：与 platform/pa/schema.mjs + merge.mjs 同源"
 
 # S2-0201：Rust 核心迁移的第一个 crate。这里只放「唯一 canonical PA 契约」的领域模型与

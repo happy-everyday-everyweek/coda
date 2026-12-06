@@ -93,3 +93,6 @@ jobs:
       - name: cargo test（与 Node 对拍 golden fixtures）
         working-directory: platform/core-rs
         run: cargo test --all
+      - name: 依赖许可审计（自建零依赖版，S2-RUST-007 第一层）
+        working-directory: platform
+        run: node tools/rust-license-audit.mjs
