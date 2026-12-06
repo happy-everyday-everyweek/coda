@@ -22,7 +22,8 @@ class HighlightCacheTest {
         rules: LanguageRules = rulesA,
         palette: CodePalette = palA,
         length: Int = 10,
-    ) = HighlightCache.Key(buffer, rules, palette, length)
+        revision: Long = 0L,
+    ) = HighlightCache.Key(buffer, rules, palette, length, revision)
 
     @Test
     fun `同一缓冲区同一规则同一配色可复用`() {
@@ -87,10 +88,10 @@ class HighlightCacheTest {
         // Key 改为 WeakReference 持有缓冲区（单例不再钉住最后一个编辑器的全文），
         // 同一实例仍须判为可复用，不同实例仍须拒绝。
         val buffer = StringBuilder("same")
-        val a = HighlightCache.Key(buffer, rulesA, palA, 4)
-        val b = HighlightCache.Key(buffer, rulesA, palA, 4)
+        val a = HighlightCache.Key(buffer, rulesA, palA, 4, 0L)
+        val b = HighlightCache.Key(buffer, rulesA, palA, 4, 0L)
         assertTrue(HighlightCache.reusable(a, b))
-        assertFalse(HighlightCache.reusable(a, HighlightCache.Key(StringBuilder("same"), rulesA, palA, 4)))
+        assertFalse(HighlightCache.reusable(a, HighlightCache.Key(StringBuilder("same"), rulesA, palA, 4, 0L)))
         assertTrue(a.sameBuffer(buffer))
         assertFalse(a.sameBuffer(StringBuilder("same")))
     }

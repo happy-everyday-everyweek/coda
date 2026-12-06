@@ -25,17 +25,17 @@ internal object HighlightCache {
      * 而 `Editable.replace` 会把落在替换区内的 SPAN_EXCLUSIVE_EXCLUSIVE span 全部丢掉——
      * 重扫得到相同 token、diff.remove 为空、什么都不补，那段就永久失去高亮。
      *
-     * 默认值 0L 不安全（OCR medium）：真实调用方漏传 revision 会让等长替换
-     * 退化成「仅按长度判等」，#778 的失效模式原样复发。它只为测试辅助方法
-     * 省参而保留，CodeHighlighter.apply 这类生产调用方必须显式传入
-     * TextWatcher 的单调计数。
+     * revision 没有默认值（OCR #961）：漏传会让等长替换退化成「仅按长度判等」，
+     * #778 的失效模式原样复发；不给默认值让漏传直接编译失败，而不是靠注释约定。
      */
     class Key(
         buffer: Any,
         val rules: LanguageRules,
         val palette: CodePalette,
         val length: Int,
-        val revision: Long = 0L,
+        // 不给默认值（OCR #961）：漏传 revision 会让等长替换退化成「只按长度判等」，
+        // #778 的陈旧 span 问题原样复发。这里让漏传直接编译失败，而不是靠注释约束。
+        val revision: Long,
     ) {
         /**
          * 弱引用持有缓冲区。

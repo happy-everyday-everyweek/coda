@@ -27,8 +27,15 @@ object Extensions {
         // prepare），此时 isLoaded() 已为 true，装载后再判断会漏报；且 ensureLoaded
         // 持有引擎监视器，后台扫描未完成时主线程会整体阻塞。这里只留日志便于发现
         // 漏网的主线程调用点，启动路径仍走后台线程（见 CodaApp）。
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            AppLog.w(TAG, "在主线程触发扩展装载，可能造成卡顿")
+        // 只在真的有装载工作要发生时报警（OCR #945）：引擎已装载、分类也注册过时，
+        // 下面两步都是廉价空操作，无条件 WARN 会把正常的 UI 访问也刷成噪声，
+        // 反而看不出真正的漏网点。附带调用栈便于定位。
+        val onMain = Looper.myLooper() == Looper.getMainLooper()
+        if (onMain && (!registered || !engine.isLoaded())) {
+            AppLog.w(
+                TAG,
+                "在主线程触发扩展装载，可能造成卡顿；调用栈：${android.util.Log.getStackTraceString(Throwable())}",
+            )
         }
         // 只在首个调用注册一次（OCR medium）：引擎是进程级单例，重复的 engine()/
         // terminal() 调用不必每次走 registerCategory 的引擎监视器；并发下两个线程
