@@ -2016,7 +2016,9 @@ class SettingsDetailActivity :
                 com.coda.mobileui.core.DataBackup
                     .validateStaged(this, staged)
             runOnUiThread {
-                val precheck = com.coda.mobileui.core.BackupImportFlow.precheck(precheckFailure)
+                val precheck =
+                    com.coda.mobileui.core.BackupImportFlow
+                        .precheck(precheckFailure)
                 if (precheck is com.coda.mobileui.core.BackupImportFlow.Precheck.Reject) {
                     staged.close()
                     snack("导入失败：${precheck.reason}（未改动任何数据）")
