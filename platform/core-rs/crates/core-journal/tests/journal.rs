@@ -281,3 +281,75 @@ fn session_filtered_read_matches_node_semantics() {
         "unexpected: {invalid}"
     );
 }
+
+#[test]
+fn verify_replay_is_read_only_and_reports_consistency() {
+    let dir = temp_dir("verify");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+    journal
+        .append(event("evt_2", "message", Some("s_1")))
+        .unwrap();
+
+    let report = journal.verify_replay().unwrap();
+    assert!(report.ok, "投影与重放一致时 ok 必须为真");
+    assert_eq!(report.replayed, 2);
+    assert_eq!(report.before.sessions, 1);
+    assert_eq!(report.after.sessions, 1);
+    assert!(report.gaps.is_empty());
+
+    // 关键：校验不得改动现有数据（Node 用 SAVEPOINT 回滚，这里靠不 commit 的事务）。
+    assert_eq!(journal.session_last_seq("s_1").unwrap(), Some(2));
+    assert_eq!(journal.read_since(0, 10).unwrap().len(), 2);
+}
+
+#[test]
+fn verify_replay_detects_drift_without_repairing() {
+    let dir = temp_dir("verify-drift");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal
+        .append(event("evt_1", "session", Some("s_1")))
+        .unwrap();
+
+    // 人为删掉投影行，制造「投影落后于事件」的漂移。
+    {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        conn.execute("DELETE FROM sessions", [])
+            .expect("drop projection");
+    }
+
+    let report = journal.verify_replay().unwrap();
+    assert!(!report.ok, "投影缺失时必须报不一致");
+    assert_eq!(report.before.sessions, 0);
+    assert_eq!(report.after.sessions, 1, "重放能看到本该存在的会话");
+    // 只诊断不修复：校验后投影仍然是缺的，修复要显式调用 rebuild_projection。
+    assert!(journal.session_json("s_1").unwrap().is_none());
+
+    journal.rebuild_projection().unwrap();
+    assert!(journal.session_json("s_1").unwrap().is_some());
+}
+
+#[test]
+fn seq_gaps_are_reported_explicitly() {
+    let dir = temp_dir("gaps");
+    let mut journal = Journal::open(&dir).expect("open journal");
+    for index in 1..=4 {
+        journal
+            .append(event(&format!("evt_{index}"), "session", Some("s_1")))
+            .unwrap();
+    }
+    assert!(journal.seq_gaps().unwrap().is_empty());
+
+    {
+        let conn = rusqlite::Connection::open(journal.path()).expect("open raw sqlite");
+        conn.execute("DELETE FROM events WHERE seq = 3", [])
+            .expect("drop event");
+    }
+
+    assert_eq!(journal.seq_gaps().unwrap(), vec![(3, 3)]);
+    let report = journal.verify_replay().unwrap();
+    assert_eq!(report.gaps, vec![(3, 3)]);
+    assert_eq!(report.replayed, 3);
+}

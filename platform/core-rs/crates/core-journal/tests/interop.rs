@@ -507,3 +507,44 @@ console.log(JSON.stringify({ artifact: journal.getArtifact("a_1"), notification:
         );
     }
 }
+
+/// 重放校验对拍：同一个库，Node `verifyReplay()` 与 Rust `verify_replay()` 结论一致。
+#[test]
+fn replay_verification_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("verify-parity");
+    let node_report = {
+        let journal_url = repo_root().join("platform/core/journal.mjs");
+        let body = format!(
+            "import {{ Journal }} from {journal_url:?};\n\
+             const journal = new Journal({{ dataDir: {data_dir:?} }});\n\
+             journal.open();\n\
+             journal.appendEvent({{ kind: \"session\", sessionId: \"s_1\", ts: \"2026-12-06T00:00:00.000Z\" }});\n\
+             journal.appendEvent({{ kind: \"turn\", sessionId: \"s_1\", payload: {{ turnId: \"t_1\", state: \"started\" }}, ts: \"2026-12-06T00:00:01.000Z\" }});\n\
+             const report = journal.verifyReplay();\n\
+             console.log(JSON.stringify({{ ok: report.ok, replayed: report.replayed }}));\n\
+             journal.close();\n",
+            journal_url = path_to_file_url(&journal_url),
+            data_dir = dir.to_string_lossy(),
+        );
+        let output = Command::new("node")
+            .args(["--input-type=module", "-e", &body])
+            .output()
+            .expect("run node");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str::<serde_json::Value>(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("node json")
+    };
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    let rust_report = journal.verify_replay().expect("verify");
+    assert_eq!(json!(rust_report.ok), node_report["ok"]);
+    assert_eq!(json!(rust_report.replayed), node_report["replayed"]);
+}

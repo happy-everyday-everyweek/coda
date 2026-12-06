@@ -788,6 +788,45 @@ fn project_notification(
     Ok(())
 }
 
+/// 投影各表行数，用于重放前后比对。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionCounts {
+    pub events: i64,
+    pub latest_seq: i64,
+    pub sessions: i64,
+    pub runs: i64,
+    pub turns: i64,
+    pub interactions: i64,
+    pub artifacts: i64,
+    pub notifications: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayVerification {
+    /// 重放后的计数是否与现状一致（notifications 除外，它是有界派生缓存）。
+    pub ok: bool,
+    pub replayed: usize,
+    pub before: ProjectionCounts,
+    pub after: ProjectionCounts,
+    /// 事件 seq 缺口；非空说明日志不完整，重建也补不回来。
+    pub gaps: Vec<(i64, i64)>,
+}
+
+fn counts(conn: &Connection) -> Result<ProjectionCounts, JournalError> {
+    let one =
+        |sql: &str| -> Result<i64, JournalError> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };
+    Ok(ProjectionCounts {
+        events: one("SELECT COUNT(*) FROM events")?,
+        latest_seq: one("SELECT COALESCE(MAX(seq), 0) FROM events")?,
+        sessions: one("SELECT COUNT(*) FROM sessions")?,
+        runs: one("SELECT COUNT(*) FROM runs")?,
+        turns: one("SELECT COUNT(*) FROM turns")?,
+        interactions: one("SELECT COUNT(*) FROM interactions")?,
+        artifacts: one("SELECT COUNT(*) FROM artifacts")?,
+        notifications: one("SELECT COUNT(*) FROM notifications")?,
+    })
+}
+
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
@@ -1236,6 +1275,66 @@ impl Journal {
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
         tx.commit()?;
         Ok(count as usize)
+    }
+
+    /* ------------------------------------------------------------- recovery */
+
+    /// 校验投影：在事务里把六类投影清空后从事件重放，比较前后计数，
+    /// 然后**回滚**——只诊断，绝不破坏现有数据（对齐 Node `verifyReplay`）。
+    /// 顺带报出事件 seq 的缺口：有缺口说明日志本身不完整，重建也不能修复。
+    pub fn verify_replay(&mut self) -> Result<ReplayVerification, JournalError> {
+        let before = counts(&self.conn)?;
+        let gaps = self.seq_gaps()?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM sessions; DELETE FROM runs; DELETE FROM turns; \
+             DELETE FROM interactions; DELETE FROM artifacts; DELETE FROM notifications;",
+            [],
+        )?;
+        let events = read_all_events(&tx)?;
+        let replayed = events.len();
+        for event in &events {
+            project_event(&tx, event)?;
+        }
+        let after = counts(&tx)?;
+        // tx 不 commit：drop 即回滚，原数据保持不变。
+        drop(tx);
+
+        // notifications 是有界派生缓存（Node 会按容量裁剪），不参与一致性判定。
+        let ok = before.sessions == after.sessions
+            && before.runs == after.runs
+            && before.turns == after.turns
+            && before.interactions == after.interactions
+            && before.artifacts == after.artifacts;
+
+        Ok(ReplayVerification {
+            ok,
+            replayed,
+            before,
+            after,
+            gaps,
+        })
+    }
+
+    /// 事件 seq 里缺失的区间；空表示从头到尾连续。
+    pub fn seq_gaps(&self) -> Result<Vec<(i64, i64)>, JournalError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT seq FROM events ORDER BY seq ASC")?;
+        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut gaps = Vec::new();
+        let mut expected = 1;
+        for row in rows {
+            let seq = row?;
+            if seq > expected {
+                gaps.push((expected, seq - 1));
+            }
+            expected = seq + 1;
+        }
+        Ok(gaps)
     }
 
     /* ------------------------------------------------------------- receipts */
