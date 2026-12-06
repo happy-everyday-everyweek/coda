@@ -264,12 +264,12 @@ fn list_filters_by_session_and_orders_by_created_at() {
 fn journal_projection_tracks_artifacts() {
     let dir = temp_dir("journal");
     let data_dir = dir.join("core");
-    let mut journal = core_journal::Journal::open(&data_dir).expect("journal");
+    let journal = core_journal::Journal::open(&data_dir).expect("journal");
     let mut store = ArtifactStore::open(&dir, 256).expect("open");
     let mut opts = options("tracked.txt");
     opts.session_id = Some("s_1".to_string());
     let record = store
-        .put_buffer(b"tracked", opts, NOW, Some(&mut journal))
+        .put_buffer(b"tracked", opts, NOW, Some(&journal))
         .expect("put");
     let id = record["id"].as_str().unwrap().to_string();
 

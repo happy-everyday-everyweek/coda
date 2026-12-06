@@ -136,7 +136,7 @@ impl Journal {
     }
 
     /// 受理命令：幂等落库为 `accepted`（已过期则直接 `expired`）。
-    pub fn accept_command(&mut self, input: AcceptCommand) -> Result<AcceptOutcome, JournalError> {
+    pub fn accept_command(&self, input: AcceptCommand) -> Result<AcceptOutcome, JournalError> {
         if !COMMAND_KINDS.contains(&input.kind.as_str()) {
             return Err(JournalError::Validation(format!(
                 "unknown command kind: {}",
@@ -203,7 +203,7 @@ impl Journal {
     }
 
     /// accepted → dispatched。已终态或已 dispatched 时幂等返回原收据。
-    pub fn dispatch_command(&mut self, id: &str, at: &str) -> Result<Receipt, JournalError> {
+    pub fn dispatch_command(&self, id: &str, at: &str) -> Result<Receipt, JournalError> {
         let Some(existing) = self.receipt_row(id)? else {
             return Err(JournalError::Validation(format!("unknown command: {id}")));
         };
@@ -236,7 +236,7 @@ impl Journal {
 
     /// 结算到终态。必须已 dispatched；已终态幂等返回原收据。
     pub fn settle_command(
-        &mut self,
+        &self,
         id: &str,
         state: &str,
         result: Value,
@@ -277,7 +277,7 @@ impl Journal {
 
     /// 结果未知：只能从 dispatched 进入，且永不重试副作用。
     pub fn mark_command_unknown(
-        &mut self,
+        &self,
         id: &str,
         reason: &str,
         at: &str,
@@ -302,7 +302,7 @@ impl Journal {
     /// 契约状态机不允许 accepted 直接跳 superseded（只能先 dispatched），
     /// 但 SPEC 11.5 要求新命令可以让尚未执行的旧命令失效——与 Node 一致，这里显式放开 accepted。
     pub fn supersede_command(
-        &mut self,
+        &self,
         old_id: &str,
         superseded_by: Option<&str>,
         at: &str,
@@ -341,7 +341,7 @@ impl Journal {
     ///
     /// 除恢复外不要调用它：普通路径必须走 `settle_command`。
     fn settle_after_crash(
-        &mut self,
+        &self,
         id: &str,
         state: &str,
         error: Value,
@@ -366,12 +366,7 @@ impl Journal {
         Ok(())
     }
 
-    fn supersede_within(
-        &mut self,
-        old_id: &str,
-        new_id: &str,
-        at: &str,
-    ) -> Result<(), JournalError> {
+    fn supersede_within(&self, old_id: &str, new_id: &str, at: &str) -> Result<(), JournalError> {
         let Some(existing) = self.receipt_row(old_id)? else {
             return Ok(());
         };
@@ -421,7 +416,7 @@ impl Journal {
     /// 关键不变量：**`dispatched` 一律进 `unknown`，不冒充 succeeded 也不冒充 failed**。
     /// 副作用可能已经发生，我们不能凭「没记到结果」就断言它没发生。
     pub fn recover_receipts_after_crash(
-        &mut self,
+        &self,
         now: &str,
         reason: &str,
     ) -> Result<CrashRecovery, JournalError> {

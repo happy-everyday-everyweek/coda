@@ -40,6 +40,7 @@ pub mod methods {
     pub const RESUME: &str = "core.resume";
     pub const SNAPSHOT: &str = "core.snapshot";
     pub const DIAGNOSTICS: &str = "core.diagnostics";
+    pub const COMMAND: &str = "core.command";
     pub const CAPABILITY_MATRIX: &str = "core.capabilityMatrix";
     // provisional：终端回放与成果读取（CORE-111/112），与 Node 的实现对齐。
     pub const TERMINAL_READ: &str = "core.terminal.read";
@@ -98,8 +99,40 @@ pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
     )
 }
 
+/// 可变分派：`core.command` 会写收据与投影，需要可变借用。
+pub fn handle_mut(
+    services: &mut crate::services::CoreServices<'_>,
+    message: &Value,
+) -> Option<Value> {
+    handle_mut_with(services, None, message)
+}
+
+/// 可变分派 + 可变成果存储（`core.command` 的 `artifact.put` 需要）。
+pub fn handle_mut_with(
+    services: &mut crate::services::CoreServices<'_>,
+    artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    message: &Value,
+) -> Option<Value> {
+    let readonly = crate::services::CoreServices {
+        journal: services.journal,
+        terminal: services.terminal,
+        artifacts: services.artifacts,
+        adapters: services.adapters.clone(),
+    };
+    dispatch(Some(services), artifacts, &readonly, message)
+}
+
 /// 带服务容器的分派。终端/成果未接上时，对应方法明确报不可用。
 pub fn handle_with(services: &crate::services::CoreServices<'_>, message: &Value) -> Option<Value> {
+    dispatch(None, None, services, message)
+}
+
+fn dispatch(
+    mutable: Option<&mut crate::services::CoreServices<'_>>,
+    artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    services: &crate::services::CoreServices<'_>,
+    message: &Value,
+) -> Option<Value> {
     let journal = services.journal;
     let Some(object) = message.as_object() else {
         return Some(validation("request must be a JSON object"));
@@ -125,6 +158,15 @@ pub fn handle_with(services: &crate::services::CoreServices<'_>, message: &Value
         methods::SNAPSHOT => snapshot_response(services, id, &params),
         methods::SUBSCRIBE => subscribe(journal, id, &params),
         methods::DIAGNOSTICS => diagnostics(journal, id),
+        methods::COMMAND => match mutable {
+            Some(mutable) => command(mutable, artifacts, id, &params),
+            None => rpc_error(
+                id,
+                errors::UNSUPPORTED_CAPABILITY,
+                "core.command requires a mutable core (not available in read-only dispatch)",
+                Some("UNSUPPORTED_CAPABILITY"),
+            ),
+        },
         methods::CAPABILITY_MATRIX => rpc_result(
             id,
             json!({
@@ -984,4 +1026,65 @@ pub fn base64(data: &[u8]) -> String {
         });
     }
     out
+}
+
+/// `core.command`：归一化 → 收据状态机 → 处理器。
+///
+/// 客户端既读顶层常用字段（`artifactId`/`terminalId` 等），也读完整 `result`。
+fn command(
+    services: &mut crate::services::CoreServices<'_>,
+    artifacts: Option<&mut crate::artifacts::ArtifactStore>,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let normalized = match crate::commands::normalize(params) {
+        Ok(value) => value,
+        Err(error) => {
+            return rpc_error(
+                id,
+                errors::INVALID_PARAMS,
+                &error.message,
+                Some("INVALID_ARGUMENT"),
+            )
+        }
+    };
+    let now = crate::time::now_iso();
+    match crate::commands::dispatch_with(services, artifacts, &normalized, &now) {
+        Ok(outcome) => {
+            let mut result = json!({
+                "commandId": outcome.receipt["commandId"],
+                "kind": outcome.receipt["kind"],
+                "state": outcome.receipt["state"],
+                "receipt": outcome.receipt,
+                "result": outcome.result,
+                "deduped": outcome.deduped,
+            });
+            // 顶层常用字段：客户端不必解包 result 就能拿到 id
+            if let Some(flat) = outcome.result.as_object() {
+                for key in [
+                    "sessionId",
+                    "turnId",
+                    "terminalId",
+                    "artifactId",
+                    "interactionId",
+                    "workspaceId",
+                    "model",
+                    "duplicate",
+                    "stopped",
+                    "reason",
+                ] {
+                    if let Some(value) = flat.get(key) {
+                        result[key] = value.clone();
+                    }
+                }
+            }
+            rpc_result(id, result)
+        }
+        Err(error) => rpc_error(
+            id,
+            rpc_code_for(error.code),
+            &error.message,
+            Some(error.code),
+        ),
+    }
 }

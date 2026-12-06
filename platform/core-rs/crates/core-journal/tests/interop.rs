@@ -842,7 +842,7 @@ fn receipt_lifecycle_matches_node() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut journal = Journal::open(&dir).expect("open journal");
+    let journal = Journal::open(&dir).expect("open journal");
     let rust_dispatched = journal
         .dispatch_command("cmd_1", "2026-12-06T00:00:05.000Z")
         .expect("rust sees dispatched");
@@ -1856,6 +1856,128 @@ fn call_rpc(
     params: Value,
 ) -> Value {
     core_journal::rpc::handle_with(
+        services,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+    )
+    .expect("response")
+}
+
+/// `core.command` 对拍：同一条命令分别交给 Node 与 Rust，比较结果形状与收据状态。
+///
+/// 关注两件容易做错的事：顶层扁平字段集合（客户端不解包就能用），
+/// 以及重复投递必须返回原收据、不产生第二个副作用。
+#[test]
+fn command_dispatch_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let server_url = path_to_file_url(&repo_root().join("platform/core/server.mjs"));
+    let dir = temp_dir("command-parity");
+    let node_dir = temp_dir("command-parity-node");
+    let workspace_path = dir.to_string_lossy().to_string();
+
+    let script = format!(
+        "import {{ createRpcServer }} from {server_url:?};\n\
+         const objects = new Map();\n\
+         const journal = {{\n\
+           listSessions: () => [], getObject: (k, id) => objects.get(`${{k}}:${{id}}`) ?? null,\n\
+           putObject: (k, v) => {{ objects.set(`${{k}}:${{v.id}}`, v); return v; }},\n\
+           listTurns: () => [], listRuns: () => [], listArtifacts: () => [], listObjects: () => [],\n\
+         }};\n\
+         const receipts = {{\n\
+           countByState: () => ({{}}),\n\
+           accept: (input) => ({{ receipt: {{ commandId: input.id ?? \"cmd_x\", kind: input.kind, state: \"accepted\" }}, deduped: false }}),\n\
+           dispatch: (id) => ({{ receipt: {{ commandId: id, state: \"dispatched\" }} }}),\n\
+           settle: (id, state, payload) => ({{ commandId: id, state, result: payload?.result ?? null, error: payload?.error ?? null }}),\n\
+         }};\n\
+         const server = createRpcServer({{\n\
+           journal, receipts,\n\
+           bus: {{ subscribe: () => () => {{}}, publish: () => {{}} }},\n\
+           diagnostics: {{ log: () => {{}}, recordError: () => {{}}, snapshot: () => ({{}}) }},\n\
+           notifications: {{ list: () => [] }}, adapters: [],\n\
+           terminal: {{ list: () => [], capabilities: () => ({{ pty: false }}), open: () => ({{ id: \"run_1\" }}) }},\n\
+           artifacts: {{ list: () => [], stat: () => ({{}}), readChunk: () => ({{}}) }},\n\
+           workspaces: {{\n\
+             create: async ({{ path }}) => ({{ id: \"ws_1\", path, deviceId: \"dev_1\", environmentId: \"env_1\", label: \"x\", repo: {{}} }}),\n\
+           }},\n\
+         }});\n\
+         const created = await server.handleRpc({{ jsonrpc: \"2.0\", id: 1, method: \"core.command\", params: {{\n\
+           id: \"cmd_ws\", kind: \"workspace.create\", payload: {{ path: {workspace_path:?} }},\n\
+         }} }});\n\
+         const unsupported = await server.handleRpc({{ jsonrpc: \"2.0\", id: 2, method: \"core.command\", params: {{\n\
+           id: \"cmd_bad\", kind: \"not.a.real.kind\", payload: {{}},\n\
+         }} }});\n\
+         console.log(JSON.stringify({{\n\
+           createdKeys: Object.keys(created.result).sort(),\n\
+           createdState: created.result.state,\n\
+           unsupportedCode: unsupported.error?.code ?? null,\n\
+           unsupportedCoreCode: unsupported.error?.data?.coreCode ?? null,\n\
+         }}));\n",
+        server_url = server_url,
+        workspace_path = workspace_path,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    // Rust 侧
+    let journal = Journal::open(&node_dir).expect("journal");
+    let mut services = core_journal::services::CoreServices::journal_only(&journal);
+    let created = call_rpc_mut(
+        &mut services,
+        "core.command",
+        json!({ "id": "cmd_ws", "kind": "workspace.create", "payload": { "path": workspace_path } }),
+    );
+    let unsupported = call_rpc_mut(
+        &mut services,
+        "core.command",
+        json!({ "id": "cmd_bad", "kind": "not.a.real.kind", "payload": {} }),
+    );
+
+    // 顶层字段集合必须一致
+    assert_eq!(
+        sorted_keys(&created["result"]),
+        node["createdKeys"],
+        "core.command 顶层字段集合"
+    );
+    assert_eq!(created["result"]["state"], node["createdState"]);
+
+    // 不支持的命令类型：错误码与内部原因必须一致
+    assert_eq!(unsupported["error"]["code"], node["unsupportedCode"]);
+    assert_eq!(
+        unsupported["error"]["data"]["coreCode"],
+        node["unsupportedCoreCode"]
+    );
+
+    // 重复投递：必须是 deduped 且不产生第二个工作区
+    let again = call_rpc_mut(
+        &mut services,
+        "core.command",
+        json!({ "id": "cmd_ws", "kind": "workspace.create", "payload": { "path": workspace_path } }),
+    );
+    assert_eq!(again["result"]["deduped"], json!(true));
+    assert_eq!(
+        journal.list_objects("workspace", 10).expect("list").len(),
+        1,
+        "重投不能创建第二个工作区"
+    );
+}
+
+fn call_rpc_mut(
+    services: &mut core_journal::services::CoreServices<'_>,
+    method: &str,
+    params: Value,
+) -> Value {
+    core_journal::rpc::handle_mut(
         services,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
     )

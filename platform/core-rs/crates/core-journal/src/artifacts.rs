@@ -161,7 +161,7 @@ impl ArtifactStore {
         sha256: &str,
         size: u64,
         now: &str,
-        journal: Option<&mut Journal>,
+        journal: Option<&Journal>,
     ) -> Result<Value, ArtifactError> {
         let id = options
             .id
@@ -200,7 +200,7 @@ impl ArtifactStore {
         data: &[u8],
         options: PutOptions,
         now: &str,
-        journal: Option<&mut Journal>,
+        journal: Option<&Journal>,
     ) -> Result<Value, ArtifactError> {
         let sha256 = sha256::digest_hex(data);
         self.write_blob(data, &sha256)?;
@@ -213,7 +213,7 @@ impl ArtifactStore {
         file_path: &Path,
         mut options: PutOptions,
         now: &str,
-        journal: Option<&mut Journal>,
+        journal: Option<&Journal>,
     ) -> Result<Value, ArtifactError> {
         let stat = std::fs::metadata(file_path).map_err(|_| {
             ArtifactError::NotFound(format!("file not found: {}", file_path.display()))

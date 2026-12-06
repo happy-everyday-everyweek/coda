@@ -249,7 +249,7 @@ fn diagnostics_reports_journal_level_facts() {
 #[test]
 fn diagnostics_counts_commands_by_state() {
     use core_journal::receipts::AcceptCommand;
-    let mut journal = journal_with_events("diagnostics-commands", 1);
+    let journal = journal_with_events("diagnostics-commands", 1);
     for (index, state) in ["succeeded", "failed"].iter().enumerate() {
         let id = format!("cmd_{index}");
         journal

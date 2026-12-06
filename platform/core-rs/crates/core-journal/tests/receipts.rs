@@ -31,7 +31,7 @@ fn command(id: &str, kind: &str) -> AcceptCommand {
 
 #[test]
 fn accept_is_idempotent_per_command_id() {
-    let mut journal = journal("accept");
+    let journal = journal("accept");
     let first = journal
         .accept_command(command("cmd_1", "turn.send"))
         .expect("accept");
@@ -50,7 +50,7 @@ fn accept_is_idempotent_per_command_id() {
 
 #[test]
 fn unknown_command_kind_is_rejected() {
-    let mut journal = journal("bad-kind");
+    let journal = journal("bad-kind");
     let error = journal
         .accept_command(command("cmd_1", "not.a.kind"))
         .expect_err("unknown kind must be rejected");
@@ -63,7 +63,7 @@ fn unknown_command_kind_is_rejected() {
 
 #[test]
 fn expired_on_accept_goes_straight_to_terminal() {
-    let mut journal = journal("expired-accept");
+    let journal = journal("expired-accept");
     let mut input = command("cmd_1", "turn.send");
     input.expires_at = input.created_at.clone();
     let outcome = journal.accept_command(input).expect("accept");
@@ -77,7 +77,7 @@ fn expired_on_accept_goes_straight_to_terminal() {
 
 #[test]
 fn dispatch_then_settle_follows_the_state_machine() {
-    let mut journal = journal("dispatch-settle");
+    let journal = journal("dispatch-settle");
     journal
         .accept_command(command("cmd_1", "turn.send"))
         .expect("accept");
@@ -111,7 +111,7 @@ fn dispatch_then_settle_follows_the_state_machine() {
 
 #[test]
 fn settle_requires_dispatched_and_terminal_target() {
-    let mut journal = journal("settle-guards");
+    let journal = journal("settle-guards");
     journal
         .accept_command(command("cmd_1", "turn.send"))
         .expect("accept");
@@ -149,7 +149,7 @@ fn settle_requires_dispatched_and_terminal_target() {
 
 #[test]
 fn unknown_is_a_real_terminal_state() {
-    let mut journal = journal("unknown");
+    let journal = journal("unknown");
     journal
         .accept_command(command("cmd_1", "turn.send"))
         .expect("accept");
@@ -188,7 +188,7 @@ fn unknown_is_a_real_terminal_state() {
 
 #[test]
 fn supersede_marks_old_command_and_links_new_one() {
-    let mut journal = journal("supersede");
+    let journal = journal("supersede");
     journal
         .accept_command(command("cmd_old", "turn.send"))
         .expect("accept old");
@@ -208,7 +208,7 @@ fn supersede_marks_old_command_and_links_new_one() {
 
 #[test]
 fn dispatched_command_can_also_be_superseded() {
-    let mut journal = journal("supersede-dispatched");
+    let journal = journal("supersede-dispatched");
     journal
         .accept_command(command("cmd_old", "turn.send"))
         .expect("accept");
@@ -225,7 +225,7 @@ fn dispatched_command_can_also_be_superseded() {
 
 #[test]
 fn terminal_command_is_not_resettled() {
-    let mut journal = journal("idempotent-terminal");
+    let journal = journal("idempotent-terminal");
     journal
         .accept_command(command("cmd_1", "turn.send"))
         .expect("accept");

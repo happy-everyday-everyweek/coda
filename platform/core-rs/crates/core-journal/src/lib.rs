@@ -14,6 +14,7 @@
 //!
 //! 本 crate 只读写 `<dataDir>/core.sqlite`，跨进程单写权威由数据目录锁保证（S2-0204）。
 pub mod artifacts;
+pub mod commands;
 pub mod lock;
 pub mod receipts;
 pub mod recovery;
@@ -1406,7 +1407,7 @@ impl Journal {
     ///
     /// 成果是**内容**而不是**对话**：写文件不产生对话事件，但列表查询要能看到它。
     /// 合并规则与 Node 一致：已有记录为底、新字段覆盖、去掉 null/undefined 字段。
-    pub fn upsert_artifact(&mut self, input: Value) -> Result<Value, JournalError> {
+    pub fn upsert_artifact(&self, input: Value) -> Result<Value, JournalError> {
         let object = input.as_object().cloned().ok_or_else(|| {
             JournalError::Validation("artifact must be a plain object".to_string())
         })?;
@@ -1491,7 +1492,7 @@ impl Journal {
     }
 
     /// 写 `objects` 投影（device / environment / workspace / …），对齐 Node `putObject`。
-    pub fn put_object(&mut self, kind: &str, object: &Value) -> Result<Value, JournalError> {
+    pub fn put_object(&self, kind: &str, object: &Value) -> Result<Value, JournalError> {
         if kind.is_empty() {
             return Err(JournalError::Validation(
                 "object kind is required".to_string(),
