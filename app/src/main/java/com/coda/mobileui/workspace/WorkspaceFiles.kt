@@ -45,9 +45,16 @@ object WorkspaceFiles {
      * 解析结果按进程缓存（OCR #821）：声明在运行期不变，canShare/explain
      * 落在文件打开路径上，不能每次都重开 XmlResourceParser + canonicalPath。
      */
-    @Volatile private var rootsCache: List<File>? = null
+    @Volatile private var rootsCache: RootsState? = null
 
-    private fun sharedRoots(context: Context): List<File> {
+    /** 根目录解析结果；[Broken] 表示配置本身不可用（不是「文件不在范围内」）。 */
+    private sealed class RootsState {
+        data class Ready(val roots: List<File>) : RootsState()
+
+        data class Broken(val reason: String) : RootsState()
+    }
+
+    private fun sharedRoots(context: Context): RootsState {
         rootsCache?.let { return it }
         val app = context.applicationContext ?: context
         val out = mutableListOf<File>()
@@ -56,7 +63,9 @@ object WorkspaceFiles {
             // fail-closed（OCR #821）：解析失败时退回更宽的内置列表，会重新引入
             // 「canShare 说行、FileProvider 抛异常」的分裂。宁可全部拒绝。
             AppLog.w("WorkspaceFiles", "无法打开 file_paths.xml，按不可共享处理")
-            return emptyList()
+            // 配置读不出来是确定性错误：所有分享都会失败，必须报 ProviderError，
+            // 不能让调用方误以为只是「这个文件不在范围内」（OCR #993）。
+            return RootsState.Broken("无法打开 file_paths.xml")
         }
         var anyBaseNull = false
         val parsed =
@@ -104,12 +113,12 @@ object WorkspaceFiles {
         runCatching { parser.close() }
         if (parsed.isFailure) {
             AppLog.w("WorkspaceFiles", "解析 file_paths.xml 失败，按不可共享处理：${parsed.exceptionOrNull()?.message}")
-            return emptyList()
+            return RootsState.Broken("解析 file_paths.xml 失败：${parsed.exceptionOrNull()?.message}")
         }
         // 解析成功且根齐全才建缓存；失败或根缺失不缓存，让下次调用还能重试。
-        val roots = out.toList()
-        if (!anyBaseNull) rootsCache = roots
-        return roots
+        val state = RootsState.Ready(out.toList())
+        if (!anyBaseNull) rootsCache = state
+        return state
     }
 
     /**
@@ -123,8 +132,11 @@ object WorkspaceFiles {
         file: File,
     ): Boolean {
         val target = runCatching { file.canonicalPath }.getOrNull() ?: return false
+        // 配置坏掉时不是「不在范围内」，但 canShare 只能回答布尔值，这里保守判否；
+        // 需要区分原因时走 explain（OCR #993）。
+        val state = sharedRoots(context) as? RootsState.Ready ?: return false
         // sharedRoots 返回的已是 canonical 根，这里不再逐个做 syscall。
-        return sharedRoots(context).any { root ->
+        return state.roots.any { root ->
             // root-path 声明的根是 File("/")，path 为 "/"：直接拼分隔符会得到 "//"，
             // 任何真实路径都匹配不上，整个根被判 OutOfScope（OCR medium）。
             // FileProvider 的 SimplePathStrategy 用不带分隔符的 startsWith(rootPath) 比较，
@@ -150,6 +162,9 @@ object WorkspaceFiles {
         context: Context,
         file: File,
     ): Result {
+        // 配置损坏优先于范围判断：告诉用户「换个方式打开」是把确定性 Provider 故障
+        // 伪装成文件位置问题（OCR #993）。
+        (sharedRoots(context) as? RootsState.Broken)?.let { return Result.ProviderError(it.reason) }
         if (!canShare(context, file)) return Result.OutOfScope
         return try {
             Result.Ok(FileProvider.getUriForFile(context, authority(context), file))
