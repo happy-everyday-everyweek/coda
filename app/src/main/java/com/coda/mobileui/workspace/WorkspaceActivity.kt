@@ -1143,7 +1143,24 @@ class WorkspaceActivity : BaseActivity() {
         // saveState() 要读当前页面的 UI 状态，只能在主线程收；
         // 序列化与写盘挪到后台，切标签、开新标签都会走到这里，
         // 主线程同步写文件没必要。
-        for (entry in tabs) entry.data.state = entry.page.saveState()
+        for (entry in tabs) {
+            // 原地更新而不是换对象（OCR #964）：页面在构造时捕获了 state 引用
+            // （EditorPage.title/subtitle、GitPage、OverviewPage 都直接读它），
+            // 一旦换成新 JSONObject，宿主后续的改动（onFilesMoved 改 path、
+            // onFilesDeleted 删 path）就落在新对象上，页面标题永远停在首次持久化
+            // 之前的值。保留同一实例、只替换内容，页面与标签栏读到的才是同一份。
+            val fresh = entry.page.saveState()
+            val target = entry.data.state
+            if (fresh === target) continue
+            val stale =
+                target
+                    .keys()
+                    .asSequence()
+                    .toList()
+                    .filter { !fresh.has(it) }
+            stale.forEach { target.remove(it) }
+            fresh.keys().asSequence().forEach { key -> target.put(key, fresh.opt(key)) }
+        }
         // 快照必须深拷贝（OCR #991）：tabs.map { it.data } 里装的是同一批 state 引用，
         // 后台线程序列化时主线程仍会改它们（openEditor 写 markdown、文件移动改 path）。
         // org.json 不是线程安全的，并发改+序列化会抛异常或写出撕裂的快照。

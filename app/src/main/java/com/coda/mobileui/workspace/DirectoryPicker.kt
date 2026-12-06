@@ -102,17 +102,16 @@ object DirectoryPicker {
             prune()
             return
         }
-        // 监听器被 anchor 所在的视图树持有，而视图树又属于这个 sheet（OCR low #828）：
-        // 直接捕获 sheet 会形成一条自己不断开的引用链。改持弱引用，视图分离时能清就清，
-        // 取不到说明宿主已被回收，条目交给 prune。
-        val weakSheet = java.lang.ref.WeakReference(sheet)
+        // 视图分离时**只回收已死的弱引用**，不删活着的宿主（OCR #960）：
+        // CodaSheet.show() 会先移除旧根视图（触发 onViewDetachedFromWindow）再对同一个
+        // 实例重新调 contentBlock，就地 navigate 也会重建内容。若分离即 removeDir，
+        // 重新显示时会退回 startAt，用户浏览到的目录被清掉。真正的清理由 onDismiss
+        // 与确认路径负责；未被显式关闭的宿主由弱引用在 GC 后由 prune 收走。
         anchor.addOnAttachStateChangeListener(
             object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) = Unit
 
                 override fun onViewDetachedFromWindow(v: View) {
-                    weakSheet.get()?.let { removeDir(it) }
-                    weakSheet.clear()
                     v.removeOnAttachStateChangeListener(this)
                     prune()
                 }
