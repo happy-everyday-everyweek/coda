@@ -405,8 +405,15 @@ object WorkBuddyGateway {
                 val tail = logTail(log)
                 val alive = proc.isAlive
                 terminate(proc)
-                process = null
-                ready = false
+                // 清状态也要进锁（OCR #940）：裸写与 stop() 竞争——stop 可能刚读到
+                // 这个引用并准备 terminate，这边把字段置空后双方各自 terminate 一次；
+                // 也可能 stop 记下停止意图后这里又把 ready 改回不一致的组合。
+                synchronized(stateLock) {
+                    // 只在字段仍指向本进程时清：期间若已有新的 start 发布了新进程，
+                    // 不能把它的引用抹掉。
+                    if (process === proc) process = null
+                    ready = false
+                }
                 val msg = (if (alive) "网关启动超时（30 秒内未应答）" else "网关进程退出") + tail
                 lastError = msg
                 AppLog.i(
@@ -429,9 +436,15 @@ object WorkBuddyGateway {
             AppLog.i("WorkBuddyGateway", "就绪：port=$port 耗时 ${elapsed}ms")
             return true
         } catch (t: Throwable) {
-            process?.let { terminate(it) }
-            process = null
-            ready = false
+            // 取引用与清字段在同一把锁里完成（OCR #940）：否则 stop() 可能已经
+            // 认领并 terminate 了同一个进程，这里再 terminate 一次。
+            val dying: Process?
+            synchronized(stateLock) {
+                dying = process
+                process = null
+                ready = false
+            }
+            dying?.let { terminate(it) }
             val msg = "网关启动失败：${t.message ?: t.javaClass.simpleName}"
             lastError = msg
             AppLog.e("WorkBuddyGateway", "启动抛异常：$msg", t)
