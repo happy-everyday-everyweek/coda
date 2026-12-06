@@ -77,28 +77,31 @@ class SettingsStore private constructor(
      * 斜杠命令最近使用（最多 5 个，去重）。
      *
      * 存储用 JSON 数组：逗号分隔会把含逗号的命令拆成两条，round-trip 不可逆。
-     * 旧格式（无 [ 前缀）按逗号读一次作为迁移，写入起一律 JSON。
+     * 旧格式（非 JSON 数组）按逗号读一次，读到时就地迁移成 JSON，避免每次读取
+     * 都重复走有损的旧格式；解析失败时退回逗号分隔，不会整条记录丢掉。
      */
     var slashRecent: List<String>
         get() {
             val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
             if (raw.isEmpty()) return emptyList()
-            val items =
-                if (raw.startsWith("[")) {
-                    runCatching {
-                        val arr = org.json.JSONArray(raw)
-                        (0 until arr.length()).map { arr.optString(it) }
-                    }.getOrDefault(emptyList())
-                } else {
-                    raw.split(',')
+            val items = SlashRecentCodec.decode(raw)
+            synchronized(slashLock) {
+                // 在锁内复核原值：并发 addSlashRecent 已经写成新 JSON 时不能再用
+                // 旧快照覆盖它。addSlashRecent 持锁调用本 getter，锁可重入。
+                if (prefs.getString(KEY_SLASH_RECENT, "") == raw) {
+                    val migrated = SlashRecentCodec.encode(items)
+                    if (migrated != raw) {
+                        // 旧格式只在这里完整读一次：写回后后续读取都走 JSON。
+                        prefs.edit().putString(KEY_SLASH_RECENT, migrated).apply()
+                    }
                 }
-            return items.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5)
+            }
+            return items
         }
         set(value) {
-            val arr = org.json.JSONArray()
-            value.distinct().take(5).forEach { arr.put(it) }
-            prefs.edit().putString(KEY_SLASH_RECENT, arr.toString()).apply()
+            prefs.edit().putString(KEY_SLASH_RECENT, SlashRecentCodec.encode(value)).apply()
         }
+
     /** 记录一次斜杠命令使用。读-改-写加锁，并发调用不互相覆盖。 */
     fun addSlashRecent(name: String) {
         synchronized(slashLock) {
