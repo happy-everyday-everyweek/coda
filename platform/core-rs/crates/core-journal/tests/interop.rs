@@ -223,3 +223,68 @@ journal.close();
     // session_json 里不含 lastSeq（Node 也是从列里取的），两边形状一致。
     assert!(rust_session.get("lastSeq").is_none());
 }
+
+/// turn/run 投影对拍：Node 写事件并给出自己的 `getTurn`/`getRun`，
+/// Rust 只从事件重建后逐字段比对。
+#[test]
+fn turn_and_run_projections_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("turn-run-parity");
+    let journal_url = repo_root().join("platform/core/journal.mjs");
+    let body = format!(
+        r#"
+import {{ pathToFileURL }} from "node:url";
+import {{ Journal }} from {journal_url:?};
+const fixed = new Date("2026-12-06T00:00:00.000Z");
+const journal = new Journal({{ dataDir: {data_dir:?}, clock: () => fixed }});
+journal.open();
+journal.appendEvent({{ kind: "run", sessionId: "s_1", payload: {{ runId: "r_1", state: "running" }}, ts: "2026-12-06T00:00:00.000Z" }});
+journal.appendEvent({{ kind: "turn", sessionId: "s_1", payload: {{ turnId: "t_1", runId: "r_1", state: "started" }}, ts: "2026-12-06T00:00:01.000Z" }});
+journal.appendEvent({{ kind: "turn", sessionId: "s_1", payload: {{ turnId: "t_1", state: "done", stopReason: "end_turn" }}, ts: "2026-12-06T00:00:02.000Z" }});
+console.log(JSON.stringify({{ run: journal.getRun("r_1"), turn: journal.getTurn("t_1") }}));
+journal.close();
+"#,
+        journal_url = path_to_file_url(&journal_url),
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &body])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let mut journal = Journal::open(&dir).expect("open journal");
+    journal.rebuild_projection().expect("rebuild projection");
+    let rust_run = journal
+        .run_json("r_1")
+        .expect("run json")
+        .expect("run exists");
+    let rust_turn = journal
+        .turn_json("t_1")
+        .expect("turn json")
+        .expect("turn exists");
+
+    for key in ["id", "sessionId", "state", "createdAt", "updatedAt"] {
+        assert_eq!(rust_run[key], node["run"][key], "run.{key}");
+    }
+    for key in [
+        "id",
+        "sessionId",
+        "runId",
+        "state",
+        "createdAt",
+        "updatedAt",
+        "stopReason",
+    ] {
+        assert_eq!(rust_turn[key], node["turn"][key], "turn.{key}");
+    }
+}

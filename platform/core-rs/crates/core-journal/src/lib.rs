@@ -120,6 +120,12 @@ fn read_all_events(tx: &rusqlite::Transaction<'_>) -> Result<Vec<StoredEvent>, J
 /// 事件 → 投影。目前只对齐 Node `applyEventToProjection` 里的 session 一类：
 /// 其余类别还没人验证，宁可先不做，也不写一个看起来像样的影子实现。
 fn project_event(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<(), JournalError> {
+    match event.kind.as_str() {
+        "turn" => return project_turn(tx, event),
+        "run" => return project_run(tx, event),
+        "session" => {}
+        _ => {}
+    }
     if event.kind != "session" {
         // 非 session 事件也要保证会话行存在，否则 last_seq 推进不到它。
         if let Some(session_id) = event.session_id.clone().filter(|id| !id.is_empty()) {
@@ -297,6 +303,207 @@ fn upsert_session(
         params![id, node_id, state, last_seq, updated_at, json],
     )?;
     Ok(())
+}
+
+/// `turn` 事件 → turns 表。字段白名单与默认值对齐 Node `upsertTurn`。
+fn project_turn(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<(), JournalError> {
+    let payload = &event.payload;
+    let mut input = match payload.get("turn").filter(|value| value.is_object()) {
+        Some(turn) => turn.clone(),
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in [
+                "turnId",
+                "runId",
+                "state",
+                "providerTurnId",
+                "terminalConfidence",
+                "stopReason",
+                "endedAt",
+            ] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert(
+                "sessionId".to_string(),
+                event
+                    .session_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            map.insert("updatedAt".to_string(), Value::String(event.ts.clone()));
+            Value::Object(map)
+        }
+    };
+    if input.get("id").is_none() {
+        if let Some(id) = payload.get("turnId").cloned() {
+            input["id"] = id;
+        }
+    }
+    upsert_row(
+        tx,
+        &input,
+        "turn",
+        "turns",
+        "turn_id",
+        "queued",
+        event.ts.as_str(),
+        &[("turn_id", "sessionId"), ("run_id", "runId")],
+    )
+}
+
+/// `run` 事件 → runs 表。
+fn project_run(tx: &rusqlite::Transaction<'_>, event: &StoredEvent) -> Result<(), JournalError> {
+    let payload = &event.payload;
+    let mut input = match payload.get("run").filter(|value| value.is_object()) {
+        Some(run) => run.clone(),
+        None => {
+            let mut map = serde_json::Map::new();
+            for key in ["runId", "state", "reason", "replacementOf", "endedAt"] {
+                if let Some(value) = payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map.insert(
+                "sessionId".to_string(),
+                event
+                    .session_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            map.insert("updatedAt".to_string(), Value::String(event.ts.clone()));
+            Value::Object(map)
+        }
+    };
+    if input.get("id").is_none() {
+        if let Some(id) = payload.get("runId").cloned() {
+            input["id"] = id;
+        }
+    }
+    upsert_row(
+        tx,
+        &input,
+        "run",
+        "runs",
+        "run_id",
+        "queued",
+        event.ts.as_str(),
+        &[("run_id", "sessionId")],
+    )
+}
+
+/// turn/run 共用的合并与写入：已有 JSON 打底 → 输入覆盖 → 补 state/createdAt/updatedAt，
+/// 列（session_id 等）从合并结果里取，与 Node 的 upsert 语义一致。
+#[allow(clippy::too_many_arguments)]
+fn upsert_row(
+    tx: &rusqlite::Transaction<'_>,
+    input: &Value,
+    label: &str,
+    table: &str,
+    id_column: &str,
+    default_state: &str,
+    now: &str,
+    extra_columns: &[(&str, &str)],
+) -> Result<(), JournalError> {
+    let Some(object) = input.as_object() else {
+        return Err(JournalError::Validation(format!(
+            "{label} must be a plain object"
+        )));
+    };
+    let id = object
+        .get("id")
+        .or_else(|| object.get(format!("{label}Id").as_str()))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return Err(JournalError::Validation(format!("{label} id is required")));
+    }
+
+    let existing: Option<String> = tx
+        .query_row(
+            &format!("SELECT json FROM {table} WHERE {id_column} = ?"),
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut merged = existing
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    for (key, value) in object {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged.insert("id".to_string(), Value::String(id.clone()));
+
+    let pick = |map: &serde_json::Map<String, Value>, key: &str| -> Option<Value> {
+        map.get(key).filter(|value| !value.is_null()).cloned()
+    };
+    let fallback = |map: &serde_json::Map<String, Value>, key: &str, default: Value| -> Value {
+        pick(map, key).unwrap_or(default)
+    };
+
+    for (key, default) in [
+        ("state", Value::String(default_state.to_string())),
+        ("createdAt", Value::String(now.to_string())),
+        ("updatedAt", Value::String(now.to_string())),
+    ] {
+        let value = fallback(&merged, key, default);
+        merged.insert(key.to_string(), value);
+    }
+
+    let state = merged
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or(default_state)
+        .to_string();
+    let json = Value::Object(merged.clone()).to_string();
+
+    let mut columns = vec![id_column.to_string()];
+    let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(id.clone())];
+    for (column, source) in extra_columns {
+        columns.push((*column).to_string());
+        values.push(Box::new(json_to_text(
+            merged.get(*source).cloned().unwrap_or(Value::Null),
+        )));
+    }
+    columns.push("state".to_string());
+    values.push(Box::new(state));
+    columns.push("json".to_string());
+    values.push(Box::new(json));
+
+    let placeholders = std::iter::repeat("?")
+        .take(columns.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let updates = columns
+        .iter()
+        .filter(|column| column.as_str() != id_column)
+        .map(|column| format!("{column} = excluded.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "INSERT INTO {table}({}) VALUES({placeholders}) ON CONFLICT({id_column}) DO UPDATE SET {updates}",
+        columns.join(", ")
+    );
+    let params: Vec<&dyn rusqlite::ToSql> = values
+        .iter()
+        .map(|value| value as &dyn rusqlite::ToSql)
+        .collect();
+    tx.execute(&sql, params.as_slice())?;
+    Ok(())
+}
+
+/// 列里存文本：JSON null 存 NULL，字符串原样，其它类型退化成序列化文本。
+fn json_to_text(value: Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text),
+        other => Some(other.to_string()),
+    }
 }
 
 pub struct Journal {
@@ -628,6 +835,30 @@ impl Journal {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    pub fn turn_json(&self, turn_id: &str) -> Result<Option<Value>, JournalError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM turns WHERE turn_id = ?",
+                params![turn_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    pub fn run_json(&self, run_id: &str) -> Result<Option<Value>, JournalError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM runs WHERE run_id = ?",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
     }
 
     /// 投影快照：会话 ID 与 JSON 的确定排序，便于与重建结果逐字段比对。
