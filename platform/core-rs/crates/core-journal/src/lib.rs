@@ -22,6 +22,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod sha256;
 pub mod stdio;
+pub mod terminal;
 pub mod time;
 pub mod workspace;
 

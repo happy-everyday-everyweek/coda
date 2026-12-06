@@ -1549,3 +1549,146 @@ fn artifact_store_is_shared_with_node() {
         "Rust 写入的成果必须出现在 Node 的会话列表里"
     );
 }
+
+/// 终端对拍：能力声明、视图字段集合、resize 降级语义、回放不变量。
+///
+/// 两端各起自己的子进程，输出时序无法逐字节对齐，所以比的是**契约形状与语义**：
+/// 字段集合、明确降级（pty=false / resize=unsupported）、回放偏移单调且不越界。
+#[test]
+fn terminal_contract_matches_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let terminal_url = path_to_file_url(&repo_root().join("platform/core/terminal.mjs"));
+    let script = format!(
+        "import {{ TerminalService }} from {terminal_url:?};\n\
+         const service = new TerminalService({{ maxBytes: 8, defaultShell: \"/bin/sh\" }});\n\
+         const view = service.open({{ cwd: \"/tmp\", command: \"/bin/sh\", args: [\"-c\", \"printf aaaa; sleep 0.05; printf bbbb\"] }});\n\
+         await service.waitForOutput(view.id, {{ pattern: \"bbbb\", timeoutMs: 5000 }});\n\
+         const resize = service.resize(view.id, 120, 40);\n\
+         const read = service.read(view.id, {{ fromOffset: 0 }});\n\
+         const detached = service.detach(view.id);\n\
+         const caps = service.capabilities();\n\
+         await service.shutdownAll();\n\
+         console.log(JSON.stringify({{\n\
+           caps,\n\
+           viewKeys: Object.keys(view).sort(),\n\
+           view: {{ pty: view.pty, resize: view.resize, cols: view.cols, rows: view.rows, attached: view.attached, detachCount: view.detachCount, sessionId: view.sessionId }},\n\
+           resize: {{ supported: resize.supported, applied: resize.applied, mode: resize.mode, previous: resize.previous, cols: resize.cols, rows: resize.rows }},\n\
+           read: {{ truncated: read.truncated, hasMore: read.hasMore, chunkKeys: read.chunks.length ? Object.keys(read.chunks[0]).sort() : [], status: read.status }},\n\
+           detached: {{ attached: detached.attached, detachCount: detached.detachCount, status: detached.status }},\n\
+         }}));\n",
+        terminal_url = terminal_url,
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node: Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).expect("node json");
+
+    let service =
+        core_journal::terminal::TerminalService::new(8, Some("/bin/sh".to_string()), 2_000);
+    let options = core_journal::terminal::OpenOptions {
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            "-c".to_string(),
+            "printf aaaa; sleep 0.05; printf bbbb".to_string(),
+        ],
+        ..core_journal::terminal::OpenOptions::shell("/tmp")
+    };
+    let view = service
+        .open(options, "2026-12-06T00:00:00.000Z")
+        .expect("open");
+    let id = view["id"].as_str().unwrap().to_string();
+    service
+        .wait_for_output(&id, Some("bbbb"), 5_000)
+        .expect("wait");
+    let resized = service.resize(&id, 120, 40).expect("resize");
+    let read = service.read(&id, 0, None).expect("read");
+    let detached = service.detach(&id).expect("detach");
+
+    // 1) 能力声明的**语义字段**必须一致：客户端据此决定是否显示「窗口可变」等 UI。
+    //    但 `reason` 是各实现对自己环境的说明——Rust 照抄「Node runtime」会变成假话，
+    //    所以只要求它非空且点明是 PTY 的缘故。
+    let rust_caps = core_journal::terminal::TerminalService::capabilities();
+    for key in ["pty", "resize", "replay", "detach"] {
+        assert_eq!(rust_caps[key], node["caps"][key], "capabilities.{key}");
+    }
+    for (label, caps) in [("rust", &rust_caps), ("node", &node["caps"])] {
+        let reason = caps["reason"].as_str().unwrap_or_default();
+        assert!(!reason.is_empty(), "{label} 必须说明降级原因");
+        assert!(
+            reason.to_lowercase().contains("pty"),
+            "{label} 的降级原因必须点明 PTY"
+        );
+    }
+
+    // 2) 视图字段集合一致（多一个少一个都会让客户端取不到值）
+    let mut rust_keys: Vec<String> = view
+        .as_object()
+        .expect("view object")
+        .keys()
+        .cloned()
+        .collect();
+    rust_keys.sort();
+    let node_keys: Vec<String> = node["viewKeys"]
+        .as_array()
+        .expect("node keys")
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rust_keys, node_keys, "终端视图字段集合必须一致");
+
+    // 3) 明确降级的字段
+    for key in ["pty", "resize", "cols", "rows"] {
+        assert_eq!(view[key], node["view"][key], "view.{key}");
+    }
+
+    // 4) resize 必须承认「没改」：supported=false，且 previous 是原尺寸
+    for key in ["supported", "applied", "mode"] {
+        assert_eq!(resized[key], node["resize"][key], "resize.{key}");
+    }
+    assert_eq!(
+        resized["previous"], node["resize"]["previous"],
+        "resize.previous"
+    );
+
+    // 5) 回放不变量：块字段一致、偏移单调、不越界
+    let mut rust_chunk_keys: Vec<String> = read["chunks"]
+        .as_array()
+        .expect("chunks")
+        .first()
+        .and_then(|chunk| chunk.as_object())
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    rust_chunk_keys.sort();
+    let node_chunk_keys: Vec<String> = node["read"]["chunkKeys"]
+        .as_array()
+        .expect("node chunk keys")
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rust_chunk_keys, node_chunk_keys, "回放块字段集合必须一致");
+    let total = read["totalBytes"].as_u64().unwrap();
+    let next = read["nextOffset"].as_u64().unwrap();
+    assert!(next <= total, "nextOffset 不能超过 totalBytes");
+    assert_eq!(
+        read["hasMore"],
+        json!(total > next),
+        "hasMore 必须与偏移一致"
+    );
+
+    // 6) detach 只解除绑定，不杀进程
+    assert_eq!(detached["attached"], node["detached"]["attached"]);
+    assert_eq!(detached["detachCount"], node["detached"]["detachCount"]);
+    assert_eq!(detached["status"], node["detached"]["status"]);
+
+    service.shutdown_all();
+}
