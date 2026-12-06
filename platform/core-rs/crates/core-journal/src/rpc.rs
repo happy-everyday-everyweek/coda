@@ -108,6 +108,7 @@ pub fn handle(journal: &Journal, message: &Value) -> Option<Value> {
         methods::RESUME => resume(journal, id, &params),
         methods::SNAPSHOT => snapshot_response(journal, id, &params),
         methods::SUBSCRIBE => subscribe(journal, id, &params),
+        methods::DIAGNOSTICS => diagnostics(journal, id),
         other => rpc_error(
             id,
             errors::METHOD_NOT_FOUND,
@@ -234,6 +235,64 @@ fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
             "nextSeq": next_seq,
             "events": events.iter().map(event_json).collect::<Vec<_>>(),
             "hasMore": next_seq < latest_seq,
+        }),
+    )
+}
+
+/// `core.diagnostics`：运维/排障用的核心自述。
+///
+/// 只报这一层**真的知道**的字段：版本、pid、schema 版本、游标、各投影行数与命令状态统计。
+/// Node 还会并入 notifications/terminals/supervised/adapters/lifecycle 等来自其他模块的信息，
+/// 那些模块（S2-0205）在 Rust 侧尚未移植，这里如实给 `null` / `[]`——
+/// 宁可在字段上暴露「没有」，也不要编一个看起来健康的值。
+fn diagnostics(journal: &Journal, id: Value) -> Value {
+    let counts = match journal.projection_counts() {
+        Ok(counts) => counts,
+        Err(error) => return journal_error(id, error),
+    };
+    let schema_version = match journal.schema_version() {
+        Ok(version) => version,
+        Err(error) => return journal_error(id, error),
+    };
+    let commands = match journal.command_counts_by_state() {
+        Ok(commands) => commands,
+        Err(error) => return journal_error(id, error),
+    };
+    let seq = match journal.last_seq() {
+        Ok(seq) => seq,
+        Err(error) => return journal_error(id, error),
+    };
+    let commands: serde_json::Map<String, Value> = commands
+        .into_iter()
+        .map(|(state, count)| (state, json!(count)))
+        .collect();
+
+    rpc_result(
+        id,
+        json!({
+            "coreVersion": CORE_VERSION,
+            "protocolVersion": PROTOCOL_VERSION,
+            "pid": std::process::id(),
+            "schemaVersion": schema_version,
+            "seq": seq,
+            "counts": {
+                "events": counts.events,
+                "latestSeq": counts.latest_seq,
+                "sessions": counts.sessions,
+                "runs": counts.runs,
+                "turns": counts.turns,
+                "interactions": counts.interactions,
+                "artifacts": counts.artifacts,
+                "notifications": counts.notifications,
+            },
+            "commands": commands,
+            // 以下来自尚未移植的模块（S2-0205），显式置空而不是伪造。
+            "notifications": Value::Null,
+            "terminals": json!([]),
+            "supervised": json!([]),
+            "adapters": json!([]),
+            "recovery": Value::Null,
+            "lifecycle": Value::Null,
         }),
     )
 }

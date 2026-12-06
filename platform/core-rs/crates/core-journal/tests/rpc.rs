@@ -222,3 +222,67 @@ fn subscribe_to_unknown_session_is_not_found() {
     // 订阅不存在的会话必须明确报错，不能给一份空快照让客户端以为订阅成功。
     assert_eq!(response["error"]["code"], json!(errors::NOT_FOUND));
 }
+
+#[test]
+fn diagnostics_reports_journal_level_facts() {
+    let journal = journal_with_events("diagnostics", 3);
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::DIAGNOSTICS }),
+    )
+    .expect("response");
+    let result = &response["result"];
+    assert_eq!(result["protocolVersion"], json!(1));
+    assert_eq!(result["schemaVersion"], json!(1));
+    assert_eq!(result["seq"], json!(3));
+    assert_eq!(result["counts"]["events"], json!(3));
+    assert_eq!(result["counts"]["sessions"], json!(1));
+    // 所有命令状态都要出现（缺的补 0），客户端才能区分「为 0」与「没这个字段」。
+    assert_eq!(result["commands"]["accepted"], json!(0));
+    assert_eq!(result["commands"]["unknown"], json!(0));
+    // 尚未移植的模块显式置空，不伪造健康值。
+    assert_eq!(result["terminals"], json!([]));
+    assert_eq!(result["adapters"], json!([]));
+    assert!(result["lifecycle"].is_null());
+}
+
+#[test]
+fn diagnostics_counts_commands_by_state() {
+    use core_journal::receipts::AcceptCommand;
+    let mut journal = journal_with_events("diagnostics-commands", 1);
+    for (index, state) in ["succeeded", "failed"].iter().enumerate() {
+        let id = format!("cmd_{index}");
+        journal
+            .accept_command(AcceptCommand {
+                id: Some(id.clone()),
+                kind: "turn.send".to_string(),
+                source: "ui".to_string(),
+                target: json!({}),
+                payload: json!({}),
+                created_at: "2026-12-06T00:00:00.000Z".to_string(),
+                expires_at: "2026-12-06T00:10:00.000Z".to_string(),
+                supersedes: None,
+            })
+            .expect("accept");
+        journal
+            .dispatch_command(&id, "2026-12-06T00:00:01.000Z")
+            .expect("dispatch");
+        journal
+            .settle_command(
+                &id,
+                state,
+                json!(null),
+                json!(null),
+                "2026-12-06T00:00:02.000Z",
+            )
+            .expect("settle");
+    }
+    let response = rpc::handle(
+        &journal,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::DIAGNOSTICS }),
+    )
+    .expect("response");
+    assert_eq!(response["result"]["commands"]["succeeded"], json!(1));
+    assert_eq!(response["result"]["commands"]["failed"], json!(1));
+    assert_eq!(response["result"]["commands"]["accepted"], json!(0));
+}

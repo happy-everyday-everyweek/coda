@@ -659,6 +659,7 @@ const server = createRpcServer({{
   notifications: {{ list: () => [] }},
   terminal: {{ list: () => [], read: () => ({{ chunks: [], truncated: false }}) }},
   artifacts: {{ list: () => [] }},
+  receipts: {{ countByState: () => ({{ accepted: 0, dispatched: 0, succeeded: 0, failed: 0, expired: 0, superseded: 0, unknown: 0 }}) }},
 }});
 const requests = [
   {{ jsonrpc: "2.0", id: 1, method: "core.hello", params: {{ protocolVersion: 1 }} }},
@@ -668,6 +669,7 @@ const requests = [
   {{ jsonrpc: "2.0", id: 5, method: "core.nope" }},
   {{ jsonrpc: "2.0", id: 6, method: "core.resume", params: {{ fromSeq: -1 }} }},
   {{ jsonrpc: "2.0", id: 7, method: "core.subscribe", params: {{}} }},
+  {{ jsonrpc: "2.0", id: 8, method: "core.diagnostics" }},
 ];
 const out = [];
 for (const request of requests) {{
@@ -683,6 +685,10 @@ for (const request of requests) {{
     hasMore: response?.result?.hasMore ?? null,
     eventCount: Array.isArray(response?.result?.events) ? response.result.events.length : null,
     subscribed: response?.result?.subscribed ?? null,
+    protocolVersion2: response?.result?.protocolVersion ?? null,
+    schemaVersion: response?.result?.schemaVersion ?? null,
+    diagnosticsSeq: response?.result?.seq ?? null,
+    eventsCount: response?.result?.counts?.events ?? null,
     protocolVersion: response?.result?.protocolVersion ?? null,
   }});
 }}
@@ -714,6 +720,7 @@ journal.close();
         json!({ "jsonrpc": "2.0", "id": 5, "method": "core.nope" }),
         json!({ "jsonrpc": "2.0", "id": 6, "method": "core.resume", "params": { "fromSeq": -1 } }),
         json!({ "jsonrpc": "2.0", "id": 7, "method": "core.subscribe", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 8, "method": "core.diagnostics" }),
     ];
 
     for (request, node_row) in requests.iter().zip(node_rows.iter()) {
@@ -734,9 +741,22 @@ journal.close();
             "nextSeq",
             "hasMore",
             "subscribed",
+            "schemaVersion",
         ] {
             let rust_value = result.get(key).cloned().unwrap_or(Value::Null);
             assert_eq!(rust_value, node_row[key], "result.{key} for {request}");
+        }
+        // diagnostics 的 counts.events 是嵌套字段，单独取出来比。
+        if request["method"] == json!("core.diagnostics") {
+            let rust_events = result
+                .get("counts")
+                .and_then(|counts| counts.get("events"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                rust_events, node_row["eventsCount"],
+                "counts.events for {request}"
+            );
         }
         // events 数组不逐字比对（Node 侧元素字段更多），只比条数。
         let rust_event_count = result

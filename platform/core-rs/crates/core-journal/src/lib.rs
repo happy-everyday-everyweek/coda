@@ -1252,6 +1252,35 @@ impl Journal {
             .optional()?)
     }
 
+    /// 各投影表行数，与 Node `projectionCounts()` 同形。
+    pub fn projection_counts(&self) -> Result<ProjectionCounts, JournalError> {
+        counts(&self.conn)
+    }
+
+    /// 按状态统计命令数：**所有**状态都出现（缺的补 0），
+    /// 与 Node `countByState` 一样——客户端可以据此判断「某状态确实为 0」而不是「字段缺失」。
+    pub fn command_counts_by_state(&self) -> Result<Vec<(String, i64)>, JournalError> {
+        let mut out: Vec<(String, i64)> = core_domain::COMMAND_STATES
+            .iter()
+            .map(|state| (state.to_string(), 0))
+            .collect();
+        let mut statement = self
+            .conn
+            .prepare("SELECT state, COUNT(*) FROM commands GROUP BY state")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (state, count) = row?;
+            match out.iter_mut().find(|(name, _)| *name == state) {
+                Some(slot) => slot.1 = count,
+                // 未知状态也报出来，不能悄悄吞掉——那会掩盖数据损坏。
+                None => out.push((state, count)),
+            }
+        }
+        Ok(out)
+    }
+
     /// 会话列表，形状对齐 Node `listSessions`：
     /// 行里的 json 展开在外层，再用行上的 id/nodeId/state/lastSeq/updatedAt 覆盖，
     /// 这样即使 json 里是旧值，客户端看到的也是当前值。
