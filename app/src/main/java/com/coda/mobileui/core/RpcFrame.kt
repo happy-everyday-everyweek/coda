@@ -76,7 +76,13 @@ internal object RpcFrame {
     const val VALUE_KEY = "value"
 
     /** 载荷是不是被包装过的非对象结果。 */
-    fun isWrapped(data: JSONObject): Boolean = data.optBoolean(WRAPPED_KEY)
+    fun isWrapped(data: JSONObject): Boolean =
+        // 只认完整包装形状（标记 + 原值，且没有别的键，OCR #920）：真实业务对象
+        // 恰好带一个 "__scalar": true 键时，不能被当成标量包装——否则 unwrapped()
+        // 返回 null，调用方会静默丢掉真正的载荷。
+        data.length() == 2 &&
+            data.optBoolean(WRAPPED_KEY) &&
+            data.has(VALUE_KEY)
 
     /** 取被包装的原值；不是包装结果时返回 null。 */
     fun unwrapped(data: JSONObject): Any? = if (isWrapped(data)) data.opt(VALUE_KEY) else null
