@@ -6,7 +6,7 @@ import { once } from "node:events";
 
 import { AndroidNodeClient, AndroidNodeError, AndroidNodeTimeoutError, MAX_FRAME_BYTES, NODE_ERRORS, NODE_METHODS } from "../../sync/android-node.mjs";
 
-async function fakeNode({ token = "secret", reply = "pong", hang = false, flood = false, dupSeq = false, seen = [] } = {}) {
+async function fakeNode({ token = "secret", reply = "pong", hang = false, flood = false, dupSeq = false, unknownResult = false, seen = [] } = {}) {
   const sockets = new Set();
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -51,6 +51,14 @@ async function fakeNode({ token = "secret", reply = "pong", hang = false, flood 
           send({ jsonrpc: "2.0", id: req.id, result: { messages: [{ id: "m1", role: "user", text: "hi" }] } });
         } else if (req.method === NODE_METHODS.snapshot) send({ jsonrpc: "2.0", id: req.id, result: { sessions: [{ id: "s1" }] } });
         else if (req.method === NODE_METHODS.turnSend) {
+          if (unknownResult) {
+            send({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: NODE_ERRORS.UNKNOWN_RESULT, message: "result unknown for node.turn.send; check upstream before retrying" },
+            });
+            continue;
+          }
           send({ jsonrpc: "2.0", id: req.id, result: { ok: true } });
           if (flood) {
             socket.write("x".repeat(MAX_FRAME_BYTES + 1024));
@@ -131,6 +139,20 @@ test("Android 节点：超时落在结果未知，不冒充失败", async (t) =>
     client.request(NODE_METHODS.ping, {}, { timeoutMs: 80, commandId: "cmd-timeout" }),
     (error) =>
       error instanceof AndroidNodeTimeoutError && error.outcomeUnknown === true && error.commandId === "cmd-timeout",
+  );
+});
+
+test("Android 节点：结果未知是 outcomeUnknown，不冒充失败", async (t) => {
+  const node = await fakeNode({ unknownResult: true });
+  t.after(node.close);
+  const client = await AndroidNodeClient.connect({ host: "127.0.0.1", port: node.port, token: "secret" });
+  t.after(() => client.close());
+  await assert.rejects(
+    client.send("s1", "hi", { commandId: "cmd-unknown" }),
+    (error) =>
+      error instanceof AndroidNodeError &&
+      error.code === NODE_ERRORS.UNKNOWN_RESULT &&
+      error.outcomeUnknown === true,
   );
 });
 

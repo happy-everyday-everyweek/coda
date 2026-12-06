@@ -32,6 +32,15 @@ object NodeBridgeProtocol {
     const val ERR_UNAUTHORIZED = -32002
     const val ERR_NOT_FOUND = -32003
 
+    /**
+     * 结果未知（S2-0401）：收据停在 UNKNOWN —— 命令可能已经执行过，只是没等到结果。
+     * 客户端不得据此重试成功或失败，必须先核对上游状态。
+     */
+    const val ERR_UNKNOWN = -32004
+
+    /** 同一 commandId 还在执行：不是失败，等原结果即可，不要并行再发一遍。 */
+    const val ERR_BUSY = -32005
+
     fun parse(line: String): JSONObject? = runCatching { JSONObject(line) }.getOrNull()
 
     fun result(id: Any?, value: Any?): JSONObject =

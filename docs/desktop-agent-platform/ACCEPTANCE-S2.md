@@ -1,7 +1,9 @@
 # 第二阶段验收标准
 
-> 对应：[SPEC-S2.md](./SPEC-S2.md)。  
-> 工作流：继续 PR #13 / `feat/desktop-agent-platform`，**不合并 PR**。  
+> 对应：[SPEC-S2.md](./SPEC-S2.md)。
+>
+> 工作流：继续 PR #13 / `feat/desktop-agent-platform`，**不合并 PR**。
+>
 > 第一阶段 [ACCEPTANCE.md](./ACCEPTANCE.md) 的缺口仍有效；本文补充或替代的规则明确写 `S2-*`。
 
 ## 1. 通用判定

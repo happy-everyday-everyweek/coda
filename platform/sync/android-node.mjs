@@ -37,6 +37,11 @@ export const NODE_ERRORS = Object.freeze({
   VERSION_MISMATCH: -32001,
   UNAUTHORIZED: -32002,
   NOT_FOUND: -32003,
+  // 结果未知（S2-0401）：节点收据停在 unknown——命令可能已经执行，只是没等到结果。
+  // 调用方不得重试成「成功」或「失败」，必须先核对上游。
+  UNKNOWN_RESULT: -32004,
+  // 同一 commandId 还在执行：等原结果即可，不要并行再发一遍。
+  BUSY: -32005,
 });
 
 export class AndroidNodeError extends Error {
@@ -236,7 +241,10 @@ export class AndroidNodeClient extends EventEmitter {
     this._pending.delete(frame.id);
     clearTimeout(entry.timer);
     if (frame.error) {
-      entry.reject(new AndroidNodeError(frame.error.message ?? "node error", { code: frame.error.code, data: frame.error.data }));
+      const error = new AndroidNodeError(frame.error.message ?? "node error", { code: frame.error.code, data: frame.error.data });
+      // 结果未知要和超时一样对待：副作用可能已经发生，不能当失败盲重试。
+      if (frame.error.code === NODE_ERRORS.UNKNOWN_RESULT) error.outcomeUnknown = true;
+      entry.reject(error);
     } else {
       entry.resolve(frame.result);
     }

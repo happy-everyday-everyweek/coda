@@ -47,7 +47,23 @@
 客户端超时属于「结果未知」：桌面端抛 `AndroidNodeTimeoutError`（`outcomeUnknown = true`），
 Android 端抛 `NodeBridgeTimeoutException`。两边都必须据此提示用户，不得静默重试。
 
-收据只存在进程内存里（上限 128 条，LRU 淘汰）；进程重启后同一 `commandId` 会被当成新命令。
+收据在执行外部 I/O **之前**先写进 App 私有 `SharedPreferences`（S2-0401，上限 512 条 / 保留 7 天，
+超限或过期按最久未用淘汰）。状态与重投行为：
+
+| 收据状态 | 含义 | 同 `commandId` 重投时 |
+|---|---|---|
+| `STARTED` | 已落盘、正在执行 | `-32005`（忙），等原结果，不要并行再发 |
+| `DONE` | 有结果 | 返回原结果 + `"duplicate": true` |
+| `FAILED` | 确定失败 | 返回原错误码与消息 |
+| `UNKNOWN` | 上次进程在执行中死掉，副作用是否发生未知 | 先只读核对上游；核不出来返回 `-32004` |
+
+重启时 `STARTED` 一律降级为 `UNKNOWN`。`node.session.open` 用当前会话核对，
+`node.turn.send` 按「同会话是否已有这条用户消息」核对；能证明已发生就收敛成 `DONE` 并回原结果
+（附 `"reconciled": true`），证明不了就返回 `-32004`，由用户确认后再决定是否重发。
+停止与审批应答无法从状态证明，保持 `UNKNOWN`。
+
+客户端同样必须把 `-32004` 当成结果未知：桌面端抛 `outcomeUnknown = true` 的 `AndroidNodeError`，
+不得当作失败重试。真机杀进程/重启验收（S2-0406）尚未执行，因此 S2-G4 不通过。
 
 事件（服务端主动推送）：
 

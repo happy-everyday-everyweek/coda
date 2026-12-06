@@ -1,8 +1,25 @@
 # 第二阶段实施待办
 
-> 规格：[SPEC-S2.md](./SPEC-S2.md)；验收：[ACCEPTANCE-S2.md](./ACCEPTANCE-S2.md)。  
-> 分支：`feat/desktop-agent-platform`；持续更新 **PR #13，不合并**。  
+> 规格：[SPEC-S2.md](./SPEC-S2.md)；验收：[ACCEPTANCE-S2.md](./ACCEPTANCE-S2.md)。
+>
+> 分支：`feat/desktop-agent-platform`；持续更新 **PR #13，不合并**。
+>
 > 所有任务默认 `OPEN` / P0；只有完成实现、测试、真实证据与文档才可 `DONE`。
+
+## 0. 状态词表（S2-0003）
+
+只有下列词汇可以出现在状态列，`DONE` 不再直接使用：
+
+| 状态 | 含义 |
+|---|---|
+| `OPEN` | 可认领，未开始 |
+| `IMPLEMENTED` | 代码已写，尚无通过的测试证据 |
+| `TESTED(JVM/契约)` | 单元/契约测试通过；不含真机、真实服务与人工验收 |
+| `VERIFIED(真机/真实服务)` | 规定环境的验收步骤与证据齐全 |
+| `BLOCKED` | 上游接口、设备、账号或环境不可得；必须记录原因与下一步 |
+| `RELEASED` | 进入发布物且证据索引可追溯 |
+
+第一阶段 `TODO.md` 里已有的 `DONE` 按此表回读为 `IMPLEMENTED/TESTED`，不构成发布验收。
 
 ## 1. Agent 执行规则
 
@@ -81,7 +98,7 @@ S2-00 基线/审查/状态模型
 
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
-| S2-0401 | OPEN | Android 内存 LRU 收据改为执行前持久化、恢复与结果未知核对 | S2-0102 | S2-LIFE-005, S2-SYNC-001 |
+| S2-0401 | IMPLEMENTED / TESTED(JVM) | Android 内存 LRU 收据改为执行前持久化、恢复与结果未知核对 | S2-0102 | S2-LIFE-005, S2-SYNC-001 |
 | S2-0402 | OPEN | 长期非对称设备身份、二维码/短码配对、指纹、撤销 | S2-0102 | S2-TRUST-001/002/005 |
 | S2-0403 | OPEN | Android 明文 TCP 桥升级为端到端加密、版本协商、防重放 | S2-0402 | S2-TRUST-002/003 |
 | S2-0404 | OPEN | Android Keystore/StrongBox、桌面 OS 秘密存储与凭据迁移 | S2-0402 | S2-TRUST-004 |

@@ -33,6 +33,8 @@ object NodeBridge {
     private const val MAX_PREAUTH_LINE = 16 * 1024
     /** 审批请求的保留时长：控制器超时或会话结束不会再回调，留着只会涨内存。 */
     private const val INTERACTION_TTL_MS = 10 * 60_000L
+    /** 核对「这条消息是否已经发出」时容忍的时钟偏差。 */
+    private const val CLOCK_SKEW_MS = 5_000L
     private const val PREFS = "node_bridge"
     private const val KEY_TOKEN = "token"
     private const val KEY_CREDENTIALS = "credentials"
@@ -51,7 +53,8 @@ object NodeBridge {
     private var listener: ZController.Listener? = null
     private val clients = CopyOnWriteArrayList<Client>()
     private val pendingInteractions = ConcurrentHashMap<String, Interaction>()
-    private val receipts = CommandReceipts()
+    /** 收据在执行前落盘（S2-0401）：启动时把上次的收据读回来，重启后同 id 重投不再执行。 */
+    private var receipts = CommandReceipts()
     private val credentialsCodec = NodeCredentials()
     private val running = AtomicBoolean(false)
 
@@ -193,6 +196,8 @@ object NodeBridge {
         if (running.get()) return null
         lastError = null
         token(ctx)
+        // 每次启动都重建：落盘的 STARTED 记录会被读成 UNKNOWN，等待上游核对。
+        receipts = CommandReceipts(journal = PrefsCommandReceiptJournal(prefsOf(ctx), PrefsCommandReceiptJournal.KEY))
         val ctl = ZController.get(ctx)
         ctl.ensureStarted { _, _ -> }
         val socket =
@@ -391,32 +396,98 @@ object NodeBridge {
     }
 
     /**
-     * 同一 commandId 已有收据时直接回原结果，不重复执行（CONTRACT §3、SPEC 11.5）。
-     * 返回 true 表示已回复，调用方不应再执行命令。
+     * 重投同一 commandId（CONTRACT §3、SPEC 11.5、S2-0401）。
+     *
+     * 终态直接回原收据；还在跑就回「忙」；上次进程死掉留下的 UNKNOWN 先核对上游，
+     * 核对不出来就回「结果未知」，绝不再执行一遍。
      */
-    private fun duplicateReceipt(
+    private fun replayReceipt(
         client: Client,
         id: Any?,
-        commandId: String,
-    ): Boolean {
-        if (commandId.isBlank()) return false
-        val entry = receipts.get(commandId) ?: return false
-        val result = entry.result
-        if (result != null && entry.errorCode == null) {
-            client.send(NodeBridgeProtocol.result(id, JSONObject(result.toString()).put("duplicate", true)))
-        } else {
-            client.send(
-                NodeBridgeProtocol.error(id, entry.errorCode ?: NodeBridgeProtocol.ERR_INTERNAL, entry.errorMessage ?: "duplicate command"),
-            )
+        ctl: ZController,
+        method: String,
+        params: JSONObject,
+        record: CommandReceipts.Record,
+    ) {
+        when (record.state) {
+            CommandReceipts.State.DONE -> {
+                val result = record.result() ?: JSONObject().put("ok", true)
+                client.send(NodeBridgeProtocol.result(id, JSONObject(result.toString()).put("duplicate", true)))
+            }
+            CommandReceipts.State.FAILED ->
+                client.send(
+                    NodeBridgeProtocol.error(
+                        id,
+                        record.errorCode ?: NodeBridgeProtocol.ERR_INTERNAL,
+                        record.errorMessage ?: "duplicate command",
+                    ),
+                )
+            CommandReceipts.State.STARTED ->
+                client.send(
+                    NodeBridgeProtocol.error(
+                        id,
+                        NodeBridgeProtocol.ERR_BUSY,
+                        "command ${record.commandId} still running",
+                    ),
+                )
+            CommandReceipts.State.UNKNOWN -> reconcileUnknown(client, id, ctl, method, params, record)
         }
-        return true
+    }
+
+    /**
+     * 结果未知核对：能证明副作用已经发生就收敛成 DONE 并回原结果；证明不了就保持未知。
+     * 核对只读，不产生新的副作用。
+     */
+    private fun reconcileUnknown(
+        client: Client,
+        id: Any?,
+        ctl: ZController,
+        method: String,
+        params: JSONObject,
+        record: CommandReceipts.Record,
+    ) {
+        fun settled(result: JSONObject?) {
+            if (result == null) {
+                client.send(
+                    NodeBridgeProtocol.error(
+                        id,
+                        NodeBridgeProtocol.ERR_UNKNOWN,
+                        "result unknown for ${record.method}; check upstream before retrying",
+                    ),
+                )
+                return
+            }
+            receipts.reconcile(record.commandId, result)
+            client.send(NodeBridgeProtocol.result(id, JSONObject(result.toString()).put("duplicate", true).put("reconciled", true)))
+        }
+        when (method) {
+            // 打开会话是「当前会话是否已经是它」，可以直接核对。
+            NodeBridgeProtocol.METHOD_SESSION_OPEN ->
+                settled(
+                    if (ctl.activeSessionId() == params.optString("sessionId", "")) JSONObject().put("ok", true) else null,
+                )
+            // 发送：同会话里有没有同一条用户消息（时间不早于登记时间，容忍少量时钟偏差）。
+            NodeBridgeProtocol.METHOD_TURN_SEND -> {
+                val sessionId = params.optString("sessionId", "")
+                val text = params.optString("text", "").trim()
+                ctl.loadMessages(sessionId) { ok, messages ->
+                    val hit =
+                        ok && text.isNotEmpty() && messages.any {
+                            it.role == "user" && it.text().trim() == text && it.createdAt >= record.startedAt - CLOCK_SKEW_MS
+                        }
+                    settled(if (hit) JSONObject().put("ok", true) else null)
+                }
+            }
+            // 停止、审批应答无法从状态里证明发生过：保持未知，交给用户确认。
+            else -> settled(null)
+        }
     }
 
     private fun rememberResult(
         commandId: String,
         result: JSONObject,
     ) {
-        receipts.put(commandId, CommandReceipts.Entry(result = result))
+        receipts.complete(commandId, result)
     }
 
     private fun rememberError(
@@ -424,7 +495,18 @@ object NodeBridge {
         code: Int,
         message: String,
     ) {
-        receipts.put(commandId, CommandReceipts.Entry(errorCode = code, errorMessage = message))
+        receipts.fail(commandId, code, message)
+    }
+
+    /** 参数不合法是确定的失败：记成终态收据，再把错误回给客户端。 */
+    private fun rejectParams(
+        client: Client,
+        id: Any?,
+        commandId: String,
+        message: String,
+    ) {
+        rememberError(commandId, NodeBridgeProtocol.ERR_PARAMS, message)
+        client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_PARAMS, message))
     }
 
     private fun pruneInteractions() {
@@ -498,8 +580,14 @@ object NodeBridge {
                 method == NodeBridgeProtocol.METHOD_TURN_SEND ||
                 method == NodeBridgeProtocol.METHOD_TURN_STOP ||
                 method == NodeBridgeProtocol.METHOD_INTERACTION_ANSWER
-        // 重投同一 commandId：回原收据，不再执行一遍。
-        if (mutating && duplicateReceipt(client, id, commandId)) return
+        // 执行前先登记并落盘：之后崩了也能知道这条命令可能已经发生过。
+        if (mutating && commandId.isNotBlank()) {
+            val existing = receipts.begin(commandId, method)
+            if (existing != null) {
+                replayReceipt(client, id, ctl, method, params, existing)
+                return
+            }
+        }
         when (method) {
             NodeBridgeProtocol.METHOD_SNAPSHOT -> client.send(NodeBridgeProtocol.result(id, snapshot(ctl)))
             NodeBridgeProtocol.METHOD_PING -> client.send(NodeBridgeProtocol.result(id, JSONObject().put("pong", true)))
@@ -519,11 +607,17 @@ object NodeBridge {
             NodeBridgeProtocol.METHOD_SESSION_OPEN -> {
                 val sessionId = params.optString("sessionId", "")
                 if (sessionId.isBlank()) {
-                    client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_PARAMS, "sessionId required"))
+                    rejectParams(client, id, commandId, "sessionId required")
                 } else {
                     ctl.openSession(sessionId) { ok ->
-                        if (ok) client.send(NodeBridgeProtocol.result(id, JSONObject().put("ok", true)))
-                        else client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_NOT_FOUND, "cannot open session"))
+                        if (ok) {
+                            val result = JSONObject().put("ok", true)
+                            rememberResult(commandId, result)
+                            client.send(NodeBridgeProtocol.result(id, result))
+                        } else {
+                            rememberError(commandId, NodeBridgeProtocol.ERR_NOT_FOUND, "cannot open session")
+                            client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_NOT_FOUND, "cannot open session"))
+                        }
                     }
                 }
             }
@@ -531,7 +625,7 @@ object NodeBridge {
                 val sessionId = params.optString("sessionId", "")
                 val text = params.optString("text", "")
                 if (sessionId.isBlank() || text.isBlank()) {
-                    client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_PARAMS, "sessionId and text required"))
+                    rejectParams(client, id, commandId, "sessionId and text required")
                 } else {
                     ctl.sendTo(sessionId, text) { ok, message ->
                         if (ok) {
@@ -573,11 +667,17 @@ object NodeBridge {
             NodeBridgeProtocol.METHOD_TURN_STOP -> {
                 val sessionId = params.optString("sessionId", "")
                 if (sessionId.isBlank()) {
-                    client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_PARAMS, "sessionId required"))
+                    rejectParams(client, id, commandId, "sessionId required")
                 } else {
                     ctl.stopSession(sessionId) { ok, message ->
-                        if (ok) client.send(NodeBridgeProtocol.result(id, JSONObject().put("ok", true)))
-                        else client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_INTERNAL, message))
+                        if (ok) {
+                            val result = JSONObject().put("ok", true)
+                            rememberResult(commandId, result)
+                            client.send(NodeBridgeProtocol.result(id, result))
+                        } else {
+                            rememberError(commandId, NodeBridgeProtocol.ERR_INTERNAL, message)
+                            client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_INTERNAL, message))
+                        }
                     }
                 }
             }
@@ -586,10 +686,13 @@ object NodeBridge {
                 val allow = params.optBoolean("allow", false)
                 val original = pendingInteractions.remove(token)?.requestId
                 if (original == null) {
+                    rememberError(commandId, NodeBridgeProtocol.ERR_NOT_FOUND, "unknown interaction")
                     client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_NOT_FOUND, "unknown interaction"))
                 } else {
                     ctl.respondPermission(original, allow)
-                    client.send(NodeBridgeProtocol.result(id, JSONObject().put("ok", true)))
+                    val result = JSONObject().put("ok", true)
+                    rememberResult(commandId, result)
+                    client.send(NodeBridgeProtocol.result(id, result))
                 }
             }
             else -> client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_METHOD, "unknown method: $method"))
