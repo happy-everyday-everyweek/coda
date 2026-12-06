@@ -19,6 +19,8 @@ import {
 import { EVENT_KINDS } from "../contracts/events.mjs";
 import { COMMAND_KINDS, COMMAND_STATES } from "../contracts/commands.mjs";
 import { ValidationError } from "./errors.mjs";
+import { toCanonicalPaMessage } from "../contracts/pa-compat.mjs";
+import { validatePaMessage as validateCanonicalPaMessage } from "../contracts/pa.mjs";
 
 export const DEVICE_PLATFORMS = ["windows", "macos", "linux", "android", "ios", "unknown"];
 export const ENVIRONMENT_KINDS = ["host", "wsl", "ssh", "container"];
@@ -624,28 +626,47 @@ export function validatePaProfile(p = {}) {
   return errors;
 }
 
-export function createPaMessage({
-  id = makeId("pm"),
-  profileId,
-  seq = 1,
-  sourceNodeId = null,
-  replyTo = null,
-  text = "",
-  createdAt = nowIso(),
-} = {}) {
-  return assert(validatePaMessage, { id, profileId, seq, sourceNodeId, replyTo, text, createdAt }, "PAMessage");
+/**
+ * PA 消息（S2-0103）——**兼容投影**，不是第二套真相。
+ *
+ * canonical 形状由 `contracts/pa.mjs` 定义（`paId/sourceNode/role/content/attachments/ts/hlc`）；
+ * 旧核心字段（`profileId/text/sourceNodeId/createdAt`）只会被映射进出，不再定义排序或去重。
+ * 新代码请直接使用 `pa/schema.mjs`（`createPaMessage`）与 `contracts/pa.mjs` 的校验。
+ */
+export function createPaMessage(legacy = {}) {
+  const canonical = canonicalFromLegacy(legacy);
+  const errors = validateCanonicalPaMessage(canonical);
+  if (errors.length) throw new ValidationError(`invalid PAMessage: ${errors.join("; ")}`);
+  return canonical;
 }
 
+/**
+ * 校验：同时接受 canonical 与旧投影，先归一再说。
+ * 返回 canonical 校验错误（旧字段的错误已在映射时体现）。
+ */
 export function validatePaMessage(m = {}) {
-  const errors = [];
-  pushId(errors, m.id, "pm", "id");
-  pushId(errors, m.profileId, "pa", "profileId");
-  if (!Number.isInteger(m.seq) || m.seq < 1) errors.push("seq must be a positive integer");
-  if (m.sourceNodeId !== null && m.sourceNodeId !== undefined) pushId(errors, m.sourceNodeId, "dev", "sourceNodeId");
-  if (m.replyTo !== null && m.replyTo !== undefined) pushId(errors, m.replyTo, "pm", "replyTo");
-  if (typeof m.text !== "string") errors.push("text must be string");
-  pushIso(errors, m.createdAt, "createdAt");
-  return errors;
+  const canonical = canonicalFromLegacy(m ?? {});
+  return validateCanonicalPaMessage(canonical);
+}
+
+/** 旧字段 → canonical；已是 canonical 的消息原样返回。 */
+function canonicalFromLegacy(m = {}) {
+  const { message } = toCanonicalPaMessage(
+    {
+      ...m,
+      id: m.id ?? makeId("pm"),
+      paId: m.paId ?? m.profileId,
+      sourceNode: m.sourceNode ?? m.sourceNodeId ?? undefined,
+      role: m.role ?? "user",
+      content: m.content ?? m.text ?? "",
+      ts: m.ts ?? m.createdAt,
+      seq: m.seq ?? 1,
+      replyTo: m.replyTo ?? null,
+      origin: m.origin ?? "local",
+    },
+    { defaultNode: m.sourceNode ?? m.sourceNodeId ?? "dev_unknown" },
+  );
+  return message;
 }
 
 /* ------------------------------------------------------------- SyncCursor */

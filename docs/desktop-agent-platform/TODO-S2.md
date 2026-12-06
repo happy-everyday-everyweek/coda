@@ -59,10 +59,10 @@ S2-00 基线/审查/状态模型
 
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
-| S2-0101 | OPEN | 选定唯一 PA schema、排序/HLC、消息/附件/来源/回复语义 | S2-0001 | S2-CON-001/002 |
+| S2-0101 | IMPLEMENTED / TESTED(契约) | 唯一 PA schema、排序/HLC、消息/附件/来源/回复语义：HLC 与码点序比较收敛到 `platform/contracts/hlc.mjs`，消息 shape/校验在 `platform/contracts/pa.mjs`；`pa/schema.mjs` 仅再导出 | S2-0001 | S2-CON-001/002 |
 | S2-0102 | OPEN | 统一 Command、Receipt、SyncCursor、Interaction 状态与版本 | S2-0001 | S2-CON-001/005 |
-| S2-0103 | OPEN | 消除 core/domain、pa、sync 三套 PA 真相，增加兼容映射与过期警告 | S2-0101 | S2-CON-001/003 |
-| S2-0104 | OPEN | 跨 Node/Rust/Kotlin golden fixtures、属性测试和版本握手 | S2-0101/0102 | S2-CON-002/005 |
+| S2-0103 | IMPLEMENTED / TESTED(契约) | 三套 PA 真相归一到 `contracts/pa.mjs`；`contracts/pa-compat.mjs` 是唯一旧字段映射表（core 的 `profileId/text/createdAt`、sync 的 `author/lamport`）并带一次性过期告警；`core/domain.mjs` 的 PA 工厂改为 canonical 输出 | S2-0101 | S2-CON-001/003 |
+| S2-0104 | IN PROGRESS / TESTED(Node+Rust) | golden fixtures `platform/fixtures/pa-golden/golden.json`（6 场景，由 `tools/pa-golden.mjs` 生成）；Node 侧 `test/pa/golden.test.mjs`、Rust 侧 `core-rs/crates/pa-contract/tests/golden.rs` 执行同一份；Kotlin 侧与版本握手仍待补 | S2-0101/0102 | S2-CON-002/005 |
 | S2-0105 | OPEN | Android JSON/SharedPreferences、Node SQLite、sync 数据 dry-run/迁移/回滚/重复导入 | S2-0103 | S2-CON-003/004 |
 | S2-0106 | OPEN | 故障注入：迁移中断、重复导入、旧客户端、游标缺口和冲突 | S2-0104/0105 | S2-CON-004/005 |
 
@@ -70,8 +70,8 @@ S2-00 基线/审查/状态模型
 
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
-| S2-0201 | OPEN | ADR 与 crate workspace：core/domain/journal/rpc/supervisor/adapters/sync/pa；pin 工具链/许可 | S2-0001 | S2-RUST-007 |
-| S2-0202 | OPEN | Rust 领域模型、错误、ID、schema 与 Serde 契约 | S2-0101/0102 | S2-RUST-001 |
+| S2-0201 | IN PROGRESS | crate workspace 已建立（`platform/core-rs`，成员 `crates/pa-contract`），工具链 pin 在 `rust-toolchain.toml`（1.75.0），CI 增加 rust job；域/日志/RPC/supervisor/adapters/sync 其余 crate 与 ADR 待补 | S2-0001 | S2-RUST-007 |
+| S2-0202 | IN PROGRESS / TESTED(Rust) | `pa-contract` crate 实现 canonical PA 消息、HLC、校验与确定性合并（serde），与 Node 执行同一份 golden fixtures 并逐字段相等 | S2-0101/0102 | S2-RUST-001 |
 | S2-0203 | OPEN | Rust SQLite 事件日志、投影、事务、命令收据与恢复 | S2-0202 | S2-RUST-001/003 |
 | S2-0204 | OPEN | Rust RPC 服务、单实例锁、客户端握手、订阅/断点回放 | S2-0203 | S2-RUST-001/002 |
 | S2-0205 | OPEN | Rust Agent 进程、终端、工作区、成果与适配器宿主 | S2-0203 | S2-RUST-001 |

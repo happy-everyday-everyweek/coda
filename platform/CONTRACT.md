@@ -65,9 +65,12 @@
 
 核心实现细节（SQLite schema、表结构）属于 `core/` 内部，客户端与适配器不得直接读数据库。
 
-## 9. PA 数据形状基准
+## 9. PA 数据形状基准（S2-0101 / S2-0103）
 
-- PA 消息/资料以 `pa/schema.mjs` 为唯一基准：`paId/sourceNode/seq/role/content/attachments/ts/hlc/replyTo`。
-- `core/domain.mjs` 与 `sync/` 中的 PA 相关字段必须显式映射到该基准，不得各自定义一套排序或去重规则。
-- 全局顺序统一按 `pa/schema.mjs` 的 HLC 比较：物理毫秒 → 计数器 → 节点 ID → 消息 ID；墙钟只用于展示。
+- PA 消息形状与校验唯一实现在 `contracts/pa.mjs`：`paId/sourceNode/seq/role/content/attachments/ts/hlc/replyTo/schemaVersion/origin`。
+  `pa/schema.mjs` 只是再导出（保留既有 import），资料（profile）仍归 `pa/schema.mjs`。
+- HLC 与排序唯一实现在 `contracts/hlc.mjs`：物理毫秒 → 计数器 → 节点 ID → 消息 ID，全部码点序，禁止 `localeCompare`。墙钟只用于展示。
+- 旧字段只能经 `contracts/pa-compat.mjs` 映射（`profileId/sourceNodeId/text/createdAt`、`author/lamport`），并给出一次性过期告警；
+  `core/domain.mjs` 与 `sync/` 不得各自定义 PA 字段、排序或去重规则。
+- 三语言（Node/Rust/Kotlin）执行同一份 `fixtures/pa-golden/golden.json`；它由 `tools/pa-golden.mjs` 生成，改动契约必须重新生成并三端同时更新。
 - PA 查询走 `core.snapshot` 只读投影；读操作不强制命令化（命令只用于有副作用的动作）。

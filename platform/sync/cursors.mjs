@@ -8,6 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { makeId } from "../contracts/ids.mjs";
+import { toCanonicalPaMessage } from "../contracts/pa-compat.mjs";
 
 export const CURSOR_SCHEMA_VERSION = 1;
 
@@ -154,22 +155,34 @@ export function contentHash(value) {
 }
 
 /**
- * PA 全序键：
- * - 规范消息（pa/schema.mjs）用 HLC 字符串（零填充，字典序即时间序）+ sourceNode + id；
- * - 旧格式消息回退到 lamport + author + id。
- * 纯字符串比较，避免 locale 差异。
+ * PA 全序键（兼容层，S2-0103）。
+ *
+ * 唯一基准是 `pa/schema.mjs` 的 HLC 比较（物理毫秒 → 计数器 → 节点 → 消息 ID）。
+ * 本函数只把任意历史形状归一成可比较的字符串键，供仍在用字符串键的调用点过渡；
+ * 新代码应直接用 `pa/schema.comparePaMessages`。旧字段（lamport/author）经
+ * `contracts/pa-compat.mjs` 映射，不再各自实现排序规则。
  */
 export function paOrderKey(message) {
-  const clock =
-    typeof message?.hlc === "string"
-      ? message.hlc
-      : String(Number.isInteger(message?.lamport) ? message.lamport : 0).padStart(16, "0");
-  const node = message?.sourceNode ?? message?.author ?? "";
-  return `${clock}|${node}|${message?.id ?? ""}`;
+  if (typeof message?.hlc === "string" && typeof message?.sourceNode === "string") {
+    return `${message.hlc}|${message.sourceNode}|${message?.id ?? ""}`;
+  }
+  const { message: canonical } = toCanonicalPaMessage(message ?? {}, { defaultNode: "dev_unknown" });
+  return `${canonical.hlc}|${canonical.sourceNode}|${canonical.id ?? ""}`;
 }
 
+/** 码点序比较：不用 localeCompare，避免不同环境的 locale 影响确定性。 */
+function compareCodepoints(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * 按 canonical 全序排序（S2-0103）。
+ * 旧格式消息先经兼容映射归一，再参与排序；结果与到达顺序、运行环境 locale 无关。
+ */
 export function sortPaMessages(messages) {
-  return [...messages].sort((a, b) => paOrderKey(a).localeCompare(paOrderKey(b)));
+  return [...messages].sort((a, b) => compareCodepoints(paOrderKey(a), paOrderKey(b)));
 }
 
 /**

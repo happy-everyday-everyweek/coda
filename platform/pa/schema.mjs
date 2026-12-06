@@ -15,14 +15,56 @@
  * 不依赖输入顺序、本机时钟或操作系统 locale。
  */
 import { makeId, isIdOf, nowIso } from "../contracts/ids.mjs";
+// S2-0101/0103：canonical PA 消息形状与校验唯一定义在 contracts/pa.mjs，这里原样再导出。
+import {
+  PA_MESSAGE_ORIGINS as CANONICAL_PA_MESSAGE_ORIGINS,
+  PA_SCHEMA_VERSION as CANONICAL_PA_SCHEMA_VERSION,
+  assertSinglePaSession as canonicalAssertSinglePaSession,
+} from "../contracts/pa.mjs";
 
-export const PA_SCHEMA_VERSION = 1;
+export {
+  PA_MESSAGE_ORIGINS,
+  PA_SCHEMA_VERSION,
+  assertSinglePaSession,
+  comparePaMessages,
+  createPaMessage,
+  normalizeAttachments,
+  validatePaMessage,
+} from "../contracts/pa.mjs";
+// S2-0101：HLC 与码点序比较只有一份实现，位于 contracts/hlc.mjs。
+// pa/ 从这里再导出，保持既有公开 API；不得在 pa/ 内另写一套。
+import {
+  HLC_MAX_COUNTER,
+  HLC_MAX_PHYSICAL,
+  HLC_PATTERN,
+  compareHlc,
+  compareStrings,
+  createHybridClock,
+  formatHlc,
+  parseHlc,
+  tsForHlc,
+} from "../contracts/hlc.mjs";
+
+export {
+  HLC_MAX_COUNTER,
+  HLC_MAX_PHYSICAL,
+  HLC_PATTERN,
+  compareHlc,
+  compareStrings,
+  createHybridClock,
+  formatHlc,
+  parseHlc,
+  tsForHlc,
+};
+
+const PA_SCHEMA_VERSION = CANONICAL_PA_SCHEMA_VERSION;
 
 /** 单会话规则：同一 PAProfile 只有一条连续会话，消息只允许属于该 paId。 */
 export const PA_SINGLE_SESSION = true;
 
-export const PA_MESSAGE_ROLES = Object.freeze(["user", "assistant", "system"]);
-export const PA_MESSAGE_ORIGINS = Object.freeze(["local", "sync", "migration"]);
+// PA_MESSAGE_ROLES 是 pa/ 自己的枚举，canonical 里也有同名常量；这里以 canonical 为准再导出，
+// 避免两处取值漂移。
+export { PA_MESSAGE_ROLES } from "../contracts/pa.mjs";
 
 /** 旧 Android CodaBotProfile 的默认值（app/src/main/java/com/coda/mobileui/personal）。 */
 export const PA_DEFAULT_PROFILE = Object.freeze({
@@ -42,14 +84,7 @@ export const PA_DEFAULT_PROFILE = Object.freeze({
 });
 
 const SECRET_KEY_PATTERN = /(api[_-]?key|secret|token|password|credential|authorization|cookie)/i;
-const HLC_PATTERN = /^(\d{15}):(\d{6}):([A-Za-z0-9_.-]+)$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** 码点序比较；不使用 localeCompare，避免跨端/跨 locale 排序漂移。 */
-export function compareStrings(a, b) {
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-}
 
 export function isUuid(value) {
   return typeof value === "string" && UUID_PATTERN.test(value);
@@ -76,94 +111,6 @@ function createStableHash(text) {
     h2 = Math.imul(h2 + code + i, 0x85ebca6b) >>> 0;
   }
   return (h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0")).padEnd(32, "0").slice(0, 32);
-}
-
-export function formatHlc({ physical, counter = 0, nodeId }) {
-  if (!Number.isSafeInteger(physical) || physical < 0 || physical > 999_999_999_999_999) {
-    throw new Error(`invalid HLC physical: ${physical}`);
-  }
-  if (!Number.isInteger(counter) || counter < 0 || counter > 999999) {
-    throw new Error(`invalid HLC counter: ${counter}`);
-  }
-  if (typeof nodeId !== "string" || nodeId.length === 0 || nodeId.includes(":")) {
-    throw new Error(`invalid HLC nodeId: ${String(nodeId)}`);
-  }
-  return `${String(physical).padStart(15, "0")}:${String(counter).padStart(6, "0")}:${nodeId}`;
-}
-
-export function parseHlc(hlc) {
-  if (typeof hlc !== "string") throw new Error("hlc must be a string");
-  const match = HLC_PATTERN.exec(hlc);
-  if (!match) throw new Error(`invalid HLC: ${hlc}`);
-  return { physical: Number(match[1]), counter: Number(match[2]), node: match[3] };
-}
-
-export function compareHlc(a, b) {
-  const left = parseHlc(a);
-  const right = parseHlc(b);
-  if (left.physical !== right.physical) return left.physical < right.physical ? -1 : 1;
-  if (left.counter !== right.counter) return left.counter < right.counter ? -1 : 1;
-  return compareStrings(left.node, right.node);
-}
-
-export function tsForHlc(hlc) {
-  return new Date(parseHlc(hlc).physical).toISOString();
-}
-
-/** 确定性消息全序（见文件头规则）。 */
-export function comparePaMessages(a, b) {
-  const byHlc = compareHlc(a.hlc, b.hlc);
-  if (byHlc !== 0) return byHlc;
-  const byNode = compareStrings(a.sourceNode, b.sourceNode);
-  if (byNode !== 0) return byNode;
-  return compareStrings(a.id, b.id);
-}
-
-/**
- * 混合逻辑时钟：单调、可观察远端 HLC，保证并发消息有确定顺序。
- * now 可注入，测试中不依赖真实时间。
- */
-export function createHybridClock({ nodeId, now = () => Date.now() } = {}) {
-  if (typeof nodeId !== "string" || nodeId.length === 0) {
-    throw new Error("createHybridClock requires nodeId");
-  }
-  if (typeof now !== "function") throw new Error("createHybridClock requires now()");
-  let lastPhysical = -1;
-  let counter = 0;
-
-  function tick() {
-    const wall = Number(now());
-    if (!Number.isFinite(wall)) throw new Error("clock.now() must return a finite millisecond value");
-    if (wall > lastPhysical) {
-      lastPhysical = wall;
-      counter = 0;
-    } else {
-      counter += 1;
-      if (counter > 999999) {
-        lastPhysical += 1;
-        counter = 0;
-      }
-    }
-    return formatHlc({ physical: lastPhysical, counter, nodeId });
-  }
-
-  return {
-    nodeId,
-    now: tick,
-    observe(remoteHlc) {
-      const remote = parseHlc(remoteHlc);
-      if (remote.physical > lastPhysical) {
-        lastPhysical = remote.physical;
-        counter = remote.counter;
-      } else if (remote.physical === lastPhysical && remote.counter > counter) {
-        counter = remote.counter;
-      }
-      return lastPhysical < 0 ? null : formatHlc({ physical: lastPhysical, counter, nodeId });
-    },
-    current() {
-      return lastPhysical < 0 ? null : formatHlc({ physical: lastPhysical, counter, nodeId });
-    },
-  };
 }
 
 export function validatePaProfile(profile) {
@@ -215,119 +162,5 @@ export function createPaProfile(overrides = {}) {
   return profile;
 }
 
-function normalizeAttachment(attachment) {
-  return {
-    artifactId: attachment.artifactId,
-    name: attachment.name,
-    mimeType: attachment.mimeType ?? "application/octet-stream",
-    size: attachment.size ?? 0,
-  };
-}
 
-function normalizeAttachments(attachments) {
-  if (!Array.isArray(attachments)) return attachments;
-  return attachments.map((attachment) =>
-    attachment && typeof attachment === "object" ? normalizeAttachment(attachment) : attachment,
-  );
-}
 
-export function validatePaMessage(message) {
-  const errors = [];
-  if (!message || typeof message !== "object" || Array.isArray(message)) {
-    return ["message must be an object"];
-  }
-  if (!isIdOf(message.id, "pm")) errors.push("id must be a pm_ prefixed ID");
-  if (!isIdOf(message.paId, "pa")) errors.push("paId must be a pa_ prefixed ID");
-  if (!isIdOf(message.sourceNode, "dev")) errors.push("sourceNode must be a dev_ prefixed ID");
-  if (!PA_MESSAGE_ROLES.includes(message.role)) errors.push(`role must be one of ${PA_MESSAGE_ROLES.join(", ")}`);
-  if (typeof message.content !== "string") errors.push("content must be a string");
-  if (message.role === "user" && typeof message.content === "string" && message.content.trim().length === 0) {
-    errors.push("user message content must not be empty");
-  }
-  if (!Array.isArray(message.attachments)) {
-    errors.push("attachments must be an array");
-  } else {
-    message.attachments.forEach((attachment, index) => {
-      if (!attachment || typeof attachment !== "object") {
-        errors.push(`attachments[${index}] must be an object`);
-        return;
-      }
-      if (!isIdOf(attachment.artifactId, "art")) errors.push(`attachments[${index}].artifactId must be an art_ ID`);
-      if (typeof attachment.name !== "string" || attachment.name.length === 0) {
-        errors.push(`attachments[${index}].name is required`);
-      }
-      if (typeof attachment.mimeType !== "string" || attachment.mimeType.length === 0) {
-        errors.push(`attachments[${index}].mimeType is required`);
-      }
-      if (!Number.isInteger(attachment.size) || attachment.size < 0) {
-        errors.push(`attachments[${index}].size must be a non-negative integer`);
-      }
-    });
-  }
-  if (message.replyTo !== null && message.replyTo !== undefined) {
-    if (!isIdOf(message.replyTo, "pm")) errors.push("replyTo must be null or a pm_ ID");
-    if (message.replyTo === message.id) errors.push("replyTo must not reference the message itself");
-  }
-  if (!Number.isInteger(message.seq) || message.seq < 1) errors.push("seq must be a positive integer");
-  if (typeof message.ts !== "string" || Number.isNaN(Date.parse(message.ts))) errors.push("ts must be an ISO timestamp");
-  if (typeof message.hlc !== "string") {
-    errors.push("hlc is required");
-  } else {
-    try {
-      const hlc = parseHlc(message.hlc);
-      if (hlc.node !== message.sourceNode) errors.push("hlc node must equal sourceNode");
-    } catch (error) {
-      errors.push(error.message);
-    }
-  }
-  if (message.origin !== undefined && !PA_MESSAGE_ORIGINS.includes(message.origin)) {
-    errors.push(`origin must be one of ${PA_MESSAGE_ORIGINS.join(", ")}`);
-  }
-  if (!Number.isInteger(message.schemaVersion) || message.schemaVersion < 1) {
-    errors.push("schemaVersion must be a positive integer");
-  }
-  return errors;
-}
-
-export function createPaMessage({
-  id,
-  paId,
-  sourceNode,
-  role,
-  content,
-  attachments = [],
-  replyTo = null,
-  seq,
-  ts,
-  hlc,
-  origin = "local",
-} = {}) {
-  const message = {
-    schemaVersion: PA_SCHEMA_VERSION,
-    id: id ?? makeId("pm"),
-    paId,
-    sourceNode,
-    role,
-    content,
-    attachments: normalizeAttachments(attachments),
-    replyTo: replyTo ?? null,
-    seq,
-    ts: ts ?? (typeof hlc === "string" ? tsForHlc(hlc) : nowIso()),
-    hlc,
-    origin,
-  };
-  const errors = validatePaMessage(message);
-  if (errors.length) throw new Error(`invalid PA message: ${errors.join("; ")}`);
-  return message;
-}
-
-/** 单会话不变量：一段消息序列只能属于同一个 PA。 */
-export function assertSinglePaSession(paId, messages) {
-  if (!isIdOf(paId, "pa")) throw new Error("assertSinglePaSession requires a pa_ profile ID");
-  if (!Array.isArray(messages)) throw new Error("messages must be an array");
-  const foreign = messages.filter((message) => message?.paId !== paId);
-  if (foreign.length > 0) {
-    throw new Error(`PA single-session rule violated: ${foreign.length} message(s) belong to another PA`);
-  }
-  return true;
-}

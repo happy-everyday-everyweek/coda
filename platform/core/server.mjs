@@ -1047,19 +1047,24 @@ export function createRpcServer(ctx) {
 
     async "pa.send"(command) {
       const p = command.payload ?? {};
-      const profile = journal.getObject("pa", p.profileId ?? "pa_default") ?? createPaProfile({ id: p.profileId ?? undefined, name: p.name ?? "PA" });
+      // S2-0103：payload 接受 canonical 的 paId，旧 profileId 作为兼容别名。
+      const profileId = p.paId ?? p.profileId ?? "pa_default";
+      const profile = journal.getObject("pa", profileId) ?? createPaProfile({ id: p.paId ?? p.profileId ?? undefined, name: p.name ?? "PA" });
       journal.putObject("pa", profile);
-      const seq = (journal.listObjects("pa_message", { limit: 10_000 }).filter((m) => m.profileId === profile.id).length ?? 0) + 1;
+      const seq = (journal.listObjects("pa_message", { limit: 10_000 }).filter((m) => m.paId === profile.id).length ?? 0) + 1;
+      // S2-0103：核心写 canonical PA 消息（pa/schema 形状），不再写旧的 profileId/text 投影。
       const message = createPaMessage({
-        profileId: profile.id,
+        paId: profile.id,
         seq,
-        sourceNodeId: p.sourceNodeId ?? localDeviceId,
+        sourceNode: p.sourceNodeId ?? localDeviceId ?? "dev_local",
+        role: p.role ?? "user",
+        content: String(p.text ?? ""),
+        attachments: Array.isArray(p.attachments) ? p.attachments : [],
         replyTo: p.replyTo ?? null,
-        text: String(p.text ?? ""),
-        createdAt: nowIso(clock),
+        ts: nowIso(clock),
       });
       journal.putObject("pa_message", message);
-      return { profileId: profile.id, messageId: message.id, seq };
+      return { paId: profile.id, profileId: profile.id, messageId: message.id, seq };
     },
 
     async "device.pair"(command) {

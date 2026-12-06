@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/pa-contract"]
+
+# S2-0201 起点：Rust 核心 workspace。当前只含 canonical PA 契约 crate，
+# 后续 core/domain/journal/rpc/supervisor/adapters/sync 逐步加入。
+# 工具链固定：见 rust-toolchain.toml。
