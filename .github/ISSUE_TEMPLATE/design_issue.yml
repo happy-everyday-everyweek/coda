@@ -1,0 +1,69 @@
+name: 设计缺陷
+description: 界面、交互或视觉不一致的问题
+title: "[Design] "
+labels: ["design"]
+body:
+  - type: markdown
+    attributes:
+      value: 用于说明现有设计与既定规范不一致的地方；若设计方向本身未定，请先在讨论中确定。
+
+  - type: input
+    id: where
+    attributes:
+      label: 涉及页面或组件
+      placeholder: 例如 设置 › 模型、工作区文件列表
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: areas
+    attributes:
+      label: 功能分区
+      description: 可多选。
+      options:
+        - label: agent
+        - label: workspace
+        - label: editor
+        - label: files
+        - label: git
+        - label: chat
+        - label: settings
+        - label: bot
+    validations:
+      required: true
+
+  - type: textarea
+    id: current
+    attributes:
+      label: 当前表现
+      description: 描述现在看到的样子与触发场景。
+    validations:
+      required: true
+
+  - type: textarea
+    id: issue
+    attributes:
+      label: 问题点
+      description: 例如与既有规范不一致、信息层级混乱、间距或对齐异常、交互反馈缺失。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+      description: 若方向已明确请写具体；若需要产品/设计决定，请说明。
+
+  - type: textarea
+    id: shots
+    attributes:
+      label: 截图
+      description: 有 Before / After 更好，并注明分辨率与主题。
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 已搜索现有 Issue，未发现重复
+          required: true
