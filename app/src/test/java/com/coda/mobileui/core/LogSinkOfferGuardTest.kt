@@ -30,8 +30,11 @@ import java.nio.file.Files
  * 源码守卫才是能拦住回退的那一层。
  */
 class LogSinkOfferGuardTest {
-    /** 队列容量，与 [LogSink] 的 `CAPACITY` 保持一致。 */
-    private val capacity = 4096
+    /**
+     * 入队行数，远大于 [LogSink] 的队列容量（4096）：用例不直接依赖那个常量，
+     * 容量哪天调小也照样填满；万一调大到这里，`afterFill` 的断言会明确报错。
+     */
+    private val fill = 20_000
 
     private fun target(): File {
         val dir = Files.createTempDirectory("logsink-offer").toFile()
@@ -163,9 +166,11 @@ class LogSinkOfferGuardTest {
         val file = target()
         // 不 start：没有消费者，队列稳定停在容量上限，溢出行为完全确定。
         val sink = LogSink(file)
-        val overflow = 100
-        for (i in 1..capacity + overflow) sink.offer("line$i")
-        assertEquals("溢出的每一行都应计入 dropped", overflow.toLong(), sink.dropped)
+        repeat(fill) { sink.offer("fill$it") }
+        val afterFill = sink.dropped
+        assertTrue("填了 $fill 行仍无丢弃，容量假设已失效，请更新本用例", afterFill > 0)
+        repeat(50) { sink.offer("extra$it") }
+        assertEquals("队列已满时每多入队一行应恰好丢弃一行", afterFill + 50, sink.dropped)
         sink.close()
     }
 
