@@ -11,7 +11,7 @@ import org.junit.Test
  *
  * 对应 issue：#242（? 结尾前缀不补斜杠）、#243（直连判定用 startsWith）、
  * #292（评分时间衰减）、#294（VPN 归类）、#404（清单字段校验）、
- * #406（响应体读取上限）、#410（更新包缓存保留）。
+ * #406（响应体读取上限）、#410（更新包缓存保留）、#858（事件按各自年龄衰减）。
  */
 class MirrorLedgerGuardTest {
     // ------------------------------------------------------------ #242
@@ -75,6 +75,82 @@ class MirrorLedgerGuardTest {
         assertTrue(MirrorScoreboard.scoreOf(stat) > 0)
         val bad = MirrorScoreboard.Stat("m", failed = 5)
         assertTrue(MirrorScoreboard.scoreOf(bad) < 0)
+    }
+
+    // ------------------------------------------------------------ #858
+    @Test
+    fun newFailureAfterLongSilenceDoesNotReviveHistoricalPenalty() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 一年前攒下 100 次失败；旧账本没有权重字段，得分只能靠总次数和单一时间戳。
+        val slept =
+            MirrorScoreboard.Stat("m", failed = 100, lastFailMs = now - year)
+        val before = MirrorScoreboard.scoreOf(slept, now)
+        val after =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.advance(slept, MirrorScoreboard.Outcome.FAILED, now),
+                now,
+            )
+        val oneFreshFailure =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now, failedWeight = 1.0),
+                now,
+            )
+        assertTrue("一年前的失败此时应几乎不再扣分：$before", before > -1.0)
+        assertTrue("一次新失败不应把 100 次旧失败一起复活：before=$before after=$after", after > -200.0)
+        assertEquals("新失败只该记它自己的权重", oneFreshFailure, after, 0.01)
+    }
+
+    @Test
+    fun newSuccessAfterLongSilenceDoesNotReviveHistoricalCredit() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 已有权重的一年旧成绩：权重按最后一次事件时刻存盘，静默后应衰到接近 0。
+        val slept =
+            MirrorScoreboard.Stat(
+                "m",
+                verified = 100,
+                lastOkMs = now - year,
+                verifiedWeight = 100.0,
+            )
+        val before = MirrorScoreboard.scoreOf(slept, now)
+        val after =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.advance(slept, MirrorScoreboard.Outcome.VERIFIED, now),
+                now,
+            )
+        val oneFreshSuccess =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", verified = 1, lastOkMs = now, verifiedWeight = 1.0),
+                now,
+            )
+        assertTrue("一年前的成功此时应几乎不再加分：$before", before < 1.0)
+        assertTrue("一次新成功不应把 100 次旧信用一起复活：before=$before after=$after", after - before < 1000.0)
+        assertEquals("新成功只该记它自己的权重", oneFreshSuccess, after, 0.01)
+    }
+
+    @Test
+    fun eachEventKeepsItsOwnAgeWhenAccumulating() {
+        val now = 1_000_000_000_000L
+        val week = 7L * 24 * 3600 * 1000
+        // 一周前的两次失败权重为 2；再记一次新失败时旧权重只剩一半，新事件记满 1。
+        val stat =
+            MirrorScoreboard.Stat("m", failed = 2, lastFailMs = now - week, failedWeight = 2.0)
+        val next = MirrorScoreboard.advance(stat, MirrorScoreboard.Outcome.FAILED, now)
+        assertEquals(2.0, next.failedWeight, 1e-9)
+        val score = MirrorScoreboard.scoreOf(next, now)
+        val oneFreshFailure =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now, failedWeight = 1.0),
+                now,
+            )
+        val threeFreshFailures =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 3, lastFailMs = now, failedWeight = 3.0),
+                now,
+            )
+        assertTrue("一周前的惩罚只剩一半，不应与三次全新鲜失败同罚：$score", score > threeFreshFailures)
+        assertTrue("旧惩罚仍有残留，应比一次新失败扣得多：$score", score < oneFreshFailure)
     }
 
     // ------------------------------------------------------------ #294
