@@ -65,4 +65,41 @@ class UpdateTrustTest {
         assertFalse(UpdateTrust.signerMatches("", pin))
         assertFalse(UpdateTrust.signerMatches(pin, null))
     }
+
+    // ---- #845：重定向落点的逐跳信任判定 ----
+
+    @Test
+    fun `github release assets are accepted only as redirect targets, never as first hop`() {
+        val asset = "https://release-assets.githubusercontent.com/github-production-release-asset/x?jwt=1"
+        // 作为首跳（清单原始出处）不可信：真正出处必须是官方 github.com 一类域名。
+        assertFalse(UpdateTrust.trustedRedirectTarget(asset, firstHop = true))
+        // 作为 GitHub 302 之后的落点可信——这正是官方资产字节所在。
+        assertTrue(UpdateTrust.trustedRedirectTarget(asset, firstHop = false))
+        assertTrue(
+            UpdateTrust.trustedRedirectTarget(
+                "https://objects.githubusercontent.com/github-production-release-asset/y",
+                firstHop = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `arbitrary host redirect target is rejected`() {
+        // 允许主机 302 到任意地址后必须被拦下，不能继续当成可信来源。
+        assertFalse(UpdateTrust.trustedRedirectTarget("https://evil.test/m.json", firstHop = false))
+        assertFalse(UpdateTrust.trustedRedirectTarget("https://mirror.example.com/m.json", firstHop = false))
+    }
+
+    @Test
+    fun `cross protocol downgrade redirect is rejected`() {
+        // https -> http 的跨协议跳转一律拒绝（即使 host 名字看起来像官方）。
+        assertFalse(UpdateTrust.trustedRedirectTarget("http://github.com/o/r/m.json", firstHop = false))
+        assertFalse(UpdateTrust.trustedRedirectTarget("http://release-assets.githubusercontent.com/x", firstHop = false))
+    }
+
+    @Test
+    fun `official official host remains a valid redirect target`() {
+        assertTrue(UpdateTrust.trustedRedirectTarget("https://github.com/o/r/m.json", firstHop = false))
+        assertTrue(UpdateTrust.trustedRedirectTarget("https://raw.githubusercontent.com/o/r/m.json", firstHop = false))
+    }
 }
