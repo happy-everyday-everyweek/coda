@@ -243,20 +243,6 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_WEB_UI_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_WEB_UI_ENABLED, value).apply()
 
-    /**
-     * 归一化自定义色值（OCR #896）：去空白、转大写、去掉 `#`，8 位 #AARRGGBB 丢掉
-     * alpha 取后 6 位；不合法的值归一成空串（表示未自定义）。
-     *
-     * 以前直接拿原值与正则比：粘贴 ` #aabbcc ` 或 8 位色值都会被静默存成 ""，
-     * 用户自定义的颜色看起来「没生效」。这里先归一化再校验，合法形式不再丢失。
-     */
-    private fun normalizeHex(raw: String): String {
-        val text = raw.trim().uppercase().removePrefix("#")
-        val rgb = if (text.length == 8) text.substring(2) else text
-        // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
-        return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
-    }
-
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
         when {
@@ -471,6 +457,23 @@ class SettingsStore private constructor(
                 }
             }
             return best
+        }
+
+        /**
+         * 归一化自定义色值（OCR #896）：去空白、转大写、去掉 `#`，8 位 #AARRGGBB 丢掉
+         * alpha 取后 6 位；不合法的值归一成空串（表示未自定义）。
+         *
+         * 以前直接拿原值与正则比：粘贴 ` #aabbcc ` 或 8 位色值都会被静默存成 ""，
+         * 用户自定义的颜色看起来「没生效」。这里先归一化再校验，合法形式不再丢失。
+         *
+         * 放在伴生对象里是为了能在 JVM 单测里直接覆盖：实例读写都要 SharedPreferences，
+         * 而这里的分支（trim / 大写 / 去 # / 8 位截断 / 拒收）才是 #896 的实质。
+         */
+        fun normalizeHex(raw: String): String {
+            val text = raw.trim().uppercase().removePrefix("#")
+            val rgb = if (text.length == 8) text.substring(2) else text
+            // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
+            return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
         }
 
         /** 带权重的 RGB 距离（人眼对绿色更敏感）。 */
