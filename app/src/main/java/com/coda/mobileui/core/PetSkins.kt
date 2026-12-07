@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.os.SystemClock
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 
@@ -203,26 +204,41 @@ object PetSkins {
     /**
      * 有上限地读取资产：边读边累计字节数，超过 [MAX_MANIFEST_BYTES] 立即抛错，
      * 避免 readText 直接物化一个无界字符串（内置资产一旦膨胀就 OOM）。
+     *
+     * 先按字节收进 [ByteArrayOutputStream]，读完再整体按 UTF-8 解码。不要改成往
+     * StringBuilder 里 append(buf, 0, n)：那个重载并不存在，Kotlin 会解析到
+     * `append(Object)` 的可变参数版本，把字节数组写成 `[B@1a2b3c` 这样的标识串，
+     * 之后 fromJson 必然解析失败（见 #921 的回归）。同样也不能把字节逐个当字符
+     * 追加——内置 manifest 里有中文 title，按字节截断会解出乱码。
      */
     private fun readAssetLimited(
         ctx: Context,
         path: String,
+    ): String = ctx.assets.open(path).use { readBoundedUtf8(it, MAX_MANIFEST_BYTES, path) }
+
+    /**
+     * 有界 UTF-8 读取的实体（#921）：超过 [limit] 立即抛错，绝不先把整份内容读进内存。
+     * 抽成 internal 是为了能在 JVM 单测里直接喂各种尺寸的流，不必伪造 AssetManager。
+     */
+    internal fun readBoundedUtf8(
+        input: java.io.InputStream,
+        limit: Int,
+        path: String,
     ): String {
-        val out = StringBuilder()
-        ctx.assets.open(path).use { input ->
-            val buf = ByteArray(8192)
-            var total = 0
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > MAX_MANIFEST_BYTES) {
-                    throw IOException("$path 超过大小上限")
-                }
-                out.append(buf, 0, n)
+        val bytes = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            // 先判上限再落盘：超限时连这一块都不追加，内存占用不随资产大小增长。
+            if (total > limit) {
+                throw IOException("$path 超过大小上限（$limit B）")
             }
+            bytes.write(buf, 0, n)
         }
-        return out.toString()
+        return bytes.toByteArray().decodeToString()
     }
 
     /** 读一份内置 manifest。读不到是真错误（assets 应该随包提供），抛出来便于定位。 */
