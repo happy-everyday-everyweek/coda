@@ -120,32 +120,15 @@ class BackupCategoryTest {
     }
 
     @Test
-    fun `旧全量包没有分类清单时按全部处理`() {
-        // schema 1~2 的包没有 categories 字段，必须仍能完整恢复。
-        val parsed = BackupCategory.parseManifest(null)
-        assertEquals(BackupCategory.DEFAULT, parsed)
-        val parsedEmpty = BackupCategory.parseManifest(org.json.JSONArray())
-        assertEquals(BackupCategory.DEFAULT, parsedEmpty)
-    }
-
-    @Test
-    fun `分类清单往返一致`() {
+    fun `manifest 的分类清单只是说明，不影响导入判定`() {
+        // #867：categories / partial 仅供参考，导入端不解析它们。
+        // 恢复范围只由包内实际条目决定，清单里多写或少写分类都改变不了这一点。
         val sel = setOf(BackupCategory.PREFS, BackupCategory.ROOTFS)
         val arr = BackupCategory.toJson(sel)
-        assertEquals(sel, BackupCategory.parseManifest(arr))
-    }
-
-    @Test
-    fun `未知分类名被忽略而不是让整份清单失效`() {
-        val arr = org.json.JSONArray().put("prefs").put("from_the_future").put("prompts")
-        assertEquals(setOf(BackupCategory.PREFS, BackupCategory.PROMPTS), BackupCategory.parseManifest(arr))
-    }
-
-    @Test
-    fun `全是未知分类名时退回全选而不是空集`() {
-        // 空集会导致「什么都不恢复」，比恢复到全选更危险（用户以为导入成功了）。
-        val arr = org.json.JSONArray().put("from_the_future")
-        assertEquals(BackupCategory.DEFAULT, BackupCategory.parseManifest(arr))
+        assertEquals(listOf("prefs", "rootfs"), (0 until arr.length()).map { arr.optString(it) })
+        val inPackage = setOf(BackupCategory.PREFS)
+        assertTrue(BackupCategory.shouldRestore("prefs/zcode_ui_settings.json", inPackage))
+        assertFalse(BackupCategory.shouldRestore("files/linux/rootfs/bin/sh", inPackage))
     }
 
     @Test
