@@ -1000,7 +1000,7 @@ class OAuthSheet(
     private fun finishCommit(list: List<String>) {
         val saved = OAuthLogin.save(host, provider, list)
         // 供应商落库后作废设置页快照，否则模型设置里看不到刚加的这条（#615）。
-        SettingsData.invalidateSnapshots("providers")
+        SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
         if (!saved) {
             // 落库被拒（配置损坏保护）时不能提示「已添加」：重启后这条供应商会消失，
             // 用户会以为加成功了。如实报失败，且不触发后续重启/刷新。
