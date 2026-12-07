@@ -5,6 +5,7 @@ import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 
 /**
  * 皮肤库。
@@ -221,7 +222,7 @@ object PetSkins {
      * 抽成 internal 是为了能在 JVM 单测里直接喂各种尺寸的流，不必伪造 AssetManager。
      */
     internal fun readBoundedUtf8(
-        input: java.io.InputStream,
+        input: InputStream,
         limit: Int,
         path: String,
     ): String {
