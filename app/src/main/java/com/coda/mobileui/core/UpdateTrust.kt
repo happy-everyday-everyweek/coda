@@ -29,6 +29,14 @@ internal object UpdateTrust {
     const val MAX_MANIFEST_REDIRECTS = 3
 
     /**
+     * https 的默认端口。
+     *
+     * 清单只走官方域名，官方地址从不带端口（`URI.port` 为 -1）或显式写 443；
+     * `:8443` 这类非默认端口指向的是另一台监听者，域名再像也不能算同一个源。
+     */
+    private const val HTTPS_PORT = 443
+
+    /**
      * 清单来源 URL 是否可信。
      *
      * 只允许 https + 官方初始域名：清单的**出处**必须是已知的 GitHub 域名，
@@ -60,7 +68,7 @@ internal object UpdateTrust {
             isHttpsHost(url, MANIFEST_HOSTS) || isHttpsHost(url, REDIRECT_HOSTS)
         }
 
-    /** [url] 是否为 https 且 host 落在 [hosts] 内。 */
+    /** [url] 是否为 https、不带凭据与非默认端口，且 host 落在 [hosts] 内。 */
     private fun isHttpsHost(
         url: String,
         hosts: Set<String>,
@@ -68,6 +76,13 @@ internal object UpdateTrust {
         val parsed = runCatching { java.net.URI(url) }.getOrNull() ?: return false
         // 明文 http 一律拒绝：中间人可以随意改写内容。
         if (parsed.scheme?.lowercase() != "https") return false
+        // userInfo（`user@host`、`user:pass@host`，包括空串的 `https://@host/`）一律拒绝：
+        // 它会把凭据写进日志与错误信息，也会让「用户看到的主机」和实际连接的主机不一致。
+        // 该字段的语义完全由客户端解释，清单来源用不到它。
+        if (parsed.userInfo != null) return false
+        // 端口只允许默认端口：scheme 已限定 https，默认即 443，显式写 443 等价放行。
+        // 其余端口（如 8443）指向同一域名下的另一台服务，不是我们信任的源。
+        if (parsed.port != -1 && parsed.port != HTTPS_PORT) return false
         return parsed.host?.lowercase() in hosts
     }
 
