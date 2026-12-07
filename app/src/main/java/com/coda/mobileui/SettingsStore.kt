@@ -258,7 +258,7 @@ class SettingsStore private constructor(
 
     /** 记录会话已被看到（时间取当前时刻，不修剪）。 */
     fun markSessionSeen(sessionId: String) {
-        markSessionSeen(sessionId, System.currentTimeMillis(), null)
+        markSessionSeen(sessionId, System.currentTimeMillis(), null, true)
     }
 
     /**
@@ -271,15 +271,21 @@ class SettingsStore private constructor(
         sessionId: String,
         at: Long,
     ) {
-        markSessionSeen(sessionId, at, null)
+        markSessionSeen(sessionId, at, null, true)
     }
 
-    /** 记录会话已被看到并顺带修剪（时间取当前时刻）。 */
+    /**
+     * 记录会话已被看到并顺带修剪（时间取当前时刻）。
+     *
+     * [liveSessionIds] 必须是**最新**的内核会话列表；[liveSessionIdsFresh] 为 false
+     * 表示这份快照可能过期（只读缓存、启动早期），此时退化为按数量修剪（OCR #900）。
+     */
     fun markSessionSeen(
         sessionId: String,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
     ) {
-        markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds)
+        markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds, liveSessionIdsFresh)
     }
 
     /**
@@ -287,12 +293,14 @@ class SettingsStore private constructor(
      *
      * 顺手修剪失效条目：只保留 [liveSessionIds]（当前会话列表）里的标记，
      * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
-     * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
+     * 不传列表、或列表不新鲜（[liveSessionIdsFresh] 为 false）时退化为按数量修剪
+     * （保留最近 [MAX_SEEN_MARKS] 条），不会按过期快照删掉现存会话的标记。
      */
     fun markSessionSeen(
         sessionId: String,
         at: Long,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
     ) {
         synchronized(slashLock) {
             val key = KEY_SESSION_SEEN + sessionId
@@ -307,7 +315,7 @@ class SettingsStore private constructor(
             val due = nowMs - lastSeenPruneAt > SEEN_PRUNE_INTERVAL_MS
             if (previous == 0L || due) {
                 lastSeenPruneAt = nowMs
-                pruneSessionSeen(editor, liveSessionIds, sessionId)
+                pruneSessionSeen(editor, liveSessionIds, liveSessionIdsFresh, sessionId)
             }
             editor.apply()
         }
@@ -319,10 +327,10 @@ class SettingsStore private constructor(
     /**
      * 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。
      *
-     * [liveSessionIds] 的**新鲜度契约**（OCR #900）：只有「刚从内核会话列表刷出来」
-     * 的列表才允许传进来。非空但过期的快照仍会删掉「现在存在、但快照里还没有」的
-     * 会话标记——空列表已有退化为按数量修剪的兜底，非空过期快照没有通用判据，
-     * 只能靠调用方只在刷新路径上传列表来保证。启动早期（列表未回填）请传 null。
+     * [liveSessionIds] 的**新鲜度契约**（OCR #900）：按集合修剪只对「刚从内核会话列表
+     * 刷出来」的列表成立——非空但过期的快照会删掉「现在存在、但快照里还没有」的会话
+     * 标记。调用方用 [markSessionSeen] 的 `liveSessionIdsFresh` 声明新鲜度；传 false
+     * 或列表为空时退化为按数量修剪，不按集合删任何 key。
      *
      * [currentSessionId] 永不修剪（OCR R1）：传入的 [liveSessionIds] 可能是过期快照
      * （新会话刚创建、列表还没回填），按集合修剪会把刚写下的当前会话标记删掉；
@@ -332,6 +340,7 @@ class SettingsStore private constructor(
     private fun pruneSessionSeen(
         editor: android.content.SharedPreferences.Editor,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
         currentSessionId: String,
     ) {
         val seenKeys = prefs.all.keys.filter { it.startsWith(KEY_SESSION_SEEN) }
@@ -339,11 +348,9 @@ class SettingsStore private constructor(
         // 空列表当「未知」处理（OCR #820）：内核刚重启时 zc.sessions 还没
         // 回填，按空集修剪会把所有现存会话的已读标记一次清光，
         // 未读/已完成徽标全部复活。退化为按数量修剪。
-        val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet()
-        if (live != null) {
-            seenKeys.forEach { k ->
-                if (k != currentKey && k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
-            }
+        val liveRemovals = seenMarksToPruneAgainstLive(seenKeys, liveSessionIds, liveSessionIdsFresh, currentKey)
+        if (liveRemovals != null) {
+            liveRemovals.forEach { editor.remove(it) }
         } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
             // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
             // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
@@ -502,6 +509,27 @@ class SettingsStore private constructor(
             if (sizes.size > 1) {
                 val detail = namedSizes.joinToString("/") { "${it.first}=${it.second}" }
                 throw IllegalArgumentException("并列列表必须等长：$detail")
+            }
+        }
+
+        /**
+         * 按实时会话集合挑出要删的已读标记 key（OCR #900）。
+         *
+         * 只看 key 集合与快照，不碰 [SharedPreferences]，所以能在 JVM 单测里钉住
+         * 「当前会话永不删」「快照外的会话才删」以及「过期快照不参与按集合修剪」
+         * 三条。返回 null 表示应退化为按数量修剪（[liveSessionIdsFresh] 为 false，
+         * 或列表为 null/空）。
+         */
+        fun seenMarksToPruneAgainstLive(
+            seenKeys: Collection<String>,
+            liveSessionIds: Collection<String>?,
+            liveSessionIdsFresh: Boolean,
+            currentKey: String,
+        ): List<String>? {
+            if (!liveSessionIdsFresh) return null
+            val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet() ?: return null
+            return seenKeys.filter { key ->
+                key != currentKey && key.removePrefix(KEY_SESSION_SEEN) !in live
             }
         }
 
