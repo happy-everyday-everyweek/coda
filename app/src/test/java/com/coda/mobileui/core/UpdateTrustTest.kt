@@ -40,6 +40,29 @@ class UpdateTrustTest {
     }
 
     @Test
+    fun `non default port is rejected`() {
+        // 官方域名 + 非默认端口是另一台监听者：8443 上的「github.com」照样是攻击者。
+        assertFalse(UpdateTrust.trustedManifestUrl("https://github.com:8443/o/r/m.json"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://api.github.com:8080/repos/o/r/releases/latest"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://raw.githubusercontent.com:4443/o/r/main/m.json"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://github.com:0/o/r/m.json"))
+        // 显式写默认端口与不写等价，仍放行——否则 CI 清单换个写法就会失效。
+        assertTrue(UpdateTrust.trustedManifestUrl("https://github.com:443/o/r/m.json"))
+    }
+
+    @Test
+    fun `urls carrying userinfo are rejected`() {
+        // userInfo 会进日志与错误信息，也让「看到的主机」与真实连接的主机不一致。
+        assertFalse(UpdateTrust.trustedManifestUrl("https://user@github.com/o/r/m.json"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://user:pass@github.com/o/r/m.json"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://@github.com/o/r/m.json"))
+        assertFalse(UpdateTrust.trustedManifestUrl("https://user@github.com:443/o/r/m.json"))
+        // 把允许域名塞进 userInfo、真正的主机是攻击者：host 校验本来就会拒，
+        // 这里一并钉住，避免以后用「首个 @ 之前」之类的手工切分把它放进来。
+        assertFalse(UpdateTrust.trustedManifestUrl("https://github.com@evil.test/m.json"))
+    }
+
+    @Test
     fun `fingerprint normalization accepts colon separated form`() {
         val colon = (1..32).joinToString(":") { "AA" }
         assertEquals(pin, UpdateTrust.normalizeFingerprint(colon))
