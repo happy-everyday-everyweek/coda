@@ -859,28 +859,85 @@ object WebUiHost {
         respondFile(output, file, mime)
     }
 
+    /** 已打开、长度与内容来自同一个 inode 的静态文件。 */
+    internal class OpenedFile(
+        val input: InputStream,
+        val length: Long,
+    )
+
     /**
-     * 流式回文件：Content-Length 用文件长度，正文按 64KB 分块拷贝。
+     * 打开静态文件，并从同一个 inode 取长度（#852）。
+     *
+     * `file.length()` 是另一次 stat：它与随后的 open 之间文件可能已被换走
+     * （资源更新把 `dist` 改名成 `dist.bak`）或删除。先 open、再用
+     * `channel.size()` 取长度，声明长度与真正读到的字节就必然出自同一份文件。
+     * 打不开返回 null，由调用方明确报错，而不是先发 200 头。
+     */
+    internal fun openStaticFile(file: File): OpenedFile? {
+        val input =
+            try {
+                java.io.FileInputStream(file)
+            } catch (t: java.io.IOException) {
+                AppLog.w("WebUi", "静态文件打不开：${file.name}：${t.message}")
+                return null
+            }
+        return try {
+            OpenedFile(input, input.channel.size())
+        } catch (t: java.io.IOException) {
+            runCatching { input.close() }
+            AppLog.w("WebUi", "静态文件取长度失败：${file.name}：${t.message}")
+            null
+        }
+    }
+
+    /**
+     * 流式回文件：Content-Length 与正文出自同一个已打开的文件，正文按 64KB 分块拷贝。
      * 原先 readBytes() 把整个文件（含数 MB 的 JS bundle）读进内存，
      * 多客户端轮询时持续产生分配与 GC 压力（#418）。
+     *
+     * 长度不能先 `file.length()` 再打开（#852）：资源更新正好落在两步之间时，
+     * 头里声明 N 字节、状态 200，body 却是空的，浏览器按长度判失败，JS/CSS
+     * 一直到刷新前都是坏的。现在先打开、成功后才发 200 头；打不开就直接报错。
      */
-    private fun respondFile(
+    internal fun respondFile(
         output: java.io.OutputStream,
         file: File,
         mime: String,
     ) {
-        output.write(responseHead(200, mime, file.length()).toByteArray(Charsets.ISO_8859_1))
-        runCatching {
-            java.io.FileInputStream(file).use { input ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                }
+        val opened = openStaticFile(file)
+        if (opened == null) {
+            // 打开失败（文件刚被换走/删除/不可读）：明确报错。
+            // 这里若还发 200 + 0 字节正文，就是本 issue 要消灭的半截响应。
+            if (file.isFile) {
+                respond(output, "read failed".toByteArray(), "text/plain", 500)
+            } else {
+                respond(output, "not found".toByteArray(), "text/plain", 404)
             }
+            return
         }
-        output.flush()
+        var written = 0L
+        opened.input.use { input ->
+            output.write(responseHead(200, mime, opened.length).toByteArray(Charsets.ISO_8859_1))
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n =
+                    try {
+                        input.read(buf)
+                    } catch (t: java.io.IOException) {
+                        // 头已发出，状态码改不回来了：记下实况，让连接以
+                        // 「正文短于声明长度」结束，客户端能明确判失败而不是半截渲染。
+                        AppLog.w("WebUi", "静态文件正文读取中断：${file.name}（已写 $written/${opened.length}）：${t.message}")
+                        break
+                    }
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                written += n
+            }
+            output.flush()
+        }
+        if (written != opened.length) {
+            AppLog.w("WebUi", "静态文件响应长度不符：${file.name} 声明 ${opened.length} 字节，实写 $written 字节")
+        }
     }
 
     // ---------------------------------------------------------------- HTTP 工具
@@ -917,6 +974,9 @@ object WebUiHost {
                 413 -> "Payload Too Large"
 
                 431 -> "Request Header Fields Too Large"
+
+                // 静态文件打开后读失败（#852）：状态行要有可辨识的原因，别落到 else 的 "Error"。
+                500 -> "Internal Server Error"
 
                 // 502/504 是发送失败与发送超时（OCR low #827）：原来都落到 else 的
                 // "Error"，状态行变成 `HTTP/1.1 504 Error`，devtools 与代理里看不出所以然。
