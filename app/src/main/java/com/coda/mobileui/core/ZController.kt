@@ -88,9 +88,9 @@ class ZController private constructor(
     val runtime = CoreRuntime(app)
 
     /**
-     * 会话列表：主线程会原地增删/改标题，而 [sessionSnapshot] 供后台（Personal Agent 规划）遍历，
-     * 用写时复制容器让两边各自看到一致视图，不会抛 ConcurrentModificationException。
-     * 引用跨线程可见仍靠 @Volatile。
+     * 会话列表：主线程会增删条目、并用 copy 替换条目（条目本身不可变，OCR #948）；
+     * 而 [sessionSnapshot] 供后台（Personal Agent 规划）遍历，用写时复制容器让两边
+     * 各自看到一致视图，不会抛 ConcurrentModificationException。引用跨线程可见仍靠 @Volatile。
      */
     @Volatile
     var sessions: MutableList<ZSessionInfo> = CopyOnWriteArrayList()
@@ -609,10 +609,15 @@ class ZController private constructor(
         if (foreign) {
             val title = ZParse.parseTitleFromSnapshot(root)
             val m = ZParse.parseModeFromSnapshot(root)
-            sessions.find { it.id == parsedSid }?.let { info ->
-                if (title != null) info.title = title
-                if (m.isNotEmpty()) info.mode = m
-                info.updatedAt = System.currentTimeMillis()
+            val foreignIdx = sessions.indexOfFirst { it.id == parsedSid }
+            if (foreignIdx >= 0) {
+                val info = sessions[foreignIdx]
+                sessions[foreignIdx] =
+                    info.copy(
+                        title = title ?: info.title,
+                        mode = if (m.isNotEmpty()) m else info.mode,
+                        updatedAt = System.currentTimeMillis(),
+                    )
             }
             if (m.isNotEmpty()) sessionModes[parsedSid] = m
             notif { onStateChanged() }
@@ -635,15 +640,20 @@ class ZController private constructor(
                     ""
                 }
             val m = ZParse.parseModeFromSnapshot(root)
-            var info = sessions.find { it.id == sid }
-            if (info == null) {
-                info = ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null)
-                sessions.add(0, info)
+            // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
+            // 容器里拿到的旧快照不会被原地改掉。
+            val idx = sessions.indexOfFirst { it.id == sid }
+            if (idx < 0) {
+                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null))
             } else {
-                if (title != null) info.title = title
-                if (status.isNotEmpty()) info.status = status
-                if (m.isNotEmpty()) info.mode = m
-                info.updatedAt = System.currentTimeMillis()
+                val info = sessions[idx]
+                sessions[idx] =
+                    info.copy(
+                        title = title ?: info.title,
+                        status = if (status.isNotEmpty()) status else info.status,
+                        mode = if (m.isNotEmpty()) m else info.mode,
+                        updatedAt = System.currentTimeMillis(),
+                    )
             }
             if (m.isNotEmpty()) {
                 mode = m
@@ -784,7 +794,8 @@ class ZController private constructor(
 
             "session.titleUpdated" -> {
                 val title = payload.optString("title")
-                sessions.find { it.id == sid }?.title = title
+                val idx = sessions.indexOfFirst { it.id == sid }
+                if (idx >= 0) sessions[idx] = sessions[idx].copy(title = title)
                 notif { onStateChanged() }
             }
 

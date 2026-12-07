@@ -3,15 +3,20 @@ package com.coda.mobileui.core
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 会话摘要（session/list 与快照通用）。 */
+/**
+ * 会话摘要（session/list 与快照通用）。
+ *
+ * 快照解析出来的模型只读：字段都是 `val`，更新用 [copy] 整体替换列表项，
+ * 避免 equals/hashCode/toString 随原地修改漂移（OCR #948）。
+ */
 data class ZSessionInfo(
     val id: String,
-    var title: String,
-    var status: String,
-    var mode: String,
-    var updatedAt: Long,
-    var workspacePath: String?,
-    var titleSource: String?,
+    val title: String,
+    val status: String,
+    val mode: String,
+    val updatedAt: Long,
+    val workspacePath: String?,
+    val titleSource: String?,
 )
 
 /** 模型档位。 */
@@ -20,15 +25,15 @@ data class ZModelLevel(
     val label: String,
 )
 
-/** 可用模型。 */
+/** 可用模型。字段只读，换档位/上下文窗口时用 [copy] 生成新实例（OCR #948）。 */
 data class ZModelOption(
     val providerId: String,
     val modelId: String,
-    var label: String,
-    var providerLabel: String?,
-    var contextWindow: Int,
-    var levels: List<ZModelLevel>,
-    var defaultLevel: String?,
+    val label: String,
+    val providerLabel: String?,
+    val contextWindow: Int,
+    val levels: List<ZModelLevel>,
+    val defaultLevel: String?,
 ) {
     val key: String get() = "$providerId/$modelId"
 }
@@ -40,30 +45,35 @@ data class ZSlashCommand(
     val inputHint: String?,
 )
 
-/** 消息部件。 */
+/**
+ * 消息部件。
+ *
+ * 各子类都是 `data class` 且字段只读：列表 diff / 去重按结构比较而不是引用身份，
+ * 也不存在“先当键再原地改字段”导致 hashCode 漂移的路径（OCR #948）。
+ */
 sealed class ZPart {
-    class Text(
-        var text: String,
+    data class Text(
+        val text: String,
     ) : ZPart()
 
-    class Reasoning(
-        var text: String,
+    data class Reasoning(
+        val text: String,
     ) : ZPart()
 
-    class ToolPart(
+    data class ToolPart(
         val callId: String,
-        var tool: String,
-        var status: String,
-        var input: String?,
-        var output: String?,
-        var title: String?,
-        var durationMs: Long?,
+        val tool: String,
+        val status: String,
+        val input: String?,
+        val output: String?,
+        val title: String?,
+        val durationMs: Long?,
         /** 所属父 Agent 工具调用 id：子代理内部产生的工具调用带此字段（协议 parentToolUseId）。 */
-        var parentToolUseId: String? = null,
+        val parentToolUseId: String? = null,
     ) : ZPart()
 
     /** 附件部件（用户消息）：文件名 / MIME / 内容引用（本地路径或 zcode-artifact://）/ 大小与图片尺寸。 */
-    class FilePart(
+    data class FilePart(
         val filename: String,
         val mime: String,
         val url: String,
