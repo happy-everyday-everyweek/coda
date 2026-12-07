@@ -74,6 +74,9 @@ class PetBar(
      *
      * 原项目的五个形象各有自己的调色板，颜色全写在 manifest 里，所以这里不再注入主题色；
      * 保留签名只是为了少改调用点。
+     *
+     * 解析在后台线程做（#922）：PetSkins.resolve 会读皮肤目录，主线程调会掉帧。
+     * 结果回到主线程再应用；期间沿用当前皮肤，不闪空白。
      */
     fun applySkin(
         ctx: Context,
@@ -82,7 +85,8 @@ class PetBar(
         accentLight: Int = 0,
         accentSoft: Int = 0,
     ) {
-        pet.skin = PetSkins.resolve(ctx, skinId)
+        val app = ctx.applicationContext
+        PetSkins.resolveCooperatively(app, skinId) { skin -> pet.skin = skin }
     }
 
     fun petView(): PetView = pet

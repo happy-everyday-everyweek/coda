@@ -125,10 +125,15 @@ class CodaBotAvatar @JvmOverloads constructor(
     }
 
     fun load(profile: CodaBotProfile) {
-        val next = PetSkins.resolve(context, profile.avatarSkinId)
-        if (skin !== next) {
-            skin = next
-            prepareCells(next)
+        // 皮肤解析要读皮肤目录（#922）：放后台做，结果回到主线程再换。
+        // 期间沿用当前皮肤/图片，不闪空白。
+        val appContext = context.applicationContext
+        PetSkins.resolveCooperatively(appContext, profile.avatarSkinId) { next ->
+            if (skin !== next) {
+                skin = next
+                prepareCells(next)
+                invalidate()
+            }
         }
         if (profile.avatarUri.isNotEmpty()) {
             // OCR low #33：直接 setImageURI 会把整张大图解码进控件，相册原图动辄

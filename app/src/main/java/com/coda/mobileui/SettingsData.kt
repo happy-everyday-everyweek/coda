@@ -116,7 +116,8 @@ object SettingsData {
             SettingRow.Category(
                 "coda_bot_appearance",
                 "形象与名称",
-                "${profile.name} · ${codaBotSkinTitle(ctx, profile.avatarSkinId)}",
+                // 皮肤库还没就绪时只显示名称：这一页是设置首页，不该为副标题阻塞（#922）。
+                "${profile.name} · ${codaBotSkinTitle(ctx, profile.avatarSkinId) ?: "形象"}",
                 R.drawable.ic_person,
             ),
             SettingRow.Category(
@@ -278,6 +279,26 @@ object SettingsData {
     private fun cachedPromptStatus(): Map<String, String>? = snapshots.get(SnapshotKeys.SYSPROMPTS, now())
 
     /**
+     * 皮肤库快照（#922）。
+     *
+     * 优先用 [SnapshotKeys.PETS] 这份页面快照；没预热过时退回 PetSkins 自己发布的
+     * 内存结果（应用启动时会 [com.coda.mobileui.core.PetSkins.prime]，通常已经就绪）。
+     * 两条路都只读内存——这一页再也不会因为读皮肤目录而卡住。
+     */
+    private fun cachedPets(): List<com.coda.mobileui.core.PetSkin>? =
+        cachedPetsSnapshot() ?: com.coda.mobileui.core.PetSkins.cached()
+
+    /**
+     * 只看页面快照本身，不含 PetSkins 的内存兜底。
+     *
+     * [hasSnapshot] 必须用它：页面快照过期后要重新预热一次，才能发现新装的自定义皮肤。
+     * 若 hasSnapshot 也用带兜底的 [cachedPets]，第一次加载后它就永远为 true，
+     * 自定义皮肤只能等下次启动才出现。
+     */
+    private fun cachedPetsSnapshot(): List<com.coda.mobileui.core.PetSkin>? =
+        snapshots.get(SnapshotKeys.PETS, now())
+
+    /**
      * 后台预热某个键的数据，完成后回调（调用方负责切回主线程重绘）。
      *
      * 读取异常一律收进日志并落一份空结果，避免页面永远停在加载态。
@@ -328,6 +349,11 @@ object SettingsData {
                     // 提示词状态（#743）：读 14 份文件 + SHA-256，必须留在后台。
                     key == SnapshotKeys.SYSPROMPTS -> {
                         snapshots.put(SnapshotKeys.SYSPROMPTS, SystemPrompts.statuses(app), now())
+                    }
+
+                    // 皮肤库（#922）：读 7 份内置资产 + 自定义 manifest，必须留在后台。
+                    key == SnapshotKeys.PETS -> {
+                        snapshots.put(SnapshotKeys.PETS, com.coda.mobileui.core.PetSkins.all(app), now())
                     }
 
                     key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX") -> {
@@ -381,6 +407,11 @@ object SettingsData {
             SettingsDetailActivity.PAGE_AUTOMATIONS -> SnapshotKeys.AUTOMATIONS
             SettingsDetailActivity.PAGE_HOOKS -> SnapshotKeys.HOOKS
             SettingsDetailActivity.PAGE_SYSTEM_PROMPT -> SnapshotKeys.SYSPROMPTS
+            // 三个宠物页与 Coda Bot 形象页都要 PetSkins.all()（#922）。
+            SettingsDetailActivity.PAGE_PET,
+            SettingsDetailActivity.PAGE_PET_APPEARANCE,
+            SettingsDetailActivity.PAGE_CODA_BOT_APPEARANCE,
+            -> SnapshotKeys.PETS
             else -> null
         }
 
@@ -410,6 +441,10 @@ object SettingsData {
 
             key == SnapshotKeys.SYSPROMPTS -> {
                 cachedPromptStatus() != null
+            }
+
+            key == SnapshotKeys.PETS -> {
+                cachedPetsSnapshot() != null
             }
 
             else -> {
@@ -1230,9 +1265,8 @@ object SettingsData {
         store: SettingsStore,
         ctx: Context,
     ): SettingsPage {
-        val skins =
-            com.coda.mobileui.core.PetSkins
-                .all(ctx)
+        // 快照未就位就先画加载态，磁盘读取交给 [prewarm]（#922）。
+        val skins = cachedPets() ?: return loadingPage("宠物", SnapshotKeys.PETS)
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
@@ -1275,9 +1309,7 @@ object SettingsData {
         store: SettingsStore,
         ctx: Context,
     ): SettingsPage {
-        val skins =
-            com.coda.mobileui.core.PetSkins
-                .all(ctx)
+        val skins = cachedPets() ?: return loadingPage("形象", SnapshotKeys.PETS)
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
@@ -1363,14 +1395,20 @@ object SettingsData {
         com.coda.mobileui.personal.CodaBotStore
             .profile(ctx)
 
+    /**
+     * Coda Bot 形象的标题（#922）。
+     *
+     * 以前直接调 PetSkins.all() 读盘；现在只读皮肤快照。返回 null 表示皮肤库
+     * 还没加载完——调用方自己决定退回什么文案，设置首页只是给分类做副标题，
+     * 不该为它阻塞渲染。
+     */
     private fun codaBotSkinTitle(
         ctx: Context,
         skinId: String,
-    ): String =
-        com.coda.mobileui.core.PetSkins
-            .all(ctx)
-            .firstOrNull { it.id == skinId }
-            ?.title ?: "自定义图片"
+    ): String? {
+        val skins = cachedPets() ?: return null
+        return skins.firstOrNull { it.id == skinId }?.title ?: "自定义图片"
+    }
 
     private fun codaBotBrief(
         value: String,
@@ -1386,13 +1424,13 @@ object SettingsData {
 
     /** Coda Bot → 形象与名称。 */
     fun codaBotAppearance(ctx: Context): SettingsPage {
+        val skins = cachedPets() ?: return loadingPage("形象与名称", SnapshotKeys.PETS)
         val profile = codaBotProfile(ctx)
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("名称")
         rows += SettingRow.Value("显示名称", profile.name, "coda_bot_name")
         rows += SettingRow.Header("动画形象")
-        for (skin in com.coda.mobileui.core.PetSkins
-            .all(ctx)) {
+        for (skin in skins) {
             rows +=
                 SettingRow.Radio(
                     skin.title,

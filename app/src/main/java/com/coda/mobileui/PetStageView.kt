@@ -60,7 +60,9 @@ class PetStageView(
             return
         }
         visibility = View.VISIBLE
-        pet.skin = PetSkins.resolve(ctx, store.petSkinId)
+        // 皮肤解析要读皮肤目录，放后台做（#922）：先按当前皮肤渲染，
+        // 结果回到主线程再换，设置页打开时不再卡一下。
+        PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin -> pet.skin = skin }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 
         hint.text = hintFor()

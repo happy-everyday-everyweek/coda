@@ -1,11 +1,16 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 皮肤库。
@@ -39,6 +44,18 @@ object PetSkins {
     @Volatile
     private var builtinLoaded = false
 
+    /** 最近一次后台加载完成的结果：主线程 [all]/[resolve] 只读这一份（#922）。 */
+    @Volatile
+    private var published: List<PetSkin>? = null
+
+    /**
+     * 已经加载好的皮肤列表；从未加载过时返回 null（#922）。
+     *
+     * 纯内存读取，任何线程都能调，绝不触碰磁盘：给设置页这类「有就显示、没有就先画加载态」
+     * 的调用方用，配合 [prime]/[allAsync] 在后台完成真正的加载。
+     */
+    fun cached(): List<PetSkin>? = published
+
     /** 默认形象：原项目的默认是 Clawd。 */
     val defaultId: String = "clawd"
 
@@ -47,31 +64,74 @@ object PetSkins {
      *
      * 自定义 manifest 解析失败的会被跳过（不会让设置页炸掉）；id 与内置重名时优先用自定义那份。
      *
-     * 线程契约：本函数含 listFiles、逐文件 stat、readText 与 JSON 解析等同步阻塞
-     * I/O，**切勿在主线程调用**——UI 反复调用会掉帧甚至 ANR。UI 侧请先调度到
-     * 后台线程（如 viewModelScope.launch(Dispatchers.IO)）再消费结果。
+     * 线程契约（#922，已由本函数强制）：磁盘 I/O 只在后台线程发生。
+     * 主线程调用**不会**读盘——直接返回内存里已发布的结果；还没加载完就返回空列表
+     * 并记一条告警。因此主线程调用永远不会掉帧或 ANR，但可能暂时看不到皮肤，
+     * 所以 UI 侧仍应优先用 [allAsync]/[resolveAsync]（或先在后台 [prime]）。
      */
     fun all(ctx: Context): List<PetSkin> {
+        if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) {
+            published?.let { return it }
+            if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
+                AppLog.w(TAG, "all() 在主线程调用：只返回内存缓存，磁盘加载已跳过（#922）")
+            }
+            return emptyList()
+        }
+        return load(ctx)
+    }
+
+    /**
+     * [all] 的后台版本：协程调用方用这个，就不会误在主线程读盘（#922）。
+     *
+     * 用法：`lifecycleScope.launch { PetSkins.allAsync(this@Activity) }`。
+     */
+    suspend fun allAsync(ctx: Context): List<PetSkin> = withContext(Dispatchers.IO) { load(ctx) }
+
+    /**
+     * 进程内预热：在后台把皮肤库加载进内存，之后主线程的 [all]/[resolve] 直接命中缓存。
+     *
+     * 应用启动时调用一次即可；重复调用是廉价的（命中 [cache]/指纹节流）。
+     */
+    fun prime(ctx: Context) {
+        val app = ctx.applicationContext
+        Bg.run {
+            runCatching { load(app) }.onFailure {
+                AppLog.w(TAG, "皮肤预热失败：${it.message ?: it.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * 真正的加载路径：只允许在后台线程执行（调用方保证，[all] 已做主线程拦截）。
+     */
+    private fun load(ctx: Context): List<PetSkin> {
         // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
         // 别在每次 UI 调用里重复重开资产重打告警。
-        cache?.let { if (builtinLoaded) return mergeCustom(ctx, it) }
-        val loaded = ArrayList<PetSkin>(BUILTIN.size)
-        for (name in BUILTIN) {
-            // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
-            // 没有这里的日志就查不到是哪一个 manifest 坏的。
-            val skin =
-                try {
-                    loadAsset(ctx, name)
-                } catch (e: Exception) {
-                    AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
-                    continue
+        val builtin =
+            cache?.takeIf { builtinLoaded } ?: run {
+                val loaded = ArrayList<PetSkin>(BUILTIN.size)
+                for (name in BUILTIN) {
+                    // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
+                    // 没有这里的日志就查不到是哪一个 manifest 坏的。
+                    val skin =
+                        try {
+                            loadAsset(ctx, name)
+                        } catch (e: Exception) {
+                            AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
+                            continue
+                        }
+                    loaded.add(skin)
                 }
-            loaded.add(skin)
-        }
-        cache = loaded
-        builtinLoaded = true
-        return mergeCustom(ctx, loaded)
+                cache = loaded
+                builtinLoaded = true
+                loaded
+            }
+        // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
+        // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
+        return mergeCustom(ctx, builtin).also { published = it }
     }
+
+    private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
 
     /**
      * 自定义目录的指纹（文件名 + 长度 + 修改时间）。
@@ -185,21 +245,132 @@ object PetSkins {
         return out
     }
 
-    /** 按 id 取皮肤；找不到退回默认（Clawd），再找不到退回第一份。 */
+    /**
+     * 按 id 取皮肤；找不到退回默认（Clawd），再找不到退回第一份。
+     *
+     * 与 [all] 同一线程契约（#922）：主线程调用不读盘，只用已发布的内存结果。
+     * 主线程且缓存尚未就绪时返回 [placeholder]，调用方应在后台结果到达后重新 resolve。
+     */
     fun resolve(
         ctx: Context,
         id: String,
     ): PetSkin {
         val list = all(ctx)
-        return list.firstOrNull { it.id == id }
-            ?: list.firstOrNull { it.id == defaultId }
-            ?: list.firstOrNull()
-            ?: runCatching { loadAsset(ctx, defaultId) }.getOrElse { e ->
-                // 内置资产随包提供，走到这里说明打包已经坏了。带上皮肤名抛出去，
-                // 比让上层看到一个没有上下文的 IO 异常更容易定位。
-                AppLog.e(TAG, "默认皮肤 $defaultId 加载失败", e)
-                throw IllegalStateException("内置皮肤资源缺失：$defaultId", e)
+        return pick(list, id)
+            ?: run {
+                // 主线程且还没加载完：不能读盘，也不能抛——给一份空白皮肤，
+                // 让 UI 先按默认网格布局，等后台结果到了再换（#922）。
+                if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) return placeholder
+                runCatching { loadAsset(ctx, defaultId) }.getOrElse { e ->
+                    // 内置资产随包提供，走到这里说明打包已经坏了。带上皮肤名抛出去，
+                    // 比让上层看到一个没有上下文的 IO 异常更容易定位。
+                    AppLog.e(TAG, "默认皮肤 $defaultId 加载失败", e)
+                    throw IllegalStateException("内置皮肤资源缺失：$defaultId", e)
+                }
             }
+    }
+
+    /** [resolve] 的后台版本：协程调用方用这个（#922）。 */
+    suspend fun resolveAsync(
+        ctx: Context,
+        id: String,
+    ): PetSkin = withContext(Dispatchers.IO) { resolve(ctx, id) }
+
+    /**
+     * 主线程友好的 resolve：皮肤库已就绪时同步交付，否则在后台解析后回调（#922）。
+     *
+     * `onReady` 一定在主线程执行；参数是解析结果。皮肤库已经预热过时，
+     * 缓存命中会让 [resolve] 立刻返回正确结果——此时仍在主线程回调里交付，
+     * 但不会读盘，调用方无需区分两条路径。
+     *
+     * `onReady` 交付的可能是与 [placeholder] 相同实例（还没加载完）：
+     * 这种情况调用方先按占位皮肤布局，等下一次 [resolveCooperatively] 或
+     * 自己的后台结果到达时再换，不会看到错误的形象。
+     */
+    fun resolveCooperatively(
+        ctx: Context,
+        id: String,
+        onReady: (PetSkin) -> Unit,
+    ) {
+        // 绝大多数调用走这条：皮肤库已经在内存里，直接交付。
+        // 纯内存读取，不切线程、不排队，也就不会因为 Bg 队列饱和而丢任务（#922）。
+        cached()?.let { list ->
+            pick(list, id)?.let { skin ->
+                // 快路径不切线程：调用方不在主线程时也要保证 onReady 落在主线程。
+                if (isMainThread()) onReady(skin) else mainHandler.post { onReady(skin) }
+                return
+            }
+        }
+        val app = ctx.applicationContext
+        Bg.run {
+            val skin = runCatching { resolve(app, id) }.getOrElse { e ->
+                AppLog.e(TAG, "解析皮肤 $id 失败", e)
+                placeholder
+            }
+            mainHandler.post { onReady(skin) }
+        }
+    }
+
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** 在给定列表里按 id 挑选：精确命中 → 默认形象 → 第一份。 */
+    private fun pick(
+        list: List<PetSkin>,
+        id: String,
+    ): PetSkin? = list.firstOrNull { it.id == id } ?: list.firstOrNull { it.id == defaultId } ?: list.firstOrNull()
+
+    /**
+     * 皮肤库还没加载完时的占位皮肤（#922）。
+     *
+     * 不是「假的默认形象」而是空骨架：网格尺寸与内置一致（18×10），
+     * 所以首帧布局不会跳；调色板为空 → 一个像素都不画，用户看不到错误的形象，
+     * 后台结果一到就被真正的皮肤替换。
+     */
+    internal val placeholder: PetSkin by lazy {
+        PetSkin(
+            schema = 2,
+            id = defaultId,
+            title = "Clawd",
+            tickMs = 60,
+            cols = 18,
+            rows = 10,
+            palette = emptyMap(),
+            parts = emptyMap(),
+            poses = emptyMap(),
+            glyphs = emptyMap(),
+            clips = emptyMap(),
+            effects = emptyMap(),
+            accessories = emptyMap(),
+            states = emptyMap(),
+            interactions =
+                PetInteractions(
+                    notice = "",
+                    pet = "",
+                    petEnd = "",
+                    press = "",
+                    boopEnd = "",
+                    held = "",
+                    heldStill = "",
+                    drop = "",
+                    blink = "",
+                    join = "",
+                    leave = "",
+                    appear = "",
+                    vanish = "",
+                    hop = "",
+                    land = "",
+                    blinkPose = "",
+                    landDust = "",
+                    walkLeft = emptyList(),
+                    walkRight = emptyList(),
+                    lookLeft = "",
+                    lookRight = "",
+                    lookUp = "",
+                    lookDown = "",
+                    lookCenter = "",
+                ),
+            props = emptyMap(),
+        )
     }
 
     /**
@@ -259,4 +430,25 @@ object PetSkins {
         }
     }
 
+}
+
+/**
+ * 皮肤库的线程策略（#922）。
+ *
+ * 抽成独立的纯函数是为了能在单元测试里覆盖：真机之外没法伪造 Looper，
+ * 但「主线程要不要读盘」「告警只打一次」这两个决定本身与 Android 无关。
+ */
+internal object PetSkinsThreadPolicy {
+    private val warned = AtomicBoolean(false)
+
+    /**
+     * 该线程是否应该真去读盘。
+     *
+     * 主线程一律不读：listFiles + 逐文件 stat/readText/JSON 解析是同步阻塞 I/O，
+     * 在 UI 线程上跑会掉帧甚至 ANR——这正是 #922 要求「document and enforce」的那条契约。
+     */
+    fun shouldLoadFromDisk(mainThread: Boolean): Boolean = !mainThread
+
+    /** 主线程误用只记一条日志：渲染路径可能每帧都调，逐次刷日志会淹掉有用的信息。 */
+    fun warnMainThreadOnce(): Boolean = warned.compareAndSet(false, true)
 }
