@@ -342,8 +342,15 @@ object HooksCore {
         }
     }
 
-    /** 删除工作区源中的一个钩子（按来源文件与索引定位）；返回 null 表示成功。 */
+    /**
+     * 删除一个钩子（按来源文件与索引定位）；返回 null 表示成功。
+     *
+     * 可写范围只认 [Snapshot] 里已发现且声明可编辑的来源：早前按「父目录形状是
+     * .zcode 或 .zcode/cli」判断，任意目录下的同名文件都算合法，而 discover 能列出的
+     * zcode.json 项目源反被拒绝（#865）。路径形状不构成能力声明，快照才是。
+     */
     fun removeHook(
+        snapshot: Snapshot,
         sourcePath: String,
         event: String,
         matcherIndex: Int,
@@ -357,14 +364,14 @@ object HooksCore {
                 } catch (_: Throwable) {
                     return "路径无效"
                 }
+            // 身份比较必须和 discover 一致（canonical），否则 ./ ../ 或符号链接的等价写法
+            // 会被判成「不在快照里」而误拒合法来源。
             if (!f.exists()) return "文件不存在"
-            // 只允许改 .zcode/config.json（用户级来源是 .zcode/cli/config.json）：
-            // 不收敛路径的话，这个方法能被用来改工作区外的任意 JSON 文件。
-            val parent = f.parentFile
-            val allowed =
-                f.name == "config.json" &&
-                    (parent?.name == ".zcode" || (parent?.name == "cli" && parent.parentFile?.name == ".zcode"))
-            if (!allowed) return "只允许修改 hooks 配置文件"
+            val source = discoveredSource(snapshot, f.path)
+            if (source == null) return "只允许修改已发现的 hooks 配置源"
+            // discover 能列出但声明为只读的来源（如项目里的 zcode.json）仍不可写：
+            // 拒绝理由要指向「来源只读」这个能力声明，而不是「文件不存在于快照」。
+            if (!source.editable) return "该来源只读，无法修改"
             val root =
                 try {
                     JSONObject(f.readText())
@@ -383,6 +390,19 @@ object HooksCore {
             writeConfigAtomic(f, root)
         }
     }
+
+    /**
+     * 快照里与 [canonicalPath] 同一身份的来源；找不到表示它不在 discover 的发现范围内。
+     *
+     * 「能不能写」只看这份数据：discover 列出的项目源与 HOME 下的用户源，
+     * 校验与能力声明共用同一套来源，不再各自维护一条路径形状规则（#865）。
+     */
+    private fun discoveredSource(
+        snapshot: Snapshot,
+        canonicalPath: String,
+    ): HookSource? =
+        (snapshot.projectSources + listOfNotNull(snapshot.userSource))
+            .firstOrNull { it.canonicalPath == canonicalPath }
 
     /** 配置文件的读改写共用一把锁，避免两次编辑各自基于旧快照写回、互相覆盖。 */
     private val writeLock = Any()

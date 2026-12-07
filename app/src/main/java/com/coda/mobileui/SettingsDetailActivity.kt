@@ -4639,6 +4639,7 @@ class SettingsDetailActivity :
                 s.dismiss()
                 val err =
                     HooksCore.removeHook(
+                        snap,
                         entry.source.canonicalPath,
                         entry.event,
                         entry.matcherIndex,
