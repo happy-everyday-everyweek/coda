@@ -819,12 +819,31 @@ object WebUiHost {
 
     // ---------------------------------------------------------------- 静态文件
 
-    private fun serveStatic(
+    /**
+     * 请求路径 percent-decode（#850）。
+     *
+     * 浏览器把文件名里的空格、中文等编码成 %XX，磁盘上的名字是解码后的原文，
+     * 不解码就会 404。路径里的 '+' 是字面量（RFC 3986），不能按 query 的
+     * form 规则解成空格；非法转义返回 null，由调用方回 400。
+     */
+    internal fun decodePath(path: String): String? =
+        runCatching {
+            java.net.URLDecoder.decode(path.replace("+", "%2B"), "UTF-8")
+        }.getOrNull()
+
+    internal fun serveStatic(
         output: java.io.OutputStream,
         root: File,
         path: String,
     ) {
-        val rel = path.trimStart('/').ifEmpty { "index.html" }
+        val decoded = decodePath(path)
+        if (decoded == null) {
+            respond(output, "bad request".toByteArray(), "text/plain", 400)
+            return
+        }
+        // 必须先解码再做 canonical 包含校验：%2e%2e 解码后才是越界的 ..，
+        // 顺序反了校验就对编码过的穿越路径失效。
+        val rel = decoded.trimStart('/').ifEmpty { "index.html" }
         val rootCanonical = root.canonicalFile
         var file = File(root, rel).canonicalFile
         if (!file.path.startsWith(rootCanonical.path + File.separator)) {
@@ -905,6 +924,8 @@ object WebUiHost {
         val reason =
             when (code) {
                 200 -> "OK"
+
+                400 -> "Bad Request"
 
                 401 -> "Unauthorized"
 
