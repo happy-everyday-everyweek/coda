@@ -113,7 +113,12 @@ object AppIconManager {
         val target = slot.coerceIn(0, ALIASES.size - 1)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val targetComponent = ComponentName(packageName, "$packageName.${ALIASES[target]}")
-        val targetEnabled = runCatching { isEnabled(manager, targetComponent) }.getOrDefault(false)
+        // 读取当前状态失败（binder 拒绝、SecurityException 等）时按“未启用”处理，
+        // 但必须把根因记进日志：否则与普通的“未启用”无从区分，重跑后现场仍无法定位。
+        val targetEnabled =
+            runCatching { isEnabled(manager, targetComponent) }
+                .onFailure { AppLog.e(TAG, "读取目标别名启用状态失败（槽位 $target）", it) }
+                .getOrDefault(false)
         if (shouldSkip(target, prefs.getInt(KEY_APPLIED, -1), targetEnabled)) return
 
         val allOk =
@@ -128,7 +133,9 @@ object AppIconManager {
         // 策略拦截）只留下一个重复入口，若因此永不记账，每次页面创建都会重跑 9 步计划、
         // 反复刷新启动器图标，而且永远不可能成功。
         val targetLanded =
-            runCatching { manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED }.getOrDefault(false)
+            runCatching { manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED }
+                .onFailure { AppLog.e(TAG, "回读目标别名启用状态失败（槽位 $target）", it) }
+                .getOrDefault(false)
         if (targetLanded) {
             prefs.edit().putInt(KEY_APPLIED, target).apply()
             if (!allOk) {
