@@ -695,7 +695,6 @@ class SettingsDetailActivity :
         if (key.startsWith("pet")) {
             when (key) {
                 "pet_enabled" -> store.petEnabled = checked
-                "pet_bubble_only" -> store.petBubbleOnly = checked
                 "pet_reduce_motion" -> store.petReduceMotion = checked
                 "pet_in_composer" -> store.petInComposer = checked
                 "pet_in_settings" -> store.petInSettings = checked
