@@ -44,29 +44,33 @@ fun AppCompatActivity.setupEdgeToEdge() {
 
 /** 顶部组件内边距：系统栏与刘海/挖孔区域取并集（保证组件可达）。 */
 fun View.applyTopSystemBarInset() {
-    addInsetSpec(InsetSpec("applyTopSystemBarInset", basePad(), trackTop = true))
+    addInsetSpec(InsetSpec("applyTopSystemBarInset", trackTop = true))
 }
 
 /** 顶部 + 底部组件内边距：系统栏与刘海/挖孔区域取并集。 */
 fun View.applySystemBarsInset() {
     addInsetSpec(
-        InsetSpec("applySystemBarsInset", basePad(), trackTop = true, trackBottom = true),
+        InsetSpec("applySystemBarsInset", trackTop = true, trackBottom = true),
     )
 }
 
 /**
- * 一个 helper 在 View 上登记的 inset 需求：基线快照 + 自己关心哪些方向。
+ * 一个 helper 在 View 上登记的 inset 需求：自己关心哪些方向。
  *
  * 拆成登记而不是各装各的监听器，是因为 View 上只有一个 inset 监听器，
  * 后装的会直接顶掉先装的：之前同一 View 先 applyTopSystemBarInset 再
  * applyBottomInsetWithIme，顶部避让就被静默丢弃了。
+ *
+ * 这里**不**存基线：基线只由 [basePads] 一处持有，每次分发现取。
+ * 早先把 BasePad 抄进登记项，导致 [resnapshotSafeInsetBaseline] 改的
+ * basePads 与分发实际读的那份副本不是同一个对象——重新快照后下一次分发
+ * 仍按旧基线回退（OCR #907 回归）。
  *
  * @param key 登记者的标识：同一 View 重复调用同一 helper 时按 key
  *   替换而不是追加，重入（onResume/重绑定）天然幂等，也不需要封顶。
  */
 private class InsetSpec(
     val key: String,
-    val base: BasePad,
     val trackTop: Boolean = false,
     val trackBottom: Boolean = false,
     /** 关心输入法高度时，底部取系统栏与键盘的较大者。 */
@@ -92,6 +96,10 @@ private val insetSpecs = WeakHashMap<View, LinkedHashMap<String, InsetSpec>>()
 private fun View.addInsetSpec(spec: InsetSpec) {
     val specs = insetSpecs.getOrPut(this) { LinkedHashMap() }
     specs[spec.key] = spec
+    // 登记时就快照基线（而不是等第一次分发）：登记之后、首次分发之前改的 padding
+    // 同样属于「XML 原值」，晚取会把避让量算进基线。已在 basePads 里的不覆盖，
+    // 重复登记（onResume/重绑定）因此不会刷新基线。
+    basePad()
     // 每次登记都（重）装监听器，不要用 first 只装一次：外部代码（如 CodaSheet）
     // 可能已用 ViewCompat 把本 View 的监听器换掉，继续沿用 first 门控的话
     // 后续登记只会记账 + requestApplyInsets，装着的外部监听器不会应用 padding，
@@ -117,13 +125,11 @@ private fun View.addInsetSpec(spec: InsetSpec) {
                         visible = insets.isVisible(WindowInsetsCompat.Type.ime()),
                         bottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom,
                     )
-                var base: BasePad? = null
                 var wantTop = false
                 var wantBottom = false
                 var wantIme = false
                 var topGap = 0
                 for (entry in registered.values) {
-                    base = entry.base
                     if (entry.trackTop) {
                         wantTop = true
                         topGap = entry.topGapPx
@@ -131,7 +137,9 @@ private fun View.addInsetSpec(spec: InsetSpec) {
                     if (entry.trackBottom) wantBottom = true
                     if (entry.trackIme) wantIme = true
                 }
-                val b = base ?: return insets
+                // 基线每次分发都从 basePads 现取，不抄进登记项：resnapshot/clear
+                // 改的就是这一份，抄一份副本会让那两个 API 对监听器那套 helper 失效。
+                val b = view.basePad()
                 val top = if (wantTop) view.topInset(bars.top) + topGap else 0
                 val bottom =
                     when {
@@ -311,6 +319,19 @@ internal object EdgeToEdge {
         visible: Boolean,
         bottom: Int,
     ): Int = if (visible) bottom else 0
+
+    /**
+     * 调试自检：某一轴的 padding 是否仍等于「基线 + 上次写入的避让」。
+     *
+     * 不相等说明有调用方在登记之后直接改了 padding 却没调
+     * [resnapshotSafeInsetBaseline]，下一次分发会把它静默回退成基线（OCR #907）。
+     * 单独抽成纯函数是为了能在 JVM 上直接断言这条判定，不必造一个真 View。
+     */
+    fun paddingMatchesBaseline(
+        base: Int,
+        applied: Int,
+        current: Int,
+    ): Boolean = current == base + applied
 }
 
 /**
@@ -335,6 +356,30 @@ private val basePads = WeakHashMap<View, BasePad>()
 private fun View.basePad(): BasePad =
     basePads.getOrPut(this) { BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd) }
 
+/** 最近一次由本文件写进 View 的避让量（top, bottom），仅用于调试期核对基线是否过期。 */
+private val appliedInsets = WeakHashMap<View, Pair<Int, Int>>()
+
+/**
+ * 调试期自检：当前 padding 应当等于「基线 + 上次写入的避让」。
+ *
+ * 不相等说明有调用方在登记之后直接改了 padding 却没调
+ * [resnapshotSafeInsetBaseline]，下一次分发就会把它静默回退（OCR #907 的原始症状）。
+ * 这里只报告、不改变行为：生产包里这段整个不编译进日志，避免给每次分发加开销。
+ */
+private fun View.warnIfPaddingDrifted(base: BasePad) {
+    if (!BuildConfig.DEBUG) return
+    val (appliedTop, appliedBottom) = appliedInsets[this] ?: (0 to 0)
+    val topOk = EdgeToEdge.paddingMatchesBaseline(base.top, appliedTop, paddingTop)
+    val bottomOk = EdgeToEdge.paddingMatchesBaseline(base.bottom, appliedBottom, paddingBottom)
+    if (topOk && bottomOk) return
+    AppLog.w(
+        "EdgeToEdge",
+        "内边距在登记后被改动且未重新快照：期望 top=${base.top + appliedTop} bottom=${base.bottom + appliedBottom}，" +
+            "实际 top=$paddingTop bottom=$paddingBottom，本次将按基线重设；" +
+            "调用方应在改完 padding 后调用 resnapshotSafeInsetBaseline()",
+    )
+}
+
 /**
  * 重新快照这个 View 的「原始」内边距（OCR #907）。
  *
@@ -344,26 +389,31 @@ private fun View.basePad(): BasePad =
  *
  * 快照取的是**当前** padding，所以调用前要保证当前值不含避让量：先调用
  * [clearSafeInsetBaseline] 再改 padding，或直接在本 View 的 padding 被重置为
- * XML 值之后调用。
+ * XML 值之后调用。本方法同时把「已写入避让」清零，与新基线对齐，
+ * 下一次分发会重新叠加安全区。
  */
 fun View.resnapshotSafeInsetBaseline() {
     basePads[this] = BasePad(paddingTop, paddingRight, paddingBottom, paddingStart, paddingEnd)
+    appliedInsets.remove(this)
 }
 
 /** 丢掉这个 View 的基线快照，下次避让计算会重新按当时的 padding 取基线。 */
 fun View.clearSafeInsetBaseline() {
     basePads.remove(this)
+    appliedInsets.remove(this)
 }
 
 /** 在基线 padding 上叠加安全区；用相对方向 API 保住 RTL 解析。 */
 private fun View.padRelative(base: BasePad, top: Int, bottom: Int) {
+    warnIfPaddingDrifted(base)
     setPaddingRelative(base.start, base.top + top, base.end, base.bottom + bottom)
+    appliedInsets[this] = top to bottom
 }
 
 /** 底部内边距：取系统栏与输入法（键盘）的较大者，并叠加原有底部间距。 */
 fun View.applyBottomInsetWithIme() {
     addInsetSpec(
-        InsetSpec("applyBottomInsetWithIme", basePad(), trackBottom = true, trackIme = true),
+        InsetSpec("applyBottomInsetWithIme", trackBottom = true, trackIme = true),
     )
 }
 
@@ -371,6 +421,6 @@ fun View.applyBottomInsetWithIme() {
 fun View.applyDrawerInset(topGapDp: Int) {
     val gap = (topGapDp * resources.displayMetrics.density).roundToInt()
     addInsetSpec(
-        InsetSpec("applyDrawerInset", basePad(), trackTop = true, trackBottom = true, topGapPx = gap),
+        InsetSpec("applyDrawerInset", trackTop = true, trackBottom = true, topGapPx = gap),
     )
 }
