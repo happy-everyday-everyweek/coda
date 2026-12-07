@@ -15,11 +15,15 @@ class SettingsStore private constructor(
     context: Context,
 ) {
     init {
-        // 三个色板列表必须等长（OCR #895）：否则名字/主题/图标会按不同索引取值，
-        // 表现为主色名与主题颜色对不上，且没有任何报错。这里启动即失败，暴露问题。
-        require(ACCENT_NAMES.size == ACCENT_COLORS.size && ACCENT_COLORS.size == ACCENT_THEMES.size) {
-            "ACCENT_NAMES/ACCENT_COLORS/ACCENT_THEMES 必须等长：${ACCENT_NAMES.size}/${ACCENT_COLORS.size}/${ACCENT_THEMES.size}"
-        }
+        // 并列列表必须等长（OCR #895）：名字/颜色/主题、字号与字号名都按同一下标取值，
+        // 只加一处就会静默错位（主色名与颜色对不上、图标套件错档）。这里启动即失败。
+        requireSameSize(
+            "ACCENT_NAMES" to ACCENT_NAMES.size,
+            "ACCENT_COLORS" to ACCENT_COLORS.size,
+            "ACCENT_THEMES" to ACCENT_THEMES.size,
+        )
+        requireSameSize("FONT_SCALES" to FONT_SCALES.size, "FONT_SCALE_NAMES" to FONT_SCALE_NAMES.size)
+        requireSameSize("CODE_FONT_SIZES" to CODE_FONT_SIZES.size, "CODE_FONT_SIZE_NAMES" to CODE_FONT_SIZE_NAMES.size)
     }
 
     private val prefs: SharedPreferences =
@@ -489,6 +493,20 @@ class SettingsStore private constructor(
         val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 
         fun codeThemeName(index: Int): String = CODE_THEMES[index.coerceIn(CODE_THEMES.indices)]
+
+        /**
+         * 校验并列列表等长（OCR #895），不等长就抛 [IllegalArgumentException]。
+         *
+         * 这些列表都靠「同一下标」互相引用，Kotlin 无法在编译期表达这种约束；
+         * 抽成函数是为了让单测能直接覆盖判定本身，而不是只验证当前数据恰好对齐。
+         */
+        fun requireSameSize(vararg namedSizes: Pair<String, Int>) {
+            val sizes = namedSizes.map { it.second }.distinct()
+            if (sizes.size > 1) {
+                val detail = namedSizes.joinToString("/") { "${it.first}=${it.second}" }
+                throw IllegalArgumentException("并列列表必须等长：$detail")
+            }
+        }
 
         @Volatile
         private var instance: SettingsStore? = null
