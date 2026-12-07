@@ -240,6 +240,23 @@ class ChatInterchangeTest {
     }
 
     @Test
+    fun `三级探测：显式格式未注册时拒绝而不降级到内容猜测`() {
+        // 内容与试读都指向 chatgpt，但用户明确指定的 id 拼错了：不能静默改成 chatgpt。
+        val hit =
+            ChatImportRegistry.probe(
+                explicitFormat = "chatgtp",
+                entryNames = listOf("conversations.json"),
+                head = """{"mapping":{},"current_node":"x"}""",
+            )
+        assertNull(hit)
+        // 归一化仍然生效：前后空白与大小写按注册 id 匹配。
+        assertEquals(
+            "codex",
+            ChatImportRegistry.probe(explicitFormat = " CoDeX ", entryNames = emptyList(), head = "")?.id,
+        )
+    }
+
+    @Test
     fun `全部未命中时返回 null 并能列出各适配器放弃的原因`() {
         val hit = ChatImportRegistry.probe(null, listOf("random.bin"), "not json")
         assertNull(hit)

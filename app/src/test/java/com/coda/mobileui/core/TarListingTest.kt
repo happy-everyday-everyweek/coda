@@ -97,4 +97,66 @@ class TarListingTest {
         assertTrue(m.path.startsWith(base))
         assertEquals("deep/a.txt", m.path.removePrefix(base))
     }
+
+    @Test
+    fun `hard link whose name contains the separator is rejected instead of truncated`() {
+        // OCR #928：成员名可以合法含 " link to "，此时整行有两个分隔符，无法无歧义切分。
+        // 旧实现按首个截断，把 `notes link to draft.txt` 读成 `notes`，提取时指向错误成员。
+        // 这一行是 GNU tar 1.34 对同名硬链接的真实输出。
+        val ambiguous =
+            "hrw-r--r-- 0/0               0 2023-11-15 06:13 notes link to draft.txt link to draft.txt"
+        assertNull(TarListing.parseLine(ambiguous))
+        // 与 parseLink（#792）同一结论：两条路径都 fail-closed。
+        assertNull(TarListing.parseLink(ambiguous))
+    }
+
+    @Test
+    fun `hard link without ambiguity still yields the member name`() {
+        val line = "hrw-r--r-- 0/0               0 2023-11-15 06:13 plain-hard.txt link to draft.txt"
+        val m = TarListing.parseLine(line)
+        requireNotNull(m)
+        assertEquals("plain-hard.txt", m.path)
+        val link = TarListing.parseLink(line)
+        requireNotNull(link)
+        assertEquals(m.path, link.path)
+        assertEquals("draft.txt", link.target)
+    }
+
+    @Test
+    fun `ambiguous hard link is skipped while the rest of the listing survives`() {
+        // 一个无法无歧义切分的条目不能连累整份列表：只有它被跳过。
+        val listing =
+            listOf(
+                "-rw-r--r-- 0/0               5 2023-11-15 06:13 draft.txt",
+                "hrw-r--r-- 0/0               0 2023-11-15 06:13 notes link to draft.txt link to draft.txt",
+                "hrw-r--r-- 0/0               0 2023-11-15 06:13 plain-hard.txt link to draft.txt",
+            )
+        assertEquals(
+            listOf("draft.txt", "plain-hard.txt"),
+            listing.mapNotNull { TarListing.parseLine(it)?.path },
+        )
+    }
+
+    @Test
+    fun `hard link name containing an arrow keeps the whole name`() {
+        // GNU tar 1.34 对名为 `notes -> draft.txt` 的硬链接的真实输出。
+        // 旧实现对 l/h 行一律先按 " -> " 截断，硬链接名会被切成 `notes`；
+        // 硬链接的分隔符只有 " link to "，" -> " 属于名字本身。
+        val line = "hrw-r--r-- 0/0               0 2023-11-15 06:13 notes -> draft.txt link to draft.txt"
+        val m = TarListing.parseLine(line)
+        requireNotNull(m)
+        assertEquals("notes -> draft.txt", m.path)
+        val link = TarListing.parseLink(line)
+        requireNotNull(link)
+        assertEquals("notes -> draft.txt", link.path)
+        assertEquals("draft.txt", link.target)
+    }
+
+    @Test
+    fun `symlink line with several arrows is rejected instead of truncated`() {
+        // 符号链接同一套歧义检查：`x -> a/b -> ../../evil` 按首个箭头切会读成看似安全的目标。
+        val line = "lrwxrwxrwx 0/0 0 2023-11-15 06:13 x -> a/b -> ../../evil"
+        assertNull(TarListing.parseLine(line))
+        assertNull(TarListing.parseLink(line))
+    }
 }
