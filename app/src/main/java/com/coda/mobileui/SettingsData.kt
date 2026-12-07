@@ -10,6 +10,8 @@ import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
+import com.coda.mobileui.core.PetSkin
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneAccessibilityService
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
@@ -285,8 +287,7 @@ object SettingsData {
      * 内存结果（应用启动时会 [com.coda.mobileui.core.PetSkins.prime]，通常已经就绪）。
      * 两条路都只读内存——这一页再也不会因为读皮肤目录而卡住。
      */
-    private fun cachedPets(): List<com.coda.mobileui.core.PetSkin>? =
-        cachedPetsSnapshot() ?: com.coda.mobileui.core.PetSkins.cached()
+    private fun cachedPets(): List<PetSkin>? = cachedPetsSnapshot() ?: PetSkins.cached()
 
     /**
      * 只看页面快照本身，不含 PetSkins 的内存兜底。
@@ -295,8 +296,7 @@ object SettingsData {
      * 若 hasSnapshot 也用带兜底的 [cachedPets]，第一次加载后它就永远为 true，
      * 自定义皮肤只能等下次启动才出现。
      */
-    private fun cachedPetsSnapshot(): List<com.coda.mobileui.core.PetSkin>? =
-        snapshots.get(SnapshotKeys.PETS, now())
+    private fun cachedPetsSnapshot(): List<PetSkin>? = snapshots.get(SnapshotKeys.PETS, now())
 
     /**
      * 后台预热某个键的数据，完成后回调（调用方负责切回主线程重绘）。
@@ -353,7 +353,7 @@ object SettingsData {
 
                     // 皮肤库（#922）：读 7 份内置资产 + 自定义 manifest，必须留在后台。
                     key == SnapshotKeys.PETS -> {
-                        snapshots.put(SnapshotKeys.PETS, com.coda.mobileui.core.PetSkins.all(app), now())
+                        snapshots.put(SnapshotKeys.PETS, PetSkins.all(app), now())
                     }
 
                     key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX") -> {
@@ -407,11 +407,13 @@ object SettingsData {
             SettingsDetailActivity.PAGE_AUTOMATIONS -> SnapshotKeys.AUTOMATIONS
             SettingsDetailActivity.PAGE_HOOKS -> SnapshotKeys.HOOKS
             SettingsDetailActivity.PAGE_SYSTEM_PROMPT -> SnapshotKeys.SYSPROMPTS
+
             // 三个宠物页与 Coda Bot 形象页都要 PetSkins.all()（#922）。
             SettingsDetailActivity.PAGE_PET,
             SettingsDetailActivity.PAGE_PET_APPEARANCE,
             SettingsDetailActivity.PAGE_CODA_BOT_APPEARANCE,
             -> SnapshotKeys.PETS
+
             else -> null
         }
 

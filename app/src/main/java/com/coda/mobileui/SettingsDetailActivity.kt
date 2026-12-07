@@ -37,6 +37,7 @@ import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
@@ -816,7 +817,7 @@ class SettingsDetailActivity :
                 // 用户主动点开选择器，读一次目录无妨——但不能读在主线程上。
                 val ctx = applicationContext
                 asrScope.launch {
-                    val skins = com.coda.mobileui.core.PetSkins.allAsync(ctx)
+                    val skins = PetSkins.allAsync(ctx)
                     // 一份都没读到（资产损坏）时不能弹空选择框：sheetPickList 的
                     // 回调按下标取 skins[which]，空列表会直接越界崩溃。
                     if (skins.isEmpty()) {

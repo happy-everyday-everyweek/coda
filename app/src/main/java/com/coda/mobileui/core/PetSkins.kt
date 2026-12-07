@@ -303,10 +303,12 @@ object PetSkins {
         }
         val app = ctx.applicationContext
         Bg.run {
-            val skin = runCatching { resolve(app, id) }.getOrElse { e ->
-                AppLog.e(TAG, "解析皮肤 $id 失败", e)
-                placeholder
-            }
+            val skin =
+                runCatching { resolve(app, id) }
+                    .getOrElse { e ->
+                        AppLog.e(TAG, "解析皮肤 $id 失败", e)
+                        placeholder
+                    }
             mainHandler.post { onReady(skin) }
         }
     }
