@@ -10,15 +10,6 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 读到 maxBytes 之后的收尾判定。
- *
- * 只有「探测请求成功且确实没有更多数据」才算完整；探测失败（null）不能当成完整，
- * 否则会把未验证的截断内容报成成功（OCR low #854）。
- */
-internal fun attachmentAtCapIsComplete(probe: ByteArray?): Boolean = probe != null && probe.isEmpty()
-
-
-/**
  * 会话与消息状态控制器：把协议能力封装成 UI 可直接调用的一组操作。
  * 所有回调都会切到主线程。
  */
@@ -2061,103 +2052,53 @@ class ZController private constructor(
             post { cb(false, null) }
             return
         }
-        val maxBytes = 20 * 1024 * 1024
-        val chunkLimit = 512 * 1024
-        // 20MB / 512KB 约 40 块；留一批余量再兜一个硬上限，挡住「偏移一直涨但没数据」的空转。
-        val maxPages = 256
-        val out = java.io.ByteArrayOutputStream()
+        // 分页循环本身在 AttachmentReader 里：它只依赖一个取块的闭包，边界（正好等于
+        // 上限）才能在 JVM 单测里用假内核钉住（#854）。
+        AttachmentReader.read(
+            fetch = { offset, limit, onPage -> fetchAttachmentPage(sid, ref, offset, limit, onPage) },
+            done = { bytes -> post { cb(bytes != null, bytes) } },
+        )
+    }
 
-        /** 读到上限后再取 1 字节，用来区分「正好读完」与「确实超限」。 */
-        fun probeTail(next: Long) {
-            val params =
-                JSONObject()
-                    .put("sessionId", sid)
-                    .put("ref", ref)
-                    .put("offset", next)
-                    .put("limit", 1)
-            runtime.call("v4/attachment/read", params) { ok, body ->
-                // 探测本身失败时按失败处理：拿不到证据就不能声称「已完整」。
-                if (!ok) {
-                    post { cb(false, null) }
-                    return@call
-                }
-                // 缺字段与空块要分开：读到尾时内核回的是 `dataBase64: ""`（空块 + nextOffset:null），
-                // 那是合法的「已读完」；只有响应里根本没有该字段才说明探测本身不可信，
-                // 不能拿它当「没有更多数据」。bytes 为 null → attachmentAtCapIsComplete 判失败。
-                val dataB64 = body.optString("dataBase64")
-                val probe =
-                    if (!body.has("dataBase64") || body.isNull("dataBase64")) {
-                        null
-                    } else {
-                        runCatching {
-                            android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
-                        }.getOrNull()
-                    }
-                if (attachmentAtCapIsComplete(probe)) {
-                    post { cb(true, out.toByteArray()) }
+    /**
+     * 取一块 `v4/attachment/read`，把 JSON 应答翻译成 [AttachmentPage]。
+     *
+     * 解码留在这一层（`android.util.Base64` 在 JVM 单测里是桩），分页语义留在
+     * [AttachmentReader]，两边各自可测。
+     */
+    private fun fetchAttachmentPage(
+        sid: String,
+        ref: String,
+        offset: Long,
+        limit: Int,
+        onPage: (AttachmentPage) -> Unit,
+    ) {
+        val params =
+            JSONObject()
+                .put("sessionId", sid)
+                .put("ref", ref)
+                .put("offset", offset)
+                .put("limit", limit)
+        runtime.call("v4/attachment/read", params) { ok, body ->
+            if (!ok) {
+                onPage(AttachmentPage.Failed)
+                return@call
+            }
+            // 缺字段与空块要分开：读到尾时内核回的是 `dataBase64: ""`（空块 + nextOffset:null），
+            // 那是合法的「已读完」；只有响应里根本没有该字段才说明应答本身不可信。
+            val payload =
+                if (!body.has("dataBase64") || body.isNull("dataBase64")) {
+                    null
                 } else {
-                    post { cb(false, null) }
-                }
-            }
-        }
-
-        fun step(
-            offset: Long,
-            pages: Int,
-        ) {
-            if (pages > maxPages) {
-                post { cb(false, null) }
-                return
-            }
-            val params =
-                JSONObject()
-                    .put("sessionId", sid)
-                    .put("ref", ref)
-                    .put("offset", offset)
-                    .put("limit", chunkLimit)
-            runtime.call("v4/attachment/read", params) { ok, body ->
-                if (!ok) {
-                    post { cb(false, null) }
-                    return@call
-                }
-                val bytes =
-                    try {
+                    runCatching {
                         android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                if (bytes == null) {
-                    post { cb(false, null) }
-                    return@call
+                    }.getOrNull() ?: return@call onPage(AttachmentPage.Failed)
                 }
-                out.write(bytes)
-                val nextRaw = body.opt("nextOffset")
-                // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
-                val ended = nextRaw == null || nextRaw == JSONObject.NULL
-                val next = if (ended) -1L else body.optLong("nextOffset", -1L)
-                when {
-                    ended -> {
-                        post { cb(true, out.toByteArray()) }
-                    }
-
-                    // 偏移不再前进：内核停滞/协议异常，按旧偏移再请求只会拿到同一块；
-                    // 已读内容必然不完整，不能当成功返回（OCR #854）。
-                    next <= offset -> {
-                        post { cb(false, null) }
-                    }
-
-                    // 到上限不等于截断（OCR low #854）：文件总大小恰好等于上限时，
-                    // 内核仍会给出推进后的偏移，按「到顶即失败」会把这个完整文件判丢。
-                    // 再探 1 字节：没有数据说明正好读完，有数据才是真的超限。
-                    out.size() >= maxBytes -> probeTail(next)
-
-                    else -> {
-                        step(next, pages + 1)
-                    }
-                }
-            }
+            // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
+            val nextRaw = body.opt("nextOffset")
+            val next = if (nextRaw == null || nextRaw == JSONObject.NULL) null else body.optLong("nextOffset", -1L)
+            onPage(AttachmentPage.Read(payload, next))
         }
-        step(0L, 0)
     }
 
     fun stop(cb: ((Boolean, String) -> Unit)? = null) {
