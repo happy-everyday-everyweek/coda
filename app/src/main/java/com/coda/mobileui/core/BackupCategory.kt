@@ -11,8 +11,9 @@ import org.json.JSONArray
  *
  * 这里把「条目属于哪一类」抽成纯判定，导出与导入两侧共用同一份规则：
  * 导出按勾选过滤，导入按包内实际存在的分类恢复，未包含的分类保持原样不动。
+ * manifest 里的 `categories` / `partial` 只是导出侧留下的说明，导入从不读取（#867）。
  *
- * @param key manifest 里的稳定标识，改名会让旧包读不出分类。
+ * @param key 写进 manifest 的稳定标识（仅供参考：导入按条目名判定，不读这个字段）。
  * @param sensitive 含凭据（API Key / OAuth token），分享前应提示用户剔除。
  * @param bulky 体积大、耗时长，勾选前给出预期。
  */
@@ -143,7 +144,13 @@ enum class BackupCategory(
                 exported.any { it.startsWith(prefix) }
             }
 
-        /** 写进 manifest 的分类清单。 */
+        /**
+         * 写进 manifest 的分类清单。
+         *
+         * 这个字段与 `partial` 一样**仅供参考**（#867）：导入流程从不读取它们，
+         * 恢复范围始终由包内实际存在的条目决定（见 [shouldRestore] 与
+         * `DataBackup.importPackage`）。不要在这里补一个解析函数就以为导入会用它。
+         */
         fun toJson(selected: Set<BackupCategory>): JSONArray {
             val arr = JSONArray()
             // 按枚举声明序输出，保证同一组勾选产生同一份 JSON，便于比对。
@@ -152,23 +159,11 @@ enum class BackupCategory(
         }
 
         /**
-         * 读 manifest 的分类清单。
+         * 是不是部分包。
          *
-         * null 或空数组按全选处理：schema 1~2 的旧全量包没有这个字段，
-         * 必须仍能完整恢复。未知 key 忽略（向前兼容），但**全部未知时退回全选**——
-         * 空集会导致「什么都不恢复」，而用户会以为导入成功了，比恢复到全选更危险。
+         * 只用于导出侧写 manifest 的 `partial` 标记（**仅供参考**，导入不读）；
+         * 导入确认界面显示的是包内实际分类，与这个声明无关。
          */
-        fun parseManifest(arr: JSONArray?): Set<BackupCategory> {
-            if (arr == null || arr.length() == 0) return DEFAULT
-            val out = mutableSetOf<BackupCategory>()
-            for (i in 0 until arr.length()) {
-                val key = arr.optString(i)
-                entries.firstOrNull { it.key == key }?.let { out.add(it) }
-            }
-            return if (out.isEmpty()) DEFAULT else out
-        }
-
-        /** 是不是部分包（用于 manifest 的 partial 标记与导入确认界面）。 */
         fun isPartial(selected: Set<BackupCategory>): Boolean = selected.size != entries.size
     }
 }

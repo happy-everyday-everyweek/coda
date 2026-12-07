@@ -211,8 +211,9 @@ object DataBackup {
                     .put("app", "coda")
                     .put("exportedAt", System.currentTimeMillis())
                     .put("entries", count)
-                    // 分类清单与 partial 标记：导入端据此知道「这个包会覆盖什么」，
-                    // 未包含的分类保持原样不动。
+                    // 分类清单与 partial 标记：**仅供参考**（#867）。导入端不读这两个
+                    // 字段，覆盖范围由包内实际条目决定；留着它们只是让人能看出这个包
+                    // 当初勾了什么，别在这里写成「导入端据此恢复」。
                     .put("categories", BackupCategory.toJson(selected))
                     .put("partial", BackupCategory.isPartial(selected))
             putText(ENTRY_MANIFEST, manifest.toString(2))
