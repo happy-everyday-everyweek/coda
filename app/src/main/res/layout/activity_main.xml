@@ -246,6 +246,11 @@
                 android:importantForAccessibility="no"
                 android:visibility="gone">
 
+                <!-- 面板本身不投影（#1004）：它铺在 #33000000 遮罩上，MaterialCardView
+                     的 elevation 阴影会画到卡片边界之外——右上角越过卡片、压在遮罩与
+                     顶栏之间，下方压到工作区选择卡片上，看起来像两层多余的灰色投影。
+                     层级已经由遮罩压暗内容区表达，这里只留 1dp 描边界定面板边界，
+                     同时关掉 compat padding，避免为阴影预留的内边距再撑大间距。 -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/model_panel_card"
                     android:layout_width="match_parent"
@@ -257,7 +262,8 @@
                     android:focusable="true"
                     app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
                     app:cardCornerRadius="16dp"
-                    app:cardElevation="3dp"
+                    app:cardElevation="0dp"
+                    app:cardUseCompatPadding="false"
                     app:strokeColor="?attr/colorOutlineVariant"
                     app:strokeWidth="1dp">
                     <LinearLayout
