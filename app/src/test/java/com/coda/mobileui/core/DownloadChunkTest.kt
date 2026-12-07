@@ -111,6 +111,16 @@ class DownloadChunkTest {
     }
 
     @Test
+    fun `Range 头覆盖首块与末块边界`() {
+        // 分块循环的 Range 由 Chunk.rangeHeader() 生成，首块从 0 起、末块到 total-1 止，
+        // 都不能在拼 header 时再 ±1。
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        assertEquals("bytes=0-249", chunks.first().rangeHeader())
+        assertEquals("bytes=750-999", chunks.last().rangeHeader())
+        assertEquals("bytes=0-0", ChunkPlan.split(total = 1, concurrency = 4).single().rangeHeader())
+    }
+
+    @Test
     fun `已完成块的剩余长度为 0`() {
         val c = ChunkPlan.Chunk(index = 0, from = 0, to = 99)
         assertEquals(100L, c.remaining(done = 0))

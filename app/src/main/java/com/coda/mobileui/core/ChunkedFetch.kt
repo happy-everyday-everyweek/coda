@@ -70,7 +70,7 @@ internal object ChunkedFetch {
     ): Outcome {
         if (chunks.isEmpty()) return Outcome(DownloadOutcome.Kind.IO, detail = "没有可下载的分块")
         // done 与 chunks 是两个独立入参，长度不符说明调用方拼错了进度数组：
-        // 短了后面 done.get(i) 会越界，长了 reportAggregated 按 done 长度遍历会越界，
+        // 短了后面 done.get(i) 会越界，长了进度上报按 chunks 快照也读不到，
         // 两种都在工作线程里炸成看不懂的 IndexOutOfBounds。入口直接拒绝。
         if (done.length() != chunks.size) {
             return Outcome(DownloadOutcome.Kind.IO, detail = "进度数组长度 ${done.length()} 与分块数 ${chunks.size} 不一致")
@@ -101,7 +101,7 @@ internal object ChunkedFetch {
                 chunks.map { c ->
                     Runnable {
                         try {
-                            fetchChunk(c, handle, writeLock, done, speeds, total, cancel, stopped, progress, open)
+                            fetchChunk(c, chunks, handle, writeLock, done, speeds, total, cancel, stopped, progress, open)
                         } catch (e: CancellationException) {
                             // 用户取消必须压过兄弟块的 IO/HTTP 失败：两者都往同一个
                             // failure 里 compareAndSet，谁先谁赢会把真实取消报成 IO，
@@ -208,6 +208,7 @@ internal object ChunkedFetch {
 
     private fun fetchChunk(
         c: ChunkPlan.Chunk,
+        chunks: List<ChunkPlan.Chunk>,
         raf: RandomAccessFile,
         writeLock: Any,
         done: AtomicLongArray,
@@ -275,9 +276,8 @@ internal object ChunkedFetch {
                         speeds.set(c.index, if (window > 0) (written - lastReportBytes) * 1000L / window else 0L)
                         lastReportAt = at
                         lastReportBytes = written
-                        // 聚合长度必须与 speeds 一致：done 是外部传入的，长度不受这里控制，
-                        // 用 done.length() 遍历 speeds 会越界，把整单报成假 IO 失败。
-                        reportAggregated(chunksSize = speeds.length(), done = done, speeds = speeds, total = total, p = progress)
+                        // 聚合口径统一走 ChunkPlan（#848）：进度与速度的钳制只保留一份实现。
+                        reportAggregated(chunks = chunks, done = done, speeds = speeds, total = total, p = progress)
                     }
                 }
                 if (left > 0) {
@@ -285,30 +285,31 @@ internal object ChunkedFetch {
                 }
             }
             speeds.set(c.index, 0L)
-            reportAggregated(speeds.length(), done, speeds, total, progress)
+            reportAggregated(chunks = chunks, done = done, speeds = speeds, total = total, p = progress)
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
-    /** 聚合上报：总进度是各块之和，速度是各块速度之和。 */
-    private fun reportAggregated(
-        chunksSize: Int,
+    /** 聚合上报：总进度与总速度都交给 [ChunkPlan] 的聚合辅助函数，执行器不再维护第二份钳制逻辑（#848）。 */
+    internal fun reportAggregated(
+        chunks: List<ChunkPlan.Chunk>,
         done: AtomicLongArray,
         speeds: AtomicLongArray,
         total: Long,
         p: Downloader.Progress?,
     ) {
         if (p == null || total <= 0) return
-        var sum = 0L
-        var speed = 0L
-        for (i in 0 until chunksSize) {
-            sum += done.get(i).coerceAtLeast(0)
-            speed += speeds.get(i).coerceAtLeast(0)
-        }
+        // 先快照成 List 再交给纯算术：负数夹 0、超量夹到块长的口径只由 ChunkPlan 定义。
+        val doneNow = (0 until chunks.size).map { done.get(it) }
+        val speedNow = (0 until chunks.size).map { speeds.get(it) }
+        // total 是进度回调的契约（done * 100 / total）；块长之和正常就等于 total，
+        // 这里再夹一次只是防止调用方给出与 total 不一致的块列表时越界。
+        val sum = ChunkPlan.totalDone(chunks, doneNow).coerceAtMost(total)
+        val speed = ChunkPlan.totalSpeed(speedNow)
         // 进度回调由多个工作线程并发调用，且这里仍在 try 里：回调自身抛异常
         // （UI/统计代码的 bug）不能把整单下载判成 IO 失败去换镜像重下。
-        runCatching { p.onBytes(sum.coerceAtMost(total), total, speed) }
+        runCatching { p.onBytes(sum, total, speed) }
     }
 
     /**
