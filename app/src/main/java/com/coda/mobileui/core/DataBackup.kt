@@ -148,7 +148,7 @@ object DataBackup {
                 ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all.forEach { (k, v) ->
                     obj.put(k, encode(v))
                 }
-                putText("prefs/$name.json", obj.toString(2))
+                putText("${BackupCategory.PREFS_PREFIX}$name.json", obj.toString(2))
             }
 
             val providers = ProviderStore.fileFor(ctx)
@@ -164,15 +164,15 @@ object DataBackup {
 
             // 用户状态目录：除可重新释放的内核载荷外全带走，linux 根文件系统也在内。
             ctx.filesDir.listFiles()?.forEach { top ->
-                if (top.name !in SKIP_FILES_TOP) addTree("files/${top.name}", top)
+                if (top.name !in SKIP_FILES_TOP) addTree("${BackupCategory.FILES_PREFIX}${top.name}", top)
             }
             // 应用数据库（若存在）不属于 filesDir，需要单独收。
-            File(ctx.filesDir.parentFile, "databases").takeIf { it.exists() }?.let {
-                addTree("databases", it)
+            File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
+                addTree(BackupCategory.DATABASES_DIR, it)
             }
             // no_backup 也是应用私有持久区，部分凭据与缓存放在这里。
             ctx.noBackupFilesDir.takeIf { it.exists() }?.let {
-                addTree("no-backup", it)
+                addTree(BackupCategory.NO_BACKUP_DIR, it)
             }
 
             // 两份清单必须在所有文件条目之后写入：恢复时先落文件，再按清单补执行位与链接。
@@ -373,8 +373,8 @@ object DataBackup {
                     declaredTotal += entry.size
                     if (declaredTotal > MAX_TOTAL_BYTES) throw IllegalStateException("备份声明总量超过上限")
                 }
-                if (name.startsWith("prefs/") && name.endsWith(".json")) {
-                    val pref = name.removePrefix("prefs/").removeSuffix(".json")
+                if (name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json")) {
+                    val pref = name.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                     if (!PREFS_NAME.matches(pref)) {
                         AppLog.w("Backup", "拒绝非法设置名：$name")
                         throw IllegalStateException("备份包含非法设置名")
@@ -390,7 +390,7 @@ object DataBackup {
                     )
                 }
             }
-            val header = manifest ?: throw IllegalStateException("备份缺少 manifest.json")
+            val header = manifest ?: throw IllegalStateException("备份缺少 ${BackupCategory.ENTRY_MANIFEST}")
             if (header.optString("app") != "coda" || header.optInt("schema", 0) !in 1..SCHEMA) {
                 throw IllegalStateException("不是受支持的 Coda 备份")
             }
@@ -452,10 +452,22 @@ object DataBackup {
         name: String,
     ): Pair<File, String>? =
         when {
-            name.startsWith("files/") -> ctx.filesDir to name.removePrefix("files/")
-            name.startsWith("databases/") -> File(ctx.filesDir.parentFile, "databases") to name.removePrefix("databases/")
-            name.startsWith("no-backup/") -> ctx.noBackupFilesDir to name.removePrefix("no-backup/")
-            else -> null
+            name.startsWith(BackupCategory.FILES_PREFIX) -> {
+                ctx.filesDir to name.removePrefix(BackupCategory.FILES_PREFIX)
+            }
+
+            name.startsWith(BackupCategory.DATABASES_PREFIX) -> {
+                val dir = File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR)
+                dir to name.removePrefix(BackupCategory.DATABASES_PREFIX)
+            }
+
+            name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+            }
+
+            else -> {
+                null
+            }
         }
 
     private fun inside(
@@ -540,26 +552,38 @@ object DataBackup {
                 val input = zip.getInputStream(entry)
                 input.use { stream ->
                     when {
-                        name.startsWith("files/") -> {
-                            total += restoreEntry(ctx.filesDir, name.removePrefix("files/"), stream, MAX_FILE_BYTES)
-                            count++
-                        }
-
-                        // 旧格式残留的 linux-coda/ 分支已删除：导出侧从未产生该前缀
-                        // （linux rootfs 走 files/ 树），且其基准路径 root/.coda 与前缀语义不符。
-                        name.startsWith("databases/") -> {
+                        name.startsWith(BackupCategory.FILES_PREFIX) -> {
                             total +=
                                 restoreEntry(
-                                    File(ctx.filesDir.parentFile, "databases"),
-                                    name.removePrefix("databases/"),
+                                    ctx.filesDir,
+                                    name.removePrefix(BackupCategory.FILES_PREFIX),
                                     stream,
                                     MAX_FILE_BYTES,
                                 )
                             count++
                         }
 
-                        name.startsWith("no-backup/") -> {
-                            total += restoreEntry(ctx.noBackupFilesDir, name.removePrefix("no-backup/"), stream, MAX_FILE_BYTES)
+                        // 旧格式残留的 linux-coda/ 分支已删除：导出侧从未产生该前缀
+                        // （linux rootfs 走 files/ 树），且其基准路径 root/.coda 与前缀语义不符。
+                        name.startsWith(BackupCategory.DATABASES_PREFIX) -> {
+                            total +=
+                                restoreEntry(
+                                    File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR),
+                                    name.removePrefix(BackupCategory.DATABASES_PREFIX),
+                                    stream,
+                                    MAX_FILE_BYTES,
+                                )
+                            count++
+                        }
+
+                        name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                            total +=
+                                restoreEntry(
+                                    ctx.noBackupFilesDir,
+                                    name.removePrefix(BackupCategory.NO_BACKUP_PREFIX),
+                                    stream,
+                                    MAX_FILE_BYTES,
+                                )
                             count++
                         }
 
@@ -571,8 +595,8 @@ object DataBackup {
                             val bytes = stream.readLimited(MAX_TEXT_BYTES)
                             total += bytes.size
                             when {
-                                name.startsWith("prefs/") && name.endsWith(".json") -> {
-                                    val pref = name.removePrefix("prefs/").removeSuffix(".json")
+                                name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json") -> {
+                                    val pref = name.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                                     applyPrefs(ctx, pref, JSONObject(String(bytes, Charsets.UTF_8)))
                                     count++
                                 }
@@ -596,11 +620,11 @@ object DataBackup {
                                     count++
                                 }
 
-                                name == "file-modes.txt" -> {
+                                name == ENTRY_FILE_MODES -> {
                                     modesText = String(bytes, Charsets.UTF_8)
                                 }
 
-                                name == "symlinks.txt" -> {
+                                name == ENTRY_SYMLINKS -> {
                                     linksText = String(bytes, Charsets.UTF_8)
                                 }
 
@@ -717,7 +741,7 @@ object DataBackup {
                 throw IllegalStateException("链接目标非法")
             }
             // 与 validatePackage 同口径（OCR #823）：绝对目标只允许 rootfs 子树。
-            if (link.startsWith("/") && !entry.startsWith("files/linux/")) {
+            if (link.startsWith("/") && !entry.startsWith(BackupCategory.ROOTFS_PREFIX)) {
                 throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
             }
             if (link.startsWith("/") && isHostAbsoluteLink(ctx, link)) {
@@ -824,10 +848,14 @@ object DataBackup {
         listOf(AgentPrompt.globalFile(ctx), AgentPrompt.workspaceFile(ctx))
             .forEach { if (it.isFile) add(BackupCategory.PROMPTS, it.length()) }
         ctx.filesDir.listFiles()?.forEach { top ->
-            if (top.name !in SKIP_FILES_TOP) treeSize("files/${top.name}", top)
+            if (top.name !in SKIP_FILES_TOP) treeSize("${BackupCategory.FILES_PREFIX}${top.name}", top)
         }
-        File(ctx.filesDir.parentFile, "databases").takeIf { it.exists() }?.let { treeSize("databases", it) }
-        ctx.noBackupFilesDir.takeIf { it.exists() }?.let { treeSize("no-backup", it) }
+        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
+            treeSize(BackupCategory.DATABASES_DIR, it)
+        }
+        ctx.noBackupFilesDir.takeIf { it.exists() }?.let {
+            treeSize(BackupCategory.NO_BACKUP_DIR, it)
+        }
         return BackupCategory.entries.associateWith { out[it] ?: 0L }
     }
 
