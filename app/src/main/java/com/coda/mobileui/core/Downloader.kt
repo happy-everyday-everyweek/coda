@@ -6,6 +6,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
@@ -775,16 +776,27 @@ if (req.resume) {
      *
      * 超过 [maxChars] 判 [DownloadOutcome.Kind.VERIFY_FAILED]：异常镜像会返回
      * 超大 HTML/目录页，不能把整个响应读进内存。
+     *
+     * ## 重定向必须手动逐跳复核（#845）
+     * 以前靠 `instanceFollowRedirects = true` 让 HttpURLConnection 自动跟随，
+     * 而信任校验只发生在首个 URL 上：一个被允许的主机 302 到任意地址后仍被当成
+     * 可信来源，`https→http` 的跨协议跳转也会被默默跟随，等于绕开 [UpdateTrust]。
+     * 这里改成手动逐跳，每一跳都交给 [trust] 重新判定，超限即失败。
+     *
+     * @param trust 每一跳落点是否可信，参数为（URL, 是否为链上首跳）。
+     *   默认按清单信任策略复核；其它「带摘要的大文件」调用方自行放宽。
      */
     fun fetchText(
         req: Request,
         maxChars: Int,
         cancel: Cancel? = null,
+        trust: (url: String, firstHop: Boolean) -> Boolean = UpdateTrust::trustedRedirectTarget,
     ): TextResult {
         if (cancel?.isCancelled == true) return TextResult(DownloadOutcome.Kind.CANCELLED)
         var conn: HttpURLConnection? = null
         try {
-            conn = open(req)
+            conn = followRedirects(req, trust, cancel) { open(it, followRedirects = false) }
+                ?: return TextResult(DownloadOutcome.Kind.REJECTED, detail = "重定向落点不可信或超过跳数上限")
             // OCR #819：登记在途连接，取消时 disconnect 让阻塞中的 read 立刻退出。
             cancel?.attach(conn)
             val code = conn.responseCode
@@ -813,10 +825,71 @@ if (req.resume) {
         }
     }
 
+    /** 是否为 HTTP 重定向（含 303/308，漏判会落进非 2xx 分支）。 */
+    private fun isRedirect(code: Int): Boolean = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+
+    /**
+     * 手动逐跳跟随重定向，每一跳都用 [trust] 复核（#845）。
+     *
+     * [opener] 由调用方提供「按某个请求开一条不自动跟随的已连接连接」，这样连接
+     * 建立细节（UA、代理、超时、Range）仍留在 [Downloader] 内，而本函数只负责纯粹的
+     * 重定向判定，可用假连接穷举单测。
+     *
+     * 返回一个已连上、可读 body 的最终连接；重定向缺 Location、落点不可信或
+     * 跳数超限时返回 null（调用方据此判失败）。网络异常照常抛出由上层归类。
+     *
+     * 跳数是**跟随次数**上限，含首跳在内最多访问 `MAX_MANIFEST_REDIRECTS + 1` 个地址。
+     */
+    internal fun followRedirects(
+        req: Request,
+        trust: (url: String, firstHop: Boolean) -> Boolean,
+        cancel: Cancel?,
+        opener: (Request) -> HttpURLConnection,
+    ): HttpURLConnection? {
+        var current = req
+        var hop = 0
+        while (true) {
+            // 首跳（hop 0）是清单原始出处，必须来自官方域；其后各跳是重定向落点，
+            // 由 trust 决定是否可接受（官方域或 GitHub 资产 CDN）。
+            if (!trust(current.url, hop == 0)) {
+                AppLog.w(TAG, "拒绝不可信的清单地址：${current.url}")
+                return null
+            }
+            val conn = opener(current)
+            cancel?.attach(conn)
+            val code = conn.responseCode
+            if (!isRedirect(code)) return conn
+            val loc = conn.getHeaderField("Location")
+            conn.disconnect()
+            if (loc.isNullOrBlank()) {
+                AppLog.w(TAG, "重定向缺少 Location：${current.url}")
+                return null
+            }
+            if (hop >= UpdateTrust.MAX_MANIFEST_REDIRECTS) {
+                AppLog.w(TAG, "清单重定向超过 ${UpdateTrust.MAX_MANIFEST_REDIRECTS} 跳：${req.url}")
+                return null
+            }
+            // Location 可能是相对路径，按当前地址解析成绝对地址。
+            val next =
+                try {
+                    URI(current.url).resolve(loc).toString()
+                } catch (e: IllegalArgumentException) {
+                    AppLog.w(TAG, "无法解析重定向地址：$loc（${e.message}）")
+                    null
+                }
+            if (next.isNullOrBlank()) {
+                return null
+            }
+            current = current.copy(url = next)
+            hop++
+        }
+    }
+
     private fun open(
         req: Request,
         resumeFrom: Long = 0,
         validator: String? = null,
+        followRedirects: Boolean = true,
     ): HttpURLConnection {
         val c =
             if (req.proxy != null) {
@@ -824,7 +897,7 @@ if (req.resume) {
             } else {
                 URL(req.url).openConnection()
             } as HttpURLConnection
-        c.instanceFollowRedirects = true
+        c.instanceFollowRedirects = followRedirects
         c.connectTimeout = req.connectTimeoutMs
         c.readTimeout = req.readTimeoutMs
         c.setRequestProperty("User-Agent", "Coda-Android")

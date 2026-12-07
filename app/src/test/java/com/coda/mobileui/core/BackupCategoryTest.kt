@@ -4,7 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * 选择性备份的分类判定（#732）。
@@ -120,32 +122,15 @@ class BackupCategoryTest {
     }
 
     @Test
-    fun `旧全量包没有分类清单时按全部处理`() {
-        // schema 1~2 的包没有 categories 字段，必须仍能完整恢复。
-        val parsed = BackupCategory.parseManifest(null)
-        assertEquals(BackupCategory.DEFAULT, parsed)
-        val parsedEmpty = BackupCategory.parseManifest(org.json.JSONArray())
-        assertEquals(BackupCategory.DEFAULT, parsedEmpty)
-    }
-
-    @Test
-    fun `分类清单往返一致`() {
+    fun `manifest 的分类清单只是说明，不影响导入判定`() {
+        // #867：categories / partial 仅供参考，导入端不解析它们。
+        // 恢复范围只由包内实际条目决定，清单里多写或少写分类都改变不了这一点。
         val sel = setOf(BackupCategory.PREFS, BackupCategory.ROOTFS)
         val arr = BackupCategory.toJson(sel)
-        assertEquals(sel, BackupCategory.parseManifest(arr))
-    }
-
-    @Test
-    fun `未知分类名被忽略而不是让整份清单失效`() {
-        val arr = org.json.JSONArray().put("prefs").put("from_the_future").put("prompts")
-        assertEquals(setOf(BackupCategory.PREFS, BackupCategory.PROMPTS), BackupCategory.parseManifest(arr))
-    }
-
-    @Test
-    fun `全是未知分类名时退回全选而不是空集`() {
-        // 空集会导致「什么都不恢复」，比恢复到全选更危险（用户以为导入成功了）。
-        val arr = org.json.JSONArray().put("from_the_future")
-        assertEquals(BackupCategory.DEFAULT, BackupCategory.parseManifest(arr))
+        assertEquals(listOf("prefs", "rootfs"), (0 until arr.length()).map { arr.optString(it) })
+        val inPackage = setOf(BackupCategory.PREFS)
+        assertTrue(BackupCategory.shouldRestore("prefs/zcode_ui_settings.json", inPackage))
+        assertFalse(BackupCategory.shouldRestore("files/linux/rootfs/bin/sh", inPackage))
     }
 
     @Test
@@ -182,6 +167,81 @@ class BackupCategoryTest {
         assertEquals("1 KB", DataBackup.formatBytes(1024))
         assertEquals("1.0 MB", DataBackup.formatBytes(1024L * 1024))
         assertEquals("1.0 GB", DataBackup.formatBytes(1024L * 1024 * 1024))
+    }
+
+    @Test
+    fun `目录前缀常量自洽且与分类判定一致`() {
+        // 前缀是 of() 与导出/导入两侧共用的字符串，拆开定义就会各说各话。
+        assertEquals("${BackupCategory.DATABASES_DIR}/", BackupCategory.DATABASES_PREFIX)
+        assertEquals("${BackupCategory.NO_BACKUP_DIR}/", BackupCategory.NO_BACKUP_PREFIX)
+        assertTrue(BackupCategory.ROOTFS_PREFIX.startsWith(BackupCategory.FILES_PREFIX))
+        assertEquals(BackupCategory.PREFS, BackupCategory.of("${BackupCategory.PREFS_PREFIX}ui.json"))
+        assertEquals(BackupCategory.PROMPTS, BackupCategory.of("${BackupCategory.PROMPTS_PREFIX}x.md"))
+        assertEquals(BackupCategory.ROOTFS, BackupCategory.of("${BackupCategory.ROOTFS_PREFIX}rootfs/bin/sh"))
+        assertEquals(BackupCategory.USER_FILES, BackupCategory.of("${BackupCategory.FILES_PREFIX}workspaces/a.txt"))
+        assertEquals(BackupCategory.DATABASES, BackupCategory.of("${BackupCategory.DATABASES_PREFIX}x.db"))
+        assertEquals(BackupCategory.NO_BACKUP, BackupCategory.of("${BackupCategory.NO_BACKUP_PREFIX}token"))
+    }
+
+    @Test
+    fun `固定条目名的分类集合与 of 判定必须对得上`() {
+        // 集合与 of() 认的是同一批条目名：任一侧改了名字，这里立刻失败，
+        // 而不是等到导出写了 A、导入按 B 判、整类被静默跳过（#918）。
+        BackupCategory.PROVIDER_ENTRIES.forEach {
+            assertEquals("供应商条目被判成了别的分类：$it", BackupCategory.PROVIDERS, BackupCategory.of(it))
+        }
+        BackupCategory.PROMPT_ENTRIES.forEach {
+            assertEquals("提示词条目被判成了别的分类：$it", BackupCategory.PROMPTS, BackupCategory.of(it))
+        }
+        assertEquals(BackupCategory.PROVIDER_ENTRIES, BackupCategory.PROVIDERS.entriesInPackage)
+        assertEquals(BackupCategory.PROMPT_ENTRIES, BackupCategory.PROMPTS.entriesInPackage)
+        assertTrue(BackupCategory.ENTRY_MANIFEST.endsWith(".json"))
+        assertTrue(BackupCategory.ENTRY_SYMLINKS.endsWith(".txt"))
+        assertTrue(BackupCategory.ENTRY_FILE_MODES.endsWith(".txt"))
+        assertTrue(BackupCategory.ENTRY_GLOBAL_PROMPT.startsWith(BackupCategory.PROMPTS_PREFIX))
+        assertTrue(BackupCategory.ENTRY_WORKSPACE_PROMPT.startsWith(BackupCategory.PROMPTS_PREFIX))
+    }
+
+    @Test
+    fun `导出侧不再重抄一份包内条目名`() {
+        // #918 的原始要求：包格式词汇只有 BackupCategory 一处定义。
+        // 这条守卫直接读源码——导出侧重抄一个字面量，改名时就会静默错位。
+        val source = sourceFile("app/src/main/java/com/coda/mobileui/core/DataBackup.kt")
+        assumeTrue("找不到 DataBackup.kt 源码，跳过源码级守卫", source != null)
+        val code =
+            source!!
+                .readText()
+                .replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
+                .lineSequence()
+                .joinToString("\n") { it.substringBefore("//") }
+        val duplicated =
+            listOf(
+                "manifest.json",
+                "symlinks.txt",
+                "file-modes.txt",
+                "provider_config.json",
+                "coda-provider-meta.json",
+                "coda-asr-providers.json",
+                "prompts/global-AGENTS.md",
+                "prompts/workspace-AGENTS.md",
+                "files/linux/",
+                "prefs/",
+                "files/",
+                "databases/",
+                "no-backup/",
+            ).filter { code.contains("\"$it\"") }
+        assertEquals("DataBackup 又抄了一份包内条目名，请改用 BackupCategory 的常量", emptyList<String>(), duplicated)
+    }
+
+    /** 从当前工作目录向上找仓库里的源码文件：单测的工作目录随构建方式变化。 */
+    private fun sourceFile(relative: String): File? {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null) {
+            val candidate = File(dir, relative)
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        return null
     }
 
     @Test

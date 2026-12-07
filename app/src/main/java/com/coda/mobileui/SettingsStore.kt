@@ -15,11 +15,15 @@ class SettingsStore private constructor(
     context: Context,
 ) {
     init {
-        // 三个色板列表必须等长（OCR #895）：否则名字/主题/图标会按不同索引取值，
-        // 表现为主色名与主题颜色对不上，且没有任何报错。这里启动即失败，暴露问题。
-        require(ACCENT_NAMES.size == ACCENT_COLORS.size && ACCENT_COLORS.size == ACCENT_THEMES.size) {
-            "ACCENT_NAMES/ACCENT_COLORS/ACCENT_THEMES 必须等长：${ACCENT_NAMES.size}/${ACCENT_COLORS.size}/${ACCENT_THEMES.size}"
-        }
+        // 并列列表必须等长（OCR #895）：名字/颜色/主题、字号与字号名都按同一下标取值，
+        // 只加一处就会静默错位（主色名与颜色对不上、图标套件错档）。这里启动即失败。
+        requireSameSize(
+            "ACCENT_NAMES" to ACCENT_NAMES.size,
+            "ACCENT_COLORS" to ACCENT_COLORS.size,
+            "ACCENT_THEMES" to ACCENT_THEMES.size,
+        )
+        requireSameSize("FONT_SCALES" to FONT_SCALES.size, "FONT_SCALE_NAMES" to FONT_SCALE_NAMES.size)
+        requireSameSize("CODE_FONT_SIZES" to CODE_FONT_SIZES.size, "CODE_FONT_SIZE_NAMES" to CODE_FONT_SIZE_NAMES.size)
     }
 
     private val prefs: SharedPreferences =
@@ -174,11 +178,6 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_PET_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_PET_ENABLED, value).apply()
 
-    /** 输入框上方的提示条：只显示球泡、不显示宠物本体。 */
-    var petBubbleOnly: Boolean
-        get() = prefs.getBoolean(KEY_PET_BUBBLE_ONLY, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_BUBBLE_ONLY, value).apply()
-
     /** 减少动态效果；跟随系统无障碍设置时可以单独覆盖。 */
     var petReduceMotion: Boolean
         get() = prefs.getBoolean(KEY_PET_REDUCE_MOTION, false)
@@ -238,20 +237,6 @@ class SettingsStore private constructor(
     var webUiEnabled: Boolean
         get() = prefs.getBoolean(KEY_WEB_UI_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_WEB_UI_ENABLED, value).apply()
-
-    /**
-     * 归一化自定义色值（OCR #896）：去空白、转大写、去掉 `#`，8 位 #AARRGGBB 丢掉
-     * alpha 取后 6 位；不合法的值归一成空串（表示未自定义）。
-     *
-     * 以前直接拿原值与正则比：粘贴 ` #aabbcc ` 或 8 位色值都会被静默存成 ""，
-     * 用户自定义的颜色看起来「没生效」。这里先归一化再校验，合法形式不再丢失。
-     */
-    private fun normalizeHex(raw: String): String {
-        val text = raw.trim().uppercase().removePrefix("#")
-        val rgb = if (text.length == 8) text.substring(2) else text
-        // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
-        return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
-    }
 
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
@@ -410,7 +395,6 @@ class SettingsStore private constructor(
         private const val KEY_SESSION_SEEN = "session_seen_"
         private const val KEY_PET_SKIN = "pet_skin"
         private const val KEY_PET_ENABLED = "pet_enabled"
-        private const val KEY_PET_BUBBLE_ONLY = "pet_bubble_only"
         private const val KEY_PET_REDUCE_MOTION = "pet_reduce_motion"
         private const val KEY_PET_IN_COMPOSER = "pet_in_composer"
         private const val KEY_PET_IN_SETTINGS = "pet_in_settings"
@@ -469,6 +453,23 @@ class SettingsStore private constructor(
             return best
         }
 
+        /**
+         * 归一化自定义色值（OCR #896）：去空白、转大写、去掉 `#`，8 位 #AARRGGBB 丢掉
+         * alpha 取后 6 位；不合法的值归一成空串（表示未自定义）。
+         *
+         * 以前直接拿原值与正则比：粘贴 ` #aabbcc ` 或 8 位色值都会被静默存成 ""，
+         * 用户自定义的颜色看起来「没生效」。这里先归一化再校验，合法形式不再丢失。
+         *
+         * 放在伴生对象里是为了能在 JVM 单测里直接覆盖：实例读写都要 SharedPreferences，
+         * 而这里的分支（trim / 大写 / 去 # / 8 位截断 / 拒收）才是 #896 的实质。
+         */
+        fun normalizeHex(raw: String): String {
+            val text = raw.trim().uppercase().removePrefix("#")
+            val rgb = if (text.length == 8) text.substring(2) else text
+            // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
+            return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
+        }
+
         /** 带权重的 RGB 距离（人眼对绿色更敏感）。 */
         private fun colorDistance(
             a: Int,
@@ -489,6 +490,20 @@ class SettingsStore private constructor(
         val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 
         fun codeThemeName(index: Int): String = CODE_THEMES[index.coerceIn(CODE_THEMES.indices)]
+
+        /**
+         * 校验并列列表等长（OCR #895），不等长就抛 [IllegalArgumentException]。
+         *
+         * 这些列表都靠「同一下标」互相引用，Kotlin 无法在编译期表达这种约束；
+         * 抽成函数是为了让单测能直接覆盖判定本身，而不是只验证当前数据恰好对齐。
+         */
+        fun requireSameSize(vararg namedSizes: Pair<String, Int>) {
+            val sizes = namedSizes.map { it.second }.distinct()
+            if (sizes.size > 1) {
+                val detail = namedSizes.joinToString("/") { "${it.first}=${it.second}" }
+                throw IllegalArgumentException("并列列表必须等长：$detail")
+            }
+        }
 
         @Volatile
         private var instance: SettingsStore? = null
