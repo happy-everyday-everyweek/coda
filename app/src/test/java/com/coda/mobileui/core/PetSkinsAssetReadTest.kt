@@ -95,7 +95,11 @@ class PetSkinsAssetReadTest {
             PetSkins.readBoundedUtf8(stream, limit, "pet/probe.json")
             fail("超大内置资产必须被拒绝")
         } catch (e: IOException) {
-            assertTrue("应在读完前中止，实际读取 ${stream.consumed} B / ${huge.size} B", stream.consumed < huge.size)
+            // 把异常本身也带进断言消息：失败时既能看到读了多少，也能看到中止原因。
+            assertTrue(
+                "应在读完前中止（${e.message}），实际读取 ${stream.consumed} B / ${huge.size} B",
+                stream.consumed < huge.size,
+            )
             assertTrue("最多只该读到上限加一个缓冲块，实际 ${stream.consumed} B", stream.consumed <= limit + 8192)
         }
     }
