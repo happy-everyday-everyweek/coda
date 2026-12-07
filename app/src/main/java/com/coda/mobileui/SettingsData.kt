@@ -1318,7 +1318,6 @@ object SettingsData {
             "行为",
             listOf(
                 SettingRow.Header("显示方式"),
-                SettingRow.Toggle("只显示气泡", "隐藏宠物本体，只保留提示文字", store.petBubbleOnly, "pet_bubble_only"),
                 SettingRow.Toggle(
                     "减少动态效果",
                     "只换表情，不播放逐格动画；系统开了移除动画时强制生效",

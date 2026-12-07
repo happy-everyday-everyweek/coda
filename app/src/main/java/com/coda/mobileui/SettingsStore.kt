@@ -178,11 +178,6 @@ class SettingsStore private constructor(
         get() = prefs.getBoolean(KEY_PET_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_PET_ENABLED, value).apply()
 
-    /** 输入框上方的提示条：只显示球泡、不显示宠物本体。 */
-    var petBubbleOnly: Boolean
-        get() = prefs.getBoolean(KEY_PET_BUBBLE_ONLY, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_BUBBLE_ONLY, value).apply()
-
     /** 减少动态效果；跟随系统无障碍设置时可以单独覆盖。 */
     var petReduceMotion: Boolean
         get() = prefs.getBoolean(KEY_PET_REDUCE_MOTION, false)
@@ -400,7 +395,6 @@ class SettingsStore private constructor(
         private const val KEY_SESSION_SEEN = "session_seen_"
         private const val KEY_PET_SKIN = "pet_skin"
         private const val KEY_PET_ENABLED = "pet_enabled"
-        private const val KEY_PET_BUBBLE_ONLY = "pet_bubble_only"
         private const val KEY_PET_REDUCE_MOTION = "pet_reduce_motion"
         private const val KEY_PET_IN_COMPOSER = "pet_in_composer"
         private const val KEY_PET_IN_SETTINGS = "pet_in_settings"
