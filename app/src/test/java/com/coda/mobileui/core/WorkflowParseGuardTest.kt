@@ -145,17 +145,94 @@ class WorkflowParseGuardTest {
     }
 
     @Test
-    fun deeperIndentedTaskIsAnnotationNotTask() {
+    fun kernelTaskLineIsIndentedDeeperAndStillAttaches() {
+        // 内核 formatWorkflowRunSubagentsBlock 的真实形状：演员行 0 缩进，任务摘要行用
+        // TASK_LINE_INDENT="  " 缩进两格挂在演员下面。缩进更深是**正常**形态，不是附注：
+        // 曾按「更深即附注」跳过，导致真实花名册里的任务全部丢失。
+        val output =
+            "<subagents>\n" +
+                "worker  w@1  executing  phase plan  w@1 2m on this step  1200 tokens\n" +
+                "  task: build the thing\n" +
+                "helper  h@2  waiting\n" +
+                "</subagents>"
+        val actors = ZWorkflowKit.parseActors(output)
+        assertEquals(2, actors.size)
+        assertEquals("build the thing", actors[0].task)
+        assertEquals(null, actors[1].task)
+    }
+
+    @Test
+    fun noteLineIsStillNotATask() {
+        // 附注仍指非 task 的缩进行：它不得被当成新演员，也不得改写成 actor.task。
         val output =
             """
             <subagents>
               worker  w@1  executing
-                task: this is an annotation
+                this is an annotation
+              task: build the thing
             </subagents>
             """.trimIndent()
         val actors = ZWorkflowKit.parseActors(output)
         assertEquals(1, actors.size)
-        assertEquals("更深缩进的 task 是附注，不能改写成演员任务", null, actors[0].task)
+        assertEquals("build the thing", actors[0].task)
+    }
+
+    @Test
+    fun taskAfterLastActorAttachesToIt() {
+        // 演员之后的 task 归属最近一个演员（#442 的既有语义）；只有整块没有任何演员时
+        // 才会走「无归属，显式丢弃」那条路。
+        val output =
+            """
+            <subagents>
+              worker  w@1  executing
+              task: tail task
+            </subagents>
+            """.trimIndent()
+        val actors = ZWorkflowKit.parseActors(output)
+        assertEquals(1, actors.size)
+        assertEquals("tail task", actors[0].task)
+    }
+
+    @Test
+    fun taskBlockWithoutAnyActorYieldsNoActors() {
+        // 没有任何演员行：task 无归属，不产出演员、不崩（OCR #936 第 (2) 条）。
+        val output =
+            """
+            <subagents>
+              task: orphan task
+            </subagents>
+            """.trimIndent()
+        assertTrue(ZWorkflowKit.parseActors(output).isEmpty())
+    }
+
+    @Test
+    fun leadingTaskBeforeFirstActorAttachesToIt() {
+        val output =
+            """
+            <subagents>
+              task: leading task
+              worker  w@1  executing
+            </subagents>
+            """.trimIndent()
+        val actors = ZWorkflowKit.parseActors(output)
+        assertEquals(1, actors.size)
+        assertEquals("leading task", actors[0].task)
+    }
+
+    @Test
+    fun consecutiveLeadingTasksKeepLastOne() {
+        // 连续多行前置 task 只有最后一行生效（OCR #936 第 (3) 条），且不崩。
+        val output =
+            """
+            <subagents>
+              task: first
+              task: second
+              worker  w@1  executing
+            </subagents>
+            """.trimIndent()
+        val actors = ZWorkflowKit.parseActors(output)
+        assertEquals(1, actors.size)
+        assertEquals("second", actors[0].task)
     }
 
     // ------------------------------------------------------------ #449 / #450
