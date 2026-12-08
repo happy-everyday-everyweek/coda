@@ -29,15 +29,79 @@ class SettingsStore private constructor(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /**
+     * 固定键设置的内存快照（OCR #898）。
+     *
+     * 主题、字号、宠物、代码显示等固定键会在启动、页面重建与抽屉重绘等热路径上被反复读取，
+     * 每次 getX 都要过 SharedPreferences 的全局锁并复检加载状态。这里在构造时用
+     * `prefs.all` 一次性把固定键读进内存，之后 getter 只读快照（无锁、不碰磁盘），
+     * setter 先更新快照、再异步落盘，同一进程内读写保持一致。
+     *
+     * 只覆盖固定键：`slashRecent` 与 `session_seen_*` 是读-改-写 / 按数量修剪的动态键，
+     * 语义依赖 SharedPreferences 本身，仍直接读写，避免重写它们的并发与淘汰逻辑。
+     */
+    private val snapshot: SettingsMemoryCache =
+        SettingsMemoryCache(
+            prefs.all.filterKeys { it != KEY_SLASH_RECENT && !it.startsWith(KEY_SESSION_SEEN) },
+        )
+
+    /** 写快照与落盘的互斥锁：保证同一键在快照与持久层里的先后顺序一致。 */
+    private val snapshotWriteLock = Any()
+
+    private fun readInt(
+        key: String,
+        def: Int,
+    ): Int = snapshot.getInt(key, def)
+
+    private fun readBoolean(
+        key: String,
+        def: Boolean,
+    ): Boolean = snapshot.getBoolean(key, def)
+
+    private fun readString(
+        key: String,
+        def: String,
+    ): String = snapshot.getString(key, def)
+
+    private fun writeInt(
+        key: String,
+        value: Int,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putInt(key, value).apply()
+        }
+    }
+
+    private fun writeBoolean(
+        key: String,
+        value: Boolean,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putBoolean(key, value).apply()
+        }
+    }
+
+    private fun writeString(
+        key: String,
+        value: String,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putString(key, value).apply()
+        }
+    }
+
     /** 主题模式：随系统 / 浅色 / 深色。读写都收口到合法范围（OCR R1）。 */
     var themeMode: Int
-        get() = prefs.getInt(KEY_THEME_MODE, MODE_SYSTEM).coerceIn(MODE_SYSTEM, MODE_DARK)
-        set(value) = prefs.edit().putInt(KEY_THEME_MODE, value.coerceIn(MODE_SYSTEM, MODE_DARK)).apply()
+        get() = readInt(KEY_THEME_MODE, MODE_SYSTEM).coerceIn(MODE_SYSTEM, MODE_DARK)
+        set(value) = writeInt(KEY_THEME_MODE, value.coerceIn(MODE_SYSTEM, MODE_DARK))
 
     /** 自动取色：开启且系统支持时跟随壁纸取色，否则使用自定义主色。 */
     var autoColor: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_COLOR, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_COLOR, value).apply()
+        get() = readBoolean(KEY_AUTO_COLOR, true)
+        set(value) = writeBoolean(KEY_AUTO_COLOR, value)
 
     /**
      * 自定义主色（对应 ACCENT_THEMES 的下标）。读写都在合法范围内收口。
@@ -46,53 +110,53 @@ class SettingsStore private constructor(
      * 名称取 NAMES、主题取 THEMES、图标套件按同一下标 +1，任一处漏加都会静默错位。
      */
     var accentIndex: Int
-        get() = prefs.getInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices)).apply()
+        get() = readInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
+        set(value) = writeInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices))
 
     /** 界面字号档位（对应 FONT_SCALES 的下标）。 */
     var fontScaleIndex: Int
-        get() = prefs.getInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
-        set(value) = prefs.edit().putInt(KEY_FONT_SCALE, value.coerceIn(FONT_SCALES.indices)).apply()
+        get() = readInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
+        set(value) = writeInt(KEY_FONT_SCALE, value.coerceIn(FONT_SCALES.indices))
 
     /** 代码显示：显示行号。 */
     var showLineNumbers: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_LINE_NUMBERS, true)
-        set(value) = prefs.edit().putBoolean(KEY_SHOW_LINE_NUMBERS, value).apply()
+        get() = readBoolean(KEY_SHOW_LINE_NUMBERS, true)
+        set(value) = writeBoolean(KEY_SHOW_LINE_NUMBERS, value)
 
     /** 代码显示：长行自动换行。 */
     var wrapLongLines: Boolean
-        get() = prefs.getBoolean(KEY_WRAP_LONG_LINES, false)
-        set(value) = prefs.edit().putBoolean(KEY_WRAP_LONG_LINES, value).apply()
+        get() = readBoolean(KEY_WRAP_LONG_LINES, false)
+        set(value) = writeBoolean(KEY_WRAP_LONG_LINES, value)
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
-        get() = prefs.getInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices)).apply()
+        get() = readInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
+        set(value) = writeInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices))
 
     /** 浅色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeLightIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices)).apply()
+        get() = readInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = writeInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices))
 
     /** 深色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeDarkIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_DARK, value.coerceIn(CODE_THEMES.indices)).apply()
+        get() = readInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = writeInt(KEY_CODE_THEME_DARK, value.coerceIn(CODE_THEMES.indices))
 
     /** 发送消息后自动滚动到底部。 */
     var chatAutoScroll: Boolean
-        get() = prefs.getBoolean(KEY_CHAT_AUTO_SCROLL, true)
-        set(value) = prefs.edit().putBoolean(KEY_CHAT_AUTO_SCROLL, value).apply()
+        get() = readBoolean(KEY_CHAT_AUTO_SCROLL, true)
+        set(value) = writeBoolean(KEY_CHAT_AUTO_SCROLL, value)
 
     /** 输入框即时渲染 Markdown（粗体、标题、代码等边写边生效）。 */
     var inputMarkdownPreview: Boolean
-        get() = prefs.getBoolean(KEY_INPUT_MD_PREVIEW, true)
-        set(value) = prefs.edit().putBoolean(KEY_INPUT_MD_PREVIEW, value).apply()
+        get() = readBoolean(KEY_INPUT_MD_PREVIEW, true)
+        set(value) = writeBoolean(KEY_INPUT_MD_PREVIEW, value)
 
     /** 默认发送模式（0=Yolo，1=Build，2=Chat）。 */
     var defaultSendMode: Int
-        get() = prefs.getInt(KEY_DEFAULT_SEND_MODE, 1).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_DEFAULT_SEND_MODE, value.coerceIn(0, 2)).apply()
+        get() = readInt(KEY_DEFAULT_SEND_MODE, 1).coerceIn(0, 2)
+        set(value) = writeInt(KEY_DEFAULT_SEND_MODE, value.coerceIn(0, 2))
 
     /**
      * 斜杠命令最近使用（最多 5 个，去重）。
@@ -144,8 +208,8 @@ class SettingsStore private constructor(
 
     /** 工作区根目录；为空表示尚未选定，由默认位置接管。 */
     var workspaceRoot: String
-        get() = prefs.getString(KEY_WORKSPACE_ROOT, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_WORKSPACE_ROOT, value).apply()
+        get() = readString(KEY_WORKSPACE_ROOT, "")
+        set(value) = writeString(KEY_WORKSPACE_ROOT, value)
 
     /** 主题模式对应的 AppCompat 夜间模式。 */
     val nightMode: Int
@@ -161,8 +225,8 @@ class SettingsStore private constructor(
      * 读写在 [normalizeHex] 里归一：去空白、大写、去 #、8 位色值取后 6 位（OCR #896）。
      */
     var customAccentHex: String
-        get() = normalizeHex(prefs.getString(KEY_ACCENT_HEX, "") ?: "")
-        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, normalizeHex(value)).apply()
+        get() = normalizeHex(readString(KEY_ACCENT_HEX, ""))
+        set(value) = writeString(KEY_ACCENT_HEX, normalizeHex(value))
 
     // ---------------------------------------------------------------- 宠物
 
@@ -171,22 +235,22 @@ class SettingsStore private constructor(
         // 默认形象是 Clawd（原项目的默认）。旧版本存过 "coda"，那是我自造的形象、
         // 现在已不存在；读到它时回退到 Clawd，否则会取不到皮肤而整只不显示。
         get() =
-            (prefs.getString(KEY_PET_SKIN, "clawd") ?: "clawd").let {
+            readString(KEY_PET_SKIN, "clawd").let {
                 if (it == "coda" || it.isEmpty()) "clawd" else it
             }
-        set(value) = prefs.edit().putString(KEY_PET_SKIN, value).apply()
+        set(value) = writeString(KEY_PET_SKIN, value)
 
     /** 宠物总开关。关掉后输入框上方不再出现，设置页里的装饰也一并隐藏。 */
     var petEnabled: Boolean
         // 实验性功能统一默认关闭（2026-10-21）：宠物移入实验性分组后，新用户
         // 不再默认看到它；已打开过的用户不受影响（SharedPreferences 里已存 true）。
-        get() = prefs.getBoolean(KEY_PET_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_ENABLED, value).apply()
+        get() = readBoolean(KEY_PET_ENABLED, false)
+        set(value) = writeBoolean(KEY_PET_ENABLED, value)
 
     /** 减少动态效果；跟随系统无障碍设置时可以单独覆盖。 */
     var petReduceMotion: Boolean
-        get() = prefs.getBoolean(KEY_PET_REDUCE_MOTION, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_REDUCE_MOTION, value).apply()
+        get() = readBoolean(KEY_PET_REDUCE_MOTION, false)
+        set(value) = writeBoolean(KEY_PET_REDUCE_MOTION, value)
 
     /**
      * 实际生效的"减少动态效果"。
@@ -211,18 +275,18 @@ class SettingsStore private constructor(
 
     /** 输入框上方。这里是主战场，默认开。 */
     var petInComposer: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_COMPOSER, true)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_COMPOSER, value).apply()
+        get() = readBoolean(KEY_PET_IN_COMPOSER, true)
+        set(value) = writeBoolean(KEY_PET_IN_COMPOSER, value)
 
     /** 宠物设置页顶部那只趴着的。默认开，关掉后连设置页里的装饰也不出现。 */
     var petInSettings: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_SETTINGS, true)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_SETTINGS, value).apply()
+        get() = readBoolean(KEY_PET_IN_SETTINGS, true)
+        set(value) = writeBoolean(KEY_PET_IN_SETTINGS, value)
 
     /** 其它设置页（外观、使用统计等）。默认关，避免到处都有它。 */
     var petInOtherSettings: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_OTHER_SETTINGS, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_OTHER_SETTINGS, value).apply()
+        get() = readBoolean(KEY_PET_IN_OTHER_SETTINGS, false)
+        set(value) = writeBoolean(KEY_PET_IN_OTHER_SETTINGS, value)
 
 /** 按场景判断输入框上方要不要显示（总开关 + 场景开关同时成立才显示）。 */
     fun petComposerVisible(): Boolean = petEnabled && petInComposer
@@ -240,8 +304,8 @@ class SettingsStore private constructor(
      * 并在局域网内提供访问。
      */
     var webUiEnabled: Boolean
-        get() = prefs.getBoolean(KEY_WEB_UI_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_WEB_UI_ENABLED, value).apply()
+        get() = readBoolean(KEY_WEB_UI_ENABLED, false)
+        set(value) = writeBoolean(KEY_WEB_UI_ENABLED, value)
 
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
