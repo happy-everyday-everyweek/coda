@@ -8,6 +8,7 @@
  */
 import { execFile as execFileCb } from "node:child_process";
 import { existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -75,6 +76,24 @@ export function resolveInsideWorkspace(workspace, relativePath) {
 }
 
 /* --------------------------------------------------------------------- git */
+
+/**
+ * 把路径归一成「真实路径」。目标可能还不存在（worktree 待创建），
+ * 因此逐级向上找到第一个存在的祖先再拼回去，而不是直接 realpath 失败。
+ */
+async function canonicalPath(input) {
+  const normalized = normalizeWorkspacePath(input ?? "");
+  if (!normalized) return "";
+  try {
+    return await realpath(normalized);
+  } catch {
+    const parent = path.dirname(normalized);
+    if (parent === normalized) return normalized;
+    const parentReal = await canonicalPath(parent);
+    if (!parentReal) return normalized;
+    return path.join(parentReal, path.basename(normalized));
+  }
+}
 
 async function runGit(exec, args, cwd, timeoutMs) {
   try {
@@ -203,8 +222,10 @@ export function createWorkspaceService({ exec = execFileAsync, timeoutMs = 3_000
       if (!repo.isRepo || !repo.root) {
         return { ok: false, code: "not-a-git-repository", message: "baseRepo is not a git repository root" };
       }
-      const root = normalizeWorkspacePath(rootDir ?? repo.root);
-      const target = normalizeWorkspacePath(targetPath ?? "");
+      // macOS 的临时目录是 /var/... 指向 /private/var/... 的符号链接，git 回报的是真实路径。
+      // 不归一的话，包含判断和后续 worktree list 比对会拿两种写法互相比较，误判成越界或不存在。
+      const root = await canonicalPath(rootDir ?? repo.root);
+      const target = await canonicalPath(targetPath ?? "");
       if (!target) return { ok: false, code: "invalid-target", message: "targetPath is required" };
       // 不允许 target 就是 root 本身，否则等于把主工作区当成 worktree 覆盖掉。
       if (target === root || !isPathInside(root, target)) {
@@ -236,13 +257,23 @@ export function createWorkspaceService({ exec = execFileAsync, timeoutMs = 3_000
       if (!repo.isRepo || !repo.root) {
         return { ok: false, code: "not-a-git-repository", message: "baseRepo is not a git repository root" };
       }
-      const target = normalizeWorkspacePath(targetPath ?? "");
+      const target = await canonicalPath(targetPath ?? "");
       const listed = (await runGit(exec, ["worktree", "list", "--porcelain"], repo.root, timeoutMs));
       if (!listed.ok) return { ok: false, code: "git-failed", message: listed.message };
-      const known = parseWorktreeList(listed.stdout).some((w) => w.path === target);
+      const listedEntries = parseWorktreeList(listed.stdout);
+      let known = listedEntries.some((w) => w.path === target);
+      if (!known) {
+        // git 回报的是真实路径，调用方给的可能是符号链接写法；逐条归一后再比一次。
+        for (const entry of listedEntries) {
+          if ((await canonicalPath(entry.path)) === target) {
+            known = true;
+            break;
+          }
+        }
+      }
       if (!known) return { ok: false, code: "unknown-worktree", message: "targetPath is not a registered worktree" };
       if (rootDir) {
-        const root = normalizeWorkspacePath(rootDir);
+        const root = await canonicalPath(rootDir);
         if (target === root || !isPathInside(root, target)) {
           return { ok: false, code: "outside-root", message: "targetPath must be inside rootDir" };
         }

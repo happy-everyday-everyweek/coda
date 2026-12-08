@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { realpath } from "node:fs/promises";
 
 import {
   createWorkspaceService,
@@ -121,7 +122,8 @@ test("createWorktree 在 rootDir 内建出隔离 worktree，且分支独立", as
 
   const created = await service.createWorktree({ baseRepo: repoPath, targetPath: target, branch: "feat-one", rootDir: repoPath });
   assert.equal(created.ok, true, JSON.stringify(created));
-  assert.equal(created.path, target);
+  // 返回的是真实路径：macOS 上 /var 是 /private/var 的符号链接，两种写法必须归一后再比。
+  assert.equal(created.path, await realpath(target));
   assert.equal(created.repo.isRepo, true, "新 worktree 自身应可被识别为 Git 仓库");
 
   const listed = await inspectGit({ cwd: repoPath });
