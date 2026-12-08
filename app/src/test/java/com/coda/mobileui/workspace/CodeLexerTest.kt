@@ -221,8 +221,12 @@ class CodeLexerTest {
         assertEquals(listOf("val", "a", "1", "val", "b", "2"), tokens.map { text(it, src) })
         assertEquals(
             listOf(
-                TokenKind.KEYWORD, TokenKind.IDENT, TokenKind.NUMBER,
-                TokenKind.KEYWORD, TokenKind.IDENT, TokenKind.NUMBER,
+                TokenKind.KEYWORD,
+                TokenKind.IDENT,
+                TokenKind.NUMBER,
+                TokenKind.KEYWORD,
+                TokenKind.IDENT,
+                TokenKind.NUMBER,
             ),
             tokens.map { it.kind },
         )
