@@ -259,7 +259,12 @@ class SettingsStore private constructor(
     fun fontScaleName(): String = FONT_SCALE_NAMES[fontScaleIndex.coerceIn(FONT_SCALE_NAMES.indices)]
 
     /** 会话最近一次被看到的时间（抽屉里的「已完成」标记据此判断未读）。 */
-    fun sessionSeenAt(sessionId: String): Long = prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
+    fun sessionSeenAt(sessionId: String): Long =
+        synchronized(slashLock) {
+            // 读也进锁（OCR #897）：markSessionSeen 在 slashLock 内写入，这里的读走同一把
+            // 锁才能与之建立 happens-before，避免读到标记前的旧值（尤其写盘/并发线程）。
+            prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
+        }
 
     /** 记录会话已被看到（时间取当前时刻，不修剪）。 */
     fun markSessionSeen(sessionId: String) {
