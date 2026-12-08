@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import { mkdtempSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 
 import {
@@ -106,6 +107,8 @@ test("工作区身份 = 节点 + 环境 + 规范化路径", async () => {
 
 /* ------------------------------------------------ worktree（SPEC 9.3）----- */
 
+const mkdtempIn = (dir) => mkdtempSync(path.join(dir, "coda-wt-"));
+
 async function makeRepo(t) {
   const { execFileSync } = await import("node:child_process");
   const dir = makeTempDir("coda-wt-");
@@ -127,7 +130,9 @@ test("createWorktree 在 rootDir 内建出隔离 worktree，且分支独立", as
   assert.equal(created.repo.isRepo, true, "新 worktree 自身应可被识别为 Git 仓库");
 
   const listed = await inspectGit({ cwd: repoPath });
-  assert.ok(listed.worktree === true || listed.root === repoPath);
+  // repoPath 可能是符号链接写法（macOS 的 /var 指向 /private/var），而 git 回报真实路径。
+  // 直接比字符串会在 macOS 上失败、在 Linux 上恰好通过——所以两边都归一后再比。
+  assert.equal(listed.root, await realpath(repoPath));
 
   // 同路径再建一次必须拒绝，而不是覆盖。
   const again = await service.createWorktree({ baseRepo: repoPath, targetPath: target, branch: "feat-two", rootDir: repoPath });
@@ -176,4 +181,33 @@ test("removeWorktree 只移除登记在册的 worktree", async (t) => {
   const again = await service.removeWorktree({ baseRepo: repoPath, targetPath: target, rootDir: repoPath });
   assert.equal(again.ok, false);
   assert.equal(again.code, "unknown-worktree");
+});
+
+// macOS 的 os.tmpdir() 是 /var/... 而真实路径是 /private/var/...：git 回报真实路径，
+// 测试拿到的是符号链接写法。这条用例在 Linux 上也能跑（手工造符号链接），
+// 让「两种写法必须归一」这件事在 CI 的每个平台都被真正验证，而不是靠 Linux 恰好相等蒙过去。
+test("worktree 在符号链接工作区内也能创建与移除（macOS /var 形态）", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdirSync, symlinkSync } = await import("node:fs");
+  const sandbox = makeTempDir("coda-symlink-");
+  t.after(() => cleanupDir(sandbox));
+
+  const realParent = path.join(sandbox, "private");
+  mkdirSync(realParent);
+  const linkParent = path.join(sandbox, "var");
+  symlinkSync(realParent, linkParent, "dir");
+
+  const repoLink = mkdtempIn(linkParent);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoLink });
+  execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: repoLink });
+
+  const service = createWorkspaceService();
+  const target = path.join(repoLink, "wt-sym");
+  const created = await service.createWorktree({ baseRepo: repoLink, targetPath: target, branch: "feat-sym", rootDir: repoLink });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  assert.equal(created.path, await realpath(target), "返回真实路径，而不是符号链接写法");
+
+  // 用符号链接写法传参也必须能认出已登记的那个 worktree。
+  const removed = await service.removeWorktree({ baseRepo: repoLink, targetPath: target, rootDir: repoLink });
+  assert.equal(removed.ok, true, JSON.stringify(removed));
 });
