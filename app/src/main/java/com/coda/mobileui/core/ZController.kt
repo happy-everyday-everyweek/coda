@@ -1181,9 +1181,11 @@ class ZController private constructor(
         // 先用 stat 判断有没有缓存，真正的读盘放后台：冷启动时主线程正在赶首帧，
         // 同步读几百条消息会直接把启动拖慢。
         if (!SessionCache.hasSessions(app)) return false
-        Thread {
+        // 走 [SessionCache.readIo] 这条共享单线程（#856）：不各自起裸线程，
+        // 连续触发时读取串行化，工作线程数恒为一。
+        SessionCache.readIo.execute {
             val cached = SessionCache.loadSessions(app)
-            if (cached.isEmpty()) return@Thread
+            if (cached.isEmpty()) return@execute
             post {
                 // 读盘期间内核可能已经起来并填好了实时列表（#775）。
                 // 入口那次 isNotEmpty 是同步检查，管不到这个窗口：
@@ -1194,7 +1196,7 @@ class ZController private constructor(
                 sessions = CopyOnWriteArrayList(cached)
                 for (l in listeners) l.onStateChanged()
             }
-        }.start()
+        }
         return true
     }
 
@@ -1218,7 +1220,9 @@ class ZController private constructor(
         token: Long,
     ): Boolean {
         if (!SessionCache.hasMessages(app, sessionId)) return false
-        Thread {
+        // 与 [restoreFromCache] 共用 [SessionCache.readIo]（#856）：不各自起裸线程，
+        // 快速连点会话时读取串行化，工作线程数恒为一，也不再互相竞争翻转 cacheOnly。
+        SessionCache.readIo.execute {
             val read = SessionCache.readMessages(app, sessionId)
             // 空列表是合法持久态（消息被清空/删除），必须照样应用（#772）：
             // 否则函数已回报 true、openSession 也已 cb(true)，而界面还停在上一会话。
@@ -1236,7 +1240,7 @@ class ZController private constructor(
                 messages = cached.toMutableList()
                 for (l in listeners) l.onStateChanged()
             }
-        }.start()
+        }
         return true
     }
 

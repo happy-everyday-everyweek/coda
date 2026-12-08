@@ -36,6 +36,19 @@ object SessionCache {
             Thread(r, "coda-session-cache").apply { isDaemon = true }
         }
 
+    /**
+     * 缓存读取的共享单线程执行器（#856）。
+     *
+     * 之前两条读取路径各自 `Thread { ... }.start()`：快速连点会话、或刷新连续失败时，
+     * 每次读取都新建一条裸线程，线程数没有上界，也绕开了写路径统一的执行器纪律。
+     * 收口到这一条单线程后，读取自然串行化，连续触发也只存在一个工作线程。
+     * 与 [io] 分开是为了让读不受在途刷盘任务阻塞（反之亦然）。
+     */
+    internal val readIo =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "coda-session-cache-read").apply { isDaemon = true }
+        }
+
     /** 文件名里允许的字符；其余一律替换成下划线。 */
     private val ILLEGAL_FILE_CHARS = Regex("[^A-Za-z0-9_-]")
 
