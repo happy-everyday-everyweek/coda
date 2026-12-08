@@ -124,22 +124,22 @@ jobs:
         if: steps.ocr.outputs.comments_total != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
           # 从本次运行上传的 artifact 里取回原始 JSON 结果。
           # composite action 的 report_dir 是内部路径，外部步骤拿不到，
           # 所以走 artifact 下载这条稳定路径。
           set -euo pipefail
-          ARTIFACT_NAME="ocr-review"
+          ARTIFACT_PREFIX="ocr-review-result-"
           mkdir -p /tmp/ocr
-          gh api \
+          ARCHIVE_URL=$(gh api \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
-            --jq ".artifacts[] | select(.name == \"$ARTIFACT_NAME\") | .archive_download_url" \
-            | head -1 | xargs -r -I{} gh api {} > /tmp/ocr/result.zip
-          if [ ! -s /tmp/ocr/result.zip ]; then
+            --jq ".artifacts[] | select(.name | startswith(\"$ARTIFACT_PREFIX\")) | .archive_download_url" \
+            | head -1)
+          if [ -z "$ARCHIVE_URL" ]; then
             echo "未找到 OCR 结果 artifact，跳过门禁。"
             exit 0
           fi
+          gh api "$ARCHIVE_URL" > /tmp/ocr/result.zip
           unzip -o -q /tmp/ocr/result.zip -d /tmp/ocr/unzipped
           RESULT=$(find /tmp/ocr/unzipped -name 'ocr-result.json' | head -1)
           if [ -z "$RESULT" ]; then
