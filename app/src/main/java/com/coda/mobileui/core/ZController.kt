@@ -1176,6 +1176,17 @@ class ZController private constructor(
     @Volatile
     private var liveSessionsLoaded = false
 
+    /**
+     * [sessions] 是否是内核刚给出的实时列表（[refreshSessions] 成功回填后为真）。
+     *
+     * 只读缓存填充的列表、或启动早期还没回填的列表都不算（OCR #900）：拿它去修剪
+     * 已读标记会把「现在存在、但快照里还没有」的会话标记删掉，未读徽标又全部复活。
+     * 与 [cacheOnly] 不等价：[enterReadOnly] 会置 [cacheOnly]，但列表仍可能是上一次
+     * 的实时快照。
+     */
+    val sessionsFresh: Boolean
+        get() = liveSessionsLoaded
+
     fun restoreFromCache(): Boolean {
         if (liveSessionsLoaded || sessions.isNotEmpty()) return false
         // 先用 stat 判断有没有缓存，真正的读盘放后台：冷启动时主线程正在赶首帧，
