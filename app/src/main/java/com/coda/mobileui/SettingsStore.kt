@@ -100,6 +100,7 @@ class SettingsStore private constructor(
      * 存储用 JSON 数组：逗号分隔会把含逗号的命令拆成两条，round-trip 不可逆。
      * 旧格式（非 JSON 数组）按逗号读一次，读到时就地迁移成 JSON，避免每次读取
      * 都重复走有损的旧格式；解析失败时退回逗号分隔，不会整条记录丢掉。
+     * 损坏的 JSON 会写一条 WARN 日志（OCR #979），降级不再无声无息。
      */
     var slashRecent: List<String>
         get() {
@@ -109,7 +110,11 @@ class SettingsStore private constructor(
             synchronized(slashLock) {
                 val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
                 if (raw.isEmpty()) return emptyList()
-                val items = SlashRecentCodec.decode(raw)
+                val items =
+                    SlashRecentCodec.decode(raw) { corrupt ->
+                        // 只记长度不记内容：日志目录对外可读，命令名可能来自用户输入。
+                        AppLog.w(TAG, "slash_recent 是损坏的 JSON，已按旧逗号格式抢救（原值 ${corrupt.length} 字符）")
+                    }
                 // 在锁内复核原值：并发 addSlashRecent 已经写成新 JSON 时不能再用
                 // 旧快照覆盖它。addSlashRecent 持锁调用本 getter，锁可重入。
                 if (prefs.getString(KEY_SLASH_RECENT, "") == raw) {
@@ -368,6 +373,9 @@ class SettingsStore private constructor(
 
     companion object {
         private const val PREFS_NAME = "zcode_ui_settings"
+
+        /** 日志标签：设置解码降级等异常统一归到这里。 */
+        private const val TAG = "SettingsStore"
 
         /** 已读标记的数量上限：超出时按时间淘汰最旧的。 */
         private const val MAX_SEEN_MARKS = 500
