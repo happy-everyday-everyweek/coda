@@ -1998,9 +1998,8 @@ class MainActivity : BaseActivity() {
     /**
      * 把宠物相关设置应用到已经建好的控件上。
      *
-     * 从设置页返回时会被调用一次，所以改完不用重进主界面。三项设置的含义：
-     * 关掉总开关就整条不工作；只显示气泡时把宠物本体藏起来；
-     * 减少动态效果时禁用逐格动画，只保留表情切换。
+     * 从设置页返回时会被调用一次，所以改完不用重进主界面。两项设置的含义：
+     * 关掉总开关就整条不工作；减少动态效果时禁用逐格动画，只保留表情切换。
      */
     private fun applyPetSettings() {
         val bar = petBar ?: return
@@ -2018,7 +2017,6 @@ class MainActivity : BaseActivity() {
         // 外层容器仍是 gone，整条永远看不见。
         host?.visibility = android.view.View.VISIBLE
         bar.visibility = android.view.View.VISIBLE
-        bar.petView().visibility = if (store.petBubbleOnly) android.view.View.GONE else android.view.View.VISIBLE
         bar.petView().reduceMotion = store.petReduceMotionEffective(this)
         bar.applySkin(this, store.petSkinId)
     }
@@ -2236,7 +2234,11 @@ class MainActivity : BaseActivity() {
         val cur = zc.currentSessionId
         if (cur != null && cur != seenMarkedSession) {
             seenMarkedSession = cur
-            SettingsStore.get(this).markSessionSeen(cur, liveSessionIds = zc.sessions.map { it.id })
+            SettingsStore.get(this).markSessionSeen(
+                cur,
+                liveSessionIds = zc.sessions.map { it.id },
+                liveSessionIdsFresh = zc.sessionsFresh,
+            )
         }
         if (zc.running) {
             if (runningSince == null) runningSince = System.currentTimeMillis()
@@ -3918,7 +3920,11 @@ class MainActivity : BaseActivity() {
             }
         }
         row.setOnClickListener {
-            SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
+            SettingsStore.get(this).markSessionSeen(
+                session.id,
+                liveSessionIds = zc.sessions.map { it.id },
+                liveSessionIdsFresh = zc.sessionsFresh,
+            )
             pendingNewSession = false
             runSessionOpen {
                 liveText.clear()
@@ -5650,7 +5656,11 @@ class MainActivity : BaseActivity() {
 
     /** 搜索结果点选：收起搜索页并切到那条会话。 */
     private fun openSessionFromSearch(session: com.coda.mobileui.core.ZSessionInfo) {
-        SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
+        SettingsStore.get(this).markSessionSeen(
+            session.id,
+            liveSessionIds = zc.sessions.map { it.id },
+            liveSessionIdsFresh = zc.sessionsFresh,
+        )
         pendingNewSession = false
         hideSearchPage()
         liveText.clear()

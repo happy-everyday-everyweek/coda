@@ -11,7 +11,7 @@ import com.coda.mobileui.core.PetSkins
  * 设置页顶部的"宠物站台"。
  *
  * 它趴在第一张卡片上边缘：先把头发那块画成卡片顶部的圆角，再让宠物压在边缘上。
- * 关掉宠物、或者勾了"只显示气泡"时，这块整体让位，不占高度也不留空白。
+ * 关掉宠物时，这块整体让位，不占高度也不留空白。
  */
 class PetStageView(
     context: Context,
@@ -53,8 +53,8 @@ class PetStageView(
         pageKey: String = "pet",
     ) {
         val store = SettingsStore.get(ctx)
-        // 先按页面判断该不该出现：总开关、该页场景开关、以及"只显示气泡"三者都得成立
-        if (!store.petSettingsVisible(pageKey) || store.petBubbleOnly) {
+        // 先按页面判断该不该出现：总开关与该页场景开关都得成立
+        if (!store.petSettingsVisible(pageKey)) {
             // GONE 本身已让本视图不占高度，再改 layoutParams 会在下次可见时留下高度 0 的残留
             visibility = View.GONE
             return

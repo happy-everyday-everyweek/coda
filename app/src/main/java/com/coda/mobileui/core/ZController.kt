@@ -920,6 +920,9 @@ class ZController private constructor(
 
     private fun doRefreshMessages() {
         val sid = currentSessionId ?: return
+        // 带着「这次是替哪一轮打开拉消息」的代际去问：只比会话号的话，
+        // A→B→A 之后旧 A 的迟到回调与重新打开的 A 分不开，旧消息照样落地（#857）。
+        val token = switchGuard.currentToken()
         synchronized(stateLock) {
             if (refreshing) {
                 refreshAgain = true
@@ -935,13 +938,13 @@ class ZController private constructor(
                 // 否则切回去还得重新拉一次。
                 if (!cacheOnly) SessionCache.saveMessages(app, sid, list)
                 post {
-                    // 界面只接受当前目标会话的数据：旧会话的 400ms 刷新晚到就丢弃。
-                    if (!switchGuard.accepts(sid)) return@post
+                    // 界面只接受仍属最新意图的数据：旧一轮打开（或旧会话）的回调晚到就丢弃。
+                    if (!switchGuard.accepts(token, sid)) return@post
                     messages = list.toMutableList()
                     for (l in listeners) l.onStateChanged()
                 }
                 // 工具结果变化往往意味着子代理起停，顺手对齐一次花名册。
-                if (switchGuard.accepts(sid)) refreshSubagents()
+                if (switchGuard.accepts(token, sid)) refreshSubagents(token)
             }
             if (refreshAgain) {
                 refreshAgain = false
@@ -971,6 +974,11 @@ class ZController private constructor(
     }
 
     fun refreshSubagents() {
+        refreshSubagents(switchGuard.currentToken())
+    }
+
+    /** 带代际版本：调用方已经在某一轮打开里，回调落地前要确认仍是那一轮（#857）。 */
+    private fun refreshSubagents(token: Long) {
         val sid = currentSessionId ?: return
         val params =
             JSONObject()
@@ -980,8 +988,8 @@ class ZController private constructor(
             if (ok) {
                 val list = ZWorkflowKit.parseSubagents(body)
                 post {
-                    // 花名册同样按会话归属：旧会话的回调不能覆盖当前会话的子代理列表。
-                    if (!switchGuard.accepts(sid)) return@post
+                    // 花名册同样按「会话 + 代际」归属：旧会话、或旧一轮打开的回调不能覆盖当前清单。
+                    if (!switchGuard.accepts(token, sid)) return@post
                     subagents = list
                     for (l in listeners) l.onStateChanged()
                 }
@@ -1181,6 +1189,17 @@ class ZController private constructor(
      */
     @Volatile
     private var liveSessionsLoaded = false
+
+    /**
+     * [sessions] 是否是内核刚给出的实时列表（[refreshSessions] 成功回填后为真）。
+     *
+     * 只读缓存填充的列表、或启动早期还没回填的列表都不算（OCR #900）：拿它去修剪
+     * 已读标记会把「现在存在、但快照里还没有」的会话标记删掉，未读徽标又全部复活。
+     * 与 [cacheOnly] 不等价：[enterReadOnly] 会置 [cacheOnly]，但列表仍可能是上一次
+     * 的实时快照。
+     */
+    val sessionsFresh: Boolean
+        get() = liveSessionsLoaded
 
     fun restoreFromCache(): Boolean {
         if (liveSessionsLoaded || sessions.isNotEmpty()) return false

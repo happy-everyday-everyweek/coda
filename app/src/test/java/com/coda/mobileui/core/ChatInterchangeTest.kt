@@ -202,7 +202,8 @@ class ChatInterchangeTest {
             )
         val out = Interchange.toMessages(doc)
         val ts = out.mapNotNull { it.timestamp }
-        assertTrue(DeepSeekImport.monotonic(ts))
+        // 直接断言序列本身，不再借 DeepSeekImport.monotonic 这个已删除的辅助函数。
+        assertTrue("时间戳必须单调不减", ts.zipWithNext().all { (a, b) -> a <= b })
         // 倒退的那条被抬到前一条的时间，而不是原样写入。
         assertEquals(listOf(300L, 300L), ts)
     }
@@ -237,6 +238,23 @@ class ChatInterchangeTest {
             )
         assertNotNull(hit)
         assertEquals("codex", hit!!.id)
+    }
+
+    @Test
+    fun `三级探测：显式格式未注册时拒绝而不降级到内容猜测`() {
+        // 内容与试读都指向 chatgpt，但用户明确指定的 id 拼错了：不能静默改成 chatgpt。
+        val hit =
+            ChatImportRegistry.probe(
+                explicitFormat = "chatgtp",
+                entryNames = listOf("conversations.json"),
+                head = """{"mapping":{},"current_node":"x"}""",
+            )
+        assertNull(hit)
+        // 归一化仍然生效：前后空白与大小写按注册 id 匹配。
+        assertEquals(
+            "codex",
+            ChatImportRegistry.probe(explicitFormat = " CoDeX ", entryNames = emptyList(), head = "")?.id,
+        )
     }
 
     @Test
