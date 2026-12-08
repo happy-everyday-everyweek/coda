@@ -570,6 +570,11 @@ export class Journal {
                 state: payload.state,
                 prompt: payload.prompt,
                 answeredAt: payload.answeredAt,
+                // 子 Agent 来源必须随请求一起落库（SPEC 9.7）：只在事件里带一次的话，
+                // 客户端重连读快照时就丢了「谁在请求」，退化成看起来像主 Agent 的审批。
+                subagentName: payload.subagentName,
+                subagentId: payload.subagentId,
+                origin: payload.origin,
               }),
             );
           }

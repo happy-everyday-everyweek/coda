@@ -102,3 +102,76 @@ test("工作区身份 = 节点 + 环境 + 规范化路径", async () => {
     cleanupDir(dir);
   }
 });
+
+/* ------------------------------------------------ worktree（SPEC 9.3）----- */
+
+async function makeRepo(t) {
+  const { execFileSync } = await import("node:child_process");
+  const dir = makeTempDir("coda-wt-");
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: dir });
+  t.after(() => cleanupDir(dir));
+  return dir;
+}
+
+test("createWorktree 在 rootDir 内建出隔离 worktree，且分支独立", async (t) => {
+  const repoPath = await makeRepo(t);
+  const service = createWorkspaceService();
+  const target = path.join(repoPath, "wt-one");
+
+  const created = await service.createWorktree({ baseRepo: repoPath, targetPath: target, branch: "feat-one", rootDir: repoPath });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  assert.equal(created.path, target);
+  assert.equal(created.repo.isRepo, true, "新 worktree 自身应可被识别为 Git 仓库");
+
+  const listed = await inspectGit({ cwd: repoPath });
+  assert.ok(listed.worktree === true || listed.root === repoPath);
+
+  // 同路径再建一次必须拒绝，而不是覆盖。
+  const again = await service.createWorktree({ baseRepo: repoPath, targetPath: target, branch: "feat-two", rootDir: repoPath });
+  assert.equal(again.ok, false);
+  assert.equal(again.code, "already-exists");
+});
+
+// 这是安全边界：worktree 不能在受控根之外落文件，否则等于给了任意写入点。
+test("createWorktree 拒绝逃出 rootDir 的目标路径", async (t) => {
+  const repoPath = await makeRepo(t);
+  const service = createWorkspaceService();
+  const outside = path.join(path.dirname(repoPath), "escape-wt");
+
+  const escaped = await service.createWorktree({ baseRepo: repoPath, targetPath: outside, branch: "feat-escape", rootDir: repoPath });
+  assert.equal(escaped.ok, false);
+  assert.equal(escaped.code, "outside-root", JSON.stringify(escaped));
+});
+
+test("createWorktree 拒绝把 rootDir 自己当成 worktree 目标", async (t) => {
+  const repoPath = await makeRepo(t);
+  const service = createWorkspaceService();
+  const same = await service.createWorktree({ baseRepo: repoPath, targetPath: repoPath, branch: "feat-self", rootDir: repoPath });
+  assert.equal(same.ok, false);
+  assert.ok(["outside-root", "already-exists"].includes(same.code), JSON.stringify(same));
+});
+
+test("createWorktree 在非 Git 目录上明确失败，不伪造成功", async (t) => {
+  const plain = makeTempDir("coda-plain-");
+  t.after(() => cleanupDir(plain));
+  const service = createWorkspaceService();
+  const res = await service.createWorktree({ baseRepo: plain, targetPath: path.join(plain, "wt"), branch: "b", rootDir: plain });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "not-a-git-repository");
+});
+
+test("removeWorktree 只移除登记在册的 worktree", async (t) => {
+  const repoPath = await makeRepo(t);
+  const service = createWorkspaceService();
+  const target = path.join(repoPath, "wt-rm");
+  await service.createWorktree({ baseRepo: repoPath, targetPath: target, branch: "feat-rm", rootDir: repoPath });
+
+  const removed = await service.removeWorktree({ baseRepo: repoPath, targetPath: target, rootDir: repoPath });
+  assert.equal(removed.ok, true, JSON.stringify(removed));
+
+  // 再删一次：已不在登记表里，必须报 unknown-worktree，而不是去 rm 别的目录。
+  const again = await service.removeWorktree({ baseRepo: repoPath, targetPath: target, rootDir: repoPath });
+  assert.equal(again.ok, false);
+  assert.equal(again.code, "unknown-worktree");
+});

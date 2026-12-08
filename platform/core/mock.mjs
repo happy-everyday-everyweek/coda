@@ -34,6 +34,9 @@ export const DEFAULT_SCRIPT = {
   tool: null,
   needsApproval: false,
   approvalPrompt: "允许执行 mock 工具吗？",
+  // 让审批来自子 Agent（SPEC 9.7）：设成名字后，交互事件会带上 subagentName 与 origin。
+  // 这既是给测试用的开关，也保证「子 Agent 来源」这条路在真实事件流里走得通。
+  approvalSubagent: null,
   fail: false,
   crash: false,
   delayMs: 0,
@@ -176,6 +179,8 @@ export class MockAdapter extends ProviderAdapter {
     if (script.needsApproval) {
       const requestId = this.#nextRequestId();
       this.#pendingInteractions.set(requestId, { requestId, sessionId, turnId, providerTurnId });
+      // 子 Agent 名字一旦设置，就必须随事件一起出去：客户端靠它决定显示「来自子 Agent X」。
+      const subagentName = script.approvalSubagent ?? null;
       this.#emit({
         kind: "interaction",
         sessionId,
@@ -189,6 +194,7 @@ export class MockAdapter extends ProviderAdapter {
             { id: "allow", label: "允许" },
             { id: "deny", label: "拒绝" },
           ],
+          ...(subagentName ? { subagentName, origin: "subagent" } : {}),
         },
       });
       return { state: "awaiting_interaction", turnId, requestId, providerTurnId };

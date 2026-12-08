@@ -27,6 +27,18 @@ export const ENVIRONMENT_KINDS = ["host", "wsl", "ssh", "container"];
 export const ADAPTER_TYPES = ["acp", "cli", "app-server", "native", "mock"];
 export const AGENT_HEALTH_STATES = ["unknown", "healthy", "unhealthy", "missing"];
 export const INTERACTION_KINDS = ["approval", "question", "permission", "input"];
+/**
+ * 子 Agent 发起审批时的来源信息（SPEC 9.7「审批可以来自主 Agent 或子 Agent，
+ * 需显示真实来源、工具、参数摘要与所属会话」）。
+ *
+ * - `name` 是人能认出的子 Agent 名字，父会话直接用它标注是否来自子 Agent；
+ * - `id` 是上游给的子 Agent 标识，用于把同一子 Agent 的多次请求归到一起；
+ * - `providerRequestId` 是该子 Agent 请求在上游的原生 ID，便于排查；
+ * - `parentSessionId` 冗余记录父会话，避免客户端为了显示来源再查一次会话。
+ *
+ * 全部可选：主 Agent 的请求没有这一段，`subagent = null`。
+ */
+export const SUBAGENT_ORIGIN_FIELDS = ["name", "id", "providerRequestId", "parentSessionId"];
 export const TERMINAL_CONFIDENCE = ["confirmed", "process-exit", "unknown"];
 export const NOTIFICATION_TYPES = ["completed", "failed", "approval", "connection", "turn", "info"];
 
@@ -53,6 +65,32 @@ function pushEnum(errors, value, allowed, field) {
 
 function pushObject(errors, value, field) {
   if (!isPlainObject(value)) errors.push(`${field} must be a plain object`);
+}
+
+/**
+ * 校验子 Agent 来源（SPEC 9.7）。`null`/`undefined` 表示主 Agent 的请求。
+ * `name` 必填：没有名字就没法在父会话里标注是谁在请求，宁可直接拒绝。
+ */
+function pushSubagentOrigin(errors, value) {
+  if (value === null || value === undefined) return;
+  if (!isPlainObject(value)) {
+    errors.push("subagent must be a plain object or null");
+    return;
+  }
+  if (!isNonEmptyString(value.name)) errors.push("subagent.name must be a non-empty string");
+  if (value.id !== undefined && value.id !== null && !isNonEmptyString(value.id)) {
+    errors.push("subagent.id must be a non-empty string");
+  }
+  if (
+    value.providerRequestId !== undefined &&
+    value.providerRequestId !== null &&
+    !isNonEmptyString(value.providerRequestId)
+  ) {
+    errors.push("subagent.providerRequestId must be a non-empty string");
+  }
+  if (value.parentSessionId !== undefined && value.parentSessionId !== null) {
+    pushId(errors, value.parentSessionId, "ses", "subagent.parentSessionId");
+  }
 }
 
 function assert(validator, obj, label) {
@@ -466,6 +504,7 @@ export function createInteractionRequest({
   expiresAt = null,
   answeredAt = null,
   answeredBy = null,
+  subagent = null,
 } = {}) {
   return assert(validateInteractionRequest, {
     id,
@@ -482,6 +521,7 @@ export function createInteractionRequest({
     expiresAt,
     answeredAt,
     answeredBy,
+    subagent,
   }, "InteractionRequest");
 }
 
@@ -497,6 +537,7 @@ export function validateInteractionRequest(r = {}) {
   pushIso(errors, r.createdAt, "createdAt");
   pushIso(errors, r.expiresAt, "expiresAt", { nullable: true });
   pushIso(errors, r.answeredAt, "answeredAt", { nullable: true });
+  pushSubagentOrigin(errors, r.subagent);
   return errors;
 }
 

@@ -378,7 +378,14 @@ export function renderInteractions(projection, options = {}) {
   if (!pending.length) return style(options, "muted", "待处理审批/提问: 无");
   const lines = [];
   for (const i of pending) {
-    lines.push(`${style(options, "warn", "◆")} ${style(options, "ink", safeText(i.prompt))}`);
+    // 子 Agent 的请求也要在这里看得见来源（SPEC 9.7）：不标的话用户会以为是主 Agent 在问。
+    const from =
+      i.subagentName || i.source?.subagentName
+        ? ` ${style(options, "accent", `[子 Agent ${safeText(i.subagentName ?? i.source.subagentName)}]`)}`
+        : i.origin && i.origin !== "main"
+          ? ` ${style(options, "muted", `[${safeText(i.origin)}]`)}`
+          : "";
+    lines.push(`${style(options, "warn", "◆")} ${style(options, "ink", safeText(i.prompt))}${from}`);
     lines.push(`  ${kv("ID", i.id, options)}  ${kv("类型", i.kind, options)}  ${kv("过期", i.expiresAt ?? "-", options)}`);
     if (i.options?.length) {
       lines.push(`  ${style(options, "muted", "选项:")} ${i.options.map((o) => `${o.id}=${safeText(o.label)}`).join("  ")}`);

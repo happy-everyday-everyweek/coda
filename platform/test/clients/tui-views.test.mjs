@@ -6,6 +6,7 @@ import {
   displayWidth,
   padToWidth,
   renderHelp,
+  renderInteractions,
   renderMessages,
   renderSessions,
   renderStatus,
@@ -93,4 +94,39 @@ test("帮助：分组命令表", () => {
   assert.match(help, /▸ 回合/);
   assert.match(help, /\/queue/);
   assert.match(help, /╭─ 命令与快捷键/);
+});
+
+// SPEC 9.7：子 Agent 的审批要在父会话里标出是谁在请求，不能看起来像主 Agent 在问。
+test("renderInteractions 标注子 Agent 来源，主 Agent 请求不加来源标签", () => {
+  const options = resolveUiOptions({ color: false, width: 100, isTTY: false });
+  const projection = {
+    interactions: [
+      {
+        id: "int_1",
+        sessionId: "ses_1",
+        kind: "approval",
+        status: "pending",
+        prompt: "允许执行 npm test 吗？",
+        subagentName: "Explore",
+        origin: "subagent",
+        options: [{ id: "allow", label: "允许" }],
+      },
+      {
+        id: "int_2",
+        sessionId: "ses_1",
+        kind: "approval",
+        status: "pending",
+        prompt: "允许改文件吗？",
+        subagentName: null,
+        origin: "main",
+        options: [{ id: "allow", label: "允许" }],
+      },
+    ],
+  };
+  const text = renderInteractions(projection, options);
+  assert.ok(text.includes("子 Agent Explore"), `应显示子 Agent 名字，实际:\n${text}`);
+  // 主 Agent 的那条不能带上子 Agent 标签，否则用户会以为所有请求都来自子 Agent。
+  const lines = text.split("\n").filter((line) => line.includes("允许改文件"));
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes("子 Agent"), "主 Agent 请求不应带子 Agent 标签");
 });

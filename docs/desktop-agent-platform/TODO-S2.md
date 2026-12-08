@@ -99,12 +99,12 @@ S2-00 基线/审查/状态模型
 | ID | 状态 | 任务/产出 | 依赖 | 验收 |
 |---|---|---|---|---|
 | S2-0401 | IMPLEMENTED / TESTED(JVM) | Android 内存 LRU 收据改为执行前持久化、恢复与结果未知核对 | S2-0102 | S2-LIFE-005, S2-SYNC-001 |
-| S2-0402 | OPEN | 长期非对称设备身份、二维码/短码配对、指纹、撤销 | S2-0102 | S2-TRUST-001/002/005 |
-| S2-0403 | OPEN | Android 明文 TCP 桥升级为端到端加密、版本协商、防重放 | S2-0402 | S2-TRUST-002/003 |
+| S2-0402 | BLOCKED | 长期非对称设备身份、二维码/短码配对、指纹、撤销。Node 侧 `sync/identity.mjs` 已实现 ed25519 身份、指纹、二维码/短码配对与撤销并有测试；Android 侧受 `minSdk = 26` 限制无法直接使用系统 Ed25519（需 API 33+），需要自实现曲线运算或引入加密库（ADR-0006 不允许新增运行时依赖）。**这是产品决策点，不是实现细节** | S2-0102 | S2-TRUST-001/002/005 |
+| S2-0403 | BLOCKED | Android 明文 TCP 桥升级为端到端加密、版本协商、防重放。Node 侧 `sync/crypto.mjs` 已有 X25519+HKDF+ChaCha20-Poly1305、序号防重放、协议协商且测试完整；阻塞在 S2-0402（Android 端无可用曲线原语） | S2-0402 | S2-TRUST-002/003 |
 | S2-0404 | OPEN | Android Keystore/StrongBox、桌面 OS 秘密存储与凭据迁移 | S2-0402 | S2-TRUST-004 |
 | S2-0405 | OPEN | 读取/控制/审批/终端/文件/维护 scope、限流和撤销订阅 | S2-0403 | S2-TRUST-002/005/006 |
 | S2-0406 | OPEN | 真机前台服务、锁屏、后台、进程被杀、重启与通知验收 | S2-0401/0403 | S2-LIFE-005, S2-TRUST-001 |
-| S2-0407 | OPEN | Android 控制端/被控端与 Rust 核心双向会话/停止/审批 E2E | S2-0405/0406 | S2-TRUST-001, S2-SYNC-001/003 |
+| S2-0407 | OPEN | Android 控制端/被控端与 Rust 核心双向会话/停止/审批 E2E。**协议层的双向链路已用假节点实测**：桌面→节点 9 个方法（hello/snapshot/session.new/open/turn.send/stop/messages/interaction.answer/ping）+ 节点→桌面事件按类型路由（state.changed/notice/turn.finished/session.opened/bridge.revoke/bridge.reset），见 `test/sync/android-node.test.mjs`。缺的是真机端到端 | S2-0405/0406 | S2-TRUST-001, S2-SYNC-001/003 |
 
 ## 8. S2-05：PA 与同步连续性
 

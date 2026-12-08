@@ -37,9 +37,18 @@ function normalizeSource(source = {}) {
   if (!INTERACTION_ORIGINS.includes(origin)) {
     throw new InteractionError("INVALID", `unknown interaction origin: ${origin}`);
   }
+  // 子 Agent 请求必须带名字：父会话要能直接标出「是谁在请求」，
+  // 只给 ID 的话用户得自己对照线程列表，等于没显示来源（SPEC 9.7）。
+  const rawName = source?.subagentName ?? source?.name ?? null;
+  // 只有空白字符不算名字：UI 上会渲染成一个空标签，等于没标来源。
+  const subagentName = typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : null;
+  if (origin === "subagent" && subagentName === null) {
+    throw new InteractionError("INVALID", "subagent origin requires a non-empty subagentName");
+  }
   return {
     origin,
     subagentId: source?.subagentId ?? null,
+    subagentName,
     parentInteractionId: source?.parentInteractionId ?? null,
   };
 }
@@ -156,6 +165,7 @@ export function normalizeQuestion({
 
 /** 统一事件 payload（适配器用它挂到 interaction 事件上）。 */
 export function interactionEventPayload(interaction, { state = null, reason = null } = {}) {
+  const source = interaction.source ?? {};
   return {
     state: state ?? interaction.state,
     interactionId: interaction.interactionId,
@@ -168,7 +178,12 @@ export function interactionEventPayload(interaction, { state = null, reason = nu
     options: interaction.options.map((o) => ({ optionId: o.optionId, label: o.label, kind: o.kind })),
     freeText: interaction.freeText,
     multiple: interaction.multiple,
-    source: interaction.source,
+    source,
+    // 平铺一份子 Agent 名字：客户端不必理解 source 的完整形状就能在父会话里标注来源。
+    // 主 Agent 的请求这里是 null，UI 据此决定是否显示「来自子 Agent <name>」。
+    subagentName: source.subagentName ?? null,
+    subagentId: source.subagentId ?? null,
+    origin: source.origin ?? "main",
     expiresAt: interaction.expiresAt,
     answer: interaction.answer,
     decision: interaction.decision,

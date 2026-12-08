@@ -232,3 +232,42 @@ test("终端打开返回回放能力，resize 明确降级（C-07）", async (t)
   assert.equal(resized.result.result.supported, false);
   assert.equal(resized.result.result.mode, "pipes");
 });
+
+// SPEC 9.7：子 Agent 的审批请求要带名字出现在父会话里，用户不必切线程就能知道是谁在问。
+// 这里验证名字一路穿过适配器事件 → 核心投影 → 客户端快照，而不是只在某一层偶然保留。
+test("子 Agent 审批请求带名字穿过核心投影（SPEC 9.7）", async (t) => {
+  const { dir, core, events } = await setup(t, {
+    script: { needsApproval: true, approvalSubagent: "Explore" },
+  });
+  const sessionId = await createSession(core, dir);
+  await core.handleRpc(
+    rpcRequest(METHODS.command, { kind: "turn.send", target: { sessionId }, payload: { text: "go" } }),
+  );
+
+  const pending = events.find(
+    (event) => event.kind === "interaction" && event.payload.interaction?.status === "pending",
+  );
+  assert.ok(pending, "expected pending interaction event");
+  assert.equal(pending.payload.interaction.subagentName, "Explore", "事件投影必须带子 Agent 名字");
+  assert.equal(pending.payload.interaction.origin, "subagent");
+
+  // 客户端拿的是 snapshot 投影，不是事件流；这里确认快照同样带得出来。
+  const snap = await core.handleRpc(rpcRequest(METHODS.snapshot, { sessionId }));
+  const fromSnapshot = (snap.result.snapshot?.interactions ?? []).find((i) => i.status === "pending");
+  assert.ok(fromSnapshot, "expected pending interaction in snapshot");
+  assert.equal(fromSnapshot.subagentName, "Explore", "快照投影必须带子 Agent 名字");
+});
+
+test("主 Agent 的审批请求不带子 Agent 名字，UI 不会误标来源", async (t) => {
+  const { dir, core, events } = await setup(t, { script: { needsApproval: true } });
+  const sessionId = await createSession(core, dir);
+  await core.handleRpc(
+    rpcRequest(METHODS.command, { kind: "turn.send", target: { sessionId }, payload: { text: "go" } }),
+  );
+  const pending = events.find(
+    (event) => event.kind === "interaction" && event.payload.interaction?.status === "pending",
+  );
+  assert.ok(pending, "expected pending interaction event");
+  assert.equal(pending.payload.interaction.subagentName, null);
+  assert.equal(pending.payload.interaction.origin, "main");
+});

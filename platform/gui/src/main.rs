@@ -135,11 +135,25 @@ fn pending_interaction(projection: &Value, session_id: &str) -> Option<(String, 
             && item.get("status").and_then(Value::as_str) == Some("pending")
     })?;
     let id = item.get("id")?.as_str()?.to_string();
-    let prompt = item
+    let body = item
         .get("prompt")
         .and_then(Value::as_str)
-        .unwrap_or("待处理")
-        .to_string();
+        .unwrap_or("待处理");
+    // SPEC 9.7：子 Agent 的审批要带名字出现在父会话里，用户不必切线程就知道是谁在问。
+    // 只在真的来自子 Agent 时才加前缀，主 Agent 的请求保持原样。
+    let subagent = item
+        .get("subagentName")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            item.get("source")
+                .and_then(|source| source.get("subagentName"))
+                .and_then(Value::as_str)
+        })
+        .filter(|name| !name.trim().is_empty());
+    let prompt = match subagent {
+        Some(name) => format!("[子 Agent {}] {}", name.trim(), body),
+        None => body.to_string(),
+    };
     let options = item
         .get("options")
         .and_then(Value::as_array)

@@ -8,6 +8,10 @@ import { AndroidNodeClient, AndroidNodeError, AndroidNodeTimeoutError, MAX_FRAME
 
 async function fakeNode({ token = "secret", reply = "pong", hang = false, flood = false, dupSeq = false, unknownResult = false, seen = [] } = {}) {
   const sockets = new Set();
+  // 测试通过这个句柄从「节点侧」主动推事件，验证节点→桌面这个方向。
+  const push = (params) => {
+    for (const socket of sockets) socket.write(`${JSON.stringify({ jsonrpc: "2.0", method: "node.event", params })}\n`);
+  };
   const server = net.createServer((socket) => {
     sockets.add(socket);
     let authed = false;
@@ -77,6 +81,7 @@ async function fakeNode({ token = "secret", reply = "pong", hang = false, flood 
   await once(server, "listening");
   return {
     port: server.address().port,
+    push,
     close: () => {
       for (const socket of sockets) socket.destroy();
       return new Promise((resolve) => server.close(resolve));
@@ -177,4 +182,45 @@ test("Android 节点：超长帧被拒绝并断开", async (t) => {
   await client.send("s1", "hi").catch(() => {});
   const [reason] = await closed;
   assert.match(reason, /frame too large/);
+});
+
+// 双向链路之一：节点 → 桌面。手机侧发生的事（状态变化、通知、回合结束、会话打开）
+// 必须按类型各自路由，而不是全挤到同一个 "event" 回调里让界面自己再分一遍。
+test("Android 节点：节点事件按类型路由，桌面可分别订阅", async (t) => {
+  const node = await fakeNode();
+  t.after(node.close);
+  const client = await AndroidNodeClient.connect({ host: "127.0.0.1", port: node.port, token: "secret" });
+
+  const seenByType = new Map();
+  for (const type of ["state.changed", "notice", "turn.finished", "session.opened"]) {
+    client.on(`event:${type}`, (params) => seenByType.set(type, params));
+  }
+  const all = [];
+  client.on("event", (params) => all.push(params));
+
+  node.push({ type: "state.changed", sessionId: "s1", state: "running", seq: 1 });
+  node.push({ type: "turn.finished", sessionId: "s1", status: "completed", seq: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+
+  assert.equal(all.length, 2, `应收到 2 条事件，实际 ${all.length}`);
+  assert.equal(seenByType.get("state.changed")?.state, "running");
+  assert.equal(seenByType.get("turn.finished")?.status, "completed");
+  // 路由不能串台：收到 turn.finished 不等于收到 notice。
+  assert.equal(seenByType.has("notice"), false);
+  assert.equal(seenByType.has("session.opened"), false);
+  client.close();
+});
+
+// 撤销凭据会让已连接的桌面端立刻知道，而不是等下次请求超时才猜（SPEC 11.3 撤销语义）。
+test("Android 节点：bridge.revoke 事件到达桌面并带 credentialId", async (t) => {
+  const node = await fakeNode();
+  t.after(node.close);
+  const client = await AndroidNodeClient.connect({ host: "127.0.0.1", port: node.port, token: "secret" });
+
+  const got = once(client, "event:bridge.revoke");
+  node.push({ type: "bridge.revoke", credentialId: "cred_2", seq: 1 });
+  const [params] = await got;
+  assert.equal(params.type, "bridge.revoke");
+  assert.equal(params.credentialId, "cred_2");
+  client.close();
 });

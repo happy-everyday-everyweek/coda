@@ -476,9 +476,19 @@ function renderInteractions(projection) {
   if (!pending.length) return;
   for (const interaction of pending) {
     const card = h("section", { class: "interaction" });
+    // SPEC 9.7：子 Agent 的请求要带名字显示在父会话里，用户不必切线程就知道是谁在问。
+    const sourceName = interaction.subagentName ?? interaction.source?.subagentName ?? null;
+    const origin = interaction.origin ?? interaction.source?.origin ?? "main";
     append(
       card,
-      h("div", { class: "prompt", text: `[${interaction.kind}] ${interaction.prompt}` }),
+      h("div", {
+        class: "prompt",
+        text: sourceName
+          ? `[子 Agent ${sourceName}] [${interaction.kind}] ${interaction.prompt}`
+          : origin !== "main"
+            ? `[${origin}] [${interaction.kind}] ${interaction.prompt}`
+            : `[${interaction.kind}] ${interaction.prompt}`,
+      }),
     );
     const options = h("div", { class: "options" });
     for (const option of interaction.options ?? []) {

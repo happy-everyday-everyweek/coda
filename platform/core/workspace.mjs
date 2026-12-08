@@ -7,6 +7,7 @@
  * - Git 不可用或目录不是仓库时降级返回 `isRepo:false, degraded:true`，绝不抛错。
  */
 import { execFile as execFileCb } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -185,6 +186,72 @@ export function createWorkspaceService({ exec = execFileAsync, timeoutMs = 3_000
         label,
         repo,
       });
+    },
+
+    /**
+     * 为某线程创建隔离 worktree（SPEC 9.3「支持时创建隔离 worktree」）。
+     *
+     * 约束（都返回明确错误码，不静默降级）：
+     * - `baseRepo` 必须是真实 Git 仓库根，否则 `not-a-git-repository`；
+     * - `targetPath` 必须严格位于 `rootDir` 之内，否则 `outside-root`——不能借 worktree
+     *   在任意主机路径落文件；
+     * - `targetPath` 已存在则 `already-exists`，不覆盖用户目录；
+     * - 分支已存在时用 existingBranch 语义，不擅自重置用户分支。
+     */
+    async createWorktree({ baseRepo, targetPath, branch, rootDir, startPoint = null } = {}) {
+      const repo = await inspectGit({ cwd: baseRepo, exec, timeoutMs });
+      if (!repo.isRepo || !repo.root) {
+        return { ok: false, code: "not-a-git-repository", message: "baseRepo is not a git repository root" };
+      }
+      const root = normalizeWorkspacePath(rootDir ?? repo.root);
+      const target = normalizeWorkspacePath(targetPath ?? "");
+      if (!target) return { ok: false, code: "invalid-target", message: "targetPath is required" };
+      // 不允许 target 就是 root 本身，否则等于把主工作区当成 worktree 覆盖掉。
+      if (target === root || !isPathInside(root, target)) {
+        return { ok: false, code: "outside-root", message: "targetPath must be inside rootDir" };
+      }
+      if (!branch || typeof branch !== "string") {
+        return { ok: false, code: "invalid-branch", message: "branch is required" };
+      }
+      if (existsSync(target)) {
+        return { ok: false, code: "already-exists", message: "targetPath already exists" };
+      }
+
+      // `-B` 会重置已有分支，风险太大；先探测分支是否存在，存在就直接挂，不存在才新建。
+      const branchExists = await runGit(exec, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], repo.root, timeoutMs);
+      const args = branchExists.ok
+        ? ["worktree", "add", target, branch]
+        : ["worktree", "add", "-b", branch, target, startPoint ?? "HEAD"];
+      const added = await runGit(exec, args, repo.root, timeoutMs);
+      if (!added.ok) {
+        return { ok: false, code: "git-failed", message: added.message, stderr: added.stderr };
+      }
+      const after = await inspectGit({ cwd: target, exec, timeoutMs });
+      return { ok: true, path: target, branch, repo: after };
+    },
+
+    /** 移除 worktree。只移除登记在册的路径，不 rm 任意目录。 */
+    async removeWorktree({ baseRepo, targetPath, force = false, rootDir = null } = {}) {
+      const repo = await inspectGit({ cwd: baseRepo, exec, timeoutMs });
+      if (!repo.isRepo || !repo.root) {
+        return { ok: false, code: "not-a-git-repository", message: "baseRepo is not a git repository root" };
+      }
+      const target = normalizeWorkspacePath(targetPath ?? "");
+      const listed = (await runGit(exec, ["worktree", "list", "--porcelain"], repo.root, timeoutMs));
+      if (!listed.ok) return { ok: false, code: "git-failed", message: listed.message };
+      const known = parseWorktreeList(listed.stdout).some((w) => w.path === target);
+      if (!known) return { ok: false, code: "unknown-worktree", message: "targetPath is not a registered worktree" };
+      if (rootDir) {
+        const root = normalizeWorkspacePath(rootDir);
+        if (target === root || !isPathInside(root, target)) {
+          return { ok: false, code: "outside-root", message: "targetPath must be inside rootDir" };
+        }
+      }
+      const args = ["worktree", "remove", target];
+      if (force) args.push("--force");
+      const removed = await runGit(exec, args, repo.root, timeoutMs);
+      if (!removed.ok) return { ok: false, code: "git-failed", message: removed.message, stderr: removed.stderr };
+      return { ok: true, path: target };
     },
   };
 }

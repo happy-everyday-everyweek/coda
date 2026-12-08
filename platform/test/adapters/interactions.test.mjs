@@ -130,12 +130,15 @@ test("结构化提问：选项 + 自由文本；无选项时降级为自由文�
 
 test("子 Agent 来源必须可见，不能伪装成主 Agent", () => {
   const interaction = permission({
-    source: { origin: "subagent", subagentId: "sa_1" },
+    source: { origin: "subagent", subagentId: "sa_1", subagentName: "Explore" },
   });
   assert.equal(interaction.source.origin, "subagent");
   assert.equal(interaction.source.subagentId, "sa_1");
+  assert.equal(interaction.source.subagentName, "Explore");
   const payload = interactionEventPayload(interaction);
   assert.equal(payload.source.origin, "subagent");
+  assert.equal(payload.subagentName, "Explore");
+  assert.equal(payload.origin, "subagent");
   assert.equal(payload.nativeRequestId, "42");
   assert.deepEqual(
     payload.options.map((o) => o.optionId),
@@ -147,6 +150,26 @@ test("子 Agent 来源必须可见，不能伪装成主 Agent", () => {
     () => permission({ source: { origin: "hacker" } }),
     (err) => err instanceof InteractionError && err.code === "INVALID",
   );
+});
+
+// SPEC 9.7 要求审批显示真实来源。只给 ID 不给名字，父会话无法标注「是谁在请求」，
+// 用户仍得自己翻线程列表，等于没显示来源——所以无名子 Agent 直接拒绝，而不是静默降级成主 Agent。
+test("子 Agent 请求没有名字时拒绝，不退化成主 Agent 的请求", () => {
+  assert.throws(
+    () => permission({ source: { origin: "subagent", subagentId: "sa_1" } }),
+    (err) => err instanceof InteractionError && /subagentName/.test(err.message),
+  );
+  assert.throws(
+    () => permission({ source: { origin: "subagent", subagentName: "   " } }),
+    (err) => err instanceof InteractionError,
+    "空白名字不算名字",
+  );
+});
+
+test("主 Agent 请求的 subagentName 为 null，UI 据此不显示子 Agent 标注", () => {
+  const payload = interactionEventPayload(permission());
+  assert.equal(payload.subagentName, null);
+  assert.equal(payload.origin, "main");
 });
 
 test("上游响应形状：selected / cancelled", () => {

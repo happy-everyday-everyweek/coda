@@ -198,6 +198,11 @@ export function createRpcServer(ctx) {
       const id = raw.id ?? raw.requestId ?? p.interactionId ?? p.requestId ?? null;
       if (!id) return p;
       const state = raw.state ?? p.state ?? "pending";
+      // 子 Agent 来源（SPEC 9.7）：适配器在事件 payload 上平铺 subagentName/origin，
+      // 持久化记录里在其 source 对象上。两处取一处，缺失就是主 Agent。
+      const source = raw.source ?? p.source ?? {};
+      const subagentName = raw.subagentName ?? p.subagentName ?? source.subagentName ?? null;
+      const origin = raw.origin ?? p.origin ?? source.origin ?? "main";
       const interaction = {
         ...raw,
         id,
@@ -210,6 +215,10 @@ export function createRpcServer(ctx) {
         answer: raw.answer ?? p.answer ?? null,
         expiresAt: raw.expiresAt ?? p.expiresAt ?? null,
         providerRequestId: raw.providerRequestId ?? p.providerRequestId ?? null,
+        source,
+        subagentName: typeof subagentName === "string" && subagentName.length > 0 ? subagentName : null,
+        subagentId: raw.subagentId ?? p.subagentId ?? source.subagentId ?? null,
+        origin,
       };
       return { ...p, interaction, interactionId: id, requestId: id, state };
     }
