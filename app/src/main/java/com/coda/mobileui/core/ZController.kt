@@ -91,6 +91,12 @@ class ZController private constructor(
      * 会话列表：主线程会增删条目、并用 copy 替换条目（条目本身不可变，OCR #948）；
      * 而 [sessionSnapshot] 供后台（Personal Agent 规划）遍历，用写时复制容器让两边
      * 各自看到一致视图，不会抛 ConcurrentModificationException。引用跨线程可见仍靠 @Volatile。
+     *
+     * 写序约定：所有对本列表的增删/替换都只在主线程执行（applySnapshot /
+     * handleSessionEvent 由 post 派发，restoreFromCache / refreshSessions 也在自己的
+     * post 里整体赋值）。CopyOnWriteArrayList 只保证单次操作原子，不保证「先
+     * indexOfFirst 后按下标 set」这一串的原子性；因此下标替换只能在上面的单写者
+     * 前提成立时使用，若将来加入后台直写路径，必须换成按 id 定位后整表替换。
      */
     @Volatile
     var sessions: MutableList<ZSessionInfo> = CopyOnWriteArrayList()
