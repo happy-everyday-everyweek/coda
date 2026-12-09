@@ -79,10 +79,15 @@ object AppIconManager {
      *
      * `inline`：`applyWith` 里最多调用 9 次，内联后调用点不再为两个 lambda 各分配
      * 一个 Function 对象；函数体很小，内联代价可以忽略。
+     *
+     * 两个 lambda 都是 `crossinline`：允许内联但不能在调用方 lambda 里写非局部
+     * `return`。否则调用方一旦写了，会直接从外层函数返回，整个
+     * `runCatching → onFailure 记日志 → 默认 false` 管道被绕过，#887 要保证的
+     * 「失败必记根因、必落 false」契约就被静默击穿。
      */
     private inline fun loggedOrFalse(
-        message: () -> String,
-        block: () -> Boolean,
+        crossinline message: () -> String,
+        crossinline block: () -> Boolean,
     ): Boolean =
         runCatching(block)
             .onFailure { AppLog.e(TAG, message(), it) }
