@@ -1,6 +1,7 @@
 package com.coda.mobileui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -29,8 +30,10 @@ class SlashRecentCodecTest {
     @Test
     fun decodeMalformedJsonLikeLegacyValueIsNotDropped() {
         // 旧命令名恰好以 [ 开头时，JSON 解析会失败；此时必须退回逗号格式，
-        // 不能像旧实现那样直接返回空列表。
-        assertEquals(listOf("[broken"), SlashRecentCodec.decode("[broken"))
+        // 不能像旧实现那样直接返回空列表。没有引号就不算损坏的 JSON，不上报。
+        var reported = 0
+        assertEquals(listOf("[broken"), SlashRecentCodec.decode("[broken") { reported++ })
+        assertEquals(0, reported)
     }
 
     @Test
@@ -64,5 +67,32 @@ class SlashRecentCodecTest {
     fun encodeDedupesAndCapsAtFive() {
         val encoded = SlashRecentCodec.encode(listOf("a", "a", "b", "c", "d", "e", "f"))
         assertEquals("""["a","b","c","d","e"]""", encoded)
+    }
+
+    @Test
+    fun decodeCorruptJsonReportsFallbackAndKeepsEntries() {
+        // OCR #979：损坏的 JSON 不能静默吞掉。截断值既要回调调用方留痕，
+        // 也要尽量保住原有记录（这里走旧逗号格式抢救，不能返回空列表）。
+        var reported: String? = null
+        val raw = "[\"alpha\",\"beta\""
+        val items = SlashRecentCodec.decode(raw) { reported = it }
+        assertEquals(raw, reported)
+        assertTrue(items.isNotEmpty())
+    }
+
+    @Test
+    fun decodeValidJsonDoesNotReportCorruption() {
+        var reported = 0
+        val items = SlashRecentCodec.decode("""["alpha","beta"]""") { reported++ }
+        assertEquals(listOf("alpha", "beta"), items)
+        assertEquals(0, reported)
+    }
+
+    @Test
+    fun decodeLegacyCommaListDoesNotReportCorruption() {
+        // 旧逗号格式本来就不是 JSON，迁移时不该被当成损坏的 JSON 上报。
+        var reported = 0
+        assertEquals(listOf("compact", "review"), SlashRecentCodec.decode("compact,review") { reported++ })
+        assertEquals(0, reported)
     }
 }
