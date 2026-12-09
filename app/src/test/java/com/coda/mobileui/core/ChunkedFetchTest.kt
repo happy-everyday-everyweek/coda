@@ -201,4 +201,23 @@ class ChunkedFetchTest {
         assertEquals(DownloadOutcome.Kind.IO, out.kind)
         dir.deleteRecursively()
     }
+
+    @Test
+    fun `进度聚合复用 ChunkPlan 的钳制口径`() {
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        // 首块超量（坏 sidecar 的形态）、次块负数：不能先求和再夹总长，
+        // 否则超量块会把别的块还没下完的缺口一起顶到 100%。
+        val done = AtomicLongArray(longArrayOf(9999L, -5L, 250L, 0L))
+        val speeds = AtomicLongArray(longArrayOf(-100L, 1000L, 2000L, 0L))
+        var reported: Triple<Long, Long, Long>? = null
+        ChunkedFetch.reportAggregated(
+            chunks = chunks,
+            done = done,
+            speeds = speeds,
+            total = 1000,
+            p = Downloader.Progress { d, t, s -> reported = Triple(d, t, s) },
+        )
+        // 与 ChunkPlan.totalDone/totalSpeed 一致：9999 夹到块长 250、-5 按 0、-100 速度按 0。
+        assertEquals(Triple(500L, 1000L, 3000L), reported)
+    }
 }
