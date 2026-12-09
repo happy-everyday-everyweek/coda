@@ -2202,7 +2202,11 @@ class MainActivity : BaseActivity() {
         val cur = zc.currentSessionId
         if (cur != null && cur != seenMarkedSession) {
             seenMarkedSession = cur
-            SettingsStore.get(this).markSessionSeen(cur, liveSessionIds = zc.sessions.map { it.id })
+            SettingsStore.get(this).markSessionSeen(
+                cur,
+                liveSessionIds = zc.sessions.map { it.id },
+                liveSessionIdsFresh = zc.sessionsFresh,
+            )
         }
         if (zc.running) {
             if (runningSince == null) runningSince = System.currentTimeMillis()
@@ -3767,7 +3771,11 @@ class MainActivity : BaseActivity() {
             }
         }
         row.setOnClickListener {
-            SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
+            SettingsStore.get(this).markSessionSeen(
+                session.id,
+                liveSessionIds = zc.sessions.map { it.id },
+                liveSessionIdsFresh = zc.sessionsFresh,
+            )
             pendingNewSession = false
             runSessionOpen {
                 liveText.clear()
@@ -5445,7 +5453,11 @@ class MainActivity : BaseActivity() {
 
     /** 搜索结果点选：收起搜索页并切到那条会话。 */
     private fun openSessionFromSearch(session: com.coda.mobileui.core.ZSessionInfo) {
-        SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
+        SettingsStore.get(this).markSessionSeen(
+            session.id,
+            liveSessionIds = zc.sessions.map { it.id },
+            liveSessionIdsFresh = zc.sessionsFresh,
+        )
         pendingNewSession = false
         hideSearchPage()
         liveText.clear()
