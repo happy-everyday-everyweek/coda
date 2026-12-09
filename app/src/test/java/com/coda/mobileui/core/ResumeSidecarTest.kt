@@ -5,15 +5,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 
 /**
- * 断点 sidecar 的落盘行为（#730）。
+ * 断点 sidecar 的落盘行为（#730、#847）。
  *
  * 纯判定逻辑在 DownloadResumeTest 里；这里只管文件层面：原子替换是否真的生效、
- * 半截 JSON 会不会让下次续传读出错乱的断点、作废时数据与记录是否一起清掉。
+ * 半截 JSON 会不会让下次续传读出错乱的断点、作废时数据与记录是否一起清掉，
+ * 以及单连接与分块两条路径是否共用同一份原子写实现（#847）。
  */
 class ResumeSidecarTest {
     private fun tmpDir(): File = Files.createTempDirectory("coda-resume").toFile()
@@ -36,9 +38,103 @@ class ResumeSidecarTest {
         ResumeState.save(side, ResumeState("https://a/f", 100, 1000, "\"e1\"", null))
         ResumeState.save(side, ResumeState("https://a/f", 900, 1000, "\"e1\"", null))
         assertEquals(900L, ResumeState.load(side)?.done)
-        // 原子替换用的是固定 .tmp 名，写完不该留下残留。
-        assertFalse(File(dir, side.name + ".tmp").exists())
+        // 临时名带纳秒后缀，写完任何一种残留都不该留。
+        assertTrue("残留了临时文件：${dir.list()?.toList()}", tempLeftovers(dir).isEmpty())
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun `saveText 落盘任意文本，供分块记录复用`() {
+        // #847：分块记录（schema 2）与单连接记录共用同一个原子写实现。
+        // 这里直接走 saveText，确认它不假设文本是单连接 schema。
+        val dir = tmpDir()
+        val side = ResumeState.sidecarFor(File(dir, "f.part"))
+        val text = ResumeState.encodeChunks("https://a/f", 10, "\"e1\"", null, ChunkPlan.split(10, 2), listOf(5, 0))
+        assertTrue(ResumeState.saveText(side, text))
+        assertEquals(text, side.readText())
+        // 分块记录能被既有解码器读回，说明写进去的确实是可用的 schema 2。
+        assertEquals(2, ResumeState.decodeChunks(side.readText())?.done?.size)
+        assertTrue(tempLeftovers(dir).isEmpty())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `saveText 重复写覆盖旧内容且清掉临时文件`() {
+        val dir = tmpDir()
+        val side = ResumeState.sidecarFor(File(dir, "f.part"))
+        assertTrue(ResumeState.saveText(side, "first"))
+        assertTrue(ResumeState.saveText(side, "second"))
+        assertEquals("second", side.readText())
+        assertTrue(tempLeftovers(dir).isEmpty())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `saveText 会补建缺失的父目录`() {
+        val dir = tmpDir()
+        val side = File(File(dir, "nested/deeper"), "f.part.dlstate")
+        assertTrue(ResumeState.saveText(side, "x"))
+        assertEquals("x", side.readText())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `saveText 写不进去时返回 false 而不是抛异常`() {
+        // 父路径被一个普通文件占住，mkdirs 必然失败：调用方（Downloader 的
+        // saveState）靠返回值记日志，不能让它抛出去打断下载收尾。
+        val dir = tmpDir()
+        val blocker = File(dir, "blocked")
+        blocker.writeText("not a directory")
+        val side = File(blocker, "f.part.dlstate")
+        assertFalse(ResumeState.saveText(side, "x"))
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `侧车原子写只有一份实现`() {
+        // #847 的验收：仓库里只剩一份侧车原子写实现。
+        // 这条守卫直接读源码——Downloader 再抄一份「临时文件 → 改名 → 失败重试」，
+        // 两处就会重新开始各自演化（例如只有一侧加了 fsync）。
+        val source = sourceFile("app/src/main/java/com/coda/mobileui/core/Downloader.kt")
+        assumeTrue("找不到 Downloader.kt 源码，跳过源码级守卫", source != null)
+        val code = stripComments(source!!.readText())
+        val duplicated =
+            listOf(
+                "renameTo(sidecar)",
+                "copyTo(sidecar",
+                "sidecar.name + \".tmp\"",
+            ).filter { code.contains(it) }
+        assertEquals(
+            "Downloader 又自己写了一份侧车原子替换，请改用 ResumeState.saveText",
+            emptyList<String>(),
+            duplicated,
+        )
+    }
+
+    /** 目录里残留的原子写临时文件。 */
+    private fun tempLeftovers(dir: File): List<String> =
+        dir
+            .listFiles()
+            .orEmpty()
+            .map { it.name }
+            .filter { it.endsWith(".tmp") }
+
+    /** 去掉注释再断言：说明性注释里出现被禁字面量不算重复实现。 */
+    private fun stripComments(text: String): String =
+        text
+            .replace(Regex("/\\*.*?\\*/", RegexOption.DOT_MATCHES_ALL), "")
+            .lineSequence()
+            .joinToString("\n") { it.substringBefore("//") }
+
+    /** 从当前工作目录向上找仓库里的源码文件：单测的工作目录随构建方式变化。 */
+    private fun sourceFile(relative: String): File? {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null) {
+            val candidate = File(dir, relative)
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile
+        }
+        return null
     }
 
     @Test

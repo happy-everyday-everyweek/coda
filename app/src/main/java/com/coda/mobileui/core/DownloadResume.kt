@@ -230,33 +230,54 @@ internal data class ResumeState(
         fun sidecarFor(part: File): File = File(part.parentFile, part.name + ".dlstate")
 
         /**
-         * 原子写入：先写 `.tmp` 再 rename。
+         * 侧车文件的唯一原子写实现（#847）。
          *
-         * 直接覆盖写会在断电/被杀时留下半截 JSON，下次解析失败还算好，
-         * 更坏的情况是恰好截在合法边界上，读出一个错误的 done。
+         * 单连接记录（[save]）与分块记录（[encodeChunks] 的文本）都走这里。以前分块路径
+         * 在 `Downloader` 里自带一份「临时文件 → 改名 → 失败拷贝」，两处是同一套逻辑的
+         * 两份拷贝，任何一侧改进（例如 fsync）都不会自动同步到另一侧。
+         *
+         * 先写同目录的唯一临时名再 rename：直接覆盖写会在断电/被杀时留下半截 JSON，
+         * 下次解析失败还算好，更坏的情况是恰好截在合法边界上，读出一个错误的 done。
+         *
+         * @return 侧车文件是否已是这次写入的内容。
          */
-        fun save(
+        fun saveText(
             sidecar: File,
-            state: ResumeState,
+            text: String,
         ): Boolean =
             runCatching {
                 sidecar.parentFile?.mkdirs()
                 // 每次写用唯一临时名：固定名会让同一任务的并发写者撞在一起，
                 // 互相覆盖后 rename 出半截/混合的 sidecar。
                 val tmp = File(sidecar.parentFile, sidecar.name + "." + System.nanoTime() + ".tmp")
-                tmp.writeText(state.encode())
-                val saved =
-                    if (tmp.renameTo(sidecar)) {
-                        true
-                    } else {
-                        // 目标已存在时某些文件系统不允许覆盖 rename，先删再试。
-                        sidecar.delete()
-                        tmp.renameTo(sidecar)
+                try {
+                    tmp.writeText(text)
+                    // 目标已存在时某些文件系统不允许覆盖 rename。此时退回原地覆盖拷贝，
+                    // 但**不能**先删旧记录：删掉后拷贝再失败就彻底没有状态可续。
+                    if (!tmp.renameTo(sidecar)) {
+                        tmp.copyTo(sidecar, overwrite = true)
                     }
-                // 唯一临时名若不清理，反复失败会堆积残留文件。
-                if (!saved) tmp.delete()
-                saved
-            }.getOrDefault(false)
+                    true
+                } finally {
+                    // 唯一临时名若不清理，反复失败会堆积残留文件。
+                    runCatching { tmp.delete() }
+                }
+            }.getOrElse {
+                AppLog.w(TAG, "侧车写入失败 ${sidecar.name}：${it.javaClass.simpleName}: ${it.message}")
+                false
+            }
+
+        private const val TAG = "ResumeState"
+
+        /**
+         * 原子写入单连接断点。
+         *
+         * 落盘细节全部在 [saveText]，这里只负责把记录编码成文本。
+         */
+        fun save(
+            sidecar: File,
+            state: ResumeState,
+        ): Boolean = saveText(sidecar, state.encode())
 
         fun load(sidecar: File): ResumeState? =
             runCatching { if (sidecar.isFile) decode(sidecar.readText()) else null }.getOrNull()

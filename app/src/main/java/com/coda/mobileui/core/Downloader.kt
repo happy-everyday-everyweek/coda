@@ -612,6 +612,8 @@ if (req.resume) {
         val saveState = {
             // 只写分块记录（schema 2）。不能先写一份单连接记录再覆盖：
             // 两次写入之间被杀会留下 schema 1 的半套状态，下次读不出分块进度。
+            // 落盘走 ResumeState.saveText（#847）：原子替换只有那一份实现，
+            // 写失败由它记日志。
             runCatching {
                 val text =
                     ResumeState.encodeChunks(
@@ -622,13 +624,7 @@ if (req.resume) {
                         chunks,
                         (0 until chunks.size).map { done.get(it) },
                     )
-                val t = File(sidecar.parentFile, sidecar.name + ".tmp")
-                t.writeText(text)
-                if (!t.renameTo(sidecar)) {
-                    // 不要先删旧记录：删掉后 rename 再失败就彻底没有状态可续。
-                    t.copyTo(sidecar, overwrite = true)
-                    runCatching { t.delete() }
-                }
+                ResumeState.saveText(sidecar, text)
             }.onFailure {
                 AppLog.w(TAG, "分块断点写入失败 ${sidecar.name}：${it.javaClass.simpleName}: ${it.message}")
             }
