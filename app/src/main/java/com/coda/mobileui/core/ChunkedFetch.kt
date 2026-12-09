@@ -186,7 +186,10 @@ internal object ChunkedFetch {
             // 收尾上报（#849）：各块自己结束时已把瞬时速度清零，这里若沿用
             // speeds 聚合，100% 处必然报 0，进度条看起来像「突然停了」。
             // 用 lastSpeeds 复现最后一次真实速度；一次都没算出来时仍是 0。
-            reportAggregated(speeds.length(), done, lastSpeeds, total, progress)
+            // 用具名参数：这里第三个参数故意传 lastSpeeds 而不是 speeds，与循环内那处
+            // 调用不同。写成位置参数时两个同型数组只差一个标识符，改回 speeds 就会
+            // 悄悄退回 #849 的「100% 处速度归零」。
+            reportAggregated(chunksSize = speeds.length(), done = done, speeds = lastSpeeds, total = total, p = progress)
             return Outcome(DownloadOutcome.Kind.OK, bytes = got)
         } finally {
             pool.shutdownNow()
