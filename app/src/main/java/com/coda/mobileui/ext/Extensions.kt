@@ -31,7 +31,13 @@ object Extensions {
         // 下面两步都是廉价空操作，无条件 WARN 会把正常的 UI 访问也刷成噪声，
         // 反而看不出真正的漏网点。附带调用栈便于定位。
         val onMain = Looper.myLooper() == Looper.getMainLooper()
-        if (shouldWarnMainThreadLoad(onMain, registered, engine.isLoaded())) {
+        if (
+            shouldWarnMainThreadLoad(
+                onMainThread = onMain,
+                registered = registered,
+                loaded = engine.isLoaded(),
+            )
+        ) {
             AppLog.w(
                 TAG,
                 "在主线程触发扩展装载，可能造成卡顿；调用栈：${android.util.Log.getStackTraceString(Throwable())}",
@@ -49,23 +55,27 @@ object Extensions {
         return engine
     }
 
-    /**
-     * 是否该为主线程装载告警（OCR #945）。
-     *
-     * 只有「主线程 + 确实还有装载工作」才算漏网点：[registered] 为 false 时
-     * `registerCategory` 可能补装载已扫描到的包（文件 IO + prepare），[loaded] 为 false 时
-     * `ensureLoaded` 会整轮扫描磁盘。两者都为真时这两步都是廉价空操作，报警只会把正常的
-     * UI 访问刷成噪声，真正的漏网调用点反而被淹没。
-     *
-     * 抽成纯函数是为了能在 JVM 单测里直接锁住这个门控条件（见 ExtensionsLoadWarningTest）：
-     * 写在 `engine()` 里就只能靠源码文本断言，条件一改测试也不会失败。
-     */
-    internal fun shouldWarnMainThreadLoad(
-        onMainThread: Boolean,
-        registered: Boolean,
-        loaded: Boolean,
-    ): Boolean = onMainThread && (!registered || !loaded)
-
     /** 终端分类的对外能力；没有可用终端拓展时为 null。 */
     fun terminal(context: Context): TerminalCapability? = engine(context).terminalCapability()
 }
+
+/**
+ * 是否该为主线程装载告警（OCR #945）。
+ *
+ * 只有「主线程 + 确实还有装载工作」才算漏网点：`registered` 为 false 时
+ * `registerCategory` 可能补装载已扫描到的包（文件 IO + prepare），`loaded` 为 false 时
+ * `ensureLoaded` 会整轮扫描磁盘。两者都为真时这两步都是廉价空操作，报警只会把正常的
+ * UI 访问刷成噪声，真正的漏网调用点反而被淹没。
+ *
+ * 抽成纯函数是为了能在 JVM 单测里直接锁住这个门控条件（见 ExtensionsLoadWarningTest）：
+ * 写在 `engine()` 里就只能靠源码文本断言，条件一改测试也不会失败。
+ *
+ * 刻意放在文件级而非 `object Extensions` 内部：单元测试直接调用本函数即可，不会触发
+ * `Extensions` 对象的类初始化（其 `categories` 初始化器会引用 `TerminalCategory`），
+ * 避免将来该对象初始化路径一旦引入 Android API，测试出现难以理解的 Android-stub 报错。
+ */
+internal fun shouldWarnMainThreadLoad(
+    onMainThread: Boolean,
+    registered: Boolean,
+    loaded: Boolean,
+): Boolean = onMainThread && (!registered || !loaded)
