@@ -43,8 +43,13 @@ object SessionCache {
      * 每次读取都新建一条裸线程，线程数没有上界，也绕开了写路径统一的执行器纪律。
      * 收口到这一条单线程后，读取自然串行化，连续触发也只存在一个工作线程。
      * 与 [io] 分开是为了让读不受在途刷盘任务阻塞（反之亦然）。
+     *
+     * 只暴露 [java.util.concurrent.Executor] 的 `execute`：这条池与 [io] 一样活到进程结束、
+     * 从不关闭（关闭后的 `execute` 会抛 RejectedExecutionException，正是 [scheduleFlush] /
+     * [clear] 用 `runCatching` 防的那个失败）。用窄类型让编译器挡住误调 `shutdown()`，
+     * 而不是靠约定（OCR low #856）。因此读取的提交点也无需再套 `runCatching`。
      */
-    internal val readIo =
+    internal val readIo: java.util.concurrent.Executor =
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "coda-session-cache-read").apply { isDaemon = true }
         }

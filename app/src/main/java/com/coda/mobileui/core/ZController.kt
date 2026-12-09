@@ -1194,6 +1194,7 @@ class ZController private constructor(
         if (!SessionCache.hasSessions(app)) return false
         // 走 [SessionCache.readIo] 这条共享单线程（#856）：不各自起裸线程，
         // 连续触发时读取串行化，工作线程数恒为一。
+        // 该字段只暴露 execute、且池活到进程结束，无需 #830 式的 runCatching 兜底。
         SessionCache.readIo.execute {
             val cached = SessionCache.loadSessions(app)
             if (cached.isEmpty()) return@execute
@@ -1233,6 +1234,7 @@ class ZController private constructor(
         if (!SessionCache.hasMessages(app, sessionId)) return false
         // 与 [restoreFromCache] 共用 [SessionCache.readIo]（#856）：不各自起裸线程，
         // 快速连点会话时读取串行化，工作线程数恒为一，也不再互相竞争翻转 cacheOnly。
+        // 同享窄类型与进程级生命周期，提交点无需 runCatching。
         SessionCache.readIo.execute {
             val read = SessionCache.readMessages(app, sessionId)
             // 空列表是合法持久态（消息被清空/删除），必须照样应用（#772）：
