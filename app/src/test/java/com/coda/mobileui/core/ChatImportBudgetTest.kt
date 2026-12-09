@@ -35,10 +35,30 @@ class ChatImportBudgetTest {
     }
 
     @Test
+    fun `流式读与准入判定在同一个边界上`() {
+        // #868：这两个函数原来各写一套比较，边界必须完全一致。
+        // 恰好等于上限：读得完，也放行。
+        val exact = ByteArray(100_000) { 4 }
+        assertEquals(100_000, ChatImportRunner.readBounded(exact.inputStream(), 100_000).size)
+        assertTrue(DeepSeekImport.withinLimit(100_000, 100_000))
+        // 多一个字节：读抛错，判定也拒。
+        val over = ByteArray(100_001) { 5 }
+        try {
+            ChatImportRunner.readBounded(over.inputStream(), 100_000)
+            fail("多一个字节必须抛错")
+        } catch (_: IllegalStateException) {
+            // 与 withinLimit 同一边界，故此处必然同时为 false。
+        }
+        assertFalse(DeepSeekImport.withinLimit(100_001, 100_000))
+    }
+
+    @Test
     fun `堆内上限是 MB 级而不是磁盘预算`() {
         // #812：256MB 是磁盘预算；堆内上限必须远小于它。
         assertTrue(DeepSeekImport.MAX_HEAP_ENTRY_BYTES <= 16L * 1024 * 1024)
-        assertTrue(DeepSeekImport.MAX_HEAP_ENTRY_BYTES < DeepSeekImport.MAX_ENTRY_BYTES)
+        // #868 之后 MAX_ENTRY_BYTES 已删除：磁盘条目预算不再单独成闸，
+        // 单条目只按堆预算判（条目整块读进 ByteArray）。
+        assertTrue(DeepSeekImport.MAX_HEAP_ENTRY_BYTES < DeepSeekImport.MAX_TOTAL_BYTES)
     }
 
     @Test
