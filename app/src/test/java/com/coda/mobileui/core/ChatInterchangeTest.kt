@@ -202,7 +202,8 @@ class ChatInterchangeTest {
             )
         val out = Interchange.toMessages(doc)
         val ts = out.mapNotNull { it.timestamp }
-        assertTrue(DeepSeekImport.monotonic(ts))
+        // 直接断言序列本身，不再借 DeepSeekImport.monotonic 这个已删除的辅助函数。
+        assertTrue("时间戳必须单调不减", ts.zipWithNext().all { (a, b) -> a <= b })
         // 倒退的那条被抬到前一条的时间，而不是原样写入。
         assertEquals(listOf(300L, 300L), ts)
     }
