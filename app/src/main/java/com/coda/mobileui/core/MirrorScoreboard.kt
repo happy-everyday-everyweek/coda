@@ -67,8 +67,10 @@ object MirrorScoreboard {
         /** 最近一次哈希失败的时间戳。与 [lastFailMs] 分开记：两类失败的衰减年龄往往不同步。 */
         val lastHashFailMs: Long = 0,
         /**
-         * 按事件年龄加权后的累计次数，值折算到该类最近一次事件的时刻。
-         * 0 表示旧账本没有该字段，评分回退到 [verified] 等原始计数。
+         * 按事件年龄加权后的累计次数，值就是该类最近一次事件时刻的等效次数
+         * （每次记账时把上次存的值平移衰减到本次事件时刻再加 1）。
+         * 0 表示旧账本没有该字段，评分回退到 [verified] / [hashFailed] / [failed]
+         * 的原始计数并按旧公式衰减。
          */
         val verifiedWeight: Double = 0.0,
         val hashFailedWeight: Double = 0.0,
@@ -289,7 +291,7 @@ object MirrorScoreboard {
     /**
      * 把一次下载结果并入 [stat]，不落盘，便于单测。
      *
-     * 关键在 [bringForward]：只把「本次同类事件」已有的权重按半衰期衰减到 [nowMs]，
+     * 关键在 [promoteWeight]：只把「本次同类事件」已有的权重按半衰期折算到 [nowMs]，
      * 再加这一次的 1；其他计数器保持各自最后事件时刻的权重不动，打分时再按各自
      * 年龄衰减。旧实现只更新 last*Ms 再用 ln(1+总数) 乘一次衰减，等价于把所有
      * 历史事件都当成刚发生——静默越久，一次新事件复活的旧账越多（#858）。
@@ -300,78 +302,60 @@ object MirrorScoreboard {
         nowMs: Long,
         bytes: Long = 0,
         elapsedMs: Long = 0,
-    ): Stat {
-        var verified = stat.verified
-        var hashFailed = stat.hashFailed
-        var failed = stat.failed
-        var verifiedWeight = stat.verifiedWeight
-        var hashFailedWeight = stat.hashFailedWeight
-        var failedWeight = stat.failedWeight
-        var okBytes = stat.okBytes
-        var okMs = stat.okMs
-        var lastOkMs = stat.lastOkMs
-        var lastFailMs = stat.lastFailMs
-        var lastHashFailMs = stat.lastHashFailMs
+    ): Stat =
+        // 每个分支只 copy 自己动到的字段，不先镜像全部字段再整体回写：
+        // 那样 Stat 新增字段时极易出现「改了 var 忘了列进 copy」的静默丢值（OCR #858）。
         when (outcome) {
+            // 先把旧权重衰减到本次事件时刻，再加本次事件；等价于每个事件
+            // 独立按自己的年龄计权，而不是把总次数整体拽到 now。
             Outcome.VERIFIED -> {
-                verified += 1
-                // 先把旧权重衰减到本次事件时刻，再加本次事件；等价于每个事件
-                // 独立按自己的年龄计权，而不是把总次数整体拽到 now。
-                verifiedWeight =
-                    bringForward(stat.verifiedWeight, stat.verified, stat.lastOkMs, nowMs) + 1.0
-                lastOkMs = nowMs
-                // 只有成功样本才计入速度，失败的耗时不代表带宽。
-                if (bytes > 0 && elapsedMs > 0) {
-                    okBytes += bytes
-                    okMs += elapsedMs
-                }
+                stat.copy(
+                    verified = stat.verified + 1,
+                    verifiedWeight = promoteWeight(stat.verifiedWeight, stat.verified, stat.lastOkMs, nowMs) + 1.0,
+                    lastOkMs = nowMs,
+                    // 只有成功样本才计入速度，失败的耗时不代表带宽。
+                    okBytes = stat.okBytes + if (bytes > 0 && elapsedMs > 0) bytes else 0L,
+                    okMs = stat.okMs + if (bytes > 0 && elapsedMs > 0) elapsedMs else 0L,
+                )
             }
 
             // 哈希失败与硬失败分开记账，两类计数器各自衰减，互不刷新对方的年龄。
             Outcome.HASH_FAILED -> {
-                hashFailed += 1
-                hashFailedWeight =
-                    bringForward(stat.hashFailedWeight, stat.hashFailed, stat.lastHashFailMs, nowMs) + 1.0
-                lastHashFailMs = nowMs
+                stat.copy(
+                    hashFailed = stat.hashFailed + 1,
+                    hashFailedWeight =
+                        promoteWeight(stat.hashFailedWeight, stat.hashFailed, stat.lastHashFailMs, nowMs) + 1.0,
+                    lastHashFailMs = nowMs,
+                )
             }
 
             Outcome.FAILED -> {
-                failed += 1
-                failedWeight =
-                    bringForward(stat.failedWeight, stat.failed, stat.lastFailMs, nowMs) + 1.0
-                lastFailMs = nowMs
+                stat.copy(
+                    failed = stat.failed + 1,
+                    failedWeight = promoteWeight(stat.failedWeight, stat.failed, stat.lastFailMs, nowMs) + 1.0,
+                    lastFailMs = nowMs,
+                )
             }
         }
-        return stat.copy(
-            verified = verified,
-            hashFailed = hashFailed,
-            failed = failed,
-            okBytes = okBytes,
-            okMs = okMs,
-            lastOkMs = lastOkMs,
-            lastFailMs = lastFailMs,
-            lastHashFailMs = lastHashFailMs,
-            verifiedWeight = verifiedWeight,
-            hashFailedWeight = hashFailedWeight,
-            failedWeight = failedWeight,
-        )
-    }
 
     /**
-     * 把上次记账时存下的权重衰减到 [nowMs]。
+     * 把上次记账存下的权重折算到本次事件时刻，返回落到 [nowMs] 的等效次数。
      *
-     * 旧账本没有权重字段时用原始次数当权重（它们与最后一次事件同一时刻），
-     * 升级后不会凭空多出或丢掉信用。没有时间戳时按不衰减处理。
+     * 权重字段（[Stat.verifiedWeight] 等）是「换算到该计数器最近一次事件时刻」的等效次数：
+     * 带权重的条目按半衰期衰减到 now 再相加，每个事件由此只按自己的年龄计权。
+     * 旧账本没有权重字段时，存盘口径是压缩后的 ln(1+count)，必须先反解
+     * exp(x)-1 得到等效次数（OCR #858：100 次旧失败若把 ln 值当次数，会变成 e^100），
+     * 但在该时刻与 now 之间只衰减一次——它还没有经历过任何按年龄的衰减。
      */
-    private fun bringForward(
+    private fun promoteWeight(
         weight: Double,
         count: Int,
         lastEventMs: Long,
         nowMs: Long,
     ): Double {
         if (count <= 0) return 0.0
-        val base = if (weight > 0) weight else count.toDouble()
-        return base * decay(lastEventMs, nowMs)
+        val rate = decay(lastEventMs, nowMs)
+        return if (weight > 0) weight * rate else Math.expm1(Math.log1p(count.toDouble()) * rate)
     }
 
     /** 7 天半衰期；时间戳缺失（旧账本）时不衰减。 */
@@ -470,9 +454,11 @@ object MirrorScoreboard {
 
     /**
      * 把一个计数器的加权次数折算成「当前有效信用」：
-     *  · 权重已按每个事件的年龄累乘衰减（见 [advance]），这里只是再衰到 now；
+     *  · 权重是最近一次同类事件时刻的等效次数（见 [advance]），这里按年龄再衰到 now，
+     *    于是每个事件只按自己的年龄计权；
      *  · 对数压缩 ln(1+w)：即使事件频繁，有效权重也有上限，历史不会无限膨胀；
-     *  · 旧账本没有权重字段时退回原始次数；时间戳缺失时不衰减。
+     *  · 旧账本没有权重字段时按原公式 ln(1+count) × decay 计分，升级瞬间不跳变；
+     *  · 时间戳缺失时不衰减。
      */
     private fun credit(
         count: Int,
@@ -481,9 +467,9 @@ object MirrorScoreboard {
         nowMs: Long,
     ): Double {
         if (count <= 0) return 0.0
-        // 没有权重字段时用原始次数：旧账本的所有事件都与最后一次事件同一时刻，
-        // 不能丢信用，也不能退回线性计数让 verified=50 永久霸榜。
-        val base = if (weight > 0) weight else count.toDouble()
-        return Math.log1p(base * decay(lastEventMs, nowMs))
+        // 旧账本（无权重字段）沿用原公式 ln(1+count) × decay：升级瞬间分数不跳变
+        // （OCR #858：否则 50 次一年前的失败会从约 -14 变成约 -125，触发不必要的换源）。
+        if (weight <= 0) return Math.log1p(count.toDouble()) * decay(lastEventMs, nowMs)
+        return Math.log1p(weight * decay(lastEventMs, nowMs))
     }
 }
