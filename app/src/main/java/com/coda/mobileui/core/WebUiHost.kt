@@ -1207,7 +1207,7 @@ object WebUiHost {
     }
 
     /** 解压 zip 到目标目录；条目路径越界直接跳过。返回 null 表示成功。 */
-    private fun unzip(
+    internal fun unzip(
         zip: File,
         target: File,
     ): String? =
@@ -1217,6 +1217,10 @@ object WebUiHost {
             var entries = 0
             ZipInputStream(java.io.FileInputStream(zip).buffered()).use { zis ->
                 val root = target.canonicalFile
+                // #853：缓冲提到条目循环外，整次解包只分配一次。旧实现每个条目都
+                // ByteArray(64 * 1024)，上限 5000 个条目就是 5000 次 64KB 分配，
+                // 解包期间的 GC 抖动正来自这里。
+                val buffer = ByteArray(64 * 1024)
                 while (true) {
                     val e = zis.nextEntry ?: break
                     entries++
@@ -1232,7 +1236,6 @@ object WebUiHost {
                         out.parentFile?.mkdirs()
                         var entryBytes = 0L
                         FileOutputStream(out).use { output ->
-                            val buffer = ByteArray(64 * 1024)
                             while (true) {
                                 val read = zis.read(buffer)
                                 if (read < 0) break
