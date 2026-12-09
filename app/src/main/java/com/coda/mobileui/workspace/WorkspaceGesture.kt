@@ -181,7 +181,7 @@ internal object WorkspaceGesturePolicy {
         dx: Float,
         dy: Float,
         context: Context,
-    ): Boolean = dx > context.edgePx && abs(dx) > abs(dy)
+    ): Boolean = dx > context.edgePx.toFloat() && abs(dx) > abs(dy)
 
     private fun leftSwipe(
         dx: Float,
