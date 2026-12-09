@@ -1,5 +1,6 @@
 // webui/client.mjs 的单元测试：node --test tools/test_webui_client.mjs
-// 覆盖 #682 截断后签名失效、#683 增量渲染与滚动、#684 单飞串行、#685 发送态、#686 指示灯。
+// 覆盖 #682 截断后签名失效、#683 增量渲染与滚动、#684 单飞串行、#685 发送态、#686 指示灯、
+// #862 成功副作用不得被 DOM 回调抛错反转成「发送失败」。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -392,6 +393,92 @@ test('sender treats a throwing isRunning hook as not running', async () => {
   });
   const r = await sender.send('x');
   assert.equal(r.sent, true);
+});
+
+// #862：成功副作用不能在 try 内，否则 DOM 回调抛错会被重新分类成「发送失败」。
+test('sender reports success when a success-path DOM callback throws', async () => {
+  const alerts = [];
+  const cleared = [];
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: (m) => alerts.push(m),
+    clearInput: () => { cleared.push(1); throw new Error('input node gone'); },
+    refresh: () => {},
+  });
+  const r = await sender.send('hi');
+  assert.deepEqual(r, { sent: true });
+  assert.deepEqual(alerts, [], 'a DOM failure after delivery must not be reported as 发送失败');
+  assert.deepEqual(cleared, [1]);
+});
+
+test('sender still refreshes when clearInput throws', async () => {
+  let refreshed = 0;
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => { throw new Error('input node gone'); },
+    refresh: () => { refreshed++; },
+  });
+  const r = await sender.send('hi');
+  assert.equal(r.sent, true);
+  assert.equal(refreshed, 1, 'clearInput failing must not skip the refresh');
+});
+
+test('sender reports success when refresh throws', async () => {
+  const alerts = [];
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: (m) => alerts.push(m),
+    clearInput: () => {},
+    refresh: () => { throw new Error('render failed'); },
+  });
+  const r = await sender.send('hi');
+  assert.deepEqual(r, { sent: true });
+  assert.deepEqual(alerts, []);
+});
+
+test('sender keeps the network classification when a DOM callback throws too', async () => {
+  const alerts = [];
+  const sender = createSender({
+    post: async () => { throw new Error('offline'); },
+    alert: (m) => alerts.push(m),
+    clearInput: () => { throw new Error('input node gone'); },
+    refresh: () => { throw new Error('render failed'); },
+  });
+  const r = await sender.send('hi');
+  assert.deepEqual(r, { sent: false, reason: 'network' });
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0], /offline/);
+});
+
+test('sender does not run success side effects on HTTP failure', async () => {
+  const cleared = [];
+  let refreshed = 0;
+  const sender = createSender({
+    post: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => cleared.push(1),
+    refresh: () => { refreshed++; },
+  });
+  const r = await sender.send('hi');
+  assert.equal(r.sent, false);
+  assert.deepEqual(cleared, [], 'failed sends must keep the draft');
+  assert.equal(refreshed, 0);
+});
+
+test('sender releases busy even when success side effects throw', async () => {
+  const states = [];
+  const sender = createSender({
+    post: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    alert: () => {},
+    clearInput: () => { throw new Error('input node gone'); },
+    refresh: () => { throw new Error('render failed'); },
+    setBusy: (b) => states.push(b),
+  });
+  const r = await sender.send('hi');
+  assert.equal(r.sent, true);
+  assert.deepEqual(states, [true, false]);
+  assert.equal(sender.busy(), false);
 });
 
 test('sender tolerates non-JSON body', async () => {

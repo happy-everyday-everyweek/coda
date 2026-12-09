@@ -29,15 +29,79 @@ class SettingsStore private constructor(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /**
+     * 固定键设置的内存快照（OCR #898）。
+     *
+     * 主题、字号、宠物、代码显示等固定键会在启动、页面重建与抽屉重绘等热路径上被反复读取，
+     * 每次 getX 都要过 SharedPreferences 的全局锁并复检加载状态。这里在构造时用
+     * `prefs.all` 一次性把固定键读进内存，之后 getter 只读快照（无锁、不碰磁盘），
+     * setter 先更新快照、再异步落盘，同一进程内读写保持一致。
+     *
+     * 只覆盖固定键：`slashRecent` 与 `session_seen_*` 是读-改-写 / 按数量修剪的动态键，
+     * 语义依赖 SharedPreferences 本身，仍直接读写，避免重写它们的并发与淘汰逻辑。
+     */
+    private val snapshot: SettingsMemoryCache =
+        SettingsMemoryCache(
+            prefs.all.filterKeys { it != KEY_SLASH_RECENT && !it.startsWith(KEY_SESSION_SEEN) },
+        )
+
+    /** 写快照与落盘的互斥锁：保证同一键在快照与持久层里的先后顺序一致。 */
+    private val snapshotWriteLock = Any()
+
+    private fun readInt(
+        key: String,
+        def: Int,
+    ): Int = snapshot.getInt(key, def)
+
+    private fun readBoolean(
+        key: String,
+        def: Boolean,
+    ): Boolean = snapshot.getBoolean(key, def)
+
+    private fun readString(
+        key: String,
+        def: String,
+    ): String = snapshot.getString(key, def)
+
+    private fun writeInt(
+        key: String,
+        value: Int,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putInt(key, value).apply()
+        }
+    }
+
+    private fun writeBoolean(
+        key: String,
+        value: Boolean,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putBoolean(key, value).apply()
+        }
+    }
+
+    private fun writeString(
+        key: String,
+        value: String,
+    ) {
+        synchronized(snapshotWriteLock) {
+            snapshot.put(key, value)
+            prefs.edit().putString(key, value).apply()
+        }
+    }
+
     /** 主题模式：随系统 / 浅色 / 深色。读写都收口到合法范围（OCR R1）。 */
     var themeMode: Int
-        get() = prefs.getInt(KEY_THEME_MODE, MODE_SYSTEM).coerceIn(MODE_SYSTEM, MODE_DARK)
-        set(value) = prefs.edit().putInt(KEY_THEME_MODE, value.coerceIn(MODE_SYSTEM, MODE_DARK)).apply()
+        get() = readInt(KEY_THEME_MODE, MODE_SYSTEM).coerceIn(MODE_SYSTEM, MODE_DARK)
+        set(value) = writeInt(KEY_THEME_MODE, value.coerceIn(MODE_SYSTEM, MODE_DARK))
 
     /** 自动取色：开启且系统支持时跟随壁纸取色，否则使用自定义主色。 */
     var autoColor: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_COLOR, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_COLOR, value).apply()
+        get() = readBoolean(KEY_AUTO_COLOR, true)
+        set(value) = writeBoolean(KEY_AUTO_COLOR, value)
 
     /**
      * 自定义主色（对应 ACCENT_THEMES 的下标）。读写都在合法范围内收口。
@@ -46,53 +110,53 @@ class SettingsStore private constructor(
      * 名称取 NAMES、主题取 THEMES、图标套件按同一下标 +1，任一处漏加都会静默错位。
      */
     var accentIndex: Int
-        get() = prefs.getInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices)).apply()
+        get() = readInt(KEY_ACCENT, 0).coerceIn(ACCENT_THEMES.indices)
+        set(value) = writeInt(KEY_ACCENT, value.coerceIn(ACCENT_THEMES.indices))
 
     /** 界面字号档位（对应 FONT_SCALES 的下标）。 */
     var fontScaleIndex: Int
-        get() = prefs.getInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
-        set(value) = prefs.edit().putInt(KEY_FONT_SCALE, value.coerceIn(FONT_SCALES.indices)).apply()
+        get() = readInt(KEY_FONT_SCALE, 1).coerceIn(FONT_SCALES.indices)
+        set(value) = writeInt(KEY_FONT_SCALE, value.coerceIn(FONT_SCALES.indices))
 
     /** 代码显示：显示行号。 */
     var showLineNumbers: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_LINE_NUMBERS, true)
-        set(value) = prefs.edit().putBoolean(KEY_SHOW_LINE_NUMBERS, value).apply()
+        get() = readBoolean(KEY_SHOW_LINE_NUMBERS, true)
+        set(value) = writeBoolean(KEY_SHOW_LINE_NUMBERS, value)
 
     /** 代码显示：长行自动换行。 */
     var wrapLongLines: Boolean
-        get() = prefs.getBoolean(KEY_WRAP_LONG_LINES, false)
-        set(value) = prefs.edit().putBoolean(KEY_WRAP_LONG_LINES, value).apply()
+        get() = readBoolean(KEY_WRAP_LONG_LINES, false)
+        set(value) = writeBoolean(KEY_WRAP_LONG_LINES, value)
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
-        get() = prefs.getInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices)).apply()
+        get() = readInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
+        set(value) = writeInt(KEY_CODE_FONT_SIZE, value.coerceIn(CODE_FONT_SIZES.indices))
 
     /** 浅色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeLightIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices)).apply()
+        get() = readInt(KEY_CODE_THEME_LIGHT, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = writeInt(KEY_CODE_THEME_LIGHT, value.coerceIn(CODE_THEMES.indices))
 
     /** 深色代码主题（对应 CODE_THEMES 的下标）。 */
     var codeThemeDarkIndex: Int
-        get() = prefs.getInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
-        set(value) = prefs.edit().putInt(KEY_CODE_THEME_DARK, value.coerceIn(CODE_THEMES.indices)).apply()
+        get() = readInt(KEY_CODE_THEME_DARK, 0).coerceIn(CODE_THEMES.indices)
+        set(value) = writeInt(KEY_CODE_THEME_DARK, value.coerceIn(CODE_THEMES.indices))
 
     /** 发送消息后自动滚动到底部。 */
     var chatAutoScroll: Boolean
-        get() = prefs.getBoolean(KEY_CHAT_AUTO_SCROLL, true)
-        set(value) = prefs.edit().putBoolean(KEY_CHAT_AUTO_SCROLL, value).apply()
+        get() = readBoolean(KEY_CHAT_AUTO_SCROLL, true)
+        set(value) = writeBoolean(KEY_CHAT_AUTO_SCROLL, value)
 
     /** 输入框即时渲染 Markdown（粗体、标题、代码等边写边生效）。 */
     var inputMarkdownPreview: Boolean
-        get() = prefs.getBoolean(KEY_INPUT_MD_PREVIEW, true)
-        set(value) = prefs.edit().putBoolean(KEY_INPUT_MD_PREVIEW, value).apply()
+        get() = readBoolean(KEY_INPUT_MD_PREVIEW, true)
+        set(value) = writeBoolean(KEY_INPUT_MD_PREVIEW, value)
 
     /** 默认发送模式（0=Yolo，1=Build，2=Chat）。 */
     var defaultSendMode: Int
-        get() = prefs.getInt(KEY_DEFAULT_SEND_MODE, 1).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_DEFAULT_SEND_MODE, value.coerceIn(0, 2)).apply()
+        get() = readInt(KEY_DEFAULT_SEND_MODE, 1).coerceIn(0, 2)
+        set(value) = writeInt(KEY_DEFAULT_SEND_MODE, value.coerceIn(0, 2))
 
     /**
      * 斜杠命令最近使用（最多 5 个，去重）。
@@ -100,6 +164,7 @@ class SettingsStore private constructor(
      * 存储用 JSON 数组：逗号分隔会把含逗号的命令拆成两条，round-trip 不可逆。
      * 旧格式（非 JSON 数组）按逗号读一次，读到时就地迁移成 JSON，避免每次读取
      * 都重复走有损的旧格式；解析失败时退回逗号分隔，不会整条记录丢掉。
+     * 损坏的 JSON 会写一条 WARN 日志（OCR #979），降级不再无声无息。
      */
     var slashRecent: List<String>
         get() {
@@ -109,7 +174,11 @@ class SettingsStore private constructor(
             synchronized(slashLock) {
                 val raw = prefs.getString(KEY_SLASH_RECENT, "") ?: ""
                 if (raw.isEmpty()) return emptyList()
-                val items = SlashRecentCodec.decode(raw)
+                val items =
+                    SlashRecentCodec.decode(raw) { corrupt ->
+                        // 只记长度不记内容：日志目录对外可读，命令名可能来自用户输入。
+                        AppLog.w(TAG, "slash_recent 是损坏的 JSON，已按旧逗号格式抢救（原值 ${corrupt.length} 字符）")
+                    }
                 // 在锁内复核原值：并发 addSlashRecent 已经写成新 JSON 时不能再用
                 // 旧快照覆盖它。addSlashRecent 持锁调用本 getter，锁可重入。
                 if (prefs.getString(KEY_SLASH_RECENT, "") == raw) {
@@ -139,8 +208,8 @@ class SettingsStore private constructor(
 
     /** 工作区根目录；为空表示尚未选定，由默认位置接管。 */
     var workspaceRoot: String
-        get() = prefs.getString(KEY_WORKSPACE_ROOT, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_WORKSPACE_ROOT, value).apply()
+        get() = readString(KEY_WORKSPACE_ROOT, "")
+        set(value) = writeString(KEY_WORKSPACE_ROOT, value)
 
     /** 主题模式对应的 AppCompat 夜间模式。 */
     val nightMode: Int
@@ -156,8 +225,8 @@ class SettingsStore private constructor(
      * 读写在 [normalizeHex] 里归一：去空白、大写、去 #、8 位色值取后 6 位（OCR #896）。
      */
     var customAccentHex: String
-        get() = normalizeHex(prefs.getString(KEY_ACCENT_HEX, "") ?: "")
-        set(value) = prefs.edit().putString(KEY_ACCENT_HEX, normalizeHex(value)).apply()
+        get() = normalizeHex(readString(KEY_ACCENT_HEX, ""))
+        set(value) = writeString(KEY_ACCENT_HEX, normalizeHex(value))
 
     // ---------------------------------------------------------------- 宠物
 
@@ -166,22 +235,22 @@ class SettingsStore private constructor(
         // 默认形象是 Clawd（原项目的默认）。旧版本存过 "coda"，那是我自造的形象、
         // 现在已不存在；读到它时回退到 Clawd，否则会取不到皮肤而整只不显示。
         get() =
-            (prefs.getString(KEY_PET_SKIN, "clawd") ?: "clawd").let {
+            readString(KEY_PET_SKIN, "clawd").let {
                 if (it == "coda" || it.isEmpty()) "clawd" else it
             }
-        set(value) = prefs.edit().putString(KEY_PET_SKIN, value).apply()
+        set(value) = writeString(KEY_PET_SKIN, value)
 
     /** 宠物总开关。关掉后输入框上方不再出现，设置页里的装饰也一并隐藏。 */
     var petEnabled: Boolean
         // 实验性功能统一默认关闭（2026-10-21）：宠物移入实验性分组后，新用户
         // 不再默认看到它；已打开过的用户不受影响（SharedPreferences 里已存 true）。
-        get() = prefs.getBoolean(KEY_PET_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_ENABLED, value).apply()
+        get() = readBoolean(KEY_PET_ENABLED, false)
+        set(value) = writeBoolean(KEY_PET_ENABLED, value)
 
     /** 减少动态效果；跟随系统无障碍设置时可以单独覆盖。 */
     var petReduceMotion: Boolean
-        get() = prefs.getBoolean(KEY_PET_REDUCE_MOTION, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_REDUCE_MOTION, value).apply()
+        get() = readBoolean(KEY_PET_REDUCE_MOTION, false)
+        set(value) = writeBoolean(KEY_PET_REDUCE_MOTION, value)
 
     /**
      * 实际生效的"减少动态效果"。
@@ -206,18 +275,18 @@ class SettingsStore private constructor(
 
     /** 输入框上方。这里是主战场，默认开。 */
     var petInComposer: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_COMPOSER, true)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_COMPOSER, value).apply()
+        get() = readBoolean(KEY_PET_IN_COMPOSER, true)
+        set(value) = writeBoolean(KEY_PET_IN_COMPOSER, value)
 
     /** 宠物设置页顶部那只趴着的。默认开，关掉后连设置页里的装饰也不出现。 */
     var petInSettings: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_SETTINGS, true)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_SETTINGS, value).apply()
+        get() = readBoolean(KEY_PET_IN_SETTINGS, true)
+        set(value) = writeBoolean(KEY_PET_IN_SETTINGS, value)
 
     /** 其它设置页（外观、使用统计等）。默认关，避免到处都有它。 */
     var petInOtherSettings: Boolean
-        get() = prefs.getBoolean(KEY_PET_IN_OTHER_SETTINGS, false)
-        set(value) = prefs.edit().putBoolean(KEY_PET_IN_OTHER_SETTINGS, value).apply()
+        get() = readBoolean(KEY_PET_IN_OTHER_SETTINGS, false)
+        set(value) = writeBoolean(KEY_PET_IN_OTHER_SETTINGS, value)
 
 /** 按场景判断输入框上方要不要显示（总开关 + 场景开关同时成立才显示）。 */
     fun petComposerVisible(): Boolean = petEnabled && petInComposer
@@ -235,8 +304,8 @@ class SettingsStore private constructor(
      * 并在局域网内提供访问。
      */
     var webUiEnabled: Boolean
-        get() = prefs.getBoolean(KEY_WEB_UI_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_WEB_UI_ENABLED, value).apply()
+        get() = readBoolean(KEY_WEB_UI_ENABLED, false)
+        set(value) = writeBoolean(KEY_WEB_UI_ENABLED, value)
 
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
@@ -254,11 +323,16 @@ class SettingsStore private constructor(
     fun fontScaleName(): String = FONT_SCALE_NAMES[fontScaleIndex.coerceIn(FONT_SCALE_NAMES.indices)]
 
     /** 会话最近一次被看到的时间（抽屉里的「已完成」标记据此判断未读）。 */
-    fun sessionSeenAt(sessionId: String): Long = prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
+    fun sessionSeenAt(sessionId: String): Long =
+        synchronized(slashLock) {
+            // 读也进锁（OCR #897）：markSessionSeen 在 slashLock 内写入，这里的读走同一把
+            // 锁才能与之建立 happens-before，避免读到标记前的旧值（尤其写盘/并发线程）。
+            prefs.getLong(KEY_SESSION_SEEN + sessionId, 0L)
+        }
 
     /** 记录会话已被看到（时间取当前时刻，不修剪）。 */
     fun markSessionSeen(sessionId: String) {
-        markSessionSeen(sessionId, System.currentTimeMillis(), null)
+        markSessionSeen(sessionId, System.currentTimeMillis(), null, true)
     }
 
     /**
@@ -271,15 +345,21 @@ class SettingsStore private constructor(
         sessionId: String,
         at: Long,
     ) {
-        markSessionSeen(sessionId, at, null)
+        markSessionSeen(sessionId, at, null, true)
     }
 
-    /** 记录会话已被看到并顺带修剪（时间取当前时刻）。 */
+    /**
+     * 记录会话已被看到并顺带修剪（时间取当前时刻）。
+     *
+     * [liveSessionIds] 必须是**最新**的内核会话列表；[liveSessionIdsFresh] 为 false
+     * 表示这份快照可能过期（只读缓存、启动早期），此时退化为按数量修剪（OCR #900）。
+     */
     fun markSessionSeen(
         sessionId: String,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
     ) {
-        markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds)
+        markSessionSeen(sessionId, System.currentTimeMillis(), liveSessionIds, liveSessionIdsFresh)
     }
 
     /**
@@ -287,12 +367,14 @@ class SettingsStore private constructor(
      *
      * 顺手修剪失效条目：只保留 [liveSessionIds]（当前会话列表）里的标记，
      * 已删除会话的 key 不再永久累积，偏好文件不会无界增长。
-     * 不传列表时退化为按数量修剪（保留最近 [MAX_SEEN_MARKS] 条）。
+     * 不传列表、或列表不新鲜（[liveSessionIdsFresh] 为 false）时退化为按数量修剪
+     * （保留最近 [MAX_SEEN_MARKS] 条），不会按过期快照删掉现存会话的标记。
      */
     fun markSessionSeen(
         sessionId: String,
         at: Long,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
     ) {
         synchronized(slashLock) {
             val key = KEY_SESSION_SEEN + sessionId
@@ -307,7 +389,7 @@ class SettingsStore private constructor(
             val due = nowMs - lastSeenPruneAt > SEEN_PRUNE_INTERVAL_MS
             if (previous == 0L || due) {
                 lastSeenPruneAt = nowMs
-                pruneSessionSeen(editor, liveSessionIds, sessionId)
+                pruneSessionSeen(editor, liveSessionIds, liveSessionIdsFresh, sessionId)
             }
             editor.apply()
         }
@@ -319,10 +401,10 @@ class SettingsStore private constructor(
     /**
      * 修剪失效的已读标记；调用方已持有 [slashLock] 与同一个 editor。
      *
-     * [liveSessionIds] 的**新鲜度契约**（OCR #900）：只有「刚从内核会话列表刷出来」
-     * 的列表才允许传进来。非空但过期的快照仍会删掉「现在存在、但快照里还没有」的
-     * 会话标记——空列表已有退化为按数量修剪的兜底，非空过期快照没有通用判据，
-     * 只能靠调用方只在刷新路径上传列表来保证。启动早期（列表未回填）请传 null。
+     * [liveSessionIds] 的**新鲜度契约**（OCR #900）：按集合修剪只对「刚从内核会话列表
+     * 刷出来」的列表成立——非空但过期的快照会删掉「现在存在、但快照里还没有」的会话
+     * 标记。调用方用 [markSessionSeen] 的 `liveSessionIdsFresh` 声明新鲜度；传 false
+     * 或列表为空时退化为按数量修剪，不按集合删任何 key。
      *
      * [currentSessionId] 永不修剪（OCR R1）：传入的 [liveSessionIds] 可能是过期快照
      * （新会话刚创建、列表还没回填），按集合修剪会把刚写下的当前会话标记删掉；
@@ -332,6 +414,7 @@ class SettingsStore private constructor(
     private fun pruneSessionSeen(
         editor: android.content.SharedPreferences.Editor,
         liveSessionIds: Collection<String>?,
+        liveSessionIdsFresh: Boolean,
         currentSessionId: String,
     ) {
         val seenKeys = prefs.all.keys.filter { it.startsWith(KEY_SESSION_SEEN) }
@@ -339,11 +422,9 @@ class SettingsStore private constructor(
         // 空列表当「未知」处理（OCR #820）：内核刚重启时 zc.sessions 还没
         // 回填，按空集修剪会把所有现存会话的已读标记一次清光，
         // 未读/已完成徽标全部复活。退化为按数量修剪。
-        val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet()
-        if (live != null) {
-            seenKeys.forEach { k ->
-                if (k != currentKey && k.removePrefix(KEY_SESSION_SEEN) !in live) editor.remove(k)
-            }
+        val liveRemovals = seenMarksToPruneAgainstLive(seenKeys, liveSessionIds, liveSessionIdsFresh, currentKey)
+        if (liveRemovals != null) {
+            liveRemovals.forEach { editor.remove(it) }
         } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
             // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
             // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
@@ -368,6 +449,9 @@ class SettingsStore private constructor(
 
     companion object {
         private const val PREFS_NAME = "zcode_ui_settings"
+
+        /** 日志标签：设置解码降级等异常统一归到这里。 */
+        private const val TAG = "SettingsStore"
 
         /** 已读标记的数量上限：超出时按时间淘汰最旧的。 */
         private const val MAX_SEEN_MARKS = 500
@@ -502,6 +586,27 @@ class SettingsStore private constructor(
             if (sizes.size > 1) {
                 val detail = namedSizes.joinToString("/") { "${it.first}=${it.second}" }
                 throw IllegalArgumentException("并列列表必须等长：$detail")
+            }
+        }
+
+        /**
+         * 按实时会话集合挑出要删的已读标记 key（OCR #900）。
+         *
+         * 只看 key 集合与快照，不碰 [SharedPreferences]，所以能在 JVM 单测里钉住
+         * 「当前会话永不删」「快照外的会话才删」以及「过期快照不参与按集合修剪」
+         * 三条。返回 null 表示应退化为按数量修剪（[liveSessionIdsFresh] 为 false，
+         * 或列表为 null/空）。
+         */
+        fun seenMarksToPruneAgainstLive(
+            seenKeys: Collection<String>,
+            liveSessionIds: Collection<String>?,
+            liveSessionIdsFresh: Boolean,
+            currentKey: String,
+        ): List<String>? {
+            if (!liveSessionIdsFresh) return null
+            val live = liveSessionIds?.takeIf { it.isNotEmpty() }?.toHashSet() ?: return null
+            return seenKeys.filter { key ->
+                key != currentKey && key.removePrefix(KEY_SESSION_SEEN) !in live
             }
         }
 
