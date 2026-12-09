@@ -795,7 +795,10 @@ class ZController private constructor(
             "session.titleUpdated" -> {
                 val title = payload.optString("title")
                 val idx = sessions.indexOfFirst { it.id == sid }
-                if (idx >= 0) sessions[idx] = sessions[idx].copy(title = title)
+                if (idx >= 0) {
+                    val info = sessions[idx]
+                    sessions[idx] = info.copy(title = title)
+                }
                 notif { onStateChanged() }
             }
 
