@@ -27,7 +27,25 @@ internal sealed interface AttachmentPage {
     data class Read(
         val payload: ByteArray?,
         val nextOffset: Long?,
-    ) : AttachmentPage
+    ) : AttachmentPage {
+        // data class 自动生成的 equals/hashCode 对 ByteArray 只比引用，字节相同也不相等；
+        // 单测里按值比较应答会永远失败，得按内容比（OCR review）。
+        override fun equals(other: Any?): Boolean =
+            this === other ||
+                (
+                    other is Read &&
+                        nextOffset == other.nextOffset &&
+                        (
+                            if (payload == null || other.payload == null) {
+                                payload == null && other.payload == null
+                            } else {
+                                payload.contentEquals(other.payload)
+                            }
+                        )
+                )
+
+        override fun hashCode(): Int = 31 * (payload?.contentHashCode() ?: 0) + (nextOffset?.hashCode() ?: 0)
+    }
 }
 
 /**
@@ -63,6 +81,15 @@ internal object AttachmentReader {
         done: (ByteArray?) -> Unit,
     ) {
         val out = ByteArrayOutputStream()
+        // done 只允许生效一次：fetch 若因为「错误回调 + 迟到的超时回调」触发两次，
+        // 下游 ZController 会把结果重复 post 到主线程；漏掉又会挂住调用方（OCR review）。
+        var finished = false
+
+        fun finish(result: ByteArray?) {
+            if (finished) return
+            finished = true
+            done(result)
+        }
 
         /** 读到上限后再取 1 字节，用来区分「正好读完」与「确实超限」。 */
         fun probeTail(next: Long) {
@@ -70,9 +97,9 @@ internal object AttachmentReader {
                 val probe = (page as? AttachmentPage.Read)?.payload
                 // 探测路径没有 nextOffset 可看，缺字段就不能声称「已完整」。
                 if (attachmentAtCapIsComplete(probe)) {
-                    done(out.toByteArray())
+                    finish(out.toByteArray())
                 } else {
-                    done(null)
+                    finish(null)
                 }
             }
         }
@@ -81,13 +108,18 @@ internal object AttachmentReader {
             offset: Long,
             pages: Int,
         ) {
-            if (pages > maxPages) {
-                done(null)
+            // 从 0 起算，所以 >= 才是「恰好 maxPages 次取块」；用 > 会多取一块（OCR review）。
+            if (pages >= maxPages) {
+                finish(null)
                 return
             }
-            fetch(offset, chunkBytes) { page ->
+            // 只取到「剩余额度 + 1 字节」：+1 是留一个字节给探测判超限，同时保证
+            // 缓冲区不会被整块撑过 maxBytes（否则多读的字节纯属浪费内存，OCR review）。
+            val remaining = maxBytes - out.size()
+            val limit = minOf(chunkBytes, remaining + 1).coerceAtLeast(1)
+            fetch(offset, limit) { page ->
                 if (page !is AttachmentPage.Read) {
-                    done(null)
+                    finish(null)
                     return@fetch
                 }
                 // 主块路径不靠 dataBase64 判完整性：完整性由 nextOffset 与「偏移是否
@@ -96,11 +128,11 @@ internal object AttachmentReader {
                 val next = page.nextOffset
                 when {
                     // 协议里「读到尾」的表示，与「偏移不前进」不是一回事。
-                    next == null -> done(out.toByteArray())
+                    next == null -> finish(out.toByteArray())
 
                     // 偏移不再前进：内核停滞/协议异常，按旧偏移再请求只会拿到同一块；
                     // 已读内容必然不完整，不能当成功返回（OCR #854）。
-                    next <= offset -> done(null)
+                    next <= offset -> finish(null)
 
                     // 到上限不等于截断（OCR low #854）：文件总大小恰好等于上限时，
                     // 内核仍会给出推进后的偏移，按「到顶即失败」会把这个完整文件判丢。

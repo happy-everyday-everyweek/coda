@@ -143,6 +143,70 @@ class AttachmentReadTest {
     }
 
     @Test
+    fun `done 只会生效一次，重复回调不改变结果`() {
+        // fetch 同时走「错误」和「迟到的成功」两条回调时，不能把失败改写成成功。
+        var result: ByteArray? = null
+        var calls = 0
+        AttachmentReader.read(
+            maxBytes = 8,
+            chunkBytes = 4,
+            fetch = { _, _, onPage ->
+                onPage(AttachmentPage.Failed)
+                onPage(AttachmentPage.Read(ByteArray(4), 4))
+            },
+            done = {
+                result = it
+                calls++
+            },
+        )
+        assertEquals("done 只能回调一次", 1, calls)
+        assertNull(result)
+    }
+
+    @Test
+    fun `AttachmentPage_Read 按内容比较而不是按引用`() {
+        // data class 自动生成的 equals 对 ByteArray 只比引用，会让按值断言失效。
+        assertEquals(
+            AttachmentPage.Read(byteArrayOf(1, 2, 3), 7L),
+            AttachmentPage.Read(byteArrayOf(1, 2, 3), 7L),
+        )
+        assertFalse(
+            AttachmentPage.Read(byteArrayOf(1, 2, 3), 7L) ==
+                AttachmentPage.Read(byteArrayOf(1, 2, 4), 7L),
+        )
+        assertEquals(
+            AttachmentPage.Read(null, null).hashCode(),
+            AttachmentPage.Read(null, null).hashCode(),
+        )
+    }
+
+    @Test
+    fun `取块上限不超过剩余额度，缓冲区不会被整块撑过上限`() {
+        // 上限 10、块长 4：前两块到 8，第三块只该取 3 字节（剩余 2 + 1 字节判超限），
+        // 而不是照旧整块取 4 字节、把缓冲区撑到 12（OCR review）。
+        val kernel = FakeKernel(totalBytes = 100)
+        assertNull(read(kernel, maxBytes = 10, chunkBytes = 4))
+        assertEquals(listOf(0L to 4, 4L to 4, 8L to 3, 11L to 1), kernel.requests)
+    }
+
+    @Test
+    fun `取块次数不超过 maxPages，不会多取一块`() {
+        // 内核一直推进、永远读不到尾时，页数上限必须精确生效：
+        // pages 从 0 起算，maxPages=2 就只允许 2 次取块，用 `>` 会多取一次（OCR review）。
+        val kernel = FakeKernel(totalBytes = 1_000_000, keepAdvancing = true)
+        var result: ByteArray? = null
+        AttachmentReader.read(
+            maxBytes = 1_000_000,
+            chunkBytes = 4,
+            maxPages = 2,
+            fetch = kernel::fetch,
+            done = { result = it },
+        )
+        assertNull(result)
+        assertEquals("maxPages=2 时只允许 2 次取块", 2, kernel.requests.size)
+    }
+
+    @Test
     fun emptyProbeMeansComplete() {
         // 文件大小正好等于上限：再探一块得到空数据，应判完整而不是截断。
         assertTrue(attachmentAtCapIsComplete(ByteArray(0)))
