@@ -162,7 +162,7 @@ jobs:
         run: tools/build-android-wheels.sh
 
       # 手动 APK 也必须带 payload.txt。否则解包校验退化，升级后会继续用旧内核。
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10.33.2
 

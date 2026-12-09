@@ -45,7 +45,7 @@ jobs:
             echo "版本号：$CODE（时间序列 × 2 + 0）"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10.33.2
 
