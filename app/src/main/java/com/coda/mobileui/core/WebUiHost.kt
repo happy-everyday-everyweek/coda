@@ -105,12 +105,15 @@ object WebUiHost {
     /**
      * 带凭据的访问地址：浏览器首次用 `?token=` 换 cookie，之后不必再带。
      * 端口为 0 说明服务没起来。
+     *
+     * 主机按 URL 的 authority 规则写（IPv6 补方括号），否则展示出来的
+     * `http://fd00::1:<port>/` 不是合法 URL，点开也打不开。
      */
     fun accessUrl(host: String): String =
         if (boundPort <= 0 || accessToken.isEmpty()) {
             ""
         } else {
-            "http://$host:$boundPort/?${WebUiAuth.QUERY}=$accessToken"
+            "http://${WebUiOrigin.urlHost(host)}:$boundPort/?${WebUiAuth.QUERY}=$accessToken"
         }
 
     private const val MAX_HEADER_LINE = 8 * 1024
@@ -365,19 +368,42 @@ object WebUiHost {
         AppLog.i("WebUi", "HTTP 服务已停止")
     }
 
-    /** 本机局域网地址列表，供界面展示访问入口。 */
-    fun localAddresses(): List<String> {
-        val out = mutableListOf<String>()
+    /**
+     * 本机局域网地址列表，供界面展示访问入口。
+     *
+     * IPv4 排在前：它是浏览器与局域网设备兼容性最好的一种，展示地址取
+     * `firstOrNull()`，不该让一台双栈机器的 IPv6 地址把 IPv4 顶掉。
+     */
+    fun localAddresses(): List<String> = interfaceHosts(includeLinkLocal = false)
+
+    /**
+     * 来源校验用的本机地址：在 [localAddresses] 之外补上 IPv6 链路本地地址。
+     *
+     * 链路本地地址（`fe80::/10`）只在本链路有效、必须带 zone 才能用，不适合当
+     * 展示入口；但它确实是本机地址，浏览器从 `http://[fe80::…%25wlan0]:<port>/`
+     * 发来的写请求不该被判成跨站。
+     */
+    private fun originHosts(): List<String> = interfaceHosts(includeLinkLocal = true)
+
+    private fun interfaceHosts(includeLinkLocal: Boolean): List<String> {
+        val v4 = mutableListOf<String>()
+        val v6 = mutableListOf<String>()
         runCatching {
             val nis = java.net.NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (ni in nis) {
                 if (!ni.isUp || ni.isLoopback) continue
                 for (ia in ni.inetAddresses) {
-                    if (ia is java.net.Inet4Address && !ia.isLoopbackAddress) out.add(ia.hostAddress ?: continue)
+                    // 回环、通配（0.0.0.0 / ::）、组播都不是可访问的入口。
+                    if (ia.isLoopbackAddress || ia.isAnyLocalAddress || ia.isMulticastAddress) continue
+                    val host = ia.hostAddress ?: continue
+                    when {
+                        ia is java.net.Inet4Address -> v4.add(host)
+                        ia is java.net.Inet6Address && (includeLinkLocal || !ia.isLinkLocalAddress) -> v6.add(host)
+                    }
                 }
             }
         }
-        return out
+        return v4 + v6
     }
 
     private fun acceptLoop(
@@ -515,18 +541,12 @@ object WebUiHost {
             }
             // 跨站写操作一律拒绝：本机浏览器里的任意网页都可能向局域网端口发 POST。
             if (method != "GET" && method != "HEAD" && originHeader != null) {
-                val originHost =
-                    runCatching { java.net.URI(originHeader).host }.getOrNull()?.lowercase()
                 // Origin: null（沙箱 iframe、data:/file: 页面、隐私浏览器）与
                 // 解析失败的 Origin 一律不可信（#773 fail-closed）：旧实现把
                 // null 当本机，跨站写防护对这些来源形同虚设。
-                val local =
-                    originHost != null &&
-                        (
-                            originHost in setOf("localhost", "127.0.0.1", "::1") ||
-                                originHost in localAddresses()
-                        )
-                if (!local) {
+                // 主机比较统一走 WebUiOrigin：IPv6 字面量在 URI 里带方括号、
+                // 且有多种等价写法，字符串直接比会把 http://[::1]:port/ 判成跨站。
+                if (!WebUiOrigin.isLocalOrigin(originHeader) { originHosts() }) {
                     respondJson(output, JSONObject().put("error", "跨站请求被拒绝"), 403)
                     return
                 }
