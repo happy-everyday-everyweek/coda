@@ -177,4 +177,31 @@ class DownloadChunkTest {
     fun `默认并发数保守为 4`() {
         assertEquals(4, ChunkPlan.DEFAULT_CONCURRENCY)
     }
+
+    @Test
+    fun `数组版聚合与列表版口径一致`() {
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        // 数组重载是进度上报热路径用的（避免每次上报装箱成 List），
+        // 钳制口径必须与列表版完全一致。
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(250L, 100L, 0L, 50L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(250L, 100L, 0L, 50L)),
+        )
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(9999L, 9999L, 9999L, 9999L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(9999L, 9999L, 9999L, 9999L)),
+        )
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(-5L, -1L, 0L, 0L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(-5L, -1L, 0L, 0L)),
+        )
+        assertEquals(
+            ChunkPlan.totalSpeed(listOf(1000L, 2000L, 3000L)),
+            ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)),
+        )
+        assertEquals(
+            ChunkPlan.totalSpeed(listOf(1000L, -500L)),
+            ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)),
+        )
+    }
 }

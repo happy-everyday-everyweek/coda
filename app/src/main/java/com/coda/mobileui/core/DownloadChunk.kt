@@ -114,4 +114,23 @@ internal object ChunkPlan {
 
     /** 瞬时速度 = 各块速度之和；负值（时钟回拨等）不拉低总数。 */
     fun totalSpeed(speeds: List<Long>): Long = speeds.sumOf { it.coerceAtLeast(0) }
+
+    /**
+     * 总进度（数组版）：与 [totalDone] 口径完全一致，但直接吃 [LongArray]。
+     *
+     * 进度上报是 250ms 的热路径，调用方快照若用 `List<Long>` 会为每个 Long 装箱、
+     * 再为每次上报新建列表（OCR #848 性能项）。这里给纯算术补数组重载，
+     * 让热路径传裸数组，钳制口径仍然只有这一份实现。
+     */
+    fun totalDone(
+        chunks: List<Chunk>,
+        done: LongArray,
+    ): Long =
+        chunks.sumOf { c ->
+            val d = done.getOrNull(c.index) ?: 0L
+            d.coerceIn(0, c.length)
+        }
+
+    /** 瞬时速度（数组版）：与 [totalSpeed] 口径一致，避免热路径装箱。 */
+    fun totalSpeed(speeds: LongArray): Long = speeds.sumOf { it.coerceAtLeast(0) }
 }

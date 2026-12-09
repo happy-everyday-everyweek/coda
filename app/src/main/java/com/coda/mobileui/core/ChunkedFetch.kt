@@ -300,9 +300,11 @@ internal object ChunkedFetch {
         p: Downloader.Progress?,
     ) {
         if (p == null || total <= 0) return
-        // 先快照成 List 再交给纯算术：负数夹 0、超量夹到块长的口径只由 ChunkPlan 定义。
-        val doneNow = (0 until chunks.size).map { done.get(it) }
-        val speedNow = (0 until chunks.size).map { speeds.get(it) }
+        // 快照成裸数组再交给纯算术：负数夹 0、超量夹到块长的口径只由 ChunkPlan 定义。
+        // 用 LongArray 而不是 List<Long>：进度上报是 250ms 热路径，装箱列表每次
+        // 上报都新建对象（OCR #848 性能项），裸数组无装箱、分配也更轻。
+        val doneNow = LongArray(chunks.size) { done.get(it) }
+        val speedNow = LongArray(chunks.size) { speeds.get(it) }
         // total 是进度回调的契约（done * 100 / total）；块长之和正常就等于 total，
         // 这里再夹一次只是防止调用方给出与 total 不一致的块列表时越界。
         val sum = ChunkPlan.totalDone(chunks, doneNow).coerceAtMost(total)
