@@ -80,6 +80,60 @@ class DiffLinesTest {
     }
 
     @Test
+    fun plainUnifiedDiffSecondFileHeaderIsNotCountedAsChanges() {
+        // diff -u 没有 `diff --git` 前导行（#949）：上一个 hunk 结束后 inHunk 仍为
+        // true，下一个文件的 `--- a/y` / `+++ b/y` 会掉进 '-'/'+' 分支被误计成
+        // 一行删除 + 一行新增，统计虚增。
+        val lines =
+            listOf(
+                "--- a/x.kt\t2026-11-01 10:00:00",
+                "+++ b/x.kt\t2026-11-01 10:01:00",
+                "@@ -1,2 +1,2 @@",
+                "-old",
+                "+new",
+                " same",
+                "--- a/y.kt\t2026-11-01 10:02:00",
+                "+++ b/y.kt\t2026-11-01 10:03:00",
+                "@@ -5,1 +5,2 @@",
+                "-gone",
+                "+one",
+                "+two",
+            )
+        val k = kinds(lines)
+        assertEquals(DiffLineKind.FILE_HEADER, k[0])
+        assertEquals(DiffLineKind.FILE_HEADER, k[1])
+        assertEquals(DiffLineKind.HUNK_HEADER, k[2])
+        assertEquals(DiffLineKind.REMOVED, k[3])
+        assertEquals(DiffLineKind.ADDED, k[4])
+        assertEquals(DiffLineKind.CONTEXT, k[5])
+        // 第二个文件的头两行同样是文件头，不是一行删除 + 一行新增。
+        assertEquals(DiffLineKind.FILE_HEADER, k[6])
+        assertEquals(DiffLineKind.FILE_HEADER, k[7])
+        assertEquals(DiffLineKind.HUNK_HEADER, k[8])
+        assertEquals(DiffLineKind.REMOVED, k[9])
+        assertEquals(DiffLineKind.ADDED, k[10])
+        assertEquals(DiffLineKind.ADDED, k[11])
+
+        val stat = DiffLines.stat(lines)
+        assertEquals(2, stat.removed)
+        assertEquals(3, stat.added)
+    }
+
+    @Test
+    fun hunkContentStartingWithTripleMinusIsNotMistakenForFileSeparator() {
+        // 复位必须只认「`--- ` 紧跟 `+++ `」这一对（#949 的修法）：单看前缀就复位，
+        // 会把 hunk 里删掉一行以 "--- " 开头的内容（如 Markdown 分隔线加文字）
+        // 误判成文件头，反而漏计删除行。这里下一行不是 `+++ `，状态不该复位。
+        val k = kinds(listOf("@@ -1,2 +1,2 @@", "--- old text", " context", "-later"))
+        assertEquals(DiffLineKind.HUNK_HEADER, k[0])
+        assertEquals(DiffLineKind.REMOVED, k[1])
+        assertEquals(DiffLineKind.CONTEXT, k[2])
+        assertEquals(DiffLineKind.REMOVED, k[3])
+        val stat = DiffLines.stat(listOf("@@ -1,2 +1,2 @@", "--- old text", " context", "-later"))
+        assertEquals(2, stat.removed)
+    }
+
+    @Test
     fun statCountsFilesOncePerName() {
         val stat =
             DiffLines.stat(
