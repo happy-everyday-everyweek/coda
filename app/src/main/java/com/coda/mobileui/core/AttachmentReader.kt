@@ -80,7 +80,9 @@ internal object AttachmentReader {
         fetch: (offset: Long, limit: Int, onPage: (AttachmentPage) -> Unit) -> Unit,
         done: (ByteArray?) -> Unit,
     ) {
-        val out = ByteArrayOutputStream()
+        // 上限已知，直接按上限预分配，省掉 ByteArrayOutputStream 反复扩容时的
+        // 多次拷贝与额外一次 toByteArray 拷贝（OCR review，performance）。
+        val out = ByteArrayOutputStream((maxBytes + 1).coerceAtLeast(32))
         // done 只允许生效一次：fetch 若因为「错误回调 + 迟到的超时回调」触发两次，
         // 下游 ZController 会把结果重复 post 到主线程；漏掉又会挂住调用方（OCR review）。
         var finished = false
@@ -127,6 +129,10 @@ internal object AttachmentReader {
                 page.payload?.let { out.write(it) }
                 val next = page.nextOffset
                 when {
+                    // 上限只取了 remaining + 1 字节，若整块都被返回，说明文件本身已经超限：
+                    // 多出的那个字节本身就是「超限」的证据，直接判失败，不能再当作读到尾。
+                    out.size() > maxBytes -> finish(null)
+
                     // 协议里「读到尾」的表示，与「偏移不前进」不是一回事。
                     next == null -> finish(out.toByteArray())
 
@@ -137,7 +143,7 @@ internal object AttachmentReader {
                     // 到上限不等于截断（OCR low #854）：文件总大小恰好等于上限时，
                     // 内核仍会给出推进后的偏移，按「到顶即失败」会把这个完整文件判丢。
                     // 再探 1 字节：没有数据说明正好读完，有数据才是真的超限。
-                    out.size() >= maxBytes -> probeTail(next)
+                    out.size() == maxBytes -> probeTail(next)
 
                     else -> step(next, pages + 1)
                 }

@@ -184,9 +184,11 @@ class AttachmentReadTest {
     fun `取块上限不超过剩余额度，缓冲区不会被整块撑过上限`() {
         // 上限 10、块长 4：前两块到 8，第三块只该取 3 字节（剩余 2 + 1 字节判超限），
         // 而不是照旧整块取 4 字节、把缓冲区撑到 12（OCR review）。
+        // 第三块取到 3 字节后 out.size()=11 > 10，多出的那 1 字节本身就是超限证据，
+        // 直接判失败、不再发探测请求。
         val kernel = FakeKernel(totalBytes = 100)
         assertNull(read(kernel, maxBytes = 10, chunkBytes = 4))
-        assertEquals(listOf(0L to 4, 4L to 4, 8L to 3, 11L to 1), kernel.requests)
+        assertEquals(listOf(0L to 4, 4L to 4, 8L to 3), kernel.requests)
     }
 
     @Test
@@ -204,6 +206,25 @@ class AttachmentReadTest {
         )
         assertNull(result)
         assertEquals("maxPages=2 时只允许 2 次取块", 2, kernel.requests.size)
+    }
+
+    @Test
+    fun `文件比上限多一字节、末块一次取满 remaining 加一 字节时判失败`() {
+        // 上限 8、块长 16：首块 limit = remaining+1 = 9，内核把 9 字节整块返回，
+        // out.size() 到 9 > 8，nextOffset 已是读到尾的 null。旧实现先走「读到尾」分支，
+        // 把这个超限 1 字节的文件当完整返回（OCR review off-by-one）。修复后应判失败。
+        val kernel = FakeKernel(totalBytes = 9)
+        assertNull(read(kernel, maxBytes = 8, chunkBytes = 16))
+        assertEquals(listOf(0L to 9), kernel.requests)
+    }
+
+    @Test
+    fun `文件正好等于上限、末块一次取满剩余额度时仍判完整`() {
+        // 与上一条对照：上限 8、块长 16，文件恰好 8 字节。首块 limit = 9，内核只返回
+        // 8 字节且 nextOffset 为读到尾，out.size() == maxBytes，必须判完整（#854 场景）。
+        val kernel = FakeKernel(totalBytes = 8)
+        assertArrayEquals(ByteArray(8) { (it % 251).toByte() }, read(kernel, maxBytes = 8, chunkBytes = 16))
+        assertEquals(listOf(0L to 9), kernel.requests)
     }
 
     @Test
