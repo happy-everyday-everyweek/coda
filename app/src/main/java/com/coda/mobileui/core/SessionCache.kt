@@ -55,15 +55,16 @@ object SessionCache {
      * 而不是靠约定（OCR low #856）。因此读取的提交点也无需再套 `runCatching`。
      */
     private val readPool =
-        java.util.concurrent.ThreadPoolExecutor(
-            1,
-            1,
-            30L,
-            java.util.concurrent.TimeUnit.SECONDS,
-            java.util.concurrent.LinkedBlockingQueue(),
-        ) { r ->
-            Thread(r, "coda-session-cache-read").apply { isDaemon = true }
-        }.apply { allowCoreThreadTimeOut(true) }
+        java.util.concurrent
+            .ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS,
+                java.util.concurrent.LinkedBlockingQueue(),
+            ) { r ->
+                Thread(r, "coda-session-cache-read").apply { isDaemon = true }
+            }.apply { allowCoreThreadTimeOut(true) }
 
     internal val readIo: java.util.concurrent.Executor = readPool
 
