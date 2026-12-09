@@ -19,7 +19,7 @@ body:
     id: areas
     attributes:
       label: 功能分区
-      description: 可多选，对应仓库的 area 标签。
+      description: 可多选。勾选后由维护者补充对应的 area:* 标签。
       options:
         - label: agent
         - label: workspace
@@ -40,7 +40,7 @@ body:
         - label: 功能异常
         - label: 性能问题
         - label: 构建或打包
-        - label: 安全
+        - label: 安全（请先走私密渠道报告，不要在这里贴漏洞细节）
         - label: 无障碍
         - label: 回归（之前正常）
 
