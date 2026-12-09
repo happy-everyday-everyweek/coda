@@ -21,6 +21,19 @@ class PromptLoadGateTest {
     }
 
     @Test
+    fun `onLoadStarted 关闭已打开的闸门`() {
+        val g = PromptLoadGate()
+        g.onLoaded(PromptRead(text = "disk body", error = null), typedProvider = { "" })
+        assertTrue(g.canSave)
+        // 重新加载：新读取在途期间不允许保存，否则会把编辑框内容覆盖到磁盘（#987）。
+        g.onLoadStarted()
+        assertFalse(g.canSave)
+        // 新读取落地后照常开闸。
+        g.onLoaded(PromptRead(text = "disk body 2", error = null), typedProvider = { "" })
+        assertTrue(g.canSave)
+    }
+
+    @Test
     fun `读到内容且用户没动过时可以保存并回填`() {
         val g = PromptLoadGate()
         val d = g.onLoaded(PromptRead(text = "disk body", error = null), typedProvider = { "" })

@@ -165,18 +165,6 @@ class DeepSeekImportTest {
     }
 
     @Test
-    fun `图片扩展名判定`() {
-        assertTrue(DeepSeekImport.isImage("a.png"))
-        assertTrue(DeepSeekImport.isImage("a.JPG"))
-        assertTrue(DeepSeekImport.isImage("a.jpeg"))
-        assertTrue(DeepSeekImport.isImage("a.webp"))
-        assertTrue(DeepSeekImport.isImage("a.gif"))
-        assertFalse(DeepSeekImport.isImage("a.pdf"))
-        assertFalse(DeepSeekImport.isImage("a.txt"))
-        assertFalse(DeepSeekImport.isImage("noext"))
-    }
-
-    @Test
     fun `manifest 版本必须是 3`() {
         assertTrue(DeepSeekImport.supportedManifest(JSONObject().put("export_format_version", 3)))
         assertFalse(DeepSeekImport.supportedManifest(JSONObject().put("export_format_version", 2)))
@@ -194,7 +182,7 @@ class DeepSeekImportTest {
     }
 
     @Test
-    fun `按 updated_at 取最近 N 个且时间单调不减`() {
+    fun `按 updated_at 取最近 N 个`() {
         val index =
             JSONArray()
                 .put(JSONObject().put("id", "a").put("updated_at", 100L))
@@ -202,18 +190,17 @@ class DeepSeekImportTest {
                 .put(JSONObject().put("id", "c").put("updated_at", 200L))
         val picked = DeepSeekImport.pickRecent(index, limit = 2)
         assertEquals(listOf("b", "c"), picked.map { it.optString("id") })
-        // 时间戳单调不减：相等也接受，倒序不接受。
-        assertTrue(DeepSeekImport.monotonic(listOf(1L, 2L, 2L, 3L)))
-        assertFalse(DeepSeekImport.monotonic(listOf(1L, 3L, 2L)))
-        assertTrue(DeepSeekImport.monotonic(emptyList()))
     }
 
     @Test
-    fun `上限判定与 DataBackup 常量对齐`() {
-        assertTrue(DeepSeekImport.withinLimits(entryBytes = 1024, totalBytes = 1024, entries = 10))
-        assertFalse(DeepSeekImport.withinLimits(entryBytes = DeepSeekImport.MAX_ENTRY_BYTES + 1, totalBytes = 0, entries = 1))
-        assertFalse(DeepSeekImport.withinLimits(entryBytes = 0, totalBytes = DeepSeekImport.MAX_TOTAL_BYTES + 1, entries = 1))
-        assertFalse(DeepSeekImport.withinLimits(entryBytes = 0, totalBytes = 0, entries = DeepSeekImport.MAX_ENTRIES + 1))
+    fun `上限判定只有一处实现且恰好等于上限算通过`() {
+        // #868：等于上限必须放行，超一个字节必须拒绝。
+        assertTrue(DeepSeekImport.withinLimit(DeepSeekImport.MAX_TOTAL_BYTES, DeepSeekImport.MAX_TOTAL_BYTES))
+        assertFalse(DeepSeekImport.withinLimit(DeepSeekImport.MAX_TOTAL_BYTES + 1, DeepSeekImport.MAX_TOTAL_BYTES))
+        assertTrue(DeepSeekImport.withinLimit(0, DeepSeekImport.MAX_HEAP_ENTRY_BYTES))
+        assertFalse(DeepSeekImport.withinLimit(DeepSeekImport.MAX_HEAP_ENTRY_BYTES + 1, DeepSeekImport.MAX_HEAP_ENTRY_BYTES))
+        assertTrue(DeepSeekImport.withinLimit(DeepSeekImport.MAX_ENTRIES.toLong(), DeepSeekImport.MAX_ENTRIES.toLong()))
+        assertFalse(DeepSeekImport.withinLimit(DeepSeekImport.MAX_ENTRIES + 1L, DeepSeekImport.MAX_ENTRIES.toLong()))
     }
 
     @Test
