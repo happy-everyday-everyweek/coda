@@ -93,7 +93,7 @@ jobs:
       # 更早的编译失败不会去传不存在的报告路径。
       - name: 上传单元测试报告（失败时）
         if: failure() && steps.unit-tests.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-test-reports-${{ github.sha }}-attempt${{ github.run_attempt }}
           path: |
@@ -184,7 +184,7 @@ jobs:
             -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
             --stacktrace
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coda-debug-${{ github.ref_name }}-${{ github.sha }}
           path: app/build/outputs/apk/debug/*.apk
