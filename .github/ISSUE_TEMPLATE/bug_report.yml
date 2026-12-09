@@ -1,0 +1,94 @@
+name: Bug 报告
+description: 报告一个可复现的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 请尽量填写完整，便于定位与复现。
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么，影响范围是什么。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: areas
+    attributes:
+      label: 功能分区
+      description: 可多选。勾选后由维护者补充对应的 area:* 标签。
+      options:
+        - label: agent
+        - label: workspace
+        - label: editor
+        - label: files
+        - label: git
+        - label: chat
+        - label: settings
+        - label: bot
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: kind
+    attributes:
+      label: 问题类型
+      options:
+        - label: 功能异常
+        - label: 性能问题
+        - label: 构建或打包
+        - label: 安全（请先走私密渠道报告，不要在这里贴漏洞细节）
+        - label: 无障碍
+        - label: 回归（之前正常）
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: 复现频率
+      options:
+        - 必现
+        - 偶发
+        - 仅出现一次
+
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: 设备型号、Android 版本、应用版本或提交号
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: 可直接拖入图片，或粘贴相关日志。
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 已搜索现有 Issue，未发现重复
+          required: true
