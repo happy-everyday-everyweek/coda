@@ -1,0 +1,190 @@
+name: Build
+
+# 仓库级通用构建验证：任何分支的 push 与 PR 都跑。
+# 编译 Android 源码，并验证 Personal Agent 的 Python 消息入口与宿主工具契约。
+# 可安装产物与版本号、签名、更新清单一律由发布流或手动 APK 构建产出。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_apk:
+        description: 同时构建可安装的 debug APK（仅作为 Actions 产物，不进入 Release）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          # 只装 JDK，不启用内置缓存：它的键按「本仓库全部构建文件哈希」计算，
+          # 任一构建文件改动（如 #880 的 gradle.kts 修复）都会让键失配、缓存全丢，
+          # 冷缓存下插件/依赖解析全部直连官方源，一次网络抖动就整个构建起不来。
+          # 下面的 actions/cache 用固定前缀 + restore-keys 回落：键失配仍能接到
+          # 最近一次缓存；前缀与 setup-java 旧键兼容，dev 的历史缓存可直接续用。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
+
+      - name: 准备 Android SDK
+        id: sdk
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          build-tools: "36.0.0"
+          # compileSdk=36 需要 android.jar；显式装 platform，别指望 runner 镜像自带
+          # 或 AGP 临时下载，保证构建可复现。
+          platforms: "36"
+
+      - name: 编译 Kotlin 与生成 Python 包
+        run: |
+          ./gradlew :app:compileDebugKotlin \
+            -x installDebugPythonRequirements \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
+            --stacktrace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+      - name: 测试 Web 前端逻辑
+        run: node --test tools/test_webui_client.mjs
+
+      # OCR #819：构建脚本测试是纯文本级断言（bash -n、脚本内容检查、纯 Python
+      # 模块加载），不需要重建 payload。放在 compile 前段：常规 push/PR 也能拦住
+      # build-core-payload.sh / lint.sh / wheel 脚本的回归，而不是只在手动 apk
+      # job 里、且要等完整重建之后才暴露一个低级脚本错误。
+      - name: 测试构建脚本
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
+
+      - name: 运行 Kotlin 单元测试
+        id: unit-tests
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            -x installDebugPythonRequirements \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
+            --stacktrace
+      # 失败时上传测试报告：只有命令行摘要看不到断言消息与堆栈，排查全靠猜。
+      # OCR #819：v4 artifact 同一 run 内不可变，re-run 会 409 撞名，把真正的
+      # 测试失败盖住——名字里带上 run_attempt；且只在单测步骤本身失败时上传，
+      # 更早的编译失败不会去传不存在的报告路径。
+      - name: 上传单元测试报告（失败时）
+        if: failure() && steps.unit-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports-${{ github.sha }}-attempt${{ github.run_attempt }}
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest
+          retention-days: 7
+
+      - name: 安装 Personal Agent 测试依赖
+        working-directory: kernel/maibot-lite
+        run: |
+          grep -v '^maim-message' requirements-lite.txt > /tmp/req-nomaim.txt
+          python -m pip install -r /tmp/req-nomaim.txt
+          python -m pip install --no-deps 'maim-message==0.6.8'
+          python -m pip install pytest pytest-asyncio
+
+      - name: 测试 Personal Agent 工具契约
+        working-directory: kernel/maibot-lite
+        run: python -m pytest tests/test_lite_coding_tool.py tests/test_lite_provider_mapping.py -q
+
+  # 只有手动触发并勾选 build_apk 时才打包：分支构建不产可安装产物，更不会进 Release。
+  apk:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYO3_CROSS: "1"
+      PYO3_CROSS_PYTHON_VERSION: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          # 同 compile job：内置缓存键随构建文件变化，改用显式缓存 + 前缀回落。
+
+      - name: 恢复 Gradle 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+            setup-java-Linux-x64-gradle-
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: 准备 Android SDK 与 NDK
+        id: sdk
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          build-tools: "36.0.0"
+          # 打包要 aapt2 链接资源，需要对应的 platform（compileSdk=36）。
+          platforms: "36"
+          ndk: "28.2.13676358"
+
+      - name: 构建 Android 轮子
+        run: tools/build-android-wheels.sh
+
+      # 手动 APK 也必须带 payload.txt。否则解包校验退化，升级后会继续用旧内核。
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.18.0"
+          cache: pnpm
+          cache-dependency-path: kernel/zcode/pnpm-lock.yaml
+
+      - name: 重建内核二进制载荷
+        run: tools/build-core-payload.sh
+
+      - name: 核对内核载荷结构
+        run: python3 tools/verify-sea-payload.py app/src/main/assets/core/zcode
+
+      - name: 构建 APK
+        run: |
+          ./gradlew :app:assembleDebug \
+            -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
+            --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coda-debug-${{ github.ref_name }}-${{ github.sha }}
+          path: app/build/outputs/apk/debug/*.apk
