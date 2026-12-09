@@ -11,7 +11,7 @@ import android.widget.Toast
 import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
-import com.coda.mobileui.core.Workspaces
+import com.coda.mobileui.core.WorkspaceRoots
 import java.io.File
 
 /**
@@ -135,15 +135,20 @@ object DirectoryPicker {
     }
 
     /**
-     * 目标目录是否可用（OCR low #67 的延续）：只读挂载/受保护目录能打开能浏览，
-     * 但 .coda 状态永远存不下。直接复用 [Workspaces.ensureState] 的同一套契约
-     * （建状态目录、校验存在且可写，失败抛错），不再另写一份探测逻辑——两份实现会漂移。
+     * 目标目录是否可用（OCR low #67 的延续 + #958）：只读挂载/受保护目录能打开能浏览，
+     * 但 .coda 状态永远存不下。
+     *
+     * 探测必须**无副作用**：直接复用 [WorkspaceRoots.existsUsable] 的判据
+     * （isDirectory + canWrite），不再调 `Workspaces.ensureState`。这个选择器也用于
+     * 「跳转到目录」「移动到目录」，确认的目标不一定会成为工作区；在这里 mkdirs 出
+     * `.coda`，用户之后放弃回调时就留下一个空状态目录（OCR #958）。真正需要 `.coda`
+     * 的工作区切换由 `Workspaces.ensureState` 在确认要走切换流程时执行
+     * （WorkspaceActivity.switchRootNow 失败会提示且不落设置）。
      * 只捕获 [Exception]：OOM 等致命错误不该被当成「目录不可用」吞掉（与 Workspaces 约定一致）。
      */
     private fun writable(dir: File): Boolean =
         try {
-            Workspaces.ensureState(dir)
-            true
+            WorkspaceRoots.existsUsable(dir)
         } catch (_: Exception) {
             false
         }
@@ -161,8 +166,8 @@ object DirectoryPicker {
         onPicked: (File) -> Unit,
     ) {
         val target = dirOf(sheet) ?: currentDirOf(startAt)
-        // 可写校验要 mkdirs + canWrite（真实磁盘 IO，还会在目标目录里建 .coda），
-        // 不能挂在点击处理的主线程上（OCR #958）：放到后台，回来再走回调。
+        // 可写探测仍是磁盘 IO（isDirectory + canWrite），不能挂在点击处理的主线程上
+        // （OCR #958）：放到后台，回来再走回调。
         Bg.run {
             val ok = writable(target)
             main.post {
