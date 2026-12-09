@@ -49,6 +49,11 @@ concurrency:
 
 jobs:
   code-review:
+    # dev 分支保护的必需检查名是 `OpenCodeReview`。GitHub 用 job 的 name 作为
+    # 检查名，而这个 job 历史上叫 guard/review/code-review，从未产生过
+    # `OpenCodeReview`，必需检查因此永远缺失、PR 一直 BLOCKED。
+    # 显式固定检查名，job id 保持不变。
+    name: OpenCodeReview
     if: |
       github.event_name == 'pull_request_target'
       || (
