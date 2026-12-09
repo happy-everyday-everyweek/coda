@@ -26,6 +26,9 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），
+  # 这个接口要求 actions: read；缺了会 403，门禁变成误判。
+  actions: read
 
 # 同一个 PR 的新审查取消旧的，避免并发跑两遍烧额度。
 concurrency:
@@ -109,7 +112,10 @@ jobs:
       - name: Run OpenCodeReview
         id: ocr
         if: steps.guard.outputs.skip != 'true'
-        uses: alibaba/open-code-review@main
+        # 钉到完整提交 SHA（v1.14.10），不用可变的 main：本步骤能拿到
+        # OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，job 还有 pull-requests: write，上游 main
+        # 一旦被强推或劫持，这些密钥与写权限就会在多仓 PR 上被执行。升级时改 SHA 并核对版本。
+        uses: alibaba/open-code-review@30b060606ce57d6e4bf83348f18cf165ea5b2847 # v1.14.10
         with:
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
@@ -122,7 +128,9 @@ jobs:
           upload_artifacts: 'true'
 
       - name: Enforce severity gate
-        if: steps.guard.outputs.skip != 'true' && steps.ocr.outputs.comments_total != ''
+        # 门禁必须 fail-closed：分支保护把 `OpenCodeReview` 当作 critical/high 的合并拦板，
+        # 审查步骤成功却拿不到结果若 exit 0，等于"没审但放行"。审查成功时无条件执行。
+        if: steps.guard.outputs.skip != 'true' && steps.ocr.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -137,15 +145,15 @@ jobs:
             --jq ".artifacts[] | select(.name | startswith(\"$ARTIFACT_PREFIX\")) | .archive_download_url" \
             | head -1)
           if [ -z "$ARCHIVE_URL" ]; then
-            echo "未找到 OCR 结果 artifact，跳过门禁。"
-            exit 0
+            echo "::error::审查已成功但没找到 OCR 结果 artifact，门禁无法判定，按失败处理。"
+            exit 1
           fi
           gh api "$ARCHIVE_URL" > /tmp/ocr/result.zip
           unzip -o -q /tmp/ocr/result.zip -d /tmp/ocr/unzipped
           RESULT=$(find /tmp/ocr/unzipped -name 'ocr-result.json' | head -1)
           if [ -z "$RESULT" ]; then
-            echo "未找到 ocr-result.json，跳过门禁。"
-            exit 0
+            echo "::error::审查已成功但 artifact 里没有 ocr-result.json，门禁无法判定，按失败处理。"
+            exit 1
           fi
           BLOCKING=$(jq -r '[.comments[]? | select(.severity == "critical" or .severity == "high")] | length' "$RESULT")
           TOTAL=$(jq -r '.comments | length' "$RESULT")
