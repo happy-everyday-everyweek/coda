@@ -148,6 +148,57 @@ class WorkspaceGesturePolicyTest {
     }
 
     @Test
+    fun `upward movement never starts a drag`() {
+        // OCR #994：dy < 0 时旧守卫 `-dx > dy` 恒真，上滑漂移会误开预览。
+        assertEquals(
+            WorkspaceGestureAction.None,
+            WorkspaceGesturePolicy.decideMove(-61f, -200f, ctx()),
+        )
+    }
+
+    @Test
+    fun `upward drift never opens the drawer`() {
+        // dx 过了边缘阈值，但 dy 才是主轴：非会话页不得开抽屉。
+        assertEquals(
+            WorkspaceGestureAction.None,
+            WorkspaceGesturePolicy.decideMove(200f, -400f, ctx(outsideSessionPage = true)),
+        )
+        assertEquals(
+            WorkspaceGestureAction.CancelWorkspace,
+            WorkspaceGesturePolicy.decideUp(200f, -400f, ctx(outsideSessionPage = true)),
+        )
+    }
+
+    @Test
+    fun `upward drift never closes an open drawer`() {
+        assertEquals(
+            WorkspaceGestureAction.None,
+            WorkspaceGesturePolicy.decideMove(-400f, -500f, ctx(drawerOpen = true)),
+        )
+        assertEquals(
+            WorkspaceGestureAction.CancelWorkspace,
+            WorkspaceGesturePolicy.decideUp(-400f, -500f, ctx(drawerOpen = true)),
+        )
+    }
+
+    @Test
+    fun `upward drift never hides the full drawer`() {
+        assertEquals(
+            WorkspaceGestureAction.None,
+            WorkspaceGesturePolicy.decideMove(-400f, -500f, ctx(fullDrawerVisible = true)),
+        )
+    }
+
+    @Test
+    fun `upward flick does not commit the workspace`() {
+        // 旧代码 decideUp 的兜底 leftSwipe 会命中，0.4 >= 0.28 → CommitWorkspace。
+        assertEquals(
+            WorkspaceGestureAction.CancelWorkspace,
+            WorkspaceGesturePolicy.decideUp(-400f, -600f, ctx()),
+        )
+    }
+
+    @Test
     fun `commit threshold is reported once when crossed`() {
         // 左滑是负位移：200px 对应 20%，还没到 28%；400px 对应 40%，已经跨过。
         val fractionUnder = WorkspaceGesturePolicy.fractionOf(-200f, screen)

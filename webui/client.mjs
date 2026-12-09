@@ -170,6 +170,11 @@ export function httpFailureMessage(prefix, r, j) {
 /**
  * 发送器。成功才清空输入框；失败保留原文并给出可诊断的原因。
  * 在途时拒绝第二次发送，避免服务端回「Agent 正在运行中，请先停止」。
+ *
+ * 分类与副作用分两步（#862）：先在 try 里只判定网络/HTTP 结果，成功副作用
+ * （clearInput/refresh）放到受保护区域之外执行。早先它们写在 try 内，DOM
+ * 回调抛错会被 catch 重新分类成「网络失败」，而服务端其实已收下消息、
+ * 输入框甚至已清空，用户看到「发送失败」就会重发。
  */
 export function createSender({ post, alert, clearInput, refresh, setBusy, isRunning }) {
   let busy = false;
@@ -194,27 +199,40 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
     if (busy) return { sent: false, reason: 'busy' };
     busyTo(true);
     try {
-      const r = await post(text);
-      const j = await readJson(r);
-      // HTTP 层失败文案与停止侧共用同一套拼装（服务端 error 优先，其次状态码）。
-      const msg = httpFailureMessage('发送失败', r, j);
-      if (msg) {
-        // alert 同样由调用方注入：若它抛错会被下面的 catch 重新分类成
-        // 「网络失败」，把可诊断的 HTTP 失败盖成断线文案。兜住，分类保持不变。
-        try { alert(msg); } catch (_) {}
-        return { sent: false, reason: 'error' };
+      // 内层 try 只做「请求 + 分类」（#862）：成功副作用留在它之外，DOM 回调
+      // 抛错就不会被下面的 catch 当成网络异常。早先 clearInput/refresh 写在
+      // 这个 try 里，任一 DOM 回调抛错都会提示「发送失败」，而服务端其实已
+      // 收下消息、输入框甚至已清空，用户照着提示就会重发。
+      let outcome;
+      try {
+        const r = await post(text);
+        const j = await readJson(r);
+        // HTTP 层失败文案与停止侧共用同一套拼装（服务端 error 优先，其次状态码）。
+        const msg = httpFailureMessage('发送失败', r, j);
+        if (msg) {
+          // alert 同样由调用方注入：若它抛错会被下面的 catch 重新分类成
+          // 「网络失败」，把可诊断的 HTTP 失败盖成断线文案。兜住，分类保持不变。
+          try { alert(msg); } catch (_) {}
+          outcome = { sent: false, reason: 'error' };
+        } else {
+          outcome = { sent: true };
+        }
+      } catch (e) {
+        // alert 同样由调用方注入：兜住，保证网络失败也稳定返回
+        // { sent: false, reason: 'network' }——否则它抛错会让 send() reject，
+        // 调用方（未 await/catch）拿到 unhandled rejection 还丢掉失败分类。
+        try { alert(failureMessage('发送失败', e)); } catch (_) {}
+        outcome = { sent: false, reason: 'network' };
       }
-      // 成功路径的本地回调：若在这里抛错，会被下面的 catch 重新分类成
-      // 「网络失败」并提示发送失败——而服务端其实已收到消息，会误导重发。
-      try { clearInput(); refresh(); } catch (_) {}
-      return { sent: true };
-    } catch (e) {
-      // alert 同样由调用方注入：兜住，保证网络失败也稳定返回
-      // { sent: false, reason: 'network' }——否则它抛错会让 send() reject，
-      // 调用方（未 await/catch）拿到 unhandled rejection 还丢掉失败分类。
-      try { alert(failureMessage('发送失败', e)); } catch (_) {}
-      return { sent: false, reason: 'network' };
+      // 分类已定：只有确认送达才跑成功副作用，且两个回调各自兜一层——
+      // 一个抛错既不能反转分类，也不能把另一个一起跳过（#862）。
+      if (outcome.sent) {
+        try { clearInput(); } catch (_) {}
+        try { refresh(); } catch (_) {}
+      }
+      return outcome;
     } finally {
+      // busy 在成功副作用之后才放开，与刷新时序保持一致（#970）。
       busyTo(false);
     }
   }

@@ -22,18 +22,18 @@ import org.json.JSONObject
  * 是通道本身不接受结构化内容；要真正保留结构需要扩内核 schema。
  */
 internal object DeepSeekImport {
-    /** 整包解压上限：与 DataBackup 的量级对齐，防止高压缩比包耗尽存储。 */
+    /**
+     * 整包上限：既是所选包文件的大小上限，也是逐会话累计解压字节的上限。
+     * 与 DataBackup 的量级对齐，防止高压缩比包耗尽存储。
+     */
     const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
-
-    /** 单条目解压后上限（磁盘预算，用于 withinLimits 的总量判定）。 */
-    const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
 
     /**
      * 单会话 JSON 的**堆内**上限（#812）。
      *
-     * 256MB 是磁盘预算不是堆预算：Android 典型堆 256-512MB，
-     * ByteArrayOutputStream 翻倍扩容会在远未到 256MB 时就 OOM。
-     * 会话 JSON 几 MB 已属极大，8MB 足够宽裕又不会把进程拖垮。
+     * 条目会被整块读进 ByteArray，所以按堆判而不是按磁盘判：256MB 是磁盘预算，
+     * Android 典型堆只有 256-512MB，ByteArrayOutputStream 翻倍扩容会在远未到
+     * 256MB 时就 OOM。会话 JSON 几 MB 已属极大，8MB 足够宽裕又不会把进程拖垮。
      */
     const val MAX_HEAP_ENTRY_BYTES = 8L * 1024 * 1024
 
@@ -208,12 +208,6 @@ internal object DeepSeekImport {
         return sb.toString().ifEmpty { "未命名会话" }
     }
 
-    /** 图片扩展名判定：只有这几种能作为附件展示，其余生成占位卡片。 */
-    fun isImage(name: String): Boolean {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in setOf("png", "jpg", "jpeg", "webp", "gif")
-    }
-
     fun supportedManifest(manifest: JSONObject): Boolean = manifest.optInt("export_format_version", 0) == 3
 
     /** 是不是 DeepSeek 导出包：要有 v3 manifest 与索引，且不是 Coda 自家包。 */
@@ -234,26 +228,17 @@ internal object DeepSeekImport {
         return all.sortedByDescending { it.optLong("updated_at", 0L) }.take(limit.coerceAtLeast(0))
     }
 
-    /** 时间戳单调不减（相等接受）。导入时要保证会话时间不倒退。 */
-    fun monotonic(timestamps: List<Long>): Boolean = timestamps.zipWithNext().all { (a, b) -> a <= b }
-
     /**
-     * 准入判定：磁盘条目预算与**堆内**预算都要满足（OCR #732）。
+     * 上限判定的**唯一**实现：恰好等于上限算通过，超出即拒（#868）。
      *
-     * 只校验 256MB 的磁盘预算会放行一个在 readBounded 阶段必 OOM 的条目；
-     * [heapEntryBytes] 默认取 [entryBytes]（该条目会被整块读进堆），
-     * 调用方知道真实堆占用时可显式传入。
+     * 导入侧的每个闸门——所选包大小、条目数、单条目堆内字节、累计解压字节——
+     * 都必须走这里，不再各写一套 `>` / `<=`。两套口径即使当下结论相同，
+     * 改一处常量或边界就悄悄分叉，而这类分叉只在真实大包上才会暴露。
      */
-    fun withinLimits(
-        entryBytes: Long,
-        totalBytes: Long,
-        entries: Int,
-        heapEntryBytes: Long = entryBytes,
-    ): Boolean =
-        entryBytes <= MAX_ENTRY_BYTES &&
-            heapEntryBytes <= MAX_HEAP_ENTRY_BYTES &&
-            totalBytes <= MAX_TOTAL_BYTES &&
-            entries <= MAX_ENTRIES
+    fun withinLimit(
+        actual: Long,
+        limit: Long,
+    ): Boolean = actual <= limit
 
     /**
      * 把分支链转成内核可接受的消息序列。

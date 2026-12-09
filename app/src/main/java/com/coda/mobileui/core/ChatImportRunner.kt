@@ -91,13 +91,13 @@ internal object ChatImportRunner {
         return runCatching {
             run {
                 val file = prepared
-                if (file.length() > DeepSeekImport.MAX_TOTAL_BYTES) {
+                if (!DeepSeekImport.withinLimit(file.length(), DeepSeekImport.MAX_TOTAL_BYTES)) {
                     return@run Report(0, 0, emptyList(), DeepSeekImport.Reject.TOO_LARGE)
                 }
                 ZipFile(file).use { zip ->
                     // 直接读中央目录里的条目数（OCR #822）：先 entries().toList()
                     // 会为百万级条目逐个分配对象，恰是这道闸门要挡的 OOM。
-                    if (zip.size() > DeepSeekImport.MAX_ENTRIES) {
+                    if (!DeepSeekImport.withinLimit(zip.size().toLong(), DeepSeekImport.MAX_ENTRIES.toLong())) {
                         return@use Report(0, 0, emptyList(), DeepSeekImport.Reject.TOO_LARGE)
                     }
                     val manifestEntry =
@@ -152,7 +152,7 @@ internal object ChatImportRunner {
                             continue@loop
                         }
                         totalBytes += bytes.size
-                        if (totalBytes > DeepSeekImport.MAX_TOTAL_BYTES) {
+                        if (!DeepSeekImport.withinLimit(totalBytes, DeepSeekImport.MAX_TOTAL_BYTES)) {
                             reasons.add("已达整包解压上限，剩余会话未导入")
                             break@loop
                         }
@@ -220,7 +220,7 @@ internal object ChatImportRunner {
                     val n = input.read(buf)
                     if (n < 0) break
                     total += n
-                    if (total > MAX_META_BYTES) return null
+                    if (!DeepSeekImport.withinLimit(total.toLong(), MAX_META_BYTES.toLong())) return null
                     out.write(buf, 0, n)
                 }
                 out.toString(Charsets.UTF_8.name())
@@ -256,7 +256,7 @@ internal object ChatImportRunner {
             val n = input.read(buf)
             if (n < 0) break
             read += n
-            if (read > limit) throw IllegalStateException("条目超过上限")
+            if (!DeepSeekImport.withinLimit(read, limit)) throw IllegalStateException("条目超过上限")
             out.write(buf, 0, n)
         }
         return out.toByteArray()
@@ -279,7 +279,7 @@ internal object ChatImportRunner {
                 val n = input.read(buf)
                 if (n < 0) break
                 total += n
-                if (total > limit) {
+                if (!DeepSeekImport.withinLimit(total, limit)) {
                     out.close()
                     runCatching { tmp.delete() }
                     throw IllegalStateException("所选文件超过导入上限")
@@ -318,7 +318,9 @@ internal object ChatImportRunner {
     ): Probe =
         runCatching {
             ZipFile(prepared).use { zip ->
-                if (zip.size() > DeepSeekImport.MAX_ENTRIES) return@use Probe(Source.UNKNOWN, 0, 0)
+                if (!DeepSeekImport.withinLimit(zip.size().toLong(), DeepSeekImport.MAX_ENTRIES.toLong())) {
+                    return@use Probe(Source.UNKNOWN, 0, 0)
+                }
                 val names = zip.entries().asSequence().map { it.name }.toList()
                 val manifestEntry = zip.getEntry("manifest.json") ?: return@use Probe(Source.UNKNOWN, 0, 0)
                 val manifest =
