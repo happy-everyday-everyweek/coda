@@ -9,10 +9,16 @@ name: OpenCodeReview
 #
 # 与旧 pr-agent.yml 的区别：不再依赖 GEMINI_API_KEY / DEEPSEEK_API_KEY，
 # 改用 OpenAI 兼容端点，只需配置 OCR_LLM_URL / OCR_LLM_AUTH_TOKEN 两个 secret。
-# 未配置时 job 直接跳过，不会让 PR 变红（与旧行为保持一致，避免阻塞存量 PR）。
+#
+# 触发器：改用 pull_request，不再用 pull_request_target。
+# 原因：公开仓库默认禁止 pull_request_target（"GitHub restricts pull_request_target
+# on public repositories by default"），该策略没有 REST API，只能管理员在网页打开；
+# 在打开之前所有 PR 的必需检查都无法启动。pull_request 不受该策略限制：同仓分支的
+# PR 仍然拿得到 secrets 与 pull-requests: write；fork / dependabot 的 PR 拿不到
+# secrets，由 guard 步骤直接成功跳过，不制造红灯。
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
@@ -26,7 +32,7 @@ concurrency:
   group: >-
     ${{
       (
-        github.event_name == 'pull_request_target'
+        github.event_name == 'pull_request'
         || (
           github.event_name == 'issue_comment'
           && github.event.issue.pull_request
@@ -55,7 +61,7 @@ jobs:
     # 显式固定检查名，job id 保持不变。
     name: OpenCodeReview
     if: |
-      github.event_name == 'pull_request_target'
+      github.event_name == 'pull_request'
       || (
         github.event_name == 'issue_comment'
         && github.event.issue.pull_request
@@ -88,22 +94,35 @@ jobs:
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
 
+      - name: Check secrets
+        id: guard
+        run: |
+          # fork / dependabot 的 PR 不注入 secrets；此时直接成功跳过，
+          # 避免把「无法审查」变成失败，阻塞这些 PR 的其余检查。
+          if [ -z "${{ secrets.OCR_LLM_URL }}" ] || [ -z "${{ secrets.OCR_LLM_AUTH_TOKEN }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::未获得 OCR secrets（fork 或 dependabot PR），本次跳过审查。"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run OpenCodeReview
         id: ocr
+        if: steps.guard.outputs.skip != 'true'
         uses: alibaba/open-code-review@main
         with:
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
-          base_ref: ${{ steps.pr-context.outputs.base_ref }}
-          head_sha: ${{ steps.pr-context.outputs.head_sha }}
+          base_ref: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
+          head_sha: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           # medium / low 路由到 PR 摘要，high / critical 保持行内评论。
           route_severity_below: 'medium'
           upload_artifacts: 'true'
 
       - name: Enforce severity gate
-        if: steps.ocr.outputs.comments_total != ''
+        if: steps.guard.outputs.skip != 'true' && steps.ocr.outputs.comments_total != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
