@@ -80,7 +80,9 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # LLM 端点实测偏慢：拿到响应头就要 120s+，审查任务整体可能到数十分钟。
+    # 超时留足余量，避免审查还没完成就被取消（此前 30 分钟多次被取消）。
+    timeout-minutes: 180
     steps:
       - name: Get PR context
         id: pr-context
@@ -121,6 +123,10 @@ jobs:
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
+          # 单次 LLM 调用给 15 分钟（默认 300s，端点偏慢时不够），
+          # 单个审查任务给 60 分钟（默认 15）。
+          llm_timeout: 900
+          review_task_timeout: 60
           base_ref: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           # medium / low 路由到 PR 摘要，high / critical 保持行内评论。
