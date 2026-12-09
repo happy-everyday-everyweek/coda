@@ -1196,6 +1196,10 @@ class ZController private constructor(
         // 连续触发时读取串行化，工作线程数恒为一。
         // 该字段只暴露 execute、且池活到进程结束，无需 #830 式的 runCatching 兜底。
         SessionCache.readIo.execute {
+            // 读取已串行化后，快速连点会再 enqueue 一条：上一条还在读盘时，这条的
+            // post 反正会被 liveSessionsLoaded/sessions.isNotEmpty() 挡掉，读盘是白做。
+            // 读盘前先复查一次（post 里的复查仍是权威判定，这里只是省掉一次冗余读）。
+            if (liveSessionsLoaded || sessions.isNotEmpty()) return@execute
             val cached = SessionCache.loadSessions(app)
             if (cached.isEmpty()) return@execute
             post {
@@ -1236,6 +1240,10 @@ class ZController private constructor(
         // 快速连点会话时读取串行化，工作线程数恒为一，也不再互相竞争翻转 cacheOnly。
         // 同享窄类型与进程级生命周期，提交点无需 runCatching。
         SessionCache.readIo.execute {
+            // 意图可能已被更新的打开作废（快速切换会话）：这条的 post 会按
+            // !switchGuard.isCurrent(token) 放弃，读盘是白做。读盘前先复查一次，
+            // post 里的复查仍是权威判定。
+            if (!switchGuard.isCurrent(token)) return@execute
             val read = SessionCache.readMessages(app, sessionId)
             // 空列表是合法持久态（消息被清空/删除），必须照样应用（#772）：
             // 否则函数已回报 true、openSession 也已 cb(true)，而界面还停在上一会话。
