@@ -15,14 +15,28 @@ import org.json.JSONArray
 internal object SlashRecentCodec {
     const val MAX_ITEMS = 5
 
-    fun decode(raw: String?): List<String> {
+    /**
+     * 解码存储值。
+     *
+     * [onCorruptJson] 在原值是 JSON 数组形态却解析失败时调用，调用方用它把降级
+     * 记录下来（OCR #979）：能读到损坏的 JSON 本身就是值得留痕的异常，不能静默吞掉。
+     * 旧逗号格式本来就不是 JSON，不算损坏，不会触发回调（含恰好以 `[` 开头的旧命令名）。
+     */
+    fun decode(
+        raw: String?,
+        onCorruptJson: ((String) -> Unit)? = null,
+    ): List<String> {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return emptyList()
         val items =
             runCatching {
                 val arr = JSONArray(text)
                 (0 until arr.length()).map { arr.optString(it) }
-            }.getOrElse { text.split(',') }
+            }.getOrElse {
+                // 损坏的 JSON 数组必然带引号；只有 `[` 前缀却没有引号的值按旧命令名处理。
+                if (text.startsWith("[") && text.contains('"')) onCorruptJson?.invoke(text)
+                text.split(',')
+            }
         return sanitize(items)
     }
 
