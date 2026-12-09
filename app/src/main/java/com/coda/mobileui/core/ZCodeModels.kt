@@ -228,7 +228,9 @@ object ZParse {
             }
 
             "file" -> {
-                val url = o.optString("url")
+                // url 是附件的实际引用：显式 JSON null 会被 optString 读成字面量
+                // "null"（非空，能绕过 isBlank 判断），生成打不开的破损附件（OCR #947）。
+                val url = o.optString("url").takeIf { !o.isNull("url") } ?: ""
                 if (url.isBlank()) {
                     // 空 url 的附件无法渲染或打开，只会留下破损占位：跳过并留痕。
                     AppLog.w("ZParse", "附件缺少 url，跳过：${o.optString("filename")}")
@@ -293,7 +295,9 @@ object ZParse {
                                 !it.isNull("workspacePath")
                             }?.optString("workspacePath")
                             ?.takeIf { it.isNotEmpty() },
-                    titleSource = s.optString("titleSource").takeIf { it.isNotEmpty() },
+                    // titleSource 与相邻字段同属可选展示信息：显式 null 不能落字面量
+                    // "null"，缺失/null 一律视为「没有来源」（OCR #947）。
+                    titleSource = s.optString("titleSource").takeIf { it.isNotEmpty() && !s.isNull("titleSource") },
                 )
         }
         return out
@@ -387,7 +391,14 @@ object ZParse {
         val p = if (!cur.isNull("providerId")) cur.optString("providerId") else ""
         val m = if (!cur.isNull("modelId")) cur.optString("modelId") else ""
         if (p.isEmpty() || m.isEmpty()) return null
-        val level = cur.optJSONObject("options")?.optString("reasoningLevel")?.takeIf { it.isNotEmpty() }
+        // reasoningLevel 是档位键：显式 null 会落字面量 "null"，没有任何模型有
+        // 这个档位，界面会把所有档位都显示成未选中（OCR #947）。
+        val level =
+            cur
+                .optJSONObject("options")
+                ?.takeIf { !it.isNull("reasoningLevel") }
+                ?.optString("reasoningLevel")
+                ?.takeIf { it.isNotEmpty() }
         return Triple(p, m, level)
     }
 
@@ -429,7 +440,8 @@ object ZParse {
                     // 字面量 "null"，与模型选择键的守卫一致（OCR r1）。
                     name = c.optString("name").takeIf { it.isNotEmpty() && !c.isNull("name") } ?: continue,
                     description = c.optString("description").takeIf { it.isNotEmpty() && !c.isNull("description") } ?: "",
-                    inputHint = c.optString("inputHint").takeIf { it.isNotEmpty() },
+                    // inputHint 是输入框占位提示：显式 null 不能渲染成 "null"（OCR #947）。
+                    inputHint = c.optString("inputHint").takeIf { it.isNotEmpty() && !c.isNull("inputHint") },
                 )
         }
         return out
