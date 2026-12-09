@@ -42,17 +42,30 @@ object SessionCache {
      * 之前两条读取路径各自 `Thread { ... }.start()`：快速连点会话、或刷新连续失败时，
      * 每次读取都新建一条裸线程，线程数没有上界，也绕开了写路径统一的执行器纪律。
      * 收口到这一条单线程后，读取自然串行化，连续触发也只存在一个工作线程。
-     * 与 [io] 分开是为了让读不受在途刷盘任务阻塞（反之亦然）。
+     * 与 [io] 分开是为了让读不被在途刷盘的**排队**挡住：写路径的 [scheduleFlush] /
+     * [clear] 会把整段文件 I/O（含 [prune] 的多文件删除）跑在 [io] 线程上，读若共用
+     * 同一条队列就得排在它们后面。这里不宣称「读不受磁盘延迟影响」——读盘本身仍要等 I/O。
      *
-     * 只暴露 [java.util.concurrent.Executor] 的 `execute`：这条池与 [io] 一样活到进程结束、
-     * 从不关闭（关闭后的 `execute` 会抛 RejectedExecutionException，正是 [scheduleFlush] /
+     * 空闲线程 30s 后回收（`allowCoreThreadTimeOut`，同 [Bg] 的 OCR #827 处置）：
+     * 冷启动读完缓存后线程就退出，不必为偶发读取长期留一条线程。
+     *
+     * 只暴露 [java.util.concurrent.Executor] 的 `execute`：这条池与 [io] 一样从不关闭
+     * （关闭后的 `execute` 会抛 RejectedExecutionException，正是 [scheduleFlush] /
      * [clear] 用 `runCatching` 防的那个失败）。用窄类型让编译器挡住误调 `shutdown()`，
      * 而不是靠约定（OCR low #856）。因此读取的提交点也无需再套 `runCatching`。
      */
-    internal val readIo: java.util.concurrent.Executor =
-        Executors.newSingleThreadExecutor { r ->
+    private val readPool =
+        java.util.concurrent.ThreadPoolExecutor(
+            1,
+            1,
+            30L,
+            java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.LinkedBlockingQueue(),
+        ) { r ->
             Thread(r, "coda-session-cache-read").apply { isDaemon = true }
-        }
+        }.apply { allowCoreThreadTimeOut(true) }
+
+    internal val readIo: java.util.concurrent.Executor = readPool
 
     /** 文件名里允许的字符；其余一律替换成下划线。 */
     private val ILLEGAL_FILE_CHARS = Regex("[^A-Za-z0-9_-]")
@@ -205,7 +218,7 @@ object SessionCache {
      * 读回会话列表；没有缓存或缓存损坏时返回空表。
      *
      * 会同步读盘并解析整份 JSON，**必须在后台线程调用**：冷启动路径上主线程只做
-     * [hasSessions] 的 stat 探测，真正的读盘放后台（当前调用方都在独立 Thread 里读）。
+     * [hasSessions] 的 stat 探测，真正的读盘放后台（当前调用方都走 [readIo]）。
      */
     fun loadSessions(ctx: Context): List<ZSessionInfo> {
         val file = File(dirPath(ctx), "sessions.json")
