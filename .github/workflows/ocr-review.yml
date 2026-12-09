@@ -80,7 +80,10 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # LLM 审查大 PR 常跑到 30 分钟以上，原 30 分钟上限会在审查完成前取消作业，
+    # 门禁因此显示 fail（无结论的假失败，如 #856 的 PR #1074）。放宽到 60 分钟，
+    # 保证审查有足够时间跑完再出结论。
+    timeout-minutes: 60
     steps:
       - name: Get PR context
         id: pr-context
