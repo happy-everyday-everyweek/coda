@@ -30,7 +30,8 @@ object Extensions {
         // 只在真的有装载工作要发生时报警（OCR #945）：引擎已装载、分类也注册过时，
         // 下面两步都是廉价空操作，无条件 WARN 会把正常的 UI 访问也刷成噪声，
         // 反而看不出真正的漏网点。附带调用栈便于定位。
-        if (shouldWarnMainThreadLoad(Looper.myLooper() == Looper.getMainLooper(), registered, engine.isLoaded())) {
+        val onMain = Looper.myLooper() == Looper.getMainLooper()
+        if (shouldWarnMainThreadLoad(onMain, registered, engine.isLoaded())) {
             AppLog.w(
                 TAG,
                 "在主线程触发扩展装载，可能造成卡顿；调用栈：${android.util.Log.getStackTraceString(Throwable())}",
