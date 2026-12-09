@@ -9,10 +9,16 @@ name: OpenCodeReview
 #
 # 与旧 pr-agent.yml 的区别：不再依赖 GEMINI_API_KEY / DEEPSEEK_API_KEY，
 # 改用 OpenAI 兼容端点，只需配置 OCR_LLM_URL / OCR_LLM_AUTH_TOKEN 两个 secret。
-# 未配置时 job 直接跳过，不会让 PR 变红（与旧行为保持一致，避免阻塞存量 PR）。
+#
+# 触发器：改用 pull_request，不再用 pull_request_target。
+# 原因：公开仓库默认禁止 pull_request_target（"GitHub restricts pull_request_target
+# on public repositories by default"），该策略没有 REST API，只能管理员在网页打开；
+# 在打开之前所有 PR 的必需检查都无法启动。pull_request 不受该策略限制：同仓分支的
+# PR 仍然拿得到 secrets 与 pull-requests: write；fork / dependabot 的 PR 拿不到
+# secrets，由 guard 步骤直接成功跳过，不制造红灯。
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
@@ -20,13 +26,16 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），
+  # 这个接口要求 actions: read；缺了会 403，门禁变成误判。
+  actions: read
 
 # 同一个 PR 的新审查取消旧的，避免并发跑两遍烧额度。
 concurrency:
   group: >-
     ${{
       (
-        github.event_name == 'pull_request_target'
+        github.event_name == 'pull_request'
         || (
           github.event_name == 'issue_comment'
           && github.event.issue.pull_request
@@ -48,48 +57,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  guard:
-    runs-on: ubuntu-latest
-    permissions: {}
-    timeout-minutes: 5
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
-    steps:
-      - id: check
-        env:
-          OCR_URL: ${{ secrets.OCR_LLM_URL }}
-          OCR_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-        run: |
-          if [ -n "$OCR_URL" ] && [ -n "$OCR_TOKEN" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "未配置 OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，跳过 OCR 审查。"
-          fi
-
-  review:
-    needs: guard
-    if: >
-      needs.guard.outputs.ready == 'true' &&
-      (
-        github.event_name == 'pull_request_target'
-        || (
-          github.event_name == 'issue_comment'
-          && github.event.issue.pull_request
-          && github.event.comment.user.type != 'Bot'
-          && (
-            github.event.comment.author_association == 'MEMBER'
-            || github.event.comment.author_association == 'OWNER'
-            || github.event.comment.author_association == 'COLLABORATOR'
-          )
-          && (
-            startsWith(github.event.comment.body, '/open-code-review')
-            || startsWith(github.event.comment.body, '@open-code-review')
-          )
+  code-review:
+    # dev 分支保护的必需检查名是 `OpenCodeReview`。GitHub 用 job 的 name 作为
+    # 检查名，而这个 job 历史上叫 guard/review/code-review，从未产生过
+    # `OpenCodeReview`，必需检查因此永远缺失、PR 一直 BLOCKED。
+    # 显式固定检查名，job id 保持不变。
+    name: OpenCodeReview
+    if: |
+      github.event_name == 'pull_request'
+      || (
+        github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && (
+          github.event.comment.author_association == 'MEMBER'
+          || github.event.comment.author_association == 'OWNER'
+          || github.event.comment.author_association == 'COLLABORATOR'
+        )
+        && (
+          startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review')
         )
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # LLM 端点实测偏慢：拿到响应头就要 120s+，审查任务整体可能到数十分钟。
+    # 超时留足余量，避免审查还没完成就被取消（此前 30 分钟多次被取消）。
+    timeout-minutes: 180
     steps:
       - name: Get PR context
         id: pr-context
@@ -106,22 +99,44 @@ jobs:
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
 
+      - name: Check secrets
+        id: guard
+        run: |
+          # fork / dependabot 的 PR 不注入 secrets；此时直接成功跳过，
+          # 避免把「无法审查」变成失败，阻塞这些 PR 的其余检查。
+          if [ -z "${{ secrets.OCR_LLM_URL }}" ] || [ -z "${{ secrets.OCR_LLM_AUTH_TOKEN }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::未获得 OCR secrets（fork 或 dependabot PR），本次跳过审查。"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run OpenCodeReview
         id: ocr
-        uses: alibaba/open-code-review@main
+        if: steps.guard.outputs.skip != 'true'
+        # 钉到完整提交 SHA（v1.14.10），不用可变的 main：本步骤能拿到
+        # OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，job 还有 pull-requests: write，上游 main
+        # 一旦被强推或劫持，这些密钥与写权限就会在多仓 PR 上被执行。升级时改 SHA 并核对版本。
+        uses: alibaba/open-code-review@30b060606ce57d6e4bf83348f18cf165ea5b2847 # v1.14.10
         with:
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
-          base_ref: ${{ steps.pr-context.outputs.base_ref }}
-          head_sha: ${{ steps.pr-context.outputs.head_sha }}
+          # 单次 LLM 调用给 15 分钟（默认 300s，端点偏慢时不够），
+          # 单个审查任务给 60 分钟（默认 15）。
+          llm_timeout: 900
+          review_task_timeout: 60
+          base_ref: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
+          head_sha: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           # medium / low 路由到 PR 摘要，high / critical 保持行内评论。
           route_severity_below: 'medium'
           upload_artifacts: 'true'
 
       - name: Enforce severity gate
-        if: steps.ocr.outputs.comments_total != ''
+        # 门禁必须 fail-closed：分支保护把 `OpenCodeReview` 当作 critical/high 的合并拦板，
+        # 审查步骤成功却拿不到结果若 exit 0，等于"没审但放行"。审查成功时无条件执行。
+        if: steps.guard.outputs.skip != 'true' && steps.ocr.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -136,15 +151,15 @@ jobs:
             --jq ".artifacts[] | select(.name | startswith(\"$ARTIFACT_PREFIX\")) | .archive_download_url" \
             | head -1)
           if [ -z "$ARCHIVE_URL" ]; then
-            echo "未找到 OCR 结果 artifact，跳过门禁。"
-            exit 0
+            echo "::error::审查已成功但没找到 OCR 结果 artifact，门禁无法判定，按失败处理。"
+            exit 1
           fi
           gh api "$ARCHIVE_URL" > /tmp/ocr/result.zip
           unzip -o -q /tmp/ocr/result.zip -d /tmp/ocr/unzipped
           RESULT=$(find /tmp/ocr/unzipped -name 'ocr-result.json' | head -1)
           if [ -z "$RESULT" ]; then
-            echo "未找到 ocr-result.json，跳过门禁。"
-            exit 0
+            echo "::error::审查已成功但 artifact 里没有 ocr-result.json，门禁无法判定，按失败处理。"
+            exit 1
           fi
           BLOCKING=$(jq -r '[.comments[]? | select(.severity == "critical" or .severity == "high")] | length' "$RESULT")
           TOTAL=$(jq -r '.comments | length' "$RESULT")
