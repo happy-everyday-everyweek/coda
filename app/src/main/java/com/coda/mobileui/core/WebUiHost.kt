@@ -845,10 +845,15 @@ object WebUiHost {
      * 浏览器把文件名里的空格、中文等编码成 %XX，磁盘上的名字是解码后的原文，
      * 不解码就会 404。路径里的 '+' 是字面量（RFC 3986），不能按 query 的
      * form 规则解成空格；非法转义返回 null，由调用方回 400。
+     *
+     * 解码后的控制字符（`%00` → NUL）必须一并拒绝：`canonicalFile` 遇到内嵌 NUL
+     * 会抛未捕获的 IOException，连接被静默丢弃而不是回 400；字面控制字符同样
+     * 不能进文件名，所以统一按「非法」处理。
      */
     internal fun decodePath(path: String): String? =
         runCatching {
-            java.net.URLDecoder.decode(path.replace("+", "%2B"), "UTF-8")
+            val decoded = java.net.URLDecoder.decode(path.replace("+", "%2B"), "UTF-8")
+            decoded.takeUnless { it.any { c -> c.code < 0x20 || c.code == 0x7F } }
         }.getOrNull()
 
     internal fun serveStatic(

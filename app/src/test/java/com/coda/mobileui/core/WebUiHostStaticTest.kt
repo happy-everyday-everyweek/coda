@@ -80,6 +80,16 @@ class WebUiHostStaticTest {
     }
 
     @Test
+    fun `control characters are rejected after decoding`() {
+        val root = temp.newFolder("dist")
+        // %00 解码成 NUL：canonicalFile 会抛未捕获的 IOException 静默断连，
+        // 必须在 decodePath 阶段就拒绝，回 400 而不是连接被丢弃。
+        assertEquals(400, serve(root, "/a%00b.txt").code)
+        // 字面控制字符同样不能进文件名。
+        assertEquals(400, serve(root, "/a\u0007b.txt").code)
+    }
+
+    @Test
     fun `malformed escapes are rejected`() {
         val root = temp.newFolder("dist")
         assertEquals(400, serve(root, "/bad%zz.txt").code)
