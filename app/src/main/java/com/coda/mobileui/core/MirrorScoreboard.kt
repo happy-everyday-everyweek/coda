@@ -42,13 +42,9 @@ object MirrorScoreboard {
     enum class Net { WIFI, CELLULAR, OTHER }
 
     /**
-     * 一条镜像在某类网络下的累计成绩。
-     *
-     * 次数（[verified] 等）用于展示，也是旧账本没有权重字段时的评分回退值；
-     * 评分真正看的是 [verifiedWeight] 等「按事件年龄加权后的等效次数」。
-     * 只记一个 last*Ms 再对总次数乘一次衰减，等于把所有历史事件都当成最后一次
-     * 事件发生（#858）：静默一年后一次失败会把上百次旧惩罚一起拽回现在。
-     * 权重在每次记账时先按半衰期衰减到当前时刻再加 1，每个事件保留自己的年龄。
+     * 一条镜像在某类网络下的累计成绩。次数（[verified] 等）用于展示，也是旧账本
+     * 无权重字段时的评分回退值；评分看 [verifiedWeight] 等按事件年龄加权的等效次数：
+     * 记账时先按半衰期折算到当前时刻再加 1，每个事件保留自己的年龄（#858）。
      */
     data class Stat(
         val id: String,
@@ -66,12 +62,7 @@ object MirrorScoreboard {
         val lastFailMs: Long = 0,
         /** 最近一次哈希失败的时间戳。与 [lastFailMs] 分开记：两类失败的衰减年龄往往不同步。 */
         val lastHashFailMs: Long = 0,
-        /**
-         * 按事件年龄加权后的累计次数，值就是该类最近一次事件时刻的等效次数
-         * （每次记账时把上次存的值平移衰减到本次事件时刻再加 1）。
-         * 0 表示旧账本没有该字段，评分回退到 [verified] / [hashFailed] / [failed]
-         * 的原始计数并按旧公式衰减。
-         */
+        /** 按事件年龄加权的等效次数（折算到最近一次事件时刻）。0 表示旧账本无此字段，回退原始计数。 */
         val verifiedWeight: Double = 0.0,
         val hashFailedWeight: Double = 0.0,
         val failedWeight: Double = 0.0,
@@ -290,11 +281,8 @@ object MirrorScoreboard {
 
     /**
      * 把一次下载结果并入 [stat]，不落盘，便于单测。
-     *
-     * 关键在 [promoteWeight]：只把「本次同类事件」已有的权重按半衰期折算到 [nowMs]，
-     * 再加这一次的 1；其他计数器保持各自最后事件时刻的权重不动，打分时再按各自
-     * 年龄衰减。旧实现只更新 last*Ms 再用 ln(1+总数) 乘一次衰减，等价于把所有
-     * 历史事件都当成刚发生——静默越久，一次新事件复活的旧账越多（#858）。
+     * 只把「本次同类事件」的权重按半衰期折算到 [nowMs] 再加 1，其余计数器不动，
+     * 打分时各自再按年龄衰减；旧实现把所有历史当成刚发生，一次新事件会复活整段旧账（#858）。
      */
     internal fun advance(
         stat: Stat,
@@ -303,11 +291,9 @@ object MirrorScoreboard {
         bytes: Long = 0,
         elapsedMs: Long = 0,
     ): Stat =
-        // 每个分支只 copy 自己动到的字段，不先镜像全部字段再整体回写：
-        // 那样 Stat 新增字段时极易出现「改了 var 忘了列进 copy」的静默丢值（OCR #858）。
+        // 各分支只 copy 自己动到的字段，避免整体镜像再回写时漏列新增字段（OCR #858）。
         when (outcome) {
-            // 先把旧权重衰减到本次事件时刻，再加本次事件；等价于每个事件
-            // 独立按自己的年龄计权，而不是把总次数整体拽到 now。
+            // 旧权重折算到本次事件时刻后再加本次事件，各自按年龄计权。
             Outcome.VERIFIED -> {
                 stat.copy(
                     verified = stat.verified + 1,
@@ -319,7 +305,7 @@ object MirrorScoreboard {
                 )
             }
 
-            // 哈希失败与硬失败分开记账，两类计数器各自衰减，互不刷新对方的年龄。
+            // 哈希与硬失败分开记账，两类计数器各自衰减、互不刷新年龄。
             Outcome.HASH_FAILED -> {
                 stat.copy(
                     hashFailed = stat.hashFailed + 1,
@@ -339,13 +325,9 @@ object MirrorScoreboard {
         }
 
     /**
-     * 把上次记账存下的权重折算到本次事件时刻，返回落到 [nowMs] 的等效次数。
-     *
-     * 权重字段（[Stat.verifiedWeight] 等）是「换算到该计数器最近一次事件时刻」的等效次数：
-     * 带权重的条目按半衰期衰减到 now 再相加，每个事件由此只按自己的年龄计权。
-     * 旧账本没有权重字段时，存盘口径是压缩后的 ln(1+count)，必须先反解
-     * exp(x)-1 得到等效次数（OCR #858：100 次旧失败若把 ln 值当次数，会变成 e^100），
-     * 但在该时刻与 now 之间只衰减一次——它还没有经历过任何按年龄的衰减。
+     * 把上次记账存下的权重折算到本次事件时刻的等效次数。带权重条目直接按半衰期衰减；
+     * 旧账本无权重时存盘口径是 ln(1+count)，先反解 exp(x)-1 再只衰减一次——
+     * 把压缩值当次数会放大成 e^100（OCR #858）。
      */
     private fun promoteWeight(
         weight: Double,
@@ -368,7 +350,6 @@ object MirrorScoreboard {
         return Math.pow(0.5, ageDays / 7.0)
     }
 
-    /** 备份一份解析失败的账本；已有备份时保留最早那份。 */
     /** 备份损坏原件；返回是否已有可用副本（新拷成功或副本已存在）。 */
     private fun backupCorrupt(f: File): Boolean =
         runCatching {
@@ -453,12 +434,9 @@ object MirrorScoreboard {
     }
 
     /**
-     * 把一个计数器的加权次数折算成「当前有效信用」：
-     *  · 权重是最近一次同类事件时刻的等效次数（见 [advance]），这里按年龄再衰到 now，
-     *    于是每个事件只按自己的年龄计权；
-     *  · 对数压缩 ln(1+w)：即使事件频繁，有效权重也有上限，历史不会无限膨胀；
-     *  · 旧账本没有权重字段时按原公式 ln(1+count) × decay 计分，升级瞬间不跳变；
-     *  · 时间戳缺失时不衰减。
+     * 把计数器的加权次数折算成当前有效信用：权重按年龄再衰到 now，使每个事件只按自己的
+     * 年龄计权；对数压缩 ln(1+w) 限制历史膨胀。旧账本无权重时按原公式 ln(1+count)×decay，
+     * 升级瞬间分数不跳变；时间戳缺失不衰减。
      */
     private fun credit(
         count: Int,
@@ -467,8 +445,7 @@ object MirrorScoreboard {
         nowMs: Long,
     ): Double {
         if (count <= 0) return 0.0
-        // 旧账本（无权重字段）沿用原公式 ln(1+count) × decay：升级瞬间分数不跳变
-        // （OCR #858：否则 50 次一年前的失败会从约 -14 变成约 -125，触发不必要的换源）。
+        // 旧账本沿用原公式 ln(1+count)×decay，升级瞬间分数不跳变（OCR #858）。
         if (weight <= 0) return Math.log1p(count.toDouble()) * decay(lastEventMs, nowMs)
         return Math.log1p(weight * decay(lastEventMs, nowMs))
     }
