@@ -309,8 +309,7 @@ internal object AssetFetcher {
             if (kept.isFile && verify(kept, spec, cancel)) {
                 when (val retry = AssetPlacement.place(kept, target)) {
                     is AssetPlacement.Result.Placed -> {
-                        // 分片已改名上线，sidecar 留着会变成永久孤儿（sweep 只扫 .part）。
-                        runCatching { ResumeState.sidecarFor(kept).delete() }
+                        deleteSidecarAfterPlacement(kept)
                         onLog("重试写入成功：${target.name}")
                         return true
                     }
@@ -377,8 +376,7 @@ internal object AssetFetcher {
         if (!verify(part, spec, cancel)) return PartReuse.NONE
         return when (val placed = AssetPlacement.place(part, target)) {
             is AssetPlacement.Result.Placed -> {
-                // 分片已改名上线，sidecar 留着会变成永久孤儿（sweep 只扫 .part）。
-                runCatching { ResumeState.sidecarFor(part).delete() }
+                deleteSidecarAfterPlacement(part)
                 AppLog.i(TAG, "复用已校验分片就位 ${target.name} 体积=${placed.bytes}")
                 onLog("复用已校验分片：${target.name}")
                 PartReuse.PLACED
@@ -392,6 +390,17 @@ internal object AssetFetcher {
                 PartReuse.PLACEMENT_FAILED
             }
         }
+    }
+
+    /**
+     * 分片成功上线后清掉它的续传 sidecar。
+     *
+     * 分片已被 rename 成 target，sidecar（`.dlstate`）留下来就是永久孤儿——
+     * sweep 只扫 `.part`，扫不到它。复用与「校验通过后重试就位」两条成功路径
+     * 都走这里，避免以后改 sidecar 命名/清扫逻辑时漏改其中一处。
+     */
+    private fun deleteSidecarAfterPlacement(part: File) {
+        runCatching { ResumeState.sidecarFor(part).delete() }
     }
 
     // ---------- 校验 ----------
