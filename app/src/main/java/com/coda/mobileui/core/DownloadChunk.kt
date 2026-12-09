@@ -96,15 +96,13 @@ internal object ChunkPlan {
      * 100%），对负数按 0 算。这里只是展示层的夹取：ChunkedFetch 的写入量被
      * `minOf(buf.size, left)` 约束，单块 done 不会真的超过块长，超量值的现实来源
      * 是损坏的 sidecar。可信性判定在 [ChunkResume.adopt]（OCR #913），不靠这里兜底。
+     *
+     * 冷路径（续传日志、收尾汇总）仍用 List 入参，直接委托数组版，钳制口径全模块只有一份实现。
      */
     fun totalDone(
         chunks: List<Chunk>,
         done: List<Long>,
-    ): Long =
-        chunks.sumOf { c ->
-            val d = done.getOrNull(c.index) ?: 0L
-            d.coerceIn(0, c.length)
-        }
+    ): Long = totalDone(chunks, done.toLongArray())
 
     /** 全部块都完成才算整单完成。空块列表不算完成。 */
     fun allDone(
@@ -112,15 +110,12 @@ internal object ChunkPlan {
         done: List<Long>,
     ): Boolean = chunks.isNotEmpty() && chunks.all { c -> (done.getOrNull(c.index) ?: 0L) >= c.length }
 
-    /** 瞬时速度 = 各块速度之和；负值（时钟回拨等）不拉低总数。 */
-    fun totalSpeed(speeds: List<Long>): Long = speeds.sumOf { it.coerceAtLeast(0) }
-
     /**
-     * 总进度（数组版）：与 [totalDone] 口径完全一致，但直接吃 [LongArray]。
+     * 总进度（数组版）：钳制口径的唯一实现，热路径直接吃 [LongArray]。
      *
      * 进度上报是 250ms 的热路径，调用方快照若用 `List<Long>` 会为每个 Long 装箱、
-     * 再为每次上报新建列表（OCR #848 性能项）。这里给纯算术补数组重载，
-     * 让热路径传裸数组，钳制口径仍然只有这一份实现。
+     * 再为每次上报新建列表（OCR #848 性能项）。热路径传裸数组，无装箱、分配更轻；
+     * List 版冷路径委托到这里，负数夹 0、超量夹到块长的口径只此一份。
      */
     fun totalDone(
         chunks: List<Chunk>,
@@ -131,6 +126,6 @@ internal object ChunkPlan {
             d.coerceIn(0, c.length)
         }
 
-    /** 瞬时速度（数组版）：与 [totalSpeed] 口径一致，避免热路径装箱。 */
+    /** 瞬时速度 = 各块速度之和；负值（时钟回拨等）不拉低总数。热路径用裸数组，无装箱。 */
     fun totalSpeed(speeds: LongArray): Long = speeds.sumOf { it.coerceAtLeast(0) }
 }

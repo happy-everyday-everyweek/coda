@@ -220,4 +220,24 @@ class ChunkedFetchTest {
         // 与 ChunkPlan.totalDone/totalSpeed 一致：9999 夹到块长 250、-5 按 0、-100 速度按 0。
         assertEquals(Triple(500L, 1000L, 3000L), reported)
     }
+
+    @Test
+    fun `进度聚合对长度不足的快照不越界`() {
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        // reportAggregated 是 internal、可被单测直接调用，会绕过 run() 入口的长度守卫。
+        // 快照按长度逐项判界，缺失项按 0，与 ChunkPlan.totalDone 的 getOrNull 口径一致，
+        // 不能在工作线程里抛 IndexOutOfBounds（OCR #848）。
+        val done = AtomicLongArray(longArrayOf(250L, 100L)) // 只有 2 条，chunks 有 4 块
+        val speeds = AtomicLongArray(longArrayOf(1000L)) // 只有 1 条
+        var reported: Triple<Long, Long, Long>? = null
+        ChunkedFetch.reportAggregated(
+            chunks = chunks,
+            done = done,
+            speeds = speeds,
+            total = 1000,
+            p = Downloader.Progress { d, t, s -> reported = Triple(d, t, s) },
+        )
+        // 缺项按 0：进度 = 250+100+0+0，速度 = 1000+0+0+0。
+        assertEquals(Triple(350L, 1000L, 1000L), reported)
+    }
 }

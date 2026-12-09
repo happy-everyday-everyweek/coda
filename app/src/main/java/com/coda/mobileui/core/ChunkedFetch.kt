@@ -303,8 +303,11 @@ internal object ChunkedFetch {
         // 快照成裸数组再交给纯算术：负数夹 0、超量夹到块长的口径只由 ChunkPlan 定义。
         // 用 LongArray 而不是 List<Long>：进度上报是 250ms 热路径，装箱列表每次
         // 上报都新建对象（OCR #848 性能项），裸数组无装箱、分配也更轻。
-        val doneNow = LongArray(chunks.size) { done.get(it) }
-        val speedNow = LongArray(chunks.size) { speeds.get(it) }
+        // 逐项判长度而非裸 get：reportAggregated 已扩成 internal 且被单测直接调用，
+        // 会绕过 run() 入口的长度守卫；长度不符时缺项按 0，与 ChunkPlan.totalDone 的
+        // getOrNull 口径一致，不在工作线程里抛 IndexOutOfBounds（OCR #848）。
+        val doneNow = LongArray(chunks.size) { if (it < done.length()) done.get(it) else 0L }
+        val speedNow = LongArray(chunks.size) { if (it < speeds.length()) speeds.get(it) else 0L }
         // total 是进度回调的契约（done * 100 / total）；块长之和正常就等于 total，
         // 这里再夹一次只是防止调用方给出与 total 不一致的块列表时越界。
         val sum = ChunkPlan.totalDone(chunks, doneNow).coerceAtMost(total)

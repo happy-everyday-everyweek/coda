@@ -167,10 +167,10 @@ class DownloadChunkTest {
 
     @Test
     fun `速度聚合是各块速度之和`() {
-        assertEquals(6000L, ChunkPlan.totalSpeed(listOf(1000L, 2000L, 3000L)))
-        assertEquals(0L, ChunkPlan.totalSpeed(emptyList()))
+        assertEquals(6000L, ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)))
+        assertEquals(0L, ChunkPlan.totalSpeed(longArrayOf()))
         // 负速度（时钟回拨等）不拉低总数。
-        assertEquals(1000L, ChunkPlan.totalSpeed(listOf(1000L, -500L)))
+        assertEquals(1000L, ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)))
     }
 
     @Test
@@ -181,8 +181,8 @@ class DownloadChunkTest {
     @Test
     fun `数组版聚合与列表版口径一致`() {
         val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
-        // 数组重载是进度上报热路径用的（避免每次上报装箱成 List），
-        // 钳制口径必须与列表版完全一致。
+        // 数组重载是进度上报热路径用的（避免每次上报装箱成 List），List 版冷路径
+        // 委托到数组版，钳制口径必须完全一致（回归守卫，防止两处口径漂移）。
         assertEquals(
             ChunkPlan.totalDone(chunks, listOf(250L, 100L, 0L, 50L)),
             ChunkPlan.totalDone(chunks, longArrayOf(250L, 100L, 0L, 50L)),
@@ -195,13 +195,8 @@ class DownloadChunkTest {
             ChunkPlan.totalDone(chunks, listOf(-5L, -1L, 0L, 0L)),
             ChunkPlan.totalDone(chunks, longArrayOf(-5L, -1L, 0L, 0L)),
         )
-        assertEquals(
-            ChunkPlan.totalSpeed(listOf(1000L, 2000L, 3000L)),
-            ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)),
-        )
-        assertEquals(
-            ChunkPlan.totalSpeed(listOf(1000L, -500L)),
-            ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)),
-        )
+        // totalSpeed 只保留数组版（热路径无装箱），这里直接钉住钳制口径。
+        assertEquals(6000L, ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)))
+        assertEquals(1000L, ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)))
     }
 }
