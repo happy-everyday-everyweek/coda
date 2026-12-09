@@ -3,6 +3,7 @@ package com.coda.mobileui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -100,5 +101,22 @@ class SettingsNavStackTest {
     fun decodeOfBlankIsNullSafe() {
         assertTrue(SettingsNavStack.decode(null).isEmpty())
         assertTrue(SettingsNavStack.decode("").isEmpty())
+    }
+
+    @Test
+    fun constructorRejectsEmptyRoot() {
+        // OCR #890：空 root 经 encode() 会变成空串，restore 后整个栈丢失、退回 fallback，
+        // 所以构造入口必须和 push() 一样 fail-fast，不能绕过 isValidPage 防线。
+        assertThrows(IllegalArgumentException::class.java) {
+            SettingsNavStack("")
+        }
+    }
+
+    @Test
+    fun constructorRejectsRootWithSeparator() {
+        // OCR #890：含 SEP 的 root 经 encode→decode 会被拆成两层，同样破坏无损往返契约。
+        assertThrows(IllegalArgumentException::class.java) {
+            SettingsNavStack("a\u0000b")
+        }
     }
 }
