@@ -273,8 +273,9 @@ internal object SilentUpdater {
      * [deliver] 切主线程用的是异步 post：入队时文件还在，轮到执行时系统可能已经
      * 清理了缓存目录，回调就会拿到一个已消失的 File——这正是 [Ready.usable] 要
      * 防的场景，只在生产侧检查一次不够。这里在调用回调的这一刻再验一次，失效就
-     * 放弃交付并记日志，调用方随后会走 [takeReady]/重新检查，而不是把一个不存在的
-     * 文件交给界面。
+     * 放弃交付并记日志。此时不会有任何回调（与静默路径的其他失败一致：不重试、
+     * 不提示），失效快照要等用户在设置页手动检查时由 [takeReady] 清理并复位闸门，
+     * 下一次 checkAndFetch 才会重新走完整流程。
      */
     internal fun deliverNow(
         callback: (UpdateChecker.Result, File) -> Unit,
