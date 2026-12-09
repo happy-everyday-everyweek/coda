@@ -851,10 +851,14 @@ object WebUiHost {
      * 不能进文件名，所以统一按「非法」处理。
      */
     internal fun decodePath(path: String): String? =
-        runCatching {
+        try {
             val decoded = java.net.URLDecoder.decode(path.replace("+", "%2B"), "UTF-8")
             decoded.takeUnless { it.any { c -> c.code < 0x20 || c.code == 0x7F } }
-        }.getOrNull()
+        } catch (_: IllegalArgumentException) {
+            // 只吞 URLDecoder 对畸形转义抛的 IllegalArgumentException；
+            // 不吞 runCatching 会掩盖的 Error（OOM/StackOverflow 等），让它们照常传播。
+            null
+        }
 
     internal fun serveStatic(
         output: java.io.OutputStream,
