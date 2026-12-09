@@ -799,9 +799,13 @@ class ZController private constructor(
             }
 
             "session.titleUpdated" -> {
-                val title = payload.optString("title")
+                // 缺失与显式 null 都不能当「清空标题」：optString 对两者都返回 ""，
+                // 无条件写会用空串把已有标题抹掉。与快照分支的 parseTitleFromSnapshot
+                // 语义一致：缺失/null 保持原样，只有显式非空值才更新。
+                val title =
+                    payload.optString("title").takeIf { payload.has("title") && !payload.isNull("title") }
                 val idx = sessions.indexOfFirst { it.id == sid }
-                if (idx >= 0) {
+                if (idx >= 0 && title != null) {
                     val info = sessions[idx]
                     sessions[idx] = info.copy(title = title)
                 }

@@ -385,7 +385,10 @@ object ZParse {
                     label = m.optString("label").takeIf { it.isNotEmpty() && !m.isNull("label") } ?: modelId,
                     providerLabel = m.optString("providerLabel").takeIf { it.isNotEmpty() && !m.isNull("providerLabel") },
                     contextWindow = m.optInt("contextWindow", 0),
-                    levels = levels,
+                    // levels 是只读契约的一部分：解析时传入的是局部 ArrayList，
+                    // 直接持有引用会让 copy() 共享同一可变列表，字段改 val 后仍可被
+                    // 外部改写。落地前做一次防御性拷贝（OCR #948 / #1067 review）。
+                    levels = levels.toList(),
                     defaultLevel = reasoning?.takeIf { !it.isNull("defaultLevel") }?.optString("defaultLevel")?.takeIf { it.isNotEmpty() },
                 )
         }
