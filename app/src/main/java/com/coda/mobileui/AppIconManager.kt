@@ -76,8 +76,11 @@ object AppIconManager {
      * 各自演化——#887 正是因为 `apply()` 的两处漏了日志、只修了 `applyWith` 一处。
      *
      * [message] 用 lambda 传，只有真的失败时才拼字符串。
+     *
+     * `inline`：`applyWith` 里最多调用 9 次，内联后调用点不再为两个 lambda 各分配
+     * 一个 Function 对象；函数体很小，内联代价可以忽略。
      */
-    private fun loggedOrFalse(
+    private inline fun loggedOrFalse(
         message: () -> String,
         block: () -> Boolean,
     ): Boolean =
@@ -129,7 +132,10 @@ object AppIconManager {
         val targetComponent = ComponentName(packageName, "$packageName.${ALIASES[target]}")
         // 读取当前状态失败（binder 拒绝、SecurityException 等）时按“未启用”处理，
         // 但必须把根因记进日志：否则与普通的“未启用”无从区分，重跑后现场仍无法定位。
-        val targetEnabled = loggedOrFalse({ "读取目标别名启用状态失败（槽位 $target）" }) { isEnabled(manager, targetComponent) }
+        val targetEnabled =
+            loggedOrFalse({ "读取目标别名启用状态失败（槽位 $target）" }) {
+                isEnabled(manager, targetComponent)
+            }
         if (shouldSkip(target, prefs.getInt(KEY_APPLIED, -1), targetEnabled)) return
 
         val allOk =
