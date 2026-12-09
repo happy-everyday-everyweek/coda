@@ -1,0 +1,73 @@
+name: PR Agent (LLM, optional)
+
+# 可选的 LLM 审查。仓库没配 `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` 时整个 job 直接跳过，
+# 不会让 PR 变红。配好任一 key 后即可自动评论：摘要、逐行建议、改动描述。
+# 评论触发只认 PR 上以 `/` 开头的命令评论，避免普通 issue 或闲聊评论也跑一遍付费 LLM。
+#
+# 不花钱的取法（按易用程度）：
+#   1) 装 CodeRabbit App（开源仓库免费，零配置，见 docs/pr-review.md）
+#   2) 装 Gemini Code Assist App（个人免费额度，零配置）
+#   3) 用本文件：Google AI Studio 的 Gemini 免费额度 / DeepSeek 的低价额度，存进仓库 secret
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+# 默认不给任何权限，各 job 按需最小授权（guard 只读 secret，不需要仓库写权限）。
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          GEMINI: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -n "$GEMINI" ] || [ -n "$DEEPSEEK" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "未配置 LLM key，跳过 LLM 审查。"
+          fi
+
+  review:
+    needs: guard
+    # issue_comment 会对每个 Issue/PR 评论都触发：只放行 PR 上以 `/` 开头的评论，
+    # 避免普通 issue 或非命令评论也启动一次 LLM 审查（浪费额度，issue 编号还可能撞上无关 PR）。
+    if: >
+      needs.guard.outputs.ready == 'true' &&
+      (github.event_name == 'pull_request' ||
+      (github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 官方 Action；固定到具体 commit，避免上游可变引用（如 `@main`）被移动后执行任意代码。
+      # 升级时把 SHA 换成新的完整 commit（建议由 Dependabot/Renovate 维护）。
+      - uses: The-PR-Agent/pr-agent@4111f603179195be6cc829c1a9990e2b422b71e3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK.KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          # guard 只要 GEMINI / DEEPSEEK 任一 key 存在就放行，这里按实际配置选主模型，
+          # 避免只配 DEEPSEEK_API_KEY 时主模型仍指向 Gemini、每次运行都失败。
+          config.model: "${{ secrets.GEMINI_API_KEY != '' && 'gemini/gemini-2.5-flash' || 'deepseek/deepseek-chat' }}"
+          config.fallback_models: '["gemini/gemini-2.5-flash", "deepseek/deepseek-chat"]'
+          github_action_config.auto_review: "true"
+          github_action_config.auto_describe: "true"
+          github_action_config.auto_improve: "false"
