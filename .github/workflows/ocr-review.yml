@@ -48,29 +48,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  guard:
-    runs-on: ubuntu-latest
-    permissions: {}
-    timeout-minutes: 5
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
-    steps:
-      - id: check
-        env:
-          OCR_URL: ${{ secrets.OCR_LLM_URL }}
-          OCR_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-        run: |
-          if [ -n "$OCR_URL" ] && [ -n "$OCR_TOKEN" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "未配置 OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，跳过 OCR 审查。"
-          fi
-
-  review:
-    needs: guard
+  code-review:
     if: >
-      needs.guard.outputs.ready == 'true' &&
+      secrets.OCR_LLM_URL != '' &&
+      secrets.OCR_LLM_AUTH_TOKEN != '' &&
       (
         github.event_name == 'pull_request_target'
         || (
