@@ -274,8 +274,9 @@ internal object SilentUpdater {
      * 清理了缓存目录，回调就会拿到一个已消失的 File——这正是 [Ready.usable] 要
      * 防的场景，只在生产侧检查一次不够。这里在调用回调的这一刻再验一次，失效就
      * 放弃交付并记日志。此时不会有任何回调（与静默路径的其他失败一致：不重试、
-     * 不提示），失效快照要等用户在设置页手动检查时由 [takeReady] 清理并复位闸门，
-     * 下一次 checkAndFetch 才会重新走完整流程。
+     * 不提示），失效快照无需手动清理：后续任何一次 checkAndFetch 都会在闸门处
+     * 通过 [Ready.usable] 检出失效快照、排他接手并重新走完整流程；用户在设置页
+     * 手动检查时由 [takeReady] 清理并复位闸门，同样能触发恢复。
      */
     internal fun deliverNow(
         callback: (UpdateChecker.Result, File) -> Unit,
