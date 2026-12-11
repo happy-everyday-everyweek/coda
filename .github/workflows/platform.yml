@@ -96,3 +96,6 @@ jobs:
       - name: 依赖许可审计（自建零依赖版，S2-RUST-007 第一层）
         working-directory: platform
         run: node tools/rust-license-audit.mjs
+      - name: 核心实现归属边界检查（S2-RUST-006）
+        working-directory: platform
+        run: node tools/core-boundary.mjs
