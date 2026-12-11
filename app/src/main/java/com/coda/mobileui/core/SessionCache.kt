@@ -4,7 +4,11 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * 会话与消息的本地缓存。
@@ -49,24 +53,23 @@ object SessionCache {
      * 空闲线程 30s 后回收（`allowCoreThreadTimeOut`，同 [Bg] 的 OCR #827 处置）：
      * 冷启动读完缓存后线程就退出，不必为偶发读取长期留一条线程。
      *
-     * 只暴露 [java.util.concurrent.Executor] 的 `execute`：这条池与 [io] 一样从不关闭
+     * 只暴露 [Executor] 的 `execute`：这条池与 [io] 一样从不关闭
      * （关闭后的 `execute` 会抛 RejectedExecutionException，正是 [scheduleFlush] /
      * [clear] 用 `runCatching` 防的那个失败）。用窄类型让编译器挡住误调 `shutdown()`，
      * 而不是靠约定（OCR low #856）。因此读取的提交点也无需再套 `runCatching`。
      */
     private val readPool =
-        java.util.concurrent
-            .ThreadPoolExecutor(
-                1,
-                1,
-                30L,
-                java.util.concurrent.TimeUnit.SECONDS,
-                java.util.concurrent.LinkedBlockingQueue(),
-            ) { r ->
-                Thread(r, "coda-session-cache-read").apply { isDaemon = true }
-            }.apply { allowCoreThreadTimeOut(true) }
+        ThreadPoolExecutor(
+            1,
+            1,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+        ) { r ->
+            Thread(r, "coda-session-cache-read").apply { isDaemon = true }
+        }.apply { allowCoreThreadTimeOut(true) }
 
-    internal val readIo: java.util.concurrent.Executor = readPool
+    internal val readIo: Executor = readPool
 
     /** 文件名里允许的字符；其余一律替换成下划线。 */
     private val ILLEGAL_FILE_CHARS = Regex("[^A-Za-z0-9_-]")

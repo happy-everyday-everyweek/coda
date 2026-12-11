@@ -1187,8 +1187,17 @@ class ZController private constructor(
     val sessionsFresh: Boolean
         get() = liveSessionsLoaded
 
+    /**
+     * 实时会话是否已经到位、晚到的缓存不得再覆盖（#775）。
+     *
+     * 入口检查、读盘前的省读复查、`post` 里的权威判定都问同一件事，收口到这里，
+     * 免得三处条件在后续编辑里各自漂移（OCR low #856）。读盘前的复查只是省一次
+     * 冗余读盘，`post` 里的那次才是权威判定。
+     */
+    private fun hasLiveSessions(): Boolean = liveSessionsLoaded || sessions.isNotEmpty()
+
     fun restoreFromCache(): Boolean {
-        if (liveSessionsLoaded || sessions.isNotEmpty()) return false
+        if (hasLiveSessions()) return false
         // 先用 stat 判断有没有缓存，真正的读盘放后台：冷启动时主线程正在赶首帧，
         // 同步读几百条消息会直接把启动拖慢。
         if (!SessionCache.hasSessions(app)) return false
@@ -1197,9 +1206,9 @@ class ZController private constructor(
         // 该字段只暴露 execute、且池活到进程结束，无需 #830 式的 runCatching 兜底。
         SessionCache.readIo.execute {
             // 读取已串行化后，快速连点会再 enqueue 一条：上一条还在读盘时，这条的
-            // post 反正会被 liveSessionsLoaded/sessions.isNotEmpty() 挡掉，读盘是白做。
+            // post 反正会被 [hasLiveSessions] 挡掉，读盘是白做。
             // 读盘前先复查一次（post 里的复查仍是权威判定，这里只是省掉一次冗余读）。
-            if (liveSessionsLoaded || sessions.isNotEmpty()) return@execute
+            if (hasLiveSessions()) return@execute
             val cached = SessionCache.loadSessions(app)
             if (cached.isEmpty()) return@execute
             post {
@@ -1207,7 +1216,7 @@ class ZController private constructor(
                 // 入口那次 isNotEmpty 是同步检查，管不到这个窗口：
                 // 晚到的缓存会覆盖实时数据，还把 cacheOnly 置真，
                 // 之后的打开都读缓存而不再订阅内核。
-                if (liveSessionsLoaded || sessions.isNotEmpty()) return@post
+                if (hasLiveSessions()) return@post
                 cacheOnly = true
                 sessions = CopyOnWriteArrayList(cached)
                 for (l in listeners) l.onStateChanged()
