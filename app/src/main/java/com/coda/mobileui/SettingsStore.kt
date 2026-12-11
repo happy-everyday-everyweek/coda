@@ -426,6 +426,9 @@ class SettingsStore private constructor(
         if (liveRemovals != null) {
             liveRemovals.forEach { editor.remove(it) }
         } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
+            // 这里的条件与 seenMarksToEvict 内部的 excess 判定是同一个规则，只是快路径：
+            // 没超限就不必读全部时间戳。保留名额以 seenMarksToEvict 为准（OCR 审查建议），
+            // 改淘汰策略时只需改它，这行跟着它同步即可。
             // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
             // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
             // 的合法标记。目标改成「其余 key 不超过 MAX_SEEN_MARKS - 1」，无论当前 key
