@@ -40,4 +40,31 @@ class SessionCacheReadIoTest {
             workers,
         )
     }
+
+    /**
+     * 串行化本身，而不只是线程名。
+     *
+     * 只断言工作线程名挡不住「同一线程上任务重叠」这种回归，而 #856 要的正是读取
+     * 自然串行化——并发读互相竞争着翻转 `cacheOnly` 是它点名的问题。这里用进出计数
+     * 记录峰值并发：单线程执行器下必须恒为 1。
+     */
+    @Test
+    fun `读取任务串行执行，不出现并发重叠`() {
+        val n = 64
+        val done = CountDownLatch(n)
+        val inFlight = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        repeat(n) {
+            SessionCache.readIo.execute {
+                val now = inFlight.incrementAndGet()
+                peak.updateAndGet { max -> maxOf(max, now) }
+                // 刻意留出重叠窗口：真有并发，后来的任务会在这里观测到 inFlight > 1。
+                Thread.sleep(1)
+                inFlight.decrementAndGet()
+                done.countDown()
+            }
+        }
+        assertTrue("读取任务未在 10s 内全部跑完", done.await(10, TimeUnit.SECONDS))
+        assertEquals("读取任务出现并发重叠，未串行化", 1, peak.get())
+    }
 }
