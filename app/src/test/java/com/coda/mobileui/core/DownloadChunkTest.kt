@@ -111,6 +111,16 @@ class DownloadChunkTest {
     }
 
     @Test
+    fun `Range 头覆盖首块与末块边界`() {
+        // 分块循环的 Range 由 Chunk.rangeHeader() 生成，首块从 0 起、末块到 total-1 止，
+        // 都不能在拼 header 时再 ±1。
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        assertEquals("bytes=0-249", chunks.first().rangeHeader())
+        assertEquals("bytes=750-999", chunks.last().rangeHeader())
+        assertEquals("bytes=0-0", ChunkPlan.split(total = 1, concurrency = 4).single().rangeHeader())
+    }
+
+    @Test
     fun `已完成块的剩余长度为 0`() {
         val c = ChunkPlan.Chunk(index = 0, from = 0, to = 99)
         assertEquals(100L, c.remaining(done = 0))
@@ -157,14 +167,36 @@ class DownloadChunkTest {
 
     @Test
     fun `速度聚合是各块速度之和`() {
-        assertEquals(6000L, ChunkPlan.totalSpeed(listOf(1000L, 2000L, 3000L)))
-        assertEquals(0L, ChunkPlan.totalSpeed(emptyList()))
+        assertEquals(6000L, ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)))
+        assertEquals(0L, ChunkPlan.totalSpeed(longArrayOf()))
         // 负速度（时钟回拨等）不拉低总数。
-        assertEquals(1000L, ChunkPlan.totalSpeed(listOf(1000L, -500L)))
+        assertEquals(1000L, ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)))
     }
 
     @Test
     fun `默认并发数保守为 4`() {
         assertEquals(4, ChunkPlan.DEFAULT_CONCURRENCY)
+    }
+
+    @Test
+    fun `数组版聚合与列表版口径一致`() {
+        val chunks = ChunkPlan.split(total = 1000, concurrency = 4)
+        // 数组重载是进度上报热路径用的（避免每次上报装箱成 List），List 版冷路径
+        // 委托到数组版，钳制口径必须完全一致（回归守卫，防止两处口径漂移）。
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(250L, 100L, 0L, 50L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(250L, 100L, 0L, 50L)),
+        )
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(9999L, 9999L, 9999L, 9999L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(9999L, 9999L, 9999L, 9999L)),
+        )
+        assertEquals(
+            ChunkPlan.totalDone(chunks, listOf(-5L, -1L, 0L, 0L)),
+            ChunkPlan.totalDone(chunks, longArrayOf(-5L, -1L, 0L, 0L)),
+        )
+        // totalSpeed 只保留数组版（热路径无装箱），这里直接钉住钳制口径。
+        assertEquals(6000L, ChunkPlan.totalSpeed(longArrayOf(1000L, 2000L, 3000L)))
+        assertEquals(1000L, ChunkPlan.totalSpeed(longArrayOf(1000L, -500L)))
     }
 }
