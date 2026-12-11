@@ -11,6 +11,8 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod migrate;
+
 use core_domain::sha256;
 
 /// 与 Node `cursors.mjs` 的 `CURSOR_SCHEMA_VERSION` 一致。
