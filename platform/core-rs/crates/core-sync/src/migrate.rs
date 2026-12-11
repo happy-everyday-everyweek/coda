@@ -382,7 +382,8 @@ pub struct SeqConflict {
     pub ids: Vec<String>,
 }
 
-/// 迁移计划的选项。
+/// 迁移计划的选项。字段都是借用，可安全 Copy，方便同一组选项重复使用。
+#[derive(Clone, Copy)]
 pub struct MigrationOptions<'a> {
     pub pa_id: Option<&'a str>,
     pub source_node: &'a str,

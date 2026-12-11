@@ -17,6 +17,8 @@ pub mod adapter;
 pub mod artifacts;
 pub mod commands;
 pub mod lock;
+pub mod pa_migrate;
+pub mod pa_store;
 pub mod receipts;
 pub mod recovery;
 pub mod restart;

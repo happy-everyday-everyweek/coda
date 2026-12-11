@@ -55,6 +55,7 @@ name = "core-journal"
 version = "0.1.0"
 dependencies = [
  "core-domain",
+ "core-sync",
  "rusqlite",
  "serde_json",
 ]
