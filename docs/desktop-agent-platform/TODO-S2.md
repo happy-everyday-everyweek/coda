@@ -78,7 +78,7 @@ S2-00 基线/审查/状态模型
 | S2-0206 | IN PROGRESS / TESTED(Rust) | Rust PA 模块接口先接 canonical fixtures：`crates/pa-contract` 已实现消息/HLC/校验/合并并与 Node 对拍；目标（Goal）与记忆（Memory）模块接口待 S2-06/S2-07 模型确定后加入 | S2-0202, S2-0101 | S2-RUST-001/006 |
 | S2-0207 | IMPLEMENTED / TESTED(Rust) | **迁移全链路已落地**：① 纯计划 `core-sync::migrate`（形状检测、旧 ID 确定性映射、逐节点单调 HLC、单会话约束、可审计冲突、游标计数），6 个用例逐字段等于 Node `planCanonicalMigration`；② PA 存储层 `core-journal::pa_store`（独立 `pa.sqlite`，建表语句与 Node `SCHEMA_SQL` 逐字一致，消息/档案/游标/迁移记录读写，最外层 BEGIN IMMEDIATE + 嵌套 SAVEPOINT 事务）；③ 落库 `core-journal::pa_migrate`（本地备份 + 单事务写入 + 迁移记录 + 按 migrationId 回滚 + orphan 报告，dry-run 校验失败不写库、重复导入幂等）。**跨实现互操作 4 例**：Node 写→Rust 读、Rust 写→Node 读、两端对同一批数据算出相同的 id/hlc/seq/游标、Rust 回滚后 Node 能看到状态与删除结果。**未完成**：崩溃注入与版本不兼容实测属 S2-0210 | S2-0203/0204/0105 | S2-RUST-002/003/004 |
 | S2-0208 | OPEN | GPUI/TUI/Web 切到 Rust 核心，验证无 Node 用户运行依赖 | S2-0204/0205 | S2-RUST-005 |
-| S2-0209 | OPEN | Node 对照回归与冻结：后续领域新功能只在 Rust | S2-0207 | S2-RUST-001/006 |
+| S2-0209 | IN PROGRESS / TESTED(Rust) | **六类 golden 覆盖已补齐**：`core-domain::validate_session`（会话校验，错误消息与 Node `validateSession` 逐字一致）+ `fixtures/contract-golden/golden.json` 新增 `sessions` 段（5 个用例：合法、坏 ID/状态、空对象、小数秒 ISO、null lastActivityAt），Rust 与 Node 两端执行同一份。至此 events/commands/receipts/cursors/sessions/sync 六类齐备（审批的内容向量仍依赖存储层投影，其状态侧由收据映射覆盖）。**未完成**：S2-RUST-006 的「新功能只在 Rust」代码边界检查与冻结策略 | S2-0207 | S2-RUST-001/006 |
 | S2-0210 | IMPLEMENTED / TESTED(Rust) | **故障注入已实测**（`core-journal::pa_migrate`）：① 写库中途崩溃（第 N 次插入注入失败）→ 整批回滚、不留半成品、迁移记录标 `failed`、恢复后重试结果与一次成功一致；② 迁移失败时旧库已有数据与游标不被改动（S2-RUST-004「旧库未损坏」）；③ 未来格式版本（`version: 99`）的迁移记录原样保留、不被静默改写。版本「拒绝」策略需与 Node 对齐，当前两端都不拒绝，属既定行为。**未完成**：真实进程 kill（非注入）与断电级恢复、旧核心在切换后继续服务的端到端演练 | S2-0207 | S2-RUST-004 |
 
 ## 6. S2-03：安装、后台、GPUI 与 WSL 收口

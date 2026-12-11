@@ -264,3 +264,193 @@ pub fn parse_cursor(json: &str) -> Result<ParsedCursor, CursorError> {
 pub fn can_resume_from(remote_seq: i64, earliest_retained_seq: i64) -> bool {
     remote_seq + 1 >= earliest_retained_seq
 }
+
+/* ------------------------------------------------------------ 会话（S2-0209） */
+
+/// 会话状态枚举，与 Node `SESSION_STATES` 一致。
+pub const SESSION_STATES: [&str; 6] = ["idle", "running", "queued", "stopped", "failed", "unknown"];
+
+/// ID 是否形如 `<prefix>_<非空>`，与 Node `isIdOf` 一致。
+fn is_id_of(value: Option<&str>, prefix: &str) -> bool {
+    match value {
+        Some(id) => id.starts_with(&format!("{prefix}_")) && id.len() > prefix.len() + 1,
+        None => false,
+    }
+}
+
+/// ISO-8601 UTC 时间戳，与 Node `ISO_RE` 一致（`YYYY-MM-DDTHH:MM:SS(.f{1,9})?Z`）。
+fn is_iso(value: Option<&str>) -> bool {
+    let Some(text) = value else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    // 最短形如 `1970-01-01T00:00:00Z`（20 字节）。
+    if bytes.len() < 20 || !text.ends_with('Z') {
+        return false;
+    }
+    let digits = |range: std::ops::Range<usize>| {
+        text.get(range)
+            .map(|part| part.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+    };
+    if !(digits(0..4) && bytes[4] == b'-' && digits(5..7) && bytes[7] == b'-' && digits(8..10)) {
+        return false;
+    }
+    if bytes[10] != b'T' {
+        return false;
+    }
+    if !(digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16)
+        && bytes[16] == b':'
+        && digits(17..19))
+    {
+        return false;
+    }
+    // 剩余部分必须是 `Z` 或 `.<1..9 位数字>Z`。
+    let rest = &text[19..];
+    if rest == "Z" {
+        return true;
+    }
+    let Some(frac) = rest.strip_prefix('.').and_then(|s| s.strip_suffix('Z')) else {
+        return false;
+    };
+    !frac.is_empty() && frac.len() <= 9 && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 校验会话对象，返回错误列表。消息与 Node `validateSession` 逐字一致，
+/// 这样 golden fixture 才能两端直接比对。
+pub fn validate_session(session: &Value) -> Vec<String> {
+    let Some(object) = session.as_object() else {
+        return vec!["session must be an object".to_string()];
+    };
+    let mut errors = Vec::new();
+    let string_of = |key: &str| object.get(key).and_then(Value::as_str);
+
+    for (field, prefix) in [
+        ("id", "ses"),
+        ("nodeId", "dev"),
+        ("environmentId", "env"),
+        ("agentInstanceId", "ai"),
+        ("workspaceId", "ws"),
+    ] {
+        if !is_id_of(string_of(field), prefix) {
+            errors.push(format!("{field} must be an id with prefix \"{prefix}_\""));
+        }
+    }
+
+    for field in ["providerThreadId", "model", "title"] {
+        match object.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(_)) => {}
+            Some(_) => errors.push(format!("{field} must be string or null")),
+        }
+    }
+
+    if !matches!(object.get("options"), Some(Value::Object(_))) {
+        errors.push("options must be a plain object".to_string());
+    }
+
+    let state = string_of("state").unwrap_or("");
+    if !SESSION_STATES.contains(&state) {
+        errors.push(format!("state must be one of {}", SESSION_STATES.join("|")));
+    }
+
+    if !matches!(object.get("archived"), Some(Value::Bool(_))) {
+        errors.push("archived must be boolean".to_string());
+    }
+
+    let unread_ok = object
+        .get("unread")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .is_some();
+    if !unread_ok {
+        errors.push("unread must be a non-negative integer".to_string());
+    }
+
+    for field in ["createdAt", "updatedAt"] {
+        if !is_iso(string_of(field)) {
+            errors.push(format!("{field} must be an ISO-8601 UTC timestamp"));
+        }
+    }
+    // lastActivityAt 允许 null/缺省。
+    match object.get("lastActivityAt") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(value)) => {
+            if !is_iso(Some(value)) {
+                errors.push("lastActivityAt must be an ISO-8601 UTC timestamp".to_string());
+            }
+        }
+        Some(_) => errors.push("lastActivityAt must be an ISO-8601 UTC timestamp".to_string()),
+    }
+
+    errors
+}
+
+#[cfg(test)]
+mod session_validation_tests {
+    use super::*;
+    use serde_json::json;
+
+    // 期望值由 Node `validateSession` 对同一份输入实际算出并抄回。
+    // 错误消息必须逐字一致，否则 golden fixture 两端对不上。
+    #[test]
+    fn valid_session_has_no_errors() {
+        let session = json!({
+            "id":"ses_1","nodeId":"dev_a","environmentId":"env_x","agentInstanceId":"ai_1",
+            "workspaceId":"ws_1","providerThreadId":null,"model":null,"options":{},
+            "state":"idle","title":null,"archived":false,"unread":0,
+            "createdAt":"2023-11-14T22:13:20.000Z","updatedAt":"2023-11-14T22:13:20.000Z",
+            "lastActivityAt":null
+        });
+        assert!(validate_session(&session).is_empty());
+    }
+
+    #[test]
+    fn invalid_session_reports_node_messages_verbatim() {
+        let session = json!({
+            "id":"bad","nodeId":"dev_a","environmentId":"env_x","agentInstanceId":"ai_1",
+            "workspaceId":"ws_1","options":{},"state":"nope","archived":"yes","unread":-1,
+            "createdAt":"2023-11-14T22:13:20.000Z","updatedAt":"not-iso",
+            "lastActivityAt":"2023-11-14T22:13:20.000Z"
+        });
+        assert_eq!(
+            validate_session(&session),
+            vec![
+                "id must be an id with prefix \"ses_\"",
+                "state must be one of idle|running|queued|stopped|failed|unknown",
+                "archived must be boolean",
+                "unread must be a non-negative integer",
+                "updatedAt must be an ISO-8601 UTC timestamp",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_session_reports_all_missing_fields() {
+        assert_eq!(
+            validate_session(&json!({})),
+            vec![
+                "id must be an id with prefix \"ses_\"",
+                "nodeId must be an id with prefix \"dev_\"",
+                "environmentId must be an id with prefix \"env_\"",
+                "agentInstanceId must be an id with prefix \"ai_\"",
+                "workspaceId must be an id with prefix \"ws_\"",
+                "options must be a plain object",
+                "state must be one of idle|running|queued|stopped|failed|unknown",
+                "archived must be boolean",
+                "unread must be a non-negative integer",
+                "createdAt must be an ISO-8601 UTC timestamp",
+                "updatedAt must be an ISO-8601 UTC timestamp",
+            ]
+        );
+    }
+
+    #[test]
+    fn iso_accepts_fractional_seconds() {
+        assert!(is_iso(Some("2023-11-14T22:13:20.123456789Z")));
+        assert!(!is_iso(Some("2023-11-14T22:13:20.1234567890Z")));
+        assert!(!is_iso(Some("2023-11-14 22:13:20Z")));
+    }
+}

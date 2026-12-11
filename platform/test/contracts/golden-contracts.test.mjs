@@ -12,6 +12,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { validateEvent } from "../../contracts/events.mjs";
+import { validateSession } from "../../core/domain.mjs";
+import { SESSION_STATES } from "../../contracts/ids.mjs";
 import { transition } from "../../contracts/commands.mjs";
 import {
   assertReceiptTransition,
@@ -43,6 +45,17 @@ test("S2-0104: 事件向量与本端校验器一致", () => {
   assert.deepEqual(fixture.events.kinds.sort(), [...new Set(fixture.events.kinds)].sort(), "kind 列表不应重复");
   for (const item of fixture.events.cases) {
     assert.deepEqual(validateEvent(item.event), item.errors, `case ${item.name}`);
+  }
+});
+
+test("S2-0209: 会话校验向量与本端 validateSession 一致", () => {
+  assert.deepEqual(
+    [...fixture.sessions.states].sort(),
+    [...SESSION_STATES].sort(),
+    "会话状态枚举必须与 Rust 侧一致",
+  );
+  for (const item of fixture.sessions.cases) {
+    assert.deepEqual(validateSession(item.session), item.errors, `会话用例 ${item.name}`);
   }
 });
 

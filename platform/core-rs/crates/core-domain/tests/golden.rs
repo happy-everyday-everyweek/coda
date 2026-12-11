@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use core_domain::{
     advance_cursor, assert_command_transition, assert_receipt_transition, can_resume_from,
     parse_cursor, to_android_receipt_state, to_canonical_receipt_state, validate_event,
-    CursorError,
+    validate_session, CursorError, SESSION_STATES,
 };
 
 fn fixture_path() -> PathBuf {
@@ -50,6 +50,36 @@ fn event_vectors_match_node() {
             .map(|value| value.as_str().unwrap().to_string())
             .collect();
         assert_eq!(validate_event(&case["event"]), expected, "case {name}");
+    }
+}
+
+// S2-0209 / S2-RUST-001：会话校验向量，补齐六类覆盖里缺的「会话」。
+#[test]
+fn session_vectors_match_node() {
+    let fixture = load_fixture();
+    let states: Vec<String> = fixture["sessions"]["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        SESSION_STATES
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        states,
+        "会话状态枚举必须与 Node 一致"
+    );
+    for case in cases(&fixture, "sessions") {
+        let name = case["name"].as_str().unwrap();
+        let expected: Vec<String> = case["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(validate_session(&case["session"]), expected, "case {name}");
     }
 }
 

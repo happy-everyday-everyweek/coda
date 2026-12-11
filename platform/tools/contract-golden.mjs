@@ -3,8 +3,9 @@
  * 生成跨端契约 golden fixtures（S2-0104 / S2-RUST-001）。
  *
  * 目前只有 PA 一类向量（`fixtures/pa-golden/golden.json`），ADR-0006 的未决问题 2 明确要求
- * 「会话/事件/命令/审批/PA/游标」都要有向量。本工具先补事件、命令状态机、收据映射与游标四类，
- * 会话/审批属于存储层（S2-0203/0205），等 Rust 存储落地后再补。
+ * 「会话/事件/命令/审批/PA/游标」都要有向量。本工具覆盖事件、命令状态机、收据映射、游标、
+ * 会话（`validateSession`）与 PA 同步原语六类。审批的「内容向量」依赖存储层投影（S2-0203），
+ * 其状态侧已由收据映射覆盖。
  *
  * 基准是 Node 参考实现（contracts/events.mjs、contracts/commands.mjs、contracts/receipts.mjs、
  * sync/cursors.mjs）。fixture 只记录「输入 → 期望输出」，Rust 必须逐字段相等，
@@ -18,6 +19,8 @@ import { fileURLToPath } from "node:url";
 
 import { EVENT_KINDS, validateEvent } from "../contracts/events.mjs";
 import { COMMAND_KINDS, COMMAND_STATES, transition } from "../contracts/commands.mjs";
+import { validateSession } from "../core/domain.mjs";
+import { SESSION_STATES } from "../contracts/ids.mjs";
 import {
   ANDROID_RECEIPT_STATES,
   RECEIPT_STATES,
@@ -323,6 +326,44 @@ const m2 = paMessage("pm_2", "0002.0.dev_a", "dev_a");
 const m3 = paMessage("pm_3", "0003.0.dev_b", "dev_b");
 const m4 = paMessage("pm_4", "0004.0.dev_b", "dev_b");
 
+function sessionCase(name, session) {
+  return { name, session, errors: validateSession(session) };
+}
+
+const sessions = {
+  states: [...SESSION_STATES],
+  cases: [
+    sessionCase("valid", {
+      id: "ses_1", nodeId: "dev_a", environmentId: "env_x", agentInstanceId: "ai_1",
+      workspaceId: "ws_1", providerThreadId: null, model: null, options: {},
+      state: "idle", title: null, archived: false, unread: 0,
+      createdAt: "2023-11-14T22:13:20.000Z", updatedAt: "2023-11-14T22:13:20.000Z",
+      lastActivityAt: null,
+    }),
+    sessionCase("bad-id-and-state", {
+      id: "bad", nodeId: "dev_a", environmentId: "env_x", agentInstanceId: "ai_1",
+      workspaceId: "ws_1", options: {}, state: "nope", archived: "yes", unread: -1,
+      createdAt: "2023-11-14T22:13:20.000Z", updatedAt: "not-iso",
+      lastActivityAt: "2023-11-14T22:13:20.000Z",
+    }),
+    sessionCase("empty", {}),
+    sessionCase("fractional-iso", {
+      id: "ses_2", nodeId: "dev_b", environmentId: "env_y", agentInstanceId: "ai_2",
+      workspaceId: "ws_2", providerThreadId: "thr_1", model: "m1", options: {},
+      state: "running", title: "t", archived: false, unread: 3,
+      createdAt: "2023-11-14T22:13:20.123Z", updatedAt: "2023-11-14T22:13:21.9Z",
+      lastActivityAt: "2023-11-14T22:13:22.123456789Z",
+    }),
+    sessionCase("null-lastActivityAt", {
+      id: "ses_3", nodeId: "dev_c", environmentId: "env_z", agentInstanceId: "ai_3",
+      workspaceId: "ws_3", providerThreadId: null, model: null, options: {},
+      state: "stopped", title: null, archived: true, unread: 0,
+      createdAt: "2023-11-14T22:13:20.000Z", updatedAt: "2023-11-14T22:13:20.000Z",
+      lastActivityAt: null,
+    }),
+  ],
+};
+
 const sync = {
   stable: [
     stableCase("object-keys-sorted", { b: 2, a: 1, c: { z: 1, a: 2 } }),
@@ -390,6 +431,7 @@ const fixture = {
   commands,
   receipts,
   cursors,
+  sessions,
   sync,
 };
 

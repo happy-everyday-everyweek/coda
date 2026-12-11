@@ -967,6 +967,122 @@
       }
     ]
   },
+  "sessions": {
+    "states": [
+      "idle",
+      "running",
+      "queued",
+      "stopped",
+      "failed",
+      "unknown"
+    ],
+    "cases": [
+      {
+        "name": "valid",
+        "session": {
+          "id": "ses_1",
+          "nodeId": "dev_a",
+          "environmentId": "env_x",
+          "agentInstanceId": "ai_1",
+          "workspaceId": "ws_1",
+          "providerThreadId": null,
+          "model": null,
+          "options": {},
+          "state": "idle",
+          "title": null,
+          "archived": false,
+          "unread": 0,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "2023-11-14T22:13:20.000Z",
+          "lastActivityAt": null
+        },
+        "errors": []
+      },
+      {
+        "name": "bad-id-and-state",
+        "session": {
+          "id": "bad",
+          "nodeId": "dev_a",
+          "environmentId": "env_x",
+          "agentInstanceId": "ai_1",
+          "workspaceId": "ws_1",
+          "options": {},
+          "state": "nope",
+          "archived": "yes",
+          "unread": -1,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "not-iso",
+          "lastActivityAt": "2023-11-14T22:13:20.000Z"
+        },
+        "errors": [
+          "id must be an id with prefix \"ses_\"",
+          "state must be one of idle|running|queued|stopped|failed|unknown",
+          "archived must be boolean",
+          "unread must be a non-negative integer",
+          "updatedAt must be an ISO-8601 UTC timestamp"
+        ]
+      },
+      {
+        "name": "empty",
+        "session": {},
+        "errors": [
+          "id must be an id with prefix \"ses_\"",
+          "nodeId must be an id with prefix \"dev_\"",
+          "environmentId must be an id with prefix \"env_\"",
+          "agentInstanceId must be an id with prefix \"ai_\"",
+          "workspaceId must be an id with prefix \"ws_\"",
+          "options must be a plain object",
+          "state must be one of idle|running|queued|stopped|failed|unknown",
+          "archived must be boolean",
+          "unread must be a non-negative integer",
+          "createdAt must be an ISO-8601 UTC timestamp",
+          "updatedAt must be an ISO-8601 UTC timestamp"
+        ]
+      },
+      {
+        "name": "fractional-iso",
+        "session": {
+          "id": "ses_2",
+          "nodeId": "dev_b",
+          "environmentId": "env_y",
+          "agentInstanceId": "ai_2",
+          "workspaceId": "ws_2",
+          "providerThreadId": "thr_1",
+          "model": "m1",
+          "options": {},
+          "state": "running",
+          "title": "t",
+          "archived": false,
+          "unread": 3,
+          "createdAt": "2023-11-14T22:13:20.123Z",
+          "updatedAt": "2023-11-14T22:13:21.9Z",
+          "lastActivityAt": "2023-11-14T22:13:22.123456789Z"
+        },
+        "errors": []
+      },
+      {
+        "name": "null-lastActivityAt",
+        "session": {
+          "id": "ses_3",
+          "nodeId": "dev_c",
+          "environmentId": "env_z",
+          "agentInstanceId": "ai_3",
+          "workspaceId": "ws_3",
+          "providerThreadId": null,
+          "model": null,
+          "options": {},
+          "state": "stopped",
+          "title": null,
+          "archived": true,
+          "unread": 0,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "2023-11-14T22:13:20.000Z",
+          "lastActivityAt": null
+        },
+        "errors": []
+      }
+    ]
+  },
   "sync": {
     "stable": [
       {
