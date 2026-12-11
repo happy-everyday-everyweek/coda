@@ -271,7 +271,8 @@ object MirrorScoreboard {
                     TAG,
                     "记账 $key/$id $outcome bytes=$bytes ms=$elapsedMs " +
                         "→ 校验通过=${next.verified} 哈希失败=${next.hashFailed} " +
-                        "硬失败=${next.failed} 有效权重=${next.verifiedWeight}/${next.hashFailedWeight}/${next.failedWeight}",
+                        "硬失败=${next.failed} 有效权重=" +
+                        "%.2f/%.2f/%.2f".format(next.verifiedWeight, next.hashFailedWeight, next.failedWeight),
                 )
             }
         }.onFailure {
@@ -326,7 +327,7 @@ object MirrorScoreboard {
 
     /**
      * 把上次记账存下的权重折算到本次事件时刻的等效次数。带权重条目直接按半衰期衰减；
-     * 旧账本无权重时存盘口径是 ln(1+count)，先反解 exp(x)-1 再只衰减一次——
+     * 旧账本无权重字段时评分口径是 ln(1+count)，先反解 exp(x)-1 再只衰减一次——
      * 把压缩值当次数会放大成 e^100（OCR #858）。
      */
     private fun promoteWeight(
