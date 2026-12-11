@@ -76,7 +76,7 @@ internal object ChunkedFetch {
     ): Outcome {
         if (chunks.isEmpty()) return Outcome(DownloadOutcome.Kind.IO, detail = "没有可下载的分块")
         // done 与 chunks 是两个独立入参，长度不符说明调用方拼错了进度数组：
-        // 短了后面 done.get(i) 会越界，长了 reportAggregated 按 done 长度遍历会越界，
+        // 短了后面 done.get(i) 会越界，长了进度上报按 chunks 快照也读不到，
         // 两种都在工作线程里炸成看不懂的 IndexOutOfBounds。入口直接拒绝。
         if (done.length() != chunks.size) {
             return Outcome(DownloadOutcome.Kind.IO, detail = "进度数组长度 ${done.length()} 与分块数 ${chunks.size} 不一致")
@@ -114,6 +114,7 @@ internal object ChunkedFetch {
                         try {
                             fetchChunk(
                                 c = c,
+                                chunks = chunks,
                                 raf = handle,
                                 writeLock = writeLock,
                                 done = done,
@@ -186,10 +187,10 @@ internal object ChunkedFetch {
             // 收尾上报（#849）：各块自己结束时已把瞬时速度清零，这里若沿用
             // speeds 聚合，100% 处必然报 0，进度条看起来像「突然停了」。
             // 用 lastSpeeds 复现最后一次真实速度；一次都没算出来时仍是 0。
-            // 用具名参数：这里第三个参数故意传 lastSpeeds 而不是 speeds，与循环内那处
-            // 调用不同。写成位置参数时两个同型数组只差一个标识符，改回 speeds 就会
-            // 悄悄退回 #849 的「100% 处速度归零」。
-            reportAggregated(chunksSize = speeds.length(), done = done, speeds = lastSpeeds, total = total, p = progress)
+            // 用具名参数：这里 speeds 位置故意传 lastSpeeds，与循环内那处不同。
+            // 写成位置参数时两个同型数组只差一个标识符，改回 speeds 就会悄悄
+            // 退回 #849 的「100% 处速度归零」。
+            reportAggregated(chunks = chunks, done = done, speeds = lastSpeeds, total = total, p = progress)
             return Outcome(DownloadOutcome.Kind.OK, bytes = got)
         } finally {
             pool.shutdownNow()
@@ -239,6 +240,7 @@ internal object ChunkedFetch {
 
     private fun fetchChunk(
         c: ChunkPlan.Chunk,
+        chunks: List<ChunkPlan.Chunk>,
         raf: RandomAccessFile,
         writeLock: Any,
         done: AtomicLongArray,
@@ -312,9 +314,8 @@ internal object ChunkedFetch {
                         lastSpeeds.set(c.index, speed)
                         lastReportAt = at
                         lastReportBytes = written
-                        // 聚合长度必须与 speeds 一致：done 是外部传入的，长度不受这里控制，
-                        // 用 done.length() 遍历 speeds 会越界，把整单报成假 IO 失败。
-                        reportAggregated(chunksSize = speeds.length(), done = done, speeds = speeds, total = total, p = progress)
+                        // 聚合口径统一走 ChunkPlan（#848）：进度与速度的钳制只保留一份实现。
+                        reportAggregated(chunks = chunks, done = done, speeds = speeds, total = total, p = progress)
                     }
                 }
                 if (left > 0) {
@@ -322,30 +323,36 @@ internal object ChunkedFetch {
                 }
             }
             speeds.set(c.index, 0L)
-            reportAggregated(speeds.length(), done, speeds, total, progress)
+            reportAggregated(chunks = chunks, done = done, speeds = speeds, total = total, p = progress)
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
-    /** 聚合上报：总进度是各块之和，速度是各块速度之和。 */
-    private fun reportAggregated(
-        chunksSize: Int,
+    /** 聚合上报：总进度与总速度都交给 [ChunkPlan] 的聚合辅助函数，执行器不再维护第二份钳制逻辑（#848）。 */
+    internal fun reportAggregated(
+        chunks: List<ChunkPlan.Chunk>,
         done: AtomicLongArray,
         speeds: AtomicLongArray,
         total: Long,
         p: Downloader.Progress?,
     ) {
         if (p == null || total <= 0) return
-        var sum = 0L
-        var speed = 0L
-        for (i in 0 until chunksSize) {
-            sum += done.get(i).coerceAtLeast(0)
-            speed += speeds.get(i).coerceAtLeast(0)
-        }
+        // 快照成裸数组再交给纯算术：负数夹 0、超量夹到块长的口径只由 ChunkPlan 定义。
+        // 用 LongArray 而不是 List<Long>：进度上报是 250ms 热路径，装箱列表每次
+        // 上报都新建对象（OCR #848 性能项），裸数组无装箱、分配也更轻。
+        // 逐项判长度而非裸 get：reportAggregated 已扩成 internal 且被单测直接调用，
+        // 会绕过 run() 入口的长度守卫；长度不符时缺项按 0，与 ChunkPlan.totalDone 的
+        // getOrNull 口径一致，不在工作线程里抛 IndexOutOfBounds（OCR #848）。
+        val doneNow = LongArray(chunks.size) { if (it < done.length()) done.get(it) else 0L }
+        val speedNow = LongArray(chunks.size) { if (it < speeds.length()) speeds.get(it) else 0L }
+        // total 是进度回调的契约（done * 100 / total）；块长之和正常就等于 total，
+        // 这里再夹一次只是防止调用方给出与 total 不一致的块列表时越界。
+        val sum = ChunkPlan.totalDone(chunks, doneNow).coerceAtMost(total)
+        val speed = ChunkPlan.totalSpeed(speedNow)
         // 进度回调由多个工作线程并发调用，且这里仍在 try 里：回调自身抛异常
         // （UI/统计代码的 bug）不能把整单下载判成 IO 失败去换镜像重下。
-        runCatching { p.onBytes(sum.coerceAtMost(total), total, speed) }
+        runCatching { p.onBytes(sum, total, speed) }
     }
 
     /**
