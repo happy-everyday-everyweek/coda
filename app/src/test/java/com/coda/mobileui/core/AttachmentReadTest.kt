@@ -128,6 +128,27 @@ class AttachmentReadTest {
     }
 
     @Test
+    fun `主块应答缺 dataBase64 时判失败，不当空块报成功`() {
+        // OCR high：缺字段的应答是不可信的，不能按「这一块没数据」继续走。
+        // 旧实现把 null payload 当空块写进 out，nextOffset 恰好也是 null 时就直接
+        // finish(out.toByteArray()) 报成功，把损坏/截断内容当成完整回复返回（#854 失败类）。
+        // 这里复现最坏形态：首块就缺 dataBase64 且 nextOffset 为 null。
+        var result: ByteArray? = null
+        var calls = 0
+        AttachmentReader.read(
+            maxBytes = 8,
+            chunkBytes = 4,
+            fetch = { _, _, onPage -> onPage(AttachmentPage.Failed) },
+            done = {
+                result = it
+                calls++
+            },
+        )
+        assertEquals("done 必须恰好回调一次", 1, calls)
+        assertNull("缺 dataBase64 必须判失败，不能报成功", result)
+    }
+
+    @Test
     fun `主块请求失败时判失败`() {
         val kernel = FakeKernel(totalBytes = 8, failChunk = true)
         assertNull(read(kernel, maxBytes = 8, chunkBytes = 4))
