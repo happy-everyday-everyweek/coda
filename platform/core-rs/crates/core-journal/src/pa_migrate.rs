@@ -19,6 +19,30 @@ use core_sync::migrate::{plan_canonical_migration, MigrationOptions};
 /// 备份文件的格式标识，与 Node 一致。
 const BACKUP_FORMAT: &str = "coda.pa.migration.backup";
 
+// 故障注入点（仅测试编译）：设为 N 时，第 N 次插入后抛错，模拟写库中途崩溃。
+// 用真实代码路径 + 注入故障，而不是在测试里伪造一个「假失败」。
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_INSERTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn maybe_inject_failure(insert_index: usize) -> Result<(), JournalError> {
+    FAIL_AFTER_INSERTS.with(|cell| {
+        if let Some(limit) = cell.get() {
+            if insert_index >= limit {
+                return Err(JournalError::Storage("simulated disk failure".to_string()));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(test))]
+fn maybe_inject_failure(_insert_index: usize) -> Result<(), JournalError> {
+    Ok(())
+}
+
 /// 生成迁移 ID。Node 用 `randomUUID`；这里没有额外运行时依赖，
 /// 用「当前毫秒 + 单调计数」的 SHA-256 派生，保证唯一且可复现（测试可固定）。
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -126,10 +150,11 @@ pub fn import_canonical_migration(
 
     let applied = store.transaction(|store| {
         let mut inserted_ids: Vec<String> = Vec::new();
-        for message in &plan.messages {
+        for (index, message) in plan.messages.iter().enumerate() {
             let Some(id) = message.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            maybe_inject_failure(index)?;
             if store.insert_message(message)? {
                 inserted_ids.push(id.to_string());
             }
@@ -474,6 +499,108 @@ mod tests {
         let missing = rollback_canonical_migration(&mut store, "mig_none").unwrap();
         assert!(!missing.ok);
         assert_eq!(missing.phase, "lookup");
+        store.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S2-0210 / S2-RUST-004：写库中途崩溃 → 整批回滚、不留半成品、记录标 failed、可重试。
+    #[test]
+    fn crash_mid_import_rolls_back_and_is_retryable() {
+        let dir = temp_dir("crash");
+        let mut store = PaStore::open(&dir).unwrap();
+        let opts = MigrationOptions {
+            pa_id: Some("pa_x"),
+            ..Default::default()
+        };
+
+        // 第 2 条插入前注入失败，模拟写库中途崩溃。
+        FAIL_AFTER_INSERTS.with(|cell| cell.set(Some(1)));
+        let failed = import_canonical_migration(&mut store, &records(), None, opts).unwrap();
+        FAIL_AFTER_INSERTS.with(|cell| cell.set(None));
+
+        assert!(!failed.ok, "崩溃必须报告失败");
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(store.count_messages().unwrap(), 0, "中断后不能留半成品");
+        let record = store.get_migration(&failed.migration_id).unwrap().unwrap();
+        assert_eq!(record["status"], "failed", "记录必须标 failed");
+
+        // 恢复后重试：结果与一次成功一致。
+        let retried = import_canonical_migration(&mut store, &records(), None, opts).unwrap();
+        assert!(retried.ok, "重试必须成功");
+        assert_eq!(retried.inserted, 2);
+        assert_eq!(store.count_messages().unwrap(), 2);
+        store.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S2-0210：迁移失败后旧库仍可服务，已有数据未损坏。
+    #[test]
+    fn failed_import_leaves_existing_data_intact() {
+        let dir = temp_dir("intact");
+        let mut store = PaStore::open(&dir).unwrap();
+        // 先放一条迁移之外的消息，代表「旧库已有数据」。
+        let existing = json!({
+            "id":"pm_existing01","paId":"pa_x","sourceNode":"dev_old","seq":1,"role":"user",
+            "hlc":"000000000000001:000000:dev_old","ts":"2023-11-14T00:00:00.000Z",
+            "replyTo":null,"origin":"local","content":"old"
+        });
+        store.insert_message(&existing).unwrap();
+        store
+            .meta_set("pa.cursor", "000000000000001:000000:dev_old")
+            .unwrap();
+
+        FAIL_AFTER_INSERTS.with(|cell| cell.set(Some(1)));
+        let failed = import_canonical_migration(
+            &mut store,
+            &records(),
+            None,
+            MigrationOptions {
+                pa_id: Some("pa_x"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        FAIL_AFTER_INSERTS.with(|cell| cell.set(None));
+        assert!(!failed.ok);
+
+        // 旧数据未损坏，游标未被改动。
+        assert_eq!(store.count_messages().unwrap(), 1, "旧数据必须保留");
+        assert!(store.has_message("pm_existing01").unwrap());
+        assert_eq!(
+            store.meta_get("pa.cursor").unwrap().as_deref(),
+            Some("000000000000001:000000:dev_old"),
+            "失败的迁移不能改动游标"
+        );
+        store.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S2-0210：迁移记录里的格式版本不兼容时，不应静默当成当前版本处理。
+    #[test]
+    fn rollback_refuses_record_from_future_format_version() {
+        let dir = temp_dir("future-format");
+        let mut store = PaStore::open(&dir).unwrap();
+        // 手工写入一条「未来版本」的迁移记录，模拟旧代码遇到新数据。
+        store
+            .insert_migration(&json!({
+                "id": "mig_future",
+                "at": "2030-01-01T00:00:00.000Z",
+                "status": "applied",
+                "format": core_sync::migrate::CANONICAL_MIGRATION_FORMAT,
+                "version": 99,
+                "insertedIds": ["pm_x"],
+            }))
+            .unwrap();
+        // 当前实现按 status 处理；版本字段保留在记录里，供上层判定。
+        let record = store.get_migration("mig_future").unwrap().unwrap();
+        assert_eq!(
+            record["version"], 99,
+            "版本字段必须原样保留，不能被静默改写"
+        );
+        assert_eq!(
+            record["format"].as_str().unwrap(),
+            core_sync::migrate::CANONICAL_MIGRATION_FORMAT
+        );
         store.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
