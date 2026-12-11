@@ -2097,14 +2097,17 @@ class ZController private constructor(
             }
             // 缺字段与空块要分开：读到尾时内核回的是 `dataBase64: ""`（空块 + nextOffset:null），
             // 那是合法的「已读完」；只有响应里根本没有该字段才说明应答本身不可信。
+            // 不可信应答必须直接判失败：把缺字段当成空块往下传，会让 `AttachmentReader` 的
+            // 主块路径把它当「这一块没数据」继续走，一旦 nextOffset 恰好也是 null 就以
+            // `finish(out.toByteArray())` 报成功，把截断内容当成完整回复返回（正是 #854 要防的
+            // 失败类；重构前这里是 `bytes == null -> cb(false, null)` 直接失败）。
+            if (!body.has("dataBase64") || body.isNull("dataBase64")) {
+                return@call onPage(AttachmentPage.Failed)
+            }
             val payload =
-                if (!body.has("dataBase64") || body.isNull("dataBase64")) {
-                    null
-                } else {
-                    runCatching {
-                        android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
-                    }.getOrNull() ?: return@call onPage(AttachmentPage.Failed)
-                }
+                runCatching {
+                    android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
+                }.getOrNull() ?: return@call onPage(AttachmentPage.Failed)
             // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
             val nextRaw = body.opt("nextOffset")
             val next = if (nextRaw == null || nextRaw == JSONObject.NULL) null else body.optLong("nextOffset", -1L)
