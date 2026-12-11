@@ -196,8 +196,8 @@ class AttachmentReadTest {
                 AttachmentPage.Read(byteArrayOf(1, 2, 4), 7L),
         )
         assertEquals(
-            AttachmentPage.Read(null, null).hashCode(),
-            AttachmentPage.Read(null, null).hashCode(),
+            AttachmentPage.Read(ByteArray(0), null).hashCode(),
+            AttachmentPage.Read(ByteArray(0), null).hashCode(),
         )
     }
 
@@ -246,6 +246,24 @@ class AttachmentReadTest {
         val kernel = FakeKernel(totalBytes = 8)
         assertArrayEquals(ByteArray(8) { (it % 251).toByte() }, read(kernel, maxBytes = 8, chunkBytes = 16))
         assertEquals(listOf(0L to 9), kernel.requests)
+    }
+
+    @Test
+    fun `探测到空块才算完整，探测到数据或失败都判失败`() {
+        // 上限 8、内核仍推进偏移：探测拿到空块 = 正好读完；拿到数据 = 确实超限；
+        // 探测本身失败 = 无法证明完整，一律判失败（#854 失败类）。
+        assertArrayEquals(
+            ByteArray(8) { (it % 251).toByte() },
+            read(FakeKernel(totalBytes = 8, keepAdvancing = true), maxBytes = 8, chunkBytes = 4),
+        )
+        assertNull(read(FakeKernel(totalBytes = 9, keepAdvancing = true), maxBytes = 8, chunkBytes = 4))
+        assertNull(
+            read(
+                FakeKernel(totalBytes = 8, keepAdvancing = true, failProbe = true),
+                maxBytes = 8,
+                chunkBytes = 4,
+            ),
+        )
     }
 
     @Test

@@ -20,12 +20,14 @@ internal sealed interface AttachmentPage {
     /**
      * 成功应答。
      *
-     * [payload] 为 null 表示响应里根本没有 `dataBase64` 字段，而不是一个空块。
-     * 两条读取路径对它的解释不同，见 [AttachmentReader.read]。
+     * [payload] 不允许为 null：响应里根本没有 `dataBase64` 字段、或该字段解不开，都属于
+     * 不可信应答，必须由取块方直接报 [Failed]，不能伪装成「这一块没有数据」传下来
+     * （否则一旦 `nextOffset` 恰好也是 null，损坏的回复会被当成完整内容返回，正是 #854
+     * 要防的失败类）。空块用长度 0 的数组表示，那是合法的「已读完」。
      * [nextOffset] 为 null 是协议里「读到尾」的表示。
      */
     data class Read(
-        val payload: ByteArray?,
+        val payload: ByteArray,
         val nextOffset: Long?,
     ) : AttachmentPage {
         // data class 自动生成的 equals/hashCode 对 ByteArray 只比引用，字节相同也不相等；
@@ -35,16 +37,10 @@ internal sealed interface AttachmentPage {
                 (
                     other is Read &&
                         nextOffset == other.nextOffset &&
-                        (
-                            if (payload == null || other.payload == null) {
-                                payload == null && other.payload == null
-                            } else {
-                                payload.contentEquals(other.payload)
-                            }
-                        )
+                        payload.contentEquals(other.payload)
                 )
 
-        override fun hashCode(): Int = 31 * (payload?.contentHashCode() ?: 0) + (nextOffset?.hashCode() ?: 0)
+        override fun hashCode(): Int = 31 * payload.contentHashCode() + (nextOffset?.hashCode() ?: 0)
     }
 }
 
@@ -96,9 +92,8 @@ internal object AttachmentReader {
         /** 读到上限后再取 1 字节，用来区分「正好读完」与「确实超限」。 */
         fun probeTail(next: Long) {
             fetch(next, 1) { page ->
-                val probe = (page as? AttachmentPage.Read)?.payload
-                // 探测路径没有 nextOffset 可看，缺字段就不能声称「已完整」。
-                if (attachmentAtCapIsComplete(probe)) {
+                // 探测失败不能声称「已完整」，否则未验证的截断内容会被报成成功。
+                if (attachmentAtCapIsComplete((page as? AttachmentPage.Read)?.payload)) {
                     finish(out.toByteArray())
                 } else {
                     finish(null)
@@ -124,9 +119,9 @@ internal object AttachmentReader {
                     finish(null)
                     return@fetch
                 }
-                // 主块路径不靠 dataBase64 判完整性：完整性由 nextOffset 与「偏移是否
-                // 推进」决定，所以缺字段等价于空块，继续往下走即可。
-                page.payload?.let { out.write(it) }
+                // 完整性由 nextOffset 与「偏移是否推进」决定，与 dataBase64 是否为空无关；
+                // payload 已由取块方保证非空（不可信应答在那一层就报 Failed 了）。
+                out.write(page.payload)
                 val next = page.nextOffset
                 when {
                     // 上限只取了 remaining + 1 字节，若整块都被返回，说明文件本身已经超限：
