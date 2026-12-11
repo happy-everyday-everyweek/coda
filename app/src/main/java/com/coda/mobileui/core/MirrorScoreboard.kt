@@ -35,6 +35,9 @@ object MirrorScoreboard {
     private const val TAG = "MirrorScore"
     private const val FILE_NAME = "mirror_scores.json"
 
+    /** 评分时间衰减的半衰期（天）。与 [decay] 中的注释口径保持一致。 */
+    private const val HALF_LIFE_DAYS = 7.0
+
     /** 账本文件的读改写互斥锁，见 [record]。 */
     private val lock = Any()
 
@@ -267,12 +270,19 @@ object MirrorScoreboard {
                 if (!writeAtomic(f, root.toString())) {
                     AppLog.w(TAG, "写镜像账本失败：替换未完成")
                 }
+                val weights =
+                    String.format(
+                        java.util.Locale.ROOT,
+                        "%.2f/%.2f/%.2f",
+                        next.verifiedWeight,
+                        next.hashFailedWeight,
+                        next.failedWeight,
+                    )
                 AppLog.i(
                     TAG,
                     "记账 $key/$id $outcome bytes=$bytes ms=$elapsedMs " +
                         "→ 校验通过=${next.verified} 哈希失败=${next.hashFailed} " +
-                        "硬失败=${next.failed} 有效权重=" +
-                        "%.2f/%.2f/%.2f".format(next.verifiedWeight, next.hashFailedWeight, next.failedWeight),
+                        "硬失败=${next.failed} 有效权重=$weights",
                 )
             }
         }.onFailure {
@@ -348,7 +358,7 @@ object MirrorScoreboard {
     ): Double {
         if (lastEventMs <= 0) return 1.0
         val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)) / (24.0 * 3600 * 1000)
-        return Math.pow(0.5, ageDays / 7.0)
+        return Math.pow(0.5, ageDays / HALF_LIFE_DAYS)
     }
 
     /** 备份损坏原件；返回是否已有可用副本（新拷成功或副本已存在）。 */
