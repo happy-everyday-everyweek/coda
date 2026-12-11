@@ -23,7 +23,8 @@ pub mod restart;
 pub mod rpc;
 pub mod runtime;
 pub mod services;
-pub mod sha256;
+/// SHA-256（FIPS 180-4）自实现。已上移到纯领域层 `core-domain`，此处再导出以保持兼容。
+pub use core_domain::sha256;
 pub mod stdio;
 pub mod supervisor;
 pub mod terminal;

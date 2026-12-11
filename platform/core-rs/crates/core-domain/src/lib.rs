@@ -6,6 +6,12 @@
 //! 发现语义不足时先改 contracts + fixtures，再同步两端，禁止在 Rust 里自造规则。
 use serde_json::Value;
 
+/// SHA-256（FIPS 180-4）自实现，ADR-0006 零运行时依赖。
+///
+/// 从 `core-journal` 上移到纯领域层：内容哈希是 PA 同步原语（`sync` crate）与成果内容寻址
+/// 共用的确定性判定，不应让领域层依赖带 rusqlite 的存储层。`core-journal` 通过再导出保持兼容。
+pub mod sha256;
+
 pub const EVENT_KINDS: [&str; 14] = [
     "message",
     "reasoning",

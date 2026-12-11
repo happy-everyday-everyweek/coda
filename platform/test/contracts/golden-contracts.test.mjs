@@ -19,7 +19,22 @@ import {
   toAndroidReceiptState,
   toCanonicalReceiptState,
 } from "../../contracts/receipts.mjs";
-import { advanceCursor, canResumeFrom, parseCursor } from "../../sync/cursors.mjs";
+import {
+  advanceCursor,
+  acknowledgeCursor,
+  canResumeFrom,
+  contentHash,
+  createLamportClock,
+  mergeCursors,
+  mergePaLog,
+  nextExpectedSeq,
+  orderOps,
+  paOrderKey,
+  parseCursor,
+  serializeCursor,
+  sortPaMessages,
+  stableStringify,
+} from "../../sync/cursors.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(readFileSync(join(here, "..", "..", "fixtures", "contract-golden", "golden.json"), "utf8"));
@@ -109,5 +124,82 @@ test("S2-0104: 游标前进/缺口/解析向量一致", () => {
     } else {
       assert.throws(() => parseCursor(item.json), { code: item.code }, `case ${item.name}`);
     }
+  }
+});
+
+test("S2-0201: PA 同步确定性原语向量一致", () => {
+  const sync = fixture.sync;
+  for (const item of sync.stable) {
+    assert.equal(stableStringify(item.value), item.out, `stable ${item.name}`);
+  }
+  for (const item of sync.hash) {
+    assert.equal(contentHash(item.value), item.out, `hash ${item.name}`);
+  }
+  for (const item of sync.orderKey) {
+    assert.equal(paOrderKey(item.message), item.out, `orderKey ${item.name}`);
+  }
+  for (const item of sync.sort) {
+    const sorted = sortPaMessages(item.messages).map((m) => m.id);
+    assert.deepEqual(sorted, item.out, `sort ${item.name}`);
+  }
+  for (const item of sync.mergeLog) {
+    const merged = mergePaLog(item.local, item.remote).map((m) => ({
+      id: m.id,
+      conflict: !!m.conflict,
+      alternateHash: m.alternateHash ?? null,
+    }));
+    assert.deepEqual(merged, item.out, `mergeLog ${item.name}`);
+  }
+  for (const item of sync.orderOps) {
+    const sorted = orderOps(item.ops).map((op) => op.seq);
+    assert.deepEqual(sorted, item.out, `orderOps ${item.name}`);
+  }
+  for (const item of sync.mergeCursors) {
+    if (item.error) {
+      assert.throws(() => mergeCursors(item.a, item.b, { at: 1_700_000_000_000 }), {
+        code: item.error.code,
+      }, `mergeCursors ${item.name}`);
+    } else {
+      const merged = mergeCursors(item.a, item.b, { at: 1_700_000_000_000 });
+      assert.equal(merged.peerId, item.out.peerId, `mergeCursors ${item.name} peerId`);
+      assert.equal(merged.stream, item.out.stream, `mergeCursors ${item.name} stream`);
+      assert.equal(merged.remoteSeq, item.out.remoteSeq, `mergeCursors ${item.name} remoteSeq`);
+      assert.equal(merged.ackSeq, item.out.ackSeq, `mergeCursors ${item.name} ackSeq`);
+      assert.equal(merged.snapshotVersion ?? 0, item.out.snapshotVersion, `mergeCursors ${item.name} snapshotVersion`);
+    }
+  }
+  for (const item of sync.lamport) {
+    const clock = createLamportClock(item.initial);
+    for (const step of item.out) {
+      const value = step.method === "tick" ? clock.tick() : clock.observe(step.arg);
+      assert.equal(value, step.value, `lamport ${item.name} ${step.method}`);
+    }
+    assert.equal(clock.value(), item.final, `lamport ${item.name} final`);
+  }
+  for (const item of sync.nextExpected) {
+    const cursor = item.remoteSeq === null ? null : { remoteSeq: item.remoteSeq };
+    assert.equal(nextExpectedSeq(cursor), item.out, `nextExpected ${item.name}`);
+  }
+  for (const item of sync.ack) {
+    const cursor = { ackSeq: item.before };
+    acknowledgeCursor(cursor, item.ackSeq, { at: 1_700_000_000_000 });
+    assert.equal(cursor.ackSeq, item.out, `ack ${item.name}`);
+  }
+  for (const item of sync.serialize) {
+    // fixture 只记录期望串；用与生成器 makeFixedCursor 相同形状重建后比对完整串。
+    const peer = item.name === "zero" ? "peer_2" : "peer_1";
+    const remote = item.name === "zero" ? 0 : 4;
+    const cursor = {
+      schemaVersion: 1,
+      id: "cur_fixture",
+      peerId: peer,
+      stream: "ops",
+      remoteSeq: remote,
+      ackSeq: 0,
+      snapshotVersion: 0,
+      updatedAt: "2023-11-14T22:13:20.000Z",
+      lastError: null,
+    };
+    assert.equal(serializeCursor(cursor), item.out, `serialize ${item.name}`);
   }
 });

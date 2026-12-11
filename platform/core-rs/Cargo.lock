@@ -60,6 +60,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-sync"
+version = "0.1.0"
+dependencies = [
+ "core-domain",
+ "pa-contract",
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

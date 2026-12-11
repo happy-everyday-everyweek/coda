@@ -26,7 +26,23 @@ import {
   toAndroidReceiptState,
   toCanonicalReceiptState,
 } from "../contracts/receipts.mjs";
-import { CURSOR_SCHEMA_VERSION, advanceCursor, canResumeFrom, parseCursor } from "../sync/cursors.mjs";
+import {
+  CURSOR_SCHEMA_VERSION,
+  advanceCursor,
+  acknowledgeCursor,
+  canResumeFrom,
+  contentHash,
+  createLamportClock,
+  mergeCursors,
+  mergePaLog,
+  nextExpectedSeq,
+  orderOps,
+  paOrderKey,
+  parseCursor,
+  serializeCursor,
+  sortPaMessages,
+  stableStringify,
+} from "../sync/cursors.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const outFile = join(here, "..", "fixtures", "contract-golden", "golden.json");
@@ -192,6 +208,178 @@ const cursors = {
   ],
 };
 
+/* ------------------------------------------------------------------- sync */
+
+/**
+ * PA 同步确定性原语（S2-0201 的 `sync` crate）。
+ *
+ * 基准是 `sync/cursors.mjs`：稳定序列化、内容哈希、PA 全序键与排序、日志确定性合并、
+ * 操作排序、游标合并/确认/序列化、Lamport 时钟、下一期望序号。两端必须逐字段相等，
+ * 尤其 `mergePaLog` 用内容哈希（SHA-256）选赢家、`sortPaMessages` 用码点序，
+ * 不允许任一端自造规则。
+ */
+
+function paMessage(id, hlc, sourceNode, role = "user", content = `c-${id}`) {
+  return { id, paId: "pa_sync", sourceNode, hlc, seq: 1, role, content };
+}
+
+function stableCase(name, value) {
+  return { name, value, out: stableStringify(value) };
+}
+
+function hashCase(name, value) {
+  return { name, value, out: contentHash(value) };
+}
+
+function orderKeyCase(name, message) {
+  return { name, message, out: paOrderKey(message) };
+}
+
+function sortCase(name, messages) {
+  return {
+    name,
+    messages,
+    out: sortPaMessages(messages).map((message) => message.id),
+  };
+}
+
+function mergeLogCase(name, local, remote) {
+  const merged = mergePaLog(local, remote);
+  return {
+    name,
+    local,
+    remote,
+    out: merged.map((message) => ({
+      id: message.id,
+      conflict: !!message.conflict,
+      alternateHash: message.alternateHash ?? null,
+    })),
+  };
+}
+
+function orderOpsCase(name, ops) {
+  return { name, ops, out: orderOps(ops).map((op) => op.seq) };
+}
+
+function mergeCursorsCase(name, a, b) {
+  let error = null;
+  let out = null;
+  try {
+    const merged = mergeCursors(a, b, { at: FIXED_AT });
+    out = {
+      peerId: merged.peerId,
+      stream: merged.stream,
+      remoteSeq: merged.remoteSeq,
+      ackSeq: merged.ackSeq,
+      snapshotVersion: merged.snapshotVersion ?? 0,
+    };
+  } catch (caught) {
+    error = { code: caught.code, message: caught.message };
+  }
+  return { name, a, b, out, error };
+}
+
+function lamportCase(name, initial, calls) {
+  const clock = createLamportClock(initial);
+  const out = [];
+  for (const [method, arg] of calls) {
+    out.push({ method, arg, value: method === "tick" ? clock.tick() : clock.observe(arg) });
+  }
+  return { name, initial, calls, out, final: clock.value() };
+}
+
+function nextExpectedCase(name, remoteSeq) {
+  return { name, remoteSeq, out: nextExpectedSeq({ remoteSeq }) };
+}
+
+function makeFixedCursor(peerId, remoteSeq, ackSeq = 0, snapshotVersion = 0) {
+  return {
+    schemaVersion: CURSOR_SCHEMA_VERSION,
+    id: "cur_fixture",
+    peerId,
+    stream: "ops",
+    remoteSeq,
+    ackSeq,
+    snapshotVersion,
+    updatedAt: new Date(FIXED_AT).toISOString(),
+    lastError: null,
+  };
+}
+
+function ackCase(name, remoteSeq, ackSeq) {
+  const cursor = makeFixedCursor("peer_1", remoteSeq);
+  const before = cursor.ackSeq;
+  acknowledgeCursor(cursor, ackSeq, { at: FIXED_AT });
+  return { name, remoteSeq, ackSeq, before, out: cursor.ackSeq };
+}
+
+function serializeCase(name, peerId, remoteSeq) {
+  const cursor = makeFixedCursor(peerId, remoteSeq);
+  return { name, out: serializeCursor(cursor) };
+}
+
+const m1 = paMessage("pm_1", "0001.0.dev_a", "dev_a");
+const m2 = paMessage("pm_2", "0002.0.dev_a", "dev_a");
+const m3 = paMessage("pm_3", "0003.0.dev_b", "dev_b");
+const m4 = paMessage("pm_4", "0004.0.dev_b", "dev_b");
+
+const sync = {
+  stable: [
+    stableCase("object-keys-sorted", { b: 2, a: 1, c: { z: 1, a: 2 } }),
+    stableCase("array", [1, "two", { b: 1, a: 2 }, null, true]),
+    stableCase("scalars", { n: 3.5, s: "x", b: false, nil: null }),
+  ],
+  hash: [
+    hashCase("object", { b: 2, a: 1 }),
+    hashCase("string", "hello"),
+    hashCase("nested", { a: [{ z: 1, y: 2 }] }),
+  ],
+  orderKey: [
+    orderKeyCase("canonical", m1),
+    orderKeyCase("without-id", { hlc: "0001.0.dev_a", sourceNode: "dev_a" }),
+  ],
+  sort: [
+    sortCase("by-hlc", [m3, m1, m2, m4]),
+    sortCase("single", [m2]),
+  ],
+  mergeLog: [
+    mergeLogCase("disjoint", [m1, m2], [m3, m4]),
+    mergeLogCase("overlap-identical", [m1, m2], [m2, m1]),
+    mergeLogCase("overlap-conflict", [m1], [{ ...m1, content: "different" }]),
+    mergeLogCase("empty-local", [], [m1, m3]),
+    mergeLogCase("empty-remote", [m2], []),
+  ],
+  orderOps: [
+    orderOpsCase("shuffled", [{ seq: 3 }, { seq: 1 }, { seq: 2 }]),
+    orderOpsCase("single", [{ seq: 7 }]),
+  ],
+  mergeCursors: [
+    mergeCursorsCase("a-leads", { peerId: "peer_1", stream: "ops", remoteSeq: 5, ackSeq: 2, snapshotVersion: 1 }, { peerId: "peer_1", stream: "ops", remoteSeq: 3, ackSeq: 1, snapshotVersion: 0 }),
+    mergeCursorsCase("b-leads", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 1, snapshotVersion: 0 }, { peerId: "peer_1", stream: "ops", remoteSeq: 8, ackSeq: 4, snapshotVersion: 3 }),
+    mergeCursorsCase("mismatch-peer", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 0, snapshotVersion: 0 }, { peerId: "peer_2", stream: "ops", remoteSeq: 3, ackSeq: 0, snapshotVersion: 0 }),
+    mergeCursorsCase("mismatch-stream", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 0, snapshotVersion: 0 }, { peerId: "peer_1", stream: "pa", remoteSeq: 3, ackSeq: 0, snapshotVersion: 0 }),
+  ],
+  lamport: [
+    lamportCase("tick-only", 0, [["tick", undefined], ["tick", undefined], ["tick", undefined]]),
+    lamportCase("observe-advances", 0, [["observe", 5], ["tick", undefined], ["observe", 3], ["tick", undefined]]),
+    lamportCase("observe-below-nochange", 5, [["observe", 2], ["observe", 9], ["observe", 7]]),
+  ],
+  nextExpected: [
+    nextExpectedCase("zero", 0),
+    nextExpectedCase("mid", 5),
+    nextExpectedCase("missing", null),
+  ],
+  ack: [
+    ackCase("increase", 5, 3),
+    ackCase("decrease-ignored", 5, 1),
+    ackCase("equal-nochange", 5, 5),
+  ],
+  serialize: [
+    serializeCase("basic", "peer_1", 4),
+    serializeCase("zero", "peer_2", 0),
+  ],
+};
+
 const fixture = {
   format: "coda.contract.golden",
   version: 1,
@@ -200,6 +388,7 @@ const fixture = {
   commands,
   receipts,
   cursors,
+  sync,
 };
 
 const text = `${JSON.stringify(fixture, null, 2)}\n`;
