@@ -425,15 +425,15 @@ class SettingsStore private constructor(
         val liveRemovals = seenMarksToPruneAgainstLive(seenKeys, liveSessionIds, liveSessionIdsFresh, currentKey)
         if (liveRemovals != null) {
             liveRemovals.forEach { editor.remove(it) }
-        } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
-            // 这里的条件与 seenMarksToEvict 内部的 excess 判定是同一个规则，只是快路径：
-            // 没超限就不必读全部时间戳。保留名额以 seenMarksToEvict 为准（OCR 审查建议），
-            // 改淘汰策略时只需改它，这行跟着它同步即可。
+        } else {
             // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
             // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
             // 的合法标记。目标改成「其余 key 不超过 MAX_SEEN_MARKS - 1」，无论当前 key
             // 此前是否已存在，修剪后的总数都恰好是 MAX_SEEN_MARKS。
-            // 判定抽成纯函数 seenMarksToEvict，JVM 单测可直接覆盖淘汰结果。
+            // 判定只保留 seenMarksToEvict 一份实现（OCR 审查建议）：调用前
+            // prefs.all 的整表复制与 key 过滤已经无条件发生，修剪又有 5s 节流，
+            // 这里再省一次 ~500 条的 associateWith 意义不大，双份判定反而有漂移风险。
+            // 未超限时纯函数返回空列表，不会删任何 key。
             val timestamps = seenKeys.associateWith { prefs.getLong(it, 0L) }
             seenMarksToEvict(timestamps, currentKey, MAX_SEEN_MARKS).forEach(editor::remove)
         }
