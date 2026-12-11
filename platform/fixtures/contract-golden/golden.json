@@ -1460,6 +1460,33 @@
           "code": "CURSOR_MISMATCH",
           "message": "cannot merge cursors from different peers/streams"
         }
+      },
+      {
+        "name": "equal-seq-newer-b",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 1,
+          "snapshotVersion": 0,
+          "updatedAt": "2023-11-14T22:00:00.000Z"
+        },
+        "b": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 3,
+          "snapshotVersion": 2,
+          "updatedAt": "2023-11-14T22:13:20.000Z"
+        },
+        "out": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 3,
+          "snapshotVersion": 2
+        },
+        "error": null
       }
     ],
     "lamport": [

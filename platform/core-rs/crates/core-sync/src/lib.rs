@@ -197,6 +197,10 @@ pub fn order_ops(ops: &[Value]) -> Vec<Value> {
 /// 合并两个游标，取确定的最大进度（与 Node `mergeCursors` 一致）。
 ///
 /// peer/stream 不一致时报 `CURSOR_MISMATCH`，不静默合并。
+///
+/// 基准选择顺序与 Node 完全相同：先比 `remoteSeq`，相等时比 `updatedAt`（字符串比较，
+/// ISO 时间可直接比），最后才取 `a`。`updatedAt` 若只按「相等就取 a」处理，两副本
+/// `remoteSeq` 相同但 `updatedAt` 不同时就会选错基准，把较新的 `lastError` 等字段丢掉。
 pub fn merge_cursors(a: &Value, b: &Value) -> Result<Value, CursorError> {
     match (a.is_null(), b.is_null()) {
         (true, _) => return Ok(b.clone()),
@@ -223,13 +227,17 @@ pub fn merge_cursors(a: &Value, b: &Value) -> Result<Value, CursorError> {
         .get("snapshotVersion")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let aupdated = a.get("updatedAt").and_then(Value::as_str).unwrap_or("");
+    let bupdated = b.get("updatedAt").and_then(Value::as_str).unwrap_or("");
 
-    // 与 Node 一致：先比 remoteSeq 选「更新者」，相等时用 updatedAt 兜底（此处 fixture
-    // 不传 updatedAt 差异，用 peer/stream 相同的确定最大进度即可）。
-    let base = match (ar > br, br > ar) {
-        (true, _) => a,
-        (_, true) => b,
-        _ => a,
+    let base = if ar > br {
+        a
+    } else if br > ar {
+        b
+    } else if aupdated >= bupdated {
+        a
+    } else {
+        b
     };
     let mut out = base.clone();
     out["peerId"] = Value::String(ap.to_string());

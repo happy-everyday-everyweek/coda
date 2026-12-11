@@ -358,6 +358,8 @@ const sync = {
     mergeCursorsCase("b-leads", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 1, snapshotVersion: 0 }, { peerId: "peer_1", stream: "ops", remoteSeq: 8, ackSeq: 4, snapshotVersion: 3 }),
     mergeCursorsCase("mismatch-peer", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 0, snapshotVersion: 0 }, { peerId: "peer_2", stream: "ops", remoteSeq: 3, ackSeq: 0, snapshotVersion: 0 }),
     mergeCursorsCase("mismatch-stream", { peerId: "peer_1", stream: "ops", remoteSeq: 2, ackSeq: 0, snapshotVersion: 0 }, { peerId: "peer_1", stream: "pa", remoteSeq: 3, ackSeq: 0, snapshotVersion: 0 }),
+    // remoteSeq 相等时按 updatedAt 选基准：这条专门覆盖「相等就取 a」的错误实现。
+    mergeCursorsCase("equal-seq-newer-b", { peerId: "peer_1", stream: "ops", remoteSeq: 4, ackSeq: 1, snapshotVersion: 0, updatedAt: "2023-11-14T22:00:00.000Z" }, { peerId: "peer_1", stream: "ops", remoteSeq: 4, ackSeq: 3, snapshotVersion: 2, updatedAt: "2023-11-14T22:13:20.000Z" }),
   ],
   lamport: [
     lamportCase("tick-only", 0, [["tick", undefined], ["tick", undefined], ["tick", undefined]]),
