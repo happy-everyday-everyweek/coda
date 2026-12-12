@@ -3041,6 +3041,10 @@ class SettingsDetailActivity :
      */
     private fun showWebUiNotice() {
         var dontAskAgain = false
+        // 卡片可能不是由这两个按钮关掉的：点外部、按返回都会 dismiss，
+        // 那两条路不经过 primaryAction。开关此时已经被拨开，而 store 仍是关闭，
+        // 不重绘就会停在「看起来开了、实际没开」的假状态上。
+        var applied = false
         CodaSheet(this)
             .compact()
             .title("启用 Web UI 之前")
@@ -3059,14 +3063,16 @@ class SettingsDetailActivity :
                         setOnCheckedChangeListener { _, on -> dontAskAgain = on }
                     },
                 )
-            }.secondaryAction("取消") { sheet ->
-                sheet.dismiss()
-                // 开关已经被点开，取消要把它拉回真实状态（仍是关闭）。
-                renderPage()
-            }.primaryAction("启用") { sheet ->
+            }.secondaryAction("取消") { sheet -> sheet.dismiss() }
+            .primaryAction("启用") { sheet ->
                 if (dontAskAgain) store.webUiNoticeDismissed = true
+                applied = true
                 sheet.dismiss()
                 enableWebUi()
+            }.onDismiss {
+                // 没有真的开启（取消 / 点外部 / 返回）：把开关拉回真实状态。
+                // enableWebUi 自己会重绘，这里只补其余路径。
+                if (!applied) renderPage()
             }.show()
     }
 
