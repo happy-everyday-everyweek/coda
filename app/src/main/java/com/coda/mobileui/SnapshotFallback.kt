@@ -1,5 +1,7 @@
 package com.coda.mobileui
 
+import com.coda.mobileui.core.AgentAssets
+
 /**
  * 设置页快照键的唯一来源（OCR #902）。
  *
@@ -22,14 +24,39 @@ internal object SnapshotKeys {
     const val PETS = "pets"
 
     /** 资产页：按种类分键。 */
-    fun assets(kind: String): String = "assets:$kind"
+    const val ASSETS_PREFIX = "assets:"
+
+    fun assets(kind: String): String = "$ASSETS_PREFIX$kind"
 
     /** 钩子页：按工作区路径分键。 */
     fun hooks(workspacePath: String): String = "$HOOKS:$workspacePath"
+
+    /**
+     * 从 `assets:<KIND>` 解析出资产种类。
+     *
+     * prewarm / hasSnapshot / 空快照兜底三处都要做同一件事，解析规则必须只有一份：
+     * 任一处对后缀的宽容度不同（大小写、前后缀），快照就落到一个没人读的键上。
+     */
+    fun assetKindOrNull(key: String): AgentAssets.Kind? {
+        if (!key.startsWith(ASSETS_PREFIX)) return null
+        val name = key.removePrefix(ASSETS_PREFIX)
+        return runCatching { AgentAssets.Kind.valueOf(name) }.getOrNull()
+    }
+
+    /** 该键是否属于 hooks 一类（`hooks` 或 `hooks:<工作区路径>`）。 */
+    fun isHooks(key: String): Boolean = key == HOOKS || key.startsWith(SNAPSHOT_HOOKS_PREFIX)
 }
 
 /** `hooks:` 前缀，供 `startsWith` 判断使用。 */
 internal const val SNAPSHOT_HOOKS_PREFIX = "hooks:"
+
+/**
+ * 预热失败但异常没有 message 时的兜底原因（OCR #902）。
+ *
+ * 原来 [SnapshotFallback.emptyFor] 的默认值与 SettingsData 的 `it.message ?: "读取失败"`
+ * 各写一遍同一个字面量：页面错误行与快照里记的原因可能一处改一处漏，排查时对不上。
+ */
+internal const val SNAPSHOT_READ_FAILED_REASON = "读取失败"
 
 /**
  * 预热失败时该落哪一份空快照（#751）。
@@ -75,11 +102,16 @@ internal object SnapshotFallback {
         reasons[key] = reason
     }
 
-    /** 返回「键 → 空值」；未知键或无从构造键时返回 null。 */
+    /**
+     * 返回「键 → 空值」；未知键或无从构造键时返回 null。
+     *
+     * 默认原因取 [SNAPSHOT_READ_FAILED_REASON]，与 SettingsData 里
+     * `it.message ?: …` 的兜底共用同一份字面量（OCR #902）。
+     */
     fun emptyFor(
         key: String,
         workspacePath: String?,
-        reason: String = "读取失败",
+        reason: String = SNAPSHOT_READ_FAILED_REASON,
     ): Pair<String, Any>? {
         reasons[key] = reason
         return emptyValueFor(key, workspacePath, reason)
@@ -95,14 +127,10 @@ internal object SnapshotFallback {
                 SnapshotKeys.PROVIDERS to emptyList<Any>()
             }
 
-            key.startsWith("assets:") -> {
-                val kind =
-                    runCatching {
-                        com.coda.mobileui.core.AgentAssets.Kind
-                            .valueOf(key.removePrefix("assets:"))
-                    }.getOrNull()
-                // 键必须与 hasSnapshot / cachedAssets 用的一致，否则落了也没人读
-                kind?.let { SnapshotKeys.assets(it.name) to emptyList<Any>() }
+            key.startsWith(SnapshotKeys.ASSETS_PREFIX) -> {
+                // 键必须与 hasSnapshot / cachedAssets 用的一致，否则落了也没人读；
+                // 解析规则与它们共用 SnapshotKeys.assetKindOrNull，不再各写一遍。
+                SnapshotKeys.assetKindOrNull(key)?.let { SnapshotKeys.assets(it.name) to emptyList<Any>() }
             }
 
             key == SnapshotKeys.AUTOMATIONS -> {

@@ -58,6 +58,11 @@ internal object ChunkedFetch {
      * 这样引擎不必知道 UA、代理、超时这些请求参数怎么组装。
      *
      * [progress] 会从多个工作线程并发回调，实现必须线程安全。
+     *
+     * 全部块完成后补报一次 100% 进度，速度取各块**最后一次算出的值**之和（#849）：
+     * 块结束时它自己的瞬时速度按 0 聚合（不再传数据），若收尾也用这份 0，
+     * 进度条就会在 100% 处跌回 0。最后一次都没算出来时仍报 0，符合
+     * [Downloader.Progress] 的「算不出来才为 0」契约。
      */
     fun run(
         part: File,
@@ -67,6 +72,7 @@ internal object ChunkedFetch {
         cancel: Downloader.Cancel?,
         progress: Downloader.Progress?,
         open: (from: Long, to: Long) -> HttpURLConnection,
+        now: () -> Long = { System.currentTimeMillis() },
     ): Outcome {
         if (chunks.isEmpty()) return Outcome(DownloadOutcome.Kind.IO, detail = "没有可下载的分块")
         // done 与 chunks 是两个独立入参，长度不符说明调用方拼错了进度数组：
@@ -83,7 +89,12 @@ internal object ChunkedFetch {
         var raf: RandomAccessFile? = null
         val writeLock = Any()
         val failure = AtomicReference<Outcome?>(null)
+        // 两个速度数组，语义不同，不能合并：
+        //  · speeds 是「此刻正在传的各块速度」，块下完就清零，实时聚合才不会被
+        //    已经结束的块虚增（块 0 早就下完却还在给总速度贡献 5MB/s）。
+        //  · lastSpeeds 是「各块最后一次算出的速度」，只增不清，专门用于收尾上报（#849）。
         val speeds = AtomicLongArray(chunks.size)
+        val lastSpeeds = AtomicLongArray(chunks.size)
         // 停止信号只属于本次分块任务（#807）。调用方的 Cancel 是它的资产：
         // 镜像回退循环要拿同一个令牌去试下一个源，在这里 cancel 它会让下一轮
         // 直接返回 CANCELLED，把镜像故障误报成「用户取消」。
@@ -101,7 +112,21 @@ internal object ChunkedFetch {
                 chunks.map { c ->
                     Runnable {
                         try {
-                            fetchChunk(c, chunks, handle, writeLock, done, speeds, total, cancel, stopped, progress, open)
+                            fetchChunk(
+                                c = c,
+                                chunks = chunks,
+                                raf = handle,
+                                writeLock = writeLock,
+                                done = done,
+                                speeds = speeds,
+                                lastSpeeds = lastSpeeds,
+                                total = total,
+                                cancel = cancel,
+                                stopped = stopped,
+                                progress = progress,
+                                open = open,
+                                now = now,
+                            )
                         } catch (e: CancellationException) {
                             // 用户取消必须压过兄弟块的 IO/HTTP 失败：两者都往同一个
                             // failure 里 compareAndSet，谁先谁赢会把真实取消报成 IO，
@@ -159,6 +184,13 @@ internal object ChunkedFetch {
             if (!ChunkPlan.allDone(chunks, (0 until chunks.size).map { done.get(it) })) {
                 return Outcome(DownloadOutcome.Kind.IO, bytes = got, detail = "有分块未完成")
             }
+            // 收尾上报（#849）：各块自己结束时已把瞬时速度清零，这里若沿用
+            // speeds 聚合，100% 处必然报 0，进度条看起来像「突然停了」。
+            // 用 lastSpeeds 复现最后一次真实速度；一次都没算出来时仍是 0。
+            // 用具名参数：这里 speeds 位置故意传 lastSpeeds，与循环内那处不同。
+            // 写成位置参数时两个同型数组只差一个标识符，改回 speeds 就会悄悄
+            // 退回 #849 的「100% 处速度归零」。
+            reportAggregated(chunks = chunks, done = done, speeds = lastSpeeds, total = total, p = progress)
             return Outcome(DownloadOutcome.Kind.OK, bytes = got)
         } finally {
             pool.shutdownNow()
@@ -213,11 +245,13 @@ internal object ChunkedFetch {
         writeLock: Any,
         done: AtomicLongArray,
         speeds: AtomicLongArray,
+        lastSpeeds: AtomicLongArray,
         total: Long,
         cancel: Downloader.Cancel?,
         stopped: AtomicBoolean,
         progress: Downloader.Progress?,
         open: (from: Long, to: Long) -> HttpURLConnection,
+        now: () -> Long,
     ) {
         var written = done.get(c.index)
         if (written >= c.length) return
@@ -246,7 +280,7 @@ internal object ChunkedFetch {
             conn.inputStream.use { input ->
                 val buf = ByteArray(BUF_BYTES)
                 var left = c.length - written
-                var lastReportAt = System.currentTimeMillis()
+                var lastReportAt = now()
                 var lastReportBytes = written
                 var emptyReads = 0
                 while (left > 0) {
@@ -270,10 +304,14 @@ internal object ChunkedFetch {
                     written += n
                     left -= n
                     done.set(c.index, written)
-                    val at = System.currentTimeMillis()
+                    val at = now()
                     if (at - lastReportAt >= REPORT_INTERVAL_MS) {
                         val window = at - lastReportAt
-                        speeds.set(c.index, if (window > 0) (written - lastReportBytes) * 1000L / window else 0L)
+                        val speed = if (window > 0) (written - lastReportBytes) * 1000L / window else 0L
+                        speeds.set(c.index, speed)
+                        // 收尾上报要用的「最后一次真实速度」（#849）：与 speeds 分开存，
+                        // 否则块下完清零后，100% 处只能报 0。
+                        lastSpeeds.set(c.index, speed)
                         lastReportAt = at
                         lastReportBytes = written
                         // 聚合口径统一走 ChunkPlan（#848）：进度与速度的钳制只保留一份实现。

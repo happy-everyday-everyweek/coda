@@ -84,7 +84,7 @@ class SettingsDetailActivity :
             pendingPromptRestart = false
             // 保存/恢复默认后必须作废状态快照：TTL 内 ensureSnapshot 会短路，
             // 行里会一直显示旧状态（刚改成「已修改」却仍写「默认」）。
-            if (result.resultCode == RESULT_OK) SettingsData.invalidateSnapshots("sysprompts")
+            if (result.resultCode == RESULT_OK) SettingsData.invalidateSnapshots(SnapshotKeys.SYSPROMPTS)
             renderPage()
         }
 
@@ -199,7 +199,7 @@ class SettingsDetailActivity :
         // automations/hooks 的刷新走快照作废（OCR #820）：它们没有 extras 拉取
         // 分支，落进下面的 when 会白占 extrasLoading 且永不移除（永久泄漏），
         // 「刷新」行也毫无效果。
-        if (kind == "automations" || kind == "hooks") {
+        if (kind == SnapshotKeys.AUTOMATIONS || kind == SnapshotKeys.HOOKS) {
             SettingsData.invalidateSnapshots(kind)
             renderPage()
             return
@@ -357,9 +357,10 @@ class SettingsDetailActivity :
             firstResume = false
             return
         }
-        if (pageKey == PAGE_COMPUTER && PhoneControl.isEnabled(this) && !PhoneControl.isServerRunning()) {
+        if (pageKey == PAGE_COMPUTER) {
             // 该跑未跑（如从系统设置授权返回）：尝试补启；失败时状态行会显示“已停止”。
-            PhoneControl.startServer(this)
+            // 走 startIfEnabled：开关判定在 PhoneControl 的临界区内完成，不会和停用交错（#988）。
+            PhoneControl.startIfEnabled(this)
         }
         if (pageKey == PAGE_PROVIDERS || pageKey == PAGE_PROVIDERS_OF_KIND || pageKey == PAGE_SUBAGENTS ||
             pageKey == PAGE_SKILLS || pageKey == PAGE_COMMANDS ||
@@ -568,7 +569,7 @@ class SettingsDetailActivity :
         // 解析本身可能抛（ZController 未就绪）：不能让它把整个渲染炸掉，
         // 也不能拿 null 去 hasSnapshot——hooks 对 null 判 false，会无退避循环。
         val wp =
-            if (key == "hooks") {
+            if (key == SnapshotKeys.HOOKS) {
                 runCatching { ZController.get(this).workspacePath() }.getOrNull() ?: return
             } else {
                 null
@@ -3569,7 +3570,7 @@ class SettingsDetailActivity :
                     )
                     ProviderStore.save(this@SettingsDetailActivity, list)
                     // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-                    SettingsData.invalidateSnapshots("providers")
+                    SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
                     s.dismiss()
                     applyProviderChange()
                 }
@@ -3730,7 +3731,7 @@ class SettingsDetailActivity :
                 provider.supportsToolCall = toolBox.isChecked
                 ProviderStore.save(this, list)
                 // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-                SettingsData.invalidateSnapshots("providers")
+                SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
                 sheet.dismiss()
                 applyProviderChange()
             }.secondaryAction("取消") { it.dismiss() }
@@ -3924,7 +3925,7 @@ class SettingsDetailActivity :
                     list.add(record)
                     ProviderStore.save(this, list)
                     // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-                    SettingsData.invalidateSnapshots("providers")
+                    SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
                     startAsrTest(record)
                 }
                 col.addView(testBtn)
@@ -3982,7 +3983,7 @@ class SettingsDetailActivity :
                 )
                 ProviderStore.save(this, list)
                 // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-                SettingsData.invalidateSnapshots("providers")
+                SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
                 s.dismiss()
                 applyProviderChange()
             }
@@ -4374,7 +4375,7 @@ class SettingsDetailActivity :
             list.removeAll { it.id == p.id }
             ProviderStore.save(this, list)
             // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-            SettingsData.invalidateSnapshots("providers")
+            SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
             applyProviderChange()
         }
     }
@@ -4415,7 +4416,7 @@ class SettingsDetailActivity :
                     ZController.get(this).refreshWorkspacePresentation(null)
                 }
                 snack(if (removed) "已删除" else "删除失败：路径不在资产目录内")
-                SettingsData.invalidateSnapshots("assets:")
+                SettingsData.invalidateSnapshots(SnapshotKeys.ASSETS_PREFIX)
                 renderPage()
             }
         }
@@ -4442,7 +4443,7 @@ class SettingsDetailActivity :
                 }
                 snack("已保存；新建会话后生效")
                 // 资产写盘后作废对应快照，否则列表还是旧的（#615）。
-                SettingsData.invalidateSnapshots("assets:")
+                SettingsData.invalidateSnapshots(SnapshotKeys.ASSETS_PREFIX)
                 s.dismiss()
                 renderPage()
             }
@@ -4534,7 +4535,7 @@ class SettingsDetailActivity :
             runOnUiThread {
                 snack(if (ok) (if (enable) "已启用" else "已停用") else "操作失败")
                 // 写后必须作废快照（OCR #820）：否则 5s TTL 内页面仍渲染旧状态。
-                if (ok) SettingsData.invalidateSnapshots("automations")
+                if (ok) SettingsData.invalidateSnapshots(SnapshotKeys.AUTOMATIONS)
                 renderPage()
             }
         }
@@ -4550,7 +4551,7 @@ class SettingsDetailActivity :
                 val ok = AutomationStore(applicationContext).delete(id)
                 runOnUiThread {
                     snack(if (ok) "已删除" else "删除失败")
-                    if (ok) SettingsData.invalidateSnapshots("automations")
+                    if (ok) SettingsData.invalidateSnapshots(SnapshotKeys.AUTOMATIONS)
                     renderPage()
                 }
             }
@@ -4657,7 +4658,7 @@ class SettingsDetailActivity :
                     )
                 snack(err ?: "已删除")
                 // 写后作废快照（OCR #820）：否则 TTL 内列表仍显示已删钩子。
-                if (err == null) SettingsData.invalidateSnapshots("hooks")
+                if (err == null) SettingsData.invalidateSnapshots(SnapshotKeys.HOOKS)
                 renderPage()
             }
         }
@@ -4679,7 +4680,7 @@ class SettingsDetailActivity :
                         "未授予: ${reason ?: "未知原因"}，可尝试重新打开本页后重试"
                     },
                 )
-                if (ok) SettingsData.invalidateSnapshots("hooks")
+                if (ok) SettingsData.invalidateSnapshots(SnapshotKeys.HOOKS)
                 renderPage()
             }
         }
@@ -4739,7 +4740,7 @@ class SettingsDetailActivity :
                 )
             snack(err ?: "已保存；未信任的钩子需要在本页授予信任后才会执行")
             s.dismiss()
-            if (err == null) SettingsData.invalidateSnapshots("hooks")
+            if (err == null) SettingsData.invalidateSnapshots(SnapshotKeys.HOOKS)
             renderPage()
         }
         sheet.show()
