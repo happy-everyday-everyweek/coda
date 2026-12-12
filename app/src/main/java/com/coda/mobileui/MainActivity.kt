@@ -6305,14 +6305,23 @@ class MainActivity : BaseActivity() {
      */
     private var pillShowsRunTarget = true
 
+    /** 初始上下文是否已确定：用来把启动时那次自动聚焦和真正的用户操作区分开。 */
+    private var pillContextSettled = false
+
     /** 焦点变化后重算胶囊上下文；状态没变就不动，避免每次焦点抖动都闪一下。 */
     private fun refreshPillContext() {
         val wantRunTarget = !inputMessage.hasFocus()
         if (wantRunTarget == pillShowsRunTarget) return
         pillShowsRunTarget = wantRunTarget
-        // 有待确认请求时文案不随焦点变（#1099 第 4 条）：内容没变就别淡入淡出，
-        // 否则每点一次输入框都闪一下同一句话。
-        if (deferredRequests.isNotEmpty()) syncHeaderPill() else crossFadePill()
+        // 启动时界面会自动聚焦输入框，这一次只是把初始态定下来，不是用户操作：
+        // 直接落文案，别让首帧淡入淡出像卡了一下。
+        // 有待确认请求时文案也不随焦点变（#1099 第 4 条）：内容没变就别闪。
+        if (!pillContextSettled || deferredRequests.isNotEmpty()) {
+            pillContextSettled = true
+            syncHeaderPill()
+            return
+        }
+        crossFadePill()
     }
 
     /**
