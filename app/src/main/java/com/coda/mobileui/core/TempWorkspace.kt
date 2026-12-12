@@ -55,14 +55,19 @@ internal object TempWorkspace {
         explicit: String?,
         root: File,
         now: Long,
-        keep: Int = KEEP,
         pruneNow: Boolean = true,
     ): Outcome {
         if (!explicit.isNullOrBlank()) {
             val dir = File(explicit)
-            return if (dir.isDirectory) Outcome(dir, null) else Outcome(null, "所选工作区不存在：$explicit")
+            // 存在但不是目录（选到了文件）与根本不存在要分开报：同一句「不存在」
+            // 会让用户对着一个明明看得见的路径反复重试。
+            return when {
+                dir.isDirectory -> Outcome(dir, null)
+                dir.exists() -> Outcome(null, "所选工作区不是目录：$explicit")
+                else -> Outcome(null, "所选工作区不存在：$explicit")
+            }
         }
-        return prepare(root, now, keep, pruneNow)
+        return prepare(root, now, pruneNow)
     }
 
     /**
@@ -74,7 +79,6 @@ internal object TempWorkspace {
     fun prepare(
         root: File,
         now: Long,
-        keep: Int = KEEP,
         pruneNow: Boolean = true,
     ): Outcome {
         val base = tmpRoot(root)
@@ -95,7 +99,7 @@ internal object TempWorkspace {
                 false
             }
         if (!writable) return Outcome(null, "临时工作区不可写：${dir.absolutePath}")
-        if (pruneNow) prune(base, keep)
+        if (pruneNow) prune(base)
         return Outcome(dir, null)
     }
 
@@ -110,18 +114,44 @@ internal object TempWorkspace {
             } catch (_: Exception) {
                 null
             } ?: return
-        val stamps = entries.filter { it.isDirectory && STAMP.matches(it.name) }.sortedBy { it.name }
+        // 符号链接一律不碰：临时工作区里跑过的 Agent 可以随手建一个指向
+        // 外部目录的链接，名字同样是时间戳形状，跟着删就会删到工作区之外。
+        val stamps = entries.filter { it.isDirectory && !it.isSymlink() && STAMP.matches(it.name) }.sortedBy { it.name }
         val limit = maxOf(keep, 0)
         if (stamps.size <= limit) return
         stamps.dropLast(limit).forEach { deleteRecursive(it) }
     }
 
+    /**
+     * 建好的临时目录如果最终没用上（会话没建成），整棵删掉，别留空壳。
+     * 只在确认目录是我们刚建的那一个时调用，不对外做通用删除入口。
+     */
+    fun discard(dir: File) = deleteRecursive(dir)
+
+    /**
+     * 删除一棵目录。
+     *
+     * 不跟随符号链接：`isDirectory` 对指向目录的链接也返回 true，递归进去就会
+     * 删掉链接目标（用户自己选的 `ln -s /sdcard/... tmp/20260102-030405`）。
+     * 链接本身作为叶子删掉即可，目标不受影响。
+     */
     private fun deleteRecursive(file: File) {
         try {
-            if (file.isDirectory) file.listFiles()?.forEach { deleteRecursive(it) }
+            val descend = file.isDirectory && !file.isSymlink()
+            if (descend) file.listFiles()?.forEach { deleteRecursive(it) }
             file.delete()
         } catch (_: Exception) {
             // 清理失败留着就行：下次新建时会再试，不能因为它让本次发送失败。
         }
     }
+
+    /** `isDirectory` 会把指向目录的链接也算进来，删除路径必须先排除它们。 */
+    private fun File.isSymlink(): Boolean =
+        try {
+            java.nio.file.Files
+                .isSymbolicLink(toPath())
+        } catch (_: Exception) {
+            // 拿不到就按「是链接」处理：宁可少删，不可越界。
+            true
+        }
 }

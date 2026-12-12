@@ -1337,76 +1337,104 @@ class MainActivity : BaseActivity() {
             snack("核心未就绪，正在查看本地缓存（只读）")
             return
         }
-        // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
-        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
-        // 目录建不出来时必须在这里说清楚，否则会话建不起来，用户只看到「新建会话失败」。
-        val startingNew = pendingNewSession || zc.currentSessionId == null
-        var autoTemp = false
-        val workspace =
-            if (startingNew) {
-                val root = Workspaces.root(this)
-                val outcome =
-                    TempWorkspace.resolve(
-                        explicit = composerWorkspace,
-                        root = root,
-                        now = System.currentTimeMillis(),
-                        // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
-                        pruneNow = false,
-                    )
-                val dir = outcome.dir
-                if (dir == null) {
-                    snack(outcome.error ?: "无法准备会话工作区")
-                    return
-                }
-                autoTemp = composerWorkspace.isNullOrBlank()
-                dir.absolutePath
-            } else {
-                composerWorkspace
-            }
+        // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
         val protocolMode = SendModes.toProtocol(mode)
         zc.setDefaultMode(protocolMode)
         hideSettingsPage()
         val atts = buildAttachmentsJson()
 
-        fun doSend() {
-            // 思考计时从发送那一刻开始
-            lastSendAt = System.currentTimeMillis()
-            todoStatusCache.clear()
-            maybeAutoScrollToBottom(true)
-            zc.send(text, atts) { ok, msg ->
+        // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
+        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        val startingNew = pendingNewSession || zc.currentSessionId == null
+        if (!startingNew) {
+            zc.setMode(protocolMode) { _, _ -> deliverMessage(text, atts) }
+            return
+        }
+        // 建目录要落盘（mkdirs + 可写探测），放在主线程会在点发送这一帧卡住；
+        // 目录建不出来时必须说清楚，否则会话建不起来，用户只看到「新建会话失败」。
+        val explicit = composerWorkspace
+        val root = Workspaces.root(this)
+        Bg.run {
+            val outcome =
+                TempWorkspace.resolve(
+                    explicit = explicit,
+                    root = root,
+                    now = System.currentTimeMillis(),
+                    // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
+                    pruneNow = false,
+                )
+            runOnUiThread {
+                startNewSession(
+                    text = text,
+                    atts = atts,
+                    protocolMode = protocolMode,
+                    outcome = outcome,
+                    autoTemp = explicit.isNullOrBlank(),
+                )
+            }
+        }
+    }
+
+    /**
+     * 用刚准备好的工作区新建会话，建好后再把消息发出去（#1098）。
+     *
+     * 这里不再重判 `pendingNewSession || currentSessionId == null`：目录已经按「新建会话」
+     * 建出来了，中途会话状态变化（恢复、重连）不能把它丢下换成别的会话——
+     * 那既让消息落到别处，也在 tmp 里留一个没人用的空壳。
+     */
+    private fun startNewSession(
+        text: String,
+        atts: org.json.JSONArray?,
+        protocolMode: String,
+        outcome: TempWorkspace.Outcome,
+        autoTemp: Boolean,
+    ) {
+        val dir = outcome.dir
+        if (dir == null) {
+            snack(outcome.error ?: "无法准备会话工作区")
+            return
+        }
+        zc.setMode(protocolMode) { _, _ ->
+            zc.newSession(workspaceOverride = dir.absolutePath) { ok, msg ->
                 if (ok) {
-                    // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
-                    if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
-                    // 附件同理，避免把发送过程中新加的文件一起清掉。
-                    if (buildAttachmentsJson() == atts) {
-                        pendingAttachments.clear()
-                        renderAttachChips()
+                    pendingNewSession = false
+                    composerWorkspace = null
+                    if (autoTemp) {
+                        // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
+                        val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
+                        Bg.run { TempWorkspace.prune(tmp) }
                     }
-                    updateSendAvailability()
+                    deliverMessage(text, atts)
                 } else {
-                    snack("发送失败: $msg")
+                    // 会话没建成：刚建的空目录一并收掉，别让用户下次清理时才发现。
+                    if (autoTemp) Bg.run { TempWorkspace.discard(dir) }
+                    snack("新建会话失败: $msg")
                 }
             }
         }
-        // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
-        zc.setMode(protocolMode) { _, _ ->
-            if (pendingNewSession || zc.currentSessionId == null) {
-                zc.newSession(workspaceOverride = workspace) { ok, msg ->
-                    if (ok) {
-                        pendingNewSession = false
-                        composerWorkspace = null
-                        if (autoTemp) {
-                            // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
-                            val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
-                            Bg.run { TempWorkspace.prune(tmp) }
-                        }
-                        doSend()
-                    } else {
-                        snack("新建会话失败: $msg")
-                    }
+    }
+
+    /** 把这一条消息交给运行时，成功后就地收拾输入框与附件。 */
+    private fun deliverMessage(
+        text: String,
+        atts: org.json.JSONArray?,
+    ) {
+        // 思考计时从发送那一刻开始
+        lastSendAt = System.currentTimeMillis()
+        todoStatusCache.clear()
+        maybeAutoScrollToBottom(true)
+        zc.send(text, atts) { ok, msg ->
+            if (ok) {
+                // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
+                if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
+                // 附件同理，避免把发送过程中新加的文件一起清掉。
+                if (buildAttachmentsJson() == atts) {
+                    pendingAttachments.clear()
+                    renderAttachChips()
                 }
+                updateSendAvailability()
             } else {
-                doSend()
+                snack("发送失败: $msg")
             }
         }
     }
