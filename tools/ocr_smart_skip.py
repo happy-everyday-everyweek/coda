@@ -9,9 +9,9 @@
 
 判定算法（只认 git 对象与真实的审查证据，不认提交标题/作者这类可伪造的元数据）：
 
-1. 找上一次「确实审过且通过」的提交 S：从 head 往前回溯，取第一个既有
-   `OpenCodeReview` 成功结论、又留下了 OCR 结果 artifact 的提交。只有成功结论
-   而没有 artifact 的运行（例如未配置 secret 时 guard 的跳过）不算审查证据。
+1. 找上一次「确实审过且通过」的提交 S：从该分支的历史成功运行里，取最近的、
+   仍是 head 祖先、且留下了 OCR 结果 artifact 的那个提交。只有成功结论而没有
+   artifact 的运行（例如未配置 secret 时 guard 的跳过）不算审查证据。
 2. S 必须仍是 head 的祖先（rebase / 强推过就无法继承，交给 OCR 重跑）。
 3. S..head 之间的每个提交：
    - 是某个上游分支的祖先 → 同步带入的上游内容，允许；
@@ -37,10 +37,6 @@ from typing import NamedTuple
 
 CHECK_NAME = "OpenCodeReview"
 ARTIFACT_PREFIX = "ocr-review-result-"
-
-# 回溯多少个提交去找上一次 OCR 成功。同步久了会带进大量上游提交，
-# 给一个上限避免无谓的 API 调用；找不到就交给 OCR（fail-closed）。
-MAX_HISTORY = 60
 
 # 临时 worktree 里重放合并用的固定身份：CI runner 上没有配置 git 身份。
 _IDENTITY = [
