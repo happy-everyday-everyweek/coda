@@ -82,6 +82,11 @@ jobs:
 
       - name: 运行 Kotlin 单元测试
         id: unit-tests
+        env:
+          # #924：拿上游 Release 实际产物回比注册表的 size/sha256。本地默认跳过，
+          # CI 必须打开；带 token 既避免限流，也不让 8 次查询挤占匿名配额。
+          CODA_VERIFY_PLUGIN_RELEASES: "1"
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./gradlew :app:testDebugUnitTest \
             -x installDebugPythonRequirements \
