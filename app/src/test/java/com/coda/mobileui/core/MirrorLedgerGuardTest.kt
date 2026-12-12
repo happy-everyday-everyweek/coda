@@ -11,7 +11,7 @@ import org.junit.Test
  *
  * 对应 issue：#242（? 结尾前缀不补斜杠）、#243（直连判定用 startsWith）、
  * #292（评分时间衰减）、#294（VPN 归类）、#404（清单字段校验）、
- * #406（响应体读取上限）、#410（更新包缓存保留）。
+ * #406（响应体读取上限）、#410（更新包缓存保留）、#858（事件按各自年龄衰减）。
  */
 class MirrorLedgerGuardTest {
     // ------------------------------------------------------------ #242
@@ -75,6 +75,120 @@ class MirrorLedgerGuardTest {
         assertTrue(MirrorScoreboard.scoreOf(stat) > 0)
         val bad = MirrorScoreboard.Stat("m", failed = 5)
         assertTrue(MirrorScoreboard.scoreOf(bad) < 0)
+    }
+
+    // ------------------------------------------------------------ #858
+    @Test
+    fun newFailureAfterLongSilenceDoesNotReviveHistoricalPenalty() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 一年前攒下 100 次失败；旧账本没有权重字段，得分只能靠总次数和单一时间戳。
+        val slept =
+            MirrorScoreboard.Stat("m", failed = 100, lastFailMs = now - year)
+        val before = MirrorScoreboard.scoreOf(slept, now)
+        val after =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.advance(slept, MirrorScoreboard.Outcome.FAILED, now),
+                now,
+            )
+        val oneFreshFailure =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now, failedWeight = 1.0),
+                now,
+            )
+        assertTrue("一年前的失败此时应几乎不再扣分：$before", before > -1.0)
+        assertTrue("一次新失败不应把 100 次旧失败一起复活：before=$before after=$after", after > -200.0)
+        assertEquals("新失败只该记它自己的权重", oneFreshFailure, after, 0.01)
+    }
+
+    @Test
+    fun newSuccessAfterLongSilenceDoesNotReviveHistoricalCredit() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 已有权重的一年旧成绩：权重是最近一次事件时刻的等效次数（与静默时长无关，
+        // 衰减发生在打分与下次记账时），静默一年后打分应接近 0；新成功只加自己。
+        val slept =
+            MirrorScoreboard.Stat(
+                "m",
+                verified = 100,
+                lastOkMs = now - year,
+                verifiedWeight = 100.0,
+            )
+        val before = MirrorScoreboard.scoreOf(slept, now)
+        val after =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.advance(slept, MirrorScoreboard.Outcome.VERIFIED, now),
+                now,
+            )
+        val oneFreshSuccess =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", verified = 1, lastOkMs = now, verifiedWeight = 1.0),
+                now,
+            )
+        assertTrue("一年前的成功此时应几乎不再加分：$before", before < 1.0)
+        assertTrue("一次新成功不应把 100 次旧信用一起复活：before=$before after=$after", after - before < 1000.0)
+        assertEquals("新成功只该记它自己的权重", oneFreshSuccess, after, 0.01)
+    }
+
+    @Test
+    fun eachEventKeepsItsOwnAgeWhenAccumulating() {
+        val now = 1_000_000_000_000L
+        val week = 7L * 24 * 3600 * 1000
+        // 一周前的一次失败权重为 1；再记一次新失败时旧事件只剩一半，新事件记满 1，
+        // 权重按其最近事件时刻（now）折算存盘。
+        val stat =
+            MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now - week, failedWeight = 1.0)
+        val next = MirrorScoreboard.advance(stat, MirrorScoreboard.Outcome.FAILED, now)
+        assertEquals(1.5, next.failedWeight, 1e-9)
+        val score = MirrorScoreboard.scoreOf(next, now)
+        val oneFreshFailure =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now, failedWeight = 1.0),
+                now,
+            )
+        val threeFreshFailures =
+            MirrorScoreboard.scoreOf(
+                MirrorScoreboard.Stat("m", failed = 3, lastFailMs = now, failedWeight = 3.0),
+                now,
+            )
+        assertTrue("一周前的惩罚只剩一半，不应与三次全新鲜失败同罚：$score", score > threeFreshFailures)
+        assertTrue("旧惩罚仍有残留，应比一次新失败扣得多：$score", score < oneFreshFailure)
+    }
+
+    @Test
+    fun legacyEntryKeepsItsOldScoreBeforeMigration() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 旧账本（无权重字段）的分数必须与原公式 ln(1+count) × decay 一致，
+        // 升级瞬间不能因为「压缩挪到衰减之后」而整体偏重（OCR #858）。
+        val legacy = MirrorScoreboard.Stat("m", failed = 50, lastFailMs = now - year)
+        val decay = Math.pow(0.5, 365.0 / 7.0)
+        val expected = -Math.log1p(50.0) * decay * 200.0
+        assertEquals(expected, MirrorScoreboard.scoreOf(legacy, now), 1e-9)
+    }
+
+    @Test
+    fun migratingLegacyEntryCountsRawEventsNotCompressedScore() {
+        val now = 1_000_000_000_000L
+        val year = 365L * 24 * 3600 * 1000
+        // 旧账本 100 次一年前的失败：迁移时权重取原始次数的等效值（随年龄衰减），
+        // 不能把压缩后的 ln 值再当次数、经 exp 放成天文数字（OCR #858）。
+        val legacy = MirrorScoreboard.Stat("m", failed = 100, lastFailMs = now - year)
+        val migrated = MirrorScoreboard.advance(legacy, MirrorScoreboard.Outcome.FAILED, now)
+        val expectedOldWeight = 100.0 * Math.pow(0.5, 365.0 / 7.0)
+        assertEquals(expectedOldWeight + 1.0, migrated.failedWeight, 1e-6)
+        val score = MirrorScoreboard.scoreOf(migrated, now)
+        assertTrue("迁移后只该留下本次失败的量级：$score", score > -200.0)
+        assertEquals(
+            "迁移后的新事件与新账本记一次失败同分",
+            MirrorScoreboard.scoreOf(MirrorScoreboard.Stat("m", failed = 1, lastFailMs = now, failedWeight = 1.0), now),
+            score,
+            0.01,
+        )
+        // 远期回归：一年半前的旧账本条目不能让权重溢出成 Infinity/NaN。
+        val old = MirrorScoreboard.Stat("m", failed = 100, lastFailMs = now - 2 * year)
+        val next = MirrorScoreboard.scoreOf(MirrorScoreboard.advance(old, MirrorScoreboard.Outcome.FAILED, now), now)
+        assertTrue("旧条目迁移后分数必须有限：$next", next.isFinite() && next > -200.0)
     }
 
     // ------------------------------------------------------------ #294
