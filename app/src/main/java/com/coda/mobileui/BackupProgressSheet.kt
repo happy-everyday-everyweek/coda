@@ -1,0 +1,121 @@
+package com.coda.mobileui
+
+import android.app.Activity
+import android.widget.TextView
+
+/**
+ * 备份 / 导入的进度卡片（#1107）。
+ *
+ * 导出与导入原先只在开始时弹一句「导出」「导入」，几百 MB 的包要跑几分钟，
+ * 期间界面没有任何变化——用户以为卡死，然后强杀应用，正好杀掉一个写到一半的包。
+ *
+ * ## 为什么不是 Toast 或 Snackbar
+ *
+ * 这两者都会自己消失，也放不下「当前条目 + 第几条/共几条 + 已处理字节」。
+ * 这里用半屏卡片 + 确定态进度条，并把当前条目名单独一行原地更新：
+ * 条目一秒变几十次，逐条 append 会把有用的信息立刻挤出可视区。
+ *
+ * ## 线程
+ *
+ * 所有方法都自己切回 UI 线程，调用方在后台线程直接调即可——备份线程
+ * 每秒回调十几次，让每个调用点自己 runOnUiThread 迟早漏一个。
+ */
+internal class BackupProgressSheet(
+    private val activity: Activity,
+    title: String,
+    // 必须是 val：show() 是成员函数，普通构造参数在那里不可见。
+    private val subtitle: String? = null,
+) {
+    private val log = ProgressLogView(activity)
+    private val sheet = CodaSheet(activity).title(title).compact()
+
+    /** 「当前条目」那一行：原地更新，不追加。 */
+    private var entryLine: TextView? = null
+
+    /** 是否已经关掉：迟到的回调不能再往一张已 dismiss 的卡片上写。 */
+    @Volatile
+    private var closed = false
+
+    /** 上一次刷新的时间与百分比，用于节流（后台可能每秒回调上百次）。 */
+    private var lastAt = 0L
+    private var lastPercent = -1
+
+    fun show(): BackupProgressSheet {
+        sheet
+            .content { col ->
+                subtitle?.let {
+                    col.addView(
+                        TextView(activity).apply {
+                            text = it
+                            textSize = 13f
+                            setPadding(0, 0, 0, dp(8))
+                        },
+                    )
+                }
+                col.addView(log.view)
+                entryLine =
+                    TextView(activity).apply {
+                        textSize = 12f
+                        setPadding(0, dp(6), 0, 0)
+                    }
+                col.addView(entryLine)
+            }
+            // 没有按钮：这一页是过程态，结束后由调用方关掉并给出结果。
+            // 但必须能返回键关闭——卡住时用户至少要能退出这张卡片。
+            .onDismiss { closed = true }
+            .show()
+        return this
+    }
+
+    /** 追加一行日志（阶段切换、回滚点结果等）。 */
+    fun log(text: String, emphasis: Boolean = false) {
+        ui {
+            if (closed) return@ui
+            log.append(text, emphasis)
+        }
+    }
+
+    /** 更新进度；[detail] 是当前条目的可读描述。 */
+    fun progress(
+        fraction: Float,
+        detail: String? = null,
+    ) {
+        ui {
+            if (closed) return@ui
+            // 节流：跨整百分点或间隔超过 120ms 才刷新，和核心侧的节流同量级。
+            val percent = (fraction.coerceIn(0f, 1f) * 100).toInt()
+            val now = System.currentTimeMillis()
+            if (percent == lastPercent && now - lastAt < 120) return@ui
+            lastAt = now
+            lastPercent = percent
+            log.progress(fraction)
+            detail?.let { entryLine?.text = it }
+        }
+    }
+
+    /** 总量未知：退回不确定态，并说明为什么没有百分比。 */
+    fun indeterminate(detail: String? = null) {
+        ui {
+            if (closed) return@ui
+            log.indeterminate()
+            detail?.let { entryLine?.text = it }
+        }
+    }
+
+    /** 收尾：停掉进度条并关掉卡片。 */
+    fun dismiss() {
+        ui {
+            if (closed) return@ui
+            closed = true
+            runCatching { log.finish() }
+            runCatching { sheet.dismiss() }
+        }
+    }
+
+    private fun ui(block: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) block() }
+    }
+
+    private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
+}

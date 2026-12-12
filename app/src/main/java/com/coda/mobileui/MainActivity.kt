@@ -1957,6 +1957,9 @@ class MainActivity : BaseActivity() {
                 renderFromController()
                 // 无会话时也预取命令表：输入“/”即可看到内置命令
                 zc.refreshWorkspacePresentation(null)
+                // 上次导入被强杀时，核心启动前的回滚已经跑完（#1107）。
+                // 结论在这里提示一次：用户需要知道数据被退回，而不是以为丢东西了。
+                com.coda.mobileui.core.BackupRollback.takeNotice()?.let { snack(it) }
             }
         }
     }
