@@ -99,7 +99,7 @@ object SettingsData {
             SettingRow.Category("system", "系统", "运行状态、存储与日志", R.drawable.ic_settings),
             SettingRow.Category("general", "通用", "界面语言与交互行为", R.drawable.ic_chat),
             SettingRow.Category("appearance", "外观", "主题、主色、界面字号与代码显示", R.drawable.ic_sun),
-            SettingRow.Category("providers", "模型设置", "管理自定义模型供应商", R.drawable.ic_logo_spark),
+            SettingRow.Category(SettingsDetailActivity.PAGE_PROVIDERS, "模型设置", "管理自定义模型供应商", R.drawable.ic_logo_spark),
             SettingRow.Category("browser", "浏览器控制", "内置浏览器与浏览器数据", R.drawable.ic_globe),
             SettingRow.Category("computer", "手机控制", "Agent 操作本机屏幕，需开启无障碍服务", R.drawable.ic_monitor),
             SettingRow.Category("integrations", "集成", "云服务与第三方平台连接", R.drawable.ic_integrations),
@@ -109,8 +109,8 @@ object SettingsData {
             SettingRow.Category("mcp", "MCP 服务器", "管理 Agent 使用的 MCP 服务器配置", R.drawable.ic_server),
             SettingRow.Category("skills", "技能", "管理项目级与用户级技能", R.drawable.ic_zap),
             SettingRow.Category("commands", "命令", "管理 .md 命令文件", R.drawable.ic_terminal),
-            SettingRow.Category("automations", "定时任务", "按计划自动运行任务", R.drawable.ic_clock),
-            SettingRow.Category("hooks", "钩子", "任务生命周期内自动执行命令", R.drawable.ic_anchor),
+            SettingRow.Category(SettingsDetailActivity.PAGE_AUTOMATIONS, "定时任务", "按计划自动运行任务", R.drawable.ic_clock),
+            SettingRow.Category(SettingsDetailActivity.PAGE_HOOKS, "钩子", "任务生命周期内自动执行命令", R.drawable.ic_anchor),
             SettingRow.Category("systemprompt", "系统提示词", "编辑内核内置的提示词段落", R.drawable.ic_edit),
             SettingRow.Header("Coda Bot"),
             SettingRow.Category(
@@ -306,10 +306,12 @@ object SettingsData {
                         snapshots.put(SnapshotKeys.PROVIDERS, list, now())
                     }
 
-                    key.startsWith("assets:") -> {
-                        val kind = runCatching { AgentAssets.Kind.valueOf(key.removePrefix("assets:")) }.getOrNull()
+                    key.startsWith(SnapshotKeys.ASSETS_PREFIX) -> {
+                        // 解析规则只在 SnapshotKeys 里写一遍（OCR #902）：
+                        // hasSnapshot / 空快照兜底用同一份，避免三处对后缀宽容度不同。
+                        val kind = SnapshotKeys.assetKindOrNull(key)
                         if (kind != null) {
-                            snapshots.put(key, AgentAssets.list(app, kind), now())
+                            snapshots.put(SnapshotKeys.assets(kind.name), AgentAssets.list(app, kind), now())
                         } else {
                             // 后缀解析不出类型时也要落一份空快照：什么都不存的话
                             // hasSnapshot 永远为 false，又会退回
@@ -330,7 +332,7 @@ object SettingsData {
                         snapshots.put(SnapshotKeys.SYSPROMPTS, SystemPrompts.statuses(app), now())
                     }
 
-                    key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX") -> {
+                    SnapshotKeys.isHooks(key) -> {
                         // workspacePath() 是非空返回值，Elvis 之后 wp 一定非空（OCR low #829）：
                         // 原来的 if (wp != null) 恒真，编译器也会报冗余判断。
                         val wp = workspacePath ?: ZController.get(app).workspacePath()
@@ -355,12 +357,12 @@ object SettingsData {
                 // 构造不出键，死循环照旧。解析本身也可能抛，用 runCatching 兜住；
                 // 仍拿不到路径时 hasSnapshot 对 null 路径本就短路，不会循环。
                 val wpForFallback =
-                    if (key == SnapshotKeys.HOOKS || key.startsWith("$SNAPSHOT_HOOKS_PREFIX")) {
+                    if (SnapshotKeys.isHooks(key)) {
                         workspacePath ?: runCatching { ZController.get(app).workspacePath() }.getOrNull()
                     } else {
                         workspacePath
                     }
-                SnapshotFallback.emptyFor(key, wpForFallback, it.message ?: "读取失败")?.let { (k, v) ->
+                SnapshotFallback.emptyFor(key, wpForFallback, it.message ?: SNAPSHOT_READ_FAILED_REASON)?.let { (k, v) ->
                     // 失败路径落的是裸 Snapshot：与成功路径统一成 HooksSnapshot，
                     // 否则 cachedHooks 取到后类型不符，渲染时抛 ClassCastException。
                     val value = if (v is HooksCore.Snapshot) HooksSnapshot(v, emptySet()) else v
@@ -395,9 +397,8 @@ object SettingsData {
                 cachedProviders() != null
             }
 
-            key.startsWith("assets:") -> {
-                val kind = runCatching { AgentAssets.Kind.valueOf(key.removePrefix("assets:")) }.getOrNull()
-                kind != null && cachedAssets(kind) != null
+            key.startsWith(SnapshotKeys.ASSETS_PREFIX) -> {
+                SnapshotKeys.assetKindOrNull(key)?.let { cachedAssets(it) != null } ?: false
             }
 
             key == SnapshotKeys.AUTOMATIONS -> {
@@ -424,7 +425,7 @@ object SettingsData {
 
     /** 模型设置页：读取真实的供应商配置（provider_config.json），支持增删改。 */
     fun providers(ctx: Context): SettingsPage {
-        val all = cachedProviders() ?: return loadingPage("模型设置", "providers")
+        val all = cachedProviders() ?: return loadingPage("模型设置", SnapshotKeys.PROVIDERS)
         // 读失败落的空快照与「真的没配置」不可区分（OCR medium）：
         // 先渲染错误行，避免用户以为配置丢了、在坏文件上重建。
         // 失败原因作为**头部行**而不是整页替换：早退会把添加/编辑入口全丢掉，
@@ -436,7 +437,7 @@ object SettingsData {
         providerError?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("配置文件读取失败", it)
-            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:providers")
+            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:${SnapshotKeys.PROVIDERS}")
         }
         // 第一层只放两类模型的入口。以后再加模型类型（图像、向量、重排…）
         // 就在这一层加一行，点进去是同一个「某类模型的供应商列表」页。
@@ -472,14 +473,14 @@ object SettingsData {
         ctx: Context,
         kind: ProviderStore.ProviderKind,
     ): SettingsPage {
-        val list = (cachedProviders() ?: return loadingPage("供应商", "providers")).filter { it.kind == kind }
+        val list = (cachedProviders() ?: return loadingPage("供应商", SnapshotKeys.PROVIDERS)).filter { it.kind == kind }
         val rows = mutableListOf<SettingRow>()
         // 损坏保护下不给「添加/编辑」入口（OCR r5 high）：添加/编辑表会现场
         // load 出空列表再 save，把读不出但存在的配置原子替换成空。
         SnapshotFallback.reasonFor(SnapshotKeys.PROVIDERS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("配置文件读取失败", it)
-            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:providers")
+            rows += SettingRow.Value("重新读取", "修复文件后点这里重试", "settings_reload:${SnapshotKeys.PROVIDERS}")
             return SettingsPage("供应商", rows)
         }
         val addKey = if (kind == ProviderStore.ProviderKind.ASR) "providers_add_asr" else "providers_add"
@@ -571,14 +572,14 @@ object SettingsData {
         kind: AgentAssets.Kind,
         title: String,
     ): SettingsPage {
-        val items = cachedAssets(kind) ?: return loadingPage(title, "assets:${kind.name}")
+        val items = cachedAssets(kind) ?: return loadingPage(title, SnapshotKeys.assets(kind.name))
         val rows = mutableListOf<SettingRow>()
         // 读失败的空快照要先说明，且**不再渲染「暂无/新建」**（OCR medium）：
         // 目录读不出来时引导新建，可能覆盖存在但读不出的定义。
         SnapshotFallback.reasonFor(SnapshotKeys.assets(kind.name))?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("目录读取失败", it)
-            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:assets:${kind.name}")
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:${SnapshotKeys.assets(kind.name)}")
             return SettingsPage(title, rows)
         }
         rows += SettingRow.Header("已保存")
@@ -925,12 +926,12 @@ object SettingsData {
     /** 定时任务页：读取运行时数据库的 automations 表；点击条目进入管理（启停/删除）。 */
     fun automations(ctx: Context): SettingsPage {
         val dbFile = File(File(ctx.filesDir, "zcode-data/.zcode/v2"), "tasks-index.sqlite")
-        val items = cachedAutomations() ?: return loadingPage("定时任务", "automations")
+        val items = cachedAutomations() ?: return loadingPage("定时任务", SnapshotKeys.AUTOMATIONS)
         val rows = mutableListOf<SettingRow>()
         SnapshotFallback.reasonFor(SnapshotKeys.AUTOMATIONS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("任务数据库读取失败", it)
-            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:automations")
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:${SnapshotKeys.AUTOMATIONS}")
         }
         rows += SettingRow.Header("已创建任务")
         if (items.isEmpty()) {
@@ -977,7 +978,7 @@ object SettingsData {
             return SettingsPage("钩子", rows)
         }
         // 快照里一次带齐发现结果与已信任摘要，渲染只读内存（OCR medium）。
-        val cached = cachedHooks(wp) ?: return loadingPage("钩子", "hooks")
+        val cached = cachedHooks(wp) ?: return loadingPage("钩子", SnapshotKeys.HOOKS)
         val snap = cached.snapshot
         val trusted = cached.trusted
         // discover 已经把读取/解析失败收进 errors，但页面此前从不显示：
@@ -1341,7 +1342,7 @@ object SettingsData {
         SnapshotFallback.reasonFor(SnapshotKeys.SYSPROMPTS)?.let {
             rows += SettingRow.Header("读取失败")
             rows += SettingRow.Value("模板状态读取失败", it)
-            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:sysprompts")
+            rows += SettingRow.Value("重新读取", "修复后点这里重试", "settings_reload:${SnapshotKeys.SYSPROMPTS}")
         }
         rows += SettingRow.Header("模板文件")
         // 状态来自后台快照（#743）：这里在主线程渲染，绝不能逐份读文件算摘要。
