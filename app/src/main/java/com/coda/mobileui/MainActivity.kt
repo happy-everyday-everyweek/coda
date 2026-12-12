@@ -98,6 +98,14 @@ private data class ChatMessage(
     val changes: ChangeSummary? = null,
 )
 
+/** 抽屉排序用的会话条目：本机或缓存设备。 */
+private data class DrawerSessionEntry(
+    val session: ZSessionInfo,
+    val deviceId: String,
+    val deviceLabel: String?,
+    val cached: Boolean,
+)
+
 /** 抽屉里的历史会话：每条会话持有自己的消息、工具调用、模型与强度（为接后端预留）。 */
 private data class DrawerConversation(
     val id: String,
@@ -124,8 +132,10 @@ class MainActivity : BaseActivity() {
     companion object {
         /** 索引写盘的去抖窗口：流式期间合并成一次写入。 */
         private const val INDEX_DEBOUNCE_MS = 800L
+
         /** 去抖最大延迟：持续流式时最老条目超过它就立即落盘（OCR #822）。 */
         private const val INDEX_MAX_DELAY_MS = 4_000L
+
         /**
          * 从设置页返回主界面时需要在主界面展开抽屉（#599）。
          *
@@ -637,11 +647,13 @@ class MainActivity : BaseActivity() {
         findViewById<LinearLayout>(R.id.header_pill).setOnClickListener {
             // 有暂缓请求时胶囊先当「继续处理」入口（#745）：Snackbar 可被
             // 滑走/顶掉，宠物条已迁去 Personal Agent 页，这里是不依赖
-            // 提示条存活的持久入口。队列空才走模型选择。
+            // 提示条存活的持久入口。队列空才走双态选择。
             if (deferredRequests.isNotEmpty()) {
                 showDeferredSnackbar()
+            } else if (isRunTargetMode()) {
+                // 双态：新会话且未选工作区时是运行位置选择器，其余情况是模型选择器。
+                toggleRunTargetPanel()
             } else {
-                // 运行位置固定是本机，胶囊只负责模型选择。
                 toggleModelPanel()
             }
         }
@@ -653,7 +665,7 @@ class MainActivity : BaseActivity() {
 
         // 点击面板以外的区域收起面板
         findViewById<View>(R.id.model_panel_scrim).setOnClickListener {
-            toggleModelPanel()
+            if (runTargetPanelOpen) toggleRunTargetPanel() else toggleModelPanel()
         }
 
         findViewById<ImageButton>(R.id.btn_workspace).setOnClickListener {
@@ -661,6 +673,7 @@ class MainActivity : BaseActivity() {
         }
 
         buildDrawer()
+        refreshPairedDevices()
         // 宠物动画已迁到 Personal Agent 页面，Coding Agent 会话不再创建宠物栏。
         findViewById<android.view.View>(R.id.pet_bar_host)?.visibility = android.view.View.GONE
         attachZController()
@@ -780,6 +793,7 @@ class MainActivity : BaseActivity() {
 
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
+
     private fun updateBodyText(text: String): TextView =
         TextView(this).apply {
             this.text = text
@@ -808,7 +822,9 @@ class MainActivity : BaseActivity() {
         // 就再也没人能停。onDismiss 是叠加链，闭包只认自己那轮的 cancel，
         // 且幂等——旧链残留触发时不会误伤新一轮。
         updateDownloadCancel?.cancel()
-        val cancel = com.coda.mobileui.core.Downloader.Cancel()
+        val cancel =
+            com.coda.mobileui.core.Downloader
+                .Cancel()
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
@@ -1323,6 +1339,20 @@ class MainActivity : BaseActivity() {
                 ?.toString()
                 ?.trim()
                 .orEmpty()
+        // 选中了远端设备：把这一轮交给对方节点的会话页，不落本机运行时。
+        if (composerDeviceId != com.coda.mobileui.core.DeviceStore.LOCAL_ID && text.isNotEmpty()) {
+            val target = composerDeviceId
+            inputMessage.text?.clear()
+            hideSettingsPage()
+            startActivity(
+                android.content
+                    .Intent(this, RemoteSessionActivity::class.java)
+                    .putExtra(RemoteSessionActivity.EXTRA_DEVICE_ID, target)
+                    .putExtra(RemoteSessionActivity.EXTRA_TEXT, text)
+                    .putExtra(RemoteSessionActivity.EXTRA_WORKSPACE, composerWorkspace),
+            )
+            return
+        }
         if (text.isEmpty() && pendingAttachments.isEmpty()) {
             if (zc.running) {
                 zc.stop { ok, msg ->
@@ -2192,8 +2222,10 @@ class MainActivity : BaseActivity() {
     }
 
     /** 依据控制器状态刷新界面。 */
+
     /** 已标记过已读的当前会话（OCR #822）：避免每次渲染都写 prefs。 */
     private var seenMarkedSession: String? = null
+
     private fun renderFromController() {
         syncPet()
         updateReadOnlyBanner()
@@ -2444,6 +2476,7 @@ class MainActivity : BaseActivity() {
      * 聊天区这几个可点元素原来都是裸 TextView，按下没有任何变化，
      * 用户不知道刚才那一下有没有点中。
      */
+
     /** 按下反馈的资源 id（0 表示主题没提供）。解析一次就够，别每行都查一遍主题。 */
     private var rippleResId: Int? = null
 
@@ -3631,9 +3664,46 @@ class MainActivity : BaseActivity() {
                 visibility = if (fullDrawer?.visibility == View.VISIBLE) View.VISIBLE else View.GONE
             },
         )
-        zc.sessions.forEachIndexed { index, s ->
+        // 本机会话 + 其他设备的缓存会话，平铺成一条列表；不按设备分组。
+        val entries = mutableListOf<DrawerSessionEntry>()
+        for (s in zc.sessions) entries.add(DrawerSessionEntry(s, com.coda.mobileui.core.DeviceStore.LOCAL_ID, null, false))
+        for (device in com.coda.mobileui.core.DeviceStore
+            .remotes(this)) {
+            val array =
+                com.coda.mobileui.core.DeviceStore
+                    .cachedSessions(this, device.id)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                if (id.isBlank()) continue
+                entries.add(
+                    DrawerSessionEntry(
+                        ZSessionInfo(
+                            id = id,
+                            title = obj.optString("title", ""),
+                            status = obj.optString("status", "idle"),
+                            mode = obj.optString("mode", ""),
+                            updatedAt = obj.optLong("updatedAt", 0L),
+                            workspacePath = obj.optString("workspace", "").ifBlank { null },
+                            titleSource = null,
+                        ),
+                        device.id,
+                        device.label.ifBlank { device.name },
+                        true,
+                    ),
+                )
+            }
+        }
+        val ordered = orderDrawerSessions(entries)
+        ordered.forEachIndexed { index, entry ->
+            val row =
+                if (entry.cached) {
+                    createCachedSessionRow(inflater, list, entry.session, entry.deviceId, entry.deviceLabel ?: "其他设备")
+                } else {
+                    createSessionRow(inflater, list, entry.session)
+                }
             list.addView(
-                createSessionRow(inflater, list, s),
+                row,
                 LinearLayout
                     .LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3645,6 +3715,85 @@ class MainActivity : BaseActivity() {
             list,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
+    }
+
+    /** 启动时刷新所有已配对设备；失败只记录，不打扰用户。 */
+    private fun refreshPairedDevices() {
+        val devices =
+            com.coda.mobileui.core.DeviceStore
+                .remotes(this)
+        if (devices.isEmpty()) return
+        com.coda.mobileui.core.RemoteNodeSync.refreshAll(this, devices) { ok, _ ->
+            if (ok > 0) {
+                runOnUiThread {
+                    renderDrawerSessions()
+                    if (runTargetPanelOpen) buildRunTargetPanel()
+                }
+            }
+        }
+    }
+
+    /** 缓存会话只读查看：显示已缓存的消息正文；不伪造远端可继续执行。 */
+    private fun showCachedConversation(
+        session: ZSessionInfo,
+        deviceId: String,
+        deviceLabel: String,
+    ) {
+        val messages =
+            com.coda.mobileui.core.DeviceStore
+                .cachedMessages(this, deviceId, session.id)
+        if (messages.length() == 0) {
+            snack("$deviceLabel 的「${session.title}」还没有缓存正文")
+            return
+        }
+        val sheet = CodaSheet(this).title(session.title.ifEmpty { "缓存会话" })
+        sheet.subtitle("$deviceLabel · 只读缓存")
+        sheet.content { col ->
+            for (i in 0 until messages.length()) {
+                val message = messages.optJSONObject(i) ?: continue
+                val role = if (message.optString("role") == "user") "你" else "Agent"
+                col.addView(
+                    TextView(this).apply {
+                        text = "$role\n${message.optString("text", "")}"
+                        textSize = 14f
+                        setPadding(dp(4), dp(8), dp(4), dp(8))
+                        setTextColor(
+                            com.google.android.material.color.MaterialColors.getColor(
+                                this@MainActivity,
+                                com.google.android.material.R.attr.colorOnSurface,
+                                0xFF000000.toInt(),
+                            ),
+                        )
+                    },
+                )
+            }
+        }
+        sheet.secondaryAction("关闭") { sheet.dismiss() }
+        sheet.show()
+    }
+
+    /** 缓存会话行：只读投影，未连接时不允许继续执行。 */
+    private fun createCachedSessionRow(
+        inflater: LayoutInflater,
+        container: LinearLayout,
+        session: ZSessionInfo,
+        deviceId: String,
+        deviceLabel: String,
+    ): View {
+        val row = inflater.inflate(R.layout.view_drawer_conversation, container, false)
+        row.tag = "cached:${session.id}"
+        row.findViewById<TextView>(R.id.conv_status).visibility = View.GONE
+        row.findViewById<TextView>(R.id.conv_title).text = session.title.ifEmpty { "未命名会话" }
+        row.findViewById<TextView>(R.id.conv_summary).text = "$deviceLabel · 缓存"
+        row.setOnClickListener {
+            startActivity(
+                android.content
+                    .Intent(this, RemoteSessionActivity::class.java)
+                    .putExtra(RemoteSessionActivity.EXTRA_DEVICE_ID, deviceId)
+                    .putExtra(RemoteSessionActivity.EXTRA_SESSION_ID, session.id),
+            )
+        }
+        return row
     }
 
     /**
@@ -3897,8 +4046,10 @@ class MainActivity : BaseActivity() {
     }
 
     /** 真实会话状态 → 抽屉状态：运行中、待您操作、已完成未读，其余不显示。 */
-    private fun sessionConvStatus(session: ZSessionInfo): ConvStatus =
-        when (session.status) {
+    private fun sessionConvStatus(session: ZSessionInfo): ConvStatus {
+        // 有未审批请求时优先显示「待处理」，即使内核状态仍是 running。
+        if (!session.id.startsWith("cached:") && zc.hasPendingApproval(session.id)) return ConvStatus.WAITING
+        return when (session.status) {
             "running" -> {
                 ConvStatus.WORKING
             }
@@ -3919,6 +4070,49 @@ class MainActivity : BaseActivity() {
                 ConvStatus.NONE
             }
         }
+    }
+
+    /** 抽屉排序：把会话状态映射成纯函数输入，规则见 core/DrawerOrdering.kt。 */
+    private fun orderDrawerSessions(entries: List<DrawerSessionEntry>): List<DrawerSessionEntry> {
+        val pending = zc.pendingApprovalSessionIds()
+        val items =
+            entries.map { entry ->
+                val session = entry.session
+                val state =
+                    when {
+                        entry.deviceId == com.coda.mobileui.core.DeviceStore.LOCAL_ID && session.id in pending -> {
+                            com.coda.mobileui.core.DrawerOrdering.State.APPROVAL
+                        }
+
+                        sessionConvStatus(session) == ConvStatus.WAITING -> {
+                            com.coda.mobileui.core.DrawerOrdering.State.WAITING
+                        }
+
+                        sessionConvStatus(session) == ConvStatus.WORKING -> {
+                            com.coda.mobileui.core.DrawerOrdering.State.RUNNING
+                        }
+
+                        sessionConvStatus(session) == ConvStatus.DONE_UNREAD -> {
+                            com.coda.mobileui.core.DrawerOrdering.State.UNREAD
+                        }
+
+                        else -> {
+                            com.coda.mobileui.core.DrawerOrdering.State.IDLE
+                        }
+                    }
+                com.coda.mobileui.core.DrawerOrdering.Item(
+                    id = "${entry.deviceId}|${session.id}",
+                    deviceId = entry.deviceId,
+                    workspace = session.workspacePath,
+                    state = state,
+                    updatedAt = session.updatedAt,
+                )
+            }
+        val byId = entries.associateBy { "${it.deviceId}|${it.session.id}" }
+        return com.coda.mobileui.core.DrawerOrdering
+            .order(items)
+            .mapNotNull { byId[it.id] }
+    }
 
     /** 右侧 PR 标记：工作区有远端仓库且已登录 GitHub 时，按当前分支查关联 PR。 */
     private fun bindSessionPull(
@@ -3997,6 +4191,7 @@ class MainActivity : BaseActivity() {
 
     /** 当前暂缓提示条（OCR r8 medium）：单实例，重显前先撤下旧的。 */
     private var deferredSnackbar: Snackbar? = null
+
     /** 暂缓提示：一次只显示队首，处理完自动弹出下一个。 */
     private fun showDeferredSnackbar() {
         // 队列变化同步胶囊指示（#745）：空了恢复模型名，非空显示待处理数。
@@ -4264,18 +4459,24 @@ class MainActivity : BaseActivity() {
         // 28 及以下保持 READ+WRITE。与 Manifest 的 maxSdkVersion 声明一致。
         val wanted =
             when {
-                Build.VERSION.SDK_INT >= 33 ->
+                Build.VERSION.SDK_INT >= 33 -> {
                     arrayOf(
                         android.Manifest.permission.READ_MEDIA_IMAGES,
                         android.Manifest.permission.READ_MEDIA_VIDEO,
                         android.Manifest.permission.READ_MEDIA_AUDIO,
                     )
-                Build.VERSION.SDK_INT >= 29 -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                else ->
+                }
+
+                Build.VERSION.SDK_INT >= 29 -> {
+                    arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
+
+                else -> {
                     arrayOf(
                         android.Manifest.permission.READ_EXTERNAL_STORAGE,
                         android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
                     )
+                }
             }
         val missing =
             wanted.filter {
@@ -5254,9 +5455,11 @@ class MainActivity : BaseActivity() {
      * 设置与 Coda Bot 属于轻量对象，随时可查；图片要扫目录，按其体量代价高，
      * 只在充电时纳入（对齐“只在部分情况下索引”的要求），避免常态耗电。
      */
+
     /** 会话正文与聊天里发过的图片落一份可检索的文本索引；只在会话渲染时增量写，不额外跑后台任务。 */
 
     private val pendingIndex = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /** 最老待写条目的时间戳：持续流式时去抖不能无限顺延（OCR #822）。 */
     @Volatile
     private var oldestPendingAt = 0L
@@ -6016,8 +6219,9 @@ class MainActivity : BaseActivity() {
      * 不应该因为没选工作区就整个输不进去。
      */
     private fun updateSendAvailability() {
+        val remote = composerDeviceId != com.coda.mobileui.core.DeviceStore.LOCAL_ID
         val hasTarget = if (pendingNewSession) composerWorkspace != null else (zc.currentSessionId != null || composerWorkspace != null)
-        val ready = !zc.cacheOnly && hasTarget
+        val ready = remote || (!zc.cacheOnly && hasTarget)
         findViewById<View>(R.id.btn_send)?.apply {
             alpha = if (ready) 1f else 0.4f
         }
@@ -6045,7 +6249,13 @@ class MainActivity : BaseActivity() {
      */
     private var composerWorkspace: String? = null
 
-/** 有 Shizuku 就请求一次授权；已授权则直接打开本应用的无障碍服务。 */
+    /** 新对话选中的运行地点；远端设备会打开独立远端会话页执行。 */
+    private var composerDeviceId: String = com.coda.mobileui.core.DeviceStore.LOCAL_ID
+
+    /** 顶部面板当前是运行地点还是模型：两者复用同一张 scrim。 */
+    private var runTargetPanelOpen = false
+
+    /** 有 Shizuku 就请求一次授权；已授权则直接打开本应用的无障碍服务。 */
     private fun ensureShizukuAccessibility() {
         if (!com.coda.mobileui.core.ShizukuShell
                 .available()
@@ -6081,16 +6291,299 @@ class MainActivity : BaseActivity() {
      */
     private var pendingNewSession = false
 
-    /** 按当前状态刷新胶囊文案：运行位置固定为本机，胶囊始终显示模型。 */
+    /** 当前是否处于「运行位置」态：新对话且还没选工作区。 */
+    private fun isRunTargetMode(): Boolean = composerWorkspace == null && (pendingNewSession || zc.currentSessionId == null)
+
+    /** 按当前状态刷新胶囊文案：新对话显示运行地点，已有会话显示模型。 */
     private fun syncHeaderPill() {
         val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
-        // 有暂缓请求时胶囊显示待处理数（#745）：这是Snackbar 之外的持久可见
+        // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
         // 指示，点它就重新弹出继续处理入口。
         if (deferredRequests.isNotEmpty()) {
             label.text = "待确认 ${deferredRequests.size} 个请求"
             return
         }
-        label.text = modelPillLabel.ifEmpty { getString(R.string.default_model) }
+        label.text =
+            if (isRunTargetMode()) {
+                com.coda.mobileui.core.DeviceStore
+                    .all(this)
+                    .firstOrNull { it.id == composerDeviceId }
+                    ?.name
+                    ?: getString(R.string.run_target_this_device)
+            } else {
+                modelPillLabel.ifEmpty { getString(R.string.default_model) }
+            }
+    }
+
+    /**
+     * 运行地点面板：与模型选择器复用同一张卡片和动画。
+     * 只列设备与「添加设备」，历史会话在侧边栏抽屉里。
+     */
+    private fun toggleRunTargetPanel() {
+        val scrim = findViewById<View>(R.id.model_panel_scrim)
+        val card = scrim.findViewById<View>(R.id.model_panel_card)
+        if (scrim.visibility == View.VISIBLE) {
+            runTargetPanelOpen = false
+            card
+                .animate()
+                .translationY(-dp(8).toFloat())
+                .alpha(0.6f)
+                .setDuration(Motion.QUICK)
+                .start()
+            scrim
+                .animate()
+                .alpha(0f)
+                .setDuration(Motion.QUICK)
+                .withEndAction {
+                    scrim.visibility = View.GONE
+                    scrim.alpha = 1f
+                    card.alpha = 1f
+                    updateSwipeIntercept()
+                }.start()
+        } else {
+            runTargetPanelOpen = true
+            buildRunTargetPanel()
+            scrim.alpha = 0f
+            scrim.visibility = View.VISIBLE
+            card.translationY = -dp(14).toFloat()
+            scrim
+                .animate()
+                .alpha(1f)
+                .setDuration(Motion.STANDARD)
+                .start()
+            card
+                .animate()
+                .translationY(0f)
+                .setDuration(Motion.STANDARD)
+                .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+                .start()
+        }
+    }
+
+    private fun buildRunTargetPanel() {
+        val container = findViewById<LinearLayout>(R.id.model_panel_content)
+        container.removeAllViews()
+        // 与模型面板同构：标题用同一 textAppearance、同一内边距，
+        // 列表放进同样的限高滚动容器（#1100：一个能滚一个不能最刺眼）。
+        container.addView(
+            TextView(this).apply {
+                text = getString(R.string.run_target_title)
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
+                setTextColor(
+                    com.google.android.material.color.MaterialColors.getColor(
+                        this@MainActivity,
+                        com.google.android.material.R.attr.colorOnSurfaceVariant,
+                        Color.GRAY,
+                    ),
+                )
+                setPadding(dp(20), dp(14), dp(20), 0)
+            },
+        )
+        val items =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        container.addView(
+            MaxHeightScrollView(this).apply {
+                val params =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+                params.topMargin = dp(6)
+                layoutParams = params
+                isFillViewport = false
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                isVerticalScrollBarEnabled = true
+                maxHeightPx = dp(320)
+                addView(items)
+            },
+        )
+        val devices =
+            com.coda.mobileui.core.DeviceStore
+                .all(this)
+        if (devices.isEmpty()) {
+            // 空态与模型面板同一套写法：13sp、弱化色、同一内边距，不做另一套排版。
+            items.addView(
+                TextView(this).apply {
+                    text = getString(R.string.run_target_empty)
+                    textSize = 13f
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                    setTextColor(
+                        com.google.android.material.color.MaterialColors.getColor(
+                            this@MainActivity,
+                            com.google.android.material.R.attr.colorOnSurfaceVariant,
+                            Color.GRAY,
+                        ),
+                    )
+                },
+            )
+        }
+        for (device in devices) {
+            items.addView(
+                deviceOptionRow(device, device.id == composerDeviceId) {
+                    if (device.id == com.coda.mobileui.core.DeviceStore.LOCAL_ID) {
+                        composerDeviceId = device.id
+                        syncHeaderPill()
+                        buildRunTargetPanel()
+                    } else {
+                        snack("${device.name} 尚未连接；远程运行待接通")
+                    }
+                },
+            )
+        }
+        items.addView(
+            deviceOptionRow(
+                com.coda.mobileui.core.DeviceStore.Device(
+                    id = "add",
+                    name = getString(R.string.run_target_add_device),
+                    host = "",
+                    port = 0,
+                    token = "",
+                    label = getString(R.string.run_target_add_device_hint),
+                ),
+                false,
+            ) {
+                toggleRunTargetPanel()
+                showAddDeviceSheet()
+            },
+        )
+    }
+
+    /** 设备行：主名称正常字重，机器名/备注灰色低字重。 */
+    private fun deviceOptionRow(
+        device: com.coda.mobileui.core.DeviceStore.Device,
+        selected: Boolean,
+        onClick: () -> Unit,
+    ): View =
+        LayoutInflater.from(this).inflate(R.layout.view_device_option, null, false).apply {
+            findViewById<TextView>(R.id.device_name).text = device.name
+            val detail = findViewById<TextView>(R.id.device_detail)
+            val text =
+                when {
+                    device.id == com.coda.mobileui.core.DeviceStore.LOCAL_ID -> {
+                        "本机"
+                    }
+
+                    else -> {
+                        val base = device.label.ifBlank { device.address }
+                        val state =
+                            if (com.coda.mobileui.core.RemoteNodeSync
+                                    .isOnline(device)
+                            ) {
+                                "在线"
+                            } else {
+                                "未连接"
+                            }
+                        "$base · $state"
+                    }
+                }
+            detail.text = text
+            detail.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+            // 颜色与字重已由布局的 colorOnSurfaceVariant 表达，这里不再叠加 alpha，
+            // 否则和模型行的供应商标签比会明显更淡（#1100）。
+            detail.alpha = 1f
+            findViewById<ImageView>(R.id.device_check).visibility = if (selected) View.VISIBLE else View.GONE
+            setOnClickListener { onClick() }
+        }
+
+    /** 添加设备：先落配对信息；连接状态由后续传输层更新，不在这里伪造在线。 */
+    private fun showAddDeviceSheet() {
+        val sheet = CodaSheet(this).title(getString(R.string.run_target_add_device))
+        var nameInput: EditText? = null
+        var labelInput: EditText? = null
+        var hostInput: EditText? = null
+        var portInput: EditText? = null
+        var tokenInput: EditText? = null
+        sheet.content { col ->
+            fun field(
+                hint: String,
+                value: String = "",
+            ): EditText =
+                EditText(this).apply {
+                    this.hint = hint
+                    setText(value)
+                    textSize = 15f
+                    setSingleLine()
+                    setPadding(dp(4), dp(10), dp(4), dp(10))
+                }
+            nameInput = field("设备名称，例如 Codex abc")
+            labelInput = field("灰色小字，例如 abc 的电脑")
+            hostInput = field("电脑地址或 IP")
+            portInput = field("端口，默认 17654", "17654")
+            tokenInput = field("配对令牌")
+            col.addView(nameInput)
+            col.addView(labelInput)
+            col.addView(hostInput)
+            col.addView(portInput)
+            col.addView(tokenInput)
+        }
+        sheet.primaryAction(getString(R.string.run_target_add_device)) {
+            val name =
+                nameInput
+                    ?.text
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+            val host =
+                hostInput
+                    ?.text
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+            val token =
+                tokenInput
+                    ?.text
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+            if (name.isBlank() || host.isBlank() || token.isBlank()) {
+                snack("设备名称、地址和令牌都要填写")
+                return@primaryAction
+            }
+            val port =
+                portInput
+                    ?.text
+                    ?.toString()
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.takeIf { it in 1024..65535 } ?: 17654
+            com.coda.mobileui.core.DeviceStore.add(
+                this,
+                com.coda.mobileui.core.DeviceStore.Device(
+                    id = "dev_" + System.currentTimeMillis(),
+                    name = name,
+                    host = host,
+                    port = port,
+                    token = token,
+                    label =
+                        labelInput
+                            ?.text
+                            ?.toString()
+                            ?.trim()
+                            .orEmpty(),
+                ),
+            )
+            sheet.dismiss()
+            val added =
+                com.coda.mobileui.core.DeviceStore
+                    .remotes(this)
+                    .firstOrNull { it.name == name }
+            snack("已添加 $name，正在连接…")
+            if (added != null) {
+                com.coda.mobileui.core.RemoteNodeSync.refresh(this, added) { ok, message ->
+                    runOnUiThread {
+                        snack(message)
+                        if (runTargetPanelOpen) buildRunTargetPanel()
+                        if (ok) renderDrawerSessions()
+                    }
+                }
+            } else if (runTargetPanelOpen) {
+                buildRunTargetPanel()
+            }
+        }
+        sheet.secondaryAction("取消") { sheet.dismiss() }
+        sheet.show()
     }
 
     private fun toggleModelPanel() {
