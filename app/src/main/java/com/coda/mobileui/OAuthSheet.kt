@@ -62,6 +62,9 @@ class OAuthSheet(
     private val popupWebViews = mutableListOf<WebView>()
     @Volatile
     private var closed = false
+
+    /** 「完成」的落库进行中：补取模型清单期间重复点击只处理一次。 */
+    private var committing = false
     private var pollTick: Runnable? = null
 
     /**
@@ -832,8 +835,9 @@ class OAuthSheet(
             }
 
             else -> {
-                commit()
-                self.dismiss()
+                // 落库完成后再关卡片：先关会触发 teardown 的 interrupt，
+                // 补取的模型清单还没回来就被丢弃，账号反而保存不下来。
+                commit { self.dismiss() }
             }
         }
     }
@@ -972,8 +976,17 @@ class OAuthSheet(
         column.addView(button("重新准备网关") { renderAuthorize(column) })
     }
 
-    /** 收尾：把账号落成一条普通 provider（baseUrl 指向本机网关）。 */
-    private fun commit() {
+    /**
+     * 收尾：把账号落成一条普通 provider（baseUrl 指向本机网关）。
+     *
+     * [onDone] 在落库结束后于主线程调用，用来关卡片。关闭必须排在落库之后：
+     * 关卡片会触发 teardown 去 interrupt 后台线程，若补取模型清单还在路上，
+     * 迟到的结果会被 closed 守卫丢掉，用户点了「完成」账号却一条没保存。
+     */
+    private fun commit(onDone: () -> Unit) {
+        // 补取期间重复点「完成」只算一次，避免重复落库与重复关闭。
+        if (committing) return
+        committing = true
         // 用户可能在「读取模型清单…」还没回来时就点了完成；这时 models 是空的，
         // 落库会存下一条没有模型的供应商，面板要等下次启动对账才恢复。
         // 空清单就再取一次，取不到才按空保存（启动对账还会补）。
@@ -985,15 +998,21 @@ class OAuthSheet(
                     runCatching { OAuthLogin.modelsFor(host, provider) }
                         .onFailure { AppLog.e("OAuthSheet", "确认阶段取模型清单失败：${it.message}", it) }
                         .getOrDefault(emptyList())
-                // 卡片已关闭：teardown 会 interrupt 本线程，迟到的结果不能再落库
-                // （与 renderConfirm/renderAuthorize 的 closed 收口一致，OCR high）。
+                // 用户在补取期间自己关了卡片：按取消处理，不再落库，也不再回调关闭。
                 main.post {
-                    if (closed) return@post
+                    if (closed) {
+                        committing = false
+                        return@post
+                    }
                     finishCommit(live)
+                    committing = false
+                    onDone()
                 }
             }
         } else {
             finishCommit(models)
+            committing = false
+            onDone()
         }
     }
 
