@@ -158,6 +158,28 @@ class WorkflowParseGuardTest {
         assertEquals("更深缩进的 task 是附注，不能改写成演员任务", null, actors[0].task)
     }
 
+    // ------------------------------------------------------------ #989
+    @Test
+    fun explicitNullSubagentTypeIsAbsentNotLiteralNull() {
+        // 内核返回 {"subagentType": null} 时 optString 会给出字面量 "null"，
+        // 污染模型；子代理字符串字段统一走 stringOrNull，显式 null 当缺席。
+        val root =
+            org.json.JSONObject(
+                """
+                {"running":[{"childSessionId":"c1","subagentType":null,"title":null},
+                            {"childSessionId":"c2","subagentType":"worker","title":"t"}],
+                 "ended":{"items":[{"childSessionId":"c3","subagentType":null}]}}
+                """.trimIndent(),
+            )
+        val subs = ZWorkflowKit.parseSubagents(root)
+        assertEquals(listOf("c1", "c2", "c3"), subs.map { it.childSessionId })
+        assertEquals("", subs[0].subagentType)
+        assertEquals("", subs[0].title)
+        assertEquals("worker", subs[1].subagentType)
+        assertEquals("", subs[2].subagentType)
+        assertTrue("显式 null 不得变成字面量 \"null\"", subs.none { it.subagentType == "null" })
+    }
+
     // ------------------------------------------------------------ #449 / #450
     @Test
     fun voiceGenieDataFieldCarriesContentNotLength() {
