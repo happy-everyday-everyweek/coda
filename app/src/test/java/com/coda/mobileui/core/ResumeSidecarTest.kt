@@ -79,6 +79,84 @@ class ResumeSidecarTest {
     }
 
     @Test
+    fun `并发写同一个 sidecar 不会拼出混合记录`() {
+        // OCR #847 low：临时名只带 nanoTime 时两次写可能取到同一个值，
+        // 两个写者往同一个临时文件里写，rename 出来就是半新半旧的记录。
+        // 续传开启时单连接与分块路径共用同一个 sidecar，并发是真会发生的。
+        val dir = tmpDir()
+        val side = ResumeState.sidecarFor(File(dir, "f.part"))
+        val a = "a".repeat(4000)
+        val b = "b".repeat(4000)
+        val pool =
+            java.util.concurrent.Executors
+                .newFixedThreadPool(8)
+        try {
+            val tasks =
+                (0 until 64).map { i ->
+                    java.util.concurrent.Callable { ResumeState.saveText(side, if (i % 2 == 0) a else b) }
+                }
+            pool.invokeAll(tasks).forEach { assertTrue(it.get()) }
+        } finally {
+            pool.shutdownNow()
+        }
+        // 结果必须恰好是某一次的完整内容，不能是两次写入的混合。
+        val got = side.readText()
+        assertTrue("写出来的既不是 a 也不是 b，长度=${got.length}", got == a || got == b)
+        assertTrue(tempLeftovers(dir).isEmpty())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `临时名在每次写入之间唯一`() {
+        // 并发用例靠时序碰运气，这条直接钉住不变量本身：同一 sidecar 连续取两次
+        // 临时名必须不同。只带 nanoTime 时这一条最容易回归（两次调用可能同值），
+        // 而一旦相同，两个写者就会往同一个临时文件里写。
+        val side = ResumeState.sidecarFor(File("/tmp/x/f.part"))
+        val names = (0 until 200).map { ResumeState.tempFor(side).name }
+        assertEquals("临时名出现重复：${names.groupBy { it }.filter { it.value.size > 1 }.keys }", names.size, names.toSet().size)
+        names.forEach {
+            assertTrue("临时名必须以 .tmp 结尾：$it", it.endsWith(".tmp"))
+            assertTrue("临时名必须由 sidecar 名派生：$it", it.startsWith(side.name + "."))
+        }
+    }
+
+    @Test
+    fun `临时名不能只靠 nanoTime`() {
+        // 上一条靠实际调用比对，但 nanoTime 在单线程连续调用里几乎不会重复，
+        // 靠采样测不出回归（实测把后缀退回 nanoTime-only 仍然全绿）。
+        // 这里直接读源码，要求后缀带上 UUID 这类强唯一来源。
+        val source = sourceFile("app/src/main/java/com/coda/mobileui/core/DownloadResume.kt")
+        assumeTrue("找不到 DownloadResume.kt 源码，跳过源码级守卫", source != null)
+        val code = stripComments(source!!.readText())
+        val tempForBody =
+            code
+                .substringAfter("internal fun tempFor(sidecar: File): File =", "")
+                .substringBefore("}\n\n", "")
+        assertTrue("找不到 tempFor 实现，守卫需要更新", tempForBody.isNotEmpty())
+        assertTrue(
+            "临时名后缀又变回只靠 nanoTime 了，并发写者会撞到同一个临时文件：$tempForBody",
+            tempForBody.contains("UUID.randomUUID()"),
+        )
+    }
+
+    @Test
+    fun `改名失败时保留旧记录而不是就地截断`() {
+        // OCR #847 high/medium：copyTo(overwrite=true) 会一边读一边把还合法的旧记录
+        // 截断重写，中途失败就留下半截 JSON。这里把 sidecar 变成一个非空目录，
+        // 任何「替换成文件」的路径都必然失败，用来确认旧内容仍在、返回值是 false。
+        val dir = tmpDir()
+        val side = File(dir, "f.part.dlstate")
+        side.mkdirs()
+        val keep = File(side, "keep.txt")
+        keep.writeText("old")
+        assertFalse(ResumeState.saveText(side, "new"))
+        assertTrue("旧目录被就地改写了", keep.isFile)
+        assertEquals("old", keep.readText())
+        assertTrue(tempLeftovers(dir).isEmpty())
+        dir.deleteRecursively()
+    }
+
+    @Test
     fun `saveText 写不进去时返回 false 而不是抛异常`() {
         // 父路径被一个普通文件占住，mkdirs 必然失败：调用方（Downloader 的
         // saveState）靠返回值记日志，不能让它抛出去打断下载收尾。

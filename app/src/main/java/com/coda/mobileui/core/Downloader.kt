@@ -612,22 +612,22 @@ if (req.resume) {
         val saveState = {
             // 只写分块记录（schema 2）。不能先写一份单连接记录再覆盖：
             // 两次写入之间被杀会留下 schema 1 的半套状态，下次读不出分块进度。
+            //
             // 落盘走 ResumeState.saveText（#847）：原子替换只有那一份实现，
-            // 写失败由它记日志。
-            runCatching {
-                val text =
-                    ResumeState.encodeChunks(
-                        req.url,
-                        total,
-                        etag,
-                        lastModified,
-                        chunks,
-                        (0 until chunks.size).map { done.get(it) },
-                    )
-                ResumeState.saveText(sidecar, text)
-            }.onFailure {
-                AppLog.w(TAG, "分块断点写入失败 ${sidecar.name}：${it.javaClass.simpleName}: ${it.message}")
-            }
+            // 写失败由它内部记日志并返回 false（OCR #847 low）。这里不再包
+            // runCatching——encodeChunks 只是内存里拼 JSON，不会抛；包一层只会
+            // 把「编码失败」误标成「写入失败」，而写失败本来也到不了这里。
+            ResumeState.saveText(
+                sidecar,
+                ResumeState.encodeChunks(
+                    req.url,
+                    total,
+                    etag,
+                    lastModified,
+                    chunks,
+                    (0 until chunks.size).map { done.get(it) },
+                ),
+            )
         }
 
         val out =

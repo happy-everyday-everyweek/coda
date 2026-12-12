@@ -2,7 +2,9 @@ package com.coda.mobileui.core
 
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * Range 能力探测与响应判定（#730）。
@@ -236,8 +238,12 @@ internal data class ResumeState(
          * 在 `Downloader` 里自带一份「临时文件 → 改名 → 失败拷贝」，两处是同一套逻辑的
          * 两份拷贝，任何一侧改进（例如 fsync）都不会自动同步到另一侧。
          *
-         * 先写同目录的唯一临时名再 rename：直接覆盖写会在断电/被杀时留下半截 JSON，
-         * 下次解析失败还算好，更坏的情况是恰好截在合法边界上，读出一个错误的 done。
+         * 写入顺序固定为：同目录唯一临时名 → 写入并 fsync → 改名替换。直接覆盖写会在
+         * 断电/被杀时留下半截 JSON，下次解析失败还算好，更坏的情况是恰好截在合法边界上，
+         * 读出一个错误的 done。
+         *
+         * 改名失败时先退到 `ATOMIC_MOVE`，仍失败才保留旧记录并返回 false——任何一步都
+         * **不会**就地截断旧记录。
          *
          * @return 侧车文件是否已是这次写入的内容。
          */
@@ -249,22 +255,32 @@ internal data class ResumeState(
                 sidecar.parentFile?.mkdirs()
                 // 每次写用唯一临时名：固定名会让同一任务的并发写者撞在一起，
                 // 互相覆盖后 rename 出半截/混合的 sidecar。
-                val tmp = File(sidecar.parentFile, sidecar.name + "." + System.nanoTime() + ".tmp")
+                val tmp = tempFor(sidecar)
                 try {
-                    tmp.writeText(text)
-                    // 目标已存在时某些文件系统不允许覆盖 rename（OCR #847 high）。
+                    // 必须 fsync 后再改名（OCR #847）：writeText 只关流，数据可能还在
+                    // page cache 里。掉电时目录项（改名）可能已落盘而数据块没有，
+                    // sidecar 变成 0 字节或半截——正是这个原子替换要避免的损坏。
+                    FileOutputStream(tmp).use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        out.fd.sync()
+                    }
+                    // 目标已存在时某些文件系统不允许覆盖 rename（OCR #847）。
                     // 此时**不能**退回原地覆盖拷贝：copyTo(overwrite=true) 会一边读
                     // 一边把还合法的旧 sidecar 截断重写，中途失败（满盘、IO 错误、
                     // 进程被杀）就留下半截 JSON——截在合法边界上还能解出一个错误的
-                    // done，续传从错的偏移开始，产出损坏文件。这正是本函数 KDoc 里
-                    // 要避免的失败类。
-                    // 宁可保留旧记录、报告这次没写成：save/saveText 的失败对调用方
-                    // 是非致命的（只记日志），下次写入或重新下载都会自然恢复。
-                    if (!tmp.renameTo(sidecar)) {
+                    // done，续传从错的偏移开始，产出损坏文件。
+                    //
+                    // 退回 ATOMIC_MOVE 而不是直接放弃（OCR #847 medium）：File.renameTo
+                    // 的覆盖行为由实现决定，而 ATOMIC_MOVE 明确允许覆盖且同样是原子替换，
+                    // 失败时旧记录保持完好。只在它也不可用时才保留旧记录、报告这次没写成——
+                    // save/saveText 的失败对调用方是非致命的（只记日志），下次写入或
+                    // 重新下载都会自然恢复。
+                    if (tmp.renameTo(sidecar) || moveAtomically(tmp, sidecar)) {
+                        true
+                    } else {
                         AppLog.w(TAG, "侧车改名失败，保留旧记录不动 ${sidecar.name}")
                         false
-                    } else {
-                        true
                     }
                 } finally {
                     // 唯一临时名若不清理，反复失败会堆积残留文件。
@@ -274,6 +290,43 @@ internal data class ResumeState(
                 AppLog.w(TAG, "侧车写入失败 ${sidecar.name}：${it.javaClass.simpleName}: ${it.message}")
                 false
             }
+
+        /**
+         * 本次写入专用的临时文件。
+         *
+         * 只靠 `nanoTime` 不够（OCR #847）：两次写入可能取到同一个值，于是两个写者
+         * 往同一个临时文件里写，rename 出来是半新半旧的混合记录。续传开启时单连接与
+         * 分块两条路径都从目标名派生同一个 part 名、因而共享同一个 sidecar，
+         * 并发写者是真会发生的场景，后缀必须真的唯一。
+         *
+         * 抽成独立函数是为了让「同一次写入内唯一」这条不变量能被直接断言，
+         * 不必靠并发时序碰运气。
+         */
+        internal fun tempFor(sidecar: File): File =
+            File(
+                sidecar.parentFile,
+                sidecar.name + "." + System.nanoTime() + "-" + UUID.randomUUID() + ".tmp",
+            )
+
+        /**
+         * 用 `ATOMIC_MOVE` 再试一次改名。
+         *
+         * `File.renameTo` 对「目标已存在」的处理交给底层实现，部分文件系统直接失败；
+         * `ATOMIC_MOVE` 的语义是允许覆盖、且替换本身原子，正好补上这个缺口。
+         * 失败时旧文件不受影响，因此这里可以直接放弃并让调用方保留旧记录。
+         */
+        private fun moveAtomically(
+            tmp: File,
+            target: File,
+        ): Boolean =
+            runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            }.getOrDefault(false)
 
         private const val TAG = "ResumeState"
 
