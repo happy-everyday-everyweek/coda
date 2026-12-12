@@ -93,7 +93,7 @@
     <string name="run_target_local_note">Currently only runs on this device</string>
     <string name="workspace_pick_title">Workspace</string>
     <string name="workspace_create">Create workspace</string>
-    <string name="workspace_none_hint">Choose or create a workspace first</string>
+    <string name="workspace_none_hint">No workspace yet · a temporary one will be used</string>
     <string name="readonly_banner">Core not ready · viewing local cache (read-only)</string>
     <string name="reasoning_running">Thinking</string>
     <string name="reasoning_done">Thought</string>
