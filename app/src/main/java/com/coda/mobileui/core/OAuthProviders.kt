@@ -201,7 +201,8 @@ object OAuthProviders {
             // 盲区（OCR R1）：上面只验格式/取值，抓不住「升 version 忘重新导出产物」
             // 的过期元数据——随包安装路径（ProxyHost.ensurePlugin 的 assets 分支）根本
             // 不读 size/sha256，只有少见的下载兜底会在安装时才 fail-safe。要真正拦住
-            // 得靠 CI/单测拿 release 实际产物回比（OAuthProvidersRegistryTest），自检无能为力。
+            // 得靠 CI/单测拿 release 实际产物回比（OAuthProvidersReleaseArtifactsTest），
+            // 自检无能为力。
         }
         // 前缀两两之间不能相等；包含关系是允许的（ownerOf 按最长匹配处理）。
         val prefixes = all.map { modelPrefix(it) }

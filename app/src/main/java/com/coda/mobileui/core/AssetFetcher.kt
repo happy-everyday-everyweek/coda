@@ -102,6 +102,18 @@ internal object AssetFetcher {
             runCatching { target.delete() }
         }
 
+        // 2. 上次下载并校验通过、只因写入失败留下的分片：先尝试直接就位（#859）。
+        // 内容是否可用只由 spec 校验决定，与镜像 URL/ETag 无关；先放上线，
+        // 就不用重新探测镜像、也不必为同一个本地写入问题再下一次几十 MB。
+        when (reuseVerifiedPart(target, spec, onLog, cancel)) {
+            PartReuse.PLACED -> return true
+
+            // 分片已校验通过、目标仍写不进去：换源重下只会再撞一次同一处存储错误。
+            PartReuse.PLACEMENT_FAILED -> return false
+
+            PartReuse.NONE -> Unit
+        }
+
         target.parentFile?.mkdirs()
         // 低频清扫陈旧 .part 孤儿（OCR #819）：进程被杀留下的纳秒临时文件
         // 没人复用也没人删，装配入口顺手清 24h 前的。
@@ -110,7 +122,7 @@ internal object AssetFetcher {
         // 共用 `<name>.part` 会让一个线程把另一个还没写完的文件 rename 上线。
         val tmp = File(target.parentFile, target.name + "." + System.nanoTime() + ".part")
 
-        // 2. 先看 APK 内有没有。
+        // 3. 先看 APK 内有没有。
         if (assetExists(ctx, spec.assetPath)) {
             // 释放可能拷贝上百 MB：开始前先查取消（#776），别让用户退出页面后还白等一次解压。
             if (cancel?.isCancelled == true) throw CancellationException("资产获取已取消：${target.name}")
@@ -152,7 +164,7 @@ internal object AssetFetcher {
             runCatching { tmp.delete() }
         }
 
-        // 3. 联网：ping 筛活 → 测速排序 → 按序下载。
+        // 4. 联网：ping 筛活 → 测速排序 → 按序下载。
         //
         // 三步的策略本身在 GhMirrors.rank 里，这里只负责「拿到顺序后逐个降级下载」。
         // 之所以把这套排序抽走：检查更新（UpdateChecker）要做完全一样的挑选，
@@ -297,6 +309,7 @@ internal object AssetFetcher {
             if (kept.isFile && verify(kept, spec, cancel)) {
                 when (val retry = AssetPlacement.place(kept, target)) {
                     is AssetPlacement.Result.Placed -> {
+                        deleteSidecarAfterPlacement(kept)
                         onLog("重试写入成功：${target.name}")
                         return true
                     }
@@ -318,6 +331,76 @@ internal object AssetFetcher {
         // 汇总一行：排错了要看是哪几类失败（:fail 连不上，:hash 内容被改写）。
         AppLog.w(TAG, "资产获取失败 ${target.name} 试过=${ranked.size} 详情=$errors")
         return false
+    }
+
+    /**
+     * 上次 `ensure()` 留下的分片能否直接复用。
+     *
+     * 分片是 Downloader 用确定性命名的 `.part`；只有校验通过才采用，
+     * 不完整的分片留给 Downloader 按断点续传处理。
+     */
+    internal enum class PartReuse {
+        /** 没有可复用的分片：继续走 APK 释放/联网下载。 */
+        NONE,
+
+        /** 分片已直接就位。 */
+        PLACED,
+
+        /** 分片校验通过但写不进目标：本地存储问题，继续下载只会再撞一次。 */
+        PLACEMENT_FAILED,
+    }
+
+    /**
+     * 复用上次下载并校验通过、但因写入失败留下的分片（#859）。
+     *
+     * 单连接续传与分块下载都用 [ResumeState.partNameFor] 这个确定性名字，
+     * 但能否复用 **不能** 依赖 sidecar 或当初的镜像 URL：分块路径成功收尾时
+     * 并不写 sidecar，镜像排序也可能在两次调用之间改变。只要按 spec 校验通过，
+     * 这份字节就是完整的，应该直接就位，而不是重新走探测与下载。
+     *
+     * [spec] 没有 sha256 时不做复用：分块分片会被预分配到全长，只看长度
+     * 无法发现中间的零洞；这种判断交给 Downloader 按 sidecar/断点完成。
+     */
+    internal fun reuseVerifiedPart(
+        target: File,
+        spec: Spec,
+        onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
+    ): PartReuse {
+        if (spec.sha256.isNullOrBlank()) return PartReuse.NONE
+        val parent = target.parentFile ?: return PartReuse.NONE
+        val part = File(parent, ResumeState.partNameFor(target.name))
+        if (!part.isFile) return PartReuse.NONE
+        if (cancel?.isCancelled == true) throw CancellationException("资产获取已取消：${target.name}")
+        // 校验不过说明分片不完整或内容不对，交给 Downloader 决定续传还是重下。
+        if (!verify(part, spec, cancel)) return PartReuse.NONE
+        return when (val placed = AssetPlacement.place(part, target)) {
+            is AssetPlacement.Result.Placed -> {
+                deleteSidecarAfterPlacement(part)
+                AppLog.i(TAG, "复用已校验分片就位 ${target.name} 体积=${placed.bytes}")
+                onLog("复用已校验分片：${target.name}")
+                PartReuse.PLACED
+            }
+
+            is AssetPlacement.Result.Failed -> {
+                // 内容没问题，坏的是目标位置。重新下载既费带宽，又会在同一处写入再失败；
+                // 分片原样保留，等用户修好存储后下次 ensure 再试。
+                AppLog.w(TAG, "复用分片未能就位 ${target.name}：${placed.reason}")
+                onLog("分片已校验但无法就位（写入）：${target.name}：${placed.reason}")
+                PartReuse.PLACEMENT_FAILED
+            }
+        }
+    }
+
+    /**
+     * 分片成功上线后清掉它的续传 sidecar。
+     *
+     * 分片已被 rename 成 target，sidecar（`.dlstate`）留下来就是永久孤儿——
+     * sweep 只扫 `.part`，扫不到它。复用与「校验通过后重试就位」两条成功路径
+     * 都走这里，避免以后改 sidecar 命名/清扫逻辑时漏改其中一处。
+     */
+    private fun deleteSidecarAfterPlacement(part: File) {
+        runCatching { ResumeState.sidecarFor(part).delete() }
     }
 
     // ---------- 校验 ----------

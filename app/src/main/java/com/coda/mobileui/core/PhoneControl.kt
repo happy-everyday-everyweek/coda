@@ -76,7 +76,14 @@ object PhoneControl {
             else -> "已停止"
         }
 
-    /** App 启动时调用：开关开启则确保服务器在跑。 */
+    /**
+     * App 启动时调用：开关开启则确保服务器在跑。
+     *
+     * 必须和 [applyEnabled] 拿同一把监视器（OCR #988）：先读开关再起服务若不在同一个
+     * 临界区里，停用刚写完 prefs、移除完内核配置后这里还能把服务器拉起来，留下
+     * 「已停用但 127.0.0.1:39217 仍在监听」的影子服务。
+     */
+    @Synchronized
     fun startIfEnabled(ctx: Context) {
         if (isEnabled(ctx)) startServer(ctx)
     }
