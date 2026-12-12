@@ -58,7 +58,7 @@ object SessionCache {
      * [clear] 用 `runCatching` 防的那个失败）。用窄类型让编译器挡住误调 `shutdown()`，
      * 而不是靠约定（OCR low #856）。因此读取的提交点也无需再套 `runCatching`。
      */
-    private val readPool =
+    internal val readIo: Executor =
         ThreadPoolExecutor(
             1,
             1,
@@ -68,8 +68,6 @@ object SessionCache {
         ) { r ->
             Thread(r, "coda-session-cache-read").apply { isDaemon = true }
         }.apply { allowCoreThreadTimeOut(true) }
-
-    internal val readIo: Executor = readPool
 
     /** 文件名里允许的字符；其余一律替换成下划线。 */
     private val ILLEGAL_FILE_CHARS = Regex("[^A-Za-z0-9_-]")
