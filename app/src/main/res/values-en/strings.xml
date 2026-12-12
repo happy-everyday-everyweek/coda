@@ -91,6 +91,12 @@
     <string name="run_target_this_device">This device</string>
     <string name="run_target_title">Run location</string>
     <string name="run_target_local_note">Currently only runs on this device</string>
+    <string name="run_target_empty">No run locations available. Add a device first.</string>
+    <string name="run_target_add_device">Add device</string>
+    <string name="run_target_add_device_hint">Enter the address and token to pair</string>
+    <string name="pill_action_run_target">Run location: %1$s, tap to change</string>
+    <string name="pill_action_model">Model: %1$s, tap to change</string>
+    <string name="pill_action_deferred">%1$d requests waiting, tap to continue</string>
     <string name="workspace_pick_title">Workspace</string>
     <string name="workspace_create">Create workspace</string>
     <string name="workspace_none_hint">Choose or create a workspace first</string>
