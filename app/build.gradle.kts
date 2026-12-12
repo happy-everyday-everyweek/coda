@@ -17,7 +17,6 @@ android {
         //   MINOR：新增一条独立、完整的向后兼容功能线。
         //   MAJOR：出现不向后兼容的变更，并在提交信息里写明破坏点。
         // 前两位数字不随日常提交递增：升级必须能在提交信息里说清依据，且一次只升最低必要的那一位。
-        // versionName 的 -core 后缀表示"内核载荷随包内置"的构建线，不参与 SemVer 比较。
         // versionCode 与 versionName 同步递增，只增不减（覆盖安装依赖它单调）。
         //
         // 允许 CI 用 -PcodaVersionCode/-PcodaVersionName 覆盖，Tag 打包即用 Tag 号。
@@ -31,7 +30,8 @@ android {
                 ?: System.getenv("CODA_VERSION_CODE")?.toIntOrNull()
         )?.also { require(it > 0) { "versionCode must be positive, got $it" } }
             ?: 28
-        versionName = project.findProperty("codaVersionName")?.toString() ?: "0.8.4-core"
+        // 本地默认版本名不带后缀；Tag 与 CI 的版本名仍由 -PcodaVersionName 覆盖。
+        versionName = project.findProperty("codaVersionName")?.toString() ?: "0.0.0"
         // Personal Agent 内核只提供 Python 3.12 的 64 位 Chaquopy 运行时。
         ndk {
             abiFilters += listOf("arm64-v8a")

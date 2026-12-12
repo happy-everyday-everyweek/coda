@@ -11,45 +11,68 @@ object BuiltinMarketplaces {
     /**
      * 把各种等价写法归一到 `owner/repo` 或裸别名。
      *
-     * 用户配置里可能是 URL、ssh 形式、带 .git 或尾斜杠。归一化后做精确比较，
+     * 用户配置里可能是 URL、ssh 形式、带 .git、查询串或尾斜杠。归一化后做精确比较，
      * 既不会把 fork 仓库误判成已添加，也不会漏掉这些等价写法（#209）。
+     *
+     * 顺序固定为：去协议 → 去 userinfo → 去主机（必要时）→ 去查询串与片段 →
+     * 去尾部 `.git` → 去首尾斜杠（#866）。每步都只依赖上一步的结果，
+     * 等价写法不会因为主机段、路径段的处理先后不同而被裁成不同结果。
      */
     fun normalize(raw: String): String {
         var v = raw.trim().lowercase()
         if (v.isEmpty()) return ""
-        // 协议前缀：https:// http:// ssh:// git://
+        // 1) 协议前缀：https:// http:// ssh:// git://
         val scheme = v.indexOf("://")
         val hasScheme = scheme >= 0
         if (hasScheme) v = v.substring(scheme + 3)
-        // ssh 的 git@host:owner/repo 与 https 的 user@host/owner/repo
+        // 2) userinfo：ssh 的 git@host:owner/repo 与 https 的 user:pass@host/owner/repo
         val at = v.lastIndexOf('@')
         if (at >= 0) v = v.substring(at + 1)
-        // 去掉主机段：先剥掉协议相对写法的前导斜杠，再只在后面还跟着路径时才裁，避免把裸别名当成主机。
+        // 协议相对写法 //host/owner/repo 的前导斜杠
         v = v.trimStart('/')
-        val colon = v.indexOf(':')
-        if (colon >= 0) {
-            val after = v.substring(colon + 1)
-            val slash = after.indexOf('/')
-            // host:port/owner/repo —— 带协议时冒号是端口，端口后才是路径；
-            // scp 形式（无协议）没有端口，冒号后全是路径，纯数字 owner 也不能误裁。
-            v =
-                if (hasScheme && slash > 0 && after.substring(0, slash).all { it.isDigit() }) {
-                    after.substring(slash + 1)
-                } else {
-                    after
-                }
-        } else {
-            val slash = v.indexOf('/')
-            if (slash > 0) {
-                val host = v.substring(0, slash)
-                if (host.contains('.') || host == "localhost") v = v.substring(slash + 1)
-            }
-        }
+        // 3) 主机段：有协议时首段一定是主机，无协议时只裁确实像主机的首段，避免把裸别名当成主机。
+        v = stripHost(v, hasScheme)
+        // 4) 查询串与片段不参与比较
         v = v.substringBefore('?').substringBefore('#')
+        // 5) 去掉尾部 .git（尾斜杠先归一再判断，`x.git/` 与 `x.git` 才会一致）
         v = v.trim('/')
         if (v.endsWith(".git")) v = v.removeSuffix(".git")
+        // 6) 去掉首尾斜杠
         return v.trim('/')
     }
+
+    /**
+     * 去掉协议与 userinfo 之后的主机段。
+     *
+     * 支持 `host/owner/repo`、`host:port/owner/repo` 与 scp 的 `host:owner/repo`。
+     * 无协议时无法直接区分主机与 owner，只裁剪含 `.` 或 `localhost` 的首段；
+     * 冒号形式按 scp 处理，冒号后就是路径，纯数字 owner 也不会被误当成端口。
+     */
+    private fun stripHost(
+        v: String,
+        hasScheme: Boolean,
+    ): String {
+        val colon = v.indexOf(':')
+        if (colon >= 0) {
+            val host = v.substring(0, colon)
+            val rest = v.substring(colon + 1)
+            val slash = rest.indexOf('/')
+            // host:port/owner/repo —— 端口是纯数字且后面还跟着路径时，连端口一起裁。
+            if (slash > 0 && rest.substring(0, slash).all { it.isDigit() } && (hasScheme || looksLikeHost(host))) {
+                return rest.substring(slash + 1)
+            }
+            return rest
+        }
+        val slash = v.indexOf('/')
+        if (slash > 0) {
+            val host = v.substring(0, slash)
+            if (hasScheme || looksLikeHost(host)) return v.substring(slash + 1)
+        }
+        return v
+    }
+
+    /** 无协议写法里，首段含 `.`（域名/IP）或是 `localhost` 时才当作主机名。 */
+    private fun looksLikeHost(segment: String): Boolean = segment.contains('.') || segment == "localhost"
 
     data class Builtin(
         val source: String,
