@@ -22,7 +22,7 @@ class ExtensionsLoadWarningTest {
         // 两个步骤都是廉价空操作：既没有 registerCategory 的补装载，也没有磁盘扫描。
         assertFalse(
             "#945：引擎已装载、分类已注册时主线程访问只是空操作，不该再 WARN",
-            shouldWarnMainThreadLoad(onMainThread = true, registered = true, loaded = true),
+            shouldWarnMainThreadLoad(onMainThread = true, registered = true, loaded = { true }),
         )
     }
 
@@ -32,7 +32,7 @@ class ExtensionsLoadWarningTest {
         // isLoaded() 此时已为 true，只看 isLoaded() 会漏报。
         assertTrue(
             "#945：分类未注册时 registerCategory 会补装载，主线程仍要告警",
-            shouldWarnMainThreadLoad(onMainThread = true, registered = false, loaded = true),
+            shouldWarnMainThreadLoad(onMainThread = true, registered = false, loaded = { true }),
         )
     }
 
@@ -40,7 +40,7 @@ class ExtensionsLoadWarningTest {
     fun `引擎未装载时仍然告警`() {
         assertTrue(
             "#945：引擎未装载时 ensureLoaded 会扫描磁盘，主线程仍要告警",
-            shouldWarnMainThreadLoad(onMainThread = true, registered = true, loaded = false),
+            shouldWarnMainThreadLoad(onMainThread = true, registered = true, loaded = { false }),
         )
     }
 
@@ -48,7 +48,7 @@ class ExtensionsLoadWarningTest {
     fun `首次调用仍然告警`() {
         assertTrue(
             "#945：首次调用既有注册也有装载，主线程仍要告警",
-            shouldWarnMainThreadLoad(onMainThread = true, registered = false, loaded = false),
+            shouldWarnMainThreadLoad(onMainThread = true, registered = false, loaded = { false }),
         )
     }
 
@@ -58,7 +58,7 @@ class ExtensionsLoadWarningTest {
             for (loaded in listOf(true, false)) {
                 assertFalse(
                     "#945：后台线程本来就是正确路径，registered=$registered loaded=$loaded 时不该告警",
-                    shouldWarnMainThreadLoad(onMainThread = false, registered = registered, loaded = loaded),
+                    shouldWarnMainThreadLoad(onMainThread = false, registered = registered, loaded = { loaded }),
                 )
             }
         }
