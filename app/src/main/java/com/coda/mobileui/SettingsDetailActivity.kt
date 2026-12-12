@@ -356,9 +356,10 @@ class SettingsDetailActivity :
             firstResume = false
             return
         }
-        if (pageKey == PAGE_COMPUTER && PhoneControl.isEnabled(this) && !PhoneControl.isServerRunning()) {
+        if (pageKey == PAGE_COMPUTER) {
             // 该跑未跑（如从系统设置授权返回）：尝试补启；失败时状态行会显示“已停止”。
-            PhoneControl.startServer(this)
+            // 走 startIfEnabled：开关判定在 PhoneControl 的临界区内完成，不会和停用交错（#988）。
+            PhoneControl.startIfEnabled(this)
         }
         if (pageKey == PAGE_PROVIDERS || pageKey == PAGE_PROVIDERS_OF_KIND || pageKey == PAGE_SUBAGENTS ||
             pageKey == PAGE_SKILLS || pageKey == PAGE_COMMANDS ||
