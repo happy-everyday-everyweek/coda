@@ -252,12 +252,20 @@ internal data class ResumeState(
                 val tmp = File(sidecar.parentFile, sidecar.name + "." + System.nanoTime() + ".tmp")
                 try {
                     tmp.writeText(text)
-                    // 目标已存在时某些文件系统不允许覆盖 rename。此时退回原地覆盖拷贝，
-                    // 但**不能**先删旧记录：删掉后拷贝再失败就彻底没有状态可续。
+                    // 目标已存在时某些文件系统不允许覆盖 rename（OCR #847 high）。
+                    // 此时**不能**退回原地覆盖拷贝：copyTo(overwrite=true) 会一边读
+                    // 一边把还合法的旧 sidecar 截断重写，中途失败（满盘、IO 错误、
+                    // 进程被杀）就留下半截 JSON——截在合法边界上还能解出一个错误的
+                    // done，续传从错的偏移开始，产出损坏文件。这正是本函数 KDoc 里
+                    // 要避免的失败类。
+                    // 宁可保留旧记录、报告这次没写成：save/saveText 的失败对调用方
+                    // 是非致命的（只记日志），下次写入或重新下载都会自然恢复。
                     if (!tmp.renameTo(sidecar)) {
-                        tmp.copyTo(sidecar, overwrite = true)
+                        AppLog.w(TAG, "侧车改名失败，保留旧记录不动 ${sidecar.name}")
+                        false
+                    } else {
+                        true
                     }
-                    true
                 } finally {
                     // 唯一临时名若不清理，反复失败会堆积残留文件。
                     runCatching { tmp.delete() }
