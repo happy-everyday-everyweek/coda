@@ -67,4 +67,52 @@ class SessionCacheReadIoTest {
         assertTrue("读取任务未在 10s 内全部跑完", done.await(10, TimeUnit.SECONDS))
         assertEquals("读取任务出现并发重叠，未串行化", 1, peak.get())
     }
+
+    /**
+     * 并发提交方也只有一个工作线程（#856 的真实触发场景）。
+     *
+     * 前两条用例都从**单一线程**提交，但 issue 说的是「快速连点会话、或刷新连续失败」——
+     * 提交方本身是并发的。旧实现每条读路径各起一条裸线程，并发提交就会得到多条线程。
+     * 这里让多个提交线程同时灌任务，断言：工作线程仍只有一个、全部执行、且仍串行。
+     */
+    @Test
+    fun `并发提交仍只有一个工作线程且保持串行`() {
+        val submitters = 8
+        val perSubmitter = 16
+        val total = submitters * perSubmitter
+        val done = CountDownLatch(total)
+        val start = CountDownLatch(1)
+        val workers = Collections.synchronizedSet(mutableSetOf<String>())
+        val ran = AtomicInteger(0)
+        val inFlight = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        val threads =
+            (1..submitters).map {
+                Thread {
+                    start.await()
+                    repeat(perSubmitter) {
+                        SessionCache.readIo.execute {
+                            val now = inFlight.incrementAndGet()
+                            peak.updateAndGet { max -> maxOf(max, now) }
+                            Thread.sleep(1)
+                            inFlight.decrementAndGet()
+                            workers.add(Thread.currentThread().name)
+                            ran.incrementAndGet()
+                            done.countDown()
+                        }
+                    }
+                }
+            }
+        threads.forEach { it.start() }
+        start.countDown()
+        assertTrue("并发提交的读取任务未在 15s 内全部跑完", done.await(15, TimeUnit.SECONDS))
+        threads.forEach { it.join(1000) }
+        assertEquals("并发提交下有读取任务没有执行", total, ran.get())
+        assertEquals(
+            "并发提交产生了多个工作线程，线程数不受控",
+            setOf("coda-session-cache-read"),
+            workers,
+        )
+        assertEquals("并发提交下读取出现并发重叠，未串行化", 1, peak.get())
+    }
 }
