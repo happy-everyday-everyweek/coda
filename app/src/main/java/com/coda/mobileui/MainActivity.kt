@@ -38,6 +38,7 @@ import com.coda.mobileui.core.GitHub
 import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
+import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
@@ -1336,15 +1337,32 @@ class MainActivity : BaseActivity() {
             snack("核心未就绪，正在查看本地缓存（只读）")
             return
         }
-        // 新会话必须先有工作区。输入框本身不拦（用户可以先写再选），只拦发送。
-        if (pendingNewSession && composerWorkspace == null) {
-            snack("先选择或创建一个工作区")
-            return
-        }
-        if (zc.currentSessionId == null && composerWorkspace == null) {
-            snack("先选择或创建一个工作区")
-            return
-        }
+        // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
+        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        // 目录建不出来时必须在这里说清楚，否则会话建不起来，用户只看到「新建会话失败」。
+        val startingNew = pendingNewSession || zc.currentSessionId == null
+        var autoTemp = false
+        val workspace =
+            if (startingNew) {
+                val root = Workspaces.root(this)
+                val outcome =
+                    TempWorkspace.resolve(
+                        explicit = composerWorkspace,
+                        root = root,
+                        now = System.currentTimeMillis(),
+                        // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
+                        pruneNow = false,
+                    )
+                val dir = outcome.dir
+                if (dir == null) {
+                    snack(outcome.error ?: "无法准备会话工作区")
+                    return
+                }
+                autoTemp = composerWorkspace.isNullOrBlank()
+                dir.absolutePath
+            } else {
+                composerWorkspace
+            }
         val protocolMode = SendModes.toProtocol(mode)
         zc.setDefaultMode(protocolMode)
         hideSettingsPage()
@@ -1373,10 +1391,15 @@ class MainActivity : BaseActivity() {
         // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
         zc.setMode(protocolMode) { _, _ ->
             if (pendingNewSession || zc.currentSessionId == null) {
-                zc.newSession(workspaceOverride = composerWorkspace) { ok, msg ->
+                zc.newSession(workspaceOverride = workspace) { ok, msg ->
                     if (ok) {
                         pendingNewSession = false
                         composerWorkspace = null
+                        if (autoTemp) {
+                            // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
+                            val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
+                            Bg.run { TempWorkspace.prune(tmp) }
+                        }
                         doSend()
                     } else {
                         snack("新建会话失败: $msg")
@@ -6012,12 +6035,11 @@ class MainActivity : BaseActivity() {
     /**
      * 发送按钮的可用状态。
      *
-     * 新会话必须先有工作区，但输入框保持可输入——用户可以先写，再去选地方，
-     * 不应该因为没选工作区就整个输不进去。
+     * 只有只读态（核心未就绪、看的是本地缓存）才置灰：未选工作区不再拦发送
+     * （#1098），首次发送会自动落到临时工作区，用户不必先想「代码放哪」。
      */
     private fun updateSendAvailability() {
-        val hasTarget = if (pendingNewSession) composerWorkspace != null else (zc.currentSessionId != null || composerWorkspace != null)
-        val ready = !zc.cacheOnly && hasTarget
+        val ready = !zc.cacheOnly
         findViewById<View>(R.id.btn_send)?.apply {
             alpha = if (ready) 1f else 0.4f
         }
