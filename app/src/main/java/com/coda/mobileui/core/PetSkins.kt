@@ -112,30 +112,30 @@ object PetSkins {
         // published 三个写交错发布，读者可能看到 builtinLoaded=true 配半成品 cache。
         // 只在后台线程执行，锁实际上无竞争。
         synchronized(this) {
-        // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
-        // 别在每次 UI 调用里重复重开资产重打告警。
-        val builtin =
-            cache?.takeIf { builtinLoaded } ?: run {
-                val loaded = ArrayList<PetSkin>(BUILTIN.size)
-                for (name in BUILTIN) {
-                    // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
-                    // 没有这里的日志就查不到是哪一个 manifest 坏的。
-                    val skin =
-                        try {
-                            loadAsset(ctx, name)
-                        } catch (e: Exception) {
-                            AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
-                            continue
-                        }
-                    loaded.add(skin)
+            // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
+            // 别在每次 UI 调用里重复重开资产重打告警。
+            val builtin =
+                cache?.takeIf { builtinLoaded } ?: run {
+                    val loaded = ArrayList<PetSkin>(BUILTIN.size)
+                    for (name in BUILTIN) {
+                        // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
+                        // 没有这里的日志就查不到是哪一个 manifest 坏的。
+                        val skin =
+                            try {
+                                loadAsset(ctx, name)
+                            } catch (e: Exception) {
+                                AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
+                                continue
+                            }
+                        loaded.add(skin)
+                    }
+                    cache = loaded
+                    builtinLoaded = true
+                    loaded
                 }
-                cache = loaded
-                builtinLoaded = true
-                loaded
-            }
-        // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
-        // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
-        mergeCustom(ctx, builtin).also { published = it }
+            // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
+            // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
+            mergeCustom(ctx, builtin).also { published = it }
         }
 
     private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
