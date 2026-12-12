@@ -94,6 +94,9 @@
     <string name="run_target_local_note">当前仅支持在本机运行</string>
     <string name="run_target_add_device">添加设备</string>
     <string name="run_target_add_device_hint">输入地址与令牌完成配对</string>
+    <string name="pill_action_run_target">运行位置：%1$s，点按切换</string>
+    <string name="pill_action_model">模型：%1$s，点按切换</string>
+    <string name="pill_action_deferred">有 %1$d 个待确认请求，点按继续处理</string>
     <string name="workspace_pick_title">工作区</string>
     <string name="workspace_create">创建工作区</string>
     <string name="workspace_none_hint">先选择或创建一个工作区</string>

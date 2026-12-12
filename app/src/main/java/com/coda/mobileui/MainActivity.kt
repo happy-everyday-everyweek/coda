@@ -458,8 +458,14 @@ class MainActivity : BaseActivity() {
         drawerLayout = findViewById(R.id.drawer_layout)
         inputMessage = findViewById(R.id.input_message)
         inputMessage.renderEnabled = SettingsStore.get(this).inputMarkdownPreview
-        // 焦点或文本变化时同步手势拦截状态（失焦/清空后立即恢复手势）
-        inputMessage.setOnFocusChangeListener { _, _ -> updateSwipeIntercept() }
+        // 焦点变化有两件事：同步手势拦截状态（失焦/清空后立即恢复手势），
+        // 以及切换胶囊的上下文（#1099：未聚焦看运行位置，聚焦看模型）。
+        // 走 setOnFocusChangeListener 而不是只在触摸处判断，所以 requestFocus()
+        // 这类程序化聚焦同样会切态。
+        inputMessage.setOnFocusChangeListener { _, _ ->
+            updateSwipeIntercept()
+            refreshPillContext()
+        }
         inputMessage.addTextChangedListener(
             object : android.text.TextWatcher {
                 override fun beforeTextChanged(
@@ -650,8 +656,8 @@ class MainActivity : BaseActivity() {
             // 提示条存活的持久入口。队列空才走双态选择。
             if (deferredRequests.isNotEmpty()) {
                 showDeferredSnackbar()
-            } else if (isRunTargetMode()) {
-                // 双态：新会话且未选工作区时是运行位置选择器，其余情况是模型选择器。
+            } else if (pillShowsRunTarget) {
+                // 双态跟着输入框焦点走（#1099）：收起键盘时是运行位置，聚焦打字时是模型。
                 toggleRunTargetPanel()
             } else {
                 toggleModelPanel()
@@ -6291,28 +6297,74 @@ class MainActivity : BaseActivity() {
      */
     private var pendingNewSession = false
 
-    /** 当前是否处于「运行位置」态：新对话且还没选工作区。 */
-    private fun isRunTargetMode(): Boolean = composerWorkspace == null && (pendingNewSession || zc.currentSessionId == null)
+    /**
+     * 胶囊此刻表示「运行位置」还是「模型」（#1099）。
+     *
+     * 只跟输入框焦点走：收起键盘时是「这次在哪跑」，点进输入框准备打字时换成
+     * 「这次用什么模型」。两个设置不再互相挤占同一个位置。
+     */
+    private var pillShowsRunTarget = true
 
-    /** 按当前状态刷新胶囊文案：新对话显示运行地点，已有会话显示模型。 */
+    /** 焦点变化后重算胶囊上下文；状态没变就不动，避免每次焦点抖动都闪一下。 */
+    private fun refreshPillContext() {
+        val wantRunTarget = !inputMessage.hasFocus()
+        if (wantRunTarget == pillShowsRunTarget) return
+        pillShowsRunTarget = wantRunTarget
+        // 有待确认请求时文案不随焦点变（#1099 第 4 条）：内容没变就别淡入淡出，
+        // 否则每点一次输入框都闪一下同一句话。
+        if (deferredRequests.isNotEmpty()) syncHeaderPill() else crossFadePill()
+    }
+
+    /**
+     * 换文案时淡出再淡入（#1099）：直接换字会像卡了一下。
+     *
+     * 时长取 [Motion.QUICK]，与胶囊其它状态切换同一档。先 cancel 再 alpha 归位，
+     * 快速来回切焦点时不会停在半透明。
+     */
+    private fun crossFadePill() {
+        val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
+        label.animate().cancel()
+        label.alpha = 1f
+        label
+            .animate()
+            .alpha(0f)
+            .setDuration(Motion.QUICK)
+            .withEndAction {
+                syncHeaderPill()
+                label
+                    .animate()
+                    .alpha(1f)
+                    .setDuration(Motion.QUICK)
+                    .start()
+            }.start()
+    }
+
+    /** 按当前状态刷新胶囊文案：未聚焦显示运行地点，聚焦后显示模型。 */
     private fun syncHeaderPill() {
         val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
+        val pill = findViewById<View>(R.id.header_pill)
         // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
-        // 指示，点它就重新弹出继续处理入口。
+        // 指示，点它就重新弹出继续处理入口。焦点切换不能把这条盖掉。
         if (deferredRequests.isNotEmpty()) {
             label.text = "待确认 ${deferredRequests.size} 个请求"
+            pill?.contentDescription = getString(R.string.pill_action_deferred, deferredRequests.size)
             return
         }
-        label.text =
-            if (isRunTargetMode()) {
+        if (pillShowsRunTarget) {
+            val device =
                 com.coda.mobileui.core.DeviceStore
                     .all(this)
                     .firstOrNull { it.id == composerDeviceId }
                     ?.name
                     ?: getString(R.string.run_target_this_device)
-            } else {
-                modelPillLabel.ifEmpty { getString(R.string.default_model) }
-            }
+            label.text = device
+            // 读屏要能区分两个动作：只说设备名，听不出点下去会做什么。
+            pill?.contentDescription = getString(R.string.pill_action_run_target, device)
+        } else {
+            val model = modelPillLabel.ifEmpty { getString(R.string.default_model) }
+            label.text = model
+            pill?.contentDescription = getString(R.string.pill_action_model, model)
+        }
     }
 
     /**
