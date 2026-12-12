@@ -133,6 +133,7 @@ jobs:
           HEAD_SHA: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
           BASE_REF: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
           set -uo pipefail
           echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -143,10 +144,17 @@ jobs:
           rm -rf "$PRECHECK"
           git init -q "$PRECHECK"
           git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          # 拉全部分支：要判断「上次审查通过的提交」是否仍在 head 历史上，
-          # 以及各同步合并的父提交是否已在 dev/main 里，浅克隆不够用。
-          if ! git -C "$PRECHECK" fetch -q --no-tags --prune origin \
-              "+refs/heads/*:refs/remotes/origin/*"; then
+          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、
+          # dev / main 与 base。要判断「上次审查通过的提交」是否仍在 head 历史上、
+          # 各同步合并的父提交是否已在上游，需要完整历史而不是浅克隆；拉全部分支
+          # 会把几十条陈旧的 agent 分支也拖下来，没有必要。
+          FETCH_REFS=(
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
+            "+refs/heads/dev:refs/remotes/origin/dev"
+            "+refs/heads/main:refs/remotes/origin/main"
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          )
+          if ! git -C "$PRECHECK" fetch -q --no-tags origin "${FETCH_REFS[@]}"; then
             echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
             exit 0
           fi
