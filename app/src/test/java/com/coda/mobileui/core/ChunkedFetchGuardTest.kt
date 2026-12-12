@@ -11,6 +11,8 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
 
 /**
@@ -259,6 +261,40 @@ class ChunkedFetchGuardTest {
             )
         assertEquals(DownloadOutcome.Kind.OK, out.kind)
         assertTrue("零洞被缝进了成品", part.readBytes().contentEquals(data))
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `完成时的聚合速度沿用各块最后一次速度而不是清零`() {
+        // #849：块结束时把自己的瞬时速度清零（它不再传数据），收尾上报若照旧聚合
+        // 这份 0，进度条就会在 100% 处跌回 0。这里用注入的时钟让每块先算出
+        // 非零速度，再断言收尾那次上报的速度不为 0。
+        val dir = tmpDir()
+        val part = File(dir, "f.part")
+        val data = ByteArray(400) { (it % 251).toByte() }
+        val chunks = ChunkPlan.split(total = data.size.toLong(), concurrency = 2)
+        val reports = Collections.synchronizedList(mutableListOf<Pair<Long, Long>>())
+        val clock = AtomicLong(0)
+        val out =
+            ChunkedFetch.run(
+                part = part,
+                chunks = chunks,
+                done = AtomicLongArray(chunks.size),
+                total = data.size.toLong(),
+                cancel = null,
+                progress = Downloader.Progress { done, _, bytesPerSec -> reports.add(done to bytesPerSec) },
+                open = { from, to ->
+                    FakeConn(206, "bytes $from-$to/${data.size}", data.copyOfRange(from.toInt(), to.toInt() + 1))
+                },
+                // 每次取时钟推进 250ms：保证中途上报真的发生，从而算出非零速度。
+                now = { clock.addAndGet(250) },
+            )
+        assertEquals(DownloadOutcome.Kind.OK, out.kind)
+        assertTrue("应至少上报过一次进度", reports.isNotEmpty())
+        // 最后一条是收尾上报：进度必须到顶，速度不能被清零。
+        val (lastDone, lastSpeed) = reports.last()
+        assertEquals(data.size.toLong(), lastDone)
+        assertTrue("完成时的速度被清零了", lastSpeed > 0)
         dir.deleteRecursively()
     }
 }
