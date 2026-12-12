@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -51,7 +52,7 @@ internal object SilentUpdater {
         val file: File,
     ) {
         /** 包还在且非空才算可用（系统清理缓存后文件可能已消失）。 */
-        fun usable(): Boolean = file.isFile && file.length() > 0L
+        fun usable(): Boolean = usableApk(file)
     }
 
     /** 最近一次后台下载完成的包；单个引用发布，保证成对可见。 */
@@ -114,8 +115,9 @@ internal object SilentUpdater {
                 // 这里不再用非原子的 get 检查（有 check-then-act 竞态窗口）。
                 if (!readyRef.compareAndSet(cached, null)) {
                     // 快照刚被并发方动过（发布了新包或已被清理）：交给对方驱动。
+                    // 新快照是否可用由 deliver 在真正调用回调的那一刻复验。
                     val fresh = readyRef.get()
-                    if (fresh != null && fresh.usable()) {
+                    if (fresh != null) {
                         deliver(onReady, fresh.result, fresh.file)
                     }
                     return
@@ -123,16 +125,9 @@ internal object SilentUpdater {
                 AppLog.w(TAG, "上次的包已不存在，重新走完整流程")
             } else {
                 AppLog.i(TAG, "已在本次会话执行过，跳过；上次结果=$lastOutcome")
-                cached?.let { ready ->
-                    // 投递前再验一次：deliver 切主线程是异步 post，期间文件可能
-                    // 被系统清理，回调会拿到一个已消失的 File（Ready.usable()
-                    // 的防线只在生产侧检查一次是不够的）。
-                    if (ready.usable()) {
-                        deliver(onReady, ready.result, ready.file)
-                    } else {
-                        AppLog.w(TAG, "投递前包已失效，放弃交付：${ready.file.absolutePath}")
-                    }
-                }
+                // 包是否还在由 deliver 在回调执行的那一刻复验：post 到主线程是
+                // 异步的，这里验过也不代表轮到时文件还在。
+                cached?.let { deliver(onReady, it.result, it.file) }
                 return
             }
         }
@@ -253,8 +248,13 @@ internal object SilentUpdater {
     /**
      * 把就绪结果交给调用方，统一切到主线程。
      *
-     * 本方法是同步执行、要求放后台线程的，所以直接 invoke 会让回调落在后台线程上——
-     * 而 KDoc 承诺的是主线程，调用方在回调里更新 View 就会崩。这里统一 post。
+     * 本方法由 [checkAndFetch] 在后台线程调用（它已在入口拒绝主线程调用），所以
+     * 不能直接 invoke——回调会落在后台线程上，而 KDoc 承诺的是主线程，调用方在
+     * 回调里更新 View 就会崩。这里统一 post 到主线程。
+     *
+     * 投递前先在后台侧做一次廉价预检：包已失效就直接放弃，省掉一次主线程 post 与
+     * stat；最终是否交付仍由 [deliverNow] 在回调真正执行的那一刻复验（post 排队
+     * 期间文件可能被系统清理），保证不会把已消失的 File 交给调用方。
      */
     private fun deliver(
         onReady: ((UpdateChecker.Result, File) -> Unit)?,
@@ -262,21 +262,49 @@ internal object SilentUpdater {
         file: File,
     ) {
         val callback = onReady ?: return
-        val main = android.os.Looper.getMainLooper()
-        if (android.os.Looper.myLooper() == main) {
-            try {
-                callback(result, file)
-            } catch (t: Exception) {
-                AppLog.e(TAG, "onReady 回调抛异常：${t.javaClass.simpleName}: ${t.message}", t)
-            }
-        } else {
-            android.os.Handler(main).post {
-                try {
-                    callback(result, file)
-                } catch (t: Exception) {
-                    AppLog.e(TAG, "onReady 回调抛异常：${t.javaClass.simpleName}: ${t.message}", t)
-                }
-            }
+        // 后台侧廉价预检：已失效的包直接放弃，避免白跑一次主线程 post + stat；
+        // 权威判定仍在 deliverNow（回调执行那一刻）完成。
+        if (!usableApk(file)) {
+            AppLog.w(TAG, "投递前包已失效，放弃交付：${file.absolutePath}")
+            return
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            deliverNow(callback, result, file)
+        }
+    }
+
+    /**
+     * 真正调用回调前的最后一次复验，在回调执行的那一刻运行。
+     *
+     * **必须在主线程调用**（[deliver] 已负责 post 切主线程）：本方法会直接执行
+     * onReady 回调，回调里的 View 更新必须在主线程，落到其他线程会崩。除 [deliver]
+     * 外，仅 [SilentUpdaterReadyTest] 会直接调用本方法（这也是它 `internal` 的原因）。
+     *
+     * [deliver] 切主线程用的是异步 post：入队时文件还在，轮到执行时系统可能已经
+     * 清理了缓存目录，回调就会拿到一个已消失的 File——这正是 [Ready.usable] 要
+     * 防的场景，只在生产侧检查一次不够。这里在调用回调的这一刻再验一次，失效就
+     * 放弃交付并记日志。此时不会有任何回调（与静默路径的其他失败一致：不重试、
+     * 不提示），失效快照无需手动清理：后续任何一次 checkAndFetch 都会在闸门处
+     * 通过 [Ready.usable] 检出失效快照、排他接手并重新走完整流程；用户在设置页
+     * 手动检查时由 [takeReady] 清理并复位闸门，同样能触发恢复。
+     */
+    @VisibleForTesting
+    internal fun deliverNow(
+        callback: (UpdateChecker.Result, File) -> Unit,
+        result: UpdateChecker.Result,
+        file: File,
+    ) {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            "deliverNow 必须在主线程调用"
+        }
+        if (!usableApk(file)) {
+            AppLog.w(TAG, "投递时包已失效，放弃交付：${file.absolutePath}")
+            return
+        }
+        try {
+            callback(result, file)
+        } catch (t: Exception) {
+            AppLog.e(TAG, "onReady 回调抛异常：${t.javaClass.simpleName}: ${t.message}", t)
         }
     }
 
@@ -323,3 +351,11 @@ internal object SilentUpdater {
         return null
     }
 }
+
+/**
+ * 包是否仍可交付：文件存在且非空。
+ *
+ * 生产侧（[SilentUpdater.Ready.usable]）与投递侧（[SilentUpdater.deliverNow]）共用
+ * 同一判定：前者保证快照发布时可信，后者保证回调真正执行的那一刻文件还在。
+ */
+private fun usableApk(file: File): Boolean = file.isFile && file.length() > 0L
