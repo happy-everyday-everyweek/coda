@@ -1,0 +1,14 @@
+page: webui
+title: Web UI
+hdr: 实验性功能
+row: 功能状态 ▸ 实验性：功能与接口可能随时调整，不建议长期依赖
+hdr: 总开关
+row: 启用 Web UI ▸ 在局域网内通过浏览器访问本机会话 [switch=false]
+hdr: 前端资产
+row: 尚未下载 ▸ 首次使用需联网从 GitHub 拉取（约几 MB）
+hdr: 服务
+row: 状态 ▸ 未启动
+hdr: 说明
+row: 数据来源 ▸ 会话与消息来自本机 App，仅限局域网内访问
+view: View h=8
+row: 安全边界 ▸ 访问需携带本次运行的令牌；停止服务后令牌失效。链接等同于访问凭证，请勿公开分享

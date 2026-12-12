@@ -307,6 +307,16 @@ class SettingsStore private constructor(
         get() = readBoolean(KEY_WEB_UI_ENABLED, false)
         set(value) = writeBoolean(KEY_WEB_UI_ENABLED, value)
 
+    /**
+     * Web UI 首次开启时那次说明卡片是否已被用户勾选「不再提示」。
+     *
+     * 安全边界与数据来源不再常驻设置页（#1106）：它们只在第一次开启时讲一次。
+     * 标记落在这里而不是 Activity 字段，才能跨页面重建与进程重启保持「只提示一次」。
+     */
+    var webUiNoticeDismissed: Boolean
+        get() = readBoolean(KEY_WEB_UI_NOTICE_DISMISSED, false)
+        set(value) = writeBoolean(KEY_WEB_UI_NOTICE_DISMISSED, value)
+
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
         when {
@@ -482,6 +492,7 @@ class SettingsStore private constructor(
         private const val KEY_PET_IN_SETTINGS = "pet_in_settings"
         private const val KEY_PET_IN_OTHER_SETTINGS = "pet_in_other_settings"
         private const val KEY_WEB_UI_ENABLED = "web_ui_enabled"
+        private const val KEY_WEB_UI_NOTICE_DISMISSED = "web_ui_notice_dismissed"
 
         const val MODE_SYSTEM = 0
         const val MODE_LIGHT = 1
