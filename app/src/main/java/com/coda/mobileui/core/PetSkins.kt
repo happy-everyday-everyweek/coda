@@ -302,15 +302,27 @@ object PetSkins {
             }
         }
         val app = ctx.applicationContext
-        Bg.run {
-            val skin =
-                runCatching { resolve(app, id) }
-                    .getOrElse { e ->
-                        AppLog.e(TAG, "解析皮肤 $id 失败", e)
-                        placeholder
-                    }
-            mainHandler.post { onReady(skin) }
+        // onReady 必须恰好交付一次（OCR #922 high）：Bg 在队列饱和时按 #738 策略
+        // 静默丢弃任务，若这里用 run，被丢弃时 onReady 永远不触发，视图会一直停在
+        // 占位皮肤上且没有任何重试。用 tryRun 拿回「是否已排队」，未接受时立即
+        // 交付占位皮肤，至少让调用方走完一次回调（而不是悬着）。
+        val queued =
+            Bg.tryRun {
+                val skin =
+                    runCatching { resolve(app, id) }
+                        .getOrElse { e ->
+                            AppLog.e(TAG, "解析皮肤 $id 失败", e)
+                            placeholder
+                        }
+                mainHandler.post { onReady(skin) }
+            }
+        if (!queued) {
+            AppLog.w(TAG, "皮肤解析任务未能排队，交付占位皮肤：$id")
+            // 回调统一落在主线程，与快路径、慢路径保持同一契约。
+            if (isMainThread()) onReady(placeholder) else mainHandler.post { onReady(placeholder) }
         }
+        // 注意：回调不随视图 detach 取消（这里没有 decodeToken 那样的令牌）。
+        // 调用方在 onReady 里应用结果前应自行确认视图仍已挂载（如 isAttachedToWindow）。
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }

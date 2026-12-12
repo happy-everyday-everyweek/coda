@@ -84,6 +84,17 @@ object Bg {
      * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
      */
     fun run(block: () -> Unit) {
+        tryRun(block)
+    }
+
+    /**
+     * 同 [run]，但把「任务是否真的进了队列」告诉调用方（OCR #922 high）。
+     *
+     * [run] 在队列满时按 #738 策略丢弃任务，调用方无从得知；需要「回调一定会到达」
+     * 的调用点（如皮肤解析）必须能区分「已排队」与「被丢弃」，否则只能永远等一个
+     * 不会来的回调。返回 false 表示未接受，调用方应自行兜底。
+     */
+    fun tryRun(block: () -> Unit): Boolean {
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
@@ -94,10 +105,12 @@ object Bg {
                     AppLog.e(TAG, "后台任务失败", t)
                 }
             }
+            return true
         } catch (e: Exception) {
             // 自定义拒绝策略只记录不抛：队列满、池关闭都在策略里处理掉了，正常不会走到这里。
             // 仅作兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
             AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
+            return false
         }
     }
 }
