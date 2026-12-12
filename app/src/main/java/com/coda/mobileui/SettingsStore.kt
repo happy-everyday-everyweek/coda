@@ -425,19 +425,17 @@ class SettingsStore private constructor(
         val liveRemovals = seenMarksToPruneAgainstLive(seenKeys, liveSessionIds, liveSessionIdsFresh, currentKey)
         if (liveRemovals != null) {
             liveRemovals.forEach { editor.remove(it) }
-        } else if (seenKeys.count { it != currentKey } > MAX_SEEN_MARKS - 1) {
+        } else {
             // 按时间戳从旧到新修剪（OCR #901）：当前 key 刚被调用方 putLong，一定是最新
             // 的一条，因此它**不计入**其余条目的保留名额——否则为了留它就要多删一条更旧
             // 的合法标记。目标改成「其余 key 不超过 MAX_SEEN_MARKS - 1」，无论当前 key
             // 此前是否已存在，修剪后的总数都恰好是 MAX_SEEN_MARKS。
-            // 排序键相同的条目再按 key 排，避免依赖 HashMap 的迭代顺序（多进程不确定）。
-            val others = seenKeys.filter { it != currentKey }
-            var toRemove = others.size - (MAX_SEEN_MARKS - 1).coerceAtLeast(0)
-            for (key in others.sortedWith(compareBy({ prefs.getLong(it, 0L) }, { it }))) {
-                if (toRemove <= 0) break
-                editor.remove(key)
-                toRemove--
-            }
+            // 判定只保留 seenMarksToEvict 一份实现（OCR 审查建议）：调用前
+            // prefs.all 的整表复制与 key 过滤已经无条件发生，修剪又有 5s 节流，
+            // 这里再省一次 ~500 条的 associateWith 意义不大，双份判定反而有漂移风险。
+            // 未超限时纯函数返回空列表，不会删任何 key。
+            val timestamps = seenKeys.associateWith { prefs.getLong(it, 0L) }
+            seenMarksToEvict(timestamps, currentKey, MAX_SEEN_MARKS).forEach(editor::remove)
         }
     }
 
@@ -552,6 +550,34 @@ class SettingsStore private constructor(
             val rgb = if (text.length == 8) text.substring(2) else text
             // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
             return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
+        }
+
+        /**
+         * 按数量修剪已读标记时，算出该删掉哪些 key（OCR #901）。
+         *
+         * [timestamps] 是 key → 已落盘时间戳，[currentKey] 是调用方刚写入的当前会话，
+         * [maxMarks] 是总数上限。[currentKey] 一定是最新的一条，因此它**不占用**其余
+         * 条目的保留名额：其余 key 最多留 `maxMarks - 1` 条，修剪后总数恰好 [maxMarks]，
+         * 不会为了留刚写的一条而多删一条更旧的合法标记（旧实现跳过当前 key 却仍按
+         * 总数算删除名额，于是库里会短暂留下 `maxMarks + 1` 条）。
+         *
+         * 排序键取 (时间戳, key)：时间戳相同时按 key 排，不依赖 `prefs.all`（HashMap）
+         * 的迭代顺序——跨进程的迭代顺序本来就不确定，淘汰结果必须可复现。
+         * 返回按淘汰先后（最旧在前）排列的 key 列表，纯函数，便于 JVM 单测直接覆盖。
+         */
+        fun seenMarksToEvict(
+            timestamps: Map<String, Long>,
+            currentKey: String,
+            maxMarks: Int,
+        ): List<String> {
+            val keepOthers = (maxMarks - 1).coerceAtLeast(0)
+            val others = timestamps.filterKeys { it != currentKey }
+            val excess = others.size - keepOthers
+            if (excess <= 0) return emptyList()
+            return others.entries
+                .sortedWith(compareBy({ it.value }, { it.key }))
+                .take(excess)
+                .map { it.key }
         }
 
         /** 带权重的 RGB 距离（人眼对绿色更敏感）。 */
