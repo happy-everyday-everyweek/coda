@@ -85,13 +85,26 @@ jobs:
             const pr = context.payload.pull_request;
             const size = (pr.additions || 0) + (pr.deletions || 0);
             const label = size <= 50 ? "size/S" : size <= 300 ? "size/M" : size <= 1000 ? "size/L" : "size/XL";
+            const issue_number = pr.number;
             // 标签可能还不存在：先补齐再打，避免整个 job 因为 404 失败。
             const table = [["size/S", "0e8a16"], ["size/M", "fbca04"], ["size/L", "d93f0b"], ["size/XL", "b60205"]];
             for (const [name, color] of table) {
               try {
                 await github.rest.issues.getLabel({ owner, repo, name });
               } catch (e) {
+                if (e.status !== 404) throw e;
                 await github.rest.issues.createLabel({ owner, repo, name, color });
               }
             }
-            await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: [label] });
+            // 每次推送都会重跑本 job：先把跨档后残留的旧 size 标签移除，保证 PR 上只留一个 size 标签。
+            const current = await github.paginate(github.rest.issues.listLabelsOnIssue, { owner, repo, issue_number, per_page: 100 });
+            for (const { name } of current) {
+              if (!name.startsWith("size/") || name === label) continue;
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name });
+              } catch (e) {
+                // 并发清理或别的 job 已经移除：404 视为已达成目标，其余错误照常抛出。
+                if (e.status !== 404) throw e;
+              }
+            }
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [label] });
