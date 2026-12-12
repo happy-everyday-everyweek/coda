@@ -37,6 +37,7 @@ import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
@@ -812,16 +813,26 @@ class SettingsDetailActivity :
             }
 
             key == "pet_skin" -> {
-                val skins =
-                    com.coda.mobileui.core.PetSkins
-                        .all(this)
-                sheetPickList(
-                    "宠物形象",
-                    skins.map { it.title },
-                    skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
-                ) { which ->
-                    store.petSkinId = skins[which].id
-                    renderPage()
+                // 皮肤列表要读皮肤目录（#922）：用 PetSkins 的协程包装在 IO 线程读，
+                // 回到主线程再弹选择框。这一页本身已经靠 pets 快照渲染，这里只是
+                // 用户主动点开选择器，读一次目录无妨——但不能读在主线程上。
+                val ctx = applicationContext
+                asrScope.launch {
+                    val skins = PetSkins.allAsync(ctx)
+                    // 一份都没读到（资产损坏）时不能弹空选择框：sheetPickList 的
+                    // 回调按下标取 skins[which]，空列表会直接越界崩溃。
+                    if (skins.isEmpty()) {
+                        snack("皮肤资源不可用，请重装应用")
+                        return@launch
+                    }
+                    sheetPickList(
+                        "宠物形象",
+                        skins.map { it.title },
+                        skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
+                    ) { which ->
+                        store.petSkinId = skins[which].id
+                        renderPage()
+                    }
                 }
             }
 

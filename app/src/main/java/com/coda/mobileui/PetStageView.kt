@@ -17,6 +17,12 @@ class PetStageView(
     context: Context,
 ) : LinearLayout(context) {
     private val pet = PetView(context)
+
+    /**
+     * 皮肤请求令牌：每次 bind 自增，只有最新一次的结果会被应用（OCR #922 high）。
+     * 后台解析可能乱序完成，没有令牌时快速切页/切形象会显示过期皮肤。
+     */
+    private var skinToken = 0
     private val hint = android.widget.TextView(context)
 
     init {
@@ -60,7 +66,13 @@ class PetStageView(
             return
         }
         visibility = View.VISIBLE
-        pet.skin = PetSkins.resolve(ctx, store.petSkinId)
+        // 皮肤解析要读皮肤目录，放后台做（#922）：先按当前皮肤渲染，
+        // 结果回到主线程再换，设置页打开时不再卡一下。
+        val token = ++skinToken
+        PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin ->
+            // 迟到的旧请求直接丢弃，避免覆盖更新的一次 bind。
+            if (token == skinToken) pet.skin = skin
+        }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 
         hint.text = hintFor()

@@ -26,6 +26,14 @@ class PetBar(
     context: Context,
 ) : LinearLayout(context) {
     private val pet = PetView(context)
+
+    /**
+     * 皮肤请求令牌：每次 applySkin 自增，只有最新一次的结果才会被应用（OCR #922 high）。
+     *
+     * 后台解析可能乱序完成（先发的任务后回来），没有令牌时「后完成者胜」，
+     * 快速连续切换形象会让界面停在中间某个过期皮肤上。
+     */
+    private var skinToken = 0
     private val bubble = TextView(context)
     private val row = LinearLayout(context)
 
@@ -74,6 +82,9 @@ class PetBar(
      *
      * 原项目的五个形象各有自己的调色板，颜色全写在 manifest 里，所以这里不再注入主题色；
      * 保留签名只是为了少改调用点。
+     *
+     * 解析在后台线程做（#922）：PetSkins.resolve 会读皮肤目录，主线程调会掉帧。
+     * 结果回到主线程再应用；期间沿用当前皮肤，不闪空白。
      */
     fun applySkin(
         ctx: Context,
@@ -82,7 +93,13 @@ class PetBar(
         accentLight: Int = 0,
         accentSoft: Int = 0,
     ) {
-        pet.skin = PetSkins.resolve(ctx, skinId)
+        val app = ctx.applicationContext
+        // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
+        val token = ++skinToken
+        PetSkins.resolveCooperatively(app, skinId) { skin ->
+            // 迟到的旧请求直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
+            if (token == skinToken) pet.skin = skin
+        }
     }
 
     fun petView(): PetView = pet

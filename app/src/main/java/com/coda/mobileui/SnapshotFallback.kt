@@ -17,6 +17,12 @@ internal object SnapshotKeys {
     const val SYSPROMPTS = "sysprompts"
     const val HOOKS = "hooks"
 
+    /**
+     * 皮肤库（#922）：PetSkins.all() 要 listFiles + 逐文件 stat/readText/JSON 解析，
+     * 宠物与 Coda Bot 的几个设置页都读它，必须先在后台读好再渲染。
+     */
+    const val PETS = "pets"
+
     /** 资产页：按种类分键。 */
     const val ASSETS_PREFIX = "assets:"
 
@@ -129,6 +135,11 @@ internal object SnapshotFallback {
 
             key == SnapshotKeys.AUTOMATIONS -> {
                 SnapshotKeys.AUTOMATIONS to emptyList<Any>()
+            }
+
+            // 皮肤库读失败：落一份空列表，让宠物设置页显示「不可用」而不是永远停在加载态。
+            key == SnapshotKeys.PETS -> {
+                SnapshotKeys.PETS to emptyList<com.coda.mobileui.core.PetSkin>()
             }
 
             key == SnapshotKeys.SYSPROMPTS -> {

@@ -71,6 +71,15 @@ class CodaBotAvatar @JvmOverloads constructor(
     @Volatile
     private var decodeToken = 0
 
+    /**
+     * 皮肤请求令牌：每次 load 自增，只有最新一次的结果会被应用（OCR #922 high）。
+     *
+     * 与 [decodeToken] 同理但独立：皮肤走 PetSkins 的 Bg 队列，头像走解码线程，
+     * 两条路径互不相关，不能共用一个令牌。后台解析可能乱序完成，
+     * 没有这个令牌时快速切换 profile 会让旧皮肤盖掉新皮肤。
+     */
+    private var skinToken = 0
+
     private companion object {
         /**
          * 解码专用后台线程：进程内共享一条，串行执行。
@@ -125,10 +134,18 @@ class CodaBotAvatar @JvmOverloads constructor(
     }
 
     fun load(profile: CodaBotProfile) {
-        val next = PetSkins.resolve(context, profile.avatarSkinId)
-        if (skin !== next) {
-            skin = next
-            prepareCells(next)
+        // 皮肤解析要读皮肤目录（#922）：放后台做，结果回到主线程再换。
+        // 期间沿用当前皮肤/图片，不闪空白。
+        val appContext = context.applicationContext
+        // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
+        val token = ++skinToken
+        PetSkins.resolveCooperatively(appContext, profile.avatarSkinId) { next ->
+            // 迟到的旧请求直接丢弃：只有最新一次 load 的皮肤能落到视图上。
+            if (token == skinToken && skin !== next) {
+                skin = next
+                prepareCells(next)
+                invalidate()
+            }
         }
         if (profile.avatarUri.isNotEmpty()) {
             // OCR low #33：直接 setImageURI 会把整张大图解码进控件，相册原图动辄

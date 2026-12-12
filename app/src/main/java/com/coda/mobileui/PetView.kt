@@ -26,7 +26,15 @@ import kotlin.math.min
 class PetView(
     context: Context,
 ) : View(context) {
-    var skin: PetSkin = PetSkins.resolve(context, PetSkins.defaultId)
+    /**
+     * 当前皮肤。
+     *
+     * 初值刻意用 [PetSkins.placeholder] 而不是 PetSkins.resolve()（#922）：
+     * 构造发生在主线程的布局路径上，而 resolve 会读皮肤目录、解析 JSON。
+     * 占位皮肤与内置皮肤同为 18×10 网格，首帧布局不会跳；真实皮肤由
+     * PetBar/PetStageView 通过 [PetSkins.resolveCooperatively] 在后台解析后注入。
+     */
+    var skin: PetSkin = PetSkins.placeholder
         set(value) {
             if (field === value) return
             field = value
@@ -327,6 +335,14 @@ class PetView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        // 兜底自愈（#922）：构造时用的是占位皮肤，正常路径由 PetBar/PetStageView
+        // 在后台解析后注入真实皮肤。万一有调用方忘了注入，这里补一次，
+        // 避免宠物永远停在「什么都不画」的占位状态。
+        if (skin === PetSkins.placeholder) {
+            PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
+                if (skin === PetSkins.placeholder) skin = resolved
+            }
+        }
         scheduleTick()
     }
 
