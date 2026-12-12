@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""ocr_smart_skip.py（OCR 规则 3：纯同步直通）的判定测试。
+
+全部用真实的临时 git 仓库构造历史，不 mock git：判定逻辑依赖 merge-base、
+rev-list、tree 这些真实语义，mock 掉就等于没测。
+"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "ocr_smart_skip.py")
+SPEC = importlib.util.spec_from_file_location("ocr_smart_skip", TOOL)
+MODULE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MODULE)
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+}
+
+
+class Repo:
+    """一个临时 git 仓库，带 dev / main 两个上游分支和一条特性分支。"""
+
+    def __init__(self):
+        self.path = tempfile.mkdtemp(prefix="ocr-skip-test-")
+        self.env = dict(os.environ)
+        self.env.update(GIT_ENV)
+        self.git("init", "-q", "-b", "dev")
+        self.write("README.md", "base\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "chore: init")
+        self.git("checkout", "-q", "-b", "main")
+        self.git("checkout", "-q", "dev")
+        self.base = self.head()
+
+    def git(self, *args):
+        proc = subprocess.run(
+            ["git", "-C", self.path, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError("git %s 失败：%s" % (" ".join(args), proc.stderr))
+        return proc.stdout
+
+    def git_may_fail(self, *args):
+        return subprocess.run(
+            ["git", "-C", self.path, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+            check=False,
+        )
+
+    def head(self, ref="HEAD"):
+        return self.git("rev-parse", ref).strip()
+
+    def write(self, name, content):
+        full = os.path.join(self.path, name)
+        os.makedirs(os.path.dirname(full) or self.path, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+
+    def commit(self, name, content, message):
+        self.write(name, content)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.head()
+
+    def feature(self, branch="agent/x"):
+        """从 dev 切出特性分支并推一个已通过审查的提交。"""
+        self.git("checkout", "-q", "-b", branch, "dev")
+        return self.commit("app/x.kt", "v1\n", "feat: x")
+
+    def advance_dev(self, name, content):
+        """dev 前进：模拟别的 PR 合并进上游。"""
+        self.git("checkout", "-q", "dev")
+        sha = self.commit(name, content, "feat: upstream %s" % name)
+        return sha
+
+    def cleanup(self):
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+class SyncPassthroughTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.cleanup)
+        self.upstreams = ["refs/heads/dev"]
+
+    def decide(self, prev):
+        return MODULE.decide_sync_passthrough(
+            self.repo.path, prev, self.repo.head(), self.upstreams
+        )
+
+    def test_no_previous_success_runs_review(self):
+        decision = self.decide(None)
+        self.assertFalse(decision.skip)
+        self.assertIn("找不到", decision.reason)
+
+    def test_head_is_previous_success_skips(self):
+        sha = self.repo.feature()
+        decision = self.decide(sha)
+        self.assertTrue(decision.skip)
+
+    def test_previous_success_rebased_away_runs_review(self):
+        old = self.repo.feature()
+        self.repo.git("checkout", "-q", "dev")
+        self.repo.git("checkout", "-q", "-B", "agent/x", "dev")
+        self.repo.commit("app/x.kt", "v2\n", "feat: x")
+        decision = self.decide(old)
+        self.assertFalse(decision.skip)
+        self.assertIn("rebase", decision.reason)
+
+    def test_new_own_commit_runs_review(self):
+        sha = self.repo.feature()
+        self.repo.commit("app/x.kt", "v2\n", "feat: more")
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("新增了提交", decision.reason)
+
+    def test_pure_upstream_merge_skips(self):
+        sha = self.repo.feature()
+        self.repo.advance_dev("app/y.kt", "y\n")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
+        decision = self.decide(sha)
+        self.assertTrue(decision.skip, decision.reason)
+        self.assertIn("上游同步合并", decision.reason)
+
+    def test_merge_conflict_resolution_runs_review(self):
+        # 特性分支改了同一行，同步 dev 时手工解冲突：合并结果不等于干净重放。
+        sha = self.repo.feature()
+        self.repo.git("checkout", "-q", "dev")
+        self.repo.commit("app/x.kt", "upstream\n", "feat: upstream x")
+        self.repo.git("checkout", "-q", "agent/x")
+        proc = self.repo.git_may_fail("merge", "--no-ff", "-m", "Merge branch 'dev'", "dev")
+        self.assertNotEqual(proc.returncode, 0, "预期产生冲突")
+        self.repo.commit("app/x.kt", "manual\n", "fix: resolve conflict")
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("按原逻辑审查", decision.reason)
+
+    def test_merge_with_manual_edit_in_merge_commit_runs_review(self):
+        sha = self.repo.feature()
+        self.repo.advance_dev("app/y.kt", "y\n")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "--no-commit", "dev")
+        # 合并时顺手改了自己的文件：结果 tree 与干净重放不同。
+        self.repo.write("app/x.kt", "v1\nhand edited\n")
+        self.repo.git("add", "-A")
+        self.repo.git("commit", "-q", "-m", "Merge branch 'dev'")
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("重放", decision.reason)
+
+    def test_merge_of_feature_branch_runs_review(self):
+        sha = self.repo.feature()
+        self.repo.git("checkout", "-q", "-b", "other", "dev")
+        self.repo.commit("app/z.kt", "z\n", "feat: z")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'other'", "other")
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("按原逻辑审查", decision.reason)
+
+    def test_octopus_merge_runs_review(self):
+        sha = self.repo.feature()
+        self.repo.git("checkout", "-q", "-b", "u1", "dev")
+        self.repo.commit("app/u1.kt", "1\n", "feat: u1")
+        self.repo.git("checkout", "-q", "-b", "u2", "dev")
+        self.repo.commit("app/u2.kt", "2\n", "feat: u2")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "octopus", "u1", "u2")
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("按原逻辑审查", decision.reason)
+
+    def test_head_already_in_upstream_skips(self):
+        sha = self.repo.feature()
+        self.repo.git("checkout", "-q", "dev")
+        self.repo.git("merge", "-q", "--ff-only", "agent/x")
+        decision = self.decide(sha)
+        self.assertTrue(decision.skip)
+
+    def test_sync_branch_that_only_brings_upstream_commits_skips(self):
+        # 分支落后于 dev、且没有自己的改动：直接快进同步。
+        self.repo.git("checkout", "-q", "-b", "agent/x", "dev")
+        sha = self.repo.head()
+        self.repo.advance_dev("app/y.kt", "y\n")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--ff-only", "dev")
+        decision = self.decide(sha)
+        self.assertTrue(decision.skip)
+
+    def test_missing_upstream_runs_review(self):
+        sha = self.repo.feature()
+        decision = MODULE.decide_sync_passthrough(
+            self.repo.path, sha, self.repo.head(), ["refs/heads/nope"]
+        )
+        self.assertFalse(decision.skip)
+
+    def test_missing_upstream_list_runs_review(self):
+        sha = self.repo.feature()
+        decision = MODULE.decide_sync_passthrough(self.repo.path, sha, self.repo.head(), [])
+        self.assertFalse(decision.skip)
+
+    def test_unrelated_upstream_cannot_justify_skip(self):
+        # 传入的上游引用与合并进来的分支无关：合并父提交不是它的祖先，不能算同步。
+        sha = self.repo.feature()
+        self.repo.advance_dev("app/y.kt", "y\n")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
+        self.repo.git("checkout", "-q", "--orphan", "isolated")
+        self.repo.write("other.txt", "x\n")
+        self.repo.git("add", "-A")
+        self.repo.git("commit", "-q", "-m", "chore: isolated")
+        self.repo.git("checkout", "-q", "agent/x")
+        decision = MODULE.decide_sync_passthrough(
+            self.repo.path, sha, self.repo.head(), ["refs/heads/isolated"]
+        )
+        self.assertFalse(decision.skip)
+        # 上游引用指错时，同步带入的提交也认不出来，判定必须退回 OCR。
+        self.assertIn("按原逻辑审查", decision.reason)
+
+    def test_worktree_leftovers_are_cleaned(self):
+        sha = self.repo.feature()
+        self.repo.advance_dev("app/y.kt", "y\n")
+        self.repo.git("checkout", "-q", "agent/x")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
+        self.assertTrue(self.decide(sha).skip)
+        self.assertEqual(self.repo.git("worktree", "list").count("\n"), 1)
+
+
+class DiscoverPrevSuccessTest(unittest.TestCase):
+    """从分支的成功运行里挑出可继承的提交。"""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.cleanup)
+
+    def discover(self, runs, head=None):
+        original = MODULE._successful_runs
+        original_artifact = MODULE._has_result_artifact
+        MODULE._successful_runs = lambda repo, branch: runs
+        MODULE._has_result_artifact = lambda repo, run_id: run_id != 0
+        self.addCleanup(setattr, MODULE, "_successful_runs", original)
+        self.addCleanup(setattr, MODULE, "_has_result_artifact", original_artifact)
+        return MODULE.discover_prev_success(
+            "o/r", self.repo.path, head or self.repo.head(), "agent/x"
+        )
+
+    def test_skips_runs_without_artifact(self):
+        sha = self.repo.feature()
+        # run 0 是「成功了但没留下结果」的那种运行，不能当作审查证据。
+        self.assertIsNone(self.discover([{"id": 0, "sha": sha}]))
+
+    def test_picks_newest_ancestor_with_artifact(self):
+        sha = self.repo.feature()
+        self.repo.commit("app/x.kt", "v2\n", "feat: more")
+        self.assertEqual(self.discover([{"id": 7, "sha": sha}]), sha)
+
+    def test_ignores_runs_not_on_branch_history(self):
+        sha = self.repo.feature()
+        self.repo.git("checkout", "-q", "dev")
+        self.repo.git("checkout", "-q", "-B", "agent/x", "dev")
+        self.repo.commit("app/x.kt", "v2\n", "feat: rebased")
+        self.assertIsNone(self.discover([{"id": 7, "sha": sha}]))
+
+    def test_duplicate_shas_are_collapsed(self):
+        sha = self.repo.feature()
+        runs = [{"id": 0, "sha": sha}, {"id": 7, "sha": sha}]
+        self.assertEqual(self.discover(runs), sha)
+
+    def test_without_branch_returns_none(self):
+        self.repo.feature()
+        self.assertIsNone(
+            MODULE.discover_prev_success("o/r", self.repo.path, self.repo.head(), "")
+        )
+
+
+class PrevSuccessTest(unittest.TestCase):
+    def test_picks_newest_reviewed_commit(self):
+        seen = []
+
+        def evidence(sha):
+            seen.append(sha)
+            return sha == "b"
+
+        self.assertEqual(MODULE.find_prev_success(["a", "b", "c"], evidence), "b")
+
+    def test_returns_none_when_nothing_reviewed(self):
+        self.assertIsNone(MODULE.find_prev_success(["a", "b"], lambda sha: False))
+
+    def test_api_errors_do_not_abort_search(self):
+        def evidence(sha):
+            if sha == "a":
+                raise RuntimeError("boom")
+            return True
+
+        self.assertEqual(MODULE.find_prev_success(["a", "b"], evidence), "b")
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.cleanup)
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, TOOL, "sync-passthrough", "--root", self.repo.path, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, **GIT_ENV},
+            check=False,
+        )
+
+    def test_skip_prints_notice_and_github_output(self):
+        sha = self.repo.feature()
+        out_file = os.path.join(self.repo.path, "github_output")
+        proc = self.run_cli(
+            "--prev-success",
+            sha,
+            "--head",
+            "HEAD",
+            "--upstream",
+            "refs/heads/dev",
+            "--github-output",
+            out_file,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::notice::", proc.stdout)
+        with open(out_file, encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertIn("skip=true", body)
+        self.assertIn("reason=", body)
+
+    def test_run_decision_has_no_notice(self):
+        self.repo.feature()
+        out_file = os.path.join(self.repo.path, "github_output")
+        proc = self.run_cli(
+            "--prev-success",
+            "HEAD",
+            "--head",
+            "HEAD",
+            "--upstream",
+            "refs/heads/dev",
+            "--github-output",
+            out_file,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out_file, encoding="utf-8") as handle:
+            self.assertIn("skip=true", handle.read())
+
+        proc = self.run_cli("--prev-success", "0000000", "--head", "HEAD")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("::notice::", proc.stdout)
+        payload = json.loads(proc.stdout.strip().splitlines()[0])
+        self.assertEqual(payload["decision"], "run")
+
+    def test_gh_failure_is_fail_closed(self):
+        # 没有 --prev-success 也没有 --repo：直接判定为 run，绝不跳过。
+        proc = self.run_cli("--head", "HEAD", "--upstream", "refs/heads/dev")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout.strip().splitlines()[0])
+        self.assertEqual(payload["decision"], "run")
+
+
+if __name__ == "__main__":
+    unittest.main()

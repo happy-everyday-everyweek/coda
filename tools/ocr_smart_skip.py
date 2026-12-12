@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""OCR 门禁的智能跳过判定（工单 #1093）。
+
+当前实现第 3 条规则：**纯同步直通**。
+
+    若该分支此前 `OpenCodeReview` 已经 success，而从那以后新增的内容全部来自
+    上游分支（dev / main）的合并，分支自身没有新增实质改动，则本次跳过扫描，
+    直接按「继承上一次审查结论」通过。
+
+判定算法（只认 git 对象与真实的审查证据，不认提交标题/作者这类可伪造的元数据）：
+
+1. 找上一次「确实审过且通过」的提交 S：从 head 往前回溯，取第一个既有
+   `OpenCodeReview` 成功结论、又留下了 OCR 结果 artifact 的提交。只有成功结论
+   而没有 artifact 的运行（例如未配置 secret 时 guard 的跳过）不算审查证据。
+2. S 必须仍是 head 的祖先（rebase / 强推过就无法继承，交给 OCR 重跑）。
+3. S..head 之间的每个提交：
+   - 是某个上游分支的祖先 → 同步带入的上游内容，允许；
+   - 是双父合并提交，且第二个父提交是某个上游分支的祖先 → 同步合并，逐个验证；
+   - 其它情况（分支自己新写的提交、合并了别的特性分支、八爪鱼合并）→ 无法判定，
+     交给 OCR 重跑。
+4. 每个同步合并都在临时 worktree 里用同样的两个父提交重放一遍：有冲突，或重放
+   出来的 tree 与原始合并提交的 tree 不一致（说明合并时手工改过内容），就交给
+   OCR 重跑。
+
+**fail-closed**：任何无法确定的情况（没有历史成功记录、git 命令失败、合并冲突、
+tree 对不上、API 异常、脚本异常）一律 `skip=false`，即照原逻辑跑完整的 OCR
+审查，绝不「未审放行」。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+
+CHECK_NAME = "OpenCodeReview"
+ARTIFACT_PREFIX = "ocr-review-result-"
+
+# 回溯多少个提交去找上一次 OCR 成功。同步久了会带进大量上游提交，
+# 给一个上限避免无谓的 API 调用；找不到就交给 OCR（fail-closed）。
+MAX_HISTORY = 60
+
+# 临时 worktree 里重放合并用的固定身份：CI runner 上没有配置 git 身份。
+_IDENTITY = [
+    "-c",
+    "user.name=OCR precheck",
+    "-c",
+    "user.email=ocr-precheck@users.noreply.github.com",
+    "-c",
+    "advice.detachedHead=false",
+    "-c",
+    "commit.gpgsign=false",
+]
+
+
+class Decision(NamedTuple):
+    """跳过判定的结果。skip=False 表示按原逻辑执行 OCR。"""
+
+    skip: bool
+    reason: str
+
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def _git(root: str, *args: str) -> subprocess.CompletedProcess:
+    return _run(["git", "-C", root, *_IDENTITY, *args])
+
+
+def _git_ok(root: str, *args: str) -> str:
+    proc = _git(root, *args)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "git %s 失败：%s" % (" ".join(args), proc.stderr.strip() or proc.stdout.strip())
+        )
+    return proc.stdout
+
+
+def _rev(root: str, rev: str) -> str:
+    return _git_ok(root, "rev-parse", "--verify", "%s^{commit}" % rev).strip()
+
+
+def _is_ancestor(root: str, ancestor: str, descendant: str) -> bool:
+    """ancestor 是否为 descendant 的祖先（含相等）。"""
+    proc = _git(root, "merge-base", "--is-ancestor", ancestor, descendant)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise RuntimeError("git merge-base 失败：%s" % (proc.stderr.strip() or proc.returncode))
+
+
+def _parents(root: str, rev: str) -> list[str]:
+    fields = _git_ok(root, "rev-list", "--parents", "-n", "1", rev).split()
+    if not fields or fields[0] != _rev(root, rev):
+        raise RuntimeError("无法解析提交 %s 的父提交" % rev)
+    return fields[1:]
+
+
+def _replay_merge(root: str, commit: str, parents: list[str]) -> bool:
+    """在临时 worktree 里重放合并，判断原始合并是否「没有手工改内容」。"""
+    expected = _git_ok(root, "rev-parse", "%s^{tree}" % commit).strip()
+    tmp = tempfile.mkdtemp(prefix="ocr-merge-")
+    added = False
+    try:
+        if _git(root, "worktree", "add", "--detach", tmp, parents[0]).returncode != 0:
+            return False
+        added = True
+
+        for upstream in parents[1:]:
+            if _git(tmp, "merge", "--no-ff", "--no-commit", upstream).returncode != 0:
+                return False  # 冲突：说明合并时改过内容，交给 OCR
+            if _git(tmp, "add", "-A").returncode != 0:
+                return False
+
+        replayed = _git(tmp, "write-tree")
+        if replayed.returncode != 0:
+            return False
+        return replayed.stdout.strip() == expected
+    finally:
+        if added:
+            _git(root, "worktree", "remove", "--force", tmp)
+        _git(root, "worktree", "prune")
+
+
+def decide_sync_passthrough(
+    root: str, prev_success: str | None, head: str, upstreams: list[str]
+) -> Decision:
+    """规则 3：纯同步直通。
+
+    root: 仓库工作区（需要包含 head 与 upstreams 的历史）；
+    prev_success: 上次「确实审过且通过」的提交，None 表示找不到；
+    head: 本次 PR 的 head；upstreams: 上游分支的本地引用，如 refs/remotes/origin/dev。
+    """
+    if not prev_success:
+        return Decision(False, "找不到此前确实通过 OCR 的提交，按原逻辑审查")
+    if not upstreams:
+        return Decision(False, "没有可用的上游分支引用，按原逻辑审查")
+
+    try:
+        head_sha = _rev(root, head)
+        prev_sha = _rev(root, prev_success)
+        upstream_shas = [_rev(root, ref) for ref in upstreams]
+
+        def in_upstream(sha: str) -> bool:
+            return any(_is_ancestor(root, sha, upstream) for upstream in upstream_shas)
+
+        if prev_sha == head_sha:
+            return Decision(True, "head 就是上次 OCR 通过的提交，没有新增改动")
+
+        if not _is_ancestor(root, prev_sha, head_sha):
+            return Decision(
+                False, "上次审查通过的提交已不在当前分支历史上（rebase/强推），按原逻辑审查"
+            )
+
+        if in_upstream(head_sha):
+            return Decision(True, "分支内容已全部进入上游，没有待审查的改动")
+
+        commits = _git_ok(root, "rev-list", "--reverse", "%s..%s" % (prev_sha, head_sha)).split()
+        sync_merges: list[str] = []
+        for commit in commits:
+            if in_upstream(commit):
+                continue  # 同步带入的上游提交
+            parents = _parents(root, commit)
+            if len(parents) < 2:
+                return Decision(
+                    False, "上次审查通过后分支新增了提交 %s，按原逻辑审查" % commit[:12]
+                )
+            if len(parents) > 2:
+                return Decision(
+                    False, "合并提交 %s 是八爪鱼合并，无法判定，按原逻辑审查" % commit[:12]
+                )
+            if not in_upstream(parents[1]):
+                return Decision(
+                    False, "合并提交 %s 带入了非上游内容，按原逻辑审查" % commit[:12]
+                )
+            sync_merges.append(commit)
+
+        if not sync_merges:
+            return Decision(True, "自上次审查通过后没有新增提交")
+
+        for commit in sync_merges:
+            if not _replay_merge(root, commit, _parents(root, commit)):
+                return Decision(
+                    False,
+                    "同步合并 %s 无法干净重放（冲突或结果被手工改动），按原逻辑审查"
+                    % commit[:12],
+                )
+        return Decision(
+            True,
+            "新增的 %d 个提交全部是上游同步合并，且合并结果与原始提交完全一致"
+            % len(sync_merges),
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed：任何异常都退回原逻辑
+        return Decision(False, "同步直通判定出错（%s），按原逻辑审查" % exc)
+
+
+def find_prev_success(candidates: list[str], evidence_of) -> str | None:
+    """从新到旧找第一个有真实审查证据的提交。evidence_of 返回 bool。"""
+    for sha in candidates:
+        try:
+            if evidence_of(sha):
+                return sha
+        except Exception:  # noqa: BLE001 - 查不到就继续往前找
+            continue
+    return None
+
+
+def _gh(args: list[str]) -> str:
+    proc = _run(["gh", *args])
+    if proc.returncode != 0:
+        raise RuntimeError("gh %s 失败：%s" % (" ".join(args), proc.stderr.strip()))
+    return proc.stdout
+
+
+def _has_result_artifact(repo: str, run_id: int) -> bool:
+    """该次运行是否留下了未过期的 OCR 结果 artifact。"""
+    artifacts = json.loads(
+        _gh(
+            [
+                "api",
+                "repos/%s/actions/runs/%s/artifacts" % (repo, run_id),
+                "--jq",
+                "[.artifacts[] | select(.expired == false) | .name]",
+            ]
+        )
+    )
+    return any(name.startswith(ARTIFACT_PREFIX) for name in artifacts)
+
+
+def _successful_runs(repo: str, branch: str) -> list[dict]:
+    """该分支上所有成功的 OCR 运行，新的在前。
+
+    按分支一次查完，不按提交逐个查：一个同步很久的分支有几十个提交，
+    逐个查 check-runs + artifacts 会把判定拖到几分钟。
+    """
+    return json.loads(
+        _gh(
+            [
+                "api",
+                "repos/%s/actions/runs?branch=%s&per_page=100" % (repo, branch),
+                "--jq",
+                '[.workflow_runs[] | select(.name == "%s" and .conclusion == "success")'
+                " | {id: .id, sha: .head_sha}]" % CHECK_NAME,
+            ]
+        )
+    )
+
+
+def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str | None:
+    """从该分支的成功运行里，找最近的、仍是 head 祖先且留有结果 artifact 的提交。"""
+    if not branch:
+        return None
+    head_sha = _git_ok(root, "rev-parse", "--verify", "%s^{commit}" % head).strip()
+    candidates: list[str] = []
+    run_ids: dict[str, list[int]] = {}
+    for run in _successful_runs(repo, branch):
+        sha = run["sha"]
+        try:
+            if not _is_ancestor(root, sha, head_sha):
+                continue  # rebase / 强推之前的提交，不能继承
+        except Exception:  # noqa: BLE001 - 本地没有这个提交（fork / 已删除），跳过
+            continue
+        if sha not in run_ids:
+            candidates.append(sha)
+            run_ids[sha] = []
+        run_ids[sha].append(run["id"])
+
+    # 同一个提交可能跑过多次：只要其中一次留下了结果 artifact 就算审过。
+    return find_prev_success(
+        candidates,
+        lambda sha: any(_has_result_artifact(repo, run_id) for run_id in run_ids[sha]),
+    )
+
+
+def _write_github_output(path: str, decision: Decision) -> None:
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("skip=%s\n" % ("true" if decision.skip else "false"))
+        handle.write("reason=%s\n" % decision.reason.replace("\n", " "))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OCR 门禁智能跳过判定（规则 3：纯同步直通）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sync = sub.add_parser("sync-passthrough", help="判定本次是否只是同步上游")
+    sync.add_argument("--repo", help="owner/name，用于发现上次通过 OCR 的提交")
+    sync.add_argument("--head", default="HEAD", help="本次 PR 的 head（提交或引用）")
+    sync.add_argument(
+        "--upstream",
+        action="append",
+        default=[],
+        help="上游分支的本地引用（可重复），如 refs/remotes/origin/dev",
+    )
+    sync.add_argument(
+        "--branch", default=None, help="PR 的 head 分支名，用于查询该分支的历史成功运行"
+    )
+    sync.add_argument("--prev-success", default=None, help="直接指定上次通过 OCR 的提交")
+    sync.add_argument("--root", default=".", help="仓库工作区")
+    sync.add_argument("--github-output", default=None, help="写入 GITHUB_OUTPUT 的文件路径")
+    args = parser.parse_args(argv)
+
+    try:
+        prev = args.prev_success
+        if not prev and args.repo and args.branch:
+            prev = discover_prev_success(args.repo, args.root, args.head, args.branch)
+        decision = decide_sync_passthrough(args.root, prev, args.head, args.upstream)
+    except Exception as exc:  # noqa: BLE001 - fail-closed
+        decision = Decision(False, "判定流程异常（%s），按原逻辑审查" % exc)
+
+    print(
+        json.dumps(
+            {"decision": "skip" if decision.skip else "run", "reason": decision.reason},
+            ensure_ascii=False,
+        )
+    )
+    if decision.skip:
+        print("::notice::OCR 跳过扫描：%s" % decision.reason)
+    if args.github_output:
+        _write_github_output(args.github_output, decision)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

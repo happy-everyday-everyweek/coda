@@ -26,8 +26,8 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），
-  # 这个接口要求 actions: read；缺了会 403，门禁变成误判。
+  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），智能跳过要查
+  # 该分支历史上成功的 OCR 运行与 artifact；两处都要求 actions: read，缺了会 403。
   actions: read
 
 # 同一个 PR 的新审查取消旧的，避免并发跑两遍烧额度。
@@ -111,9 +111,93 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # 智能跳过（工单 #1093，规则 3：纯同步直通）。
+      #
+      # 分支此前已通过 OCR，本次只是 merge 了上游 dev/main、自身没有新增实质改动时，
+      # 不再重跑十几分钟的扫描。判定由 tools/ocr_smart_skip.py 完成，算法见该文件
+      # 的模块注释，用例见 tools/test_ocr_smart_skip.py。
+      #
+      # 判定脚本从 **base 分支**取（这一步带着 GITHUB_TOKEN，不能执行 PR head 里的
+      # 代码）；仓库在 $RUNNER_TEMP 里单独拉取，不污染工作区、不影响 OCR 自己的检出。
+      #
+      # fail-closed：默认 skip=false，任何异常（拉不到仓库、base 上还没有这个脚本、
+      # API 失败、合并冲突、重放 tree 不一致）都只打 ::notice:: 并照原逻辑跑完整审查，
+      # 绝不「未审放行」。
+      - name: Smart skip decision
+        id: smart-skip
+        if: steps.guard.outputs.skip != 'true'
+        # 判定失败必须退回原逻辑，而不是让 job 变红或直接放行。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -uo pipefail
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "reason=未执行判定，按原逻辑审查" >> "$GITHUB_OUTPUT"
+
+          PRECHECK="$RUNNER_TEMP/ocr-precheck"
+          SCRIPT="$RUNNER_TEMP/ocr_smart_skip.py"
+          rm -rf "$PRECHECK"
+          git init -q "$PRECHECK"
+          git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、
+          # dev / main 与 base。要判断「上次审查通过的提交」是否仍在 head 历史上、
+          # 各同步合并的父提交是否已在上游，需要完整历史而不是浅克隆；拉全部分支
+          # 会把几十条陈旧的 agent 分支也拖下来，没有必要。
+          FETCH_REFS=(
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
+            "+refs/heads/dev:refs/remotes/origin/dev"
+            "+refs/heads/main:refs/remotes/origin/main"
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          )
+          if ! git -C "$PRECHECK" fetch -q --no-tags origin "${FETCH_REFS[@]}"; then
+            echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
+            exit 0
+          fi
+
+          BASE_REV="refs/remotes/origin/${BASE_REF}"
+          if ! git -C "$PRECHECK" rev-parse --verify --quiet "$BASE_REV" >/dev/null; then
+            echo "::notice::没有 base 分支 ${BASE_REF} 的引用，跳过判定，按原逻辑审查。"
+            exit 0
+          fi
+          # 首次合入本规则时 base 上还没有这个脚本：照原逻辑审查，不误跳过。
+          if ! git -C "$PRECHECK" cat-file -e "${BASE_REV}:tools/ocr_smart_skip.py" 2>/dev/null; then
+            echo "::notice::base 分支上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
+            exit 0
+          fi
+          git -C "$PRECHECK" show "${BASE_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"
+
+          UPSTREAM_ARGS=()
+          for branch in dev main; do
+            if git -C "$PRECHECK" rev-parse --verify --quiet "refs/remotes/origin/${branch}" >/dev/null; then
+              UPSTREAM_ARGS+=(--upstream "refs/remotes/origin/${branch}")
+            fi
+          done
+          if [ "${#UPSTREAM_ARGS[@]}" -eq 0 ]; then
+            echo "::notice::没有可用的上游分支引用，跳过判定，按原逻辑审查。"
+            exit 0
+          fi
+
+          BRANCH_ARGS=()
+          if [ -n "${HEAD_BRANCH:-}" ]; then
+            BRANCH_ARGS=(--branch "$HEAD_BRANCH")
+          fi
+
+          python3 "$SCRIPT" sync-passthrough \
+            --root "$PRECHECK" \
+            --repo "$GITHUB_REPOSITORY" \
+            --head "$HEAD_SHA" \
+            "${BRANCH_ARGS[@]}" \
+            "${UPSTREAM_ARGS[@]}" \
+            --github-output "$GITHUB_OUTPUT" || true
+
       - name: Run OpenCodeReview
         id: ocr
-        if: steps.guard.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true' && steps.smart-skip.outputs.skip != 'true'
         # 钉到完整提交 SHA（v1.14.10），不用可变的 main：本步骤能拿到
         # OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，job 还有 pull-requests: write，上游 main
         # 一旦被强推或劫持，这些密钥与写权限就会在多仓 PR 上被执行。升级时改 SHA 并核对版本。
