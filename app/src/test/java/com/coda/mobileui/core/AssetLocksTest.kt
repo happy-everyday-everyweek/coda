@@ -1,10 +1,12 @@
 package com.coda.mobileui.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,6 +84,23 @@ class AssetLocksTest {
         // 上一次抛异常后仍能拿到锁：否则这个资产永远无法再获取。
         val ok = AssetLocks.withLock(target) { 42 }
         assertEquals(42, ok)
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `进入前已取消的空闲锁不执行 block`() {
+        val dir = Files.createTempDirectory("coda-assetlock6").toFile()
+        val target = File(dir, "cancelled.bin")
+        val cancel = Downloader.Cancel().apply { cancel() }
+        var executed = false
+        val outcome =
+            runCatching {
+                AssetLocks.withLock(target, cancel) { executed = true }
+            }
+        assertTrue("进入 withLock 前已取消，应抛 CancellationException", outcome.exceptionOrNull() is CancellationException)
+        assertFalse("已取消的 worker 仍然执行了 block", executed)
+        // 取消抛错后锁必须仍可被后来者获取。
+        assertEquals(42, AssetLocks.withLock(target) { 42 })
         dir.deleteRecursively()
     }
 
