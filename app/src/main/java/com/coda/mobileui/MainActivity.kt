@@ -812,8 +812,6 @@ class MainActivity : BaseActivity() {
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
-        // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
-        var progressLine: android.widget.TextView? = null
 
         sheet.refreshContent { col ->
             panel = ProgressLogView(activity)
@@ -827,24 +825,12 @@ class MainActivity : BaseActivity() {
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
-                        runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
-                            val line = progressLine
-                            if (line != null && line.parent != null) {
-                                line.text = text
-                            } else {
-                                panel?.append(text)
-                                progressLine = panel?.lastLine()
-                            }
-                        }
+                        // 进度直接交给面板：它自己算百分比、处理乱序与换源，
+                        // 总大小未知时切成不确定态（不再有「0%」这种谎报，#1096）。
+                        runOnUiThread { panel?.setProgress(done, total) }
                     },
                     onLog = { msg ->
-                        runOnUiThread {
-                            progressLine = null
-                            panel?.append(msg)
-                        }
+                        runOnUiThread { panel?.append(msg) }
                     },
                 )
             runOnUiThread {

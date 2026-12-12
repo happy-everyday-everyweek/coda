@@ -9,8 +9,8 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import com.coda.mobileui.ui.DownloadProgress
 import com.google.android.material.progressindicator.LinearProgressIndicator
 
 /**
@@ -74,6 +74,16 @@ private fun themeColor(
  * 用 CONTINUOUS（连续型）：色块在轨道里变长变短、来回游走，就是系统
  * APK 安装界面那种形态。DISJOINT 是两段分离色块循环，观感不同。
  *
+ * 【两种形态（#1096）】
+ * 进度条默认是不确定态（转圈式游走），用于「总量还不知道」的阶段：镜像测速、
+ * 探测、释放安装包内资产。一旦拿到确定的 done/total，[setProgress] 会把它切成
+ * 确定态并走到对应比例——下载进度必须反映聚合后的真实进度，而不是一直空转。
+ * 总大小未知时保持在不确定态，文本里不出现百分比（绝不显示 0%，那是谎报）。
+ *
+ * 进度行（百分比 + 已下载/总量）是面板自己的一块固定区域，不写进日志区：
+ * 之前调用方把进度文本塞进日志最后一行再原地改，日志一多就被挤出可视区，
+ * 而且每来一条新日志还得断开引用。现在它固定贴在进度条下面，永远看得见。
+ *
  * 注意构造参数必须存成属性（private val ctx）：不存的写法下类体内
  * 没有 context 这个成员，TextView(context) 会直接报 Unresolved。
  */
@@ -99,7 +109,7 @@ class ProgressLogView(
         }
 
     /**
-     * MD3 不确定进度条。
+     * MD3 进度条：默认不确定态，拿到确定进度后切成确定态。
      *
      * 轨道厚度自己定：主题默认 4dp 但四周留白偏大，放进日志卡片会显得空。
      * 4dp 厚度配 2dp 圆角，与之前自绘的 3.5dp 视觉密度接近。
@@ -125,9 +135,26 @@ class ProgressLogView(
             setTrackColor(surfaceVariant)
             layoutParams =
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-                    bottomMargin = dp(10f)
+                    bottomMargin = dp(6f)
                 }
         }
+
+    /**
+     * 进度行：百分比 + 已下载/总量，固定贴在进度条下面。
+     *
+     * 独立成一块（而不是写进日志区）是这次的关键：日志一多，写在日志里的进度
+     * 就会被挤出可视区，用户得往上翻才看得到——而进度正是这期间唯一想看的东西。
+     */
+    private val progressLine =
+        TextView(ctx).apply {
+            textSize = 13f
+            setTextColor(onSurfaceVariant)
+            setPadding(0, 0, 0, dp(8f))
+            visibility = View.GONE
+        }
+
+    /** 进度回调的乱序/回退/换源判定，纯逻辑在 DownloadProgress.Tracker。 */
+    private val tracker = DownloadProgress.Tracker()
 
     private val logColumn =
         LinearLayout(ctx).apply {
@@ -135,15 +162,20 @@ class ProgressLogView(
         }
 
     /**
-     * 日志区。不用 ScrollView 限高——
-     * LinearLayout.LayoutParams 上没有 maximumHeight 这个字段（那是
-     * MaxHeightScrollView 才有的东西），直接写会编译不过。
-     * 这里靠 maxLines 限制行数，行数有限自然就不会无限长，
-     * 外层卡片本来也有滚动，不需要再套一层。
+     * 日志区。
+     *
+     * 用 [MaxHeightScrollView] 限高（而不是裸 ScrollView）：整个面板挂在卡片的
+     * 滚动内容里，日志一长，外层滚动就会把顶部的进度条和进度行一起推出可视区——
+     * 而进度正是下载期间用户唯一想看的东西（#1096「进度条要一直看得见」）。
+     * 限高之后日志在自己内部滚，进度条与进度行留在原位不动。
+     *
+     * 上限取屏高的三分之一：卡片态高度约 0.61 屏，标题/进度条/进度行占掉一部分，
+     * 剩下的给日志，正好一屏之内不用外层再滚。
      */
     private val scroll =
-        ScrollView(ctx).apply {
+        MaxHeightScrollView(ctx).apply {
             isFillViewport = false
+            maxHeightPx = (ctx.resources.displayMetrics.heightPixels / 3).coerceAtLeast(dp(120f))
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
             addView(logColumn)
         }
@@ -156,7 +188,42 @@ class ProgressLogView(
 
     init {
         view.addView(bar)
+        view.addView(progressLine)
         view.addView(scroll)
+    }
+
+    /**
+     * 更新下载进度（#1096）。
+     *
+     * [done]/[total] 是聚合后的字节数，直接来自下载引擎的回调（分块并发时由
+     * ChunkedFetch 把各块合成一个总数）。三种情况：
+     *
+     *  - [total] <= 0：总量未知，进度条保持不确定态，文本只写已下载字节数；
+     *  - 正常推进：进度条切成确定态并走到对应比例；
+     *  - 乱序旧快照（并发上报导致 done 回落一点点）：整帧丢弃，界面不回退。
+     *
+     * 换源/重试时 done 会掉回 0 附近，Tracker 会把它当成新的一轮重新计百分比，
+     * 否则进度会一直停在上一轮的高位。
+     *
+     * 必须在 UI 线程调用。
+     */
+    fun setProgress(
+        done: Long,
+        total: Long,
+    ) {
+        val snap = tracker.update(done, total) ?: return
+        progressLine.text = snap.label
+        progressLine.visibility = View.VISIBLE
+        val pct = snap.percent
+        if (pct == null) {
+            // 总量未知：不确定态。绝不能把 progress 置 0 再当确定态显示——
+            // 那就是用户报的「一直显示 0%」。
+            if (!bar.isIndeterminate) bar.isIndeterminate = true
+        } else {
+            if (bar.isIndeterminate) bar.isIndeterminate = false
+            // 走 compat 版：MD3 会把它动画过渡到目标值，分块跳变不会一格一格地硬切。
+            bar.setProgressCompat(pct, true)
+        }
     }
 
     /**
@@ -196,20 +263,17 @@ class ProgressLogView(
         }
     }
 
-    /** 过程结束：停掉进度条并移除它，只留日志。 */
+    /**
+     * 过程结束：停掉进度条、收起进度行，只留日志。
+     *
+     * 进度行也要一起收：留着最后一帧「下载中 87%」和下面的「已交给系统安装器」
+     * 并排，等于告诉用户下载还没完。
+     */
     fun finish() {
         // 只置 GONE 的话位移动画还在跑、视图也一直挂在树上；
         // 按注释的语义真正停掉并移除（OCR medium）。
         bar.isIndeterminate = false
         (bar.parent as? ViewGroup)?.removeView(bar)
+        progressLine.visibility = View.GONE
     }
-
-    /**
-     * 最后一行。
-     *
-     * 给「需要原地更新的那类行」用：调用方 append 一行拿到它的引用，
-     * 之后直接改 text，不再追加。下载进度是典型场景——它一秒回调十几次，
-     * 每次都追加会把前面所有步骤挤出可视区。
-     */
-    fun lastLine(): TextView? = logColumn.getChildAt(logColumn.childCount - 1) as? TextView
 }

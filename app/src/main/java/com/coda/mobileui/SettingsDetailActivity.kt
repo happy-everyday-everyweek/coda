@@ -2955,9 +2955,6 @@ class SettingsDetailActivity :
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
-        // 进度那一行要原地更新，不能每次追加——下载回调几百次，
-        // 每来一次加一行会把前面所有步骤全挤出可视区。
-        var progressLine: android.widget.TextView? = null
 
         sheet.refreshContent { col ->
             panel = ProgressLogView(activity)
@@ -2971,26 +2968,12 @@ class SettingsDetailActivity :
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
-                        runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
-                            val line = progressLine
-                            if (line != null && line.parent != null) {
-                                line.text = text
-                            } else {
-                                // 第一次进度回调时插入，并且只插一次。
-                                panel?.append(text)
-                                progressLine = panel?.lastLine()
-                            }
-                        }
+                        // 与主界面同一套口径（#1096）：百分比、乱序丢弃、换源重置、
+                        // 总量未知走不确定态，全部由面板负责。
+                        runOnUiThread { panel?.setProgress(done, total) }
                     },
                     onLog = { msg ->
-                        runOnUiThread {
-                            // 下载进度行之后的新步骤，说明进度阶段已过去，断开引用。
-                            progressLine = null
-                            panel?.append(msg)
-                        }
+                        runOnUiThread { panel?.append(msg) }
                     },
                 )
             runOnUiThread {
