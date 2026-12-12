@@ -104,7 +104,14 @@ object PetSkins {
     /**
      * 真正的加载路径：只允许在后台线程执行（调用方保证，[all] 已做主线程拦截）。
      */
-    private fun load(ctx: Context): List<PetSkin> {
+    private fun load(ctx: Context): List<PetSkin> =
+        // 缓存检查 + 内置加载 + published 发布必须在同一把锁下（OCR #922 high）：
+        // load 的入口可以并发到达——allAsync 在 Dispatchers.IO、prime 与
+        // resolveCooperatively 在 Bg 工作线程、all() 在任意后台线程。没有锁时
+        // 两个线程会同时通过 cache 检查、重复加载资产，并把 cache/builtinLoaded/
+        // published 三个写交错发布，读者可能看到 builtinLoaded=true 配半成品 cache。
+        // 只在后台线程执行，锁实际上无竞争。
+        synchronized(this) {
         // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
         // 别在每次 UI 调用里重复重开资产重打告警。
         val builtin =
@@ -128,8 +135,8 @@ object PetSkins {
             }
         // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
         // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
-        return mergeCustom(ctx, builtin).also { published = it }
-    }
+        mergeCustom(ctx, builtin).also { published = it }
+        }
 
     private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
 
