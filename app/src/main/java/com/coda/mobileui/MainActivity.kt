@@ -1998,8 +1998,9 @@ class MainActivity : BaseActivity() {
     /**
      * 把宠物相关设置应用到已经建好的控件上。
      *
-     * 从设置页返回时会被调用一次，所以改完不用重进主界面。两项设置的含义：
-     * 关掉总开关就整条不工作；减少动态效果时禁用逐格动画，只保留表情切换。
+     * 从设置页返回时会被调用一次，所以改完不用重进主界面。三项设置的含义：
+     * 关掉总开关就整条不工作；只显示气泡时把宠物本体藏起来；
+     * 减少动态效果时禁用逐格动画，只保留表情切换。
      */
     private fun applyPetSettings() {
         val bar = petBar ?: return
@@ -2017,6 +2018,7 @@ class MainActivity : BaseActivity() {
         // 外层容器仍是 gone，整条永远看不见。
         host?.visibility = android.view.View.VISIBLE
         bar.visibility = android.view.View.VISIBLE
+        bar.petView().visibility = if (store.petBubbleOnly) android.view.View.GONE else android.view.View.VISIBLE
         bar.petView().reduceMotion = store.petReduceMotionEffective(this)
         bar.applySkin(this, store.petSkinId)
     }
@@ -2234,11 +2236,7 @@ class MainActivity : BaseActivity() {
         val cur = zc.currentSessionId
         if (cur != null && cur != seenMarkedSession) {
             seenMarkedSession = cur
-            SettingsStore.get(this).markSessionSeen(
-                cur,
-                liveSessionIds = zc.sessions.map { it.id },
-                liveSessionIdsFresh = zc.sessionsFresh,
-            )
+            SettingsStore.get(this).markSessionSeen(cur, liveSessionIds = zc.sessions.map { it.id })
         }
         if (zc.running) {
             if (runningSince == null) runningSince = System.currentTimeMillis()
@@ -3920,11 +3918,7 @@ class MainActivity : BaseActivity() {
             }
         }
         row.setOnClickListener {
-            SettingsStore.get(this).markSessionSeen(
-                session.id,
-                liveSessionIds = zc.sessions.map { it.id },
-                liveSessionIdsFresh = zc.sessionsFresh,
-            )
+            SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
             pendingNewSession = false
             runSessionOpen {
                 liveText.clear()
@@ -5656,11 +5650,7 @@ class MainActivity : BaseActivity() {
 
     /** 搜索结果点选：收起搜索页并切到那条会话。 */
     private fun openSessionFromSearch(session: com.coda.mobileui.core.ZSessionInfo) {
-        SettingsStore.get(this).markSessionSeen(
-            session.id,
-            liveSessionIds = zc.sessions.map { it.id },
-            liveSessionIdsFresh = zc.sessionsFresh,
-        )
+        SettingsStore.get(this).markSessionSeen(session.id, liveSessionIds = zc.sessions.map { it.id })
         pendingNewSession = false
         hideSearchPage()
         liveText.clear()
@@ -6328,12 +6318,12 @@ class MainActivity : BaseActivity() {
                 .animate()
                 .translationY(-dp(8).toFloat())
                 .alpha(0.6f)
-                .setDuration(140)
+                .setDuration(Motion.QUICK)
                 .start()
             scrim
                 .animate()
                 .alpha(0f)
-                .setDuration(140)
+                .setDuration(Motion.QUICK)
                 .withEndAction {
                     scrim.visibility = View.GONE
                     scrim.alpha = 1f
@@ -6349,12 +6339,12 @@ class MainActivity : BaseActivity() {
             scrim
                 .animate()
                 .alpha(1f)
-                .setDuration(180)
+                .setDuration(Motion.STANDARD)
                 .start()
             card
                 .animate()
                 .translationY(0f)
-                .setDuration(240)
+                .setDuration(Motion.STANDARD)
                 .setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
                 .start()
         }
@@ -6363,26 +6353,62 @@ class MainActivity : BaseActivity() {
     private fun buildRunTargetPanel() {
         val container = findViewById<LinearLayout>(R.id.model_panel_content)
         container.removeAllViews()
+        // 与模型面板同构：标题用同一 textAppearance、同一内边距，
+        // 列表放进同样的限高滚动容器（#1100：一个能滚一个不能最刺眼）。
         container.addView(
             TextView(this).apply {
                 text = getString(R.string.run_target_title)
-                textSize = 14f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
                 setTextColor(
                     com.google.android.material.color.MaterialColors.getColor(
                         this@MainActivity,
-                        com.google.android.material.R.attr.colorOnSurface,
-                        0xFF000000.toInt(),
+                        com.google.android.material.R.attr.colorOnSurfaceVariant,
+                        Color.GRAY,
                     ),
                 )
-                setPadding(dp(20), dp(12), dp(20), dp(6))
+                setPadding(dp(20), dp(14), dp(20), 0)
+            },
+        )
+        val items =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        container.addView(
+            MaxHeightScrollView(this).apply {
+                layoutParams =
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = dp(6) }
+                isFillViewport = false
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                isVerticalScrollBarEnabled = true
+                maxHeightPx = dp(320)
+                addView(items)
             },
         )
         val devices =
             com.coda.mobileui.core.DeviceStore
                 .all(this)
+        if (devices.isEmpty()) {
+            // 空态与模型面板同一套写法：13sp、弱化色、同一内边距，不做另一套排版。
+            items.addView(
+                TextView(this).apply {
+                    text = getString(R.string.run_target_empty)
+                    textSize = 13f
+                    setPadding(dp(20), dp(10), dp(20), dp(10))
+                    setTextColor(
+                        com.google.android.material.color.MaterialColors.getColor(
+                            this@MainActivity,
+                            com.google.android.material.R.attr.colorOnSurfaceVariant,
+                            Color.GRAY,
+                        ),
+                    )
+                },
+            )
+        }
         for (device in devices) {
-            container.addView(
+            items.addView(
                 deviceOptionRow(device, device.id == composerDeviceId) {
                     if (device.id == com.coda.mobileui.core.DeviceStore.LOCAL_ID) {
                         composerDeviceId = device.id
@@ -6394,7 +6420,7 @@ class MainActivity : BaseActivity() {
                 },
             )
         }
-        container.addView(
+        items.addView(
             deviceOptionRow(
                 com.coda.mobileui.core.DeviceStore.Device(
                     id = "add",
@@ -6442,7 +6468,9 @@ class MainActivity : BaseActivity() {
                 }
             detail.text = text
             detail.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
-            detail.alpha = 0.72f
+            // 颜色与字重已由布局的 colorOnSurfaceVariant 表达，这里不再叠加 alpha，
+            // 否则和模型行的供应商标签比会明显更淡（#1100）。
+            detail.alpha = 1f
             findViewById<ImageView>(R.id.device_check).visibility = if (selected) View.VISIBLE else View.GONE
             setOnClickListener { onClick() }
         }
