@@ -1,0 +1,11 @@
+page: pet
+title: 宠物
+view: PetStageView h=0
+hdr: 总开关
+row: 启用宠物 ▸ 关掉后任何页面都不再出现 [switch=false]
+hdr: 设置
+cat: 形象 ▸ 当前：Clawd
+view: View h=8
+cat: 出现位置 ▸ 会话页、设置页分别是否显示
+view: View h=8
+cat: 行为 ▸ 动态效果与提示方式
