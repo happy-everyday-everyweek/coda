@@ -486,11 +486,11 @@ class SettingsDetailActivity :
             }
 
             PAGE_SYSTEM_PROMPT -> {
-                SettingsData.systemPrompt(this)
+                SettingsData.systemPrompt()
             }
 
             PAGE_BACKUP -> {
-                SettingsData.backup(this)
+                SettingsData.backup()
             }
 
             PAGE_PET -> {
@@ -501,12 +501,10 @@ class SettingsDetailActivity :
                 SettingsData.codaBotAppearance(this)
             }
 
-            PAGE_CODA_BOT_PERSONA -> {
+            // 人设与系统提示词已并成一页（#1106）：旧 key 仍落到同一页，
+            // 老的快捷入口/恢复的页面栈不会因为合并变成空白页。
+            PAGE_CODA_BOT_PERSONA, PAGE_CODA_BOT_PROMPT -> {
                 SettingsData.codaBotPersona(this)
-            }
-
-            PAGE_CODA_BOT_PROMPT -> {
-                SettingsData.codaBotPrompt(this)
             }
 
             PAGE_CODA_BOT_MEMORY -> {
@@ -662,19 +660,13 @@ class SettingsDetailActivity :
     ) {
         // 实验性 Web UI 总开关：开启时若资产已就位则顺手拉起服务，关闭时停掉。
         if (key == "webui_enabled") {
-            store.webUiEnabled = checked
-            if (checked) {
-                if (WebUiHost.isDownloaded(this)) {
-                    val err = WebUiHost.start(this)
-                    snack(err ?: "Web UI 已启动")
-                } else {
-                    snack("已启用：请先下载前端资产")
-                }
-            } else {
-                WebUiHost.stop()
-                snack("Web UI 已关闭")
+            if (checked && !store.webUiNoticeDismissed) {
+                // 第一次开启：数据来源与安全边界改成在这里讲一次（#1106），
+                // 不再常驻设置页占掉大半屏。取消时开关要回到真实状态。
+                showWebUiNotice()
+                return
             }
-            renderPage()
+            if (checked) enableWebUi() else disableWebUi()
             return
         }
         if (key == "coda_bot_pet_animation") {
@@ -963,7 +955,9 @@ class SettingsDetailActivity :
                 copyLogsPath()
             }
 
-            key == "system_license" -> {
+            // 关于页把许可拆成「Coda 许可 / 内置内核许可」两条可点的行（#1106），
+            // 两行打开的是同一张卡片：正文本来就同时讲 AGPL 与 Apache。
+            key == "system_license" || key == "system_license_kernel" -> {
                 showLicense()
             }
 
@@ -1958,9 +1952,13 @@ class SettingsDetailActivity :
                 CodaSheet(this)
                     .title("选择要备份的内容")
                     .content { col ->
+                        // 「不包含」原来常驻备份页一行，改成导出前在这里讲一次（#1106）。
+                        val intro =
+                            "本备份不含 Coda 会话记录、日志与应用本身。" +
+                                "取消勾选可减小包体积；分享给别人前建议剔除含凭据的分类。"
                         col.addView(
                             TextView(this).apply {
-                                text = "取消勾选可减小包体积；分享给别人前建议剔除含凭据的分类。"
+                                text = intro
                                 setTextColor(neutral)
                                 textSize = 13f
                                 setPadding(0, 0, 0, dp(8))
@@ -3013,6 +3011,63 @@ class SettingsDetailActivity :
                 }
             }
         }
+    }
+
+    /** 真正打开 Web UI：开关落库、资产已就位就顺手拉起服务。 */
+    private fun enableWebUi() {
+        store.webUiEnabled = true
+        if (WebUiHost.isDownloaded(this)) {
+            val err = WebUiHost.start(this)
+            snack(err ?: "Web UI 已启动")
+        } else {
+            snack("已启用：请先下载前端资产")
+        }
+        renderPage()
+    }
+
+    private fun disableWebUi() {
+        store.webUiEnabled = false
+        WebUiHost.stop()
+        snack("Web UI 已关闭")
+        renderPage()
+    }
+
+    /**
+     * Web UI 首次开启前的一次性说明（#1106）。
+     *
+     * 原来这两段话是设置页里两行常驻的纯文字（「数据来源」「安全边界」），
+     * 删掉之后真正需要用户知道的只剩两件事：数据留在本机、访问链接等同凭证。
+     * 勾「不再提示」后不再出现；取消则保持关闭，不静默改状态。
+     */
+    private fun showWebUiNotice() {
+        var dontAskAgain = false
+        CodaSheet(this)
+            .compact()
+            .title("启用 Web UI 之前")
+            .content { col ->
+                col.addView(sheetBodyText("会话与消息来自本机 App，仅限局域网内访问。"))
+                col.addView(
+                    sheetBodyText(
+                        "访问需携带本次运行的令牌；停止服务后令牌失效。" +
+                            "链接等同于访问凭证，请勿公开分享。",
+                    ),
+                )
+                col.addView(
+                    CheckBox(this).apply {
+                        text = "不再提示"
+                        minHeight = dp(48)
+                        setOnCheckedChangeListener { _, on -> dontAskAgain = on }
+                    },
+                )
+            }.secondaryAction("取消") { sheet ->
+                sheet.dismiss()
+                // 开关已经被点开，取消要把它拉回真实状态（仍是关闭）。
+                renderPage()
+            }.primaryAction("启用") { sheet ->
+                if (dontAskAgain) store.webUiNoticeDismissed = true
+                sheet.dismiss()
+                enableWebUi()
+            }.show()
     }
 
     /** 启动 Web UI 服务（资产需已下载）。 */

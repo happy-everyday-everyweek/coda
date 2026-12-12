@@ -1,13 +1,11 @@
 package com.coda.mobileui
 
 import android.content.Context
-import android.os.Build
 import com.coda.mobileui.core.AgentAssets
 import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
 import com.coda.mobileui.core.CodaExtras
-import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PhoneAccessibilityService
@@ -119,17 +117,13 @@ object SettingsData {
                 "${profile.name} · ${codaBotSkinTitle(ctx, profile.avatarSkinId)}",
                 R.drawable.ic_person,
             ),
+            // 人设与系统提示词并成一页（#1106「顺手检查」）：删掉说明行之后，
+            // 系统提示词页只剩一行可点的内容，单独成页没有意义。
             SettingRow.Category(
                 "coda_bot_persona",
-                "人设",
+                "人设与提示词",
                 codaBotBrief(profile.persona, "描述它是谁、如何说话"),
                 R.drawable.ic_chat,
-            ),
-            SettingRow.Category(
-                "coda_bot_prompt",
-                "系统提示词",
-                codaBotBrief(profile.systemPrompt, "未设置"),
-                R.drawable.ic_edit,
             ),
             SettingRow.Category(
                 "coda_bot_memory",
@@ -598,8 +592,8 @@ object SettingsData {
             }
         }
         rows += SettingRow.Value("新建$title", "创建一个新的${title}定义文件", "assets_new:${kind.name}")
-        rows += SettingRow.Header("存储位置")
-        rows += SettingRow.Value("目录", "~/${kind.relDir}")
+        // 「存储位置 → 目录」删掉（#1106）：三页各一行的 ~/<relDir> 是给维护者看的，
+        // 用户在这里唯一要做的事是新建与编辑。
         return SettingsPage(title, rows)
     }
 
@@ -1038,10 +1032,13 @@ object SettingsData {
         val accEnabled =
             PhoneAccessibilityService.isEnabledInSystem(ctx) || PhoneAccessibilityService.isEnabled()
         rows += SettingRow.Header("手机控制")
+        // 「服务状态」并进开关副标题（#1106）：它是只读状态，与开关表达同一件事，
+        // 但「已停止」是用户唯一的故障线索，所以并进去而不是删掉。
         rows +=
             SettingRow.Toggle(
                 "启用手机控制",
-                "让 Agent 通过无障碍服务操作本机屏幕：读取界面、点击、输入、滑动、截图",
+                "让 Agent 通过无障碍服务操作本机屏幕：读取界面、点击、输入、滑动、截图 · " +
+                    PhoneControl.statusText(ctx),
                 enabled,
                 "phone_control_enable",
             )
@@ -1051,7 +1048,6 @@ object SettingsData {
                 if (accEnabled) "已授权" else "未授权 · 点击前往系统设置开启「Coda 手机控制」",
                 "phone_control_accessibility",
             )
-        rows += SettingRow.Value("服务状态", PhoneControl.statusText(ctx))
         rows += SettingRow.Header("可用工具")
         rows +=
             SettingRow.Value(
@@ -1085,10 +1081,10 @@ object SettingsData {
                 ctrl.runtime.isStarting -> "启动中…"
                 else -> "已停止"
             }
-        rows += SettingRow.Value("核心状态", coreState)
-        rows += SettingRow.Value("重启核心", "重新启动运行时；供应商等配置变更后生效", "system_restart")
+        // 核心状态不再单占一行：它是只读状态，与下面这条唯一的动作行说的是同一件事。
+        // 合并后「已停止 / 启动中…」仍然可见（故障时不会静默），但正常运行时不再多占一屏。
+        rows += SettingRow.Value("重启核心", "$coreState · 重新启动运行时，供应商等配置变更后生效", "system_restart")
         rows += SettingRow.Header("存储与日志")
-        rows += SettingRow.Value("数据存储路径", "应用私有目录 files/zcode-data")
         rows += SettingRow.Value("清理临时文件", "删除运行时临时目录中的缓存文件", "system_clear_tmp")
         rows += SettingRow.Value("日志位置", "复制日志目录路径到剪贴板", "system_copy_logs")
         return SettingsPage("系统", rows)
@@ -1106,14 +1102,13 @@ object SettingsData {
                     "${appVersion(ctx)}（${UpdateChecker.channelLabel}）",
                     "check_update",
                 ),
-                SettingRow.Value("构建号", appBuild(ctx)),
-                SettingRow.Value("包名", "com.coda.mobileui"),
                 SettingRow.Header("开源许可"),
-                SettingRow.Value("Coda 许可", "AGPL-3.0"),
-                SettingRow.Value("内置内核", "来自 zCode 开源项目，Apache-2.0 许可", "system_license"),
+                // 两条许可都点开同一张许可卡片（正文本来就同时讲 AGPL 与 Apache）：
+                // 纯展示的「AGPL-3.0」文字行删掉，但用户仍要能点开看到完整许可。
+                SettingRow.Value("Coda 许可", "AGPL-3.0", "system_license"),
+                SettingRow.Value("内置内核许可", "来自 zCode 开源项目，Apache-2.0", "system_license_kernel"),
                 SettingRow.Header("项目"),
                 SettingRow.Value("项目主页", "github.com/happy-everyday-everyweek/coda", "system_github"),
-                SettingRow.Value("分支说明", "开发在 dev 分支，main 分支只保留说明", ""),
             ),
         )
 
@@ -1124,32 +1119,14 @@ object SettingsData {
             "—"
         }
 
-    private fun appBuild(ctx: Context): String =
-        try {
-            val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-            // longVersionCode 是 API 28 才有的，minSdk 是 26。
-            // 直接调会在 Android 8.0/8.1 上抛 NoSuchMethodError；
-            // 这里退回旧字段，两条路都不会崩。
-            val code =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    info.longVersionCode
-                } else {
-                    @Suppress("DEPRECATION")
-                    info.versionCode.toLong()
-                }
-            code.toString()
-        } catch (_: Throwable) {
-            "—"
-        }
-
     /** 浏览器控制页：开关、引擎状态与数据清理，均由 BrowserControl 提供真实状态。 */
     fun browser(ctx: Context): SettingsPage {
         val enabled = BrowserControl.isEnabled(ctx)
         val rows = ArrayList<SettingRow>()
+        // 「当前状态」与「引擎标识」删掉（#1106）：状态由上面的开关本身表达，
+        // coda-webview 是纯实现细节。开关开启但引擎起不来时，BrowserControl
+        // 没有独立的故障态可展示，失败路径仍由开关回调里的 snackbar 报出。
         rows.add(SettingRow.Toggle("开启浏览器控制", "允许 Agent 驱动内置浏览器访问网页", enabled, "browser_enabled"))
-        rows.add(SettingRow.Header("状态"))
-        rows.add(SettingRow.Value("当前状态", BrowserControl.statusText(ctx)))
-        rows.add(SettingRow.Value("引擎标识", "coda-webview"))
         rows.add(SettingRow.Header("数据"))
         rows.add(SettingRow.Value("清除浏览器数据", "清除", "browser_clear_data"))
         return SettingsPage("浏览器控制", rows)
@@ -1178,18 +1155,26 @@ object SettingsData {
             ),
         )
         rows.add(SettingRow.Header("总开关"))
+        // 运行状态不再单占一行（#1106）：它和开关说的是同一件事。但「启动失败」是故障态，
+        // 删掉就没有出路了，所以状态并进开关副标题——正常与故障都还看得见。
         rows.add(
             SettingRow.Toggle(
                 "启用 Web UI",
-                "在局域网内通过浏览器访问本机会话",
+                "在局域网内通过浏览器访问本机会话 · ${WebUiHost.status()}",
                 store.webUiEnabled,
                 "webui_enabled",
             ),
         )
         rows.add(SettingRow.Header("前端资产"))
         if (downloaded) {
-            rows.add(SettingRow.Value("已下载版本", version ?: "（未知版本）"))
-            rows.add(SettingRow.Value("重新下载", "从 GitHub Release 拉取最新版", "webui_download"))
+            // 「已下载版本」并进可点的「重新下载」副标题（#1106）：版本信息不丢，但不再单独占一行。
+            rows.add(
+                SettingRow.Value(
+                    "重新下载",
+                    "${version ?: "未知版本"} · 从 GitHub Release 拉取最新版",
+                    "webui_download",
+                ),
+            )
         } else {
             rows.add(
                 SettingRow.Value(
@@ -1202,21 +1187,14 @@ object SettingsData {
         rows.add(SettingRow.Header("服务"))
         if (running) {
             val addr = WebUiHost.localAddresses().firstOrNull()
-            rows.add(SettingRow.Value("状态", WebUiHost.status()))
             // 地址必须带本次运行的凭据：服务对全部局域网设备开放，裸地址会被 401 拒绝。
             rows.add(SettingRow.Value("访问地址", WebUiHost.accessUrl(addr ?: "本机IP")))
             rows.add(SettingRow.Value("停止服务", "断开局域网访问", "webui_stop"))
-        } else {
-            rows.add(SettingRow.Value("状态", WebUiHost.status()))
-            if (downloaded) {
-                rows.add(SettingRow.Value("启动服务", "开始局域网访问", "webui_start"))
-            }
+        } else if (downloaded) {
+            rows.add(SettingRow.Value("启动服务", "开始局域网访问", "webui_start"))
         }
-        rows.add(SettingRow.Header("说明"))
-        rows.add(SettingRow.Value("数据来源", "会话与消息来自本机 App，仅限局域网内访问"))
-        // WebUI 现在每次运行生成访问令牌并拒未鉴权请求（OCR low #829）：
-        // 原来写「无鉴权」与实现相反，用户没法判断链接能不能转发。
-        rows.add(SettingRow.Value("安全边界", "访问需携带本次运行的令牌；停止服务后令牌失效。链接等同于访问凭证，请勿公开分享"))
+        // 「数据来源」与「安全边界」两行长文改成首次开启时的一次性提示（#1106）：
+        // 由 SettingsDetailActivity.showWebUiNotice() 在第一次打开总开关时用卡片讲一次。
         return SettingsPage("Web UI", rows)
     }
 
@@ -1263,11 +1241,7 @@ object SettingsData {
         rows.add(SettingRow.Category("pet_appearance", "形象", "当前：${current.title}", R.drawable.ic_logo_spark))
         rows.add(SettingRow.Category("pet_places", "出现位置", "会话页、设置页分别是否显示", R.drawable.ic_layers))
         rows.add(SettingRow.Category("pet_behavior", "行为", "动态效果与提示方式", R.drawable.ic_zap))
-        rows.add(SettingRow.Header("它现在会做什么"))
-        rows.add(SettingRow.Value("运行中", "在输入框上方显示正在做什么"))
-        rows.add(SettingRow.Value("等你确认", "需要你点一下时提醒"))
-        rows.add(SettingRow.Value("做完了", "显示最后一句回复的首句"))
-        rows.add(SettingRow.Value("出错", "显示失败的工具名"))
+        // 「它现在会做什么」四行删掉（#1106）：开了就知道，不需要预先读四条说明。
         return SettingsPage("宠物", rows)
     }
 
@@ -1337,7 +1311,7 @@ object SettingsData {
      * 内核把系统提示词拆成若干段落文件，启动时读取；这里直接编辑那些文件。
      * 修改后需要重启内核生效。AGENTS.md 不在这里维护——用工作区的文件功能即可编辑。
      */
-    fun systemPrompt(ctx: Context): SettingsPage {
+    fun systemPrompt(): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         SnapshotFallback.reasonFor(SnapshotKeys.SYSPROMPTS)?.let {
             rows += SettingRow.Header("读取失败")
@@ -1353,9 +1327,8 @@ object SettingsData {
             val state = status?.get(item.file) ?: "读取中…"
             rows += SettingRow.Value(item.title, "${item.summary} · $state", "sysprompt_edit:${item.file}")
         }
-        rows += SettingRow.Header("说明")
-        rows += SettingRow.Value("目录", SystemPrompts.dir(ctx).absolutePath)
-        rows += SettingRow.Value("生效方式", "重启内核")
+        // 「目录」绝对路径与「生效方式 · 重启内核」删掉（#1106）：前者对用户无意义，
+        // 后者已由保存后的自动重启承载（openSystemPromptEditor → restartCoreForPrompts）。
         return SettingsPage("系统提示词", rows)
     }
 
@@ -1415,29 +1388,22 @@ object SettingsData {
         return SettingsPage("形象与名称", rows)
     }
 
-    /** Coda Bot → 人设。 */
+    /**
+     * Coda Bot → 人设与提示词。
+     *
+     * 两段文字本来是两个页面，删掉各自的说明行之后「系统提示词」只剩一行可点内容，
+     * 单独成页要多点一次才看到同样的一个编辑入口（#1106「顺手检查」）。
+     */
     fun codaBotPersona(ctx: Context): SettingsPage {
         val profile = codaBotProfile(ctx)
         return SettingsPage(
-            "人设",
+            "人设与提示词",
             listOf(
                 SettingRow.Header("Bot 人设"),
                 SettingRow.Value("人设内容", codaBotBrief(profile.persona, "未设置"), "coda_bot_persona_edit"),
                 SettingRow.Value("恢复默认", "回到内置的温和、真诚描述", "coda_bot_persona_reset"),
-            ),
-        )
-    }
-
-    /** Coda Bot → 系统提示词。 */
-    fun codaBotPrompt(ctx: Context): SettingsPage {
-        val profile = codaBotProfile(ctx)
-        return SettingsPage(
-            "系统提示词",
-            listOf(
                 SettingRow.Header("系统提示词"),
                 SettingRow.Value("提示词内容", codaBotBrief(profile.systemPrompt, "未设置"), "coda_bot_prompt_edit"),
-                SettingRow.Header("说明"),
-                SettingRow.Value("生效范围", "与人设一起注入规划与回复模型"),
             ),
         )
     }
@@ -1456,7 +1422,7 @@ object SettingsData {
                 SettingRow.Value("你的称呼", profile.userName, "coda_bot_user_name"),
                 SettingRow.Value("关于你", codaBotBrief(profile.userAbout, "补充偏好与背景"), "coda_bot_user_about"),
                 SettingRow.Header("本地记忆"),
-                SettingRow.Value("聊天记录", "$count 条，保存在本机"),
+                SettingRow.Value("聊天记录", "$count 条"),
                 SettingRow.Value("导出聊天记录", "分享为文本", "coda_bot_export"),
                 SettingRow.Value("清除聊天记录", "只清除 Coda Bot 的本地会话", "coda_bot_clear"),
             ),
@@ -1517,7 +1483,7 @@ object SettingsData {
      *
      * 覆盖设置、模型供应商、两份提示词文件的整体导出与导入；会话记录与日志不在范围内。
      */
-    fun backup(ctx: Context): SettingsPage {
+    fun backup(): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("备份")
         rows += SettingRow.Value("导出数据", "按分类勾选，默认全选", "backup_export")
@@ -1525,11 +1491,8 @@ object SettingsData {
         rows += SettingRow.Header("从其他应用导入")
         rows += SettingRow.Value("DeepSeek 聊天记录", "官网导出的 deepseek_data-*.zip", "chat_import_deepseek")
         rows += SettingRow.Value("支持的来源与能力", "各来源能带过来什么、缺什么", "chat_import_sources")
-        rows += SettingRow.Header("当前数据")
-        rows += SettingRow.Value("可备份内容", DataBackup.describe(ctx))
-        // 同页新增了「DeepSeek 聊天记录」导入行，笼统写「不包含会话记录」会自相矛盾：
-        // 限定成 Coda 自身备份的范围（OCR low #829）。
-        rows += SettingRow.Value("不包含", "本备份不含：Coda 会话记录、日志与应用本身")
+        // 「可备份内容」与「不包含」删掉（#1106）：前者与勾选界面里的分类重复，
+        // 后者改成导出前在勾选卡片里讲一次（pickBackupCategories）。
         return SettingsPage("数据备份", rows)
     }
 
@@ -1559,13 +1522,21 @@ object SettingsData {
                 }.getOrDefault(0)
             } ?: 0
         val lineText = if (partial) "最近 ${readable(tailBytes)} 共 $lines 行" else "$lines 行"
+        // 目录取不到是故障态，必须留下出路（#1106 的保留原则）：删掉绝对路径，
+        // 但不能把「日志写不出去」这件事一起删掉。
+        val storageRow =
+            if (dir == null) {
+                SettingRow.Value("日志目录不可用", "应用私有目录不可写，日志无法落盘")
+            } else {
+                SettingRow.Value("大小与行数", "${readable(size)} · $lineText")
+            }
         return SettingsPage(
             "日志",
             listOf(
+                // 目录绝对路径与文件名删掉（#1106）：要复制路径有「系统 → 日志位置」。
+                // 「大小与行数」是动态数据，保留。
                 SettingRow.Header("存储位置"),
-                SettingRow.Value("日志目录", dir?.absolutePath ?: "不可用"),
-                SettingRow.Value("当前文件", file?.name ?: "尚未生成"),
-                SettingRow.Value("大小与行数", "${readable(size)} · $lineText"),
+                storageRow,
                 SettingRow.Header("操作"),
                 // Value 带 key 即可点击：这两个 key 由 SettingsDetailActivity 接。
                 SettingRow.Value("查看与导出", "在卡片里查看日志并复制或导出", "logs_view"),
@@ -1575,7 +1546,6 @@ object SettingsData {
                     "内容范围",
                     "启动、内核通信、网关与环境装配、崩溃前的最近 200 行",
                 ),
-                SettingRow.Value("保留策略", "单文件 4MB 轮转，最多保留 3 份历史"),
             ),
         )
     }

@@ -116,13 +116,6 @@ object BrowserControl {
         if (enabled) ensureEngine() else destroyEngine()
     }
 
-    fun statusText(ctx: Context): String =
-        when {
-            !isEnabled(ctx) -> "已停用"
-            web != null -> "运行中 · 内置 WebView"
-            else -> "待首次使用"
-        }
-
     /** 统计页面数据（缓存、Cookie 等）。 */
     fun pageTitle(): String = cachedTitle
 
