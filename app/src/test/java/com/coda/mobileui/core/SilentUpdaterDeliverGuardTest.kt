@@ -81,7 +81,10 @@ class SilentUpdaterDeliverGuardTest {
     }
 
     /** 取出指定函数（如 `fun deliverNow(`）的整个函数体（按花括号配平，字符串与注释已在 [code] 里去掉）。 */
-    private fun functionBody(source: String, signature: String): String {
+    private fun functionBody(
+        source: String,
+        signature: String,
+    ): String {
         val start = source.indexOf(signature)
         require(start >= 0) { "SilentUpdater 里找不到 $signature" }
         val open = source.indexOf('{', start)
@@ -127,12 +130,12 @@ class SilentUpdaterDeliverGuardTest {
         val f = file("payload")
         var invoked = false
         SilentUpdater.deliverNow(
-            { _, _ ->
+            callback = { _, _ ->
                 invoked = true
                 throw IllegalStateException("回调里摸了已销毁的 View")
             },
-            result(),
-            f,
+            result = result(),
+            file = f,
         )
         assertTrue("deliverNow 没有调用回调，用例前提不成立", invoked)
     }
@@ -142,7 +145,11 @@ class SilentUpdaterDeliverGuardTest {
         val f = file("payload")
         val expected = result()
         var got: Pair<UpdateChecker.Result, File>? = null
-        SilentUpdater.deliverNow({ r, file -> got = r to file }, expected, f)
+        SilentUpdater.deliverNow(
+            callback = { r, file -> got = r to file },
+            result = expected,
+            file = f,
+        )
         assertEquals("回调应收到同一个结果与文件", expected to f, got)
     }
 
