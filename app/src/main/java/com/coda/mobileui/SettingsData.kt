@@ -1184,13 +1184,16 @@ object SettingsData {
                 ),
             )
         }
-        rows.add(SettingRow.Header("服务"))
+        // 删掉状态行之后，未运行且未下载时这一组会只剩一个空标题（截图里已确认）：
+        // 标题跟着内容一起加，不留悬空分组。
         if (running) {
             val addr = WebUiHost.localAddresses().firstOrNull()
+            rows.add(SettingRow.Header("服务"))
             // 地址必须带本次运行的凭据：服务对全部局域网设备开放，裸地址会被 401 拒绝。
             rows.add(SettingRow.Value("访问地址", WebUiHost.accessUrl(addr ?: "本机IP")))
             rows.add(SettingRow.Value("停止服务", "断开局域网访问", "webui_stop"))
         } else if (downloaded) {
+            rows.add(SettingRow.Header("服务"))
             rows.add(SettingRow.Value("启动服务", "开始局域网访问", "webui_start"))
         }
         // 「数据来源」与「安全边界」两行长文改成首次开启时的一次性提示（#1106）：
