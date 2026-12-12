@@ -31,11 +31,14 @@ object Extensions {
         // 下面两步都是廉价空操作，无条件 WARN 会把正常的 UI 访问也刷成噪声，
         // 反而看不出真正的漏网点。附带调用栈便于定位。
         val onMain = Looper.myLooper() == Looper.getMainLooper()
+        // loaded 传 lambda：只有真在主线程时才调用 engine.isLoaded()。isLoaded() 是
+        // @Synchronized，后台线程（如 CodaApp 启动路径）本就用不到这个结果，急切求值
+        // 会白白多一次监视器获取，后台扫描持锁时还可能成为阻塞点（OCR #945 low）。
         if (
             shouldWarnMainThreadLoad(
                 onMainThread = onMain,
                 registered = registered,
-                loaded = engine.isLoaded(),
+                loaded = { engine.isLoaded() },
             )
         ) {
             AppLog.w(
@@ -73,9 +76,13 @@ object Extensions {
  * 刻意放在文件级而非 `object Extensions` 内部：单元测试直接调用本函数即可，不会触发
  * `Extensions` 对象的类初始化（其 `categories` 初始化器会引用 `TerminalCategory`），
  * 避免将来该对象初始化路径一旦引入 Android API，测试出现难以理解的 Android-stub 报错。
+ *
+ * [loaded] 收 lambda 而非布尔值：`engine.isLoaded()` 是 `@Synchronized`，传值会在后台线程
+ * （用不到该结果）也急切求值、白白获取一次引擎监视器，后台扫描持锁时还可能阻塞。
+ * lambda 让短路保持原有的「只在主线程求值」语义，同时仍可注入测试。
  */
 internal fun shouldWarnMainThreadLoad(
     onMainThread: Boolean,
     registered: Boolean,
-    loaded: Boolean,
-): Boolean = onMainThread && (!registered || !loaded)
+    loaded: () -> Boolean,
+): Boolean = onMainThread && (!registered || !loaded())
