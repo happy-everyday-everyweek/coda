@@ -1,0 +1,16 @@
+page: about
+title: 关于
+hdr: 应用
+row: 版本 ▸ 0.8.4-core（开发预览版）
+view: View h=8
+row: 构建号 ▸ 28
+view: View h=8
+row: 包名 ▸ com.coda.mobileui
+hdr: 开源许可
+row: Coda 许可 ▸ AGPL-3.0
+view: View h=8
+row: 内置内核 ▸ 来自 zCode 开源项目，Apache-2.0 许可
+hdr: 项目
+row: 项目主页 ▸ github.com/happy-everyday-everyweek/coda
+view: View h=8
+row: 分支说明 ▸ 开发在 dev 分支，main 分支只保留说明
