@@ -93,7 +93,7 @@
     <string name="run_target_local_note">当前仅支持在本机运行</string>
     <string name="workspace_pick_title">工作区</string>
     <string name="workspace_create">创建工作区</string>
-    <string name="workspace_none_hint">先选择或创建一个工作区</string>
+    <string name="workspace_none_hint">未选工作区 · 将自动使用临时工作区</string>
     <string name="readonly_banner">核心未就绪 · 正在查看本地缓存（只读）</string>
     <string name="reasoning_running">思考中</string>
     <string name="reasoning_done">已思考</string>
