@@ -208,6 +208,14 @@ class SyncPassthroughTest(unittest.TestCase):
         decision = self.decide(sha)
         self.assertTrue(decision.skip)
 
+    def test_too_many_new_commits_runs_review(self):
+        sha = self.repo.feature()
+        for i in range(MODULE.MAX_HISTORY + 1):
+            self.repo.commit("app/x.kt", "v%d\n" % i, "feat: more %d" % i)
+        decision = self.decide(sha)
+        self.assertFalse(decision.skip)
+        self.assertIn("上限", decision.reason)
+
     def test_missing_upstream_runs_review(self):
         sha = self.repo.feature()
         decision = MODULE.decide_sync_passthrough(
@@ -292,6 +300,48 @@ class DiscoverPrevSuccessTest(unittest.TestCase):
         self.assertIsNone(
             MODULE.discover_prev_success("o/r", self.repo.path, self.repo.head(), "")
         )
+
+
+class SuccessfulRunsTest(unittest.TestCase):
+    """分支历史成功运行的查询：分页与转义。"""
+
+    def collect(self, pages, branch="agent/x"):
+        calls = []
+        original = MODULE._gh
+
+        def fake_gh(args):
+            calls.append(args)
+            index = int([a for a in args if a.startswith("repos/")][0].rsplit("page=", 1)[1])
+            return json.dumps(pages[index - 1])
+
+        MODULE._gh = fake_gh
+        self.addCleanup(setattr, MODULE, "_gh", original)
+        runs = MODULE._successful_runs("o/r", branch)
+        return runs, calls
+
+    def test_branch_is_url_encoded(self):
+        _, calls = self.collect([[]])
+        url = [a for a in calls[0] if a.startswith("repos/")][0]
+        self.assertIn("branch=agent%2Fx", url)
+
+    def test_ampersand_in_branch_is_escaped(self):
+        # 分支名里合法地可以出现 &：不转义就会注入额外的查询参数。
+        _, calls = self.collect([[]], branch="dev&branch=other")
+        url = [a for a in calls[0] if a.startswith("repos/")][0]
+        self.assertIn("branch=dev%26branch%3Dother", url)
+        self.assertNotIn("&branch=other", url)
+
+    def test_stops_after_short_page(self):
+        page = [{"id": i, "sha": "s%d" % i} for i in range(100)]
+        runs, calls = self.collect([page, [{"id": 1, "sha": "last"}]])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(runs), 101)
+
+    def test_page_cap(self):
+        page = [{"id": i, "sha": "s%d" % i} for i in range(100)]
+        runs, calls = self.collect([page] * 12)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(runs), 1000)
 
 
 class PrevSuccessTest(unittest.TestCase):

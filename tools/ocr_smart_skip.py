@@ -30,13 +30,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from typing import NamedTuple
 
 CHECK_NAME = "OpenCodeReview"
 ARTIFACT_PREFIX = "ocr-review-result-"
+
+# 判定只回溯这么多个提交。同步很久的分支能有上百个提交，逐个 spawn git 会把
+# 判定拖到几分钟；超过上限说明「上次审查通过的提交」太旧、继承不再可靠，
+# 直接退回完整审查（fail-closed）。发现历史成功运行时也只看这些提交。
+MAX_HISTORY = 60
 
 # 临时 worktree 里重放合并用的固定身份：CI runner 上没有配置 git 身份。
 _IDENTITY = [
@@ -125,6 +132,8 @@ def _replay_merge(root: str, commit: str, parents: list[str]) -> bool:
     finally:
         if added:
             _git(root, "worktree", "remove", "--force", tmp)
+        # worktree add 失败时 git 没登记过这个路径，prune 清不掉 mkdtemp 建的目录。
+        shutil.rmtree(tmp, ignore_errors=True)
         _git(root, "worktree", "prune")
 
 
@@ -162,6 +171,12 @@ def decide_sync_passthrough(
             return Decision(True, "分支内容已全部进入上游，没有待审查的改动")
 
         commits = _git_ok(root, "rev-list", "--reverse", "%s..%s" % (prev_sha, head_sha)).split()
+        if len(commits) > MAX_HISTORY:
+            return Decision(
+                False,
+                "上次审查通过后新增了 %d 个提交（上限 %d），继承不再可靠，按原逻辑审查"
+                % (len(commits), MAX_HISTORY),
+            )
         sync_merges: list[str] = []
         for commit in commits:
             if in_upstream(commit):
@@ -180,9 +195,6 @@ def decide_sync_passthrough(
                     False, "合并提交 %s 带入了非上游内容，按原逻辑审查" % commit[:12]
                 )
             sync_merges.append(commit)
-
-        if not sync_merges:
-            return Decision(True, "自上次审查通过后没有新增提交")
 
         for commit in sync_merges:
             if not _replay_merge(root, commit, _parents(root, commit)):
@@ -236,20 +248,29 @@ def _has_result_artifact(repo: str, run_id: int) -> bool:
 def _successful_runs(repo: str, branch: str) -> list[dict]:
     """该分支上所有成功的 OCR 运行，新的在前。
 
-    按分支一次查完，不按提交逐个查：一个同步很久的分支有几十个提交，
-    逐个查 check-runs + artifacts 会把判定拖到几分钟。
+    按分支查、不按提交逐个查：一个同步很久的分支有几十个提交，逐个查
+    check-runs + artifacts 会把判定拖到几分钟。分页取全（上限 10 页），
+    否则长命分支超过 100 次成功运行后会悄悄丢掉最旧的成功记录。
     """
-    return json.loads(
-        _gh(
-            [
-                "api",
-                "repos/%s/actions/runs?branch=%s&per_page=100" % (repo, branch),
-                "--jq",
-                '[.workflow_runs[] | select(.name == "%s" and .conclusion == "success")'
-                " | {id: .id, sha: .head_sha}]" % CHECK_NAME,
-            ]
+    encoded = urllib.parse.quote(branch, safe="")  # 分支名可含 & 等字符
+    runs: list[dict] = []
+    for page in range(1, 11):
+        batch = json.loads(
+            _gh(
+                [
+                    "api",
+                    "repos/%s/actions/runs?branch=%s&per_page=100&page=%d"
+                    % (repo, encoded, page),
+                    "--jq",
+                    '[.workflow_runs[] | select(.name == "%s" and .conclusion == "success")'
+                    " | {id: .id, sha: .head_sha}]" % CHECK_NAME,
+                ]
+            )
         )
-    )
+        runs.extend(batch)
+        if len(batch) < 100:
+            break
+    return runs
 
 
 def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str | None:
@@ -257,10 +278,13 @@ def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str |
     if not branch:
         return None
     head_sha = _git_ok(root, "rev-parse", "--verify", "%s^{commit}" % head).strip()
+    recent = set(_git_ok(root, "rev-list", "-n", str(MAX_HISTORY), head_sha).split())
     candidates: list[str] = []
     run_ids: dict[str, list[int]] = {}
     for run in _successful_runs(repo, branch):
         sha = run["sha"]
+        if sha not in recent:
+            continue  # 超过回溯上限的旧提交，继承不再可靠
         try:
             if not _is_ancestor(root, sha, head_sha):
                 continue  # rebase / 强推之前的提交，不能继承
