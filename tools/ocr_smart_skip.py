@@ -110,8 +110,16 @@ def _parents(root: str, rev: str) -> list[str]:
 
 
 def _replay_merge(root: str, commit: str, parents: list[str]) -> bool:
-    """在临时 worktree 里重放合并，判断原始合并是否「没有手工改内容」。"""
-    expected = _git_ok(root, "rev-parse", "%s^{tree}" % commit).strip()
+    """在临时 worktree 里重放合并，判断原始合并是否「没有手工改内容」。
+
+    自身就是 fail-closed 的：参数不成立、git 命令失败、异常，一律返回 False。
+    """
+    if not parents:
+        return False  # 没有父提交就无从重放；调用方已保证 >=2，这里兜底
+    try:
+        expected = _git_ok(root, "rev-parse", "%s^{tree}" % commit).strip()
+    except RuntimeError:
+        return False
     tmp = tempfile.mkdtemp(prefix="ocr-merge-")
     added = False
     try:
@@ -129,6 +137,8 @@ def _replay_merge(root: str, commit: str, parents: list[str]) -> bool:
         if replayed.returncode != 0:
             return False
         return replayed.stdout.strip() == expected
+    except Exception:  # noqa: BLE001 - 任何异常都按「无法判定」处理
+        return False
     finally:
         if added:
             _git(root, "worktree", "remove", "--force", tmp)

@@ -353,6 +353,16 @@ class SuccessfulRunsTest(unittest.TestCase):
         self.assertEqual(len(runs), 1000)
 
 
+class ReplayMergeTest(unittest.TestCase):
+    def test_empty_parents_is_fail_closed(self):
+        self.assertFalse(MODULE._replay_merge("/nonexistent", "x", []))
+
+    def test_missing_parent_fails_closed(self):
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        self.assertFalse(MODULE._replay_merge(repo.path, "deadbeef", ["deadbeef"]))
+
+
 class PrevSuccessTest(unittest.TestCase):
     def test_picks_newest_reviewed_commit(self):
         seen = []
