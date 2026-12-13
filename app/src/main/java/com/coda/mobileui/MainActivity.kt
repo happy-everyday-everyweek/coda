@@ -458,14 +458,8 @@ class MainActivity : BaseActivity() {
         drawerLayout = findViewById(R.id.drawer_layout)
         inputMessage = findViewById(R.id.input_message)
         inputMessage.renderEnabled = SettingsStore.get(this).inputMarkdownPreview
-        // 焦点变化有两件事：同步手势拦截状态（失焦/清空后立即恢复手势），
-        // 以及切换胶囊的上下文（#1099：未聚焦看运行位置，聚焦看模型）。
-        // 走 setOnFocusChangeListener 而不是只在触摸处判断，所以 requestFocus()
-        // 这类程序化聚焦同样会切态。
-        inputMessage.setOnFocusChangeListener { _, _ ->
-            updateSwipeIntercept()
-            refreshPillContext()
-        }
+        // 焦点或文本变化时同步手势拦截状态（失焦/清空后立即恢复手势）
+        inputMessage.setOnFocusChangeListener { _, _ -> updateSwipeIntercept() }
         inputMessage.addTextChangedListener(
             object : android.text.TextWatcher {
                 override fun beforeTextChanged(
@@ -514,7 +508,7 @@ class MainActivity : BaseActivity() {
                 }
             },
         )
-        // 初始态：新会话且未选工作区时胶囊是「运行位置」，否则是模型名。
+        // 初始态：键盘还没弹，胶囊先是「运行位置」，键盘一显出来就切模型（#1099）。
         syncHeaderPill()
         applyWideLayout()
         // 有 Shizuku 就顺手把自己这份无障碍服务打开；没有就安静跳过。
@@ -611,6 +605,9 @@ class MainActivity : BaseActivity() {
             if (visible != imeVisible) {
                 imeVisible = visible
                 updateSwipeIntercept()
+                // 键盘显隐是胶囊切换上下文的信号（#1099）：焦点监听器收不到
+                // 「按返回键收起键盘」这件事，只能靠这里。
+                refreshPillContext()
             }
             insets
         }
@@ -6300,22 +6297,30 @@ class MainActivity : BaseActivity() {
     /**
      * 胶囊此刻表示「运行位置」还是「模型」（#1099）。
      *
-     * 只跟输入框焦点走：收起键盘时是「这次在哪跑」，点进输入框准备打字时换成
-     * 「这次用什么模型」。两个设置不再互相挤占同一个位置。
+     * 收起键盘时是「这次在哪跑」，正在打字时换成「这次用什么模型」。两个设置
+     * 不再互相挤占同一个位置。
      */
     private var pillShowsRunTarget = true
 
     /** 初始上下文是否已确定：用来把启动时那次自动聚焦和真正的用户操作区分开。 */
     private var pillContextSettled = false
 
-    /** 焦点变化后重算胶囊上下文；状态没变就不动，避免每次焦点抖动都闪一下。 */
+    /**
+     * 重算胶囊上下文；状态没变就不动，避免每次焦点抖动都闪一下。
+     *
+     * 判定用 [imeVisible] 而不是 `inputMessage.hasFocus()`：Android 上按返回键
+     * 或点空白处收起键盘并不会清除 EditText 的焦点，用 `hasFocus()` 会得到
+     * 「一直在打字」，收起键盘后胶囊永远回不到运行位置。本文件里
+     * [updateSwipeIntercept] 早就按「IME 可见性才是失焦的真信号」在处理，
+     * 这里沿用同一套信号源。
+     */
     private fun refreshPillContext() {
-        val wantRunTarget = !inputMessage.hasFocus()
+        val wantRunTarget = !imeVisible
         if (wantRunTarget == pillShowsRunTarget) return
         pillShowsRunTarget = wantRunTarget
-        // 启动时界面会自动聚焦输入框，这一次只是把初始态定下来，不是用户操作：
+        // 启动时键盘弹出会带来第一次变化，这一次只是把初始态定下来，不是用户操作：
         // 直接落文案，别让首帧淡入淡出像卡了一下。
-        // 有待确认请求时文案也不随焦点变（#1099 第 4 条）：内容没变就别闪。
+        // 有待确认请求时文案也不随上下文变（#1099 第 4 条）：内容没变就别闪。
         if (!pillContextSettled || deferredRequests.isNotEmpty()) {
             pillContextSettled = true
             syncHeaderPill()
@@ -6327,13 +6332,13 @@ class MainActivity : BaseActivity() {
     /**
      * 换文案时淡出再淡入（#1099）：直接换字会像卡了一下。
      *
-     * 时长取 [Motion.QUICK]，与胶囊其它状态切换同一档。先 cancel 再 alpha 归位，
-     * 快速来回切焦点时不会停在半透明。
+     * 时长取 [Motion.QUICK]，与胶囊其它状态切换同一档。从当前 alpha 继续淡出，
+     * 不先把 alpha 拉回 1f：上一次淡入还没走完就再次切换时，强行归位会让旧文案
+     * 先跳成全不透明再淡出，看起来像闪了一下。
      */
     private fun crossFadePill() {
         val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
         label.animate().cancel()
-        label.alpha = 1f
         label
             .animate()
             .alpha(0f)
@@ -6355,7 +6360,8 @@ class MainActivity : BaseActivity() {
         // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
         // 指示，点它就重新弹出继续处理入口。焦点切换不能把这条盖掉。
         if (deferredRequests.isNotEmpty()) {
-            label.text = "待确认 ${deferredRequests.size} 个请求"
+            // 可见文案也要走资源：只本地化读屏描述会让英文界面看到中文标签。
+            label.text = getString(R.string.pill_deferred_label, deferredRequests.size)
             pill?.contentDescription = getString(R.string.pill_action_deferred, deferredRequests.size)
             return
         }
