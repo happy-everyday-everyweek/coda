@@ -111,4 +111,70 @@ class BuiltinMarketplacesTest {
     fun normalizeKeepsPlainAliasIntact() {
         assertEquals("claude-code-plugins", BuiltinMarketplaces.normalize("claude-code-plugins"))
     }
+
+    /**
+     * 表驱动：#866 要求每一种写法都归一到唯一结果。
+     *
+     * 右侧每一行都是同一个源的等价写法：协议、userinfo、主机、端口、查询串、`.git`、
+     * 尾斜杠的任意组合都不能改变归一化结果。
+     */
+    @Test
+    fun normalizeTableKeepsEquivalentFormsUnique() {
+        val table =
+            mapOf(
+                "anthropics/skills" to
+                    listOf(
+                        "anthropics/skills",
+                        "  Anthropics/Skills  ",
+                        "anthropics/skills.git",
+                        "anthropics/skills/",
+                        "anthropics/skills.git/",
+                        "https://github.com/anthropics/skills",
+                        "http://github.com/anthropics/skills/",
+                        "git://github.com/anthropics/skills",
+                        "ssh://git@github.com/anthropics/skills",
+                        "ssh://git@github.com:22/anthropics/skills",
+                        "git@github.com:anthropics/skills.git",
+                        "github.com/anthropics/skills",
+                        "github.com:anthropics/skills",
+                        "//github.com/anthropics/skills",
+                        "https://user:pass@github.com/anthropics/skills",
+                        "https://github.com/anthropics/skills?ref=main",
+                        "https://github.com/anthropics/skills#readme",
+                        "https://github.com/anthropics/skills.git/?ref=main#readme",
+                        "https://github.com:443/anthropics/skills",
+                        "https://github.com:443/anthropics/skills.git/",
+                    ),
+                "claude-code-plugins" to listOf("claude-code-plugins", "  Claude-Code-Plugins  "),
+            )
+        table.forEach { (expected, forms) ->
+            forms.forEach { raw -> assertEquals("normalize($raw)", expected, BuiltinMarketplaces.normalize(raw)) }
+        }
+    }
+
+    /**
+     * 主机段与端口在无协议写法下也必须裁掉（#866 的两处边角）。
+     *
+     * 旧实现只在带协议时才把冒号后的纯数字当端口，于是同一源会多出 `443/`、`22/` 前缀。
+     */
+    @Test
+    fun normalizeStripsHostPortWithoutScheme() {
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("github.com:443/anthropics/skills"))
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("localhost:8080/anthropics/skills"))
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("git@github.com:22/anthropics/skills"))
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("git@myhost:anthropics/skills"))
+    }
+
+    /** 有协议时首段一定是主机，主机名不含 `.` 也要裁掉，否则 `https://ghe/a/b` 会残留主机。 */
+    @Test
+    fun normalizeStripsDotlessHostWhenSchemePresent() {
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("https://ghe/anthropics/skills"))
+        assertEquals("anthropics/skills", BuiltinMarketplaces.normalize("ssh://git@ghe/anthropics/skills"))
+    }
+
+    /** 无协议的 `owner/repo/sub` 不能被当成 `host/...`，否则多段路径会被裁掉一段。 */
+    @Test
+    fun normalizeKeepsMultiSegmentPathWithoutHostEvidence() {
+        assertEquals("group/repo/sub", BuiltinMarketplaces.normalize("group/repo/sub"))
+    }
 }
