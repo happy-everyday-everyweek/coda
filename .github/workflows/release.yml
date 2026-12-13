@@ -80,7 +80,7 @@ jobs:
           # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
           cache: gradle
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
