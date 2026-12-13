@@ -42,7 +42,7 @@ jobs:
           # 最近一次缓存；前缀与 setup-java 旧键兼容，dev 的历史缓存可直接续用。
 
       - name: 恢复 Gradle 依赖缓存
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches
@@ -135,7 +135,7 @@ jobs:
           # 同 compile job：内置缓存键随构建文件变化，改用显式缓存 + 前缀回落。
 
       - name: 恢复 Gradle 依赖缓存
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches
