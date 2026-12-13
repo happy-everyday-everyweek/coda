@@ -238,9 +238,10 @@ internal data class ResumeState(
          * 在 `Downloader` 里自带一份「临时文件 → 改名 → 失败拷贝」，两处是同一套逻辑的
          * 两份拷贝，任何一侧改进（例如 fsync）都不会自动同步到另一侧。
          *
-         * 写入顺序固定为：同目录唯一临时名 → 写入并 fsync → 改名替换。直接覆盖写会在
-         * 断电/被杀时留下半截 JSON，下次解析失败还算好，更坏的情况是恰好截在合法边界上，
-         * 读出一个错误的 done。
+         * 写入顺序固定为：同目录唯一临时名 → 写入并 fsync 数据 → 改名替换 → fsync 父目录。
+         * 直接覆盖写会在断电/被杀时留下半截 JSON，下次解析失败还算好，更坏的情况是恰好截在
+         * 合法边界上，读出一个错误的 done。只 fsync 数据而不 fsync 目录，掉电后目录项可能
+         * 仍指向旧记录，断点会悄悄回退。
          *
          * 改名失败时先退到 `ATOMIC_MOVE`，仍失败才保留旧记录并返回 false——任何一步都
          * **不会**就地截断旧记录。
@@ -277,6 +278,12 @@ internal data class ResumeState(
                     // save/saveText 的失败对调用方是非致命的（只记日志），下次写入或
                     // 重新下载都会自然恢复。
                     if (tmp.renameTo(sidecar) || moveAtomically(tmp, sidecar)) {
+                        // 改名后 fsync 父目录（OCR #847）：上面 fsync 的是临时文件的数据块，
+                        // 目录项（改名本身）还没落盘。掉电后目录项可能仍指向旧记录——
+                        // sidecar 悄悄回退、断点丢失，只能整份重下。与
+                        // EditorSavePolicy.writeAtomic 的 syncDir 同一口径：内容与目录项
+                        // 都真正落盘才算写成。
+                        syncDir(sidecar.parentFile)
                         true
                     } else {
                         AppLog.w(TAG, "侧车改名失败，保留旧记录不动 ${sidecar.name}")
@@ -326,7 +333,21 @@ internal data class ResumeState(
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                 )
                 true
+            }.onFailure {
+                // 与写入失败同样留证（OCR #847）：ATOMIC_MOVE 不支持、权限、IO 错误
+                // 是不同的现场问题，被吞成一句「改名失败」会让排查全靠猜。
+                AppLog.w(TAG, "ATOMIC_MOVE 不可用 ${target.name}：${it.javaClass.simpleName}: ${it.message}")
             }.getOrDefault(false)
+
+        /** fsync 目录，让改名产生的目录项也落盘；不支持或失败只放弃这层保证，不影响结果。 */
+        private fun syncDir(dir: File?) {
+            if (dir == null) return
+            runCatching {
+                java.nio.channels.FileChannel
+                    .open(dir.toPath(), java.nio.file.StandardOpenOption.READ)
+                    .use { it.force(true) }
+            }
+        }
 
         private const val TAG = "ResumeState"
 

@@ -189,6 +189,25 @@ class ResumeSidecarTest {
         )
     }
 
+    @Test
+    fun `改名成功后必须 fsync 父目录`() {
+        // OCR #847 medium：只 fsync 临时文件的数据块，改名产生的目录项还没落盘。
+        // 掉电后目录项可能仍指向旧记录，断点悄悄回退、只能整份重下。
+        // fsync 本身在单测里无法观察，所以直接读源码，要求成功分支里调用了 syncDir。
+        val source = sourceFile("app/src/main/java/com/coda/mobileui/core/DownloadResume.kt")
+        assumeTrue("找不到 DownloadResume.kt 源码，跳过源码级守卫", source != null)
+        val code = stripComments(source!!.readText())
+        val successBranch =
+            code
+                .substringAfter("if (tmp.renameTo(sidecar) || moveAtomically(tmp, sidecar)) {", "")
+                .substringBefore("} else {", "")
+        assertTrue("找不到改名成功分支，守卫需要更新", successBranch.isNotEmpty())
+        assertTrue(
+            "改名成功后没有 fsync 父目录，掉电后目录项可能还指向旧记录：$successBranch",
+            successBranch.contains("syncDir("),
+        )
+    }
+
     /** 目录里残留的原子写临时文件。 */
     private fun tempLeftovers(dir: File): List<String> =
         dir
