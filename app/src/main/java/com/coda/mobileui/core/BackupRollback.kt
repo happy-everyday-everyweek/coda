@@ -36,7 +36,12 @@ internal object BackupRollback {
     /** 回滚点文件名：固定名字，一次只保留最新一份。 */
     private const val FILE_NAME = "rollback-point.zip"
 
-    /** 随包记录的元信息（分类、时间），用于启动时判断该不该恢复。 */
+    /**
+     * 随包记录的元信息（分类、时间）。
+     *
+     * 不是装饰：[recoverPending] 靠它判断回滚点是否完整、覆盖了哪几类。
+     * 包在、元信息读不出时按「残局」处理——保留文件但不自动恢复。
+     */
     private const val META_NAME = "rollback-point.json"
 
     /**
@@ -98,8 +103,12 @@ internal object BackupRollback {
         // 估算之外还要看真实可用空间：估算只看要备份的内容，没算上同时存在
         // 的旧回滚点与导入本身要解压出来的量。留一倍余量，宁可不建点也不要在
         // 写回滚点的途中把磁盘写满——那正好是导入最容易失败的时刻。
+        //
+        // 读不出可用空间时按 0 处理并**跳过建点**：这类检查必须 fail-closed。
+        // 旧写法 `free in 1 until …` 把 0 排除在下界外，等于「读不出就当空间够」，
+        // 恰好把这道检查要防的磁盘满场景放了过去。
         val free = runCatching { ctx.noBackupFilesDir.usableSpace }.getOrDefault(0L)
-        if (free in 1 until estimated * 2) {
+        if (free < estimated * 2) {
             return Outcome.Skipped(
                 "可用空间 ${DataBackup.formatBytes(free)} 不足回滚所需的两倍 " +
                     "${DataBackup.formatBytes(estimated * 2)}；本次导入失败将无法自动回滚",
@@ -121,13 +130,19 @@ internal object BackupRollback {
                 return Outcome.Skipped("回滚点写入失败（无法落盘）；本次导入失败将无法自动回滚")
             }
             val bytes = target.length()
-            metaFile(ctx).writeText(
+            // 元信息先写临时文件再改名：writeText 原地截断，进程死在写一半时
+            // 会留下一个半截 JSON，而 [recoverPending] 正要靠它判断回滚点是否完整。
+            val metaTmp = File(pointDir(ctx), "$META_NAME.tmp")
+            metaTmp.writeText(
                 JSONObject()
                     .put("createdAt", System.currentTimeMillis())
                     .put("bytes", bytes)
                     .put("categories", BackupCategory.toJson(willRestore))
                     .toString(),
             )
+            if (!metaTmp.renameTo(metaFile(ctx))) {
+                runCatching { metaTmp.delete() }
+            }
             Outcome.Created(willRestore, bytes)
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
@@ -139,6 +154,26 @@ internal object BackupRollback {
 
     /** 是否存在可用回滚点。 */
     fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
+
+    /** 回滚点覆盖的分类；读不出时返回空集。 */
+    fun categories(ctx: Context): Set<BackupCategory> =
+        runCatching {
+            val text = metaFile(ctx).takeIf { it.isFile }?.readText() ?: return@runCatching emptySet()
+            val arr = JSONObject(text).optJSONArray("categories") ?: return@runCatching emptySet()
+            (0 until arr.length())
+                .mapNotNull { i ->
+                    BackupCategory.entries.firstOrNull { it.key == arr.optString(i) }
+                }.toSet()
+        }.getOrDefault(emptySet())
+
+    /**
+     * 回滚点是否完整到可以拿来恢复。
+     *
+     * 两道判据缺一不可：包文件本身非空，且元信息能读出分类。少了第二道，
+     * 一个「包还在、元信息半截」的残局会被当成可用回滚点，恢复时才发现
+     * 它覆盖的是哪几类都不知道——那比不恢复更糟。
+     */
+    private fun isUsable(ctx: Context): Boolean = hasPoint(ctx) && categories(ctx).isNotEmpty()
 
     /**
      * 把回滚点导回去。
@@ -176,27 +211,66 @@ internal object BackupRollback {
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
     fun recoverPending(ctx: Context): Boolean {
-        if (!hasPoint(ctx)) return false
-        AppLog.i(TAG, "检测到未完成的导入，开始回滚")
+        // 包在、元信息读不出：这不是「没有回滚点」，而是一个残局。不能恢复
+        // （不知道覆盖了哪几类），也不能悄悄丢掉——留下并如实告知。
+        if (hasPoint(ctx) && !isUsable(ctx)) {
+            AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
+            rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
+            return false
+        }
+        if (!isUsable(ctx)) return false
+        val restoredCategories = categories(ctx)
+        AppLog.i(TAG, "检测到未完成的导入（覆盖 ${restoredCategories.size} 类），开始回滚")
         val result = restore(ctx)
         return if (result.isSuccess) {
             discard(ctx)
-            lastNotice =
-                "上次导入未完成，已自动恢复到导入前的状态（回滚 ${result.getOrDefault(0)} 个条目）"
+            rememberNotice(
+                ctx,
+                "上次导入未完成，已自动恢复到导入前的状态（回滚 ${result.getOrDefault(0)} 个条目）",
+            )
             AppLog.i(TAG, "启动回滚完成：${result.getOrDefault(0)} 个条目")
             true
         } else {
             AppLog.w(TAG, "启动回滚失败，保留回滚点：${result.exceptionOrNull()?.message}")
-            lastNotice = "上次导入未完成，自动回滚失败，已保留回滚点"
+            rememberNotice(ctx, "上次导入未完成，自动回滚失败，已保留回滚点")
             false
         }
     }
 
-    /** 启动回滚的结论，供界面提示一次；取走后清空，不会重复弹。 */
+    /**
+     * 启动回滚的结论，供界面提示一次。
+     *
+     * 同时落盘：核心启动失败（解包失败、进程崩溃）正是「上次导入被中断」最容易
+     * 发生的场景，而那时界面可能根本没机会读它。落盘后下次启动还能提示，
+     * 不会因为一次启动失败就永久丢掉这条信息。
+     */
     @Volatile
     private var lastNotice: String? = null
 
-    fun takeNotice(): String? = lastNotice.also { lastNotice = null }
+    /** 取走结论；先看内存，再读磁盘上留的那份（读到即删，不会重复弹）。 */
+    fun takeNotice(ctx: Context): String? {
+        val fromMemory = lastNotice
+        lastNotice = null
+        if (fromMemory != null) return fromMemory
+        val file = noticeFile(ctx)
+        val text = runCatching { file.takeIf { it.isFile }?.readText() }.getOrNull()
+        runCatching { file.delete() }
+        return text?.takeIf { it.isNotBlank() }
+    }
+
+    private fun noticeFile(ctx: Context): File = File(pointDir(ctx), NOTICE_NAME)
+
+    /** 记结论：内存 + 磁盘各一份，磁盘那份是启动失败时的唯一线索。 */
+    private fun rememberNotice(
+        ctx: Context,
+        text: String,
+    ) {
+        lastNotice = text
+        runCatching { pointDir(ctx).mkdirs() }
+        runCatching { noticeFile(ctx).writeText(text) }
+    }
+
+    private const val NOTICE_NAME = "rollback-notice.txt"
 
     private const val TAG = "BackupRollback"
 }

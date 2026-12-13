@@ -2008,10 +2008,12 @@ class MainActivity : BaseActivity() {
                 renderFromController()
                 // 无会话时也预取命令表：输入“/”即可看到内置命令
                 zc.refreshWorkspacePresentation(null)
-                // 上次导入被强杀时，核心启动前的回滚已经跑完（#1107）。
-                // 结论在这里提示一次：用户需要知道数据被退回，而不是以为丢东西了。
-                com.coda.mobileui.core.BackupRollback.takeNotice()?.let { snack(it) }
             }
+            // 回滚结论与启动成败无关（#1107）：recoverPending 在 runtime.start 内部
+            // 已经跑完，而核心启动失败恰恰是「上次导入被中断」最常见的场景。
+            // 放在 if 外面，失败分支也能告知用户数据被退回或回滚点已保留。
+            val rollbackNotice = com.coda.mobileui.core.BackupRollback.takeNotice(this)
+            if (rollbackNotice != null) snack(rollbackNotice)
         }
     }
 

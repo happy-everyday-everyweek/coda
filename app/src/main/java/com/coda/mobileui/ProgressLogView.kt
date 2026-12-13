@@ -217,7 +217,10 @@ class ProgressLogView(
     fun progress(fraction: Float) {
         if (bar.isIndeterminate) {
             bar.isIndeterminate = false
+            // setProgressCompat 会缓存上一次的确定值：不归零的话，再次切回确定态时
+            // 会从上次的残留值开始动画（而不是从 0），看起来像凭空跳了一格。
             bar.max = PROGRESS_SCALE
+            bar.progress = 0
         }
         bar.setProgressCompat((fraction.coerceIn(0f, 1f) * PROGRESS_SCALE).toInt(), true)
     }
@@ -226,6 +229,9 @@ class ProgressLogView(
     fun indeterminate() {
         if (!bar.isIndeterminate) {
             bar.isIndeterminate = true
+            // 同样清掉确定态残留：否则下次切回确定态时缓存值会先闪一下。
+            bar.progress = 0
+            bar.max = PROGRESS_SCALE
         }
     }
 

@@ -86,9 +86,11 @@ object DataBackup {
         /** 0f..1f；总数未知时返回 0f，调用方据此退回不确定态进度条。 */
         val fraction: Float
             get() =
+                // 用 Double 算比例：Float 在 2^24（约 16MB）以上就没有 1 字节的
+                // 分辨率了，多 GB 备份上比例会长时间不动再突然跳一格。
                 when {
-                    entriesTotal > 0 -> (entriesDone.toFloat() / entriesTotal).coerceIn(0f, 1f)
-                    bytesTotal > 0 -> (bytesDone.toFloat() / bytesTotal).coerceIn(0f, 1f)
+                    entriesTotal > 0 -> (entriesDone.toDouble() / entriesTotal).coerceIn(0.0, 1.0).toFloat()
+                    bytesTotal > 0 -> (bytesDone.toDouble() / bytesTotal).coerceIn(0.0, 1.0).toFloat()
                     else -> 0f
                 }
 
@@ -113,10 +115,14 @@ object DataBackup {
         selected: Set<BackupCategory> = BackupCategory.DEFAULT,
         onProgress: ProgressListener = ProgressListener { },
     ): Int {
-        val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
         // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
-        return writePackage(ctx, out, selected, estimateTotals(ctx, selected), onProgress)
+        //
+        // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
+        // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
+        val totals = estimateTotals(ctx, selected)
+        val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
+        return writePackage(ctx, out, selected, totals, onProgress)
     }
 
     /**
@@ -709,7 +715,11 @@ object DataBackup {
             fun report(name: String) {
                 val pct = if (toRestore > 0) (count * 100 / toRestore).coerceIn(0, 100) else -1
                 val now = System.currentTimeMillis()
-                if (pct < 0 || (pct == lastPercent && now - lastReportAt < PROGRESS_INTERVAL_MS)) return
+                // 与导出侧同一套节流：跨整百分点必定上报；百分比未知（分母算不出）
+                // 时退回纯时间节流。旧写法 `pct < 0 || …` 会在未知分母时把所有回调
+                // 都丢掉，界面连「正在恢复某个条目」都看不到。
+                val crossed = pct in 0..100 && pct != lastPercent
+                if (!crossed && now - lastReportAt < PROGRESS_INTERVAL_MS) return
                 lastReportAt = now
                 lastPercent = pct
                 runCatching {

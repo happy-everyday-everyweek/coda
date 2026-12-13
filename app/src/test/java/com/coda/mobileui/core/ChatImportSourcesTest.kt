@@ -28,7 +28,10 @@ class ChatImportSourcesTest {
 
     @Before
     fun setUp() {
-        dir = kotlin.io.path.createTempDirectory("chat-import").toFile()
+        dir =
+            kotlin.io.path
+                .createTempDirectory("chat-import")
+                .toFile()
     }
 
     @After

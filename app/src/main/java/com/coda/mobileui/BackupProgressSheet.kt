@@ -17,8 +17,14 @@ import android.widget.TextView
  *
  * ## 线程
  *
- * 所有方法都自己切回 UI 线程，调用方在后台线程直接调即可——备份线程
- * 每秒回调十几次，让每个调用点自己 runOnUiThread 迟早漏一个。
+ * [log] / [progress] / [indeterminate] / [dismiss] 都自己切回 UI 线程，调用方在
+ * 后台线程直接调即可——备份线程每秒回调十几次，让每个调用点自己 runOnUiThread
+ * 迟早漏一个。
+ *
+ * [show] 是**例外**：它建视图、挂到 decorView 并启动动画，只能在主线程调用，
+ * 而且是同步的。同步这点必须保留：调用方 show() 之后立刻起后台线程，
+ * 第一帧回调就要求内容区已经建好（`entryLine` 非空）。改成异步 post 反而会
+ * 让最先几条进度落到一个还没建好的卡片上。
  */
 internal class BackupProgressSheet(
     private val activity: Activity,
@@ -35,6 +41,16 @@ internal class BackupProgressSheet(
     /** 是否已经关掉：迟到的回调不能再往一张已 dismiss 的卡片上写。 */
     @Volatile
     private var closed = false
+
+    /**
+     * 用户自己退出（返回键/下拉）。
+     *
+     * 与 [closed] 分开记：用户关掉卡片时作业还在后台跑，这不是「完成」。
+     * 两者混成一个标志会让调用方无法区分「用户不想看了」和「已经结束」。
+     */
+    @Volatile
+    var dismissedByUser: Boolean = false
+        private set
 
     /** 上一次刷新的时间与百分比，用于节流（后台可能每秒回调上百次）。 */
     private var lastAt = 0L
@@ -62,13 +78,20 @@ internal class BackupProgressSheet(
             }
             // 没有按钮：这一页是过程态，结束后由调用方关掉并给出结果。
             // 但必须能返回键关闭——卡住时用户至少要能退出这张卡片。
-            .onDismiss { closed = true }
-            .show()
+            .onDismiss {
+                // 只有「非调用方主动 dismiss」才算用户退出：dismiss() 会先把
+                // closed 置位，那条路径不该被记成用户关掉的。
+                if (!closed) dismissedByUser = true
+                closed = true
+            }.show()
         return this
     }
 
     /** 追加一行日志（阶段切换、回滚点结果等）。 */
-    fun log(text: String, emphasis: Boolean = false) {
+    fun log(
+        text: String,
+        emphasis: Boolean = false,
+    ) {
         ui {
             if (closed) return@ui
             log.append(text, emphasis)
@@ -83,9 +106,12 @@ internal class BackupProgressSheet(
         ui {
             if (closed) return@ui
             // 节流：跨整百分点或间隔超过 120ms 才刷新，和核心侧的节流同量级。
+            // 百分比变化必须无条件通过：回滚点建完是 100%，紧接着的导入从 0 开始，
+            // 只按时间窗口判会把新阶段的前几次回调全丢掉，条目行停在旧文字上。
             val percent = (fraction.coerceIn(0f, 1f) * 100).toInt()
             val now = System.currentTimeMillis()
-            if (percent == lastPercent && now - lastAt < 120) return@ui
+            val changed = percent != lastPercent
+            if (!changed && now - lastAt < 120) return@ui
             lastAt = now
             lastPercent = percent
             log.progress(fraction)
@@ -98,6 +124,10 @@ internal class BackupProgressSheet(
         ui {
             if (closed) return@ui
             log.indeterminate()
+            // 形态切换时清掉节流状态：lastPercent 还停在上一个确定阶段的值，
+            // 新阶段的回调会被窗口判成「没变化」而整段丢掉。
+            lastPercent = -1
+            lastAt = 0L
             detail?.let { entryLine?.text = it }
         }
     }
@@ -105,7 +135,8 @@ internal class BackupProgressSheet(
     /** 收尾：停掉进度条并关掉卡片。 */
     fun dismiss() {
         ui {
-            if (closed) return@ui
+            // 用户已经自己关掉时不能再 return：进度条还在树上、sheet 还占着
+            // dismissed 状态，必须把 closed/finish 收干净。重复调用是幂等的。
             closed = true
             runCatching { log.finish() }
             runCatching { sheet.dismiss() }

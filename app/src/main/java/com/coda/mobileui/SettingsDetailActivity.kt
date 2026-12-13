@@ -29,6 +29,7 @@ import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
 import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
@@ -1105,6 +1106,25 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
+    /**
+     * 把一次 [DataBackup.Progress] 映射到进度卡片（#1107）。
+     *
+     * 导出、导入、建回滚点、回滚四处都要做同一件事：有总量走确定态并带上
+     * 「第几条/共几条」，没总量退回不确定态。原先这段 if/else 抄了四遍，
+     * 将来给 Progress 加字段时四处都得改，漏一处就有一处不显示。
+     */
+    private fun reportProgress(
+        sheet: BackupProgressSheet,
+        p: com.coda.mobileui.core.DataBackup.Progress,
+        verb: String,
+    ) {
+        if (p.hasTotal) {
+            sheet.progress(p.fraction, "$verb ${p.entry}（${p.entriesDone}/${p.entriesTotal}）")
+        } else {
+            sheet.indeterminate("$verb ${p.entry}")
+        }
+    }
+
     /** 半屏确认卡片：紧凑模式 + 取消/确认双按钮。 */
     private fun sheetConfirm(
         title: String,
@@ -1936,13 +1956,7 @@ class SettingsDetailActivity :
         Thread {
             val result =
                 runCatching {
-                    DataBackup.export(this, uri, selected) { p ->
-                        if (p.hasTotal) {
-                            progress.progress(p.fraction, "正在打包 ${p.entry}（${p.entriesDone}/${p.entriesTotal}）")
-                        } else {
-                            progress.indeterminate("正在打包 ${p.entry}")
-                        }
-                    }
+                    DataBackup.export(this, uri, selected) { p -> reportProgress(progress, p, "正在打包") }
                 }
             runOnUiThread {
                 progress.dismiss()
@@ -1990,8 +2004,14 @@ class SettingsDetailActivity :
                     .title("选择要备份的内容")
                     .content { col ->
                         // 「不包含」原来常驻备份页一行，改成导出前在这里讲一次（#1106）。
+                        //
+                        // 文案按 #1107 的实际行为核实后改写：原句说「不含 Coda 会话记录、
+                        // 日志」，但 filesDir/coda-bot/messages.jsonl 与 filesDir/logs 都
+                        // 落在 USER_FILES 分类里、也不在跳过名单里，全量备份确实会带走。
+                        // 那句与实际相反，改文案而不是改行为——这些正是换机时想保住的数据。
                         val intro =
-                            "本备份不含 Coda 会话记录、日志与应用本身。" +
+                            "本备份含设置、供应商、提示词、Coda 会话记录、Coding Agent 数据、" +
+                                "Linux 环境与日志；不含内核载荷与应用本身。" +
                                 "取消勾选可减小包体积；分享给别人前建议剔除含凭据的分类。"
                         col.addView(
                             TextView(this).apply {
@@ -2083,25 +2103,38 @@ class SettingsDetailActivity :
                 Thread {
                     // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
                     // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
-                    val present = runCatching { DataBackup.categoriesInStaged(staged) }.getOrDefault(emptySet())
+                    //
+                    // 读分类失败与「包里确实没有分类」必须分开：包已通过预检，
+                    // 这里再读一次只是取分类清单，失败说明是 IO/临时文件问题。
+                    // 混成空集会让用户看到「包里没有可恢复的分类」这种误导理由。
+                    val presentResult = runCatching { DataBackup.categoriesInStaged(staged) }
                     val rollback =
-                        runCatching {
-                            com.coda.mobileui.core.BackupRollback.create(
-                                this,
-                                present,
-                                onProgress = { p ->
-                                    progress.progress(p.fraction, "正在建回滚点 ${p.entry}")
-                                },
-                            )
-                        }.getOrElse {
-                            com.coda.mobileui.core.BackupRollback.Outcome.Skipped("回滚点创建异常：${it.message}")
-                        }
+                        presentResult.fold(
+                            onSuccess = { present ->
+                                runCatching {
+                                    BackupRollback.create(
+                                        this,
+                                        present,
+                                        onProgress = { p ->
+                                            reportProgress(progress, p, "正在建回滚点")
+                                        },
+                                    )
+                                }.getOrElse {
+                                    BackupRollback.Outcome
+                                        .Skipped("回滚点创建异常：${it.message}")
+                                }
+                            },
+                            onFailure = {
+                                BackupRollback.Outcome
+                                    .Skipped("读取包内分类失败（${it.message}），无法建回滚点")
+                            },
+                        )
                     when (rollback) {
-                        is com.coda.mobileui.core.BackupRollback.Outcome.Created -> {
+                        is BackupRollback.Outcome.Created -> {
                             progress.log("已建回滚点（${DataBackup.formatBytes(rollback.bytes)}）")
                         }
 
-                        is com.coda.mobileui.core.BackupRollback.Outcome.Skipped -> {
+                        is BackupRollback.Outcome.Skipped -> {
                             // 没有回滚点也允许继续，但必须在开始前说清后果。
                             progress.log("未建回滚点：${rollback.reason}", emphasis = true)
                         }
@@ -2110,13 +2143,7 @@ class SettingsDetailActivity :
                     val result =
                         try {
                             runCatching {
-                                DataBackup.importStaged(this, staged) { p ->
-                                    if (p.hasTotal) {
-                                        progress.progress(p.fraction, "正在恢复 ${p.entry}（${p.entriesDone}/${p.entriesTotal}）")
-                                    } else {
-                                        progress.indeterminate("正在恢复 ${p.entry}")
-                                    }
-                                }
+                                DataBackup.importStaged(this, staged) { p -> reportProgress(progress, p, "正在恢复") }
                             }
                         } finally {
                             staged.close()
@@ -2126,16 +2153,18 @@ class SettingsDetailActivity :
                     val succeeded = count != null && count > 0
                     // 失败且有回滚点：先把数据导回去再重启，重启后就是导入前的状态。
                     var rolledBack = false
-                    if (!succeeded && com.coda.mobileui.core.BackupRollback.hasPoint(this)) {
+                    if (!succeeded && BackupRollback.hasPoint(this)) {
                         progress.log("导入失败，正在回滚…", emphasis = true)
-                        rolledBack =
-                            com.coda.mobileui.core.BackupRollback
-                                .restore(this) { p ->
-                                    if (p.hasTotal) progress.progress(p.fraction, "正在回滚 ${p.entry}") else progress.indeterminate("正在回滚…")
-                                }.isSuccess
+                        val rollbackResult = BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }
+                        rolledBack = rollbackResult.isSuccess
                     }
                     // 成功、或回滚已完成：回滚点留着只会在下次导入前被覆盖，删掉。
-                    if (succeeded || rolledBack) com.coda.mobileui.core.BackupRollback.discard(this)
+                    // 必须包 runCatching：删文件抛错时若让线程直接死掉，
+                    // 下面的收尾（关卡片、重启应用）就再也执行不到，
+                    // 用户会停在一个核心已停止、进度卡片不动的界面上。
+                    if (succeeded || rolledBack) {
+                        runCatching { BackupRollback.discard(this) }
+                    }
                     runOnUiThread {
                         progress.dismiss()
                         // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
