@@ -255,20 +255,22 @@ def _successful_runs(repo: str, branch: str) -> list[dict]:
     encoded = urllib.parse.quote(branch, safe="")  # 分支名可含 & 等字符
     runs: list[dict] = []
     for page in range(1, 11):
-        batch = json.loads(
+        payload = json.loads(
             _gh(
                 [
                     "api",
                     "repos/%s/actions/runs?branch=%s&per_page=100&page=%d"
                     % (repo, encoded, page),
                     "--jq",
-                    '[.workflow_runs[] | select(.name == "%s" and .conclusion == "success")'
-                    " | {id: .id, sha: .head_sha}]" % CHECK_NAME,
+                    '{total: .total_count, runs: [.workflow_runs[]'
+                    ' | select(.name == "%s" and .conclusion == "success")'
+                    " | {id: .id, sha: .head_sha}]}" % CHECK_NAME,
                 ]
             )
         )
-        runs.extend(batch)
-        if len(batch) < 100:
+        runs.extend(payload["runs"])
+        # jq 是取回一页之后才过滤的，不能拿过滤后的条数判断是否还有下一页。
+        if page * 100 >= payload["total"]:
             break
     return runs
 

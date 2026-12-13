@@ -305,14 +305,16 @@ class DiscoverPrevSuccessTest(unittest.TestCase):
 class SuccessfulRunsTest(unittest.TestCase):
     """分支历史成功运行的查询：分页与转义。"""
 
-    def collect(self, pages, branch="agent/x"):
+    def collect(self, pages, branch="agent/x", total=None):
+        """pages: 每页过滤后的 runs；total: 该分支上的总运行数（默认按页数推算）。"""
         calls = []
         original = MODULE._gh
+        total = total if total is not None else len(pages) * 100
 
         def fake_gh(args):
             calls.append(args)
             index = int([a for a in args if a.startswith("repos/")][0].rsplit("page=", 1)[1])
-            return json.dumps(pages[index - 1])
+            return json.dumps({"total": total, "runs": pages[index - 1]})
 
         MODULE._gh = fake_gh
         self.addCleanup(setattr, MODULE, "_gh", original)
@@ -331,15 +333,22 @@ class SuccessfulRunsTest(unittest.TestCase):
         self.assertIn("branch=dev%26branch%3Dother", url)
         self.assertNotIn("&branch=other", url)
 
-    def test_stops_after_short_page(self):
-        page = [{"id": i, "sha": "s%d" % i} for i in range(100)]
-        runs, calls = self.collect([page, [{"id": 1, "sha": "last"}]])
+    def test_stops_when_all_pages_read(self):
+        # 一页里过滤后只剩几条，也不代表没有下一页：按 total_count 判断。
+        page = [{"id": i, "sha": "s%d" % i} for i in range(3)]
+        runs, calls = self.collect([page, [{"id": 9, "sha": "last"}]], total=150)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(len(runs), 101)
+        self.assertEqual(len(runs), 4)
+
+    def test_single_page_when_total_fits(self):
+        page = [{"id": i, "sha": "s%d" % i} for i in range(3)]
+        runs, calls = self.collect([page], total=3)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(runs), 3)
 
     def test_page_cap(self):
         page = [{"id": i, "sha": "s%d" % i} for i in range(100)]
-        runs, calls = self.collect([page] * 12)
+        runs, calls = self.collect([page] * 12, total=5000)
         self.assertEqual(len(calls), 10)
         self.assertEqual(len(runs), 1000)
 
