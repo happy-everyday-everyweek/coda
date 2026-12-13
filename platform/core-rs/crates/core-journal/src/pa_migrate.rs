@@ -229,6 +229,27 @@ pub struct RollbackOutcome {
     pub already_rolled_back: bool,
 }
 
+/// 迁移记录是否来自比本核心更新的格式版本。
+///
+/// 策略（维护者 2026-12-13 决定）：**宽容但不装作理解**。
+/// Android 上降级是真实场景（装回旧 APK、双端交替），硬拒绝会把用户锁死在某个版本，
+/// 代价比「读到未来记录」大。所以：
+///   1. 版本字段原样保留、不丢；
+///   2. 不应用任何看不懂的迁移操作；
+///   3. 打一条明确日志，便于排障。
+fn future_version_warning(record: &Value) -> Option<String> {
+    let version = record.get("version").and_then(Value::as_i64)?;
+    let supported = core_sync::migrate::CANONICAL_MIGRATION_VERSION;
+    if version <= supported {
+        return None;
+    }
+    let message = format!("迁移记录版本 {version} 高于本核心支持的 {supported}，已跳过");
+    // 直接写 stderr：核心没有日志框架，且这条是给人排障看的，
+    // 必须真的出现在终端/日志里，不能只挂在返回值上没人看。
+    eprintln!("{message}");
+    Some(message)
+}
+
 /// 按 migrationId 回滚：删掉本次插入的消息、恢复游标；迁移之后写入的消息保留，
 /// 但若它们 replyTo 被删的消息，作为 orphan 明确报出来（不静默改引用）。
 pub fn rollback_canonical_migration(
@@ -252,6 +273,25 @@ pub fn rollback_canonical_migration(
             already_rolled_back: false,
         });
     };
+    // 未来版本的记录：不应用看不懂的操作，但保留字段并留痕。
+    // 放在 status 判断之前——因为「看不懂的记录」连它的 status 语义都不可信。
+    if let Some(warning) = future_version_warning(&record) {
+        let status = record
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(RollbackOutcome {
+            ok: false,
+            phase: "future-version".to_string(),
+            status,
+            migration_id: migration_id.to_string(),
+            removed: 0,
+            orphans: Vec::new(),
+            warning: Some(warning),
+            already_rolled_back: false,
+        });
+    }
     let status = record
         .get("status")
         .and_then(Value::as_str)
@@ -577,10 +617,20 @@ mod tests {
 
     // S2-0210：迁移记录里的格式版本不兼容时，不应静默当成当前版本处理。
     #[test]
-    fn rollback_refuses_record_from_future_format_version() {
+    fn rollback_skips_future_version_but_keeps_its_trace() {
         let dir = temp_dir("future-format");
         let mut store = PaStore::open(&dir).unwrap();
-        // 手工写入一条「未来版本」的迁移记录，模拟旧代码遇到新数据。
+        // 一条属于本次迁移的消息：若「跳过」没生效，它会被删掉。
+        let message = json!({
+            "id":"pm_future01","paId":"pa_x","sourceNode":"dev_new","seq":1,"role":"user",
+            "hlc":"000000000000001:000000:dev_new","ts":"2030-01-01T00:00:00.000Z",
+            "replyTo":null,"origin":"local","content":"from the future"
+        });
+        store.insert_message(&message).unwrap();
+        store
+            .meta_set("pa.cursor", "000000000000001:000000:dev_new")
+            .unwrap();
+        // 手工写入一条「未来版本」的迁移记录，模拟旧核心遇到新数据。
         store
             .insert_migration(&json!({
                 "id": "mig_future",
@@ -588,19 +638,70 @@ mod tests {
                 "status": "applied",
                 "format": core_sync::migrate::CANONICAL_MIGRATION_FORMAT,
                 "version": 99,
-                "insertedIds": ["pm_x"],
+                "insertedIds": ["pm_future01"],
             }))
             .unwrap();
-        // 当前实现按 status 处理；版本字段保留在记录里，供上层判定。
-        let record = store.get_migration("mig_future").unwrap().unwrap();
+
+        let outcome = rollback_canonical_migration(&mut store, "mig_future").unwrap();
+
+        // ① 宽容：不报错、不 panic，返回一个可解释的结果而不是拒绝服务。
+        assert!(!outcome.ok, "未来版本不能当作成功回滚");
+        assert_eq!(outcome.phase, "future-version");
+        // ② 不应用看不懂的操作：消息没被删、游标没被恢复。
+        assert_eq!(outcome.removed, 0, "不能删掉看不懂的迁移插入的消息");
+        assert!(store.has_message("pm_future01").unwrap(), "数据必须保留");
         assert_eq!(
-            record["version"], 99,
-            "版本字段必须原样保留，不能被静默改写"
+            store.meta_get("pa.cursor").unwrap().as_deref(),
+            Some("000000000000001:000000:dev_new"),
+            "不能按看不懂的记录恢复游标"
         );
+        // ③ 有痕迹：给出明确的跳过原因，措辞里带上两个版本号。
+        let warning = outcome.warning.expect("必须留下跳过原因");
+        assert!(warning.contains("99"), "要报出记录版本: {warning}");
+        assert!(
+            warning.contains(&core_sync::migrate::CANONICAL_MIGRATION_VERSION.to_string()),
+            "要报出本核心支持的版本: {warning}"
+        );
+        assert!(warning.contains("已跳过"), "要说清处理方式: {warning}");
+        // ④ 版本字段原样保留，没有被静默改写。
+        let record = store.get_migration("mig_future").unwrap().unwrap();
+        assert_eq!(record["version"], 99, "版本字段必须原样保留");
+        assert_eq!(record["status"], "applied", "跳过的记录状态不应被改写");
         assert_eq!(
             record["format"].as_str().unwrap(),
             core_sync::migrate::CANONICAL_MIGRATION_FORMAT
         );
+        store.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 同版本/低版本不受影响：宽容策略不能把正常记录也挡掉。
+    #[test]
+    fn rollback_still_works_for_supported_version() {
+        let dir = temp_dir("supported-format");
+        let mut store = PaStore::open(&dir).unwrap();
+        let message = json!({
+            "id":"pm_ok01","paId":"pa_x","sourceNode":"dev_ok","seq":1,"role":"user",
+            "hlc":"000000000000001:000000:dev_ok","ts":"2023-11-14T00:00:00.000Z",
+            "replyTo":null,"origin":"local","content":"ok"
+        });
+        store.insert_message(&message).unwrap();
+        store
+            .insert_migration(&json!({
+                "id": "mig_ok",
+                "at": "2023-11-14T00:00:00.000Z",
+                "status": "applied",
+                "format": core_sync::migrate::CANONICAL_MIGRATION_FORMAT,
+                "version": core_sync::migrate::CANONICAL_MIGRATION_VERSION,
+                "insertedIds": ["pm_ok01"],
+                "cursorBefore": null,
+            }))
+            .unwrap();
+
+        let outcome = rollback_canonical_migration(&mut store, "mig_ok").unwrap();
+        assert!(outcome.ok, "受支持版本必须正常回滚");
+        assert_eq!(outcome.removed, 1);
+        assert!(!store.has_message("pm_ok01").unwrap());
         store.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
