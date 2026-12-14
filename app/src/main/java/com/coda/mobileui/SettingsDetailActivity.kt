@@ -2151,18 +2151,30 @@ class SettingsDetailActivity :
                     val count = result.getOrNull()
                     val err = result.exceptionOrNull()?.message
                     val succeeded = count != null && count > 0
-                    // 失败且有回滚点：先把数据导回去再重启，重启后就是导入前的状态。
+                    // 失败就回滚，前提是这次导入**确实建成了**回滚点。
+                    //
+                    // 判据必须是「建成的那个 Outcome」，不是磁盘上有没有文件：目录里可能
+                    // 躺着上一次导入遗留的旧快照，它对应的是更早的状态，拿它回滚会把数据
+                    // 退到不止一步之前。而本次 create 失败时我们已经什么都不删了（旧快照
+                    // 要留着给下次启动的 recoverPending 用），所以只查 hasPoint 会把
+                    // 两种情况混在一起。
+                    val rollbackAvailable = rollback is BackupRollback.Outcome.Created
                     var rolledBack = false
-                    if (!succeeded && BackupRollback.hasPoint(this)) {
+                    if (!succeeded && rollbackAvailable) {
                         progress.log("导入失败，正在回滚…", emphasis = true)
                         val rollbackResult = BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }
                         rolledBack = rollbackResult.isSuccess
                     }
-                    // 成功、或回滚已完成：回滚点留着只会在下次导入前被覆盖，删掉。
+                    // 成功、或回滚已完成：删掉本次建的这份回滚点。
+                    //
+                    // 只在 rollbackAvailable 时删：本次没建成点（create 失败）时目录里若还有
+                    // 上一次导入的旧快照，它对应的是更早的状态，删掉就是毁掉唯一可恢复的副本。
+                    // 留着它由启动时的 recoverPending 接手——那条路径本来就会处理残留。
+                    //
                     // 必须包 runCatching：删文件抛错时若让线程直接死掉，
                     // 下面的收尾（关卡片、重启应用）就再也执行不到，
                     // 用户会停在一个核心已停止、进度卡片不动的界面上。
-                    if (succeeded || rolledBack) {
+                    if ((succeeded || rolledBack) && rollbackAvailable) {
                         runCatching { BackupRollback.discard(this) }
                     }
                     runOnUiThread {

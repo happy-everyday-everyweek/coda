@@ -142,18 +142,38 @@ internal object BackupRollback {
             )
             if (!metaTmp.renameTo(metaFile(ctx))) {
                 runCatching { metaTmp.delete() }
+                // 包已经是新的、元信息还是旧的：旧元信息写的是上一次导入的分类，
+                // 拿它去恢复会导错分类。[recoverPending] 靠 isUsable 能拦住
+                // （分类读不出就不自动恢复）。这里再把过期元信息删掉，
+                // 让这份残局连 isUsable 都过不了：宁可当没有回滚点，
+                // 也不要用错分类去恢复。
+                runCatching { metaFile(ctx).delete() }
+                return Outcome.Skipped("回滚点元信息写入失败；本次导入失败将无法自动回滚")
             }
             Outcome.Created(willRestore, bytes)
         } catch (t: Throwable) {
+            // 只清临时文件，**不动 target**。
+            //
+            // 写到一半失败（磁盘满、IO 错——正是这个特性要防的场景）时，本次什么都没建成；
+            // 而 target 可能还是上一次导入留下的、唯一一份可恢复的快照。删掉它等于在
+            // 旧快照已被销毁、新快照还不存在的位置留下一段无法回滚的窗口，
+            // 恰好把「导入失败就半截状态」这个原始问题重新造出来。
+            // 成功路径靠 renameTo 原子替换 target，本来就不需要失败路径参与清理。
             runCatching { tmp.delete() }
-            runCatching { target.delete() }
             AppLog.w(TAG, "回滚点创建失败：${t.message}")
             Outcome.Skipped("回滚点创建失败（${t.message ?: "未知错误"}）；本次导入失败将无法自动回滚")
         }
     }
 
-    /** 是否存在可用回滚点。 */
-    fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
+    /**
+     * 包文件是否存在。
+     *
+     * 只说「有个文件」，**不代表这份回滚点可用**：它可能属于更早的一次导入，
+     * 也可能元信息没写全。要判断能不能拿来回滚请用 [create] 的返回值（本次刚建成的）
+     * 或 [isUsable]（启动时接手残留的）。故意不对外暴露，避免又有人拿它当
+     * 「可以回滚」用。
+     */
+    private fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
 
     /** 回滚点覆盖的分类；读不出时返回空集。 */
     fun categories(ctx: Context): Set<BackupCategory> =
