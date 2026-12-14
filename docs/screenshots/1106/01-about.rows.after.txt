@@ -1,0 +1,10 @@
+page: about
+title: 关于
+hdr: 应用
+row: 版本 ▸ 0.8.4-core（开发预览版）
+hdr: 开源许可
+row: Coda 许可 ▸ AGPL-3.0
+view: View h=8
+row: 内置内核许可 ▸ 来自 zCode 开源项目，Apache-2.0
+hdr: 项目
+row: 项目主页 ▸ github.com/happy-everyday-everyweek/coda
