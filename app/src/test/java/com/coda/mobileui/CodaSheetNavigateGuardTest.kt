@@ -264,6 +264,41 @@ class CodaSheetNavigateGuardTest {
     }
 
     @Test
+    fun `子页接管关闭手势而不是关掉整条流程`() {
+        val code =
+            source("app/src/main/java/com/coda/mobileui/CodaSheet.kt")
+                ?.let(::code)
+        assumeTrue("找不到 CodaSheet.kt 源码，跳过源码级守卫", code != null)
+
+        // dismiss() 必须先问当前页：给了 onCloseRequestBlock 就走它，而不是直接关卡片。
+        val dismiss = functionBody(code!!, "fun dismiss()")
+        assertTrue("#1097：CodaSheet 里找不到 dismiss()", dismiss != null)
+        assertTrue(
+            "#1097：dismiss() 应当先让当前页接管关闭手势（onCloseRequestBlock）",
+            dismiss!!.contains("onCloseRequestBlock") &&
+                dismiss.indexOf("onCloseRequestBlock") < dismiss.indexOf("isShowing = false"),
+        )
+
+        // 每页重建时复位，否则子页的接管会带到下一页。
+        val apply = functionBody(code, "private fun applyNextPage(")
+        assertTrue("#1097：找不到 applyNextPage()", apply != null)
+        assertTrue(
+            "#1097：换页时必须复位 onCloseRequestBlock，不能带到下一页",
+            apply!!.contains("onCloseRequestBlock = null"),
+        )
+
+        // OAuthSheet 的「登录站点」页确实接上了：点遮罩/返回退回授权流程。
+        val oauth =
+            source("app/src/main/java/com/coda/mobileui/OAuthSheet.kt")
+                ?.let(::code)
+        assumeTrue("找不到 OAuthSheet.kt 源码，跳过源码级守卫", oauth != null)
+        assertTrue(
+            "#1097：「登录站点」选择页要接管关闭手势，退回授权流程而不是关掉整条登录",
+            oauth!!.contains("onCloseRequest { hostSheet.navigate { bindStepPage() } }"),
+        )
+    }
+
+    @Test
     fun `原先的关卡片再开一张写法已经不存在`() {
         val main = mainActivity()
         assumeTrue("找不到 MainActivity.kt 源码，跳过源码级守卫", main != null)

@@ -100,8 +100,13 @@ class OAuthSheet(
      */
     private var realm: String = "cn"
 
-    /** 关闭清理只挂一次：navigate 换页不会清 onDismiss 链（见 bindStepPage）。 */
-    private var teardownRegistered = false
+    /**
+     * 已经挂过关闭清理的那张卡：navigate 换页不会清 onDismiss 链，来回换页会重复挂。
+     *
+     * 记的是卡片而不是布尔旗标（OCR 复审）：一旦将来对第二张卡再走 bindStepPage，
+     * 布尔旗标会跳过注册，那张卡关闭时 teardown 不执行，轮询与 WebView 全泄漏。
+     */
+    private var teardownOn: CodaSheet? = null
     private val needsRealm: Boolean
         get() = OAuthProviders.usesWorkBuddyGateway(provider.id)
     private val primary: Int
@@ -135,9 +140,9 @@ class OAuthSheet(
         primaryAction("继续") { self -> onPrimary(self) }
         secondaryAction("取消") { self -> self.dismiss() }
         // onDismiss 是叠加链、navigate 也不清空它：站点选择来回换页会每次再挂一条，
-        // 虽然 teardown 幂等，但没必要让关闭时跑一长串。只注册一次。
-        if (!teardownRegistered) {
-            teardownRegistered = true
+        // 虽然 teardown 幂等，但没必要让关闭时跑一长串。同一张卡只注册一次。
+        if (teardownOn !== this) {
+            teardownOn = this
             onDismiss { teardown() }
         }
     }
@@ -221,6 +226,9 @@ class OAuthSheet(
                             hostSheet.navigate {
                                 title("登录站点")
                                 secondaryAction("返回") { it.navigate { bindStepPage() } }
+                                // 点遮罩 / 按返回不该把整条登录流程收掉（原来选择器是
+                                // 独立卡片，关掉只是关选择器）：退回授权流程那一页（#1097）。
+                                onCloseRequest { hostSheet.navigate { bindStepPage() } }
                                 content { col2 -> renderRealmPicker(col2) }
                             }
                         }
@@ -236,7 +244,7 @@ class OAuthSheet(
      * 选中站点后要能退回免责声明那一页，两页共用同一份行描述。
      */
     private fun renderRealmPicker(column: LinearLayout) {
-        column.removeAllViews()
+        // 内容列由 CodaSheet.rebuildPage 清空后传进来，这里不再重复清（OCR 复审）。
         val group = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
         column.addView(group)
         val options = listOf("国内版（copilot.tencent.com）", "国际版（workbuddy.ai）")
