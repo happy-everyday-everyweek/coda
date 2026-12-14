@@ -4616,7 +4616,6 @@ class SettingsDetailActivity :
 
     // ------------------------------------------------------------ 手机控制
 
-    /** 手机控制开关：启停本地 MCP 服务器、同步内核配置，并重启核心使配置生效。 */
     /**
      * 手机控制首次开启前的一次性说明（#1115）。
      *
@@ -4658,6 +4657,7 @@ class SettingsDetailActivity :
             }.show()
     }
 
+    /** 手机控制开关：启停本地 MCP 服务器、同步内核配置，并重启核心使配置生效。 */
     private fun applyPhoneControl(enable: Boolean) {
         val err = PhoneControl.applyEnabled(this, enable)
         // OCR #819：开关是否达成以持久化状态为准；配置同步失败只是附加警告，
