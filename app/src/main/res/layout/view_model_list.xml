@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   模型列表面板：默认隐藏，只有点击卡片上的模型名才会展开。
-  顶部是“选择模型”，下面一条“默认 / 推荐模型集”，再下面是具体模型项。
+  顶部是“选择模型”，下面一条“默认”，再下面是具体模型项。
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/model_panel"

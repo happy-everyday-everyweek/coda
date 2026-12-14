@@ -126,8 +126,9 @@ object BrowserControl {
      *
      * 注意这是**当前**存活状态，不是「曾经起来过」：`detachActivity()` 与
      * `setEnabled(false)` 都会经 `destroyEngine()` 把 web 置空——旋转屏幕也是。
-     * 所以旋转后副标题会短暂回到未就绪，这正是用户那一刻真实看到的状态：
-     * 下一次进设置页或下一条命令会重建引擎。
+     * 而引擎是**懒启动**的：进设置页不会重建它（只有 `attachActivity()` 与
+     * 运行中的命令会），所以副标题在「当前没有实例」时可能一直停在那里，
+     * 而下一条命令照样能起来。因此调用方不该把 false 说成故障。
      */
     fun isEngineReady(): Boolean = web != null
 

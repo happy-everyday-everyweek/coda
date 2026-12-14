@@ -4622,7 +4622,9 @@ class SettingsDetailActivity :
      * 原来「读取屏幕、点击、输入、滑动」这串能力说明常驻在开关副标题里，
      * 与开关说的是同一件事。删掉之后真正需要用户知道的只剩安全边界：
      * 默认关闭、随时可停、只在本机回环上跑。
-     * 勾「不再提示」后不再出现；取消则保持关闭，不静默改状态。
+     * 勾「不再提示」后不再出现——启用成功时记住；取消/点外部时也记住（那是
+     * 对卡片的明确选择）。但启用**失败**时不留标记：开关没达成，安全说明还没
+     * 真正生效过，下次再点还应看到它。取消本身不会静默改开关状态。
      */
     private fun showPhoneControlNotice() {
         var dontAskAgain = false
@@ -4649,9 +4651,15 @@ class SettingsDetailActivity :
                 applied = true
                 sheet.dismiss()
                 applyPhoneControl(true)
+                // 只有真的启用成功才算「说过并采纳了」：applyPhoneControl 失败时
+                // 开关没达成，用户会再点一次，那时卡片还得在（OCR #1127）。
+                if (dontAskAgain && PhoneControl.isEnabled(this)) {
+                    store.phoneControlNoticeDismissed = true
+                }
             }.onDismiss {
-                // 「不再提示」与「是否现在启用」是两件事：勾了再取消也不该再弹。
-                if (dontAskAgain) store.phoneControlNoticeDismissed = true
+                // 勾了「不再提示」却没有选择启用（取消 / 点外部 / 返回）：那是用户
+                // 对这张卡片的明确选择，与「是否现在启用」是两件事，照样记住。
+                if (dontAskAgain && !applied) store.phoneControlNoticeDismissed = true
                 // 没有真的开启：开关已经被拨开，把它拉回真实状态。
                 if (!applied) renderPage()
             }.show()
