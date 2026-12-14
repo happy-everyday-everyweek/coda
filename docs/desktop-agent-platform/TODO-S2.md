@@ -52,7 +52,7 @@ S2-00 基线/审查/状态模型
 | S2-0001 | IMPLEMENTED | 记录 PR #13 当前 head、CI、审查发现和“不合并”约束（见 [BASELINE.md](./BASELINE.md)） | S2-DOC-001 |
 | S2-0002 | IMPLEMENTED | 将第一阶段每个未验收项标记由 S2 接管；去重 TODO/Gate（见 [BASELINE.md](./BASELINE.md) §2） | S2-DOC-002 |
 | S2-0003 | IMPLEMENTED | 统一任务状态：`implemented/tested/verified/released` 与 `DONE` 的门槛，清理“代码在但真机未测即 DONE”（见 §0 词表） | S2-DOC-002/003 |
-| S2-0004 | IMPLEMENTED | SPEC-S2 / ACCEPTANCE-S2 / TODO-S2 / BASELINE / PR13-REVIEW 均在库，`PR13-REVIEW.md` 链接 PR #13 审查记录，`BASELINE.md` 记录分支与未合并状态。本轮修正了 `BASELINE.md` 过期的 dev 基线（`b54e4dfc` → `ed9777ca`，期间多次同步 dev）。**未完成**：S2-DOC-004 的版本表（目标/记忆/人工接管/Rust 迁移规则变更）仍需逐条核对旧文案是否已标被替代 | S2-DOC-001/004 |
+| S2-0004 | IMPLEMENTED / TESTED(Docs) | SPEC-S2 / ACCEPTANCE-S2 / TODO-S2 / BASELINE / PR13-REVIEW 均在库，`PR13-REVIEW.md` 链接 PR #13 审查记录，`BASELINE.md` 记录分支与未合并状态（本轮修正过期 dev 基线 `b54e4dfc` → `ed9777ca`）。**S2-DOC-004 已完成**：新增 `RULE-VERSIONS.md` 版本表，逐条记录「自主边界与人工接管（替代）/ 目标系统（新增）/ 长期记忆（新增）/ Rust 核心迁移（新增）」四类规则变更，每条指向 `SPEC.md` 与 `SPEC-S2.md` 的具体章节；`SPEC.md` §10.3 与 §10.4 末条已就地标注「已被替代」，原文保留可追溯 | S2-DOC-001/004 |
 | S2-0005 | IMPLEMENTED | 建立可追溯验收证据目录、模板和 CI artifact 命名；记录每个 Gate 的负责人（见 [EVIDENCE.md](./EVIDENCE.md)） | S2-DOC-003 |
 
 ## 4. S2-01：Canonical 契约与数据迁移
