@@ -25,7 +25,8 @@ import java.util.function.Supplier;
 /** Named colors, otherwise known as tokens, or roles, in the Material Design system. */
 public final class MaterialDynamicColors {
 
-  private static final ColorSpec colorSpec = new ColorSpec2021();
+  // 走工厂而不是直接 new ColorSpec2021()：规范版本的选择只应该有一个出处。
+  private static final ColorSpec colorSpec = ColorSpecs.get();
 
   @NonNull
   public DynamicColor highestSurface(@NonNull DynamicScheme s) {

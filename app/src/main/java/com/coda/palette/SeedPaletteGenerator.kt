@@ -1,19 +1,3 @@
-/*
- * Copyright 2021 Google LLC
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package com.coda.palette
 
 import com.coda.palette.dynamiccolor.DynamicScheme
@@ -55,6 +39,9 @@ object SeedPaletteGenerator {
      * @param isDark 是否深色。true 时同一角色的 tone 会整体反向。
      * @param contrastLevel 对比度档位，用 [CONTRAST_LOW] / [CONTRAST_STANDARD] /
      *   [CONTRAST_HIGH]。
+     * @throws IllegalArgumentException contrastLevel 是 NaN。上游 `ContrastCurve.get()` 拿
+     *   NaN 过一遍比较会全部落到 else 分支，静默返回高对比度的值；接偏好设置或 Java 调用方
+     *   时这种输入是可能的，所以在这一层直接拒掉，而不是给出一套没人预期的色板。
      */
     @JvmStatic
     @JvmOverloads
@@ -64,6 +51,7 @@ object SeedPaletteGenerator {
         isDark: Boolean = false,
         contrastLevel: Double = CONTRAST_STANDARD,
     ): SeedPalette {
+        require(!contrastLevel.isNaN()) { "contrastLevel 不能是 NaN" }
         val scheme = style.scheme(Hct.fromInt(seedArgb), isDark, contrastLevel)
         return fromScheme(scheme)
     }

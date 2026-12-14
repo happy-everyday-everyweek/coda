@@ -20,6 +20,7 @@ import com.coda.palette.hct.Hct
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -265,6 +266,23 @@ class SeedPaletteGeneratorTest {
         assertEquals(PaletteStyle.DEFAULT, PaletteStyle.fromId("no_such_style"))
         assertEquals(PaletteStyle.DEFAULT, PaletteStyle.fromId(null))
         assertEquals(PaletteStyle.DEFAULT, PaletteStyle.fromId(""))
+    }
+
+    /**
+     * NaN 对比度必须在入口被拒。
+     *
+     * 上游 `ContrastCurve.get()` 对 NaN 的所有比较都不成立，会静默返回高对比度的值：
+     * 不报错，但给出的是一套没人要求的色板。接偏好设置或 Java 调用方时这种输入是可能的，
+     * 所以这一层直接抛，而不是静默降级。
+     */
+    @Test
+    fun `NaN contrast level is rejected`() {
+        try {
+            SeedPaletteGenerator.generate(SeedPaletteGolden.SEED, contrastLevel = Double.NaN)
+            fail("NaN 对比度应抛 IllegalArgumentException")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message.orEmpty().contains("NaN"))
+        }
     }
 
     // ---------------------------------------------------------------
