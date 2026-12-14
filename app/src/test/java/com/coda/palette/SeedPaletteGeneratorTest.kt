@@ -16,9 +16,13 @@
 
 package com.coda.palette
 
+import com.coda.palette.dynamiccolor.ColorSpec
+import com.coda.palette.dynamiccolor.ColorSpecs
 import com.coda.palette.hct.Hct
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -283,6 +287,37 @@ class SeedPaletteGeneratorTest {
         } catch (expected: IllegalArgumentException) {
             assertTrue(expected.message.orEmpty().contains("NaN"))
         }
+    }
+
+    /**
+     * 只带 SPEC_2021 实现，所以请求 2025/2026 必须当场报错。
+     *
+     * 静默返回 2021 会让调用方拿到「用 2021 算法算出来的 2025 色板」：颜色是错的，
+     * 却没有任何信号。宁可炸在构造处，也不要在取色时给错值。
+     */
+    @Test
+    fun `unsupported spec versions are rejected`() {
+        for (version in listOf(ColorSpec.SpecVersion.SPEC_2025, ColorSpec.SpecVersion.SPEC_2026)) {
+            try {
+                ColorSpecs.get(version)
+                fail("$version 应被拒绝")
+            } catch (expected: IllegalArgumentException) {
+                assertTrue(expected.message.orEmpty().contains("not supported"))
+            }
+        }
+        // SPEC_2021 正常返回，且两次拿到的是同一个实例（规范是无状态的单例）。
+        assertNotNull("SPEC_2021 应正常返回", ColorSpecs.get(ColorSpec.SpecVersion.SPEC_2021))
+        assertSame(
+            ColorSpecs.get(),
+            ColorSpecs.get(ColorSpec.SpecVersion.SPEC_2021),
+        )
+    }
+
+    /** 本移植的 scheme 规范版本恒为 SPEC_2021，与 ColorSpecs 实际提供的实现一致。 */
+    @Test
+    fun `generated schemes report the spec version they actually use`() {
+        val scheme = PaletteStyle.TONAL_SPOT.scheme(Hct.fromInt(SeedPaletteGolden.SEED), false, 0.0)
+        assertEquals(ColorSpec.SpecVersion.SPEC_2021, scheme.specVersion)
     }
 
     // ---------------------------------------------------------------

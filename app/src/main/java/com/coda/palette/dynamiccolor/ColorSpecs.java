@@ -32,7 +32,18 @@ public final class ColorSpecs {
   }
 
   public static final ColorSpec get(SpecVersion specVersion, boolean isExtendedFidelity) {
-    // 只保留 SPEC_2021：2025/2026 两档规范体积约 120 KB，本期不需要。
+    // 只保留 SPEC_2021：2025/2026 两档规范的实现已从本移植里删掉（约 120 KB）。
+    // 请求别的版本就必须失败，不能静默返回 2021：那样调用方拿到的是"用 2021 算法算出来的
+    // 2025 色板"，颜色是错的却没有任何信号。留 SpecVersion 枚举值是为了让不支持的请求
+    // 能在编译期写出来、在运行期明确报错。
+    if (specVersion != SpecVersion.SPEC_2021 || isExtendedFidelity) {
+      throw new IllegalArgumentException(
+          "specVersion "
+              + specVersion
+              + " (isExtendedFidelity="
+              + isExtendedFidelity
+              + ") is not supported in this build; only SPEC_2021 is available.");
+    }
     return SPEC_2021;
   }
 

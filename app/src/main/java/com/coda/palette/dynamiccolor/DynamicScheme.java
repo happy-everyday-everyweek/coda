@@ -210,21 +210,24 @@ public class DynamicScheme {
   }
 
   /**
-   * Returns the spec version to use for the given variant. If the variant is not supported by the
-   * given spec version, the fallback spec version is returned.
+   * 本移植只带 SPEC_2021 的实现，所以规范版本恒为 [SpecVersion#SPEC_2021]。
+   *
+   * <p>上游在这里按 variant 做 2025/2026 的回落，但本移植把这两档实现删掉了。保留上游那套
+   * 回落逻辑会留下一个自相矛盾的状态：{@code scheme.specVersion} 被记成 SPEC_2025，而
+   * {@code DynamicColor.getHct}/{@code getTone} 拿它去 ColorSpecs 要规范时，要么按 2021 算
+   * （颜色错但无声），要么被 ColorSpecs 拒绝（建 scheme 时没报错、取色时才炸）。两种都不好，
+   * 所以这里收回落，并在入口就把不支持的请求挡掉。
+   *
+   * @throws IllegalArgumentException 请求了 SPEC_2021 以外的版本，或用了只存在于 2025/2026 的
+   *   变体 {@link Variant#CMF}
    */
   private static SpecVersion maybeFallbackSpecVersion(
       SpecVersion specVersion, Variant variant, Platform platform) {
     if (variant == Variant.CMF) {
-      return specVersion;
+      throw new IllegalArgumentException("Variant.CMF is not supported in this build: it requires SPEC_2025/2026, which are not vendored here.");
     }
-    if (variant == Variant.EXPRESSIVE
-        || variant == Variant.VIBRANT
-        || variant == Variant.TONAL_SPOT
-        || variant == Variant.NEUTRAL
-        || (platform == Platform.WATCH && variant == Variant.CONTENT)) {
-      return specVersion == SpecVersion.SPEC_2026 ? SpecVersion.SPEC_2025 : specVersion;
-    }
+    // 复用 ColorSpecs 的校验，让"哪些版本受支持"仍然只有一个出处。
+    ColorSpecs.get(specVersion);
     return SpecVersion.SPEC_2021;
   }
 
