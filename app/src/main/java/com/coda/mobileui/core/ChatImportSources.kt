@@ -274,56 +274,75 @@ internal object ChatImportSources {
                 }
             }
 
-            "codex" -> {
-                val units = names.filter(entryPredicate(adapterId) ?: { false })
+            else -> {
+                // 三个按条目走的来源共用同一段循环：过滤 → 截断 → 取消检查
+                // → 有界读取 → 解析 → 可用性检查 → 进度。原先每个来源抄一份，
+                // 差别只在解析函数与读取上限上；分开写会各自漂移（例如新加的
+                // 取消检查漏了一半），也容易把「显示 N 条、导进 0 条」这种
+                // 识别/收集不一致的坑重新挖出来。
+                val predicate = entryPredicate(adapterId)
+                val parse = entryParser(adapterId, reasons, degradations)
+                if (predicate == null || parse == null) {
+                    reasons.add("暂不支持的来源：$adapterId")
+                    return
+                }
+                val units = names.filter(predicate)
+                val total = minOf(units.size, limit)
                 units.take(limit).forEach { name ->
                     if (runCatching { isCancelled() }.getOrDefault(true)) return
                     val text =
-                        zip.readEntryText(name, DeepSeekImport.MAX_HEAP_ENTRY_BYTES) ?: run {
+                        zip.readEntryText(name, parse.budget) ?: run {
                             reasons.add("$name：条目过大或读取失败")
                             return@forEach
                         }
-                    val doc = ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
+                    val doc = parse.parse(text, name) ?: return@forEach
                     if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
-                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
+                    runCatching { onProgress(out.size, total) }
+                }
+            }
+        }
+    }
+
+    /** 按条目导入的来源：读多大、怎么解析。 */
+    private class EntryParser(
+        val budget: Long,
+        val parse: (String, String) -> Interchange.Document?,
+    )
+
+    /**
+     * 每个「一个文件一个会话」的来源怎么读与怎么解析。
+     *
+     * 与 [entryPredicate] 成对：识别阶段只数条目，收集阶段才真要解析，
+     * 但两边的条目判断必须来自同处。
+     */
+    private fun entryParser(
+        adapterId: String,
+        reasons: MutableList<String>,
+        degradations: Interchange.Degradations,
+    ): EntryParser? =
+        when (adapterId) {
+            "codex" -> {
+                EntryParser(DeepSeekImport.MAX_HEAP_ENTRY_BYTES) { text, _ ->
+                    ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
                 }
             }
 
             "claude_code" -> {
-                val units = names.filter(entryPredicate(adapterId) ?: { false })
-                units.take(limit).forEach { name ->
-                    if (runCatching { isCancelled() }.getOrDefault(true)) return
-                    val text =
-                        zip.readEntryText(name, DeepSeekImport.MAX_HEAP_ENTRY_BYTES) ?: run {
-                            reasons.add("$name：条目过大或读取失败")
-                            return@forEach
-                        }
-                    val doc = ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
-                    if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
-                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
+                EntryParser(DeepSeekImport.MAX_HEAP_ENTRY_BYTES) { text, _ ->
+                    ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
                 }
             }
 
             "interchange" -> {
-                val units = names.filter(entryPredicate(adapterId) ?: { false })
-                units.take(limit).forEach { name ->
-                    if (runCatching { isCancelled() }.getOrDefault(true)) return
-                    val text =
-                        zip.readEntryText(name, MAX_AGGREGATE_BYTES) ?: run {
-                            reasons.add("$name：条目过大或读取失败")
-                            return@forEach
-                        }
-                    val doc = parseInterchange(text, name, reasons) ?: return@forEach
-                    if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
-                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
+                EntryParser(MAX_AGGREGATE_BYTES) { text, name ->
+                    parseInterchange(text, name, reasons, degradations)
                 }
             }
 
             else -> {
-                reasons.add("暂不支持的来源：$adapterId")
+                null
             }
         }
-    }
 
     private fun collectBare(
         file: File,
@@ -351,7 +370,7 @@ internal object ChatImportSources {
                 }
 
                 "interchange" -> {
-                    parseInterchange(text, file.name, reasons)
+                    parseInterchange(text, file.name, reasons, degradations)
                 }
 
                 "chatgpt" -> {
@@ -385,6 +404,7 @@ internal object ChatImportSources {
         text: String,
         name: String,
         reasons: MutableList<String>,
+        degradations: Interchange.Degradations,
     ): Interchange.Document? {
         val json =
             runCatching { JSONObject(text) }.getOrNull() ?: run {
@@ -393,7 +413,12 @@ internal object ChatImportSources {
             }
         // bundle 形态：payload 是文档正文，sha256 是它的指纹。
         val payload = json.optString("payload")
-        if (payload.isNotEmpty() && json.has("sha256")) {
+        if (payload.isNotEmpty()) {
+            // 只要有 payload 就必须校验，不再要求 sha256 字段存在：
+            // bundleIntact 对缺失/空摘要返回 false（fail-closed），
+            // 而旧写法的 `&& json.has("sha256")` 是 fail-open——把摘要字段
+            // 删掉就能跳过指纹校验，最后靠 v1 结构检查拦住、报成
+            // 「不是 Interchange v1 文档」，把校验失败说成了格式问题。
             if (!Interchange.bundleIntact(payload, json.optString("sha256"))) {
                 reasons.add("$name：bundle 指纹校验未通过")
                 return null
@@ -403,12 +428,12 @@ internal object ChatImportSources {
                     reasons.add("$name：bundle 正文无法解析")
                     return null
                 }
-            return Interchange.parse(inner) ?: run {
+            return Interchange.parse(inner, degradations) ?: run {
                 reasons.add("$name：不是 Interchange v1 文档")
                 null
             }
         }
-        return Interchange.parse(json) ?: run {
+        return Interchange.parse(json, degradations) ?: run {
             reasons.add("$name：不是 Interchange v1 文档")
             null
         }

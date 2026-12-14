@@ -1,7 +1,9 @@
 package com.coda.mobileui
 
 import android.app.Activity
+import android.os.SystemClock
 import android.widget.TextView
+import com.coda.mobileui.core.AppLog
 
 /**
  * 备份 / 导入的进度卡片（#1107）。
@@ -109,7 +111,10 @@ internal class BackupProgressSheet(
             // 百分比变化必须无条件通过：回滚点建完是 100%，紧接着的导入从 0 开始，
             // 只按时间窗口判会把新阶段的前几次回调全丢掉，条目行停在旧文字上。
             val percent = (fraction.coerceIn(0f, 1f) * 100).toInt()
-            val now = System.currentTimeMillis()
+            // 必须用单调钟：System.currentTimeMillis 会被 NTP/手动改时间往回拨，
+            // 那时 now - lastAt 变负，整段回调都会被判成「没到时间」而丢掉，
+            // 进度条与条目行一直冻着，直到墙钟追上来。
+            val now = SystemClock.uptimeMillis()
             val changed = percent != lastPercent
             if (!changed && now - lastAt < 120) return@ui
             lastAt = now
@@ -138,8 +143,12 @@ internal class BackupProgressSheet(
             // 用户已经自己关掉时不能再 return：进度条还在树上、sheet 还占着
             // dismissed 状态，必须把 closed/finish 收干净。重复调用是幂等的。
             closed = true
+            // 吞掉也要留痕：这两步失败的表现是「进度卡片关不掉」，
+            // 不留日志就只能靠复现去猜。
             runCatching { log.finish() }
+                .onFailure { AppLog.w("BackupProgressSheet", "停进度条失败：${it.message}") }
             runCatching { sheet.dismiss() }
+                .onFailure { AppLog.w("BackupProgressSheet", "关卡片失败：${it.message}") }
         }
     }
 

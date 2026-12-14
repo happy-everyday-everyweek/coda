@@ -2165,16 +2165,24 @@ class SettingsDetailActivity :
                         val rollbackResult = BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }
                         rolledBack = rollbackResult.isSuccess
                     }
-                    // 成功、或回滚已完成：删掉本次建的这份回滚点。
+                    // 导入写完就立刻落「已完成」标记（#1107），早于任何清理：
+                    // 清理会失败，进程也可能在「写完」与「删点」之间被强杀。
+                    // 没有这个标记，下次启动的 recoverPending 会把一次成功的导入
+                    // 当成没做完整体回滚掉。
+                    if (succeeded) BackupRollback.commit(this)
+                    // 删回滚点的条件不对称，别合并：
                     //
-                    // 只在 rollbackAvailable 时删：本次没建成点（create 失败）时目录里若还有
-                    // 上一次导入的旧快照，它对应的是更早的状态，删掉就是毁掉唯一可恢复的副本。
-                    // 留着它由启动时的 recoverPending 接手——那条路径本来就会处理残留。
+                    // - 成功：无条件删。此时目录里留着的任何快照（本次建的、或上一次
+                    //   遗留的）对应的都是导入前的状态，留着只会让下次启动把刚导好的
+                    //   数据整体退回去。
+                    // - 回滚完成：只在本次确实建了点时删——本次没建成而目录里有旧快照，
+                    //   那份是更早状态的唯一副本，该留给用户，不该由我们销毁。
+                    // - 失败且没回滚成：什么都不删，留着给下次启动的 recoverPending。
                     //
                     // 必须包 runCatching：删文件抛错时若让线程直接死掉，
                     // 下面的收尾（关卡片、重启应用）就再也执行不到，
                     // 用户会停在一个核心已停止、进度卡片不动的界面上。
-                    if ((succeeded || rolledBack) && rollbackAvailable) {
+                    if (succeeded || (rolledBack && rollbackAvailable)) {
                         runCatching { BackupRollback.discard(this) }
                     }
                     runOnUiThread {

@@ -123,6 +123,11 @@ internal object BackupRollback {
             tmp.outputStream().use { out ->
                 DataBackup.writeRollbackPackage(ctx, out, willRestore, onProgress)
             }
+            // 先删旧元信息再换包：两者分两次 rename，进程可能死在中间。
+            // 死在「包已换新、元信息还是旧的」那一刻，旧元信息写的是上一次导入的分类，
+            // isUsable 会放行并拿错的分类去恢复——比不恢复更糟。先删掉元信息，
+            // 中间态的 isUsable 必然为 false，只会被当成残局处理。
+            runCatching { metaFile(ctx).delete() }
             // 先写临时文件再改名：写到一半失败时不能留下一个看起来可用的回滚点，
             // 否则失败路径会拿一个截断的包去恢复，把半截状态变成更糟的状态。
             if (!tmp.renameTo(target)) {
@@ -160,6 +165,9 @@ internal object BackupRollback {
             // 恰好把「导入失败就半截状态」这个原始问题重新造出来。
             // 成功路径靠 renameTo 原子替换 target，本来就不需要失败路径参与清理。
             runCatching { tmp.delete() }
+            // metaTmp 也要清：writeText 本身抛错（ENOSPC 正是要防的场景）时
+            // 会留下一个半截的 rollback-point.json.tmp，之后没有别的路径会删它。
+            runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
             AppLog.w(TAG, "回滚点创建失败：${t.message}")
             Outcome.Skipped("回滚点创建失败（${t.message ?: "未知错误"}）；本次导入失败将无法自动回滚")
         }
@@ -216,7 +224,31 @@ internal object BackupRollback {
     fun discard(ctx: Context) {
         runCatching { pointFile(ctx).delete() }
         runCatching { metaFile(ctx).delete() }
+        runCatching { commitFile(ctx).delete() }
+        runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
     }
+
+    /**
+     * 标记「这次导入已经写完了」。
+     *
+     * 必须在 importPackage 返回成功后**立刻**写，早于任何清理动作：清理
+     * （[discard]）会失败，进程也可能在「导入写完」与「删回滚点」之间被强杀。
+     * 没有这个标记，下次启动的 [recoverPending] 会把一次**成功**的导入当成
+     * 「没做完」整体回滚掉，还告诉用户导入失败了——那比不恢复更糟。
+     *
+     * 写完标记之后才动回滚点本身：标记不落盘时宁可留着点让下次重新判断。
+     */
+    fun commit(ctx: Context): Boolean =
+        runCatching {
+            pointDir(ctx).mkdirs()
+            commitFile(ctx).writeText("1")
+            true
+        }.getOrElse {
+            AppLog.w(TAG, "写导入完成标记失败：${it.message}")
+            false
+        }
+
+    private fun commitFile(ctx: Context): File = File(pointDir(ctx), COMMIT_NAME)
 
     /**
      * 启动时恢复未完成的导入（#1107）。
@@ -231,6 +263,13 @@ internal object BackupRollback {
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
     fun recoverPending(ctx: Context): Boolean {
+        // 上次导入其实已经写完了，只是没来得及删回滚点：不能再回滚，
+        // 否则等于把一次成功的导入静默撤销。只清掉这份完好的点。
+        if (isUsable(ctx) && commitFile(ctx).isFile) {
+            AppLog.i(TAG, "回滚点对应一次已完成的导入，丢弃而不是回滚")
+            discard(ctx)
+            return false
+        }
         // 包在、元信息读不出：这不是「没有回滚点」，而是一个残局。不能恢复
         // （不知道覆盖了哪几类），也不能悄悄丢掉——留下并如实告知。
         if (hasPoint(ctx) && !isUsable(ctx)) {
@@ -291,6 +330,9 @@ internal object BackupRollback {
     }
 
     private const val NOTICE_NAME = "rollback-notice.txt"
+
+    /** 导入完成标记：存在即表示上一次导入已写完，启动时不得回滚。 */
+    private const val COMMIT_NAME = "rollback-committed"
 
     private const val TAG = "BackupRollback"
 }
