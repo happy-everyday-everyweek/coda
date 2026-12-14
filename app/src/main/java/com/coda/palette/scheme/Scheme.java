@@ -787,7 +787,10 @@ public class Scheme {
 
   @Override
   public int hashCode() {
-    int result = System.identityHashCode(this);
+    // 本方法在上游用 System.identityHashCode(this) 起头，而 equals() 只比下面这 29 个
+    // 颜色字段，两者不一致：字段相同的两个实例会得到不同哈希，放进 HashMap/HashSet
+    // 里按等值查不到。这里改成常量种子，让哈希只由参与 equals 的字段决定。
+    int result = 1;
     result = 31 * result + primary;
     result = 31 * result + onPrimary;
     result = 31 * result + primaryContainer;

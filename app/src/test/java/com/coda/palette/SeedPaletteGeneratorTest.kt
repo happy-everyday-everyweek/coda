@@ -19,6 +19,7 @@ package com.coda.palette
 import com.coda.palette.dynamiccolor.ColorSpec
 import com.coda.palette.dynamiccolor.ColorSpecs
 import com.coda.palette.hct.Hct
+import com.coda.palette.scheme.Scheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -26,6 +27,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.HashSet
 
 /**
  * 第 1 期验收标准：给定种子色，生成器输出的每个角色都必须与 material-color-utilities
@@ -320,9 +322,65 @@ class SeedPaletteGeneratorTest {
         assertEquals(ColorSpec.SpecVersion.SPEC_2021, scheme.specVersion)
     }
 
+    /**
+     * 遗留的 [Scheme] 类：equals() 只比颜色字段，hashCode() 就必须由同一组字段算出来。
+     *
+     * 上游这份实现用 `System.identityHashCode(this)` 给哈希起头，字段相同的两个实例
+     * 哈希不同，违反 equals/hashCode 契约，放进 HashMap/HashSet 里按等值查不到。
+     * 生成器实际走的是按身份比较的 [DynamicScheme] 体系，不受影响；这条单独钉住
+     * Scheme 自己的契约。
+     */
+    @Test
+    fun `legacy Scheme equals and hashCode agree`() {
+        val colors = SeedPaletteGolden.flatten(seedPalette())
+        val a = schemeOf(colors)
+        val b = schemeOf(colors)
+        assertTrue("字段相同的两个 Scheme 应相等", a == b)
+        assertEquals("等值实例必须有相同 hashCode", a.hashCode(), b.hashCode())
+        assertEquals("同一实例放进 HashSet 只应留下一个", 1, hashSetOf(a, b).size)
+    }
+
     // ---------------------------------------------------------------
     // helpers
     // ---------------------------------------------------------------
+
+    private fun seedPalette(): SeedPalette = SeedPaletteGenerator.generate(SeedPaletteGolden.SEED)
+
+    /** 用 27 个色值里的前 23 个构造遗留的 [Scheme]（它没有 tertiary 之后的角色）。 */
+    private fun schemeOf(colors: List<Int>): Scheme {
+        val rest = IntArray(6) { colors[it] }
+        return Scheme(
+            colors[0],
+            colors[1],
+            colors[2],
+            colors[3],
+            colors[4],
+            colors[5],
+            colors[6],
+            colors[7],
+            colors[8],
+            colors[9],
+            colors[10],
+            colors[11],
+            colors[12],
+            colors[13],
+            colors[14],
+            colors[15],
+            colors[16],
+            colors[17],
+            colors[18],
+            colors[19],
+            colors[20],
+            colors[21],
+            colors[22],
+            rest[0],
+            rest[1],
+            rest[2],
+            rest[3],
+            rest[4],
+            rest[5],
+        )
+    }
 
     private fun hex(argb: Int): String = "#%06X".format(argb and 0xFFFFFF)
 
