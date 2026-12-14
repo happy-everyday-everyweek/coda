@@ -158,9 +158,21 @@ jobs:
             "+refs/heads/main:refs/remotes/origin/main"
             "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           )
-          if ! git -C "$PRECHECK" "${GIT_AUTH[@]}" fetch -q --no-tags origin "${FETCH_REFS[@]}"; then
+          # 逐个拉：某个上游分支不存在（比如只有 dev、没有 main）不应该让整次判定作废。
+          # 一个都没拉到才按原逻辑审查。
+          FETCHED=0
+          for ref in "${FETCH_REFS[@]}"; do
+            if git -C "$PRECHECK" "${GIT_AUTH[@]}" fetch -q --no-tags --depth=1 origin "+${ref#+}" 2>/dev/null; then
+              FETCHED=$((FETCHED + 1))
+            fi
+          done
+          if [ "$FETCHED" -eq 0 ]; then
             echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
             exit 0
+          fi
+          if ! git -C "$PRECHECK" "${GIT_AUTH[@]}" fetch -q --no-tags --unshallow origin 2>/dev/null; then
+            # 不必失败：判定会自己发现历史不全并退回原逻辑。
+            echo "::notice::未能取到完整历史，判定会按原逻辑审查。"
           fi
 
           BASE_REV="refs/remotes/origin/${BASE_REF}"
