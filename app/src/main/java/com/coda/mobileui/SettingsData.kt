@@ -214,7 +214,9 @@ object SettingsData {
                 SettingRow.Value("浅色代码主题", SettingsStore.codeThemeName(store.codeThemeLightIndex), "code_theme_light"),
                 SettingRow.Value("深色代码主题", SettingsStore.codeThemeName(store.codeThemeDarkIndex), "code_theme_dark"),
                 SettingRow.Value("代码字号", store.codeFontSizeName(), "code_font_size"),
-                SettingRow.Toggle("显示行号", "在代码内容和差异视图中显示行号", store.showLineNumbers, "code_line_numbers"),
+                // 副标题原本把标题又说了一遍（#1115）；这里唯一需要补的是范围，
+                // 而范围已经由上面的「代码显示」分组标题说明了，所以留空。
+                SettingRow.Toggle("显示行号", "", store.showLineNumbers, "code_line_numbers"),
                 SettingRow.Toggle("长行自动换行", "代码内容过长时自动换行", store.wrapLongLines, "code_wrap"),
             ),
         )
@@ -763,7 +765,8 @@ object SettingsData {
             rows += SettingRow.Header("账号")
             rows += SettingRow.Value("已登录：@$login", "Coda 已连接到你的 GitHub", "")
             rows += SettingRow.Header("浏览")
-            rows += SettingRow.Value("仓库", "查看仓库列表、分支与 PR", "github_repos")
+            // 副标题「查看仓库列表、分支与 PR」描述的就是点进去必然看到的（#1115）。
+            rows += SettingRow.Value("仓库", "", "github_repos")
             rows += SettingRow.Header("管理")
             rows += SettingRow.Value("退出登录", "清除本机保存的访问令牌", "github_logout")
         }
@@ -1032,13 +1035,13 @@ object SettingsData {
         val accEnabled =
             PhoneAccessibilityService.isEnabledInSystem(ctx) || PhoneAccessibilityService.isEnabled()
         rows += SettingRow.Header("手机控制")
-        // 「服务状态」并进开关副标题（#1106）：它是只读状态，与开关表达同一件事，
-        // 但「已停止」是用户唯一的故障线索，所以并进去而不是删掉。
+        // 副标题只说状态，不再复述「能读屏、能点击」（#1115）：那串能力说明既长
+        // 又与开关表达同一件事，已挪到首次开启时的一次性卡片。
+        // 「已停止」必须留——它是故障时唯一的线索。
         rows +=
             SettingRow.Toggle(
                 "启用手机控制",
-                "让 Agent 通过无障碍服务操作本机屏幕：读取界面、点击、输入、滑动、截图 · " +
-                    PhoneControl.statusText(ctx),
+                PhoneControl.statusText(ctx),
                 enabled,
                 "phone_control_enable",
             )
@@ -1058,11 +1061,6 @@ object SettingsData {
             SettingRow.Value(
                 "调用方式",
                 "在对话中直接说，例如：帮我打开设置，找到电池，看看还剩多少电",
-            )
-        rows +=
-            SettingRow.Value(
-                "安全说明",
-                "仅本机回环访问 + 随机令牌；默认关闭，随时可停",
             )
         if (enabled) {
             rows += SettingRow.Value("重新同步配置", "重新写入内核 MCP 配置", "phone_control_sync")
@@ -1123,12 +1121,21 @@ object SettingsData {
     fun browser(ctx: Context): SettingsPage {
         val enabled = BrowserControl.isEnabled(ctx)
         val rows = ArrayList<SettingRow>()
-        // 「当前状态」与「引擎标识」删掉（#1106）：状态由上面的开关本身表达，
-        // coda-webview 是纯实现细节。开关开启但引擎起不来时，BrowserControl
-        // 没有独立的故障态可展示，失败路径仍由开关回调里的 snackbar 报出。
-        rows.add(SettingRow.Toggle("开启浏览器控制", "允许 Agent 驱动内置浏览器访问网页", enabled, "browser_enabled"))
+        // 「引擎标识 · coda-webview」是纯实现细节，删掉（#1106）。
+        // 但「开了开关、引擎却从没起来」这个状态必须留一个出口（#1115）：
+        // 那时每条命令都会回 backend_unavailable，用户否则完全看不出问题。
+        val engineState = if (BrowserControl.isEngineReady()) "运行中" else "待首次使用"
+        rows.add(
+            SettingRow.Toggle(
+                "开启浏览器控制",
+                "允许 Agent 驱动内置浏览器访问网页 · $engineState",
+                enabled,
+                "browser_enabled",
+            ),
+        )
         rows.add(SettingRow.Header("数据"))
-        rows.add(SettingRow.Value("清除浏览器数据", "清除", "browser_clear_data"))
+        // 副标题「清除」与标题逐字重复，删掉（#1115）。
+        rows.add(SettingRow.Value("清除浏览器数据", "", "browser_clear_data"))
         return SettingsPage("浏览器控制", rows)
     }
 
@@ -1278,7 +1285,9 @@ object SettingsData {
             "出现位置",
             listOf(
                 SettingRow.Header("会话页"),
-                SettingRow.Toggle("输入框上方", "会话页输入框上方的提示条", store.petInComposer, "pet_in_composer"),
+                // 副标题「会话页输入框上方的提示条」只是把标题展开（#1115），
+                // 而分组标题「会话页」已经交代了位置。
+                SettingRow.Toggle("输入框上方", "", store.petInComposer, "pet_in_composer"),
                 SettingRow.Header("设置页"),
                 SettingRow.Toggle("宠物设置页", "也就是宠物页顶部趴着的那只", store.petInSettings, "pet_in_settings"),
                 SettingRow.Toggle(
@@ -1542,7 +1551,8 @@ object SettingsData {
                 storageRow,
                 SettingRow.Header("操作"),
                 // Value 带 key 即可点击：这两个 key 由 SettingsDetailActivity 接。
-                SettingRow.Value("查看与导出", "在卡片里查看日志并复制或导出", "logs_view"),
+                // 副标题「在卡片里查看日志并复制或导出」只是把标题说长一遍（#1115）。
+                SettingRow.Value("查看与导出", "", "logs_view"),
                 SettingRow.Value("清空日志", "删除现有日志文件并重新开始", "logs_clear"),
                 SettingRow.Header("说明"),
                 SettingRow.Value(

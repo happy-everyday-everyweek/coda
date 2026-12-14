@@ -3,7 +3,7 @@
   同一张卡片承载两种内容：
   ① 强度页：档位名与模型名（无图标、无重置按钮），下方五档滑杆；
   ② 模型页：点模型名切换过来。
-  Max 档：整行隐去，只出现“更快消耗使用额度”，短暂显示后自动恢复。
+  Max 档：整行照常显示（标签写 Max，滑杆点亮星星），不再另加一句文字说明。
 -->
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -74,16 +74,6 @@
                             android:textColor="?attr/colorOnSurfaceVariant" />
                     </LinearLayout>
                 </LinearLayout>
-
-                <TextView
-                    android:id="@+id/strength_hint"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:text="@string/strength_hint"
-                    android:textAppearance="?attr/textAppearanceTitleMedium"
-                    android:textColor="?attr/colorPrimary"
-                    android:visibility="gone" />
             </FrameLayout>
 
             <com.coda.mobileui.StrengthSliderView

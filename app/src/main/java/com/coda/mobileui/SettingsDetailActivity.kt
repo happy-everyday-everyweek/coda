@@ -716,6 +716,12 @@ class SettingsDetailActivity :
             return
         }
         if (key == "phone_control_enable") {
+            // 第一次开启先讲一次安全边界（#1115）：原来这段常驻在设置页，
+            // 占掉半屏；关掉开关时不需要它，开关本身就是提示。
+            if (checked && !store.phoneControlNoticeDismissed) {
+                showPhoneControlNotice()
+                return
+            }
             applyPhoneControl(checked)
             return
         }
@@ -4611,6 +4617,47 @@ class SettingsDetailActivity :
     // ------------------------------------------------------------ 手机控制
 
     /** 手机控制开关：启停本地 MCP 服务器、同步内核配置，并重启核心使配置生效。 */
+    /**
+     * 手机控制首次开启前的一次性说明（#1115）。
+     *
+     * 原来「读取屏幕、点击、输入、滑动」这串能力说明常驻在开关副标题里，
+     * 与开关说的是同一件事。删掉之后真正需要用户知道的只剩安全边界：
+     * 默认关闭、随时可停、只在本机回环上跑。
+     * 勾「不再提示」后不再出现；取消则保持关闭，不静默改状态。
+     */
+    private fun showPhoneControlNotice() {
+        var dontAskAgain = false
+        var applied = false
+        CodaSheet(this)
+            .compact()
+            .title("启用手机控制之前")
+            .content { col ->
+                col.addView(
+                    sheetBodyText("开启后，Agent 可以在对话中读取屏幕内容并执行点击、输入、滑动、截图。"),
+                )
+                col.addView(
+                    sheetBodyText("服务仅在本机回环上运行，带随机令牌；默认关闭，随时可以停。"),
+                )
+                col.addView(
+                    CheckBox(this).apply {
+                        text = "不再提示"
+                        minHeight = dp(48)
+                        setOnCheckedChangeListener { _, on -> dontAskAgain = on }
+                    },
+                )
+            }.secondaryAction("取消") { sheet -> sheet.dismiss() }
+            .primaryAction("启用") { sheet ->
+                applied = true
+                sheet.dismiss()
+                applyPhoneControl(true)
+            }.onDismiss {
+                // 「不再提示」与「是否现在启用」是两件事：勾了再取消也不该再弹。
+                if (dontAskAgain) store.phoneControlNoticeDismissed = true
+                // 没有真的开启：开关已经被拨开，把它拉回真实状态。
+                if (!applied) renderPage()
+            }.show()
+    }
+
     private fun applyPhoneControl(enable: Boolean) {
         val err = PhoneControl.applyEnabled(this, enable)
         // OCR #819：开关是否达成以持久化状态为准；配置同步失败只是附加警告，

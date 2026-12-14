@@ -116,6 +116,16 @@ object BrowserControl {
         if (enabled) ensureEngine() else destroyEngine()
     }
 
+    /**
+     * 引擎是否已经真的起来过（#1115）。
+     *
+     * 设置页的「引擎标识 · coda-webview」删掉之后，「开着开关但引擎从没起来」
+     * 这个状态就没有任何出口了：用户会以为能用了，实际每条命令都回
+     * backend_unavailable。这里只暴露一个布尔，供开关副标题表达状态，
+     * 不把实现细节（WebView）写回界面。
+     */
+    fun isEngineReady(): Boolean = web != null
+
     /** 统计页面数据（缓存、Cookie 等）。 */
     fun pageTitle(): String = cachedTitle
 
