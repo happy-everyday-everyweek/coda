@@ -485,7 +485,7 @@ class SettingsRowInventoryTest {
         assertFalse("coda-webview 是纯实现细节，不该回到界面", block.contains("coda-webview"))
 
         val control = source("app/src/main/java/com/coda/mobileui/core/BrowserControl.kt") ?: error("BrowserControl 未找到")
-        assertTrue("需要一个只暴露状态的访问器", control.contains("fun isEngineReady()"))
+        assertTrue("需要一个只暴露状态的访问器", control.contains("fun hasEngineInstance()"))
     }
 
     /**

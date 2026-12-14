@@ -1128,7 +1128,7 @@ object SettingsData {
         // 离开页面会销毁它，下一条命令再重建。所以「未就绪」在功能完全正常时也会
         // 出现，写成故障口吻会把用户引去排查一个不存在的问题。
         // 「运行中」= 现在已有实例；「按需启动」= 下一条命令会用，这本来就是设计。
-        val engineState = if (BrowserControl.isEngineReady()) "运行中" else "按需启动"
+        val engineState = if (BrowserControl.hasEngineInstance()) "运行中" else "按需启动"
         rows.add(
             SettingRow.Toggle(
                 "开启浏览器控制",

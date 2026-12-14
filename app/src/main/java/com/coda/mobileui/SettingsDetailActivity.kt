@@ -4648,6 +4648,9 @@ class SettingsDetailActivity :
                 )
             }.secondaryAction("取消") { sheet -> sheet.dismiss() }
             .primaryAction("启用") { sheet ->
+                // 退出动画期间按钮仍可点（视图要到 finishExit 才移除）：
+                // 双击会跑两遍 applyPhoneControl，重复 snack 与两次重启内核。
+                if (applied) return@primaryAction
                 applied = true
                 sheet.dismiss()
                 applyPhoneControl(true)

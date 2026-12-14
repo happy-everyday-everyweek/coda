@@ -117,7 +117,11 @@ object BrowserControl {
     }
 
     /**
-     * 引擎当前是否存活（#1115）。
+     * 引擎当前是否有实例（#1115）。
+     *
+     * 名字刻意不叫 Ready：引擎是懒启动的，false 是正常状态而不是错误，
+     * 下一条命令会自己建。名字若读作「能不能用」，后来的调用方容易把
+     * false 当成故障处理。
      *
      * 设置页的「引擎标识 · coda-webview」删掉之后，「开关开着、引擎却不在」
      * 这个状态就没有任何出口了：那种情况下每条命令都回 backend_unavailable。
@@ -130,7 +134,7 @@ object BrowserControl {
      * 运行中的命令会），所以副标题在「当前没有实例」时可能一直停在那里，
      * 而下一条命令照样能起来。因此调用方不该把 false 说成故障。
      */
-    fun isEngineReady(): Boolean = web != null
+    fun hasEngineInstance(): Boolean = web != null
 
     /** 统计页面数据（缓存、Cookie 等）。 */
     fun pageTitle(): String = cachedTitle
