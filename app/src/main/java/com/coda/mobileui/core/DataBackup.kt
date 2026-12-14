@@ -98,10 +98,18 @@ object DataBackup {
         val hasTotal: Boolean get() = entriesTotal > 0 || bytesTotal > 0
     }
 
-    /** 进度回调；默认空实现，旧调用点不必改签名。 */
+    /**
+     * 进度回调；默认 [NO_PROGRESS]，旧调用点不必改签名。
+     *
+     * 默认值是一个具名单例而不是现造的 lambda，这样写路径可以靠引用相等
+     * （`onProgress === NO_PROGRESS`）判断「没人看进度」，省掉整棵树的预估遍历。
+     */
     fun interface ProgressListener {
         fun onProgress(progress: Progress)
     }
+
+    /** 默认的无操作监听器；见 [ProgressListener] 的说明。 */
+    internal val NO_PROGRESS = ProgressListener { }
 
     /**
      * 导出到给定 Uri，返回写入的条目数；失败抛出异常。
@@ -113,14 +121,16 @@ object DataBackup {
         ctx: Context,
         uri: Uri,
         selected: Set<BackupCategory> = BackupCategory.DEFAULT,
-        onProgress: ProgressListener = ProgressListener { },
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
         // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
         //
         // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
         // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
-        val totals = estimateTotals(ctx, selected)
+        // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
+        // 第一次需要分母（首条回调）时才落盘统计。
+        val totals = lazy { estimateTotals(ctx, selected) }
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         return writePackage(ctx, out, selected, totals, onProgress)
     }
@@ -129,14 +139,15 @@ object DataBackup {
      * 打包到给定输出流，返回写入的条目数。
      *
      * 导出与回滚点共用这一份写入逻辑（#1107）：回滚点就是把「导入将要覆盖的
-     * 分类」按同一格式写成一个普通备份包，恢复时直接走 [importLocal]，
-     * 不存在第二套包格式。
+     * 分类」按同一格式写成一个普通备份包，恢复时直接走 [importLocal]（**不是**
+     * [importStaged]：后者拿着会在 close() 时删文件的 StagedPackage，回滚点
+     * 绝不能被那样删掉）。不存在第二套包格式。
      */
     private fun writePackage(
         ctx: Context,
         out: java.io.OutputStream,
         selected: Set<BackupCategory>,
-        totals: Totals,
+        totals: Lazy<Totals>,
         onProgress: ProgressListener,
     ): Int {
         var count = 0
@@ -153,9 +164,11 @@ object DataBackup {
         var lastPercent = -1
 
         fun report(name: String) {
+            // no-op 监听：连 totals 都不必求值，省掉整棵树的预估遍历。
+            if (onProgress === NO_PROGRESS) return
             val pct =
                 when {
-                    totals.entries > 0 -> (count * 100 / totals.entries).coerceIn(0, 100)
+                    totals.value.entries > 0 -> (count * 100 / totals.value.entries).coerceIn(0, 100)
                     else -> -1
                 }
             val now = System.currentTimeMillis()
@@ -169,9 +182,9 @@ object DataBackup {
                     Progress(
                         entry = name,
                         entriesDone = count,
-                        entriesTotal = totals.entries,
+                        entriesTotal = totals.value.entries,
                         bytesDone = totalBytes,
-                        bytesTotal = totals.bytes,
+                        bytesTotal = totals.value.bytes,
                     ),
                 )
             }
@@ -374,7 +387,7 @@ object DataBackup {
     fun import(
         ctx: Context,
         uri: Uri,
-        onProgress: ProgressListener = ProgressListener { },
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
         withPackage(ctx, uri) { packageFile ->
             validatePackage(ctx, packageFile)
@@ -448,6 +461,19 @@ object DataBackup {
         }
     }
 
+    /**
+     * 包内声明的未压缩总量（所有非目录条目之和）；读不出返回 null。
+     *
+     * 供回滚点的可用空间闸用：导入会把包解压到磁盘，这笔空间与回滚点本身
+     * 是两笔账，只看本机当前体积会漏掉「大包覆盖小环境」那种必然 ENOSPC 的导入。
+     */
+    fun declaredUncompressedBytes(staged: StagedPackage): Long? =
+        runCatching {
+            ZipFile(staged.file).use { zip ->
+                zip.entries().asSequence().sumOf { if (it.isDirectory) 0L else it.size.coerceAtLeast(0L) }
+            }
+        }.getOrNull()
+
     /** 对已暂存的包做预检；通过返回 null。 */
     fun validateStaged(ctx: Context, staged: StagedPackage): String? =
         try {
@@ -469,7 +495,7 @@ object DataBackup {
     internal fun importLocal(
         ctx: Context,
         file: File,
-        onProgress: ProgressListener = ProgressListener { },
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         if (!file.isFile) throw IllegalStateException("无法读取备份文件")
         if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
@@ -494,7 +520,7 @@ object DataBackup {
         selected: Set<BackupCategory>,
         totals: Totals?,
         onProgress: ProgressListener,
-    ): Int = writePackage(ctx, out, selected, totals ?: estimateTotals(ctx, selected), onProgress)
+    ): Int = writePackage(ctx, out, selected, lazy { totals ?: estimateTotals(ctx, selected) }, onProgress)
 
     /**
      * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
@@ -582,7 +608,7 @@ object DataBackup {
     fun importStaged(
         ctx: Context,
         staged: StagedPackage,
-        onProgress: ProgressListener = ProgressListener { },
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         validatePackage(ctx, staged.file)
         return importPackage(ctx, staged.file, onProgress)
@@ -611,6 +637,14 @@ object DataBackup {
                     throw IllegalStateException("备份包含非法路径")
                 }
                 if (entry.size > MAX_FILE_BYTES) throw IllegalStateException("备份条目过大：$name")
+                // 导入侧也不能碰回滚点目录（#1107）：no-backup/ 是允许写入的区域，
+                // 但里面的 backup-rollback/ 是回滚点自身的家。导出侧已把它排除，
+                // 导入侧若不拦，一个精心构造的共享包就能在导入途中覆盖掉唯一一份
+                // 回滚快照、或伪造 rollback-committed 让启动恢复放弃回滚。
+                if (name.startsWith("${BackupCategory.NO_BACKUP_PREFIX}${BackupRollback.DIR_NAME}/")) {
+                    AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
+                    throw IllegalStateException("备份包含回滚点目录")
+                }
                 if (entry.size > 0) {
                     declaredTotal += entry.size
                     if (declaredTotal > MAX_TOTAL_BYTES) throw IllegalStateException("备份声明总量超过上限")
@@ -704,7 +738,14 @@ object DataBackup {
             }
 
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
-                ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                // 回滚点目录不可写（#1107）：validatePackage 已拦，这里再守一道，
+                // 免得将来有人绕过预检直接调导入时把回滚点覆盖掉或被伪造标记。
+                val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
+                    null
+                } else {
+                    ctx.noBackupFilesDir to rel
+                }
             }
 
             else -> {
@@ -770,7 +811,7 @@ object DataBackup {
     private fun importPackage(
         ctx: Context,
         packageFile: File,
-        onProgress: ProgressListener = ProgressListener { },
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         var count = 0
         var total = 0L

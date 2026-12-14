@@ -88,9 +88,23 @@ internal object BackupRollback {
     fun create(
         ctx: Context,
         willRestore: Set<BackupCategory>,
-        onProgress: DataBackup.ProgressListener = DataBackup.ProgressListener { },
+        // 本次要导入的包**解压后**的声明总量，用于可用空间闸：只按「本机将要被
+        // 覆盖的内容」算会漏掉「把一个大包导到一个小环境上」——那种情况下
+        // 回滚点还没建完，导入自己就已经把磁盘写满了。传 0 表示未知（保守取 0，
+        // 仍保留「两倍当前体积」那道闸）。
+        importBytes: Long = 0L,
+        onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
     ): Outcome {
         if (willRestore.isEmpty()) return Outcome.Skipped("包里没有可恢复的分类")
+        // 上一次导入留下一个尚未消费的回滚点（启动回滚失败时我们故意保留它）：
+        // 再建新点会把它整个覆盖掉，而它对应的才是真正的导入前状态；被覆盖后
+        // 万一本次又失败，回滚只会退回到「上一次的半截状态」，真正的前状态就没了。
+        // 这里直接跳过建点，让用户先重启完成恢复。
+        if (isUsable(ctx) && !commitFile(ctx).isFile) {
+            return Outcome.Skipped(
+                "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
+            )
+        }
         // 先按分类估算体积，超上限就不必真的写一遍再删。
         //
         // 估算失败必须**跳过建点**（fail-closed）：把异常吞成空表会让 estimated 变成 0，
@@ -117,10 +131,14 @@ internal object BackupRollback {
         // 旧写法 `free in 1 until …` 把 0 排除在下界外，等于「读不出就当空间够」，
         // 恰好把这道检查要防的磁盘满场景放了过去。
         val free = runCatching { ctx.noBackupFilesDir.usableSpace }.getOrDefault(0L)
-        if (free < estimated * 2) {
+        // 两笔账都要算：回滚点自身占 estimated（留一倍余量取 2×），
+        // 导入解压本身还要 importBytes——后者可能是前者的很多倍（大包覆盖小环境）。
+        // 两者取和的保守上界，宁可不建点也不要写到一半把磁盘写满。
+        val needed = estimated * 2 + importBytes.coerceAtLeast(0L)
+        if (free < needed) {
             return Outcome.Skipped(
-                "可用空间 ${DataBackup.formatBytes(free)} 不足回滚所需的两倍 " +
-                    "${DataBackup.formatBytes(estimated * 2)}；本次导入失败将无法自动回滚",
+                "可用空间 ${DataBackup.formatBytes(free)} 不足回滚与导入所需 " +
+                    "${DataBackup.formatBytes(needed)}；本次导入失败将无法自动回滚",
             )
         }
 

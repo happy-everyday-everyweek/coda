@@ -228,10 +228,12 @@ class ProgressLogView(
     /** 退回不确定态：总量未知时用，不能拿一个不动的 0% 冒充「有进度」。 */
     fun indeterminate() {
         if (!bar.isIndeterminate) {
-            bar.isIndeterminate = true
-            // 同样清掉确定态残留：否则下次切回确定态时缓存值会先闪一下。
-            bar.progress = 0
+            // 先在**仍处于确定态**时归零，再切形态：Material 的
+            // BaseProgressIndicator.setProgress 在不确定态下会直接忽略并打一条
+            // 告警日志，所以切完再赋 0 既清不掉缓存值、又每次切换都刷一条警告。
             bar.max = PROGRESS_SCALE
+            bar.progress = 0
+            bar.isIndeterminate = true
         }
     }
 

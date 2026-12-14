@@ -358,13 +358,19 @@ class CoreRuntime(
                 // 未完成导入的回滚（#1107）必须排在内核启动之前：导入是边解压边覆盖，
                 // 被强杀时数据停在半截状态，内核一旦读到就再没有机会纠正。
                 // 这里已经是后台线程，且是拉起内核前的唯一必经点。
+                //
+                // 回滚本身是一次完整的导入（解包、校验、写回），耗时以分钟计，
+                // 所以放在 openLogFile 之后——否则这段时间磁盘上没有任何日志痕迹，
+                // 正好和下面「解包排在日志后面」那条理由相冲突。
                 // 必须记下异常：这里吞掉的话，「回滚根本没跑」在最需要它的时候
                 // （数据半截、内核即将读到）不会有任何痕迹，只能事后靠猜。
-                runCatching { BackupRollback.recoverPending(ctx) }
-                    .onFailure { AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}") }
                 // 日志文件在解包之前就建好：解包要释放并校验两百多 MB，耗时以分钟计，
                 // 排在它后面的话这段时间在磁盘上没有任何痕迹，出事只能靠猜。
                 openLogFile()
+                runCatching { BackupRollback.recoverPending(ctx) }
+                    .onFailure {
+                        AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}")
+                    }
                 if (!ensureExtracted()) {
                     msg = "载荷解包失败"
                 } else {

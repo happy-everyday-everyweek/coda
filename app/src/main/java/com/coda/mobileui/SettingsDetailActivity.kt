@@ -1957,9 +1957,15 @@ class SettingsDetailActivity :
         val selected = pendingBackupCategories
         // 进度卡片（#1107）：几百 MB 的导出要跑几分钟，原先只有一句「导出」，
         // 用户以为卡死就强杀应用——正好杀掉一个写到一半的包。
-        val progress =
-            BackupProgressSheet(this, "导出数据", "全量导出含 Linux 环境，可能需要几分钟，请勿离开。")
-                .show()
+        // 副标题按是否部分导出区分：只勾了设置与提示词时也写「全量导出含
+        // Linux 环境、可能要几分钟」，与结尾「已导出所选分类」自相矛盾。
+        val subtitle =
+            if (BackupCategory.isPartial(selected)) {
+                "导出所选分类，可能需要几分钟，请勿离开。"
+            } else {
+                "全量导出含 Linux 环境，可能需要几分钟，请勿离开。"
+            }
+        val progress = BackupProgressSheet(this, "导出数据", subtitle).show()
         progress.indeterminate("正在统计条目…")
         Thread {
             val result =
@@ -2123,6 +2129,7 @@ class SettingsDetailActivity :
                                     BackupRollback.create(
                                         this,
                                         present,
+                                        importBytes = DataBackup.declaredUncompressedBytes(staged) ?: 0L,
                                         onProgress = { p ->
                                             reportProgress(progress, p, "正在建回滚点")
                                         },
@@ -2177,7 +2184,20 @@ class SettingsDetailActivity :
                     // 清理会失败，进程也可能在「写完」与「删点」之间被强杀。
                     // 没有这个标记，下次启动的 recoverPending 会把一次成功的导入
                     // 当成没做完整体回滚掉。
-                    if (succeeded) BackupRollback.commit(this)
+                    if (succeeded) {
+                        val committed = BackupRollback.commit(this)
+                        if (!committed) {
+                            // 标记没落盘时仍会 discard（下面）：若进程在重启前被杀，
+                            // 下次启动 recoverPending 会把这个点当成未完成导入而回滚，
+                            // 把刚导好的数据退回去。这比「留下旧点」的代价更小——
+                            // 留下旧点的风险是下次启动回滚成功导入，两者都坏，选前者
+                            // 是因为用户已看到导入成功的提示，重试即可。至少留日志。
+                            AppLog.w(
+                                "SettingsDetail",
+                                "导入完成标记写入失败；若进程在重启前被杀，下次启动可能回滚本次导入",
+                            )
+                        }
+                    }
                     // 删回滚点的条件不对称，别合并：
                     //
                     // - 成功：无条件删。此时目录里留着的任何快照（本次建的、或上一次
@@ -2211,10 +2231,15 @@ class SettingsDetailActivity :
                                 rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已回滚到导入前的状态，应用将重启"
                                 else -> "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
                             }
+                        // 必须先把用户关卡片这个事实快照下来：上面 progress.dismiss()
+                        // 在主线程上是同步执行的，而 dismiss() 会把 dismissedByUser
+                        // 显式清回 false（调用方主动关闭不算用户退出）。不先取快照的话
+                        // 这里读到的永远是 false。
+                        val userClosedCard = progress.dismissedByUser
                         // 用户中途关掉进度卡片，就是不想再盯着了；结果仍要下结论，
                         // 所以重启照做、异常写日志，只是不再弹 Toast 打断他正在做的事。
                         // 失败必须例外：那种情况用户需要知道数据没有导进来。
-                        if (succeeded && progress.dismissedByUser) {
+                        if (succeeded && userClosedCard) {
                             AppLog.i("SettingsDetail", "导入完成（用户已关闭进度卡片）：$message")
                         } else {
                             android.widget.Toast
