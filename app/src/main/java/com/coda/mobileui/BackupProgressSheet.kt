@@ -143,6 +143,9 @@ internal class BackupProgressSheet(
             // 用户已经自己关掉时不能再 return：进度条还在树上、sheet 还占着
             // dismissed 状态，必须把 closed/finish 收干净。重复调用是幂等的。
             closed = true
+            // 调用方主动关闭不算用户退出，显式覆盖：不能只靠 onDismiss 的触发
+            // 顺序来推断用户意图——用户刚关掉卡片与这里的 dismiss 可能交错。
+            dismissedByUser = false
             // 吞掉也要留痕：这两步失败的表现是「进度卡片关不掉」，
             // 不留日志就只能靠复现去猜。
             runCatching { log.finish() }
@@ -152,6 +155,14 @@ internal class BackupProgressSheet(
         }
     }
 
+    /**
+     * 切回 UI 线程执行。
+     *
+     * Activity 已销毁时整体跳过（视图树随之丢弃，再动它会崩）。
+     * **注意**：跳过时不会执行 [block]，所以 `dismiss()` 走这条路时 `closed` 保持
+     * 原值——好在视图树已销毁，状态无人再读。急着改这里前先确认调用方是否依赖
+     * 销毁后的 `closed`/`dismissedByUser` 语义。
+     */
     private fun ui(block: () -> Unit) {
         if (activity.isFinishing || activity.isDestroyed) return
         activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) block() }

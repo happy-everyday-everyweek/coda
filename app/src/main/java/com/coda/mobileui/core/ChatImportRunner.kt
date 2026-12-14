@@ -389,6 +389,13 @@ internal object ChatImportRunner {
                         deepSeekProbe(DeepSeekImport.pickRecent(index, limit).size, index.length())
                     }
 
+                    // manifest 存在但解析失败：DeepSeek/Coda 都认不出，而且这份输入
+                    // 已经确定是 zip——没必要再让 probeGeneric 重新开一遍压缩包、
+                    // 重列条目再读试读文本（包可达几百 MB）。直接当不认识。
+                    manifestEntry != null -> {
+                        Probe(Source.UNKNOWN, 0, 0)
+                    }
+
                     // 其余四个来源走注册表（#1107）：先按包内标记与试读识别，
                     // 识别不出来才是真正的「不认识」。
                     else -> {

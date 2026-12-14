@@ -1119,7 +1119,15 @@ class SettingsDetailActivity :
         verb: String,
     ) {
         if (p.hasTotal) {
-            sheet.progress(p.fraction, "$verb ${p.entry}（${p.entriesDone}/${p.entriesTotal}）")
+            // hasTotal 只要求「任一总量已知」：entriesTotal==0 而 bytesTotal>0 时
+            // 仍走确定态，但那时拼「（0/0）」是误导的计数文案，只显示条目名。
+            val detail =
+                if (p.entriesTotal > 0) {
+                    "$verb ${p.entry}（${p.entriesDone}/${p.entriesTotal}）"
+                } else {
+                    "$verb ${p.entry}"
+                }
+            sheet.progress(p.fraction, detail)
         } else {
             sheet.indeterminate("$verb ${p.entry}")
         }
@@ -2182,7 +2190,9 @@ class SettingsDetailActivity :
                     // 必须包 runCatching：删文件抛错时若让线程直接死掉，
                     // 下面的收尾（关卡片、重启应用）就再也执行不到，
                     // 用户会停在一个核心已停止、进度卡片不动的界面上。
-                    if (succeeded || (rolledBack && rollbackAvailable)) {
+                    // rolledBack 只可能在 rollbackAvailable 为真时成立（restore
+                    // 只在该分支被调用），所以这里不必再判一次 rollbackAvailable。
+                    if (succeeded || rolledBack) {
                         runCatching { BackupRollback.discard(this) }
                     }
                     runOnUiThread {

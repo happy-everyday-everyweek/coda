@@ -112,7 +112,11 @@ internal object ChatImportSources {
             // 免得新增来源时只改了识别漏了收集——那会变成「显示 N 条、导进 0 条」。
             val predicate = entryPredicate(adapter.id) ?: return null
             val units = names.filter(predicate)
-            if (units.isEmpty()) return null
+            // 格式认出来了、但没有对应条目：返回 0 条的 Detection 而不是 null。
+            // 返回 null 会让上层显示「没能识别出支持的格式」——那是误导，格式是
+            // 认得的，只是包里没有内容；0 条会走「包里没有可导入的会话」那条更
+            // 准确的分支，与上面 chatgpt 分支的处理一致。
+            if (units.isEmpty()) return Detection(adapter, 0, 0)
             Detection(adapter, minOf(units.size, limit), units.size)
         }
 

@@ -2016,8 +2016,11 @@ class MainActivity : BaseActivity() {
             //
             // takeNotice 要读并删除一个文件：这里是主线程、又在启动关键路径上，
             // 读盘交给后台线程，结论回来再提示（文件很小，晚一两帧没关系）。
-            Thread {
-                val notice = runCatching { BackupRollback.takeNotice(this) }.getOrNull()
+            Bg.run {
+                val notice =
+                    runCatching { BackupRollback.takeNotice(this@MainActivity) }
+                        .onFailure { AppLog.w("MainActivity", "读取回滚通知失败：${it.message}") }
+                        .getOrNull()
                 if (notice != null) {
                     runOnUiThread {
                         // 和本文件其余后台→UI 的跳转一样先判存活：这条线程由启动回调
@@ -2026,7 +2029,7 @@ class MainActivity : BaseActivity() {
                         if (!isFinishing && !isDestroyed) snack(notice)
                     }
                 }
-            }.start()
+            }
         }
     }
 
