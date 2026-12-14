@@ -4954,12 +4954,18 @@ class SettingsDetailActivity :
             }
 
             "coda_bot_context_size" -> {
+                // 条数范围写成常量再拼进文案，避免以后改范围时UI文案和夹紧逻辑对不上。
+                val sizingMin = com.coda.mobileui.personal.CodaBotContextSize.MIN
+                val sizingMax = com.coda.mobileui.personal.CodaBotContextSize.MAX
                 codaBotNumberSheet(
                     "上下文条数",
-                    "回复时参考的最近消息数量（1–500）",
+                    "回复时参考的最近消息数量（$sizingMin–$sizingMax）",
                     profile.privateContextSize,
+                    min = sizingMin,
+                    max = sizingMax,
                 ) { value ->
-                    profile.privateContextSize = value.coerceIn(1, 500)
+                    profile.privateContextSize =
+                        value.coerceIn(sizingMin, sizingMax)
                     com.coda.mobileui.personal.CodaBotStore
                         .saveProfile(this, profile)
                     renderPage()
@@ -5081,6 +5087,8 @@ class SettingsDetailActivity :
         title: String,
         subtitle: String,
         initial: Int,
+        min: Int,
+        max: Int,
         onSave: (Int) -> Unit,
     ) {
         val input =
@@ -5104,13 +5112,23 @@ class SettingsDetailActivity :
                 )
             }.secondaryAction("取消") { it.dismiss() }
             .primaryAction("保存") { sheet ->
-                val value =
+                // 空输入和非法数字分开报，否则用户不知道是没填还是填错了；
+                // 越界也在这里挡住，而不是关掉卡片后悄悄夹紧——那样用户看不出值被改过。
+                val raw =
                     input.text
                         .toString()
                         .trim()
-                        .toIntOrNull()
-                if (value == null) {
+                if (raw.isEmpty()) {
                     snack("请输入数字")
+                    return@primaryAction
+                }
+                val value = raw.toIntOrNull()
+                if (value == null) {
+                    snack("请输入有效数字")
+                    return@primaryAction
+                }
+                if (value !in min..max) {
+                    snack("请输入 $min–$max 之间的数字")
                     return@primaryAction
                 }
                 sheet.dismiss()
