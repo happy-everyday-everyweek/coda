@@ -1405,6 +1405,16 @@ object SettingsData {
                 SettingRow.Header("Bot 人设"),
                 SettingRow.Value("人设内容", codaBotBrief(profile.persona, "未设置"), "coda_bot_persona_edit"),
                 SettingRow.Value("恢复默认", "回到内置的温和、真诚描述", "coda_bot_persona_reset"),
+                SettingRow.Header("说话方式"),
+                // 回复口吻与上下文条数以前写死在内核默认里，用户填的人设管不到说话风格（#1102 B3/B1）。
+                SettingRow.Value("回复口吻", codaBotBrief(profile.replyStyle, "沿用内核默认"), "coda_bot_reply_style"),
+                SettingRow.Value("上下文条数", "${profile.privateContextSize} 条", "coda_bot_context_size"),
+                SettingRow.Toggle(
+                    "暂停主动回复",
+                    "开启后 Bot 不会主动找你说话",
+                    profile.privateReplyPaused,
+                    "coda_bot_reply_paused",
+                ),
                 SettingRow.Header("系统提示词"),
                 SettingRow.Value("提示词内容", codaBotBrief(profile.systemPrompt, "未设置"), "coda_bot_prompt_edit"),
             ),

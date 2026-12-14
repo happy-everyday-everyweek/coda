@@ -231,6 +231,30 @@ class _AndroidBotBridge:
 
 
 
+def _apply_chat_preferences(
+    config: Any,
+    private_context_size: int,
+    reply_style: str,
+    private_reply_paused: bool,
+) -> None:
+    """把宿主的聊天偏好写进内核配置（#1102 B1/B3/B2）。
+
+    这三项以前写死成内核默认，用户填的人设管不到说话风格与上下文长度。
+    私聊走 `max_private_context_size`（`maisaka/runtime.py` 按 `is_group_session`
+    选），群聊的 `max_context_size` 不适用于 Coda Bot。
+
+    `reply_style` 留空时保留内核默认风格；给的值不合法时也不能把配置写坏。
+    """
+
+    try:
+        config.chat.max_private_context_size = max(1, int(private_context_size))
+    except (TypeError, ValueError):
+        pass
+    if isinstance(reply_style, str) and reply_style.strip():
+        config.personality.reply_style = reply_style.strip()
+    config.chat.reply_timing.private_reply_paused = bool(private_reply_paused)
+
+
 def create_bridge(
     instance_dir: str,
     host: Any,
@@ -240,6 +264,9 @@ def create_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
 ) -> _AndroidBotBridge:
     """供 Chaquopy 调用的入口；模型配置必须在导入 src 前落盘。"""
 
@@ -270,6 +297,7 @@ def create_bridge(
         "这些工具都不是替用户直接完成工作的工具，需要交付代码时应规划并控制 Coding Agent 完成。"
     )
     global_config.personality.behavior_style = persona
+    _apply_chat_preferences(global_config, private_context_size, reply_style, private_reply_paused)
     if user_about.strip():
         global_config.personality.personality += f"\n你正在和{user_name}相处。关于对方：{user_about.strip()}"
     configure_host_controller(host)
@@ -285,6 +313,9 @@ def create_android_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
 ) -> _AndroidBotBridge:
     return create_bridge(
         instance_dir,
@@ -295,4 +326,7 @@ def create_android_bridge(
         user_about,
         planner_json,
         reply_json,
+        private_context_size,
+        reply_style,
+        private_reply_paused,
     )

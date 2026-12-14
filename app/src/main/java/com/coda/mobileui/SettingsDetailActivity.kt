@@ -669,6 +669,16 @@ class SettingsDetailActivity :
             if (checked) enableWebUi() else disableWebUi()
             return
         }
+        if (key == "coda_bot_reply_paused") {
+            val profile =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this)
+            profile.privateReplyPaused = checked
+            com.coda.mobileui.personal.CodaBotStore
+                .saveProfile(this, profile)
+            renderPage()
+            return
+        }
         if (key == "coda_bot_pet_animation") {
             val profile =
                 com.coda.mobileui.personal.CodaBotStore
@@ -4929,6 +4939,33 @@ class SettingsDetailActivity :
                 }
             }
 
+            "coda_bot_reply_style" -> {
+                codaBotTextSheet(
+                    "回复口吻",
+                    "Bot 平时说话的风格；留空沿用内核默认",
+                    profile.replyStyle,
+                    multiline = true,
+                ) {
+                    profile.replyStyle = it
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
+            "coda_bot_context_size" -> {
+                codaBotNumberSheet(
+                    "上下文条数",
+                    "回复时参考的最近消息数量（1–500）",
+                    profile.privateContextSize,
+                ) { value ->
+                    profile.privateContextSize = value.coerceIn(1, 500)
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
             "coda_bot_persona_reset" -> {
                 sheetConfirm("恢复默认人设？", "当前人设会被内置描述替换", "恢复") {
                     profile.persona =
@@ -5036,6 +5073,48 @@ class SettingsDetailActivity :
             .primaryAction("保存") { sheet ->
                 sheet.dismiss()
                 onSave(input.text.toString().trim())
+            }.show()
+    }
+
+    /** 数字类设置卡：与文字卡同一套半屏样式，只收整数。 */
+    private fun codaBotNumberSheet(
+        title: String,
+        subtitle: String,
+        initial: Int,
+        onSave: (Int) -> Unit,
+    ) {
+        val input =
+            EditText(this).apply {
+                setText(initial.toString())
+                setSelection(text.length)
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        CodaSheet(this)
+            .compact()
+            .title(title)
+            .subtitle(subtitle)
+            .content { col ->
+                col.addView(
+                    input,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(10) },
+                )
+            }.secondaryAction("取消") { it.dismiss() }
+            .primaryAction("保存") { sheet ->
+                val value =
+                    input.text
+                        .toString()
+                        .trim()
+                        .toIntOrNull()
+                if (value == null) {
+                    snack("请输入数字")
+                    return@primaryAction
+                }
+                sheet.dismiss()
+                onSave(value)
             }.show()
     }
 

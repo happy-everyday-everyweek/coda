@@ -23,6 +23,12 @@ data class CodaBotProfile(
     var replyModel: String = "",
     var bubbleStyle: Int = 0,
     var petAnimation: Boolean = true,
+    /** 私聊上下文条数（#1102 B1）：回复时参考的最近消息数量，内核默认 60。 */
+    var privateContextSize: Int = 60,
+    /** 回复口吻（#1102 B3）：空串表示沿用内核默认风格。 */
+    var replyStyle: String = "",
+    /** 暂停主动回复（#1102 B2）：私聊里 Bot 不再主动开口。 */
+    var privateReplyPaused: Boolean = false,
 )
 
 data class CodaBotMessage(
@@ -88,6 +94,9 @@ object CodaBotStore {
             replyModel = p.getString("reply_model", "") ?: "",
             bubbleStyle = p.getInt("bubble_style", 0),
             petAnimation = p.getBoolean("pet_animation", true),
+            privateContextSize = p.getInt("private_context_size", 60).coerceIn(1, 500),
+            replyStyle = p.getString("reply_style", "") ?: "",
+            privateReplyPaused = p.getBoolean("private_reply_paused", false),
         )
     }
 
@@ -110,6 +119,9 @@ object CodaBotStore {
             .putString("reply_model", profile.replyModel)
             .putInt("bubble_style", profile.bubbleStyle)
             .putBoolean("pet_animation", profile.petAnimation)
+            .putInt("private_context_size", profile.privateContextSize.coerceIn(1, 500))
+            .putString("reply_style", profile.replyStyle)
+            .putBoolean("private_reply_paused", profile.privateReplyPaused)
             .apply()
     }
 
