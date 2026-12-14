@@ -118,15 +118,18 @@ jobs:
       # 不再重跑十几分钟的扫描。判定由 tools/ocr_smart_skip.py 完成，算法见该文件
       # 的模块注释，用例见 tools/test_ocr_smart_skip.py。
       #
-      # 判定脚本从 **base 分支**取（这一步带着 GITHUB_TOKEN，不能执行 PR head 里的
-      # 代码）；仓库在 $RUNNER_TEMP 里单独拉取，不污染工作区、不影响 OCR 自己的检出。
+      # 判定脚本从**默认分支**取（这一步带着 GITHUB_TOKEN，不能执行 PR head 里的代码，
+      # 也不能执行 PR base 里的——base 可以由任何有推送权限的人创建）；仓库在
+      # $RUNNER_TEMP 里单独拉取，不污染工作区、不影响 OCR 自己的检出。
       #
-      # fail-closed：默认 skip=false，任何异常（拉不到仓库、base 上还没有这个脚本、
+      # fail-closed：默认 skip=false，任何异常（拉不到仓库、默认分支上还没有这个脚本、
       # API 失败、合并冲突、重放 tree 不一致）都只打 ::notice:: 并照原逻辑跑完整审查，
       # 绝不「未审放行」。
       - name: Smart skip decision
         id: smart-skip
-        if: steps.guard.outputs.skip != 'true'
+        # 只对自动触发的 pull_request 事件生效：/open-code-review 是明确要求重新审查，
+        # 不能因为「只是同步了上游」就被静默跳过。
+        if: steps.guard.outputs.skip != 'true' && github.event_name == 'pull_request'
         # 判定失败必须退回原逻辑，而不是让 job 变红或直接放行。
         continue-on-error: true
         env:

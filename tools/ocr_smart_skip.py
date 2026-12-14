@@ -48,6 +48,10 @@ MAX_HISTORY = 60
 # 审查证据最多验证多少次运行（每次一次 API 调用）。超出就放弃继承、按原逻辑审查。
 MAX_ARTIFACT_CHECKS = 20
 
+# 最多重放多少次同步合并。每次重放要建临时 worktree、跑一次完整 merge，
+# 超过就说明这次同步太大、继承不再可靠，交给完整审查。
+MAX_MERGE_REPLAYS = 10
+
 # 临时 worktree 里重放合并用的固定身份：CI runner 上没有配置 git 身份。
 _IDENTITY = [
     "-c",
@@ -194,8 +198,12 @@ def decide_sync_passthrough(
         if in_upstream(head_sha):
             return Decision(True, "分支内容已全部进入上游，没有待审查的改动")
 
+        # 排除上游是 git 自己的活儿：一条命令算出「分支自己的提交」，不逐个 spawn。
+        # 一条长命分支可能同步进上百个上游提交，逐个 merge-base 会把判定拖垮。
         commits = _git_ok(root, "rev-list", "--reverse", "%s..%s" % (prev_sha, head_sha)).split()
-        own = [commit for commit in commits if not in_upstream(commit)]
+        own = _git_ok(
+            root, "rev-list", "--reverse", "%s..%s" % (prev_sha, head_sha), "--not", *upstream_shas
+        ).split()
         # 上限只约束分支自己的提交。同步进来的上游提交数量可能很大（这正是规则 3
         # 要处理的场景），它们要走 in_upstream + 合并重放两道校验，但不受这个计数限制。
         if len(own) > MAX_HISTORY:
@@ -220,6 +228,13 @@ def decide_sync_passthrough(
                     False, "合并提交 %s 带入了非上游内容，按原逻辑审查" % commit[:12]
                 )
             sync_merges.append((commit, parents))
+
+        if len(sync_merges) > MAX_MERGE_REPLAYS:
+            return Decision(
+                False,
+                "本次同步包含 %d 个合并提交（上限 %d），继承不再可靠，按原逻辑审查"
+                % (len(sync_merges), MAX_MERGE_REPLAYS),
+            )
 
         for commit, parents in sync_merges:
             if not _replay_merge(root, commit, parents):
@@ -343,12 +358,14 @@ def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str |
     def evidence(sha: str) -> bool:
         for run_id in run_ids[sha]:
             if budget[0] <= 0:
-                raise RuntimeError("审查证据查询次数已用尽")
+                return False  # 预算用尽：按「没有证据」处理，不再逐候选报错
             budget[0] -= 1
             if _has_result_artifact(repo, run_id):
                 return True
         return False
 
+    if MAX_ARTIFACT_CHECKS <= 0:
+        return None
     return find_prev_success(candidates, evidence)
 
 

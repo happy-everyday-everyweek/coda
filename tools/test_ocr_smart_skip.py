@@ -385,6 +385,36 @@ class UpstreamVolumeTest(unittest.TestCase):
         self.assertIn("上限", decision.reason)
 
 
+class ReplayCapTest(unittest.TestCase):
+    def test_too_many_sync_merges_runs_review(self):
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        sha = repo.feature()
+        for i in range(MODULE.MAX_MERGE_REPLAYS + 1):
+            repo.advance_dev("up/%d.txt" % i, "v%d\n" % i)
+            repo.git("checkout", "-q", "agent/x")
+            repo.git("merge", "-q", "--no-ff", "-m", "Merge dev %d" % i, "dev")
+        decision = MODULE.decide_sync_passthrough(
+            repo.path, sha, repo.head(), ["refs/heads/dev"]
+        )
+        self.assertFalse(decision.skip)
+        self.assertIn("上限", decision.reason)
+
+    def test_two_upstreams_still_skip(self):
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        sha = repo.feature()
+        repo.advance_dev("up/a.txt", "a\n")
+        # main 是另一条上游：这里让它停在一个较早的提交，模拟 dev/main 分叉。
+        repo.git("branch", "-f", "main", "dev~1")
+        repo.git("checkout", "-q", "agent/x")
+        repo.git("merge", "-q", "--no-ff", "-m", "Merge dev", "dev")
+        decision = MODULE.decide_sync_passthrough(
+            repo.path, sha, repo.head(), ["refs/heads/dev", "refs/heads/main"]
+        )
+        self.assertTrue(decision.skip, decision.reason)
+
+
 class RunTimeoutTest(unittest.TestCase):
     def test_timeout_is_a_failure_not_a_hang(self):
         proc = MODULE._run(["sleep", "5"], timeout=0.2)
