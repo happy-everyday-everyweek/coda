@@ -207,4 +207,49 @@ class CodeLexerTest {
         assertEquals(1, plan.remove.size)
         assertEquals(1, plan.add.size)
     }
+
+    // ---------------------------------------------------------------- #990 空注释符
+    // 空串行注释符：startsWith(text, "", i) 恒真，而换行处 lineEnd 原样返回 i，
+    // 扫描不前进就死循环。timeout 让回归旧实现时用例直接失败，而不是把测试进程挂住。
+    @Test(timeout = 5_000)
+    fun emptyLineCommentDoesNotHangScan() {
+        val rules = LanguageRules("EmptyLineComment", "", null, null, setOf("val"), emptySet())
+        val src = "val a = 1\n\nval b = 2\n"
+        val tokens = CodeLexer.scan(src, rules)
+        // 换行处若被当成注释起点，要么死循环，要么多出 COMMENT token。
+        assertTrue(tokens.none { it.kind == TokenKind.COMMENT })
+        assertEquals(listOf("val", "a", "1", "val", "b", "2"), tokens.map { text(it, src) })
+        assertEquals(
+            listOf(
+                TokenKind.KEYWORD,
+                TokenKind.IDENT,
+                TokenKind.NUMBER,
+                TokenKind.KEYWORD,
+                TokenKind.IDENT,
+                TokenKind.NUMBER,
+            ),
+            tokens.map { it.kind },
+        )
+    }
+
+    @Test(timeout = 5_000)
+    fun emptyLineCommentLeavesLeadingNewlineScannable() {
+        // 首个字符就是换行：旧实现在 i = 0 处原地打转，最直接的复现输入。
+        val rules = LanguageRules("EmptyLineComment", "", null, null, setOf("val"), emptySet())
+        val src = "\nval"
+        val tokens = CodeLexer.scan(src, rules)
+        assertEquals(1, tokens.size)
+        assertEquals(1, tokens[0].start)
+        assertEquals(TokenKind.KEYWORD, tokens[0].kind)
+    }
+
+    @Test(timeout = 5_000)
+    fun emptyBlockCommentMarkersDoNotSwallowCode() {
+        // 同一类守卫的块注释版本：空起止符不得开启块注释，否则代码被染成注释色。
+        val rules = LanguageRules("EmptyBlockComment", null, "", "", setOf("val"), emptySet())
+        val src = "/* a */ val x"
+        val tokens = CodeLexer.scan(src, rules)
+        assertTrue(tokens.none { it.kind == TokenKind.COMMENT })
+        assertTrue(tokens.any { it.kind == TokenKind.KEYWORD && text(it, src) == "val" })
+    }
 }

@@ -10,15 +10,6 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 读到 maxBytes 之后的收尾判定。
- *
- * 只有「探测请求成功且确实没有更多数据」才算完整；探测失败（null）不能当成完整，
- * 否则会把未验证的截断内容报成成功（OCR low #854）。
- */
-internal fun attachmentAtCapIsComplete(probe: ByteArray?): Boolean = probe != null && probe.isEmpty()
-
-
-/**
  * 会话与消息状态控制器：把协议能力封装成 UI 可直接调用的一组操作。
  * 所有回调都会切到主线程。
  */
@@ -88,9 +79,15 @@ class ZController private constructor(
     val runtime = CoreRuntime(app)
 
     /**
-     * 会话列表：主线程会原地增删/改标题，而 [sessionSnapshot] 供后台（Personal Agent 规划）遍历，
-     * 用写时复制容器让两边各自看到一致视图，不会抛 ConcurrentModificationException。
-     * 引用跨线程可见仍靠 @Volatile。
+     * 会话列表：主线程会增删条目、并用 copy 替换条目（条目本身不可变，OCR #948）；
+     * 而 [sessionSnapshot] 供后台（Personal Agent 规划）遍历，用写时复制容器让两边
+     * 各自看到一致视图，不会抛 ConcurrentModificationException。引用跨线程可见仍靠 @Volatile。
+     *
+     * 写序约定：所有对本列表的增删/替换都只在主线程执行（applySnapshot /
+     * handleSessionEvent 由 post 派发，restoreFromCache / refreshSessions 也在自己的
+     * post 里整体赋值）。CopyOnWriteArrayList 只保证单次操作原子，不保证「先
+     * indexOfFirst 后按下标 set」这一串的原子性；因此下标替换只能在上面的单写者
+     * 前提成立时使用，若将来加入后台直写路径，必须换成按 id 定位后整表替换。
      */
     @Volatile
     var sessions: MutableList<ZSessionInfo> = CopyOnWriteArrayList()
@@ -609,10 +606,15 @@ class ZController private constructor(
         if (foreign) {
             val title = ZParse.parseTitleFromSnapshot(root)
             val m = ZParse.parseModeFromSnapshot(root)
-            sessions.find { it.id == parsedSid }?.let { info ->
-                if (title != null) info.title = title
-                if (m.isNotEmpty()) info.mode = m
-                info.updatedAt = System.currentTimeMillis()
+            val foreignIdx = sessions.indexOfFirst { it.id == parsedSid }
+            if (foreignIdx >= 0) {
+                val info = sessions[foreignIdx]
+                sessions[foreignIdx] =
+                    info.copy(
+                        title = title ?: info.title,
+                        mode = if (m.isNotEmpty()) m else info.mode,
+                        updatedAt = System.currentTimeMillis(),
+                    )
             }
             if (m.isNotEmpty()) sessionModes[parsedSid] = m
             notif { onStateChanged() }
@@ -635,15 +637,20 @@ class ZController private constructor(
                     ""
                 }
             val m = ZParse.parseModeFromSnapshot(root)
-            var info = sessions.find { it.id == sid }
-            if (info == null) {
-                info = ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null)
-                sessions.add(0, info)
+            // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
+            // 容器里拿到的旧快照不会被原地改掉。
+            val idx = sessions.indexOfFirst { it.id == sid }
+            if (idx < 0) {
+                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null))
             } else {
-                if (title != null) info.title = title
-                if (status.isNotEmpty()) info.status = status
-                if (m.isNotEmpty()) info.mode = m
-                info.updatedAt = System.currentTimeMillis()
+                val info = sessions[idx]
+                sessions[idx] =
+                    info.copy(
+                        title = title ?: info.title,
+                        status = if (status.isNotEmpty()) status else info.status,
+                        mode = if (m.isNotEmpty()) m else info.mode,
+                        updatedAt = System.currentTimeMillis(),
+                    )
             }
             if (m.isNotEmpty()) {
                 mode = m
@@ -783,8 +790,16 @@ class ZController private constructor(
             }
 
             "session.titleUpdated" -> {
-                val title = payload.optString("title")
-                sessions.find { it.id == sid }?.title = title
+                // 缺失与显式 null 都不能当「清空标题」：optString 对两者都返回 ""，
+                // 无条件写会用空串把已有标题抹掉。与快照分支的 parseTitleFromSnapshot
+                // 语义一致：缺失/null 保持原样，只有显式非空值才更新。
+                val title =
+                    payload.optString("title").takeIf { payload.has("title") && !payload.isNull("title") }
+                val idx = sessions.indexOfFirst { it.id == sid }
+                if (idx >= 0 && title != null) {
+                    val info = sessions[idx]
+                    sessions[idx] = info.copy(title = title)
+                }
                 notif { onStateChanged() }
             }
 
@@ -1187,25 +1202,41 @@ class ZController private constructor(
     val sessionsFresh: Boolean
         get() = liveSessionsLoaded
 
+    /**
+     * 实时会话是否已经到位、晚到的缓存不得再覆盖（#775）。
+     *
+     * 入口检查、读盘前的省读复查、`post` 里的权威判定都问同一件事，收口到这里，
+     * 免得三处条件在后续编辑里各自漂移（OCR low #856）。读盘前的复查只是省一次
+     * 冗余读盘，`post` 里的那次才是权威判定。
+     */
+    private fun hasLiveSessions(): Boolean = liveSessionsLoaded || sessions.isNotEmpty()
+
     fun restoreFromCache(): Boolean {
-        if (liveSessionsLoaded || sessions.isNotEmpty()) return false
+        if (hasLiveSessions()) return false
         // 先用 stat 判断有没有缓存，真正的读盘放后台：冷启动时主线程正在赶首帧，
         // 同步读几百条消息会直接把启动拖慢。
         if (!SessionCache.hasSessions(app)) return false
-        Thread {
+        // 走 [SessionCache.readIo] 这条共享单线程（#856）：不各自起裸线程，
+        // 连续触发时读取串行化，工作线程数恒为一。
+        // 该字段只暴露 execute、且池活到进程结束，无需 #830 式的 runCatching 兜底。
+        SessionCache.readIo.execute {
+            // 读取已串行化后，快速连点会再 enqueue 一条：上一条还在读盘时，这条的
+            // post 反正会被 [hasLiveSessions] 挡掉，读盘是白做。
+            // 读盘前先复查一次（post 里的复查仍是权威判定，这里只是省掉一次冗余读）。
+            if (hasLiveSessions()) return@execute
             val cached = SessionCache.loadSessions(app)
-            if (cached.isEmpty()) return@Thread
+            if (cached.isEmpty()) return@execute
             post {
                 // 读盘期间内核可能已经起来并填好了实时列表（#775）。
                 // 入口那次 isNotEmpty 是同步检查，管不到这个窗口：
                 // 晚到的缓存会覆盖实时数据，还把 cacheOnly 置真，
                 // 之后的打开都读缓存而不再订阅内核。
-                if (liveSessionsLoaded || sessions.isNotEmpty()) return@post
+                if (hasLiveSessions()) return@post
                 cacheOnly = true
                 sessions = CopyOnWriteArrayList(cached)
                 for (l in listeners) l.onStateChanged()
             }
-        }.start()
+        }
         return true
     }
 
@@ -1229,7 +1260,14 @@ class ZController private constructor(
         token: Long,
     ): Boolean {
         if (!SessionCache.hasMessages(app, sessionId)) return false
-        Thread {
+        // 与 [restoreFromCache] 共用 [SessionCache.readIo]（#856）：不各自起裸线程，
+        // 快速连点会话时读取串行化，工作线程数恒为一，也不再互相竞争翻转 cacheOnly。
+        // 同享窄类型与进程级生命周期，提交点无需 runCatching。
+        SessionCache.readIo.execute {
+            // 意图可能已被更新的打开作废（快速切换会话）：这条的 post 会按
+            // !switchGuard.isCurrent(token) 放弃，读盘是白做。读盘前先复查一次，
+            // post 里的复查仍是权威判定。
+            if (!switchGuard.isCurrent(token)) return@execute
             val read = SessionCache.readMessages(app, sessionId)
             // 空列表是合法持久态（消息被清空/删除），必须照样应用（#772）：
             // 否则函数已回报 true、openSession 也已 cb(true)，而界面还停在上一会话。
@@ -1247,7 +1285,7 @@ class ZController private constructor(
                 messages = cached.toMutableList()
                 for (l in listeners) l.onStateChanged()
             }
-        }.start()
+        }
         return true
     }
 
@@ -2072,103 +2110,56 @@ class ZController private constructor(
             post { cb(false, null) }
             return
         }
-        val maxBytes = 20 * 1024 * 1024
-        val chunkLimit = 512 * 1024
-        // 20MB / 512KB 约 40 块；留一批余量再兜一个硬上限，挡住「偏移一直涨但没数据」的空转。
-        val maxPages = 256
-        val out = java.io.ByteArrayOutputStream()
+        // 分页循环本身在 AttachmentReader 里：它只依赖一个取块的闭包，边界（正好等于
+        // 上限）才能在 JVM 单测里用假内核钉住（#854）。
+        AttachmentReader.read(
+            fetch = { offset, limit, onPage -> fetchAttachmentPage(sid, ref, offset, limit, onPage) },
+            done = { bytes -> post { cb(bytes != null, bytes) } },
+        )
+    }
 
-        /** 读到上限后再取 1 字节，用来区分「正好读完」与「确实超限」。 */
-        fun probeTail(next: Long) {
-            val params =
-                JSONObject()
-                    .put("sessionId", sid)
-                    .put("ref", ref)
-                    .put("offset", next)
-                    .put("limit", 1)
-            runtime.call("v4/attachment/read", params) { ok, body ->
-                // 探测本身失败时按失败处理：拿不到证据就不能声称「已完整」。
-                if (!ok) {
-                    post { cb(false, null) }
-                    return@call
-                }
-                // 缺字段与空块要分开：读到尾时内核回的是 `dataBase64: ""`（空块 + nextOffset:null），
-                // 那是合法的「已读完」；只有响应里根本没有该字段才说明探测本身不可信，
-                // 不能拿它当「没有更多数据」。bytes 为 null → attachmentAtCapIsComplete 判失败。
-                val dataB64 = body.optString("dataBase64")
-                val probe =
-                    if (!body.has("dataBase64") || body.isNull("dataBase64")) {
-                        null
-                    } else {
-                        runCatching {
-                            android.util.Base64.decode(dataB64, android.util.Base64.DEFAULT)
-                        }.getOrNull()
-                    }
-                if (attachmentAtCapIsComplete(probe)) {
-                    post { cb(true, out.toByteArray()) }
-                } else {
-                    post { cb(false, null) }
-                }
+    /**
+     * 取一块 `v4/attachment/read`，把 JSON 应答翻译成 [AttachmentPage]。
+     *
+     * 解码留在这一层（`android.util.Base64` 在 JVM 单测里是桩），分页语义留在
+     * [AttachmentReader]，两边各自可测。
+     */
+    private fun fetchAttachmentPage(
+        sid: String,
+        ref: String,
+        offset: Long,
+        limit: Int,
+        onPage: (AttachmentPage) -> Unit,
+    ) {
+        val params =
+            JSONObject()
+                .put("sessionId", sid)
+                .put("ref", ref)
+                .put("offset", offset)
+                .put("limit", limit)
+        runtime.call("v4/attachment/read", params) { ok, body ->
+            if (!ok) {
+                onPage(AttachmentPage.Failed)
+                return@call
             }
+            // 缺字段与空块要分开：读到尾时内核回的是 `dataBase64: ""`（空块 + nextOffset:null），
+            // 那是合法的「已读完」；只有响应里根本没有该字段才说明应答本身不可信。
+            // 不可信应答必须直接判失败：把缺字段当成空块往下传，会让 `AttachmentReader` 的
+            // 主块路径把它当「这一块没数据」继续走，一旦 nextOffset 恰好也是 null 就以
+            // `finish(out.toByteArray())` 报成功，把截断内容当成完整回复返回（正是 #854 要防的
+            // 失败类；重构前这里是 `bytes == null -> cb(false, null)` 直接失败）。
+            if (!body.has("dataBase64") || body.isNull("dataBase64")) {
+                return@call onPage(AttachmentPage.Failed)
+            }
+            val payload =
+                runCatching {
+                    android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
+                }.getOrNull() ?: return@call onPage(AttachmentPage.Failed)
+            // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
+            val nextRaw = body.opt("nextOffset")
+            val next = if (nextRaw == null || nextRaw == JSONObject.NULL) null else body.optLong("nextOffset", -1L)
+            onPage(AttachmentPage.Read(payload, next))
         }
-
-        fun step(
-            offset: Long,
-            pages: Int,
-        ) {
-            if (pages > maxPages) {
-                post { cb(false, null) }
-                return
-            }
-            val params =
-                JSONObject()
-                    .put("sessionId", sid)
-                    .put("ref", ref)
-                    .put("offset", offset)
-                    .put("limit", chunkLimit)
-            runtime.call("v4/attachment/read", params) { ok, body ->
-                if (!ok) {
-                    post { cb(false, null) }
-                    return@call
-                }
-                val bytes =
-                    try {
-                        android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                if (bytes == null) {
-                    post { cb(false, null) }
-                    return@call
-                }
-                out.write(bytes)
-                val nextRaw = body.opt("nextOffset")
-                // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
-                val ended = nextRaw == null || nextRaw == JSONObject.NULL
-                val next = if (ended) -1L else body.optLong("nextOffset", -1L)
-                when {
-                    ended -> {
-                        post { cb(true, out.toByteArray()) }
-                    }
-
-                    // 偏移不再前进：内核停滞/协议异常，按旧偏移再请求只会拿到同一块；
-                    // 已读内容必然不完整，不能当成功返回（OCR #854）。
-                    next <= offset -> {
-                        post { cb(false, null) }
-                    }
-
-                    // 到上限不等于截断（OCR low #854）：文件总大小恰好等于上限时，
-                    // 内核仍会给出推进后的偏移，按「到顶即失败」会把这个完整文件判丢。
-                    // 再探 1 字节：没有数据说明正好读完，有数据才是真的超限。
-                    out.size() >= maxBytes -> probeTail(next)
-
-                    else -> {
-                        step(next, pages + 1)
-                    }
-                }
-            }
-        }
-        step(0L, 0)
     }
 
     fun stop(cb: ((Boolean, String) -> Unit)? = null) {

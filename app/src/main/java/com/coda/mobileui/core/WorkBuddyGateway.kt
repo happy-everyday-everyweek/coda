@@ -404,16 +404,10 @@ object WorkBuddyGateway {
             if (!readyOk) {
                 val tail = logTail(log)
                 val alive = proc.isAlive
-                terminate(proc)
-                // 清状态也要进锁（OCR #940）：裸写与 stop() 竞争——stop 可能刚读到
-                // 这个引用并准备 terminate，这边把字段置空后双方各自 terminate 一次；
-                // 也可能 stop 记下停止意图后这里又把 ready 改回不一致的组合。
-                synchronized(stateLock) {
-                    // 只在字段仍指向本进程时清：期间若已有新的 start 发布了新进程，
-                    // 不能把它的引用抹掉。
-                    if (process === proc) process = null
-                    ready = false
-                }
+                // 先认领再终止（OCR #940）：terminate 会阻塞到 1.5s，先杀后清字段
+                // 的窗口里 stop() 还能读到同一个引用并再杀一次。字段即所有权令牌，
+                // 取走它的那一方负责终止，另一方什么都不做。
+                claimForTermination(proc)?.let { terminate(it) }
                 val msg = (if (alive) "网关启动超时（30 秒内未应答）" else "网关进程退出") + tail
                 lastError = msg
                 AppLog.i(
@@ -436,15 +430,9 @@ object WorkBuddyGateway {
             AppLog.i("WorkBuddyGateway", "就绪：port=$port 耗时 ${elapsed}ms")
             return true
         } catch (t: Throwable) {
-            // 取引用与清字段在同一把锁里完成（OCR #940）：否则 stop() 可能已经
-            // 认领并 terminate 了同一个进程，这里再 terminate 一次。
-            val dying: Process?
-            synchronized(stateLock) {
-                dying = process
-                process = null
-                ready = false
-            }
-            dying?.let { terminate(it) }
+            // 认领与终止分离（OCR #940）：先在同一把锁里取走引用并清状态，再在锁外
+            // 终止——否则 stop() 可能已经认领并 terminate 了同一个进程，这里再杀一次。
+            claimForTermination(process)?.let { terminate(it) }
             val msg = "网关启动失败：${t.message ?: t.javaClass.simpleName}"
             lastError = msg
             AppLog.e("WorkBuddyGateway", "启动抛异常：$msg", t)
@@ -458,12 +446,34 @@ object WorkBuddyGateway {
     fun stop() {
         val proc: Process?
         synchronized(stateLock) {
-            // 启动中也要记录停止意图：否则探针完成后网关仍会起来并持续运行。
+            // 停止意图与所有权认领必须在同一个临界区：否则启动线程可能刚发布进程、
+            // 还没复查 stopRequested，这边就认领完走了，留下一个没人停的孤儿进程。
             stopRequested = true
-            proc = process
-            process = null
+            proc = claimLocked(process)
         }
         if (proc != null) terminate(proc)
+    }
+
+    /**
+     * 认领 [expected] 的所有权：返回非 null 时，调用方是唯一负责终止它的线程。
+     *
+     * OCR #940：`process` 字段就是所有权令牌。终止动作（destroy + waitFor 1.5s）
+     * 必须发生在锁外，否则并发的 stop()/start() 会卡在监视器上；但「读引用」和
+     * 「清字段」若不在同一个临界区，两方都能读到同一个引用、各自 terminate 一次。
+     * 所以这里一次性完成「比对身份 → 清字段 → 清就绪」，之后双方最多只有一方
+     * 拿到非 null。
+     *
+     * 身份比对（而不是直接返回字段当前值）保证：期间若有新的 start 发布了新进程，
+     * 不会被这边误当成自己的进程终止或抹掉。
+     */
+    private fun claimForTermination(expected: Process?): Process? = synchronized(stateLock) { claimLocked(expected) }
+
+    /** [claimForTermination] 的锁内实现，供已经持锁的调用方使用（不可重入嵌套）。 */
+    private fun claimLocked(expected: Process?): Process? {
+        ready = false
+        val claimed = ProcessOwnership.claim(process, expected) ?: return null
+        process = null
+        return claimed
     }
 
     /**

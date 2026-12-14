@@ -426,6 +426,7 @@ object ZWorkflowKit {
         val body = section(output, "subagents") ?: return emptyList()
         if (body.contains("No subagents created yet")) return emptyList()
         // 块体的基础缩进 = 第一行非空行的前导空白数；附注行比它更深。
+        // 只用于**非 task** 的缩进行：task 行本身就是缩进挂在演员下面的一行（见下）。
         val baseIndent =
             body.split('\n').firstOrNull { it.isNotBlank() }?.let { indentOf(it) } ?: 0
         val out = ArrayList<ZWorkflowActor>()
@@ -437,12 +438,11 @@ object ZWorkflowKit {
             if (raw.isBlank()) continue
             val trimmed = raw.trim()
             if (trimmed.startsWith("task:")) {
-                // 比基础缩进更深的 task 行是上一条演员的附注，不是任务（OCR #936）：
-                // 先按缩进判定，否则附注会被改写成 actor.task。
-                if (indentOf(raw) > baseIndent) {
-                    AppLog.w(TAG, "忽略附注样式的 task 行：$trimmed")
-                    continue
-                }
+                // task 行**不按缩进过滤**：内核 formatWorkflowRunSubagentsBlock 用
+                // TASK_LINE_INDENT="  " 把任务摘要行缩进两格挂在演员行下面，比演员行更深
+                // 才是它的正常形态。曾按「更深缩进即附注」跳过，结果真实花名册里的任务
+                // 全部丢失（OCR #936 第 (1) 条的推断与内核契约相反）。
+                // 附注只指非 task 的缩进行，由下面的分支处理。
                 val task = trimmed.removePrefix("task:").trim()
                 if (out.isEmpty()) {
                     // 连续多行前置 task 只保留最后一条，覆盖前先留痕（OCR #936）。
