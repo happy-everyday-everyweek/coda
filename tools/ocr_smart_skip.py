@@ -187,7 +187,7 @@ def decide_sync_passthrough(
                 "上次审查通过后新增了 %d 个提交（上限 %d），继承不再可靠，按原逻辑审查"
                 % (len(commits), MAX_HISTORY),
             )
-        sync_merges: list[str] = []
+        sync_merges: list[tuple[str, list[str]]] = []
         for commit in commits:
             if in_upstream(commit):
                 continue  # 同步带入的上游提交
@@ -204,10 +204,10 @@ def decide_sync_passthrough(
                 return Decision(
                     False, "合并提交 %s 带入了非上游内容，按原逻辑审查" % commit[:12]
                 )
-            sync_merges.append(commit)
+            sync_merges.append((commit, parents))
 
-        for commit in sync_merges:
-            if not _replay_merge(root, commit, _parents(root, commit)):
+        for commit, parents in sync_merges:
+            if not _replay_merge(root, commit, parents):
                 return Decision(
                     False,
                     "同步合并 %s 无法干净重放（冲突或结果被手工改动），按原逻辑审查"
@@ -228,7 +228,12 @@ def find_prev_success(candidates: list[str], evidence_of) -> str | None:
         try:
             if evidence_of(sha):
                 return sha
-        except Exception:  # noqa: BLE001 - 查不到就继续往前找
+        except Exception as exc:  # noqa: BLE001 - 查不到就继续往前找
+            # 区分「真的没有审查证据」和「API 失败」：限流时否则只能看到「找不到」。
+            print(
+                "::warning::查询提交 %s 的审查证据失败：%s" % (sha[:12], exc),
+                file=sys.stderr,
+            )
             continue
     return None
 
