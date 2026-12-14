@@ -70,6 +70,7 @@ class CodaSheet(
     private var contentBlock: ((LinearLayout) -> Unit)? = null
     private var liveContentCol: LinearLayout? = null
     private var onDismissBlock: (() -> Unit)? = null
+
     /**
      * 当前这一页对「点遮罩 / 按返回」的处理。
      *
