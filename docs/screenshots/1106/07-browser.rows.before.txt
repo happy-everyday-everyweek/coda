@@ -1,0 +1,9 @@
+page: browser
+title: 浏览器控制
+row: 开启浏览器控制 ▸ 允许 Agent 驱动内置浏览器访问网页 [switch=true]
+hdr: 状态
+row: 当前状态 ▸ 待首次使用
+view: View h=8
+row: 引擎标识 ▸ coda-webview
+hdr: 数据
+row: 清除浏览器数据 ▸ 清除
