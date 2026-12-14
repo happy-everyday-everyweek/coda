@@ -56,9 +56,24 @@ object DownloadProgress {
     fun labelOf(
         done: Long,
         total: Long,
+    ): String = formatLabel(tenthsOf(done.coerceAtLeast(0L), total), done.coerceAtLeast(0L), total)
+
+    /**
+     * 进度行文本的唯一实现。
+     *
+     * [labelOf] 与 [Tracker.update] 都走这里：格式串只有一份，改措辞/单位不必两处同步
+     * （之前 `Tracker.update` 里内联了一份一模一样的 `String.format`，容易悄悄漂移）。
+     *
+     * [tenths] 是「要显示」的千分比，可以比 `bytes/total` 算出来的略大——同一轮里
+     * 只增不减，乱序旧帧被丢弃后显示值会短暂领先真实值。因此这里用调用方给的
+     * [tenths] 而不是重新算，保证显示值与进度条用的是同一个数。
+     */
+    private fun formatLabel(
+        tenths: Int?,
+        bytes: Long,
+        total: Long,
     ): String {
-        val bytes = done.coerceAtLeast(0L)
-        val tenths = tenthsOf(bytes, total) ?: return "下载中（已下载 ${size(bytes)}，总大小未知）"
+        if (tenths == null) return "下载中（已下载 ${size(bytes)}，总大小未知）"
         return String.format(
             Locale.US,
             "下载中 %.1f%%（%.1f/%.1f MB）",
@@ -107,13 +122,7 @@ object DownloadProgress {
             // 同一轮里再夹一道「只增不减」：进度条倒退比停在原地更像出错。
             val shown = if (tenths == null) null else maxOf(tenths, shownTenths ?: tenths)
             shownTenths = shown
-            val label =
-                if (shown == null) {
-                    labelOf(bytes, total)
-                } else {
-                    String.format(Locale.US, "下载中 %.1f%%（%.1f/%.1f MB）", shown / 10.0, bytes / MB, total / MB)
-                }
-            return Snapshot(shown?.let { (it + 5) / 10 }, label)
+            return Snapshot(shown?.let { (it + 5) / 10 }, formatLabel(shown, bytes, total))
         }
 
         private fun reset() {

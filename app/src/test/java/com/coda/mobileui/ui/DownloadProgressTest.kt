@@ -94,6 +94,30 @@ class DownloadProgressTest {
     }
 
     @Test
+    fun `tracker label matches labelOf for the same numbers`() {
+        // 两条路径（labelOf 与 Tracker.update）必须共用同一个格式串：
+        // 分开实现时措辞/单位会悄悄漂移，界面上同一进度出现两种写法。
+        val total = 128 * mb
+        for (permille in listOf(0, 1, 15, 427, 999, 1000)) {
+            val done = total * permille / 1000
+            assertEquals(
+                "permille=$permille",
+                DownloadProgress.labelOf(done, total),
+                DownloadProgress.Tracker().update(done, total)?.label,
+            )
+        }
+    }
+
+    @Test
+    fun `tracker and labelOf agree when total is unknown`() {
+        val done = 3 * mb
+        assertEquals(
+            DownloadProgress.labelOf(done, 0),
+            DownloadProgress.Tracker().update(done, 0)?.label,
+        )
+    }
+
+    @Test
     fun `negative done is treated as zero`() {
         assertEquals(0, DownloadProgress.percentOf(done = -5, total = 100))
         assertEquals(0, DownloadProgress.Tracker().update(done = -5, total = 100)?.percent)

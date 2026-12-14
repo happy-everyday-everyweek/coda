@@ -186,6 +186,17 @@ class ProgressLogView(
     /** 自动滚底是否已排队：高频 append 只保留一个待执行的 runnable。 */
     private var autoScrollPending = false
 
+    /**
+     * 这一轮是否已经结束（[finish] 调过）。
+     *
+     * 进度回调来自下载线程池，`onProgress` 里再 post 到 UI 线程；[finish] 则由
+     * `Bg.run` 的后续在下载返回后 post。两者来自不同线程，投递顺序不保证：
+     * 取消/关闭卡片时，某个工作线程的最后一次进度帧可能排在 [finish] 之后才被
+     * 取出执行。那时进度条已经从视图树里摘掉，若还照常写进度行，就会留下一条
+     * 「下载中 87%」却没有进度条的残影——正是这次要消灭的误导性终态（OCR medium）。
+     */
+    private var finished = false
+
     init {
         view.addView(bar)
         view.addView(progressLine)
@@ -205,12 +216,16 @@ class ProgressLogView(
      * 换源/重试时 done 会掉回 0 附近，Tracker 会把它当成新的一轮重新计百分比，
      * 否则进度会一直停在上一轮的高位。
      *
+     * [finish] 之后再来的帧直接丢弃，不再改动界面。
+     *
      * 必须在 UI 线程调用。
      */
     fun setProgress(
         done: Long,
         total: Long,
     ) {
+        // 结束之后到达的帧整帧丢弃：进度条已摘掉，再写进度行只会留下残影。
+        if (finished) return
         val snap = tracker.update(done, total) ?: return
         progressLine.text = snap.label
         progressLine.visibility = View.VISIBLE
@@ -270,6 +285,8 @@ class ProgressLogView(
      * 并排，等于告诉用户下载还没完。
      */
     fun finish() {
+        // 先置位：之后到达的进度帧一律丢弃（见 finished 的说明）。
+        finished = true
         // 只置 GONE 的话位移动画还在跑、视图也一直挂在树上；
         // 按注释的语义真正停掉并移除（OCR medium）。
         bar.isIndeterminate = false
