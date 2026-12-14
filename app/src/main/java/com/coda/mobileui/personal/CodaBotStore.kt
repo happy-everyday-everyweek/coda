@@ -127,6 +127,9 @@ object CodaBotStore {
                 CodaBotContextSize.MIN,
                 CodaBotContextSize.MAX,
             )
+        // 夹紧结果写回入参：只改磁盘会让内存值与磁盘值不一致，调用方随后
+        // 拿 profile 显示就会看到自己没写过的越界值（OCR 2 轮）。
+        profile.privateContextSize = contextSize
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("name", name)
             .putString("avatar_skin", profile.avatarSkinId)

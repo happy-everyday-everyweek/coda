@@ -669,21 +669,16 @@ class SettingsDetailActivity :
             if (checked) enableWebUi() else disableWebUi()
             return
         }
-        if (key == "coda_bot_reply_paused") {
+        // Coda Bot 的布尔开关共用同一条路径：读 profile → 按 key 写字段 →
+        // 保存 → 重画。再加开关时只需在 when 里补一行，不用复制整段样板。
+        if (key == "coda_bot_reply_paused" || key == "coda_bot_pet_animation") {
             val profile =
                 com.coda.mobileui.personal.CodaBotStore
                     .profile(this)
-            profile.privateReplyPaused = checked
-            com.coda.mobileui.personal.CodaBotStore
-                .saveProfile(this, profile)
-            renderPage()
-            return
-        }
-        if (key == "coda_bot_pet_animation") {
-            val profile =
-                com.coda.mobileui.personal.CodaBotStore
-                    .profile(this)
-            profile.petAnimation = checked
+            when (key) {
+                "coda_bot_reply_paused" -> profile.privateReplyPaused = checked
+                "coda_bot_pet_animation" -> profile.petAnimation = checked
+            }
             com.coda.mobileui.personal.CodaBotStore
                 .saveProfile(this, profile)
             renderPage()
@@ -4964,8 +4959,9 @@ class SettingsDetailActivity :
                     min = sizingMin,
                     max = sizingMax,
                 ) { value ->
-                    profile.privateContextSize =
-                        value.coerceIn(sizingMin, sizingMax)
+                    // 范围已在卡片保存回调里校验过，这里直接赋值；
+                    // 落盘的兜底夹紧在 saveProfile 里，不在 UI 再夹一遍。
+                    profile.privateContextSize = value
                     com.coda.mobileui.personal.CodaBotStore
                         .saveProfile(this, profile)
                     renderPage()
@@ -5097,6 +5093,13 @@ class SettingsDetailActivity :
                 setSelection(text.length)
                 inputType = InputType.TYPE_CLASS_NUMBER
             }
+        // 校验文案必须画在卡片里：snack 挂在 android.R.id.content 上，而卡片是
+        // 追加到 decor 的独立一层，底部 snack 会被不透明面板整个压住（OCR 2 轮）。
+        val errorView =
+            TextView(this).apply {
+                setTextColor(0xFFFF5252.toInt())
+                visibility = View.GONE
+            }
         CodaSheet(this)
             .compact()
             .title(title)
@@ -5110,29 +5113,43 @@ class SettingsDetailActivity :
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                         ).apply { topMargin = dp(10) },
                 )
+                col.addView(
+                    errorView,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(6) },
+                )
             }.secondaryAction("取消") { it.dismiss() }
             .primaryAction("保存") { sheet ->
-                // 空输入和非法数字分开报，否则用户不知道是没填还是填错了；
-                // 越界也在这里挡住，而不是关掉卡片后悄悄夹紧——那样用户看不出值被改过。
+                // 空输入和纯数字但越界分开报，否则用户不知道是没填还是填错了；
+                // 越界在卡片内挡住并保留卡片，不关掉后悄悄夹紧——那样用户看不出值被改过。
+                fun fail(message: String) {
+                    errorView.text = message
+                    errorView.visibility = View.VISIBLE
+                }
                 val raw =
                     input.text
                         .toString()
                         .trim()
                 if (raw.isEmpty()) {
-                    snack("请输入数字")
+                    fail("请输入数字")
                     return@primaryAction
                 }
-                val value = raw.toIntOrNull()
-                if (value == null) {
-                    snack("请输入有效数字")
+                // 用 Long 解析：超出 Int 范围的纯数字串（如 99999999999）也是数字，
+                // 应该落到范围提示，而不是笼统的「无效数字」。
+                val parsed = raw.toLongOrNull()
+                if (parsed == null) {
+                    fail("请输入有效数字")
                     return@primaryAction
                 }
-                if (value !in min..max) {
-                    snack("请输入 $min–$max 之间的数字")
+                if (parsed !in min.toLong()..max.toLong()) {
+                    fail("请输入 $min–$max 之间的数字")
                     return@primaryAction
                 }
                 sheet.dismiss()
-                onSave(value)
+                onSave(parsed.toInt())
             }.show()
     }
 

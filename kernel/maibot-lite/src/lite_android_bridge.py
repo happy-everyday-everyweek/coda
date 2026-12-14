@@ -231,6 +231,11 @@ class _AndroidBotBridge:
 
 
 
+# 与宿主 `CodaBotContextSize` 保持一致的兜底范围。
+_MIN_CONTEXT_SIZE = 1
+_MAX_CONTEXT_SIZE = 500
+
+
 def _apply_chat_preferences(
     config: Any,
     private_context_size: int,
@@ -243,16 +248,34 @@ def _apply_chat_preferences(
     私聊走 `max_private_context_size`（`maisaka/runtime.py` 按 `is_group_session`
     选），群聊的 `max_context_size` 不适用于 Coda Bot。
 
-    `reply_style` 留空时保留内核默认风格；给的值不合法时也不能把配置写坏。
+    `reply_style` 留空时回到内核默认风格；给的值不合法时也不能把配置写坏。
     """
 
     try:
-        config.chat.max_private_context_size = max(1, int(private_context_size))
+        # 上下限与宿主 `CodaBotContextSize` 对齐：这里只做兜底，越界取边界值
+        # 而不是把超大数字写进内核配置。
+        config.chat.max_private_context_size = min(
+            _MAX_CONTEXT_SIZE,
+            max(_MIN_CONTEXT_SIZE, int(private_context_size)),
+        )
     except (TypeError, ValueError):
         pass
     if isinstance(reply_style, str) and reply_style.strip():
         config.personality.reply_style = reply_style.strip()
+    else:
+        # global_config 是**进程级单例**，重建桥时只 reload model 作用域，
+        # 上一次写进去的自定义风格仍留在内存里。「留空」必须显式回填内核默认，
+        # 否则用户清空口吻后仍然沿用旧风格（OCR 2 轮）。
+        config.personality.reply_style = _default_reply_style()
     config.chat.reply_timing.private_reply_paused = bool(private_reply_paused)
+
+
+def _default_reply_style() -> str:
+    """内核 schema 里 `personality.reply_style` 的默认值。"""
+
+    from src.config.official_configs import PersonalityConfig
+
+    return str(PersonalityConfig.model_fields["reply_style"].default)
 
 
 def create_bridge(
