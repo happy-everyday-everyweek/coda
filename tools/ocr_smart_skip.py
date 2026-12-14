@@ -45,6 +45,9 @@ ARTIFACT_PREFIX = "ocr-review-result-"
 # 直接退回完整审查（fail-closed）。发现历史成功运行时也只看这些提交。
 MAX_HISTORY = 60
 
+# 审查证据最多验证多少次运行（每次一次 API 调用）。超出就放弃继承、按原逻辑审查。
+MAX_ARTIFACT_CHECKS = 20
+
 # 临时 worktree 里重放合并用的固定身份：CI runner 上没有配置 git 身份。
 _IDENTITY = [
     "-c",
@@ -192,16 +195,17 @@ def decide_sync_passthrough(
             return Decision(True, "分支内容已全部进入上游，没有待审查的改动")
 
         commits = _git_ok(root, "rev-list", "--reverse", "%s..%s" % (prev_sha, head_sha)).split()
-        if len(commits) > MAX_HISTORY:
+        own = [commit for commit in commits if not in_upstream(commit)]
+        # 上限只约束分支自己的提交。同步进来的上游提交数量可能很大（这正是规则 3
+        # 要处理的场景），它们要走 in_upstream + 合并重放两道校验，但不受这个计数限制。
+        if len(own) > MAX_HISTORY:
             return Decision(
                 False,
-                "上次审查通过后新增了 %d 个提交（上限 %d），继承不再可靠，按原逻辑审查"
-                % (len(commits), MAX_HISTORY),
+                "上次审查通过后分支新增了 %d 个提交（上限 %d），继承不再可靠，按原逻辑审查"
+                % (len(own), MAX_HISTORY),
             )
         sync_merges: list[tuple[str, list[str]]] = []
-        for commit in commits:
-            if in_upstream(commit):
-                continue  # 同步带入的上游提交
+        for commit in own:
             parents = _parents(root, commit)
             if len(parents) < 2:
                 return Decision(
@@ -226,8 +230,8 @@ def decide_sync_passthrough(
                 )
         return Decision(
             True,
-            "新增的 %d 个提交全部是上游同步合并，且合并结果与原始提交完全一致"
-            % len(sync_merges),
+            "新增的 %d 个上游提交全部来自同步合并（%d 次合并，合并结果与原始提交完全一致）"
+            % (len(commits), len(sync_merges)),
         )
     except Exception as exc:  # noqa: BLE001 - fail-closed：任何异常都退回原逻辑
         return Decision(False, "同步直通判定出错（%s），按原逻辑审查" % exc)
@@ -246,10 +250,10 @@ def find_prev_success(candidates: list[str], evidence_of) -> str | None:
     if failures:
         # 区分「真的没有审查证据」和「API 失败」：限流时否则只能看到「找不到」。
         # 只打一条，避免候选很多时刷屏。
+        # 工作流命令只从 stdout 解析，打到 stderr 上就只是一个普通日志行。
         print(
             "::warning::%d 个候选提交的审查证据查询失败：%s"
-            % (len(failures), "；".join(failures[:3])),
-            file=sys.stderr,
+            % (len(failures), "；".join(failures[:3]))
         )
     return None
 
@@ -333,16 +337,25 @@ def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str |
         run_ids[sha].append(run["id"])
 
     # 同一个提交可能跑过多次：只要其中一次留下了结果 artifact 就算审过。
-    return find_prev_success(
-        candidates,
-        lambda sha: any(_has_result_artifact(repo, run_id) for run_id in run_ids[sha]),
-    )
+    # 限总调用次数：长分支上几十次成功运行串行查询会被限流，反而让判定失去意义。
+    budget = [MAX_ARTIFACT_CHECKS]
+
+    def evidence(sha: str) -> bool:
+        for run_id in run_ids[sha]:
+            if budget[0] <= 0:
+                raise RuntimeError("审查证据查询次数已用尽")
+            budget[0] -= 1
+            if _has_result_artifact(repo, run_id):
+                return True
+        return False
+
+    return find_prev_success(candidates, evidence)
 
 
 def _write_github_output(path: str, decision: Decision) -> None:
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("skip=%s\n" % ("true" if decision.skip else "false"))
-        handle.write("reason=%s\n" % decision.reason.replace("\n", " "))
+        handle.write("reason=%s\n" % decision.reason.replace("\r", " ").replace("\n", " "))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -381,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     if decision.skip:
-        print("::notice::OCR 跳过扫描：%s" % decision.reason.replace("\n", " "))
+        print("::notice::OCR 跳过扫描：%s" % decision.reason.replace("\r", " ").replace("\n", " "))
     if args.github_output:
         _write_github_output(args.github_output, decision)
     return 0

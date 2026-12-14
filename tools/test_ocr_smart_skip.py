@@ -141,7 +141,7 @@ class SyncPassthroughTest(unittest.TestCase):
         self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
         decision = self.decide(sha)
         self.assertTrue(decision.skip, decision.reason)
-        self.assertIn("上游同步合并", decision.reason)
+        self.assertIn("全部来自同步合并", decision.reason)
 
     def test_merge_conflict_resolution_runs_review(self):
         # 特性分支改了同一行，同步 dev 时手工解冲突：合并结果不等于干净重放。
@@ -351,6 +351,38 @@ class SuccessfulRunsTest(unittest.TestCase):
         runs, calls = self.collect([page] * 12, total=5000)
         self.assertEqual(len(calls), 10)
         self.assertEqual(len(runs), 1000)
+
+
+class UpstreamVolumeTest(unittest.TestCase):
+    """规则 3 的主场景：分支自己零改动，只同步了大量上游提交。"""
+
+    def test_many_upstream_commits_still_inherit(self):
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        sha = repo.feature()
+        # 上游独立推进 100 个提交（超过 MAX_HISTORY），分支只做同步合并。
+        for i in range(100):
+            repo.advance_dev("upstream/%d.txt" % i, "u%d\n" % i)
+        repo.git("checkout", "-q", "agent/x")
+        repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
+        decision = MODULE.decide_sync_passthrough(
+            repo.path, sha, repo.head(), ["refs/heads/dev"]
+        )
+        self.assertTrue(decision.skip, decision.reason)
+        # 100 个上游提交 + 1 个同步合并提交
+        self.assertIn("101", decision.reason)
+
+    def test_too_many_own_commits_runs_review(self):
+        repo = Repo()
+        self.addCleanup(repo.cleanup)
+        sha = repo.feature()
+        for i in range(MODULE.MAX_HISTORY + 1):
+            repo.commit("app/x.kt", "v%d\n" % i, "feat: own %d" % i)
+        decision = MODULE.decide_sync_passthrough(
+            repo.path, sha, repo.head(), ["refs/heads/dev"]
+        )
+        self.assertFalse(decision.skip)
+        self.assertIn("上限", decision.reason)
 
 
 class RunTimeoutTest(unittest.TestCase):

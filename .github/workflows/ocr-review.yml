@@ -135,6 +135,7 @@ jobs:
           HEAD_BRANCH: ${{ steps.pr-context.outputs.head_ref || github.event.pull_request.head.ref }}
           BASE_REF: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -uo pipefail
           echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -145,47 +146,46 @@ jobs:
           rm -rf "$PRECHECK"
           git init -q "$PRECHECK"
           git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          # 私有仓库匿名 fetch 会 401，优化就永远不会生效：用 job token 走 git 传输
-          # （与 actions/checkout 相同的机制），只作用于这条命令。
-          GIT_AUTH=(-c "http.extraheader=AUTHORIZATION: bearer ${GH_TOKEN}")
-          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、
-          # dev / main 与 base。要判断「上次审查通过的提交」是否仍在 head 历史上、
-          # 各同步合并的父提交是否已在上游，需要完整历史而不是浅克隆；拉全部分支
-          # 会把几十条陈旧的 agent 分支也拖下来，没有必要。
+          # 私有仓库匿名 fetch 会 401，优化就永远不会生效。这里用 job token 走 git 传输
+          # （与 actions/checkout 相同的机制），并且通过 config 文件传入而不是 -c 参数，
+          # 免得 token 出现在进程列表里。
+          git -C "$PRECHECK" config http.extraheader "AUTHORIZATION: bearer ${GH_TOKEN}"
+
+          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、dev、
+          # base。判定要回溯 head 的第一父链、要判断各同步合并的父提交是否已在上游，
+          # 所以必须是**完整**历史——浅克隆会让 rev-list 直接失败。同时显式写 refspec，
+          # 不用 remote add 装上的 refs/heads/* 通配，免得把几十条陈旧 agent 分支也拖下来。
+          # 逐个拉：某个分支不存在（例如没有 main 或 base 与 dev 同名）不该让整次判定作废。
           FETCH_REFS=(
             "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
             "+refs/heads/dev:refs/remotes/origin/dev"
-            "+refs/heads/main:refs/remotes/origin/main"
             "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           )
-          # 逐个拉：某个上游分支不存在（比如只有 dev、没有 main）不应该让整次判定作废。
-          # 一个都没拉到才按原逻辑审查。
           FETCHED=0
           for ref in "${FETCH_REFS[@]}"; do
-            if git -C "$PRECHECK" "${GIT_AUTH[@]}" fetch -q --no-tags --depth=1 origin "+${ref#+}" 2>/dev/null; then
+            if git -C "$PRECHECK" fetch -q --no-tags origin "$ref"; then
               FETCHED=$((FETCHED + 1))
+            else
+              echo "::notice::拉取 ${ref} 失败，忽略。"
             fi
           done
           if [ "$FETCHED" -eq 0 ]; then
             echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
             exit 0
           fi
-          if ! git -C "$PRECHECK" "${GIT_AUTH[@]}" fetch -q --no-tags --unshallow origin 2>/dev/null; then
-            # 不必失败：判定会自己发现历史不全并退回原逻辑。
-            echo "::notice::未能取到完整历史，判定会按原逻辑审查。"
-          fi
 
-          BASE_REV="refs/remotes/origin/${BASE_REF}"
-          if ! git -C "$PRECHECK" rev-parse --verify --quiet "$BASE_REV" >/dev/null; then
-            echo "::notice::没有 base 分支 ${BASE_REF} 的引用，跳过判定，按原逻辑审查。"
+          # 判定脚本从**默认分支**取，不用 PR 的 base：base 分支可以由任何有推送权限
+          # 的人创建，用 base 上的脚本等于允许其代码在本 step（带 token）里执行。
+          SCRIPT_REV="refs/remotes/origin/default"
+          if ! git -C "$PRECHECK" fetch -q --no-tags origin \
+              "+refs/heads/${DEFAULT_REF}:${SCRIPT_REV}"; then
+            echo "::notice::拉取 ${DEFAULT_REF} 失败，跳过判定，按原逻辑审查。"
             exit 0
           fi
-          # 首次合入本规则时 base 上还没有这个脚本：照原逻辑审查，不误跳过。
-          if ! git -C "$PRECHECK" cat-file -e "${BASE_REV}:tools/ocr_smart_skip.py" 2>/dev/null; then
-            echo "::notice::base 分支上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
+          if ! git -C "$PRECHECK" show "${SCRIPT_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"; then
+            echo "::notice::${DEFAULT_REF} 上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
             exit 0
           fi
-          git -C "$PRECHECK" show "${BASE_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"
 
           UPSTREAM_ARGS=()
           for branch in dev main; do
@@ -209,7 +209,7 @@ jobs:
             --head "$HEAD_SHA" \
             "${BRANCH_ARGS[@]}" \
             "${UPSTREAM_ARGS[@]}" \
-            --github-output "$GITHUB_OUTPUT" || true
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Run OpenCodeReview
         id: ocr
