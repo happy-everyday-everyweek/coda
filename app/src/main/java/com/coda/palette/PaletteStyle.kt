@@ -40,34 +40,33 @@ import com.coda.palette.scheme.SchemeVibrant
  */
 enum class PaletteStyle(
     val id: String,
-    internal val displayName: String,
 ) {
     /** 默认风格，MD3 基线观感，与 Android 12 的 Material You 一致。 */
-    TONAL_SPOT("tonal_spot", "色调点缀"),
+    TONAL_SPOT("tonal_spot"),
 
     /** 高彩度，主色更艳，适合想要强视觉主张的场景。 */
-    VIBRANT("vibrant", "鲜艳"),
+    VIBRANT("vibrant"),
 
     /** 色相大幅偏移，主/次/三级拉开距离，层次最明显。 */
-    EXPRESSIVE("expressive", "表现力"),
+    EXPRESSIVE("expressive"),
 
     /** 极低彩度，接近灰阶但保留种子色的色相倾向。 */
-    NEUTRAL("neutral", "中性"),
+    NEUTRAL("neutral"),
 
     /** 完全去色，只有明度信息，主色恒定落在纯黑/纯白。 */
-    MONOCHROME("monochrome", "单色"),
+    MONOCHROME("monochrome"),
 
     /** 忠实于种子色本身的彩度，不做降饱和处理。 */
-    FIDELITY("fidelity", "还原"),
+    FIDELITY("fidelity"),
 
     /** 与 [FIDELITY] 相近，但对种子色的彩度处理略有差异。 */
-    CONTENT("content", "内容"),
+    CONTENT("content"),
 
     /** 色相旋转，主色与种子色色相不同但彩度保留。 */
-    RAINBOW("rainbow", "彩虹"),
+    RAINBOW("rainbow"),
 
     /** 色相偏移更极端，冷暖对比最强。 */
-    FRUIT_SALAD("fruit_salad", "水果沙拉"),
+    FRUIT_SALAD("fruit_salad"),
     ;
 
     /**
