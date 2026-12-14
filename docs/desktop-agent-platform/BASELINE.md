@@ -9,9 +9,9 @@
 | 项 | 值 |
 |---|---|
 | 分支 | `feat/desktop-agent-platform` → `dev` |
-| 本次同步的 dev | `b54e4dfc`（含 #1000 斜杠命令格式修复） |
+| 本次同步的 dev | `ed9777ca`（此前记录 `b54e4dfc`，期间多次同步 dev） |
 | 平台切片起点 | `0289761f`（SPEC-S2 / ACCEPTANCE-S2 / TODO-S2） |
-| PR 状态 | open，`mergeable`，XL（400+ 文件） |
+| PR 状态 | open，`mergeable`，XL（400+ 文件）；head 随每次推送更新，以 PR 检查页为准 |
 | 平台测试 | `platform/`：node --test 全量通过 |
 | Android 单测 | `:app:testDebugUnitTest`（跳过 Chaquopy 依赖安装）全量通过 |
 | 已知红项 | `关联 Issue` 检查需要 PR 描述写明 Issue 或缺省理由；`pr-lint` 为非阻塞风格提示 |
