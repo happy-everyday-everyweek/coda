@@ -353,6 +353,16 @@ class SuccessfulRunsTest(unittest.TestCase):
         self.assertEqual(len(runs), 1000)
 
 
+class RunTimeoutTest(unittest.TestCase):
+    def test_timeout_is_a_failure_not_a_hang(self):
+        proc = MODULE._run(["sleep", "5"], timeout=0.2)
+        self.assertEqual(proc.returncode, 124)
+        self.assertIn("超时", proc.stderr)
+
+    def test_normal_command_succeeds(self):
+        self.assertEqual(MODULE._run(["true"], timeout=30).returncode, 0)
+
+
 class ReplayMergeTest(unittest.TestCase):
     def test_empty_parents_is_fail_closed(self):
         self.assertFalse(MODULE._replay_merge("/nonexistent", "x", []))

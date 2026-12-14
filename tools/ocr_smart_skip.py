@@ -65,14 +65,25 @@ class Decision(NamedTuple):
     reason: str
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+def _run(cmd: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess:
+    """跑一条命令。超时按调用失败处理，由调用方 fail-closed。
+
+    判定是门禁的一步：网络卡住或 git 卡住时不能无限挂着，否则整个 job 一直等到
+    超时被取消，反而比直接跑一次完整审查更糟。
+    """
+    try:
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd, 124, stdout="", stderr="超时（%.0fs）：%s" % (timeout, " ".join(cmd))
+        )
 
 
 def _git(root: str, *args: str) -> subprocess.CompletedProcess:
@@ -224,17 +235,22 @@ def decide_sync_passthrough(
 
 def find_prev_success(candidates: list[str], evidence_of) -> str | None:
     """从新到旧找第一个有真实审查证据的提交。evidence_of 返回 bool。"""
+    failures: list[str] = []
     for sha in candidates:
         try:
             if evidence_of(sha):
                 return sha
         except Exception as exc:  # noqa: BLE001 - 查不到就继续往前找
-            # 区分「真的没有审查证据」和「API 失败」：限流时否则只能看到「找不到」。
-            print(
-                "::warning::查询提交 %s 的审查证据失败：%s" % (sha[:12], exc),
-                file=sys.stderr,
-            )
+            failures.append("%s: %s" % (sha[:12], exc))
             continue
+    if failures:
+        # 区分「真的没有审查证据」和「API 失败」：限流时否则只能看到「找不到」。
+        # 只打一条，避免候选很多时刷屏。
+        print(
+            "::warning::%d 个候选提交的审查证据查询失败：%s"
+            % (len(failures), "；".join(failures[:3])),
+            file=sys.stderr,
+        )
     return None
 
 
@@ -278,8 +294,8 @@ def _successful_runs(repo: str, branch: str) -> list[dict]:
                     % (repo, encoded, page),
                     "--jq",
                     '{total: .total_count, runs: [.workflow_runs[]'
-                    ' | select(.name == "%s" and .conclusion == "success")'
-                    " | {id: .id, sha: .head_sha}]}" % CHECK_NAME,
+                    ' | select(.name == %s and .conclusion == "success")'
+                    " | {id: .id, sha: .head_sha}]}" % json.dumps(CHECK_NAME),
                 ]
             )
         )
@@ -295,7 +311,11 @@ def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str |
     if not branch:
         return None
     head_sha = _git_ok(root, "rev-parse", "--verify", "%s^{commit}" % head).strip()
-    recent = set(_git_ok(root, "rev-list", "-n", str(MAX_HISTORY), head_sha).split())
+    # --first-parent：同步合并后，第一父链就是「分支自身」的那条线；不加的话
+    # 上游提交会把这个窗口填满，把真正最近的通过记录挤出去。
+    recent = set(
+        _git_ok(root, "rev-list", "--first-parent", "-n", str(MAX_HISTORY), head_sha).split()
+    )
     candidates: list[str] = []
     run_ids: dict[str, list[int]] = {}
     for run in _successful_runs(repo, branch):
@@ -361,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     if decision.skip:
-        print("::notice::OCR 跳过扫描：%s" % decision.reason)
+        print("::notice::OCR 跳过扫描：%s" % decision.reason.replace("\n", " "))
     if args.github_output:
         _write_github_output(args.github_output, decision)
     return 0
