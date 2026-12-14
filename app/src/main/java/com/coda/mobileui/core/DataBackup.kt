@@ -483,13 +483,100 @@ object DataBackup {
      * 与 [export] 共用 [writePackage]：回滚点就是一份普通备份包，恢复时直接走
      * [importStaged]。这样就不存在「回滚路径比导入路径宽松」的缺口，
      * 也不需要第二套包格式。
+     *
+     * [totals] 可以由调用方传入：`BackupRollback.create` 刚刚为了体积闸遍历过整棵树，
+     * 再估一遍就是接连两次全树 stat（大 rootfs 上多花十几秒，而且正好发生在
+     * 磁盘最吃紧的时刻）。传 null 时才现算。
      */
     internal fun writeRollbackPackage(
         ctx: Context,
         out: java.io.OutputStream,
         selected: Set<BackupCategory>,
+        totals: Totals?,
         onProgress: ProgressListener,
-    ): Int = writePackage(ctx, out, selected, estimateTotals(ctx, selected), onProgress)
+    ): Int = writePackage(ctx, out, selected, totals ?: estimateTotals(ctx, selected), onProgress)
+
+    /**
+     * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
+     *
+     * 两件事原先各写一遍遍历（[categorySizes] 与 [estimateTotals]），回滚点创建时
+     * 接连跑两遍：全树 stat 在大 rootfs 上是十几秒，且正好发生在磁盘最吃紧的时刻。
+     * 合并成一次后两边都从同一个结果取，也保证体积闸与进度分母不会各算各的。
+     */
+    internal fun scanTotals(
+        ctx: Context,
+        selected: Set<BackupCategory>,
+    ): Pair<Map<BackupCategory, Long>, Totals> {
+        val perCat = mutableMapOf<BackupCategory, Long>()
+        var entries = 0
+        var bytes = 0L
+
+        fun record(
+            name: String,
+            size: Long,
+            counted: Boolean,
+        ) {
+            BackupCategory.of(name)?.let { cat -> perCat[cat] = (perCat[cat] ?: 0L) + size }
+            // 进度分母只算「本次会导出」的条目；per-cat 仍然全部收集，
+            // 因为体积闸要的是「将要被覆盖的分类有多大」。
+            if (counted && BackupCategory.shouldExport(name, selected)) {
+                entries++
+                bytes += size
+            }
+        }
+
+        fun walk(
+            entry: String,
+            file: File,
+        ) {
+            // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
+            if (isSymlink(file)) return
+            if (file.isFile) {
+                record(entry, file.length(), counted = true)
+                return
+            }
+            file.listFiles()?.forEach { child -> walk("$entry/${child.name}", child) }
+        }
+
+        // prefs 以 JSON 形式导出，体积与 xml 原文件不同量级但同一数量级，用原文件估算。
+        // 名单与导出侧同一套规则（内置两份 ∪ 已落盘的 xml），否则内置 prefs 还没写出来时
+        // 估算会漏条目，进度条提前满格。
+        val prefNames = LinkedHashSet(PREFS)
+        File(ctx.filesDir.parentFile, "shared_prefs")
+            .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
+            ?.map { it.name.removeSuffix(".xml") }
+            ?.filter { PREFS_NAME.matches(it) }
+            ?.forEach { prefNames += it }
+        prefNames.forEach { name ->
+            val xml = File(File(ctx.filesDir.parentFile, "shared_prefs"), "$name.xml")
+            record(
+                "${BackupCategory.PREFS_PREFIX}$name.json",
+                if (xml.isFile) xml.length() else 0L,
+                counted = true,
+            )
+        }
+        // 条目名必须用包内常量，不能用磁盘文件名：shouldExport 是按包内路径
+        // 判分类的，拿 "providers.json" 这种名字去问会得到 null，条目就被漏算了。
+        listOf(
+            ENTRY_PROVIDERS to ProviderStore.fileFor(ctx),
+            ENTRY_PROVIDER_META to ProviderStore.metaFileFor(ctx),
+            ENTRY_ASR_PROVIDERS to ProviderStore.asrFileFor(ctx),
+        ).forEach { (entry, file) -> if (file.isFile) record(entry, file.length(), counted = true) }
+        ctx.filesDir.listFiles()?.forEach { top ->
+            if (top.name !in SKIP_FILES_TOP) walk("${BackupCategory.FILES_PREFIX}${top.name}", top)
+        }
+        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
+            walk(BackupCategory.DATABASES_DIR, it)
+        }
+        noBackupChildren(ctx).forEach { child ->
+            walk("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
+        }
+        listOf(
+            ENTRY_GLOBAL_PROMPT to AgentPrompt.globalFile(ctx),
+            ENTRY_WORKSPACE_PROMPT to AgentPrompt.workspaceFile(ctx),
+        ).forEach { (entry, file) -> if (file.isFile) record(entry, file.length(), counted = true) }
+        return BackupCategory.entries.associateWith { perCat[it] ?: 0L } to Totals(entries, bytes)
+    }
 
     /** 导入已暂存且预检通过的包。校验放在导入路径内部，不能只依赖调用方先 validateStaged。 */
     fun importStaged(
@@ -1009,50 +1096,7 @@ object DataBackup {
      * 只统计常规文件，符号链接按 0 算（它在包里只是一行清单）。
      * 遍历在调用线程同步执行，rootfs 大时较慢，调用方必须放后台。
      */
-    fun categorySizes(ctx: Context): Map<BackupCategory, Long> {
-        val out = mutableMapOf<BackupCategory, Long>()
-
-        fun add(
-            cat: BackupCategory,
-            bytes: Long,
-        ) {
-            out[cat] = (out[cat] ?: 0L) + bytes
-        }
-
-        fun treeSize(
-            entry: String,
-            file: File,
-        ) {
-            if (isSymlink(file)) return
-            if (file.isFile) {
-                BackupCategory.of(entry)?.let { add(it, file.length()) }
-                return
-            }
-            file.listFiles()?.forEach { child -> treeSize("$entry/${child.name}", child) }
-        }
-
-        // prefs 以 JSON 形式导出，体积与 xml 原文件不同量级但同一数量级，用原文件估算。
-        File(ctx.filesDir.parentFile, "shared_prefs")
-            .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
-            ?.forEach { add(BackupCategory.PREFS, it.length()) }
-        listOf(
-            ProviderStore.fileFor(ctx),
-            ProviderStore.metaFileFor(ctx),
-            ProviderStore.asrFileFor(ctx),
-        ).forEach { if (it.isFile) add(BackupCategory.PROVIDERS, it.length()) }
-        listOf(AgentPrompt.globalFile(ctx), AgentPrompt.workspaceFile(ctx))
-            .forEach { if (it.isFile) add(BackupCategory.PROMPTS, it.length()) }
-        ctx.filesDir.listFiles()?.forEach { top ->
-            if (top.name !in SKIP_FILES_TOP) treeSize("${BackupCategory.FILES_PREFIX}${top.name}", top)
-        }
-        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
-            treeSize(BackupCategory.DATABASES_DIR, it)
-        }
-        noBackupChildren(ctx).forEach { child ->
-            treeSize("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
-        }
-        return BackupCategory.entries.associateWith { out[it] ?: 0L }
-    }
+    fun categorySizes(ctx: Context): Map<BackupCategory, Long> = scanTotals(ctx, BackupCategory.entries.toSet()).first
 
     /**
      * 读一个包实际包含哪些分类，用于导入确认界面展示「会覆盖什么」。
@@ -1129,76 +1173,15 @@ object DataBackup {
      * 所以条目数就是导出真正会写进去的条目数——两处各写一份遍历迟早会漂移，
      * 那时进度条会在 100% 前停住或提前满格。
      */
-    private data class Totals(
+    internal data class Totals(
         val entries: Int,
         val bytes: Long,
     )
 
-    private fun estimateTotals(
+    internal fun estimateTotals(
         ctx: Context,
         selected: Set<BackupCategory>,
-    ): Totals {
-        var entries = 0
-        var bytes = 0L
-
-        fun count(
-            name: String,
-            size: Long,
-        ) {
-            if (!BackupCategory.shouldExport(name, selected)) return
-            entries++
-            bytes += size
-        }
-
-        fun walk(
-            entry: String,
-            file: File,
-        ) {
-            // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
-            if (isSymlink(file)) return
-            if (file.isFile) {
-                count(entry, file.length())
-                return
-            }
-            file.listFiles()?.forEach { child -> walk("$entry/${child.name}", child) }
-        }
-
-        // prefs 与提示词是导出时现生成的文本条目，大小按原文件估：同一数量级，
-        // 用作进度分母足够，不为了精确而把全部 prefs 提前序列化一遍。
-        // 名单与导出侧同一套规则（内置两份 ∪ 已落盘的 xml），否则内置 prefs
-        // 还没写出来时估算会漏条目，进度条提前满格。
-        val prefNames = LinkedHashSet(PREFS)
-        File(ctx.filesDir.parentFile, "shared_prefs")
-            .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
-            ?.map { it.name.removeSuffix(".xml") }
-            ?.filter { PREFS_NAME.matches(it) }
-            ?.forEach { prefNames += it }
-        prefNames.forEach { name ->
-            val xml = File(File(ctx.filesDir.parentFile, "shared_prefs"), "$name.xml")
-            count("${BackupCategory.PREFS_PREFIX}$name.json", if (xml.isFile) xml.length() else 0L)
-        }
-        // 条目名必须用包内常量，不能用磁盘文件名：shouldExport 是按包内路径
-        // 判分类的，拿 "providers.json" 这种名字去问会得到 null，条目就被漏算了。
-        listOf(
-            ENTRY_PROVIDERS to ProviderStore.fileFor(ctx),
-            ENTRY_PROVIDER_META to ProviderStore.metaFileFor(ctx),
-            ENTRY_ASR_PROVIDERS to ProviderStore.asrFileFor(ctx),
-        ).forEach { (entry, file) -> if (file.isFile) count(entry, file.length()) }
-        ctx.filesDir.listFiles()?.forEach { top ->
-            if (top.name !in SKIP_FILES_TOP) walk("${BackupCategory.FILES_PREFIX}${top.name}", top)
-        }
-        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
-            walk(BackupCategory.DATABASES_DIR, it)
-        }
-        noBackupChildren(ctx).forEach { child ->
-            walk("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
-        }
-        listOf(
-            ENTRY_GLOBAL_PROMPT to AgentPrompt.globalFile(ctx),
-            ENTRY_WORKSPACE_PROMPT to AgentPrompt.workspaceFile(ctx),
-        ).forEach { (entry, file) -> if (file.isFile) count(entry, file.length()) }
-        return Totals(entries, bytes)
-    }
+    ): Totals = scanTotals(ctx, selected).second
 
     /**
      * `noBackupFilesDir` 下真正参与备份的子项。

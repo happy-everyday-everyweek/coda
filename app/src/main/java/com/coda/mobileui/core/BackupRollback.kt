@@ -92,7 +92,16 @@ internal object BackupRollback {
     ): Outcome {
         if (willRestore.isEmpty()) return Outcome.Skipped("包里没有可恢复的分类")
         // 先按分类估算体积，超上限就不必真的写一遍再删。
-        val sizes = runCatching { DataBackup.categorySizes(ctx) }.getOrDefault(emptyMap())
+        //
+        // 估算失败必须**跳过建点**（fail-closed）：把异常吞成空表会让 estimated 变成 0，
+        // 同时绕过下面两道闸——MAX_BYTES 上限与可用空间检查——于是回滚包在毫无
+        // 体积约束的情况下写出，可能超过 2GB 策略并把磁盘写满，正好是这个特性要防的
+        // ENOSPC 场景。读不出体积时宁可没有回滚点，也不能无界地写。
+        val (sizes, totals) =
+            runCatching { DataBackup.scanTotals(ctx, willRestore) }.getOrElse {
+                AppLog.w(TAG, "分类体积读取失败，跳过建点：${it.message}")
+                return Outcome.Skipped("无法估算回滚点体积；本次导入失败将无法自动回滚")
+            }
         val estimated = willRestore.sumOf { sizes[it] ?: 0L }
         if (estimated > MAX_BYTES) {
             return Outcome.Skipped(
@@ -121,7 +130,7 @@ internal object BackupRollback {
             pointDir(ctx).mkdirs()
             runCatching { tmp.delete() }
             tmp.outputStream().use { out ->
-                DataBackup.writeRollbackPackage(ctx, out, willRestore, onProgress)
+                DataBackup.writeRollbackPackage(ctx, out, willRestore, totals, onProgress)
             }
             // 先删旧元信息再换包：两者分两次 rename，进程可能死在中间。
             // 死在「包已换新、元信息还是旧的」那一刻，旧元信息写的是上一次导入的分类，
@@ -226,6 +235,9 @@ internal object BackupRollback {
         runCatching { metaFile(ctx).delete() }
         runCatching { commitFile(ctx).delete() }
         runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
+        // 包临时文件也要清：进程死在写一半时 create 的 catch 路径不会执行，
+        // recoverPending 也不看它，孤儿 tmp（可达 GB 级）会一直占着 noBackupFilesDir。
+        runCatching { File(pointDir(ctx), "$FILE_NAME.tmp").delete() }
     }
 
     /**
