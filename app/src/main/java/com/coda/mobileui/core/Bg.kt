@@ -92,10 +92,12 @@ object Bg {
      * 不无限等待）。一个永久阻塞的任务会一直占住 16 条线程之一，叠加「队列满即丢弃」
      * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
      *
-     * 显式声明 `: Unit` 再委托给 [tryRun]：只写 `= tryRun(block)` 时编译器会把
-     * lambda 的最后一句当成返回值，推断出的 [tryRun] 类型是 Boolean，与 : Unit 冲突。
+     * 用块体而不是表达式体：`= tryRun(block)` 会把推断出的返回类型带成 Boolean，
+     * 与这里的 : Unit 冲突；块体自然丢弃返回值，且不引入 `.let { }` 这种无谓包装。
      */
-    fun run(block: () -> Unit): Unit = tryRun(block).let { }
+    fun run(block: () -> Unit) {
+        tryRun(block)
+    }
 
     /**
      * 同 [run]，但把「任务是否真的进了队列」告诉调用方（OCR #922 high）。

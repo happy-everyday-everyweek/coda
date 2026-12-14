@@ -67,7 +67,7 @@ object PetSkins {
      * 线程契约（#922，已由本函数强制）：磁盘 I/O 只在后台线程发生。
      * 主线程调用**不会**读盘——直接返回内存里已发布的结果；还没加载完就返回空列表
      * 并记一条告警。因此主线程调用永远不会掉帧或 ANR，但可能暂时看不到皮肤，
-     * 所以 UI 侧仍应优先用 [allAsync]/[resolveAsync]（或先在后台 [prime]）。
+     * 所以 UI 侧仍应优先用 [allAsync]（或先在后台 [prime]）。
      */
     fun all(ctx: Context): List<PetSkin> {
         if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) {
@@ -267,7 +267,14 @@ object PetSkins {
             ?: run {
                 // 主线程且还没加载完：不能读盘，也不能抛——给一份空白皮肤，
                 // 让 UI 先按默认网格布局，等后台结果到了再换（#922）。
-                if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) return placeholder
+                // 与 [all] 共用同一条一次性告警：主线程误用 resolve 同样是掉帧前兆，
+                // 之前这里静默返回占位，文档承诺的误用信号对 resolve 路径完全失效。
+                if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) {
+                    if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
+                        AppLog.w(TAG, "resolve() 在主线程调用且缓存未就绪：返回占位皮肤（#922）")
+                    }
+                    return placeholder
+                }
                 runCatching { loadAsset(ctx, defaultId) }.getOrElse { e ->
                     // 内置资产随包提供，走到这里说明打包已经坏了。带上皮肤名抛出去，
                     // 比让上层看到一个没有上下文的 IO 异常更容易定位。
@@ -276,12 +283,6 @@ object PetSkins {
                 }
             }
     }
-
-    /** [resolve] 的后台版本：协程调用方用这个（#922）。 */
-    suspend fun resolveAsync(
-        ctx: Context,
-        id: String,
-    ): PetSkin = withContext(Dispatchers.IO) { resolve(ctx, id) }
 
     /**
      * 主线程友好的 resolve：皮肤库已就绪时同步交付，否则在后台解析后回调（#922）。
@@ -293,6 +294,9 @@ object PetSkins {
      * `onReady` 交付的可能是与 [placeholder] 相同实例（还没加载完）：
      * 这种情况调用方先按占位皮肤布局，等下一次 [resolveCooperatively] 或
      * 自己的后台结果到达时再换，不会看到错误的形象。
+     *
+     * 任务被队列拒绝时**不会**调用 [onReady]：此时什么都不变，视图沿用当前皮肤。
+     * 调用方不应依赖「一定会收到回调」，重试由下一次 bind/applySkin 或挂载自愈负责。
      */
     fun resolveCooperatively(
         ctx: Context,
@@ -304,32 +308,49 @@ object PetSkins {
         cached()?.let { list ->
             pick(list, id)?.let { skin ->
                 // 快路径不切线程：调用方不在主线程时也要保证 onReady 落在主线程。
-                if (isMainThread()) onReady(skin) else mainHandler.post { onReady(skin) }
+                deliver(skin, onReady)
                 return
             }
         }
         val app = ctx.applicationContext
-        // onReady 必须恰好交付一次（OCR #922 high）：Bg 在队列饱和时按 #738 策略
-        // 静默丢弃任务，若这里用 run，被丢弃时 onReady 永远不触发，视图会一直停在
-        // 占位皮肤上且没有任何重试。用 tryRun 拿回「是否已排队」，未接受时立即
-        // 交付占位皮肤，至少让调用方走完一次回调（而不是悬着）。
-        val queued =
-            Bg.tryRun {
-                val skin =
-                    runCatching { resolve(app, id) }
-                        .getOrElse { e ->
-                            AppLog.e(TAG, "解析皮肤 $id 失败", e)
-                            placeholder
-                        }
-                mainHandler.post { onReady(skin) }
+        // 慢路径只在皮肤库还没就绪（或内置资产全坏、published 是空列表）时才会走到，
+        // 而这正是 Bg 队列最可能饱和的启动窗口。空列表是「粘住」的（空也算已加载），
+        // 反复重试磁盘也变不出皮肤，只会往已饱和的队列里继续压任务。
+        cached()?.let { list ->
+            if (list.isEmpty()) {
+                AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
+                deliver(placeholder, onReady)
+                return
             }
-        if (!queued) {
-            AppLog.w(TAG, "皮肤解析任务未能排队，交付占位皮肤：$id")
-            // 回调统一落在主线程，与快路径、慢路径保持同一契约。
-            if (isMainThread()) onReady(placeholder) else mainHandler.post { onReady(placeholder) }
+        }
+        // 队列满被拒绝时**不交付占位皮肤**（OCR #922 high）：占位皮肤是空调色板，
+        // 交付出去会把已经显示真实形象的视图清空（CodaBotAvatar 变成纯底色，
+        // PetBar/PetStageView 的宠物直接消失），与消费方注释承诺的
+        // 「期间沿用当前皮肤，不闪空白」冲突。未接受时保持现状，
+        // 由调用方下一次 bind/applySkin 或 PetView 的挂载自愈重试。
+        if (!Bg.tryRun { mainHandler.post { onReady(safeResolve(app, id)) } }) {
+            AppLog.w(TAG, "皮肤解析任务未能排队，沿用当前皮肤：$id")
         }
         // 注意：回调不随视图 detach 取消（这里没有 decodeToken 那样的令牌）。
         // 调用方在 onReady 里应用结果前应自行确认视图仍已挂载（如 isAttachedToWindow）。
+    }
+
+    /** 在后台线程解析，失败退回占位皮肤而不是把异常抛给渲染路径。 */
+    private fun safeResolve(
+        app: Context,
+        id: String,
+    ): PetSkin =
+        runCatching { resolve(app, id) }.getOrElse { e ->
+            AppLog.e(TAG, "解析皮肤 $id 失败", e)
+            placeholder
+        }
+
+    /** 把结果投递到主线程，保证 `onReady` 始终在主线程执行。 */
+    private fun deliver(
+        skin: PetSkin,
+        onReady: (PetSkin) -> Unit,
+    ) {
+        if (isMainThread()) onReady(skin) else mainHandler.post { onReady(skin) }
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -472,4 +493,16 @@ internal object PetSkinsThreadPolicy {
 
     /** 主线程误用只记一条日志：渲染路径可能每帧都调，逐次刷日志会淹掉有用的信息。 */
     fun warnMainThreadOnce(): Boolean = warned.compareAndSet(false, true)
+
+    /**
+     * 这次交付是否应当被视图采纳。
+     *
+     * 占位皮肤是空调色板，套到已显示真实形象的视图上会让宠物/头像凭空消失
+     * （OCR #922 high）。规则：占位只用于「还没有真实形象」的首次布局；
+     * 任何真实皮肤一律采纳（包括解析失败后重试成功的那次）。
+     */
+    fun shouldApply(
+        current: PetSkin?,
+        next: PetSkin,
+    ): Boolean = next !== PetSkins.placeholder || current === null || current === PetSkins.placeholder
 }

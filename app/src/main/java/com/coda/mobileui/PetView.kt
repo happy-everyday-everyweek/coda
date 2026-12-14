@@ -11,6 +11,7 @@ import com.coda.mobileui.core.PetActor
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.PixelGrid
 import kotlin.math.min
 
@@ -36,6 +37,9 @@ class PetView(
      */
     var skin: PetSkin = PetSkins.placeholder
         set(value) {
+            // 占位皮肤不覆盖已有的真实形象（OCR #922）：慢路径/解析失败时交付的是
+            // 空调色板，直接套上去会让宠物凭空消失。判定规则统一在 PetSkinsThreadPolicy。
+            if (!PetSkinsThreadPolicy.shouldApply(field, value)) return
             if (field === value) return
             field = value
             gridCache.clear()
@@ -338,9 +342,18 @@ class PetView(
         // 兜底自愈（#922）：构造时用的是占位皮肤，正常路径由 PetBar/PetStageView
         // 在后台解析后注入真实皮肤。万一有调用方忘了注入，这里补一次，
         // 避免宠物永远停在「什么都不画」的占位状态。
+        //
+        // 但挂载通常**早于** owner 的 applySkin/bind（OCR #922）：直接入队会和用户
+        // 真正想要的形象抢同一个 Bg 队列，先到的默认形象会短暂盖掉用户选的形象。
+        // post 到消息队列尾部，让同一轮里 owner 先入队；owner 已发起解析时这里跳过。
         if (skin === PetSkins.placeholder) {
-            PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
-                if (skin === PetSkins.placeholder) skin = resolved
+            post {
+                // 期间 owner 已经注入真实形象（或已发起解析）就不要再插一脚。
+                if (skin === PetSkins.placeholder) {
+                    PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
+                        if (skin === PetSkins.placeholder) skin = resolved
+                    }
+                }
             }
         }
         scheduleTick()

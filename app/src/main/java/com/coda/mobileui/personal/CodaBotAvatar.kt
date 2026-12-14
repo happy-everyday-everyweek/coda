@@ -11,6 +11,7 @@ import androidx.appcompat.widget.AppCompatImageView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.google.android.material.color.MaterialColors
 
 private const val TAG = "CodaBotAvatar"
@@ -140,8 +141,11 @@ class CodaBotAvatar @JvmOverloads constructor(
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
         val token = ++skinToken
         PetSkins.resolveCooperatively(appContext, profile.avatarSkinId) { next ->
-            // 迟到的旧请求直接丢弃：只有最新一次 load 的皮肤能落到视图上。
-            if (token == skinToken && skin !== next) {
+            // 迟到的旧请求直接丢弃：只有最新一次 load 的皮肤能落到视图上（OCR #922）。
+            // 占位皮肤（空调色板）不覆盖已渲染的真实形象：队列饱和/解析失败时
+            // prepareCells(placeholder) 会得到零个格子，头像肉眼可见地变成纯底色，
+            // 与上面「期间沿用当前皮肤，不闪空白」的承诺相悖。
+            if (token == skinToken && skin !== next && PetSkinsThreadPolicy.shouldApply(skin, next)) {
                 skin = next
                 prepareCells(next)
                 invalidate()

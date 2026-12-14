@@ -44,6 +44,38 @@ class PetSkinsThreadPolicyTest {
     }
 
     @Test
+    fun placeholderNeverReplacesARealSkin() {
+        // OCR #922 high：慢路径/解析失败时交付的是空调色板，若直接套到已有真实形象的
+        // 视图上，宠物会凭空消失、CodaBotAvatar 会在 prepareCells 后渲染成纯底色。
+        val real = realSkin()
+        assertFalse(
+            "占位皮肤不能覆盖已渲染的真实形象",
+            PetSkinsThreadPolicy.shouldApply(current = real, next = PetSkins.placeholder),
+        )
+    }
+
+    @Test
+    fun placeholderIsAcceptedWhileNothingRenderedYet() {
+        // 首次布局恰恰需要占位：视图还没有任何形象，用它先把网格尺寸定下来。
+        assertTrue(PetSkinsThreadPolicy.shouldApply(current = null, next = PetSkins.placeholder))
+        assertTrue(PetSkinsThreadPolicy.shouldApply(current = PetSkins.placeholder, next = PetSkins.placeholder))
+    }
+
+    @Test
+    fun realSkinAlwaysReplacesPlaceholder() {
+        // 后台解析回来的真实皮肤必须能盖掉占位，否则视图会永远停在空白骨架。
+        assertTrue(
+            PetSkinsThreadPolicy.shouldApply(current = PetSkins.placeholder, next = realSkin()),
+        )
+    }
+
+    /** 一份最小可用的真实皮肤：与占位同为 18×10 网格，但带调色板。 */
+    private fun realSkin(): PetSkin {
+        val placeholder = PetSkins.placeholder
+        return placeholder.copy(palette = mapOf("a" to "#FFFFFF"))
+    }
+
+    @Test
     fun mainThreadWarningIsLoggedOnlyOnce() {
         // 两个断言必须一起看：先断言首次为 true，再断言之后恒为 false。
         // 渲染路径每帧都可能调用 all()，逐次打日志会淹掉真正有用的信息。

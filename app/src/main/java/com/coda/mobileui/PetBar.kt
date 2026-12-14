@@ -98,7 +98,8 @@ class PetBar(
         val token = ++skinToken
         PetSkins.resolveCooperatively(app, skinId) { skin ->
             // 迟到的旧请求直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
-            if (token == skinToken) pet.skin = skin
+            // 已 detach 的视图不再接结果，与 resolveCooperatively 的契约一致。
+            if (token == skinToken && isAttachedToWindow) pet.skin = skin
         }
     }
 

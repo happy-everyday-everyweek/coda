@@ -71,7 +71,8 @@ class PetStageView(
         val token = ++skinToken
         PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin ->
             // 迟到的旧请求直接丢弃，避免覆盖更新的一次 bind。
-            if (token == skinToken) pet.skin = skin
+            // 已 detach 的视图不再接结果，与 resolveCooperatively 的契约一致。
+            if (token == skinToken && isAttachedToWindow) pet.skin = skin
         }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 

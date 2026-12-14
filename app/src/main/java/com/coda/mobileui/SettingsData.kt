@@ -117,7 +117,9 @@ object SettingsData {
                 "coda_bot_appearance",
                 "形象与名称",
                 // 皮肤库还没就绪时只显示名称：这一页是设置首页，不该为副标题阻塞（#922）。
-                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId) ?: "形象"}",
+                // 兜底文案与「皮肤库已就绪但 id 未命中」时一致（自定义图片），
+                // 否则同一只自定义形象会先显示「形象」再变成「自定义图片」（OCR #922）。
+                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId) ?: CUSTOM_SKIN_TITLE}",
                 R.drawable.ic_person,
             ),
             // 人设与系统提示词并成一页（#1106「顺手检查」）：删掉说明行之后，
@@ -1253,7 +1255,16 @@ object SettingsData {
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
-            return SettingsPage("宠物形象", listOf(SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", "")))
+            // 空快照也可能是预热的瞬时 IO 失败（OCR #922）：给一个重试入口，
+            // 否则 hasSnapshot 已为 true、重进页面也不会再预热，用户被锁在有误导性的
+            // 「请重装应用」上没有任何出路。
+            return SettingsPage(
+                "宠物形象",
+                listOf(
+                    SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", ""),
+                    SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
+                ),
+            )
         }
         val rows = mutableListOf<SettingRow>()
         // 顶部留一块给趴着的宠物本体，由设置页自己往里画。
@@ -1291,7 +1302,16 @@ object SettingsData {
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
-            return SettingsPage("宠物形象", listOf(SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", "")))
+            // 空快照也可能是预热的瞬时 IO 失败（OCR #922）：给一个重试入口，
+            // 否则 hasSnapshot 已为 true、重进页面也不会再预热，用户被锁在有误导性的
+            // 「请重装应用」上没有任何出路。
+            return SettingsPage(
+                "宠物形象",
+                listOf(
+                    SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", ""),
+                    SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
+                ),
+            )
         }
         val rows = mutableListOf<SettingRow>()
         rows.add(SettingRow.Header("形象"))
@@ -1383,8 +1403,11 @@ object SettingsData {
         skinId: String,
     ): String? {
         val skins = cachedPets() ?: return null
-        return skins.firstOrNull { it.id == skinId }?.title ?: "自定义图片"
+        return skins.firstOrNull { it.id == skinId }?.title ?: CUSTOM_SKIN_TITLE
     }
+
+    /** 自定义图片形象没有对应皮肤条目时的显示名。 */
+    private const val CUSTOM_SKIN_TITLE = "自定义图片"
 
     private fun codaBotBrief(
         value: String,
