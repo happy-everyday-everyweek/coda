@@ -247,7 +247,9 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.row_title).text = row.title
                         findViewById<TextView>(R.id.row_subtitle).apply {
                             text = row.subtitle
-                            visibility = View.VISIBLE
+                            // 与 Value 分支同口径：空副标题不占位。留下空的
+                            // TextView 会带上 2dp marginTop，同组里凭空多一段间隙（OCR #1127）。
+                            visibility = if (row.subtitle.isEmpty()) View.GONE else View.VISIBLE
                         }
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE
