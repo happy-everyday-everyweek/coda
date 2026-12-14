@@ -370,7 +370,9 @@ def discover_prev_success(repo: str, root: str, head: str, branch: str) -> str |
 
 
 def _write_github_output(path: str, decision: Decision) -> None:
-    with open(path, "a", encoding="utf-8") as handle:
+    # 覆盖写：调用方负责在这之前写默认值，脚本接管后同一个 key 只出现一次，
+    # 不必依赖 GITHUB_OUTPUT 重复 key 的「后者生效」行为。
+    with open(path, "w", encoding="utf-8") as handle:
         handle.write("skip=%s\n" % ("true" if decision.skip else "false"))
         handle.write("reason=%s\n" % decision.reason.replace("\r", " ").replace("\n", " "))
 

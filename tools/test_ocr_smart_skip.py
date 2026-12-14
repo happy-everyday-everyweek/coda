@@ -491,6 +491,30 @@ class CliTest(unittest.TestCase):
             body = handle.read()
         self.assertIn("skip=true", body)
         self.assertIn("reason=", body)
+        # 覆盖写：同一个 key 只出现一次，不依赖重复 key 的「后者生效」。
+        self.assertEqual(body.count("skip="), 1)
+        self.assertEqual(body.count("reason="), 1)
+
+    def test_default_value_is_replaced_not_duplicated(self):
+        sha = self.repo.feature()
+        out_file = os.path.join(self.repo.path, "github_output")
+        with open(out_file, "w", encoding="utf-8") as handle:
+            handle.write("skip=false\nreason=未执行判定\n")
+        proc = self.run_cli(
+            "--prev-success",
+            sha,
+            "--head",
+            "HEAD",
+            "--upstream",
+            "refs/heads/dev",
+            "--github-output",
+            out_file,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out_file, encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertEqual(body.count("skip="), 1)
+        self.assertIn("skip=true", body)
 
     def test_run_decision_has_no_notice(self):
         self.repo.feature()
