@@ -141,8 +141,11 @@ jobs:
           DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
           set -uo pipefail
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "reason=未执行判定，按原逻辑审查" >> "$GITHUB_OUTPUT"
+          # 默认值写到单独的文件里，判定脚本成功后用它覆盖 GITHUB_OUTPUT；
+          # 这样同一个 key 只出现一次，不依赖重复 key 的「后者生效」。
+          DEFAULT_OUT="$RUNNER_TEMP/ocr-smart-skip-default"
+          printf 'skip=false\nreason=未执行判定，按原逻辑审查\n' > "$DEFAULT_OUT"
+          # 每个出口只写 GITHUB_OUTPUT 一次。
 
           PRECHECK="$RUNNER_TEMP/ocr-precheck"
           SCRIPT="$RUNNER_TEMP/ocr_smart_skip.py"
@@ -165,6 +168,7 @@ jobs:
           FETCH_REFS=(
             "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
             "+refs/heads/dev:refs/remotes/origin/dev"
+            "+refs/heads/main:refs/remotes/origin/main"
             "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           )
           FETCHED=0
@@ -177,6 +181,7 @@ jobs:
           done
           if [ "$FETCHED" -eq 0 ]; then
             echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -186,10 +191,12 @@ jobs:
           if ! git -C "$PRECHECK" fetch -q --no-tags origin \
               "+refs/heads/${DEFAULT_REF}:${SCRIPT_REV}"; then
             echo "::notice::拉取 ${DEFAULT_REF} 失败，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! git -C "$PRECHECK" show "${SCRIPT_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"; then
             echo "::notice::${DEFAULT_REF} 上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -199,8 +206,13 @@ jobs:
               UPSTREAM_ARGS+=(--upstream "refs/remotes/origin/${branch}")
             fi
           done
+          # 到这里所有 fetch 都完成了，凭据可以立刻抹掉：后面的 python 判定只走 gh CLI，
+          # 不需要仓库里的 token，没必要让它多留几十分钟。
+          git -C "$PRECHECK" config --unset http.extraheader || true
+
           if [ "${#UPSTREAM_ARGS[@]}" -eq 0 ]; then
             echo "::notice::没有可用的上游分支引用，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -209,13 +221,21 @@ jobs:
             BRANCH_ARGS=(--branch "$HEAD_BRANCH")
           fi
 
-          python3 "$SCRIPT" sync-passthrough \
+          DECISION_OUT="$RUNNER_TEMP/ocr-smart-skip-decision"
+          cp "$DEFAULT_OUT" "$DECISION_OUT"
+          if python3 "$SCRIPT" sync-passthrough \
             --root "$PRECHECK" \
             --repo "$GITHUB_REPOSITORY" \
             --head "$HEAD_SHA" \
             "${BRANCH_ARGS[@]}" \
             "${UPSTREAM_ARGS[@]}" \
-            --github-output "$GITHUB_OUTPUT"
+            --github-output "$DECISION_OUT"; then
+            cp "$DECISION_OUT" "$GITHUB_OUTPUT"
+          else
+            echo "::notice::判定脚本异常退出，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+          fi
+          rm -f "$DECISION_OUT" "$DEFAULT_OUT"
 
       - name: Run OpenCodeReview
         id: ocr
