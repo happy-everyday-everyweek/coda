@@ -99,20 +99,17 @@ class OAuthSheet(
      * 非 CodeBuddy 平台不显示这一步。
      */
     private var realm: String = "cn"
+
+    /** 关闭清理只挂一次：navigate 换页不会清 onDismiss 链（见 bindStepPage）。 */
+    private var teardownRegistered = false
     private val needsRealm: Boolean
         get() = OAuthProviders.usesWorkBuddyGateway(provider.id)
     private val primary: Int
         get() = color(androidx.appcompat.R.attr.colorPrimary, Color.BLUE)
 
     fun show() {
-        sheet
-            .title("添加 ${provider.name}")
-            .subtitle(provider.vendor)
-            .content { column -> renderStep(column) }
-            .primaryAction("继续") { self -> onPrimary(self) }
-            .secondaryAction("取消") { self -> self.dismiss() }
-            .onDismiss { teardown() }
-            .show()
+        sheet.bindStepPage()
+        sheet.show()
     }
 
     /**
@@ -122,12 +119,25 @@ class OAuthSheet(
      */
     fun attachTo(target: CodaSheet) {
         hostSheet = target
-        target.navigate {
-            title("添加 ${provider.name}")
-            subtitle(provider.vendor)
-            content { column -> renderStep(column) }
-            primaryAction("继续") { self -> onPrimary(self) }
-            secondaryAction("取消") { self -> self.dismiss() }
+        target.navigate { bindStepPage() }
+    }
+
+    /**
+     * 当前这一步在卡片上长什么样。
+     *
+     * show 与 attachTo 共用同一份描述：站点选择这类子页换回主流程时也用它复原，
+     * 三处各写一遍必然会有一步漏掉按钮或关闭回调。
+     */
+    private fun CodaSheet.bindStepPage() {
+        title("添加 ${provider.name}")
+        subtitle(provider.vendor)
+        content { column -> renderStep(column) }
+        primaryAction("继续") { self -> onPrimary(self) }
+        secondaryAction("取消") { self -> self.dismiss() }
+        // onDismiss 是叠加链、navigate 也不清空它：站点选择来回换页会每次再挂一条，
+        // 虽然 teardown 幂等，但没必要让关闭时跑一长串。只注册一次。
+        if (!teardownRegistered) {
+            teardownRegistered = true
             onDismiss { teardown() }
         }
     }
@@ -205,44 +215,59 @@ class OAuthSheet(
 
                         override fun onValueClick(key: String) {
                             if (key != "pick_realm") return
-                            val options = listOf("国内版（copilot.tencent.com）", "国际版（workbuddy.ai）")
-                            val sheet2 = CodaSheet(host).title("登录站点")
-                            sheet2.content { col2 ->
-                                val g2 = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
-                                col2.addView(g2)
-                                val r2 =
-                                    listOf(
-                                        SettingRow.Value(options[0], if (realm == "cn") "当前" else "", "realm_cn"),
-                                        SettingRow.Value(options[1], if (realm == "global") "当前" else "", "realm_global"),
-                                    )
-                                SettingsViewBuilder.render(
-                                    host,
-                                    g2,
-                                    r2,
-                                    horizontalInsetPx = 0,
-                                    listener =
-                                        object : SettingsActionListener {
-                                            override fun onRadioSelect(key: String) = Unit
-
-                                            override fun onToggleChange(
-                                                key: String,
-                                                checked: Boolean,
-                                            ) = Unit
-
-                                            override fun onValueClick(key: String) {
-                                                realm = if (key == "realm_global") "global" else "cn"
-                                                sheet2.dismiss()
-                                                // 可见卡片可能是宿主那张（attachTo），不能只刷新自建的那张（#602）。
-                                                hostSheet.refreshContent { col -> renderDisclaimer(col) }
-                                            }
-                                        },
-                                )
+                            // 站点选择在同一张卡片里换页（#1097）：原来关掉选择器再
+                            // refreshContent 回免责声明，中间卡片先收下去再撑回来，
+                            // 看着像重建了一次。
+                            hostSheet.navigate {
+                                title("登录站点")
+                                secondaryAction("返回") { it.navigate { bindStepPage() } }
+                                content { col2 -> renderRealmPicker(col2) }
                             }
-                            sheet2.show()
                         }
                     },
             )
         }
+    }
+
+    /**
+     * 站点选择页的内容。
+     *
+     * 抽出来是因为它现在是一整页（[CodaSheet.navigate] 换页），不再是叠在主流程上的一张卡：
+     * 选中站点后要能退回免责声明那一页，两页共用同一份行描述。
+     */
+    private fun renderRealmPicker(column: LinearLayout) {
+        column.removeAllViews()
+        val group = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(group)
+        val options = listOf("国内版（copilot.tencent.com）", "国际版（workbuddy.ai）")
+        val rows =
+            listOf(
+                SettingRow.Value(options[0], if (realm == "cn") "当前" else "", "realm_cn"),
+                SettingRow.Value(options[1], if (realm == "global") "当前" else "", "realm_global"),
+            )
+        SettingsViewBuilder.render(
+            host,
+            group,
+            rows,
+            horizontalInsetPx = 0,
+            listener =
+                object : SettingsActionListener {
+                    override fun onRadioSelect(key: String) = Unit
+
+                    override fun onToggleChange(
+                        key: String,
+                        checked: Boolean,
+                    ) = Unit
+
+                    override fun onValueClick(key: String) {
+                        realm = if (key == "realm_global") "global" else "cn"
+                        // 选完站点就回免责声明那一页，同一张卡片换页（#1097）。
+                        // 原来这里是 sheet2.dismiss() + refreshContent：卡片先收下去，
+                        // 再由宿主那张卡撑回来，观感上就是闪断。
+                        hostSheet.navigate { bindStepPage() }
+                    }
+                },
+        )
     }
 
     /** 第二步：装宿主与插件、发起登录，然后按插件给的形态呈现。 */
