@@ -669,16 +669,19 @@ class SettingsDetailActivity :
             if (checked) enableWebUi() else disableWebUi()
             return
         }
-        // Coda Bot 的布尔开关共用同一条路径：读 profile → 按 key 写字段 →
-        // 保存 → 重画。再加开关时只需在 when 里补一行，不用复制整段样板。
-        if (key == "coda_bot_reply_paused" || key == "coda_bot_pet_animation") {
+        // key → 字段写入器：单一事实来源。加开关只改这张表，不会出现
+        // if 条件与 when 分支失配（编译通过、存了个没变的 profile、开关静默失效）。
+        val writeCodaBotToggle: ((com.coda.mobileui.personal.CodaBotProfile, Boolean) -> Unit)? =
+            when (key) {
+                "coda_bot_reply_paused" -> { p, v -> p.privateReplyPaused = v }
+                "coda_bot_pet_animation" -> { p, v -> p.petAnimation = v }
+                else -> null
+            }
+        if (writeCodaBotToggle != null) {
             val profile =
                 com.coda.mobileui.personal.CodaBotStore
                     .profile(this)
-            when (key) {
-                "coda_bot_reply_paused" -> profile.privateReplyPaused = checked
-                "coda_bot_pet_animation" -> profile.petAnimation = checked
-            }
+            writeCodaBotToggle(profile, checked)
             com.coda.mobileui.personal.CodaBotStore
                 .saveProfile(this, profile)
             renderPage()
@@ -5097,7 +5100,15 @@ class SettingsDetailActivity :
         // 追加到 decor 的独立一层，底部 snack 会被不透明面板整个压住（OCR 2 轮）。
         val errorView =
             TextView(this).apply {
-                setTextColor(0xFFFF5252.toInt())
+                // 跟随主题错误色（夜间是 #F2B8B5），与 sheetWideButton 的 danger 同一写法；
+                // 写死红色在深色模式下会与界面格格不入。
+                setTextColor(
+                    MaterialColors.getColor(
+                        this@SettingsDetailActivity,
+                        androidx.appcompat.R.attr.colorError,
+                        0xFFFF5252.toInt(),
+                    ),
+                )
                 visibility = View.GONE
             }
         CodaSheet(this)
