@@ -146,6 +146,9 @@ jobs:
 
           PRECHECK="$RUNNER_TEMP/ocr-precheck"
           SCRIPT="$RUNNER_TEMP/ocr_smart_skip.py"
+          # 下面会把 job token 写进这个仓库的 git config：结束时必须删掉，
+          # 免得在自托管/复用的 runner 上把凭据留在磁盘上。
+          trap 'rm -rf "$PRECHECK" "$SCRIPT"' EXIT
           rm -rf "$PRECHECK"
           git init -q "$PRECHECK"
           git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
