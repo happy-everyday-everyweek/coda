@@ -495,7 +495,7 @@ class SettingsDetailActivity :
             }
 
             PAGE_PET -> {
-                SettingsData.pet(store, this)
+                SettingsData.pet(store)
             }
 
             PAGE_CODA_BOT_APPEARANCE -> {
@@ -527,7 +527,7 @@ class SettingsDetailActivity :
             }
 
             PAGE_PET_APPEARANCE -> {
-                SettingsData.petAppearance(store, this)
+                SettingsData.petAppearance(store)
             }
 
             PAGE_PET_PLACES -> {
@@ -818,7 +818,17 @@ class SettingsDetailActivity :
                 // 用户主动点开选择器，读一次目录无妨——但不能读在主线程上。
                 val ctx = applicationContext
                 asrScope.launch {
-                    val skins = PetSkins.allAsync(ctx)
+                    // allAsync 可能抛异常：load() 只在「单个资产」外面包了 try/catch，
+                    // 而 signatureOf 会 readBytes 刚才 listFiles 出来的自定义清单——
+                    // 这中间文件被删掉就会抛 IOException。asrScope 是 SupervisorJob 且
+                    // 没有 CoroutineExceptionHandler，未捕获的异常会走到默认处理器直接崩掉进程。
+                    val skins =
+                        runCatching { PetSkins.allAsync(ctx) }
+                            .getOrElse { e ->
+                                AppLog.w("Settings", "读取皮肤列表失败：${e.message ?: e.javaClass.simpleName}")
+                                snack("皮肤资源读取失败，请重试")
+                                return@launch
+                            }
                     // 一份都没读到（资产损坏）时不能弹空选择框：sheetPickList 的
                     // 回调按下标取 skins[which]，空列表会直接越界崩溃。
                     if (skins.isEmpty()) {

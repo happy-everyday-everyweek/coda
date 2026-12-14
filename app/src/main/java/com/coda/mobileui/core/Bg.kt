@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -47,6 +48,11 @@ object Bg {
      * 现在改成：记录一条可见的溢出日志，然后**丢弃**这个任务。
      * 不用 queue.put 阻塞提交者——那会把主线程挂住，比丢任务更糟；
      * 也不用 caller-runs——那正是本条 Issue。丢弃有日志、有计数，可观测。
+     *
+     * 拒绝后必须抛出（同 AbortPolicy）：`ThreadPoolExecutor.execute()` 只有在处理器
+     * 抛异常时才会把「被拒」告诉调用方，否则它正常返回，[tryRun] 就永远分不清
+     * 「已排队」与「被丢弃」（OCR #922 high）。[run] 经 [tryRun] 的 catch 兜住，
+     * 对调用方可见的行为不变：任务照旧被丢弃，只是多了一条可判别的信号。
      */
     private val overflow = AtomicInteger(0)
 
@@ -66,7 +72,10 @@ object Bg {
                 val n = overflow.incrementAndGet()
                 AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n）")
             }
+            // 拒绝后必须抛出，否则 execute() 正常返回，调用方无法区分「已排队」与「被丢弃」。
+            throw RejectedExecutionException("后台任务被拒绝")
         }
+
     // 核心线程也要能被回收（OCR low #827）：corePoolSize == maximumPoolSize 时
     // 不打开这个开关，30s 的 keepAlive 对核心线程完全不生效，16 条线程会活到进程结束。
     init {
@@ -82,10 +91,11 @@ object Bg {
      * 池不提供超时与取消，也拿不到 Future：block 必须自身有界（网络读写设超时、
      * 不无限等待）。一个永久阻塞的任务会一直占住 16 条线程之一，叠加「队列满即丢弃」
      * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
+     *
+     * 显式声明 `: Unit` 再委托给 [tryRun]：只写 `= tryRun(block)` 时编译器会把
+     * lambda 的最后一句当成返回值，推断出的 [tryRun] 类型是 Boolean，与 : Unit 冲突。
      */
-    fun run(block: () -> Unit) {
-        tryRun(block)
-    }
+    fun run(block: () -> Unit): Unit = tryRun(block).let { }
 
     /**
      * 同 [run]，但把「任务是否真的进了队列」告诉调用方（OCR #922 high）。
@@ -106,10 +116,14 @@ object Bg {
                 }
             }
             return true
-        } catch (e: Exception) {
-            // 自定义拒绝策略只记录不抛：队列满、池关闭都在策略里处理掉了，正常不会走到这里。
-            // 仅作兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
-            AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
+        } catch (e: RejectedExecutionException) {
+            // 队列满或池已关闭：拒绝策略已记过日志（含溢出计数），这里只把结果告诉调用方。
+            return false
+        } catch (t: Throwable) {
+            // 兜底：execute 内部抛出的其他异常（含建线程时的 OutOfMemoryError）。
+            // 这里连 Error 一起兜住才符合 tryRun「不抛、只用返回值报告」的契约，
+            // 也与上面任务包装层的 Throwable 一致。
+            AppLog.w(TAG, "后台任务未被接受：${t.message ?: t.javaClass.simpleName}")
             return false
         }
     }

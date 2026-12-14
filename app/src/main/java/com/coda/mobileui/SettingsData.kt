@@ -119,7 +119,7 @@ object SettingsData {
                 "coda_bot_appearance",
                 "形象与名称",
                 // 皮肤库还没就绪时只显示名称：这一页是设置首页，不该为副标题阻塞（#922）。
-                "${profile.name} · ${codaBotSkinTitle(ctx, profile.avatarSkinId) ?: "形象"}",
+                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId) ?: "形象"}",
                 R.drawable.ic_person,
             ),
             SettingRow.Category(
@@ -1266,7 +1266,6 @@ object SettingsData {
      */
     fun pet(
         store: SettingsStore,
-        ctx: Context,
     ): SettingsPage {
         // 快照未就位就先画加载态，磁盘读取交给 [prewarm]（#922）。
         val skins = cachedPets() ?: return loadingPage("宠物", SnapshotKeys.PETS)
@@ -1310,7 +1309,6 @@ object SettingsData {
     /** 宠物 → 形象。 */
     fun petAppearance(
         store: SettingsStore,
-        ctx: Context,
     ): SettingsPage {
         val skins = cachedPets() ?: return loadingPage("形象", SnapshotKeys.PETS)
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
@@ -1406,7 +1404,6 @@ object SettingsData {
      * 不该为它阻塞渲染。
      */
     private fun codaBotSkinTitle(
-        ctx: Context,
         skinId: String,
     ): String? {
         val skins = cachedPets() ?: return null
