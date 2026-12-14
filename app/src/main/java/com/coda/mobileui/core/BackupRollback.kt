@@ -164,6 +164,14 @@ internal object BackupRollback {
                 runCatching { metaFile(ctx).delete() }
                 return Outcome.Skipped("回滚点元信息写入失败；本次导入失败将无法自动回滚")
             }
+            // 新点已就位：上一次导入周期的完成标记就此作废。
+            //
+            // 标记平时由 discard 删除，而 discard 里每个 delete 都被 runCatching 吞掉；
+            // 残留的旧标记会让 [recoverPending] 把「本次失败的导入」误判成「已完成的
+            // 导入」，于是只丢掉新点、不回滚——半截的 shared_prefs/databases/rootfs 就
+            // 再也回不去了，恰好是这个特性要防的场景。所以建点成功即清标记，
+            // 不依赖清理路径是否成功。
+            runCatching { commitFile(ctx).delete() }
             Outcome.Created(willRestore, bytes)
         } catch (t: Throwable) {
             // 只清临时文件，**不动 target**。
@@ -325,7 +333,9 @@ internal object BackupRollback {
         if (fromMemory != null) return fromMemory
         val file = noticeFile(ctx)
         val text = runCatching { file.takeIf { it.isFile }?.readText() }.getOrNull()
-        runCatching { file.delete() }
+        // 只在**读到**之后才删：这份磁盘副本存在的意义就是撑过一次读取失败，
+        // 让提示能在下次启动再说一次。读失败还删掉，就等于永久丢了这条结论。
+        if (text != null) runCatching { file.delete() }
         return text?.takeIf { it.isNotBlank() }
     }
 

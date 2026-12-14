@@ -2018,7 +2018,14 @@ class MainActivity : BaseActivity() {
             // 读盘交给后台线程，结论回来再提示（文件很小，晚一两帧没关系）。
             Thread {
                 val notice = runCatching { BackupRollback.takeNotice(this) }.getOrNull()
-                if (notice != null) runOnUiThread { snack(notice) }
+                if (notice != null) {
+                    runOnUiThread {
+                        // 和本文件其余后台→UI 的跳转一样先判存活：这条线程由启动回调
+                        // 发起，可能在用户离开或 Activity 已销毁之后才走到这里，
+                        // 那时再往已拆的内容视图上挂 Snackbar 会崩或静默失败。
+                        if (!isFinishing && !isDestroyed) snack(notice)
+                    }
+                }
             }.start()
         }
     }

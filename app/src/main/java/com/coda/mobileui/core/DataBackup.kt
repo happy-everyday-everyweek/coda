@@ -793,11 +793,22 @@ object DataBackup {
             }
             // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
             // 未勾选的分类，用总数当分母会让进度条永远走不到头。
-            val toRestore = entries.count { !it.isDirectory && BackupCategory.shouldRestore(it.name, present) }
+            //
+            // 也要排除 ALWAYS 那三个元数据条目（manifest / symlinks / file-modes）：
+            // 它们在主循环里不计入 count（manifest 根本不进循环，另两个在循环之后才
+            // 应用），放进分母会让 entriesDone 最多只到 toRestore-3，进度条卡在比如
+            // 66% 直到最后一次强制回调跳到 100%。
+            val restorable = { e: java.util.zip.ZipEntry ->
+                !e.isDirectory && e.name !in BackupCategory.ALWAYS &&
+                    BackupCategory.shouldRestore(e.name, present)
+            }
+            val toRestore = entries.count(restorable)
             // 包内声明的未压缩总量只算一次：放进下面的 report 里会让每次回调
             // 都重新遍历一遍中央目录，条目多的包上就是 O(n²)。
+            // 同样按 restorable 过滤：bytesDone 只累加真正恢复的字节，
+            // 分母若含全部条目，部分恢复时两者永远不可能收敛。
             val declaredBytes =
-                entries.sumOf { if (it.isDirectory) 0L else it.size.coerceAtLeast(0L) }
+                entries.filter(restorable).sumOf { it.size.coerceAtLeast(0L) }
 
             fun report(name: String) {
                 val pct = if (toRestore > 0) (count * 100 / toRestore).coerceIn(0, 100) else -1
