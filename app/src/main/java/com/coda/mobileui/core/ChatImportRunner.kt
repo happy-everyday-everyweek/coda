@@ -119,6 +119,10 @@ internal object ChatImportRunner {
         adapterId: String? = null,
         createSession: (JSONObject) -> Boolean,
     ): Report {
+        // 不传 adapterId 时才现探一次。界面上唯一的生产调用方（SettingsDetailActivity）
+        // 一定传：确认页已经识别过来源，走到这里再探一遍等于把最大的 conversations.json
+        // 解析第二次（第三次在 ChatImportSources.import 内部）。这个回退只为
+        // 测试与直接调用方保留，别在生产路径上新加调用点。
         val id = adapterId ?: probePrepared(prepared, limit).adapterId
         // 注册表里的其余四个来源走通用转换路径（#1107）。
         if (id != null && id != "deepseek") {
@@ -363,7 +367,12 @@ internal object ChatImportRunner {
                 if (!DeepSeekImport.withinLimit(z.size().toLong(), DeepSeekImport.MAX_ENTRIES.toLong())) {
                     return@use Probe(Source.UNKNOWN, 0, 0)
                 }
-                val names = z.entries().asSequence().map { it.name }.toList()
+                val names =
+                    z
+                        .entries()
+                        .asSequence()
+                        .map { it.name }
+                        .toList()
                 // manifest 不是必需的：只有 Coda 备份与 DeepSeek 导出带它。
                 val manifestEntry = z.getEntry("manifest.json")
                 val manifest =
@@ -371,7 +380,9 @@ internal object ChatImportRunner {
                         runCatching { JSONObject(z.readMetaLimited(it) ?: "") }.getOrNull()
                     }
                 when {
-                    manifest?.optString("app") == "coda" -> Probe(Source.CODA_BACKUP, 0, 0)
+                    manifest?.optString("app") == "coda" -> {
+                        Probe(Source.CODA_BACKUP, 0, 0)
+                    }
 
                     manifest != null && DeepSeekImport.looksLikeDeepSeek(names, manifest) -> {
                         val index = readIndex(z) ?: return@use deepSeekProbe(0, 0)
@@ -380,7 +391,9 @@ internal object ChatImportRunner {
 
                     // 其余四个来源走注册表（#1107）：先按包内标记与试读识别，
                     // 识别不出来才是真正的「不认识」。
-                    else -> probeGeneric(prepared, limit)
+                    else -> {
+                        probeGeneric(prepared, limit)
+                    }
                 }
             }
         }.getOrDefault(Probe(Source.UNKNOWN, 0, 0))

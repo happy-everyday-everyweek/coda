@@ -32,6 +32,7 @@ import androidx.drawerlayout.widget.DrawerLayout
 import androidx.transition.AutoTransition
 import androidx.transition.TransitionManager
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.GitHub
@@ -2012,10 +2013,13 @@ class MainActivity : BaseActivity() {
             // 回滚结论与启动成败无关（#1107）：recoverPending 在 runtime.start 内部
             // 已经跑完，而核心启动失败恰恰是「上次导入被中断」最常见的场景。
             // 放在 if 外面，失败分支也能告知用户数据被退回或回滚点已保留。
-            val rollbackNotice =
-                com.coda.mobileui.core.BackupRollback
-                    .takeNotice(this)
-            if (rollbackNotice != null) snack(rollbackNotice)
+            //
+            // takeNotice 要读并删除一个文件：这里是主线程、又在启动关键路径上，
+            // 读盘交给后台线程，结论回来再提示（文件很小，晚一两帧没关系）。
+            Thread {
+                val notice = runCatching { BackupRollback.takeNotice(this) }.getOrNull()
+                if (notice != null) runOnUiThread { snack(notice) }
+            }.start()
         }
     }
 

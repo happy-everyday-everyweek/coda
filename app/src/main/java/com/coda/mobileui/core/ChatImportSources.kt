@@ -43,17 +43,31 @@ internal object ChatImportSources {
         val total: Int,
     )
 
-    /** 文件头是否是 zip（本地文件头 / 空档 / 分卷结束三种签名）。 */
+    /**
+     * 文件头是否是 zip（本地文件头 / 空目录档两种签名）。
+     *
+     * 必须循环读到 4 字节：和 [readHead] 同一个理由，`InputStream.read(byte[])`
+     * 只保证返回至少一个字节，小文件上经常只给 1~2 字节，一次读不满就把真 zip
+     * 判成非 zip。
+     *
+     * 不接受 `PK\x07\x08`（spanned archive 标记）：`ZipFile` 打不开这种文件，
+     * 认了它只会在 [detect] 里抛异常、被吞成「未知来源」，不如这里就判否，
+     * 让调用方走裸文件路径。
+     */
     private fun isZip(file: File): Boolean =
         runCatching {
             file.inputStream().use { input ->
                 val head = ByteArray(4)
-                if (input.read(head) < 4) return@use false
+                var filled = 0
+                while (filled < head.size) {
+                    val n = input.read(head, filled, head.size - filled)
+                    if (n <= 0) return@use false
+                    filled += n
+                }
                 head[0] == 0x50.toByte() && head[1] == 0x4B.toByte() &&
                     (
                         (head[2] == 0x03.toByte() && head[3] == 0x04.toByte()) ||
-                            (head[2] == 0x05.toByte() && head[3] == 0x06.toByte()) ||
-                            (head[2] == 0x07.toByte() && head[3] == 0x08.toByte())
+                            (head[2] == 0x05.toByte() && head[3] == 0x06.toByte())
                     )
             }
         }.getOrDefault(false)
@@ -90,34 +104,16 @@ internal object ChatImportSources {
                     .toList()
             val head = zip.headText(names)
             val adapter = ChatImportRegistry.probe(null, names, head) ?: return null
-            when (adapter.id) {
-                "chatgpt" -> {
-                    val conversations = zip.readConversations() ?: return Detection(adapter, 0, 0)
-                    Detection(adapter, minOf(conversations.size, limit), conversations.size)
-                }
-
-                "codex" -> {
-                    val units = names.filter { isCodexEntry(it) }
-                    if (units.isEmpty()) return null
-                    Detection(adapter, minOf(units.size, limit), units.size)
-                }
-
-                "claude_code" -> {
-                    val units = names.filter { isClaudeEntry(it) }
-                    if (units.isEmpty()) return null
-                    Detection(adapter, minOf(units.size, limit), units.size)
-                }
-
-                "interchange" -> {
-                    val units = names.filter { isInterchangeEntry(it) }
-                    if (units.isEmpty()) return null
-                    Detection(adapter, minOf(units.size, limit), units.size)
-                }
-
-                else -> {
-                    null
-                }
+            if (adapter.id == "chatgpt") {
+                val conversations = zip.readConversations() ?: return Detection(adapter, 0, 0)
+                return Detection(adapter, minOf(conversations.size, limit), conversations.size)
             }
+            // 其余来源按条目计。谓词与 collectFromZip 共用 [entryPredicate]，
+            // 免得新增来源时只改了识别漏了收集——那会变成「显示 N 条、导进 0 条」。
+            val predicate = entryPredicate(adapter.id) ?: return null
+            val units = names.filter(predicate)
+            if (units.isEmpty()) return null
+            Detection(adapter, minOf(units.size, limit), units.size)
         }
 
     /** 裸文件：整份就是一个会话（Codex/Claude Code 的 .jsonl、Interchange 的 .json）。 */
@@ -183,9 +179,11 @@ internal object ChatImportSources {
         return runCatching {
             val docs = mutableListOf<Interchange.Document>()
             if (isZip(file)) {
-                ZipFile(file).use { zip -> collectFromZip(zip, adapterId, limit, reasons, docs) }
+                ZipFile(file).use { zip ->
+                    collectFromZip(zip, adapterId, limit, reasons, docs, degradations, onProgress, isCancelled)
+                }
             } else {
-                collectBare(file, adapterId, limit, reasons, docs)
+                collectBare(file, adapterId, limit, reasons, docs, degradations, onProgress, isCancelled)
             }
             if (docs.isEmpty()) {
                 reasons.add("没有可导入的会话")
@@ -230,12 +228,29 @@ internal object ChatImportSources {
         }
     }
 
+    /**
+     * 各来源在 zip 里算「一个会话」的条目谓词。
+     *
+     * 识别（[detectInZip]）与收集（[collectFromZip]）必须用同一份判断：
+     * 两边各写一遍的话，新增来源时漏改一侧，界面会显示 N 条而实际只导进 0 条。
+     */
+    private fun entryPredicate(adapterId: String): ((String) -> Boolean)? =
+        when (adapterId) {
+            "codex" -> ::isCodexEntry
+            "claude_code" -> ::isClaudeEntry
+            "interchange" -> ::isInterchangeEntry
+            else -> null
+        }
+
     private fun collectFromZip(
         zip: ZipFile,
         adapterId: String,
         limit: Int,
         reasons: MutableList<String>,
         out: MutableList<Interchange.Document>,
+        degradations: Interchange.Degradations,
+        onProgress: (done: Int, total: Int) -> Unit,
+        isCancelled: () -> Boolean,
     ) {
         val names =
             zip
@@ -250,11 +265,19 @@ internal object ChatImportSources {
                         reasons.add("conversations.json 读取失败或过大")
                         return
                     }
-                conversations.take(limit).forEach { out.add(ChatSourceParsers.chatgpt(it)) }
+                conversations.take(limit).forEach { c ->
+                    // 解析阶段也要能取消：单个条目允许到 64MB，几十个就已经是分钟级，
+                    // 这段以前对用户完全不可见（没有进度、取消也进不来）。
+                    if (runCatching { isCancelled() }.getOrDefault(true)) return
+                    out.add(ChatSourceParsers.chatgpt(c, degradations))
+                    runCatching { onProgress(out.size, minOf(conversations.size, limit)) }
+                }
             }
 
             "codex" -> {
-                names.filter { isCodexEntry(it) }.take(limit).forEach { name ->
+                val units = names.filter(entryPredicate(adapterId) ?: { false })
+                units.take(limit).forEach { name ->
+                    if (runCatching { isCancelled() }.getOrDefault(true)) return
                     val text =
                         zip.readEntryText(name, DeepSeekImport.MAX_HEAP_ENTRY_BYTES) ?: run {
                             reasons.add("$name：条目过大或读取失败")
@@ -262,11 +285,14 @@ internal object ChatImportSources {
                         }
                     val doc = ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
                     if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
+                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
                 }
             }
 
             "claude_code" -> {
-                names.filter { isClaudeEntry(it) }.take(limit).forEach { name ->
+                val units = names.filter(entryPredicate(adapterId) ?: { false })
+                units.take(limit).forEach { name ->
+                    if (runCatching { isCancelled() }.getOrDefault(true)) return
                     val text =
                         zip.readEntryText(name, DeepSeekImport.MAX_HEAP_ENTRY_BYTES) ?: run {
                             reasons.add("$name：条目过大或读取失败")
@@ -274,11 +300,14 @@ internal object ChatImportSources {
                         }
                     val doc = ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
                     if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
+                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
                 }
             }
 
             "interchange" -> {
-                names.filter { isInterchangeEntry(it) }.take(limit).forEach { name ->
+                val units = names.filter(entryPredicate(adapterId) ?: { false })
+                units.take(limit).forEach { name ->
+                    if (runCatching { isCancelled() }.getOrDefault(true)) return
                     val text =
                         zip.readEntryText(name, MAX_AGGREGATE_BYTES) ?: run {
                             reasons.add("$name：条目过大或读取失败")
@@ -286,6 +315,7 @@ internal object ChatImportSources {
                         }
                     val doc = parseInterchange(text, name, reasons) ?: return@forEach
                     if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
+                    runCatching { onProgress(out.size, minOf(units.size, limit)) }
                 }
             }
 
@@ -301,6 +331,9 @@ internal object ChatImportSources {
         limit: Int,
         reasons: MutableList<String>,
         out: MutableList<Interchange.Document>,
+        degradations: Interchange.Degradations,
+        onProgress: (done: Int, total: Int) -> Unit,
+        isCancelled: () -> Boolean,
     ) {
         val text =
             readTextBounded(file) ?: run {
@@ -323,7 +356,13 @@ internal object ChatImportSources {
 
                 "chatgpt" -> {
                     // 裸 conversations.json：整个数组都是会话。
-                    ChatSourceParsers.conversations(text).take(limit).forEach { out.add(ChatSourceParsers.chatgpt(it)) }
+                    val conversations = ChatSourceParsers.conversations(text)
+                    val total = minOf(conversations.size, limit)
+                    conversations.take(total).forEach { c ->
+                        if (runCatching { isCancelled() }.getOrDefault(true)) return
+                        out.add(ChatSourceParsers.chatgpt(c, degradations))
+                        runCatching { onProgress(out.size, total) }
+                    }
                     null
                 }
 

@@ -1115,7 +1115,7 @@ class SettingsDetailActivity :
      */
     private fun reportProgress(
         sheet: BackupProgressSheet,
-        p: com.coda.mobileui.core.DataBackup.Progress,
+        p: DataBackup.Progress,
         verb: String,
     ) {
         if (p.hasTotal) {
@@ -2193,9 +2193,16 @@ class SettingsDetailActivity :
                                 rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已回滚到导入前的状态，应用将重启"
                                 else -> "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
                             }
-                        android.widget.Toast
-                            .makeText(this, message, Toast.LENGTH_LONG)
-                            .show()
+                        // 用户中途关掉进度卡片，就是不想再盯着了；结果仍要下结论，
+                        // 所以重启照做、异常写日志，只是不再弹 Toast 打断他正在做的事。
+                        // 失败必须例外：那种情况用户需要知道数据没有导进来。
+                        if (succeeded && progress.dismissedByUser) {
+                            AppLog.i("SettingsDetail", "导入完成（用户已关闭进度卡片）：$message")
+                        } else {
+                            android.widget.Toast
+                                .makeText(this, message, Toast.LENGTH_LONG)
+                                .show()
+                        }
                         if (finish is com.coda.mobileui.core.BackupImportFlow.Finish.Relaunch) {
                             AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
                             window.decorView.postDelayed({ relaunchApp() }, 900)

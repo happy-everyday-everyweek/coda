@@ -1068,9 +1068,15 @@ object DataBackup {
             withPackage(ctx, uri) { file -> categoriesInFile(file) }
         }.getOrDefault(emptySet())
 
-    /** 同 [categoriesIn]，但直接读已暂存的包，不再把整包拷一遍（#1107）。 */
-    fun categoriesInStaged(staged: StagedPackage): Set<BackupCategory> =
-        runCatching { categoriesInFile(staged.file) }.getOrDefault(emptySet())
+    /**
+     * 同 [categoriesIn]，但直接读已暂存的包，不再把整包拷一遍（#1107）。
+     *
+     * **会抛异常**：读包失败与「包里确实没有分类」是两件事，前者必须让调用方
+     * 看得见——包已通过预检、这里再读失败说明是 IO 或临时文件问题，把它吞成
+     * 空集会让调用方把它当成「包是空的」，从而跳过回滚点保护。
+     */
+    @Throws(java.io.IOException::class, java.util.zip.ZipException::class)
+    fun categoriesInStaged(staged: StagedPackage): Set<BackupCategory> = categoriesInFile(staged.file)
 
     private fun categoriesInFile(file: File): Set<BackupCategory> {
         val present = mutableSetOf<BackupCategory>()
