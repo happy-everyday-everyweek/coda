@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 
 /**
  * 输入框上方的宠物提示条。
@@ -98,8 +99,11 @@ class PetBar(
         val token = ++skinToken
         PetSkins.resolveCooperatively(app, skinId) { skin ->
             // 迟到的旧请求直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
-            // 已 detach 的视图不再接结果，与 resolveCooperatively 的契约一致。
-            if (token == skinToken && isAttachedToWindow) pet.skin = skin
+            // 已 detach 的视图不再接结果；占位皮肤也不覆盖已渲染的真实形象
+            // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
+            if (token == skinToken && isAttachedToWindow && PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
+                pet.skin = skin
+            }
         }
     }
 

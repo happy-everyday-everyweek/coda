@@ -116,10 +116,9 @@ object SettingsData {
             SettingRow.Category(
                 "coda_bot_appearance",
                 "形象与名称",
-                // 皮肤库还没就绪时只显示名称：这一页是设置首页，不该为副标题阻塞（#922）。
-                // 兜底文案与「皮肤库已就绪但 id 未命中」时一致（自定义图片），
-                // 否则同一只自定义形象会先显示「形象」再变成「自定义图片」（OCR #922）。
-                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId) ?: CUSTOM_SKIN_TITLE}",
+                // 副标题只读内存快照，皮肤库未就绪时与「id 未命中」同用自定义图片这个文案，
+                // 不会先显示一种、加载完成后又变成另一种（OCR #922）。
+                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId)}",
                 R.drawable.ic_person,
             ),
             // 人设与系统提示词并成一页（#1106「顺手检查」）：删掉说明行之后，
@@ -282,8 +281,11 @@ object SettingsData {
      * 优先用 [SnapshotKeys.PETS] 这份页面快照；没预热过时退回 PetSkins 自己发布的
      * 内存结果（应用启动时会 [com.coda.mobileui.core.PetSkins.prime]，通常已经就绪）。
      * 两条路都只读内存——这一页再也不会因为读皮肤目录而卡住。
+     *
+     * 空快照视为「没有」：预热失败会落一份空列表（[SnapshotFallback]），若让它压过
+     * 内存兜底，用户会被锁在错误页上，而内存里其实有一份能用的皮肤库（OCR #922 medium）。
      */
-    private fun cachedPets(): List<PetSkin>? = cachedPetsSnapshot() ?: PetSkins.cached()
+    private fun cachedPets(): List<PetSkin>? = cachedPetsSnapshot()?.takeIf { it.isNotEmpty() } ?: PetSkins.cached()
 
     /**
      * 只看页面快照本身，不含 PetSkins 的内存兜底。
@@ -394,6 +396,23 @@ object SettingsData {
             onDone()
         }
     }
+
+    /**
+     * 皮肤资源不可用时的兜底页（OCR #922 medium）。
+     *
+     * pet() / petAppearance() / codaBotAppearance() 共用，避免同一套文案与
+     * `settings_reload:PETS` 的关键字在手写复制里漂移。
+     * 必须带重试入口：空快照也可能是预热的瞬时 IO 失败，而 hasSnapshot 已为 true，
+     * 重进页面不会再预热，没有这行用户就被锁在「请重装应用」上没有任何出路。
+     */
+    private fun unavailableSkinsPage(): SettingsPage =
+        SettingsPage(
+            "宠物形象",
+            listOf(
+                SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", ""),
+                SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
+            ),
+        )
 
     /** 当前页面需要哪个快照键；null 表示这一页不读磁盘。 */
     fun snapshotKeyFor(pageKey: String): String? =
@@ -1255,16 +1274,7 @@ object SettingsData {
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
-            // 空快照也可能是预热的瞬时 IO 失败（OCR #922）：给一个重试入口，
-            // 否则 hasSnapshot 已为 true、重进页面也不会再预热，用户被锁在有误导性的
-            // 「请重装应用」上没有任何出路。
-            return SettingsPage(
-                "宠物形象",
-                listOf(
-                    SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", ""),
-                    SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
-                ),
-            )
+            return unavailableSkinsPage()
         }
         val rows = mutableListOf<SettingRow>()
         // 顶部留一块给趴着的宠物本体，由设置页自己往里画。
@@ -1302,16 +1312,7 @@ object SettingsData {
         // 全部皮肤加载失败时列表可能为空：first() 会抛 NoSuchElementException 崩掉整页。
         val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
         if (current == null) {
-            // 空快照也可能是预热的瞬时 IO 失败（OCR #922）：给一个重试入口，
-            // 否则 hasSnapshot 已为 true、重进页面也不会再预热，用户被锁在有误导性的
-            // 「请重装应用」上没有任何出路。
-            return SettingsPage(
-                "宠物形象",
-                listOf(
-                    SettingRow.Value("皮肤资源不可用", "内置皮肤加载失败，请重装应用", ""),
-                    SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
-                ),
-            )
+            return unavailableSkinsPage()
         }
         val rows = mutableListOf<SettingRow>()
         rows.add(SettingRow.Header("形象"))
@@ -1395,14 +1396,12 @@ object SettingsData {
     /**
      * Coda Bot 形象的标题（#922）。
      *
-     * 以前直接调 PetSkins.all() 读盘；现在只读皮肤快照。返回 null 表示皮肤库
-     * 还没加载完——调用方自己决定退回什么文案，设置首页只是给分类做副标题，
-     * 不该为它阻塞渲染。
+     * 以前直接调 PetSkins.all() 读盘；现在只读皮肤快照，不触碰磁盘。
+     * 皮肤库还没就绪时退回自定义图片这个文案——设置首页只是给分类做副标题，
+     * 不该为它阻塞渲染，也不需要调用方再兜一次底。
      */
-    private fun codaBotSkinTitle(
-        skinId: String,
-    ): String? {
-        val skins = cachedPets() ?: return null
+    private fun codaBotSkinTitle(skinId: String): String {
+        val skins = cachedPets() ?: return CUSTOM_SKIN_TITLE
         return skins.firstOrNull { it.id == skinId }?.title ?: CUSTOM_SKIN_TITLE
     }
 
@@ -1424,6 +1423,9 @@ object SettingsData {
     /** Coda Bot → 形象与名称。 */
     fun codaBotAppearance(ctx: Context): SettingsPage {
         val skins = cachedPets() ?: return loadingPage("形象与名称", SnapshotKeys.PETS)
+        // 空列表与 pet()/petAppearance() 同样处理（OCR #922 medium）：否则
+        // 「动画形象」标题下一条选项都没有，既没有解释也没有重试入口。
+        if (skins.isEmpty()) return unavailableSkinsPage()
         val profile = codaBotProfile(ctx)
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("名称")

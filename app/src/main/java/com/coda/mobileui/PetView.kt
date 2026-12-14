@@ -351,7 +351,8 @@ class PetView(
                 // 期间 owner 已经注入真实形象（或已发起解析）就不要再插一脚。
                 if (skin === PetSkins.placeholder) {
                     PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
-                        if (skin === PetSkins.placeholder) skin = resolved
+                        // 结果回来时视图可能已经 detach：与 PetBar/PetStageView 同一契约。
+                        if (isAttachedToWindow && skin === PetSkins.placeholder) skin = resolved
                     }
                 }
             }

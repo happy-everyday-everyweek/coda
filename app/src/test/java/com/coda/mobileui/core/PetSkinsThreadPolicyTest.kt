@@ -76,6 +76,33 @@ class PetSkinsThreadPolicyTest {
     }
 
     @Test
+    fun slowPathParsesOffTheMainThread() {
+        // OCR #922 high：慢路径若只把解析 post 回主线程，resolve() 在主线程会按策略
+        // 直接返回占位，永远解析不出真实皮肤，首次挂载的宠物就永久不可见。
+        // 这里钉住源码形态：耗时解析必须在 Bg 的任务体里，而不是在 post 的 runnable 里。
+        val source = sourceOf("core/PetSkins.kt")
+        assertTrue(
+            "resolveCooperatively 的慢路径必须把 safeResolve 交给 Bg，不能只 post 到主线程",
+            Regex("""Bg\.tryRun\s*\{\s*deliver\(\s*safeResolve\(\s*app,\s*id\s*\)""").containsMatchIn(source),
+        )
+        assertFalse(
+            "慢路径不能出现「只 post、解析仍在主线程」的写法",
+            Regex("""mainHandler\.post\s*\{\s*onReady\(\s*safeResolve""").containsMatchIn(source),
+        )
+    }
+
+    /** 读取被检源码：测试从仓库根运行，app/ 是兄弟目录。 */
+    private fun sourceOf(relative: String): String {
+        val candidates =
+            listOf(
+                java.io.File("app/src/main/java/com/coda/mobileui/$relative"),
+                java.io.File("src/main/java/com/coda/mobileui/$relative"),
+            )
+        return candidates.firstOrNull { it.isFile }?.readText()
+            ?: throw AssertionError("找不到源码 $relative（cwd=${java.io.File(".").absolutePath}）")
+    }
+
+    @Test
     fun mainThreadWarningIsLoggedOnlyOnce() {
         // 两个断言必须一起看：先断言首次为 true，再断言之后恒为 false。
         // 渲染路径每帧都可能调用 all()，逐次打日志会淹掉真正有用的信息。

@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.LinearLayout
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 
 /**
  * 设置页顶部的"宠物站台"。
@@ -71,8 +72,11 @@ class PetStageView(
         val token = ++skinToken
         PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin ->
             // 迟到的旧请求直接丢弃，避免覆盖更新的一次 bind。
-            // 已 detach 的视图不再接结果，与 resolveCooperatively 的契约一致。
-            if (token == skinToken && isAttachedToWindow) pet.skin = skin
+            // 已 detach 的视图不再接结果；占位皮肤也不覆盖已渲染的真实形象
+            // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
+            if (token == skinToken && isAttachedToWindow && PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
+                pet.skin = skin
+            }
         }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 

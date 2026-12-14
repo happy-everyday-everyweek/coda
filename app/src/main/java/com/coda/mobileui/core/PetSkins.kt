@@ -94,11 +94,16 @@ object PetSkins {
      */
     fun prime(ctx: Context) {
         val app = ctx.applicationContext
-        Bg.run {
-            runCatching { load(app) }.onFailure {
-                AppLog.w(TAG, "皮肤预热失败：${it.message ?: it.javaClass.simpleName}")
+        // prime 被 Bg 拒绝时任务根本不会执行，连任务里的失败日志都打不出来：
+        // 缓存整场会话都不会预热，之后每次主线程 all()/resolve() 都只拿得到空列表/占位皮肤
+        // （OCR #922 medium）。用 tryRun 把「没排上队」这条信号打到调用方这一侧。
+        val queued =
+            Bg.tryRun {
+                runCatching { load(app) }.onFailure { e ->
+                    AppLog.w(TAG, "皮肤预热失败：" + "${e.message ?: e.javaClass.simpleName}")
+                }
             }
-        }
+        if (!queued) AppLog.w(TAG, "皮肤预热任务未能排队，本次启动将只使用内存缓存")
     }
 
     /**
@@ -291,11 +296,11 @@ object PetSkins {
      * 缓存命中会让 [resolve] 立刻返回正确结果——此时仍在主线程回调里交付，
      * 但不会读盘，调用方无需区分两条路径。
      *
-     * `onReady` 交付的可能是与 [placeholder] 相同实例（还没加载完）：
-     * 这种情况调用方先按占位皮肤布局，等下一次 [resolveCooperatively] 或
-     * 自己的后台结果到达时再换，不会看到错误的形象。
+     * 交付占位皮肤的情形只有一种：皮肤库已加载但为空（内置资产全坏）。
+     * 占位是空调色板，套到已渲染的宠物上会让它凭空消失——调用方必须用
+     * [PetSkinsThreadPolicy.shouldApply] 过滤，视图已有真实形象时跳过这次结果。
      *
-     * 任务被队列拒绝时**不会**调用 [onReady]：此时什么都不变，视图沿用当前皮肤。
+     * 任务被队列拒绝时同样不会调用 [onReady]：此时什么都不变，视图沿用当前皮肤。
      * 调用方不应依赖「一定会收到回调」，重试由下一次 bind/applySkin 或挂载自愈负责。
      */
     fun resolveCooperatively(
@@ -316,19 +321,23 @@ object PetSkins {
         // 慢路径只在皮肤库还没就绪（或内置资产全坏、published 是空列表）时才会走到，
         // 而这正是 Bg 队列最可能饱和的启动窗口。空列表是「粘住」的（空也算已加载），
         // 反复重试磁盘也变不出皮肤，只会往已饱和的队列里继续压任务。
-        cached()?.let { list ->
-            if (list.isEmpty()) {
-                AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
-                deliver(placeholder, onReady)
-                return
-            }
+        if (cached()?.isEmpty() == true) {
+            // 空库永远变不出皮肤，别反复压队列；交付占位让调用方走完首次布局。
+            // 调用方必须用 [PetSkinsThreadPolicy.shouldApply] 拦一次：
+            // 已渲染真实形象时采纳占位会把宠物清空（OCR #922 high）。
+            AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
+            deliver(placeholder, onReady)
+            return
         }
         // 队列满被拒绝时**不交付占位皮肤**（OCR #922 high）：占位皮肤是空调色板，
         // 交付出去会把已经显示真实形象的视图清空（CodaBotAvatar 变成纯底色，
         // PetBar/PetStageView 的宠物直接消失），与消费方注释承诺的
         // 「期间沿用当前皮肤，不闪空白」冲突。未接受时保持现状，
         // 由调用方下一次 bind/applySkin 或 PetView 的挂载自愈重试。
-        if (!Bg.tryRun { mainHandler.post { onReady(safeResolve(app, id)) } }) {
+        // 任务体里先做重活，再回主线程交付（OCR #922 high）：只 post 不解析时，
+        // safeResolve 会跑在主线程，而主线程按策略不读盘、只能拿到占位皮肤，
+        // 结果「慢路径」永远解析不出任何真实皮肤。
+        if (!Bg.tryRun { deliver(safeResolve(app, id), onReady) }) {
             AppLog.w(TAG, "皮肤解析任务未能排队，沿用当前皮肤：$id")
         }
         // 注意：回调不随视图 detach 取消（这里没有 decodeToken 那样的令牌）。
@@ -505,4 +514,7 @@ internal object PetSkinsThreadPolicy {
         current: PetSkin?,
         next: PetSkin,
     ): Boolean = next !== PetSkins.placeholder || current === null || current === PetSkins.placeholder
+
+    /** 占位皮肤只用于「还没有真实形象」的首次布局。 */
+    fun placeholderIsUsefulFor(current: PetSkin?): Boolean = shouldApply(current, PetSkins.placeholder)
 }
