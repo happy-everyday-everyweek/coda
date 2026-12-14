@@ -1124,7 +1124,9 @@ object SettingsData {
         // 「引擎标识 · coda-webview」是纯实现细节，删掉（#1106）。
         // 但「开了开关、引擎却从没起来」这个状态必须留一个出口（#1115）：
         // 那时每条命令都会回 backend_unavailable，用户否则完全看不出问题。
-        val engineState = if (BrowserControl.isEngineReady()) "运行中" else "待首次使用"
+        // 「未就绪」而非「待首次使用」：引擎在旋转/离开页面后会被销毁重建，
+        // 说成「首次」对已经用过的用户是假话。这句话只陈述当前状态。
+        val engineState = if (BrowserControl.isEngineReady()) "运行中" else "未就绪"
         rows.add(
             SettingRow.Toggle(
                 "开启浏览器控制",

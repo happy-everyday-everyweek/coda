@@ -479,7 +479,7 @@ class SettingsRowInventoryTest {
     @Test
     fun browserPageStillExposesEngineNotReady() {
         val block = pageBody("fun browser(")
-        assertTrue("引擎未就绪的状态必须还能看见", block.contains("待首次使用"))
+        assertTrue("引擎未就绪的状态必须还能看见", block.contains("未就绪"))
         assertTrue("就绪时也要能区分", block.contains("运行中"))
         assertFalse("coda-webview 是纯实现细节，不该回到界面", block.contains("coda-webview"))
 

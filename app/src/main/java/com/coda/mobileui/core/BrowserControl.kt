@@ -117,12 +117,17 @@ object BrowserControl {
     }
 
     /**
-     * 引擎是否已经真的起来过（#1115）。
+     * 引擎当前是否存活（#1115）。
      *
-     * 设置页的「引擎标识 · coda-webview」删掉之后，「开着开关但引擎从没起来」
-     * 这个状态就没有任何出口了：用户会以为能用了，实际每条命令都回
-     * backend_unavailable。这里只暴露一个布尔，供开关副标题表达状态，
-     * 不把实现细节（WebView）写回界面。
+     * 设置页的「引擎标识 · coda-webview」删掉之后，「开关开着、引擎却不在」
+     * 这个状态就没有任何出口了：那种情况下每条命令都回 backend_unavailable。
+     * 这里只暴露一个布尔，供开关副标题表达状态，不把实现细节（WebView）
+     * 写回界面。
+     *
+     * 注意这是**当前**存活状态，不是「曾经起来过」：`detachActivity()` 与
+     * `setEnabled(false)` 都会经 `destroyEngine()` 把 web 置空——旋转屏幕也是。
+     * 所以旋转后副标题会短暂回到未就绪，这正是用户那一刻真实看到的状态：
+     * 下一次进设置页或下一条命令会重建引擎。
      */
     fun isEngineReady(): Boolean = web != null
 
