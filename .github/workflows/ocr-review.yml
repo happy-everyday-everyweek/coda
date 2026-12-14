@@ -136,7 +136,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ steps.pr-context.outputs.head_ref || github.event.pull_request.head.ref }}
-          BASE_REF: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           DEFAULT_REF: ${{ github.event.repository.default_branch }}
         run: |
@@ -156,20 +155,19 @@ jobs:
           git init -q "$PRECHECK"
           git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           # 私有仓库匿名 fetch 会 401，优化就永远不会生效。这里用 job token 走 git 传输
-          # （与 actions/checkout 相同的机制），并且通过 config 文件传入而不是 -c 参数，
-          # 免得 token 出现在进程列表里。
+          # （与 actions/checkout 相同的机制）。token 写进这个临时仓库的 config，
+          # fetch 全部结束后立刻 unset，step 退出时整个目录也会被 trap 删掉。
           git -C "$PRECHECK" config http.extraheader "AUTHORIZATION: bearer ${GH_TOKEN}"
 
-          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、dev、
-          # base。判定要回溯 head 的第一父链、要判断各同步合并的父提交是否已在上游，
+          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、dev、main。
+          # 判定要回溯 head 的第一父链、要判断各同步合并的父提交是否已在上游，
           # 所以必须是**完整**历史——浅克隆会让 rev-list 直接失败。同时显式写 refspec，
           # 不用 remote add 装上的 refs/heads/* 通配，免得把几十条陈旧 agent 分支也拖下来。
-          # 逐个拉：某个分支不存在（例如没有 main 或 base 与 dev 同名）不该让整次判定作废。
+          # 逐个拉：某个分支不存在（例如仓库没有 main）不该让整次判定作废。
           FETCH_REFS=(
             "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
             "+refs/heads/dev:refs/remotes/origin/dev"
             "+refs/heads/main:refs/remotes/origin/main"
-            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           )
           FETCHED=0
           for ref in "${FETCH_REFS[@]}"; do
