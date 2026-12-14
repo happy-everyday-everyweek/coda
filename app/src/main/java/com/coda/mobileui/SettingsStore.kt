@@ -128,6 +128,16 @@ class SettingsStore private constructor(
         get() = readBoolean(KEY_WRAP_LONG_LINES, false)
         set(value) = writeBoolean(KEY_WRAP_LONG_LINES, value)
 
+    /**
+     * 半屏卡片遮罩的背景模糊（#1105）。
+     *
+     * 默认关闭：模糊需要一次截图 + 降采样 + 后台模糊，是有成本的装饰效果，
+     * 默认开启会让所有卡片都多这一份开销。用户主动在「外观」里打开才生效。
+     */
+    var sheetBlurScrim: Boolean
+        get() = readBoolean(KEY_SHEET_BLUR_SCRIM, false)
+        set(value) = writeBoolean(KEY_SHEET_BLUR_SCRIM, value)
+
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
         get() = readInt(KEY_CODE_FONT_SIZE, 1).coerceIn(CODE_FONT_SIZES.indices)
@@ -469,6 +479,7 @@ class SettingsStore private constructor(
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"
         private const val KEY_CODE_FONT_SIZE = "code_font_size"
+        private const val KEY_SHEET_BLUR_SCRIM = "sheet_blur_scrim"
         private const val KEY_CODE_THEME_LIGHT = "code_theme_light"
         private const val KEY_CODE_THEME_DARK = "code_theme_dark"
         private const val KEY_CHAT_AUTO_SCROLL = "chat_auto_scroll"

@@ -297,9 +297,13 @@ class CodaSheet(
         rootView.addView(scrimView, matchParams())
         // 先登记引用再截图：后台模糊可能很快回来，贴图时要用到它。
         scrimImage = scrimView
-        // 快照必须在 rootView 挂上 decor 之前拍：否则拍到的就是卡片自己。
-        blurWanted = true
-        captureScrimBlur(decor)
+        // 背景模糊默认关闭（#1105）：只有用户在「外观」里打开才截快照。
+        // 关着时不截一张图、不占后台线程，遮罩就是原来的 0x88000000 纯色。
+        blurWanted = SettingsStore.get(activity).sheetBlurScrim
+        if (blurWanted) {
+            // 快照必须在 rootView 挂上 decor 之前拍：否则拍到的就是卡片自己。
+            captureScrimBlur(decor)
+        }
 
         // 面板（卡片态：四周留距 + 四角圆角；全屏态：无距、无圆角、贴满屏幕）
         cornerPx = activity.resources.getDimension(CARD_CORNER_RES)
