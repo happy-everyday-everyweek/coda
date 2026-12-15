@@ -133,7 +133,7 @@ object DataBackup {
         // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
         // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
         // SAF 目标就留下一个截断的半截 zip。
-        val totals = lazy { estimateTotals(ctx, selected) }
+        val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
         if (onProgress !== NO_PROGRESS) totals.value
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         return writePackage(ctx, out, selected, totals, onProgress)
@@ -524,7 +524,7 @@ object DataBackup {
         selected: Set<BackupCategory>,
         totals: Totals?,
         onProgress: ProgressListener,
-    ): Int = writePackage(ctx, out, selected, lazy { totals ?: estimateTotals(ctx, selected) }, onProgress)
+    ): Int = writePackage(ctx, out, selected, lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) }, onProgress)
 
     /**
      * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
@@ -645,7 +645,10 @@ object DataBackup {
                 // 但里面的 backup-rollback/ 是回滚点自身的家。导出侧已把它排除，
                 // 导入侧若不拦，一个精心构造的共享包就能在导入途中覆盖掉唯一一份
                 // 回滚快照、或伪造 rollback-committed 让启动恢复放弃回滚。
-                if (name.startsWith("${BackupCategory.NO_BACKUP_PREFIX}${BackupRollback.DIR_NAME}/")) {
+                val noBackupRel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                if (name.startsWith(BackupCategory.NO_BACKUP_PREFIX) &&
+                    (noBackupRel == BackupRollback.DIR_NAME || noBackupRel.startsWith("${BackupRollback.DIR_NAME}/"))
+                ) {
                     AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
                     throw IllegalStateException("备份包含回滚点目录")
                 }
@@ -912,10 +915,16 @@ object DataBackup {
                         }
 
                         name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                            // 导入循环不走 destinationFor，所以这条分支要自己拦回滚点目录：
+                            // 预检已拦，这里是第二道，防未来绕过 validatePackage 的调用。
+                            val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                            if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
+                                throw IllegalStateException("备份包含回滚点目录")
+                            }
                             total +=
                                 restoreEntry(
                                     ctx.noBackupFilesDir,
-                                    name.removePrefix(BackupCategory.NO_BACKUP_PREFIX),
+                                    rel,
                                     stream,
                                     MAX_FILE_BYTES,
                                 )

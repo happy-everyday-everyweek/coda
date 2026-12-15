@@ -2023,10 +2023,19 @@ class MainActivity : BaseActivity() {
                         .getOrNull()
                 if (notice != null) {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) {
+                            // 展示不了就把通知放回去：takeNotice 已经删了文件，
+                            // 这里不还回去这条一次性提示就永久丢了——而它被持久化
+                            // 正是为了撑过这种「启动读到了、UI 却不在」的情况。
+                            runCatching {
+                                BackupRollback.rememberNotice(this@MainActivity, notice)
+                            }
+                            return@runOnUiThread
+                        }
                         // 和本文件其余后台→UI 的跳转一样先判存活：这条线程由启动回调
                         // 发起，可能在用户离开或 Activity 已销毁之后才走到这里，
                         // 那时再往已拆的内容视图上挂 Snackbar 会崩或静默失败。
-                        if (!isFinishing && !isDestroyed) snack(notice)
+                        snack(notice)
                     }
                 }
             }

@@ -100,7 +100,7 @@ internal object BackupRollback {
         // 再建新点会把它整个覆盖掉，而它对应的才是真正的导入前状态；被覆盖后
         // 万一本次又失败，回滚只会退回到「上一次的半截状态」，真正的前状态就没了。
         // 这里直接跳过建点，让用户先重启完成恢复。
-        if (isUsable(ctx) && !commitFile(ctx).isFile) {
+        if (hasPendingPoint(ctx)) {
             return Outcome.Skipped(
                 "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
             )
@@ -174,6 +174,10 @@ internal object BackupRollback {
             )
             if (!metaTmp.renameTo(metaFile(ctx))) {
                 runCatching { metaTmp.delete() }
+                // 包已经 rename 到 target（可能高达 2GB），元信息却写失败：这份点
+                // 已注定不可用。顶部守卫已确认没有 pending 点，删掉不会破坏任何
+                // 可恢复快照；不删就是导入场景下白白占最多 2GB。
+                runCatching { target.delete() }
                 // 包已经是新的、元信息还是旧的：旧元信息写的是上一次导入的分类，
                 // 拿它去恢复会导错分类。[recoverPending] 靠 isUsable 能拦住
                 // （分类读不出就不自动恢复）。这里再把过期元信息删掉，
@@ -320,6 +324,14 @@ internal object BackupRollback {
         // 包在、元信息读不出：这不是「没有回滚点」，而是一个残局。不能恢复
         // （不知道覆盖了哪几类），也不能悄悄丢掉——留下并如实告知。
         if (hasPoint(ctx) && !isUsable(ctx)) {
+            // 残局若是「上一次导入已完成、只是 discard 没跑成」留下的（元信息先删、
+            // 包后换的窗口，或元信息写失败后的清理），commit 标记还在：这时数据其实
+            // 完好，提示「无法自动恢复」会让用户以为数据丢了。按已完成处理，丢掉而已。
+            if (commitFile(ctx).isFile) {
+                AppLog.i(TAG, "残局对应一次已完成的导入，丢弃而不是告警")
+                discard(ctx)
+                return false
+            }
             AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
             rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
             return false
@@ -369,7 +381,7 @@ internal object BackupRollback {
     private fun noticeFile(ctx: Context): File = File(pointDir(ctx), NOTICE_NAME)
 
     /** 记结论：内存 + 磁盘各一份，磁盘那份是启动失败时的唯一线索。 */
-    private fun rememberNotice(
+    internal fun rememberNotice(
         ctx: Context,
         text: String,
     ) {
