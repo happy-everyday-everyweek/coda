@@ -73,11 +73,11 @@ internal object ChatImportRunner {
             /** 注册表 id → 来源；未登记的 id 归到 UNKNOWN。 */
             fun ofAdapter(id: String?): Source =
                 when (id) {
-                    "deepseek" -> DEEPSEEK
-                    "chatgpt" -> CHATGPT
-                    "codex" -> CODEX
-                    "claude_code" -> CLAUDE_CODE
-                    "interchange" -> INTERCHANGE
+                    ChatImportRegistry.ADAPTER_DEEPSEEK -> DEEPSEEK
+                    ChatImportRegistry.ADAPTER_CHATGPT -> CHATGPT
+                    ChatImportRegistry.ADAPTER_CODEX -> CODEX
+                    ChatImportRegistry.ADAPTER_CLAUDE_CODE -> CLAUDE_CODE
+                    ChatImportRegistry.ADAPTER_INTERCHANGE -> INTERCHANGE
                     else -> UNKNOWN
                 }
         }
@@ -125,7 +125,7 @@ internal object ChatImportRunner {
         // 测试与直接调用方保留，别在生产路径上新加调用点。
         val id = adapterId ?: probePrepared(prepared, limit).adapterId
         // 注册表里的其余四个来源走通用转换路径（#1107）。
-        if (id != null && id != "deepseek") {
+        if (id != null && id != ChatImportRegistry.ADAPTER_DEEPSEEK) {
             return ChatImportSources.import(prepared, id, limit, onProgress, isCancelled, createSession)
         }
         val reasons = mutableListOf<String>()
@@ -375,9 +375,13 @@ internal object ChatImportRunner {
                         .toList()
                 // manifest 不是必需的：只有 Coda 备份与 DeepSeek 导出带它。
                 val manifestEntry = z.getEntry("manifest.json")
+                // 显式判空而不是靠 JSONObject("") 抛异常：读不出/超长时
+                // manifest 为 null，落到下面 manifestEntry != null 当不认识。
                 val manifest =
-                    manifestEntry?.let {
-                        runCatching { JSONObject(z.readMetaLimited(it) ?: "") }.getOrNull()
+                    manifestEntry?.let { entry ->
+                        z.readMetaLimited(entry)?.let { text ->
+                            runCatching { JSONObject(text) }.getOrNull()
+                        }
                     }
                 when {
                     manifest?.optString("app") == "coda" -> {
@@ -430,7 +434,7 @@ internal object ChatImportRunner {
         count: Int,
         total: Int,
     ): Probe {
-        val adapter = ChatImportRegistry.all().firstOrNull { it.id == "deepseek" }
+        val adapter = ChatImportRegistry.all().firstOrNull { it.id == ChatImportRegistry.ADAPTER_DEEPSEEK }
         return Probe(
             source = Source.DEEPSEEK,
             count = count,

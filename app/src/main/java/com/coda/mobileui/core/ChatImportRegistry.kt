@@ -21,6 +21,14 @@ internal object ChatImportRegistry {
     /** 试读字节上限。 */
     const val HEAD_BYTES = 64 * 1024
 
+    // 适配器 id。字面量散落在识别、收集、解析、来源映射好几处，改一处漏一处
+    // 就会变成「界面显示 N 条、实际导进 0 条」——集中在这里，编译器帮着对。
+    const val ADAPTER_DEEPSEEK = "deepseek"
+    const val ADAPTER_CHATGPT = "chatgpt"
+    const val ADAPTER_CODEX = "codex"
+    const val ADAPTER_CLAUDE_CODE = "claude_code"
+    const val ADAPTER_INTERCHANGE = "interchange"
+
     /**
      * 一个来源适配器。
      *
@@ -40,7 +48,7 @@ internal object ChatImportRegistry {
     private val adapters =
         listOf(
             Adapter(
-                id = "deepseek",
+                id = ADAPTER_DEEPSEEK,
                 title = "DeepSeek 官网导出",
                 capability = "正文与思考内容；联网搜索降级为文本行；图片暂不导入",
                 markers = listOf("chat_session_index.json"),
@@ -48,7 +56,7 @@ internal object ChatImportRegistry {
                 rejectReason = "没有 chat_session_index.json，也不是 v3 导出结构",
             ),
             Adapter(
-                id = "chatgpt",
+                id = ADAPTER_CHATGPT,
                 title = "ChatGPT 官方导出",
                 capability = "正文与时间；mapping DAG 只取主链，其余分支折叠；无工具结果",
                 markers = listOf("conversations.json"),
@@ -56,7 +64,7 @@ internal object ChatImportRegistry {
                 rejectReason = "没有 conversations.json，也没有 mapping/current_node 结构",
             ),
             Adapter(
-                id = "codex",
+                id = ADAPTER_CODEX,
                 title = "Codex 转录",
                 capability = "正文与工具调用；encrypted_content 密文推理跳过并计数",
                 markers = listOf("rollout-", ".codex/sessions/"),
@@ -64,7 +72,7 @@ internal object ChatImportRegistry {
                 rejectReason = "不是 rollout-*.jsonl，也没有 session_meta 事件",
             ),
             Adapter(
-                id = "claude_code",
+                id = ADAPTER_CLAUDE_CODE,
                 title = "Claude Code 转录",
                 capability = "正文、推理、工具调用与结果、base64 截图（截图降级为占位）",
                 // 只认 .claude/projects 路径，不认裸 .jsonl：Codex 的 rollout 也是 .jsonl，
@@ -74,7 +82,7 @@ internal object ChatImportRegistry {
                 rejectReason = "不是 .claude/projects 下的 JSONL，也没有 parentUuid 事件链",
             ),
             Adapter(
-                id = "interchange",
+                id = ADAPTER_INTERCHANGE,
                 title = "Interchange v1 文档 / bundle",
                 capability = "按文档声明的内容块导入；bundle 需双层 sha256 校验通过",
                 markers = listOf(".dshbundle.json", ".interchange.json"),

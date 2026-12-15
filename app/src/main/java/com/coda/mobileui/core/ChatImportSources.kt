@@ -104,7 +104,7 @@ internal object ChatImportSources {
                     .toList()
             val head = zip.headText(names)
             val adapter = ChatImportRegistry.probe(null, names, head) ?: return null
-            if (adapter.id == "chatgpt") {
+            if (adapter.id == ChatImportRegistry.ADAPTER_CHATGPT) {
                 val conversations = zip.readConversations() ?: return Detection(adapter, 0, 0)
                 return Detection(adapter, minOf(conversations.size, limit), conversations.size)
             }
@@ -130,10 +130,10 @@ internal object ChatImportSources {
         val adapter = ChatImportRegistry.probe(null, listOf(file.name), head) ?: return null
         // DeepSeek 的单文件形态不存在（它一定是带索引的 zip）；其余来源的裸文件
         // 都是「一个文件一个会话」，直接按 1 计。
-        if (adapter.id == "deepseek") return null
+        if (adapter.id == ChatImportRegistry.ADAPTER_DEEPSEEK) return null
         // 例外：裸的 conversations.json 里是整个数组，一个文件 N 个会话。
         // 按 1 报会让确认页写「将导入 1 个会话」而实际导入 N 个。
-        if (adapter.id == "chatgpt") {
+        if (adapter.id == ChatImportRegistry.ADAPTER_CHATGPT) {
             val text = readTextBounded(file) ?: return Detection(adapter, 0, 0)
             val count = ChatSourceParsers.conversations(text).size
             return Detection(adapter, minOf(count, limit), count)
@@ -190,8 +190,12 @@ internal object ChatImportSources {
                 collectBare(file, adapterId, limit, reasons, docs, degradations, onProgress, isCancelled)
             }
             if (docs.isEmpty()) {
-                reasons.add("没有可导入的会话")
-                return@runCatching ChatImportRunner.Report(0, 0, reasons)
+                // 取消导致的空集合不能说成「没有会话」——那是两回事：前者是用户
+                // 自己停的，后者是来源真的没内容。
+                reasons.add(
+                    if (runCatching { isCancelled() }.getOrDefault(true)) "已取消" else "没有可导入的会话",
+                )
+                return@runCatching ChatImportRunner.Report(0, 0, reasons, degradations = degradations.summary())
             }
             val total = docs.size
             var done = 0
@@ -228,7 +232,14 @@ internal object ChatImportSources {
             ChatImportRunner.Report(imported, skipped, reasons, degradations = degradations.summary())
         }.getOrElse { e ->
             AppLog.w(TAG, "通用导入失败：${e.javaClass.simpleName}: ${e.message}")
-            ChatImportRunner.Report(imported, skipped, reasons + (e.message ?: "未知错误"))
+            // 降级计数不能跟着异常一起丢：解析阶段可能已经记下「丢了多少内容」，
+            // 异常发生在后面时用户仍需要知道这些丢失。
+            ChatImportRunner.Report(
+                imported,
+                skipped,
+                reasons + (e.message ?: "未知错误"),
+                degradations = degradations.summary(),
+            )
         }
     }
 
@@ -240,9 +251,9 @@ internal object ChatImportSources {
      */
     private fun entryPredicate(adapterId: String): ((String) -> Boolean)? =
         when (adapterId) {
-            "codex" -> ::isCodexEntry
-            "claude_code" -> ::isClaudeEntry
-            "interchange" -> ::isInterchangeEntry
+            ChatImportRegistry.ADAPTER_CODEX -> ::isCodexEntry
+            ChatImportRegistry.ADAPTER_CLAUDE_CODE -> ::isClaudeEntry
+            ChatImportRegistry.ADAPTER_INTERCHANGE -> ::isInterchangeEntry
             else -> null
         }
 
@@ -263,18 +274,19 @@ internal object ChatImportSources {
                 .map { it.name }
                 .toList()
         when (adapterId) {
-            "chatgpt" -> {
+            ChatImportRegistry.ADAPTER_CHATGPT -> {
                 val conversations =
                     zip.readConversations() ?: run {
                         reasons.add("conversations.json 读取失败或过大")
                         return
                     }
-                conversations.take(limit).forEach { c ->
+                val parseTotal = minOf(conversations.size, limit)
+                conversations.take(parseTotal).forEach { c ->
                     // 解析阶段也要能取消：单个条目允许到 64MB，几十个就已经是分钟级，
                     // 这段以前对用户完全不可见（没有进度、取消也进不来）。
                     if (runCatching { isCancelled() }.getOrDefault(true)) return
                     out.add(ChatSourceParsers.chatgpt(c, degradations))
-                    runCatching { onProgress(out.size, minOf(conversations.size, limit)) }
+                    runCatching { onProgress(out.size, parseTotal) }
                 }
             }
 
@@ -308,7 +320,7 @@ internal object ChatImportSources {
     }
 
     /** 按条目导入的来源：读多大、怎么解析。 */
-    private class EntryParser(
+    private data class EntryParser(
         val budget: Long,
         val parse: (String, String) -> Interchange.Document?,
     )
@@ -325,19 +337,19 @@ internal object ChatImportSources {
         degradations: Interchange.Degradations,
     ): EntryParser? =
         when (adapterId) {
-            "codex" -> {
+            ChatImportRegistry.ADAPTER_CODEX -> {
                 EntryParser(DeepSeekImport.MAX_HEAP_ENTRY_BYTES) { text, _ ->
                     ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
                 }
             }
 
-            "claude_code" -> {
+            ChatImportRegistry.ADAPTER_CLAUDE_CODE -> {
                 EntryParser(DeepSeekImport.MAX_HEAP_ENTRY_BYTES) { text, _ ->
                     ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
                 }
             }
 
-            "interchange" -> {
+            ChatImportRegistry.ADAPTER_INTERCHANGE -> {
                 EntryParser(MAX_AGGREGATE_BYTES) { text, name ->
                     parseInterchange(text, name, reasons, degradations)
                 }
@@ -365,19 +377,19 @@ internal object ChatImportSources {
             }
         val doc =
             when (adapterId) {
-                "codex" -> {
+                ChatImportRegistry.ADAPTER_CODEX -> {
                     ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
                 }
 
-                "claude_code" -> {
+                ChatImportRegistry.ADAPTER_CLAUDE_CODE -> {
                     ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
                 }
 
-                "interchange" -> {
+                ChatImportRegistry.ADAPTER_INTERCHANGE -> {
                     parseInterchange(text, file.name, reasons, degradations)
                 }
 
-                "chatgpt" -> {
+                ChatImportRegistry.ADAPTER_CHATGPT -> {
                     // 裸 conversations.json：整个数组都是会话。
                     val conversations = ChatSourceParsers.conversations(text)
                     val total = minOf(conversations.size, limit)
