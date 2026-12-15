@@ -203,10 +203,10 @@ jobs:
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
-          # 最后的 fetch 完成，凭据立刻抹掉：后面的 python 判定只走 gh CLI，
-          # 不需要仓库里的 token，没必要让它多留几十分钟。
-          drop_git_auth
+          # 这里还不能抹掉凭据：--filter=blob:none 下 blob 不在本地，`git show`
+          # 以及后面判定脚本里的合并重放都会向 promisor remote 按需拉取，匿名会 401。
           if ! git -C "$PRECHECK" show "${SCRIPT_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"; then
+            drop_git_auth
             echo "::warning::${DEFAULT_REF} 上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
@@ -219,6 +219,7 @@ jobs:
             fi
           done
           if [ "${#UPSTREAM_ARGS[@]}" -eq 0 ]; then
+            drop_git_auth
             echo "::warning::没有可用的上游分支引用，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
@@ -247,6 +248,8 @@ jobs:
             echo "::warning::判定脚本异常退出，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
           fi
+          # 脚本跑完，git 传输到此为止：抹掉凭据（trap 还会删掉整个目录）。
+          drop_git_auth
           rm -f "$DECISION_OUT" "$DEFAULT_OUT"
 
       - name: Run OpenCodeReview
