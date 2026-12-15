@@ -171,7 +171,7 @@ jobs:
           )
           FETCHED=0
           for ref in "${FETCH_REFS[@]}"; do
-            if git -C "$PRECHECK" fetch -q --no-tags origin "$ref"; then
+            if timeout 300 git -C "$PRECHECK" fetch -q --no-tags --filter=blob:none origin "$ref"; then
               FETCHED=$((FETCHED + 1))
             else
               echo "::notice::拉取 ${ref} 失败，忽略。"
@@ -187,7 +187,7 @@ jobs:
           # 判定脚本从**默认分支**取，不用 PR 的 base：base 分支可以由任何有推送权限
           # 的人创建，用 base 上的脚本等于允许其代码在本 step（带 token）里执行。
           SCRIPT_REV="refs/remotes/origin/default"
-          if ! git -C "$PRECHECK" fetch -q --no-tags origin \
+          if ! timeout 300 git -C "$PRECHECK" fetch -q --no-tags --filter=blob:none origin \
               "+refs/heads/${DEFAULT_REF}:${SCRIPT_REV}"; then
             git -C "$PRECHECK" config --unset http.extraheader || true
             echo "::notice::拉取 ${DEFAULT_REF} 失败，跳过判定，按原逻辑审查。"
