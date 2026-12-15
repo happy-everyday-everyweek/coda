@@ -141,7 +141,7 @@ class SyncPassthroughTest(unittest.TestCase):
         self.repo.git("merge", "-q", "--no-ff", "-m", "Merge branch 'dev'", "dev")
         decision = self.decide(sha)
         self.assertTrue(decision.skip, decision.reason)
-        self.assertIn("全部来自同步合并", decision.reason)
+        self.assertIn("全部来自上游同步", decision.reason)
 
     def test_merge_conflict_resolution_runs_review(self):
         # 特性分支改了同一行，同步 dev 时手工解冲突：合并结果不等于干净重放。
@@ -300,6 +300,28 @@ class DiscoverPrevSuccessTest(unittest.TestCase):
         self.assertIsNone(
             MODULE.discover_prev_success("o/r", self.repo.path, self.repo.head(), "")
         )
+
+
+class ArtifactCheckTest(unittest.TestCase):
+    def test_paginated_lines_are_parsed(self):
+        lines = json.dumps("other-artifact") + "\n" + json.dumps("ocr-review-result-1-1") + "\n"
+        calls = []
+        original = MODULE._gh
+
+        def fake_gh(args):
+            calls.append(args)
+            return lines
+
+        MODULE._gh = fake_gh
+        self.addCleanup(setattr, MODULE, "_gh", original)
+        self.assertTrue(MODULE._has_result_artifact("o/r", 1))
+        self.assertIn("--paginate", calls[0])
+
+    def test_only_unrelated_artifacts_is_false(self):
+        original = MODULE._gh
+        MODULE._gh = lambda args: json.dumps("build-log") + "\n"
+        self.addCleanup(setattr, MODULE, "_gh", original)
+        self.assertFalse(MODULE._has_result_artifact("o/r", 1))
 
 
 class SuccessfulRunsTest(unittest.TestCase):

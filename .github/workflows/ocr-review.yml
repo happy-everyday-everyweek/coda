@@ -178,6 +178,7 @@ jobs:
             fi
           done
           if [ "$FETCHED" -eq 0 ]; then
+            git -C "$PRECHECK" config --unset http.extraheader || true
             echo "::notice::拉取仓库历史失败，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
@@ -188,10 +189,14 @@ jobs:
           SCRIPT_REV="refs/remotes/origin/default"
           if ! git -C "$PRECHECK" fetch -q --no-tags origin \
               "+refs/heads/${DEFAULT_REF}:${SCRIPT_REV}"; then
+            git -C "$PRECHECK" config --unset http.extraheader || true
             echo "::notice::拉取 ${DEFAULT_REF} 失败，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
             exit 0
           fi
+          # 最后的 fetch 完成，凭据立刻抹掉：后面的 python 判定只走 gh CLI，
+          # 不需要仓库里的 token，没必要让它多留几十分钟。
+          git -C "$PRECHECK" config --unset http.extraheader || true
           if ! git -C "$PRECHECK" show "${SCRIPT_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"; then
             echo "::notice::${DEFAULT_REF} 上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
@@ -204,10 +209,6 @@ jobs:
               UPSTREAM_ARGS+=(--upstream "refs/remotes/origin/${branch}")
             fi
           done
-          # 到这里所有 fetch 都完成了，凭据可以立刻抹掉：后面的 python 判定只走 gh CLI，
-          # 不需要仓库里的 token，没必要让它多留几十分钟。
-          git -C "$PRECHECK" config --unset http.extraheader || true
-
           if [ "${#UPSTREAM_ARGS[@]}" -eq 0 ]; then
             echo "::notice::没有可用的上游分支引用，跳过判定，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
@@ -229,6 +230,10 @@ jobs:
             "${UPSTREAM_ARGS[@]}" \
             --github-output "$DECISION_OUT"; then
             cp "$DECISION_OUT" "$GITHUB_OUTPUT"
+            if grep -q '^skip=true$' "$DECISION_OUT"; then
+              REASON=$(sed -n 's/^reason=//p' "$DECISION_OUT")
+              printf '### OCR 智能跳过\n\n本次跳过 OpenCodeReview 扫描：%s\n' "$REASON" >> "$GITHUB_STEP_SUMMARY" || true
+            fi
           else
             echo "::notice::判定脚本异常退出，按原逻辑审查。"
             cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"

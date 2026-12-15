@@ -243,9 +243,15 @@ def decide_sync_passthrough(
                     "同步合并 %s 无法干净重放（冲突或结果被手工改动），按原逻辑审查"
                     % commit[:12],
                 )
+        if not sync_merges:
+            return Decision(
+                True,
+                "上次审查通过后新增的 %d 个提交全部已在上游里，没有待审查的改动" % len(commits),
+            )
+        # commits 里既有上游提交，也有同步合并提交本身：分开报，别把合并提交算进「上游提交」。
         return Decision(
             True,
-            "新增的 %d 个上游提交全部来自同步合并（%d 次合并，合并结果与原始提交完全一致）"
+            "上次审查通过后新增的 %d 个提交全部来自上游同步（%d 次合并，合并结果与原始提交完全一致）"
             % (len(commits), len(sync_merges)),
         )
     except Exception as exc:  # noqa: BLE001 - fail-closed：任何异常都退回原逻辑
@@ -281,18 +287,23 @@ def _gh(args: list[str]) -> str:
 
 
 def _has_result_artifact(repo: str, run_id: int) -> bool:
-    """该次运行是否留下了未过期的 OCR 结果 artifact。"""
-    artifacts = json.loads(
-        _gh(
-            [
-                "api",
-                "repos/%s/actions/runs/%s/artifacts" % (repo, run_id),
-                "--jq",
-                "[.artifacts[] | select(.expired == false) | .name]",
-            ]
-        )
-    )
-    return any(name.startswith(ARTIFACT_PREFIX) for name in artifacts)
+    """该次运行是否留下了未过期的 OCR 结果 artifact。
+
+    分页取全（--paginate）：默认每页 30 条，一次运行里 artifact 多了就会漏看，
+    把「审过」误判成「没证据」，白白丢掉一次可以跳过扫描的机会。
+    """
+    lines = _gh(
+        [
+            "api",
+            "--paginate",
+            "repos/%s/actions/runs/%s/artifacts?per_page=100" % (repo, run_id),
+            "--jq",
+            "[.artifacts[] | select(.expired == false) | .name] | .[]",
+        ]
+    ).splitlines()
+    # --jq 输出的是原始字符串，带引号，按 JSON 解析回来。
+    names = [json.loads(line) for line in lines if line.strip()]
+    return any(name.startswith(ARTIFACT_PREFIX) for name in names)
 
 
 def _successful_runs(repo: str, branch: str) -> list[dict]:
