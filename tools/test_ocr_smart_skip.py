@@ -303,8 +303,9 @@ class DiscoverPrevSuccessTest(unittest.TestCase):
 
 
 class ArtifactCheckTest(unittest.TestCase):
-    def test_paginated_lines_are_parsed(self):
-        lines = json.dumps("other-artifact") + "\n" + json.dumps("ocr-review-result-1-1") + "\n"
+    """gh 的 --jq 对字符串结果输出原始文本（不带引号），必须按行原文比对。"""
+
+    def _run_with(self, lines):
         calls = []
         original = MODULE._gh
 
@@ -314,13 +315,22 @@ class ArtifactCheckTest(unittest.TestCase):
 
         MODULE._gh = fake_gh
         self.addCleanup(setattr, MODULE, "_gh", original)
+        return calls
+
+    def test_paginated_lines_are_parsed(self):
+        lines = "other-artifact\nocr-review-result-1-1\n"
+        calls = self._run_with(lines)
         self.assertTrue(MODULE._has_result_artifact("o/r", 1))
         self.assertIn("--paginate", calls[0])
 
+    def test_quoted_lines_are_not_required(self):
+        # 真实 gh 不会加引号；带引号的输入按原文匹配应为 False，
+        # 但绝不能像 json.loads 那样抛异常。
+        calls = self._run_with('"ocr-review-result-1-1"\n')
+        self.assertFalse(MODULE._has_result_artifact("o/r", 1))
+
     def test_only_unrelated_artifacts_is_false(self):
-        original = MODULE._gh
-        MODULE._gh = lambda args: json.dumps("build-log") + "\n"
-        self.addCleanup(setattr, MODULE, "_gh", original)
+        self._run_with("build-log\n")
         self.assertFalse(MODULE._has_result_artifact("o/r", 1))
 
 

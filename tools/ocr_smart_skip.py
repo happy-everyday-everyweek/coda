@@ -301,9 +301,8 @@ def _has_result_artifact(repo: str, run_id: int) -> bool:
             "[.artifacts[] | select(.expired == false) | .name] | .[]",
         ]
     ).splitlines()
-    # --jq 输出的是原始字符串，带引号，按 JSON 解析回来。
-    names = [json.loads(line) for line in lines if line.strip()]
-    return any(name.startswith(ARTIFACT_PREFIX) for name in names)
+    # --jq 对字符串结果输出的是原始文本（不带 JSON 引号），逐行按名字比对即可。
+    return any(line.strip().startswith(ARTIFACT_PREFIX) for line in lines)
 
 
 def _successful_runs(repo: str, branch: str) -> list[dict]:
