@@ -28,6 +28,12 @@ class PetView(
     context: Context,
 ) : View(context) {
     /**
+     * 挂载自愈令牌：owner 一注入真实形象就自增，让挂起中的自愈结果作废（OCR #922 high）。
+     * 与 PetBar/PetStageView 的 skinToken 同思路，但作用域是「本视图的自愈」。
+     */
+    private var selfHealToken = 0
+
+    /**
      * 当前皮肤。
      *
      * 初值刻意用 [PetSkins.placeholder] 而不是 PetSkins.resolve()（#922）：
@@ -41,6 +47,8 @@ class PetView(
             // 空调色板，直接套上去会让宠物凭空消失。判定规则统一在 PetSkinsThreadPolicy。
             if (!PetSkinsThreadPolicy.shouldApply(field, value)) return
             if (field === value) return
+            // 有真实形象落地就作废自愈令牌，避免挂起中的默认形象回填（OCR #922 high）。
+            if (!PetSkinsThreadPolicy.isBlank(value)) selfHealToken++
             field = value
             gridCache.clear()
             bitmapCache.clear()
@@ -344,15 +352,20 @@ class PetView(
         // 避免宠物永远停在「什么都不画」的占位状态。
         //
         // 但挂载通常**早于** owner 的 applySkin/bind（OCR #922）：直接入队会和用户
-        // 真正想要的形象抢同一个 Bg 队列，先到的默认形象会短暂盖掉用户选的形象。
-        // post 到消息队列尾部，让同一轮里 owner 先入队；owner 已发起解析时这里跳过。
-        if (skin === PetSkins.placeholder) {
+        // 真正想要的形象抢同一个 Bg 队列。owner 的解析在 Bg 线程里跑，post 执行时
+        // 它多半还没落地，`skin` 仍是占位——靠 skin 判断「有没有人已发起解析」是
+        // 不成立的（OCR #922 high）。因此用「挂载这一代」的令牌：owner 一注入真实
+        // 形象就把令牌作废，自愈的迟到结果直接丢弃，默认形象不会盖掉用户选的。
+        val token = ++selfHealToken
+        if (PetSkinsThreadPolicy.isBlank(skin)) {
             post {
-                // 期间 owner 已经注入真实形象（或已发起解析）就不要再插一脚。
-                if (skin === PetSkins.placeholder) {
+                // owner 已经注入真实形象（自愈令牌作废）就不要再插一脚。
+                if (PetSkinsThreadPolicy.isBlank(skin) && token == selfHealToken) {
                     PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
                         // 结果回来时视图可能已经 detach：与 PetBar/PetStageView 同一契约。
-                        if (isAttachedToWindow && skin === PetSkins.placeholder) skin = resolved
+                        if (isAttachedToWindow && token == selfHealToken && PetSkinsThreadPolicy.isBlank(skin)) {
+                            skin = resolved
+                        }
                     }
                 }
             }

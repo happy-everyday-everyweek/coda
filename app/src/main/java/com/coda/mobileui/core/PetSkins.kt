@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 皮肤库。
@@ -23,6 +24,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object PetSkins {
     private const val TAG = "PetSkins"
+
+    /** 队列饱和被拒后的重试间隔。 */
+    private const val RETRY_DELAY_MS = 500L
+
+    /** 被拒后最多重试多少次：防止队列长期饱和时无限重排。 */
+    private const val MAX_RETRIES = 3
+
+    /** 连续被拒的次数：成功入队后清零。 */
+    private val retryCount = AtomicInteger(0)
 
     /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
     private const val MAX_MANIFEST_BYTES = 1 shl 20
@@ -100,7 +110,7 @@ object PetSkins {
         val queued =
             Bg.tryRun {
                 runCatching { load(app) }.onFailure { e ->
-                    AppLog.w(TAG, "皮肤预热失败：" + "${e.message ?: e.javaClass.simpleName}")
+                    AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
                 }
             }
         if (!queued) AppLog.w(TAG, "皮肤预热任务未能排队，本次启动将只使用内存缓存")
@@ -337,8 +347,23 @@ object PetSkins {
         // 任务体里先做重活，再回主线程交付（OCR #922 high）：只 post 不解析时，
         // safeResolve 会跑在主线程，而主线程按策略不读盘、只能拿到占位皮肤，
         // 结果「慢路径」永远解析不出任何真实皮肤。
-        if (!Bg.tryRun { deliver(safeResolve(app, id), onReady) }) {
-            AppLog.w(TAG, "皮肤解析任务未能排队，沿用当前皮肤：$id")
+        val queued = Bg.tryRun { deliver(safeResolve(app, id), onReady) }
+        if (queued) retryCount.set(0)
+        if (!queued) {
+            // 启动窗口正是队列最饱和的时刻：被拒之后调用方通常不会再主动 bind/applySkin，
+            // 只靠日志的话宠物会整场会话停在空白占位（OCR #922 medium）。延迟重试，
+            // 队列缓过来之后自然能解析出真实皮肤。
+            // 上限封顶：调用方（渲染路径）也可能反复调用，不封顶会在持续饱和时无限重排。
+            val attempt = retryCount.incrementAndGet()
+            if (attempt <= MAX_RETRIES) {
+                AppLog.w(TAG, "皮肤解析任务未能排队，稍后重试（$id，第 $attempt 次）")
+                mainHandler.postDelayed(
+                    { resolveCooperatively(app, id, onReady) },
+                    RETRY_DELAY_MS,
+                )
+            } else {
+                AppLog.w(TAG, "皮肤解析任务仍未能排队，放弃重试：$id")
+            }
         }
         // 注意：回调不随视图 detach 取消（这里没有 decodeToken 那样的令牌）。
         // 调用方在 onReady 里应用结果前应自行确认视图仍已挂载（如 isAttachedToWindow）。
@@ -480,7 +505,6 @@ object PetSkins {
             skin
         }
     }
-
 }
 
 /**
@@ -513,8 +537,15 @@ internal object PetSkinsThreadPolicy {
     fun shouldApply(
         current: PetSkin?,
         next: PetSkin,
-    ): Boolean = next !== PetSkins.placeholder || current === null || current === PetSkins.placeholder
+    ): Boolean = !isBlank(next) || current === null || isBlank(current)
 
-    /** 占位皮肤只用于「还没有真实形象」的首次布局。 */
-    fun placeholderIsUsefulFor(current: PetSkin?): Boolean = shouldApply(current, PetSkins.placeholder)
+    /**
+     * 这份皮肤是否「空到什么都画不出来」。
+     *
+     * 不能只比引用（`next !== PetSkins.placeholder`）：PetSkin 是 data class，
+     * 值相等的副本（反序列化重建、或合法解析出的空调色板）会绕过过滤，
+     * 把已渲染的真实形象清空——正是 shouldApply 要防的场景（OCR #922 medium）。
+     * 空骨架的判据是没有调色板、没有部件、也没有姿态。
+     */
+    internal fun isBlank(skin: PetSkin): Boolean = skin.palette.isEmpty() && skin.parts.isEmpty() && skin.poses.isEmpty()
 }

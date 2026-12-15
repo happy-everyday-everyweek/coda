@@ -69,6 +69,18 @@ class PetSkinsThreadPolicyTest {
         )
     }
 
+    @Test
+    fun blankSkinIsJudgedByContentNotIdentity() {
+        // OCR #922 medium：PetSkin 是 data class，值相等的副本不能绕过占位过滤。
+        val copy = PetSkins.placeholder.copy()
+        assertTrue("值相等的占位副本必须被拦下", PetSkinsThreadPolicy.isBlank(copy))
+        assertFalse("带调色板的是真实皮肤", PetSkinsThreadPolicy.isBlank(realSkin()))
+        assertFalse(
+            "已有真实形象时，占位副本不能覆盖它",
+            PetSkinsThreadPolicy.shouldApply(current = realSkin(), next = copy),
+        )
+    }
+
     /** 一份最小可用的真实皮肤：与占位同为 18×10 网格，但带调色板。 */
     private fun realSkin(): PetSkin {
         val placeholder = PetSkins.placeholder
