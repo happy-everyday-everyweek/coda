@@ -65,6 +65,9 @@ public final class Cam16 {
   private final double bstar;
 
   // Avoid allocations during conversion by pre-allocating an array.
+  // 上游已知问题（#208）：这是实例级的可变缓冲，viewed()/toInt() 会复用它。同一个 Cam16
+  // 实例被多线程同时 toInt() 时结果可能被踩坏。对本仓库无影响：所有内部调用点都现场
+  // new 出局部 Cam16（Hct.from / Blend 等都是局部变量），我们从不跨线程共享 Cam16。
   private final double[] tempArray = new double[] {0.0, 0.0, 0.0};
 
   /**

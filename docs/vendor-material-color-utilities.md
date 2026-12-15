@@ -60,6 +60,26 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 而不是静默按 2021 算出一套错误颜色；`MaterialDynamicColors` 也改走 `ColorSpecs.get()`，
 让「用哪版规范」只留一个出处。
 
+## 上游既有问题（不修，但已评估影响）
+
+这些是上游 `e7dd2e6` 就存在的缺陷，不是本次移植引入的。是否修，看它对本仓库有没有影响：
+**不影响就不改**（保持与上游逐字一致这件事本身是本期验收的锚点）。已向上游提交报告：
+<https://github.com/material-foundation/material-color-utilities/issues/208>。
+
+| 位置 | 上游问题 | 对本仓库的影响 | 处理 |
+| --- | --- | --- | --- |
+| `ColorSpec2021.getTone` 的 `aIsNearer` | `DARKER` 与 `LIGHTER` 都写 `!scheme.isDark`，两者不可区分；`RELATIVE_*` 不匹配任何分支 | **无**。27 个角色用到的 `ToneDeltaPair` 只有 `NEARER` 与（仅 `*Fixed` 系列的）`LIGHTER`，没有 `DARKER`/`RELATIVE_*`；`NEARER` 走第一支、恒为 true | 不改，代码注释里写明 |
+| `TonalPalette.KeyColor.maxChroma` | `newChroma != null` 是对 `double` 自动装箱的死判断 | 无（无害） | 不改，注释写明 |
+| `DynamicColor.hctCache` | 普通 `HashMap`，`getHct` 里 get→clear→put 无同步 | **无**。`MaterialDynamicColors` 每个访问器都 new 新实例，生成器每次 `generate()` 的实例互不共享，缓存不跨线程复用 | 不改，注释写明 |
+| `Cam16.tempArray` | 实例级可变缓冲 | **无**。所有内部调用点都是局部 `Cam16`，从不跨线程共享 | 不改，注释写明 |
+| `ColorSpec2021.onSecondaryFixed` | 缺 `isMonochrome` 分支（其他 `on*Fixed` 都有） | **无**。27 个角色不包含它，只有 `*Fixed` 系列会用 | 不改，注释写明 |
+| `MaterialDynamicColors.allDynamicColors` | SPEC_2021 下 4 个 `*Dim` 为 null | **无**。生成器只调具体 27 个角色访问器，不遍历这张表 | 不改，注释写明 |
+| `ColorSpecs.get(SpecVersion, boolean)` | 静默忽略入参、恒返回 SPEC_2021 | 有（会让请求 2025 的调用方拿到错颜色） | **已改**：非 `SPEC_2021` 或 `isExtendedFidelity` 直接抛 `IllegalArgumentException`；`DynamicScheme` 固定 SPEC_2021 并拒绝 `Variant.CMF` |
+| `Scheme.hashCode()` | 用 `identityHashCode` 起头，违反 equals/hashCode 契约 | 有（放进 HashMap 查不到） | **已改**：常量种子 + 29 个比较字段 |
+
+结论：只有 `ColorSpecs` 与 `Scheme.hashCode` 两处影响本仓库，都改了；其余六处不影响，
+不改，理由写在各处代码注释里。
+
 ## 正确性
 
 `app/src/test/java/com/coda/palette/SeedPaletteGolden.kt` 里的 486 个参考色值**不是**从
@@ -72,7 +92,7 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 
 ## 升级方式
 
-上游更新时，重新拉 `java/`，重复上面 4 步机械改动，并确认第 5 条修正是否已被上游采纳
-（采纳了就退回上游写法），然后跑
+上游更新时，重新拉 `java/`，重复上面 4 步机械改动，并确认第 5 条修正与「上游既有问题」
+表里两处已修改是否已被上游采纳（采纳了就退回上游写法），然后跑
 `./gradlew :app:testDebugUnitTest --tests 'com.coda.palette.*'`。golden 表来自 AAR 而非
 vendor 副本，所以升级若带来色值变化，测试会直接失败并指出是哪个角色变了。

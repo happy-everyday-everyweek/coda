@@ -824,6 +824,10 @@ class ColorSpec2021 implements ColorSpec {
 
   @NonNull
   @Override
+  // 上游已知问题（#208）：其余 on*Fixed 角色都有 `isMonochrome(s) ? 100.0 : 10.0`，
+  // 这个角色少了 Monochrome 分支，固定 10.0。上游 Kotlin 版也一样。本仓库的 27 个角色
+  // 不包含 onSecondaryFixed（只有 *Fixed 系列会用它，而 *Fixed 不在生成器输出里），
+  // 所以不影响本仓库输出，保持与上游逐字一致。
   public DynamicColor onSecondaryFixed() {
     return new DynamicColor.Builder()
         .setName("on_secondary_fixed")
@@ -1107,6 +1111,13 @@ class ColorSpec2021 implements ColorSpec {
       TonePolarity polarity = toneDeltaPair.getPolarity();
       boolean stayTogether = toneDeltaPair.getStayTogether();
 
+      // 上游已知问题（已报 material-foundation/material-color-utilities#208）：LIGHTER 与
+      // DARKER 都写成 !scheme.isDark，两个极性在明/暗模式下结果完全一样；RELATIVE_* 也
+      // 不匹配任何分支。本节原文照搬上游（含 Kotlin 版），不改，原因见下：
+      // 本仓库 27 个角色用到的 ToneDeltaPair 只有 NEARER（primary/secondary/tertiary/error
+      // 及其 container）与 LIGHTER（仅 *Fixed 系列，不在 27 个角色里），没有任何地方用
+      // DARKER / RELATIVE_*；NEARER 走第一支、结果恒为 true，不受后面两支影响。
+      // 所以 486 项 golden 断言与官方实现逐值一致，这一支对本仓库输出零影响。
       boolean aIsNearer =
           (polarity == TonePolarity.NEARER
               || (polarity == TonePolarity.LIGHTER && !scheme.isDark)

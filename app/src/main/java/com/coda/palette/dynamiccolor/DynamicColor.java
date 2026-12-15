@@ -59,6 +59,10 @@ public final class DynamicColor {
 
   public final Function<DynamicScheme, Double> opacity;
 
+  // 上游已知问题（#208）：普通 HashMap，getHct 里 get → clear → put 没有同步，多线程共用
+  // 同一个 DynamicColor 实例时可能踩坏。对本仓库无影响：MaterialDynamicColors 的每个访问器
+  // （primary() 等）都 new 一个新的 DynamicColor，生成器每次 generate() 拿到的实例互不共享，
+  // 缓存从不跨线程复用；27 个角色也都是这样取色的。保持与上游逐字一致，不在此处改。
   private final HashMap<DynamicScheme, Hct> hctCache = new HashMap<>();
 
   /**

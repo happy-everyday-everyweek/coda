@@ -444,7 +444,14 @@ public final class MaterialDynamicColors {
   // All Colors                                                 //
   ////////////////////////////////////////////////////////////////
 
-  /** All dynamic colors in Material Design system. */
+  /**
+   * All dynamic colors in Material Design system.
+   *
+   * <p>上游已知问题（#208）：在 SPEC_2021 下 primaryDim / secondaryDim / tertiaryDim / errorDim
+   * 返回 null（整张表 67 项里 4 项为 null），而返回类型没有空标记，遍历这张表的调用方会 NPE。
+   * 对本仓库无影响：生成器只调具体的 27 个角色访问器，从不遍历 allDynamicColors()，也不取
+   * *Dim。保持与上游逐字一致，不改。
+   */
   public final List<Supplier<DynamicColor>> allDynamicColors() {
     return Arrays.asList(
         this::primaryPaletteKeyColor,
