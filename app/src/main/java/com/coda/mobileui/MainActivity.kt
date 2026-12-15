@@ -6339,8 +6339,8 @@ class MainActivity : BaseActivity() {
     private fun crossFadePill() {
         val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
         label.animate().cancel()
-        label
-            .animate()
+        val fadeOut = label.animate()
+        fadeOut
             .alpha(0f)
             .setDuration(Motion.QUICK)
             .withEndAction {
@@ -6361,8 +6361,19 @@ class MainActivity : BaseActivity() {
         // 指示，点它就重新弹出继续处理入口。焦点切换不能把这条盖掉。
         if (deferredRequests.isNotEmpty()) {
             // 可见文案也要走资源：只本地化读屏描述会让英文界面看到中文标签。
-            label.text = getString(R.string.pill_deferred_label, deferredRequests.size)
-            pill?.contentDescription = getString(R.string.pill_action_deferred, deferredRequests.size)
+            // 英文要分单复数（1 request / 2 requests），统一走 plurals。
+            label.text =
+                resources.getQuantityString(
+                    R.plurals.pill_deferred_label,
+                    deferredRequests.size,
+                    deferredRequests.size,
+                )
+            pill?.contentDescription =
+                resources.getQuantityString(
+                    R.plurals.pill_action_deferred,
+                    deferredRequests.size,
+                    deferredRequests.size,
+                )
             return
         }
         if (pillShowsRunTarget) {
