@@ -103,6 +103,21 @@ class PetSkinsThreadPolicyTest {
         )
     }
 
+    @Test
+    fun retryBudgetIsPerRequestNotGlobal() {
+        // OCR #922 high：被拒重试的预算不能是全局共享计数器，否则一个调用方成功入队
+        // 会把另一方的预算清零，一方被拒又吃掉另一方的预算。
+        val source = sourceOf("core/PetSkins.kt")
+        assertFalse(
+            "重试预算不能是共享计数器",
+            Regex("""\bretryCount\b""").containsMatchIn(source),
+        )
+        assertTrue(
+            "重试预算应按请求的 attempt 参数传递",
+            Regex("""resolveCooperatively\(\s*app,\s*id,\s*onReady,\s*attempt \+ 1\s*\)""").containsMatchIn(source),
+        )
+    }
+
     /** 读取被检源码：测试从仓库根运行，app/ 是兄弟目录。 */
     private fun sourceOf(relative: String): String {
         val candidates =

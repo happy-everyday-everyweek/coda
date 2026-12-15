@@ -831,7 +831,9 @@ class SettingsDetailActivity :
                     // 一份都没读到（资产损坏）时不能弹空选择框：sheetPickList 的
                     // 回调按下标取 skins[which]，空列表会直接越界崩溃。
                     if (skins.isEmpty()) {
-                        snack("皮肤资源不可用，请重装应用")
+                        // 空结果也可能是瞬时 IO 失败，别断言「请重装应用」（OCR #922 low）；
+                        // 指向宠物页的「重新读取」重试入口。
+                        snack("皮肤资源不可用，可在宠物页点「重新读取」重试")
                         return@launch
                     }
                     sheetPickList(
@@ -4146,7 +4148,7 @@ class SettingsDetailActivity :
      *
      * 不用 lifecycleScope：那需要 activity-ktx 依赖，本项目没引。
      * 自己建一个反而更明确——页面销毁时在 onDestroy 里 cancel 掉，
-     * 所有 ASR 任务（含录音器、WebSocket 会话）一起收干净。
+     * 本页所有异步任务（ASR 录音器/WebSocket 会话，以及皮肤列表等 UI 侧 IO）一起收干净。
      */
     private val asrScope =
         kotlinx.coroutines.CoroutineScope(

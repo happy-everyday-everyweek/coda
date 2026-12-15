@@ -145,7 +145,9 @@ class CodaBotAvatar @JvmOverloads constructor(
             // 占位皮肤（空调色板）不覆盖已渲染的真实形象：队列饱和/解析失败时
             // prepareCells(placeholder) 会得到零个格子，头像肉眼可见地变成纯底色，
             // 与上面「期间沿用当前皮肤，不闪空白」的承诺相悖。
-            val canApply = token == skinToken && isAttachedToWindow && skin !== next
+            // 不按 isAttachedToWindow 过滤（OCR #922 high）：CodaBotPage 在 addView 之前
+            // 就调用 load()，过滤掉会让首帧永远拿不到皮肤；写字段是幂等的，挂载后照常显示。
+            val canApply = token == skinToken && skin !== next
             if (canApply && PetSkinsThreadPolicy.shouldApply(skin, next)) {
                 skin = next
                 prepareCells(next)

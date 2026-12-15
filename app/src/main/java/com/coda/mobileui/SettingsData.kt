@@ -398,11 +398,11 @@ object SettingsData {
     }
 
     /**
-     * 皮肤列表与当前选中项（OCR #922 low）。
+     * 皮肤库的页面状态（OCR #922 low / medium）。
      *
-     * pet() 与 petAppearance() 共用：快照未就绪返回 [SkinsView.Loading]，
-     * 空列表返回 [SkinsView.Unavailable]，否则返回列表与当前项（缺省取第一份）。
-     * 两页各写一遍这段判定，容易在改文案或重试键时只改到一处。
+     * pet() / petAppearance() / codaBotAppearance() 共用：快照未就绪返回 [Loading]，
+     * 空列表（或快照为空且无内存兜底）返回 [Unavailable]，否则返回非空列表 [Ready]。
+     * 各页各写一遍这段判定，容易在改文案或重试键时只改到一处。
      */
     private sealed interface SkinsView {
         object Loading : SkinsView
@@ -411,14 +411,19 @@ object SettingsData {
 
         data class Ready(
             val skins: List<PetSkin>,
-            val current: PetSkin,
         ) : SkinsView
     }
 
-    private fun skinsView(store: SettingsStore): SkinsView {
-        val skins = cachedPets() ?: return SkinsView.Loading
-        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull()
-        return if (current == null) SkinsView.Unavailable else SkinsView.Ready(skins, current)
+    private fun skinsView(): SkinsView {
+        val skins = cachedPets()
+        if (skins == null) {
+            // 快照存在但为空、且内存兜底也没有：说明预热失败过，应显示不可用（带失败原因），
+            // 而不是永远停在「正在读取」——否则 reasonFor 的文案在正是它要解释的场景里
+            // 永远显示不出来（OCR #922 medium）。
+            return if (cachedPetsSnapshot() != null) SkinsView.Unavailable else SkinsView.Loading
+        }
+        if (skins.isEmpty()) return SkinsView.Unavailable
+        return SkinsView.Ready(skins)
     }
 
     /**
@@ -429,13 +434,13 @@ object SettingsData {
      * 必须带重试入口：空快照也可能是预热的瞬时 IO 失败，而 hasSnapshot 已为 true，
      * 重进页面不会再预热，没有这行用户就被锁在「请重装应用」上没有任何出路。
      */
-    private fun unavailableSkinsPage(): SettingsPage {
+    private fun unavailableSkinsPage(title: String): SettingsPage {
         // 带上快照记录的失败原因：否则「请重装应用」会误导——多数情况只是皮肤目录
         // 瞬时 IO 失败（OCR #922 low）。reasonFor 为 null 时只显示固定文案。
         val reason = SnapshotFallback.reasonFor(SnapshotKeys.PETS)
         val detail = if (reason.isNullOrBlank()) "内置皮肤加载失败，请重装应用" else "内置皮肤加载失败：$reason"
         return SettingsPage(
-            "宠物形象",
+            title,
             listOf(
                 SettingRow.Value("皮肤资源不可用", detail, ""),
                 SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
@@ -1300,12 +1305,12 @@ object SettingsData {
     ): SettingsPage {
         // 快照未就位就先画加载态，磁盘读取交给 [prewarm]（#922）。
         val view =
-            when (val v = skinsView(store)) {
+            when (val v = skinsView()) {
                 SkinsView.Loading -> return loadingPage("宠物", SnapshotKeys.PETS)
-                SkinsView.Unavailable -> return unavailableSkinsPage()
+                SkinsView.Unavailable -> return unavailableSkinsPage("宠物")
                 is SkinsView.Ready -> v
             }
-        val current = view.current
+        val current = view.skins.firstOrNull { it.id == store.petSkinId } ?: view.skins.first()
         val rows = mutableListOf<SettingRow>()
         // 顶部留一块给趴着的宠物本体，由设置页自己往里画。
         // key 必须是**页面 key**（这里就是 "pet"），PetStageView 拿它判断
@@ -1339,13 +1344,13 @@ object SettingsData {
         store: SettingsStore,
     ): SettingsPage {
         val view =
-            when (val v = skinsView(store)) {
+            when (val v = skinsView()) {
                 SkinsView.Loading -> return loadingPage("形象", SnapshotKeys.PETS)
-                SkinsView.Unavailable -> return unavailableSkinsPage()
+                SkinsView.Unavailable -> return unavailableSkinsPage("形象")
                 is SkinsView.Ready -> v
             }
         val skins = view.skins
-        val current = view.current
+        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.first()
         val rows = mutableListOf<SettingRow>()
         rows.add(SettingRow.Header("形象"))
         rows.add(SettingRow.Value("当前形象", current.title, "pet_skin"))
@@ -1451,10 +1456,13 @@ object SettingsData {
 
     /** Coda Bot → 形象与名称。 */
     fun codaBotAppearance(ctx: Context): SettingsPage {
-        val skins = cachedPets() ?: return loadingPage("形象与名称", SnapshotKeys.PETS)
-        // 空列表与 pet()/petAppearance() 同样处理（OCR #922 medium）：否则
-        // 「动画形象」标题下一条选项都没有，既没有解释也没有重试入口。
-        if (skins.isEmpty()) return unavailableSkinsPage()
+        val view =
+            when (val v = skinsView()) {
+                SkinsView.Loading -> return loadingPage("形象与名称", SnapshotKeys.PETS)
+                SkinsView.Unavailable -> return unavailableSkinsPage("形象与名称")
+                is SkinsView.Ready -> v
+            }
+        val skins = view.skins
         val profile = codaBotProfile(ctx)
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("名称")

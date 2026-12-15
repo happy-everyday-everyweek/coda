@@ -11,7 +11,6 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 皮肤库。
@@ -31,9 +30,6 @@ object PetSkins {
     /** 被拒后最多重试多少次：防止队列长期饱和时无限重排。 */
     private const val MAX_RETRIES = 3
 
-    /** 连续被拒的次数：成功入队后清零。 */
-    private val retryCount = AtomicInteger(0)
-
     /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
     private const val MAX_MANIFEST_BYTES = 1 shl 20
 
@@ -47,9 +43,10 @@ object PetSkins {
     private var cache: List<PetSkin>? = null
 
     /**
-     * 已成功完成过一次内置加载（哪怕一份都没读出来）。assets 是打包时固化的，
-     * 空结果不会自愈：没有这个标志的话，全部内置加载失败后每次 all()/resolve()
-     * 都会在调用线程上重开七个资产再重复打一遍告警。
+     * 已成功完成过一次**非空**内置加载。全失败的空结果不置这个标志（OCR #922 medium）：
+     * 那多半是瞬时 IO 失败，记死会让缓存整场会话粘在空列表上，设置页的「重新读取」
+     * 也救不回来。空结果时 load() 会在后台重试；resolveCooperatively 走 published
+     * 空列表短路，不会在主线程反复读盘。
      */
     @Volatile
     private var builtinLoaded = false
@@ -127,8 +124,10 @@ object PetSkins {
         // published 三个写交错发布，读者可能看到 builtinLoaded=true 配半成品 cache。
         // 只在后台线程执行，锁实际上无竞争。
         synchronized(this) {
-            // 空列表也算已加载：assets 是打包时固化的，全失败不会自愈，
-            // 别在每次 UI 调用里重复重开资产重打告警。
+            // 只有非空结果才缓存：全部内置资产读失败（空列表）多半是瞬时 IO 失败，
+            // 记死会让缓存整场会话粘在空列表上，连设置页的「重新读取」也救不回来
+            // （OCR #922 medium）。空结果每次 load() 重试——load() 只在后台线程执行，
+            // 不会拖累主线程；resolveCooperatively 走的是 published 空列表短路，不会反复读盘。
             val builtin =
                 cache?.takeIf { builtinLoaded } ?: run {
                     val loaded = ArrayList<PetSkin>(BUILTIN.size)
@@ -144,8 +143,12 @@ object PetSkins {
                             }
                         loaded.add(skin)
                     }
-                    cache = loaded
-                    builtinLoaded = true
+                    if (loaded.isNotEmpty()) {
+                        cache = loaded
+                        builtinLoaded = true
+                    } else {
+                        AppLog.w(TAG, "内置皮肤全部加载失败，暂不缓存空结果以便重试")
+                    }
                     loaded
                 }
             // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
@@ -310,13 +313,26 @@ object PetSkins {
      * 占位是空调色板，套到已渲染的宠物上会让它凭空消失——调用方必须用
      * [PetSkinsThreadPolicy.shouldApply] 过滤，视图已有真实形象时跳过这次结果。
      *
-     * 任务被队列拒绝时同样不会调用 [onReady]：此时什么都不变，视图沿用当前皮肤。
-     * 调用方不应依赖「一定会收到回调」，重试由下一次 bind/applySkin 或挂载自愈负责。
+     * 任务被队列拒绝时不会立即调用 [onReady]，而是按本次请求自己的预算延迟重试
+     * （最多 [MAX_RETRIES] 次），重试仍被拒则放弃。调用方不应依赖「一定会收到回调」。
+     *
+     * 结果可能在视图尚未挂载或已 detach 时到达：往视图上写皮肤是幂等的，挂载后照常
+     * 显示，所以调用方**不需要**用 `isAttachedToWindow` 过滤；需要防的是迟到的旧结果，
+     * 那由各调用方的请求令牌（如 PetBar/PetStageView 的 skinToken）负责。
      */
     fun resolveCooperatively(
         ctx: Context,
         id: String,
         onReady: (PetSkin) -> Unit,
+    ) {
+        resolveCooperatively(ctx, id, onReady, attempt = 0)
+    }
+
+    private fun resolveCooperatively(
+        ctx: Context,
+        id: String,
+        onReady: (PetSkin) -> Unit,
+        attempt: Int,
     ) {
         // 绝大多数调用走这条：皮肤库已经在内存里，直接交付。
         // 纯内存读取，不切线程、不排队，也就不会因为 Bg 队列饱和而丢任务（#922）。
@@ -329,8 +345,8 @@ object PetSkins {
         }
         val app = ctx.applicationContext
         // 慢路径只在皮肤库还没就绪（或内置资产全坏、published 是空列表）时才会走到，
-        // 而这正是 Bg 队列最可能饱和的启动窗口。空列表是「粘住」的（空也算已加载），
-        // 反复重试磁盘也变不出皮肤，只会往已饱和的队列里继续压任务。
+        // 而这正是 Bg 队列最可能饱和的启动窗口。空列表期间往已饱和的队列继续压解析
+        // 任务也变不出皮肤；真正的重试走 allAsync（设置页的「重新读取」）重新 load()。
         if (cached()?.isEmpty() == true) {
             // 空库永远变不出皮肤，别反复压队列；交付占位让调用方走完首次布局。
             // 调用方必须用 [PetSkinsThreadPolicy.shouldApply] 拦一次：
@@ -347,26 +363,23 @@ object PetSkins {
         // 任务体里先做重活，再回主线程交付（OCR #922 high）：只 post 不解析时，
         // safeResolve 会跑在主线程，而主线程按策略不读盘、只能拿到占位皮肤，
         // 结果「慢路径」永远解析不出任何真实皮肤。
-        val queued = Bg.tryRun { deliver(safeResolve(app, id), onReady) }
-        if (queued) retryCount.set(0)
-        if (!queued) {
+        if (!Bg.tryRun { deliver(safeResolve(app, id), onReady) }) {
             // 启动窗口正是队列最饱和的时刻：被拒之后调用方通常不会再主动 bind/applySkin，
             // 只靠日志的话宠物会整场会话停在空白占位（OCR #922 medium）。延迟重试，
             // 队列缓过来之后自然能解析出真实皮肤。
-            // 上限封顶：调用方（渲染路径）也可能反复调用，不封顶会在持续饱和时无限重排。
-            val attempt = retryCount.incrementAndGet()
-            if (attempt <= MAX_RETRIES) {
-                AppLog.w(TAG, "皮肤解析任务未能排队，稍后重试（$id，第 $attempt 次）")
+            // 重试预算按**本次请求**计数（attempt 参数），不能用全局计数器：
+            // 多个调用方/多个皮肤 id 共享一个计数器时，一方的成功会把另一方的预算清零，
+            // 一方被拒会吃掉另一方的预算（OCR #922 high）。
+            if (attempt < MAX_RETRIES) {
+                AppLog.w(TAG, "皮肤解析任务未能排队，稍后重试（$id，第 ${attempt + 1} 次）")
                 mainHandler.postDelayed(
-                    { resolveCooperatively(app, id, onReady) },
+                    { resolveCooperatively(app, id, onReady, attempt + 1) },
                     RETRY_DELAY_MS,
                 )
             } else {
                 AppLog.w(TAG, "皮肤解析任务仍未能排队，放弃重试：$id")
             }
         }
-        // 注意：回调不随视图 detach 取消（这里没有 decodeToken 那样的令牌）。
-        // 调用方在 onReady 里应用结果前应自行确认视图仍已挂载（如 isAttachedToWindow）。
     }
 
     /** 在后台线程解析，失败退回占位皮肤而不是把异常抛给渲染路径。 */

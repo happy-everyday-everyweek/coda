@@ -72,9 +72,11 @@ class PetStageView(
         val token = ++skinToken
         PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin ->
             // 迟到的旧请求直接丢弃，避免覆盖更新的一次 bind。
-            // 已 detach 的视图不再接结果；占位皮肤也不覆盖已渲染的真实形象
+            // 不按 isAttachedToWindow 过滤（OCR #922 medium）：bind 常在视图挂载前调用
+            // （设置页在 apply{} 里构建），过滤掉会让解析结果永远落不到视图上；
+            // 往视图写皮肤是幂等的，挂载后照常显示。占位皮肤也不覆盖已渲染的真实形象
             // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
-            if (token == skinToken && isAttachedToWindow && PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
+            if (token == skinToken && PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
                 pet.skin = skin
             }
         }

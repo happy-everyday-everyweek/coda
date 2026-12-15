@@ -362,8 +362,9 @@ class PetView(
                 // owner 已经注入真实形象（自愈令牌作废）就不要再插一脚。
                 if (PetSkinsThreadPolicy.isBlank(skin) && token == selfHealToken) {
                     PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
-                        // 结果回来时视图可能已经 detach：与 PetBar/PetStageView 同一契约。
-                        if (isAttachedToWindow && token == selfHealToken && PetSkinsThreadPolicy.isBlank(skin)) {
+                        // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
+                        // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
+                        if (token == selfHealToken && PetSkinsThreadPolicy.isBlank(skin)) {
                             skin = resolved
                         }
                     }
