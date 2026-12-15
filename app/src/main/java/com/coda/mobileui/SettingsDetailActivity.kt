@@ -1764,7 +1764,13 @@ class SettingsDetailActivity :
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
                     )
-                if (source == ChatImportRunner.Source.UNKNOWN || source == ChatImportRunner.Source.CODA_BACKUP || count == 0) {
+                // 来源不认识、是 Coda 备份（该走「导入数据」），或识别出 0 条会话：
+                // 三种都走「不能导入」分支。拆成具名变量，比一行串三个条件好读。
+                val notImportable =
+                    source == ChatImportRunner.Source.UNKNOWN ||
+                        source == ChatImportRunner.Source.CODA_BACKUP ||
+                        count == 0
+                if (notImportable) {
                     // 不可导入的包不留临时文件（OCR #820）。
                     prepared?.delete()
                     val hint =
@@ -2216,6 +2222,11 @@ class SettingsDetailActivity :
                         runCatching { BackupRollback.discard(this) }
                     }
                     runOnUiThread {
+                        // 必须先把「用户自己关掉了卡片」快照下来：紧接着的 progress.dismiss()
+                        // 在主线程上同步执行，而 dismiss() 会把 dismissedByUser 显式清回
+                        // false（调用方主动关闭不算用户退出）。放在 dismiss 之后读，
+                        // 这里永远是 false。
+                        val userClosedCard = progress.dismissedByUser
                         progress.dismiss()
                         // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
                         // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
@@ -2231,11 +2242,6 @@ class SettingsDetailActivity :
                                 rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已回滚到导入前的状态，应用将重启"
                                 else -> "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
                             }
-                        // 必须先把用户关卡片这个事实快照下来：上面 progress.dismiss()
-                        // 在主线程上是同步执行的，而 dismiss() 会把 dismissedByUser
-                        // 显式清回 false（调用方主动关闭不算用户退出）。不先取快照的话
-                        // 这里读到的永远是 false。
-                        val userClosedCard = progress.dismissedByUser
                         // 用户中途关掉进度卡片，就是不想再盯着了；结果仍要下结论，
                         // 所以重启照做、异常写日志，只是不再弹 Toast 打断他正在做的事。
                         // 失败必须例外：那种情况用户需要知道数据没有导进来。
