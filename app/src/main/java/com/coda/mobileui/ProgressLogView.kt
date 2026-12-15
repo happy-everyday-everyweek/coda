@@ -237,6 +237,8 @@ class ProgressLogView(
         } else {
             if (bar.isIndeterminate) bar.isIndeterminate = false
             // 走 compat 版：MD3 会把它动画过渡到目标值，分块跳变不会一格一格地硬切。
+            // [pct] 由 DownloadProgress 向下取整得到：文本 99.9% 时条走 99，
+            // 只有 done 真正到 total 才 100%，不会出现条先走满而下载没完。
             bar.setProgressCompat(pct, true)
         }
     }

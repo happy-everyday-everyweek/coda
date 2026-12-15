@@ -36,11 +36,26 @@ object DownloadProgress {
         val label: String,
     )
 
-    /** 进度条用的整数百分比；总量未知返回 null（调用方据此选不确定态，不许退化成 0）。 */
-    fun percentOf(
+    /**
+     * 千分比 → 进度条用的整数百分比（向下取整）。
+     *
+     * 往下取而不是四舍五入：999 千分比（文本写 99.9%）若四舍五入会变成 100%，
+     * 进度条先走满而下载还没完——正是 #1096 要消灭的「进度条说谎」。向下取整后
+     * 只有 done 真正到 total（收尾帧，千分比 1000）才是 100%。
+     *
+     * [percentOf] 与 [Tracker.update] 都走这里，两处永远同一个取整口径。
+     */
+    private fun percentFromTenths(tenths: Int): Int = tenths / 10
+
+    /**
+     * 进度条用的整数百分比；总量未知返回 null（调用方据此选不确定态，不许退化成 0）。
+     *
+     * 只给单测和文档用：运行期走 [Tracker.update]，它复用同一套口径。
+     */
+    internal fun percentOf(
         done: Long,
         total: Long,
-    ): Int? = tenthsOf(done, total)?.let { (it + 5) / 10 }
+    ): Int? = tenthsOf(done, total)?.let(::percentFromTenths)
 
     /** 保留一位小数的百分比（如 42.7）；总量未知返回 null。 */
     fun tenthsOf(
@@ -52,8 +67,8 @@ object DownloadProgress {
         return (done.coerceIn(0L, total) * 1000L / total).toInt()
     }
 
-    /** 进度行文本。总量未知时不写百分比，只写已下载多少。 */
-    fun labelOf(
+    /** 进度行文本。总量未知时不写百分比，只写已下载多少。只给单测与文档用。 */
+    internal fun labelOf(
         done: Long,
         total: Long,
     ): String = formatLabel(tenthsOf(done.coerceAtLeast(0L), total), done.coerceAtLeast(0L), total)
@@ -122,7 +137,7 @@ object DownloadProgress {
             // 同一轮里再夹一道「只增不减」：进度条倒退比停在原地更像出错。
             val shown = if (tenths == null) null else maxOf(tenths, shownTenths ?: tenths)
             shownTenths = shown
-            return Snapshot(shown?.let { (it + 5) / 10 }, formatLabel(shown, bytes, total))
+            return Snapshot(shown?.let(::percentFromTenths), formatLabel(shown, bytes, total))
         }
 
         private fun reset() {

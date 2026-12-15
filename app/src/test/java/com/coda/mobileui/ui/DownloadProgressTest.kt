@@ -45,6 +45,19 @@ class DownloadProgressTest {
     }
 
     @Test
+    fun `bar never shows one hundred before done reaches total`() {
+        // 999 千分比：文本是 99.9%，进度条必须是 99——四舍五入会让条先走满，
+        // 是 #1096 要消灭的「进度条说谎」（OCR low）。
+        val total = 1000L
+        assertEquals(99.9, DownloadProgress.tenthsOf(done = 999, total = total)!! / 10.0, 0.0001)
+        assertEquals(99, DownloadProgress.percentOf(done = 999, total = total))
+        assertEquals(99, DownloadProgress.Tracker().update(done = 999, total = total)?.percent)
+        // 只有 done 真正到 total 才是 100%。
+        assertEquals(100, DownloadProgress.percentOf(done = total, total = total))
+        assertEquals(100, DownloadProgress.Tracker().update(done = total, total = total)?.percent)
+    }
+
+    @Test
     fun `overshooting done is clamped to one hundred`() {
         // 各块快照不是同一瞬间取的，聚合值可能略超 total。
         assertEquals(100, DownloadProgress.percentOf(done = 120, total = 100))
