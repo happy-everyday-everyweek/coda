@@ -519,7 +519,7 @@ object SettingsData {
      * 皮肤选择器刚用 [com.coda.mobileui.core.PetSkins.allAsync] 读完列表，
      * 若走 [invalidateSnapshots] 再让 [prewarm] 重读一遍，等于刚读过的 7 份内置资产
      * 加自定义 manifest 又读一次。这里直接用手里这份结果更新快照与失败原因。
-     * 只能在主线程调用（与快照的其他读写一致：渲染路径在主线程）。
+     * 在主线程调用（选择器回调所在线程）；快照缓存是并发的，与 prewarm 的后台写入互不干扰。
      */
     fun publishPets(skins: List<com.coda.mobileui.core.PetSkin>) {
         if (skins.isNotEmpty()) {

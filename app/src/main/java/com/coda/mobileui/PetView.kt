@@ -12,6 +12,7 @@ import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PetSkinsThreadPolicy
+import com.coda.mobileui.core.SkinRequest
 import com.coda.mobileui.core.PixelGrid
 import kotlin.math.min
 
@@ -28,10 +29,10 @@ class PetView(
     context: Context,
 ) : View(context) {
     /**
-     * 挂载自愈令牌：owner 一注入真实形象就自增，让挂起中的自愈结果作废（OCR #922 high）。
-     * 与 PetBar/PetStageView 的 skinToken 同思路，但作用域是「本视图的自愈」。
+     * 挂载自愈令牌：owner 一注入真实形象就作废，让挂起中的自愈结果作废（OCR #922 high）。
+     * 与 PetBar/PetStageView 的 skinRequest 同思路，但作用域是「本视图的自愈」。
      */
-    private var selfHealToken = 0
+    private val selfHeal = SkinRequest()
 
     /**
      * 当前皮肤。
@@ -50,7 +51,7 @@ class PetView(
             // 空调色板，直接套上去会让宠物凭空消失。判定规则统一在 PetSkinsThreadPolicy。
             if (!PetSkinsThreadPolicy.shouldApply(field, value)) return
             // 有真实形象落地就作废自愈令牌，避免挂起中的默认形象回填（OCR #922 high）。
-            if (!PetSkinsThreadPolicy.isBlank(value)) selfHealToken++
+            if (!PetSkinsThreadPolicy.isBlank(value)) selfHeal.invalidate()
             field = value
             gridCache.clear()
             bitmapCache.clear()
@@ -358,22 +359,16 @@ class PetView(
         // 它多半还没落地，`skin` 仍是占位——靠 skin 判断「有没有人已发起解析」是
         // 不成立的（OCR #922 high）。因此用「挂载这一代」的令牌：owner 一注入真实
         // 形象就把令牌作废，自愈的迟到结果直接丢弃，默认形象不会盖掉用户选的。
-        val token = ++selfHealToken
+        // 每次挂载作废上一次的挂起自愈，避免旧结果回填。
+        selfHeal.invalidate()
         if (PetSkinsThreadPolicy.isBlank(skin)) {
             post {
-                // owner 已经注入真实形象（自愈令牌作废）就不要再插一脚。
-                if (PetSkinsThreadPolicy.isBlank(skin) && token == selfHealToken) {
-                    val cancelled = { token != selfHealToken }
-                    PetSkins.resolveCooperatively(
-                        context.applicationContext,
-                        PetSkins.defaultId,
-                        isCancelled = cancelled,
-                    ) { resolved ->
+                // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
+                if (PetSkinsThreadPolicy.isBlank(skin)) {
+                    selfHeal.request(context, PetSkins.defaultId) { resolved ->
                         // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
                         // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
-                        if (token == selfHealToken && PetSkinsThreadPolicy.isBlank(skin)) {
-                            skin = resolved
-                        }
+                        if (PetSkinsThreadPolicy.isBlank(skin)) skin = resolved
                     }
                 }
             }

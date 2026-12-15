@@ -30,6 +30,9 @@ object PetSkins {
     /** 被拒后最多重试多少次：防止队列长期饱和时无限重排。 */
     private const val MAX_RETRIES = 3
 
+    /** 空库时自动重载的最小间隔：避免每帧都压队列。 */
+    private const val EMPTY_RELOAD_INTERVAL_MS = 5_000L
+
     /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
     private const val MAX_MANIFEST_BYTES = 1 shl 20
 
@@ -55,6 +58,10 @@ object PetSkins {
     @Volatile
     private var published: List<PetSkin>? = null
 
+    /** 上次因空库触发自动重载的时间：限频用（OCR #922 medium）。 */
+    @Volatile
+    private var lastEmptyReloadAt = 0L
+
     /**
      * 已经加载好的皮肤列表；从未加载过时返回 null（#922）。
      *
@@ -77,7 +84,7 @@ object PetSkins {
      * 所以 UI 侧仍应优先用 [allAsync]（或先在后台 [prime]）。
      */
     fun all(ctx: Context): List<PetSkin> {
-        if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) {
+        if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
             published?.let { return it }
             if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
                 AppLog.w(TAG, "all() 在主线程调用：只返回内存缓存，磁盘加载已跳过（#922）")
@@ -287,7 +294,7 @@ object PetSkins {
                 // 让 UI 先按默认网格布局，等后台结果到了再换（#922）。
                 // 与 [all] 共用同一条一次性告警：主线程误用 resolve 同样是掉帧前兆，
                 // 之前这里静默返回占位，文档承诺的误用信号对 resolve 路径完全失效。
-                if (!PetSkinsThreadPolicy.shouldLoadFromDisk(isMainThread())) {
+                if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
                     if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
                         AppLog.w(TAG, "resolve() 在主线程调用且缓存未就绪：返回占位皮肤（#922）")
                     }
@@ -315,26 +322,11 @@ object PetSkins {
      *
      * 任务被队列拒绝时不会立即调用 [onReady]，而是按本次请求自己的预算延迟重试
      * （最多 [MAX_RETRIES] 次），重试仍被拒则放弃。调用方不应依赖「一定会收到回调」。
-     * 带 `isCancelled` 的重载会在重试前先问一次，调用方已作废的请求不再入队。
+     * [isCancelled] 会在重试前先问一次，调用方已作废的请求不再入队。
      *
      * 结果可能在视图尚未挂载或已 detach 时到达：往视图上写皮肤是幂等的，挂载后照常
      * 显示，所以调用方**不需要**用 `isAttachedToWindow` 过滤；需要防的是迟到的旧结果，
      * 那由各调用方的请求令牌（如 PetBar/PetStageView 的 skinToken）负责。
-     */
-    fun resolveCooperatively(
-        ctx: Context,
-        id: String,
-        onReady: (PetSkin) -> Unit,
-    ) {
-        resolveCooperatively(ctx, id, onReady, attempt = 0, isCancelled = null)
-    }
-
-    /**
-     * 带取消判定的重载（OCR #922 medium）。
-     *
-     * 被队列拒绝后的延迟重试并不知道调用方的请求是否已经作废（令牌自增、视图销毁）：
-     * 没有 [isCancelled] 时，作废的请求仍会按预算继续往饱和队列压任务。
-     * 调用方传入自己的令牌判定，重试前先问一次。
      */
     fun resolveCooperatively(
         ctx: Context,
@@ -350,7 +342,7 @@ object PetSkins {
         id: String,
         onReady: (PetSkin) -> Unit,
         attempt: Int,
-        isCancelled: (() -> Boolean)?,
+        isCancelled: () -> Boolean,
     ) {
         // 绝大多数调用走这条：皮肤库已经在内存里，直接交付。
         // 纯内存读取，不切线程、不排队，也就不会因为 Bg 队列饱和而丢任务（#922）。
@@ -366,11 +358,14 @@ object PetSkins {
         // 而这正是 Bg 队列最可能饱和的启动窗口。空列表期间往已饱和的队列继续压解析
         // 任务也变不出皮肤；真正的重试走 allAsync（设置页的「重新读取」）重新 load()。
         if (cached()?.isEmpty() == true) {
-            // 空库永远变不出皮肤，别反复压队列；交付占位让调用方走完首次布局。
-            // 调用方必须用 [PetSkinsThreadPolicy.shouldApply] 拦一次：
-            // 已渲染真实形象时采纳占位会把宠物清空（OCR #922 high）。
+            // 空库期间先交付占位让调用方走完首次布局。调用方必须用
+            // [PetSkinsThreadPolicy.shouldApply] 拦一次：已渲染真实形象时采纳占位
+            // 会把宠物清空（OCR #922 high）。
             AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
             deliver(placeholder, onReady)
+            // 空库可能是启动时瞬时 IO 失败；限频地重新 load() 一次，否则永远停在占位
+            // （OCR #922 medium）。load() 成功后会走缓存命中，不再反复读盘。
+            maybeReloadEmpty(app)
             return
         }
         // 队列满被拒绝时**不交付占位皮肤**（OCR #922 high）：占位皮肤是空调色板，
@@ -393,7 +388,7 @@ object PetSkins {
                 mainHandler.postDelayed(
                     {
                         // 重试前先问一次：调用方已作废（令牌变了/视图销毁）就别再压队列了。
-                        if (isCancelled?.invoke() != true) {
+                        if (!isCancelled()) {
                             resolveCooperatively(app, id, onReady, attempt + 1, isCancelled)
                         }
                     },
@@ -421,6 +416,21 @@ object PetSkins {
         onReady: (PetSkin) -> Unit,
     ) {
         if (isMainThread()) onReady(skin) else mainHandler.post { onReady(skin) }
+    }
+
+    /**
+     * 空库时的限频重载（OCR #922 medium）。
+     *
+     * 内核只在调用方再来要皮肤时才触发重载；空库若是启动时瞬时 IO 失败，
+     * 不主动再读一次就整场会话停在占位。限频避免每帧都往队列压任务。
+     */
+    private fun maybeReloadEmpty(app: Context) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastEmptyReloadAt < EMPTY_RELOAD_INTERVAL_MS) return
+        lastEmptyReloadAt = now
+        if (!Bg.tryRun { runCatching { load(app) } }) {
+            AppLog.w(TAG, "空库重载任务未能排队")
+        }
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -560,6 +570,14 @@ internal object PetSkinsThreadPolicy {
      */
     fun shouldLoadFromDisk(mainThread: Boolean): Boolean = !mainThread
 
+    /**
+     * 是否只能读内存缓存（不读盘）。
+     *
+     * 与 [shouldLoadFromDisk] 互为否定；给调用方用正名判断，避免
+     * `!shouldLoadFromDisk(...)` 这种双重否定（OCR #922 low）。
+     */
+    fun isMemoryOnly(mainThread: Boolean): Boolean = mainThread
+
     /** 主线程误用只记一条日志：渲染路径可能每帧都调，逐次刷日志会淹掉有用的信息。 */
     fun warnMainThreadOnce(): Boolean = warned.compareAndSet(false, true)
 
@@ -584,4 +602,37 @@ internal object PetSkinsThreadPolicy {
      * 空骨架的判据是没有调色板、没有部件、也没有姿态。
      */
     internal fun isBlank(skin: PetSkin): Boolean = skin.palette.isEmpty() && skin.parts.isEmpty() && skin.poses.isEmpty()
+}
+
+/**
+ * 皮肤请求令牌（OCR #922 low）。
+ *
+ * 把「自增令牌 → resolveCooperatively(isCancelled) → 只有最新请求才落地」收在一处，
+ * 避免 PetBar/PetStageView/CodaBotAvatar/PetView 各自复制一份守卫。视图只需在
+ * [request] 里写「采纳」逻辑；作废在途请求（视图隐藏、owner 已注入真实皮肤）调 [invalidate]。
+ * 只在主线程使用（与各视图的 UI 状态一致）。
+ */
+internal class SkinRequest {
+    private var token = 0
+
+    /** 发起一次请求；只有最新一次请求的结果会交给 [apply]。 */
+    fun request(
+        ctx: Context,
+        skinId: String,
+        apply: (PetSkin) -> Unit,
+    ) {
+        val t = ++token
+        PetSkins.resolveCooperatively(
+            ctx.applicationContext,
+            skinId,
+            isCancelled = { t != token },
+        ) { skin ->
+            if (t == token) apply(skin)
+        }
+    }
+
+    /** 作废在途请求。 */
+    fun invalidate() {
+        ++token
+    }
 }

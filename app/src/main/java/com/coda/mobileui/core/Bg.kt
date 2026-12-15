@@ -119,11 +119,13 @@ object Bg {
                 }
             }
             return true
-        } catch (e: RejectedExecutionException) {
-            // 队列满或池已关闭。拒绝策略已记过日志（含溢出计数），这里只把结果告诉调用方。
-            // 仍把异常本身带上：被丢弃的任务从此没有任何执行痕迹，出问题时这行是
-            // 唯一能对上「哪次提交被拒」的线索（detekt SwallowedException）。
-            AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
+        } catch (_: RejectedExecutionException) {
+            // 队列满或池已关闭：拒绝策略已把「哪次提交被拒」（含溢出计数）记在日志里，
+            // 这里只把结果告诉调用方，不再重复打一条同信息的告警——队列饱和时正是
+            // 日志量最敏感的时刻（OCR #922 low）。
+            // 用 _ 忽略异常（拒绝策略抛出的是固定消息，没有额外线索），detekt 会把它
+            // 当作 swallowed；这里显式抑制，因为日志已由拒绝策略给出。
+            @Suppress("SwallowedException")
             return false
         } catch (t: Throwable) {
             // 兜底：execute 内部抛出的其他异常（含建线程时的 OutOfMemoryError）。

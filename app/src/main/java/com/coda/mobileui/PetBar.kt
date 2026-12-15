@@ -11,8 +11,8 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.coda.mobileui.core.PetMood
-import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PetSkinsThreadPolicy
+import com.coda.mobileui.core.SkinRequest
 
 /**
  * 输入框上方的宠物提示条。
@@ -34,7 +34,7 @@ class PetBar(
      * 后台解析可能乱序完成（先发的任务后回来），没有令牌时「后完成者胜」，
      * 快速连续切换形象会让界面停在中间某个过期皮肤上。
      */
-    private var skinToken = 0
+    private val skinRequest = SkinRequest()
     private val bubble = TextView(context)
     private val row = LinearLayout(context)
 
@@ -94,16 +94,14 @@ class PetBar(
         accentLight: Int = 0,
         accentSoft: Int = 0,
     ) {
-        val app = ctx.applicationContext
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
-        val token = ++skinToken
-        PetSkins.resolveCooperatively(app, skinId, isCancelled = { token != skinToken }) { skin ->
-            // 迟到的旧请求直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
+        skinRequest.request(ctx, skinId) { skin ->
+            // 迟到的旧请求由 SkinRequest 的令牌直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
             // 不按 isAttachedToWindow 过滤（OCR #922 medium）：applySkin 常在挂载前调用
             // （onCreate/onStart），过滤掉会让解析结果永远落不到视图上；往视图写皮肤
             // 是幂等的，挂载后照常显示。占位皮肤也不覆盖已渲染的真实形象
             // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
-            if (token == skinToken && PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
+            if (PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
                 pet.skin = skin
             }
         }
