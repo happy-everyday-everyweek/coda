@@ -367,11 +367,19 @@ class CoreRuntime(
                 // 日志文件在解包之前就建好：解包要释放并校验两百多 MB，耗时以分钟计，
                 // 排在它后面的话这段时间在磁盘上没有任何痕迹，出事只能靠猜。
                 openLogFile()
-                runCatching { BackupRollback.recoverPending(ctx) }
-                    .onFailure {
-                        AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}")
-                    }
-                if (!ensureExtracted()) {
+                val recovered =
+                    runCatching { BackupRollback.recoverPending(ctx) }
+                        .onFailure {
+                            AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}")
+                        }.getOrDefault(false)
+                // 回滚失败（返回 false 或抛错）且回滚点还在：数据处于半截状态。
+                // 这里必须让启动停下——内核一旦读到就会继续写（往半恢复的数据库
+                // 里建会话等），把保留下来的那份回滚点也一起作废，下次再想恢复
+                // 就回不到一致状态了。宁可这次起不来，等下次启动在数据未被内核
+                // 触碰前重试回滚。
+                if (!recovered && BackupRollback.hasPendingPoint(ctx)) {
+                    msg = "上次导入未完成，自动回滚失败；请重启应用重试"
+                } else if (!ensureExtracted()) {
                     msg = "载荷解包失败"
                 } else {
                     val declaredZcode = payloadManifest["zcode"]

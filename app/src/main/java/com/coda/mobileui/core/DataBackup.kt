@@ -129,8 +129,12 @@ object DataBackup {
         // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
         // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
         // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
-        // 第一次需要分母（首条回调）时才落盘统计。
+        // 但只要有监听者，就必须在开输出流**之前**求值：统计会遍历整棵树，
+        // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
+        // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
+        // SAF 目标就留下一个截断的半截 zip。
         val totals = lazy { estimateTotals(ctx, selected) }
+        if (onProgress !== NO_PROGRESS) totals.value
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         return writePackage(ctx, out, selected, totals, onProgress)
     }

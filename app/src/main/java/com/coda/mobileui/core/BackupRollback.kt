@@ -239,6 +239,15 @@ internal object BackupRollback {
     private fun isUsable(ctx: Context): Boolean = hasPoint(ctx) && categories(ctx).isNotEmpty()
 
     /**
+     * 是否还有一份**尚未消费**的回滚点（= 上次导入没走完、也没回滚成功）。
+     *
+     * 给启动路径用：回滚失败且这个为真，说明数据现在处于半截状态，
+     * 内核绝不能再碰它——它一写（例如往半恢复的数据库里建会话），
+     * 保留下来的那份回滚点下次也就恢复不出一致状态了。
+     */
+    fun hasPendingPoint(ctx: Context): Boolean = runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrDefault(false)
+
+    /**
      * 把回滚点导回去。
      *
      * 回滚点本身就是一个合法备份包，直接走 [DataBackup.importLocal]——
@@ -247,7 +256,7 @@ internal object BackupRollback {
      */
     fun restore(
         ctx: Context,
-        onProgress: DataBackup.ProgressListener = DataBackup.ProgressListener { },
+        onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
     ): Result<Int> =
         runCatching {
             val file = pointFile(ctx)
