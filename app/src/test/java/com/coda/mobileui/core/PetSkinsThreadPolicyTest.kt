@@ -17,15 +17,15 @@ import org.junit.Test
 class PetSkinsThreadPolicyTest {
     @Test
     fun mainThreadNeverLoadsFromDisk() {
-        assertFalse(
+        assertTrue(
             "主线程读皮肤目录会掉帧甚至 ANR，这是 #922 要求强制的契约",
-            PetSkinsThreadPolicy.shouldLoadFromDisk(mainThread = true),
+            PetSkinsThreadPolicy.isMemoryOnly(mainThread = true),
         )
     }
 
     @Test
     fun backgroundThreadLoadsFromDisk() {
-        assertTrue(PetSkinsThreadPolicy.shouldLoadFromDisk(mainThread = false))
+        assertFalse(PetSkinsThreadPolicy.isMemoryOnly(mainThread = false))
     }
 
     @Test
@@ -127,6 +127,14 @@ class PetSkinsThreadPolicyTest {
             )
         return candidates.firstOrNull { it.isFile }?.readText()
             ?: throw AssertionError("找不到源码 $relative（cwd=${java.io.File(".").absolutePath}）")
+    }
+
+    @Test
+    fun resolveWarningIsLoggedOnceOnItsOwnFlag() {
+        // OCR #922 low：resolve() 会先调 all()（消费 warnMainThreadOnce），
+        // 共用标志会让 resolve 专属日志永远打不出来，所以它有独立的一次性标志。
+        assertTrue("resolve 误用告警首次应记录", PetSkinsThreadPolicy.warnResolveOnce())
+        assertFalse("resolve 误用告警只打一次", PetSkinsThreadPolicy.warnResolveOnce())
     }
 
     @Test

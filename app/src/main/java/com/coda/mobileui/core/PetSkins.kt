@@ -68,7 +68,7 @@ object PetSkins {
      * 纯内存读取，任何线程都能调，绝不触碰磁盘：给设置页这类「有就显示、没有就先画加载态」
      * 的调用方用，配合 [prime]/[allAsync] 在后台完成真正的加载。
      */
-    fun cached(): List<PetSkin>? = published
+    fun cached(): List<PetSkin>? = published?.toList()
 
     /** 默认形象：原项目的默认是 Clawd。 */
     val defaultId: String = "clawd"
@@ -85,7 +85,7 @@ object PetSkins {
      */
     fun all(ctx: Context): List<PetSkin> {
         if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
-            published?.let { return it }
+            published?.let { return it.toList() }
             if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
                 AppLog.w(TAG, "all() 在主线程调用：只返回内存缓存，磁盘加载已跳过（#922）")
             }
@@ -160,7 +160,12 @@ object PetSkins {
                 }
             // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
             // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
-            mergeCustom(ctx, builtin).also { published = it }
+            // 发布与返回都用副本（OCR #922 low）：没有自定义皮肤时 mergeCustom 返回的
+            // base 就是 cache 那个 ArrayList，published === cache；调用方原地改列表
+            // 会同时污染 cache 与 published。
+            val merged = mergeCustom(ctx, builtin)
+            published = merged.toList()
+            merged.toList()
         }
 
     private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
@@ -295,7 +300,9 @@ object PetSkins {
                 // 与 [all] 共用同一条一次性告警：主线程误用 resolve 同样是掉帧前兆，
                 // 之前这里静默返回占位，文档承诺的误用信号对 resolve 路径完全失效。
                 if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
-                    if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
+                    // 独立的一次性标志：all() 已先消费掉 warnMainThreadOnce，
+                    // 再共用它的话这条 resolve 专属日志永远打不出来（OCR #922 low）。
+                    if (PetSkinsThreadPolicy.warnResolveOnce()) {
                         AppLog.w(TAG, "resolve() 在主线程调用且缓存未就绪：返回占位皮肤（#922）")
                     }
                     return placeholder
@@ -363,9 +370,11 @@ object PetSkins {
             // 会把宠物清空（OCR #922 high）。
             AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
             deliver(placeholder, onReady)
-            // 空库可能是启动时瞬时 IO 失败；限频地重新 load() 一次，否则永远停在占位
-            // （OCR #922 medium）。load() 成功后会走缓存命中，不再反复读盘。
-            maybeReloadEmpty(app)
+            // 空库可能是启动时瞬时 IO 失败；限频重载，成功后把结果送回本次请求的调用方
+            // （OCR #922 medium）。调用方通常只请求一次，不送回就永远停在占位。
+            maybeReloadEmpty(app) {
+                if (!isCancelled()) resolveCooperatively(app, id, onReady, attempt, isCancelled)
+            }
             return
         }
         // 队列满被拒绝时**不交付占位皮肤**（OCR #922 high）：占位皮肤是空调色板，
@@ -423,14 +432,22 @@ object PetSkins {
      *
      * 内核只在调用方再来要皮肤时才触发重载；空库若是启动时瞬时 IO 失败，
      * 不主动再读一次就整场会话停在占位。限频避免每帧都往队列压任务。
+     * 重载成功（非空）时在主线程回调 [onReloaded]，让发起方重新解析拿到真实皮肤。
      */
-    private fun maybeReloadEmpty(app: Context) {
+    private fun maybeReloadEmpty(
+        app: Context,
+        onReloaded: () -> Unit,
+    ) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastEmptyReloadAt < EMPTY_RELOAD_INTERVAL_MS) return
         lastEmptyReloadAt = now
-        if (!Bg.tryRun { runCatching { load(app) } }) {
-            AppLog.w(TAG, "空库重载任务未能排队")
-        }
+        val queued =
+            Bg.tryRun {
+                runCatching { load(app) }.onSuccess { merged ->
+                    if (merged.isNotEmpty()) mainHandler.post { onReloaded() }
+                }
+            }
+        if (!queued) AppLog.w(TAG, "空库重载任务未能排队")
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -561,25 +578,27 @@ object PetSkins {
  */
 internal object PetSkinsThreadPolicy {
     private val warned = AtomicBoolean(false)
-
-    /**
-     * 该线程是否应该真去读盘。
-     *
-     * 主线程一律不读：listFiles + 逐文件 stat/readText/JSON 解析是同步阻塞 I/O，
-     * 在 UI 线程上跑会掉帧甚至 ANR——这正是 #922 要求「document and enforce」的那条契约。
-     */
-    fun shouldLoadFromDisk(mainThread: Boolean): Boolean = !mainThread
+    private val warnedResolve = AtomicBoolean(false)
 
     /**
      * 是否只能读内存缓存（不读盘）。
      *
-     * 与 [shouldLoadFromDisk] 互为否定；给调用方用正名判断，避免
-     * `!shouldLoadFromDisk(...)` 这种双重否定（OCR #922 low）。
+     * 主线程一律不读：listFiles + 逐文件 stat/readText/JSON 解析是同步阻塞 I/O，
+     * 在 UI 线程上跑会掉帧甚至 ANR——这正是 #922 要求「document and enforce」的那条契约。
+     * 用正名谓词，避免 `!shouldLoadFromDisk(...)` 这种双重否定（OCR #922 low）。
      */
     fun isMemoryOnly(mainThread: Boolean): Boolean = mainThread
 
     /** 主线程误用只记一条日志：渲染路径可能每帧都调，逐次刷日志会淹掉有用的信息。 */
     fun warnMainThreadOnce(): Boolean = warned.compareAndSet(false, true)
+
+    /**
+     * [com.coda.mobileui.core.PetSkins.resolve] 专用的误用告警（OCR #922 low）。
+     *
+     * 与 [warnMainThreadOnce] 分开计数：resolve() 会先调 all()，后者已经消费了
+     * 共享的一次性标志，再共用的话这条 resolve 专属日志永远打不出来。
+     */
+    fun warnResolveOnce(): Boolean = warnedResolve.compareAndSet(false, true)
 
     /**
      * 这次交付是否应当被视图采纳。
