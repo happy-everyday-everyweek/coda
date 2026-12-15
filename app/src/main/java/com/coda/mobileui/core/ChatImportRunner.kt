@@ -393,11 +393,11 @@ internal object ChatImportRunner {
                         deepSeekProbe(DeepSeekImport.pickRecent(index, limit).size, index.length())
                     }
 
-                    // manifest 存在但解析失败：DeepSeek/Coda 都认不出，而且这份输入
-                    // 已经确定是 zip——没必要再让 probeGeneric 重新开一遍压缩包、
-                    // 重列条目再读试读文本（包可达几百 MB）。直接当不认识。
+                    // manifest 存在但既不是 Coda 也不是 DeepSeek：仍要让注册表试一次
+                    // （只花条目列表 + 64KB 试读）。一个通用格式的导出包完全可能自带
+                    // 自己的 manifest.json——直接当「不认识」会把认得的包报成不支持。
                     manifestEntry != null -> {
-                        Probe(Source.UNKNOWN, 0, 0)
+                        probeGeneric(prepared, limit)
                     }
 
                     // 其余四个来源走注册表（#1107）：先按包内标记与试读识别，

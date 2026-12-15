@@ -2029,7 +2029,7 @@ class MainActivity : BaseActivity() {
                             // 正是为了撑过这种「启动读到了、UI 却不在」的情况。
                             runCatching {
                                 BackupRollback.rememberNotice(this@MainActivity, notice)
-                            }
+                            }.onFailure { AppLog.w("MainActivity", "写回回滚通知失败：${it.message}") }
                             return@runOnUiThread
                         }
                         // 和本文件其余后台→UI 的跳转一样先判存活：这条线程由启动回调

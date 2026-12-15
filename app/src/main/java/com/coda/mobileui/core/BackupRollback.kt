@@ -85,6 +85,7 @@ internal object BackupRollback {
      *
      * 调用方必须放后台线程：这里会遍历 rootfs。
      */
+    @Synchronized
     fun create(
         ctx: Context,
         willRestore: Set<BackupCategory>,
@@ -158,7 +159,11 @@ internal object BackupRollback {
             // 先写临时文件再改名：写到一半失败时不能留下一个看起来可用的回滚点，
             // 否则失败路径会拿一个截断的包去恢复，把半截状态变成更糟的状态。
             if (!tmp.renameTo(target)) {
-                tmp.delete()
+                runCatching { tmp.delete() }
+                // 旧 meta 已经在上面删掉了：target 现在若是旧包，就没有 meta 可用，
+                // isUsable 为 false → recoverPending 当残局保留 → 没有清理路径 → 泄漏。
+                // 既然 meta 已不在，这份 target 也救不回来；删掉，让状态回到「没有回滚点」。
+                if (!metaFile(ctx).isFile) runCatching { target.delete() }
                 return Outcome.Skipped("回滚点写入失败（无法落盘）；本次导入失败将无法自动回滚")
             }
             val bytes = target.length()
@@ -207,6 +212,14 @@ internal object BackupRollback {
             // metaTmp 也要清：writeText 本身抛错（ENOSPC 正是要防的场景）时
             // 会留下一个半截的 rollback-point.json.tmp，之后没有别的路径会删它。
             runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
+            // 例外：renameTo(target) 已经做完、偏偏 meta 写失败（比如 ENOSPC）。
+            // 这时 target 是新包、meta 却不存在：isUsable 为 false，recoverPending 走
+            // 残局分支保留文件，之后没有任何路径会删它——最多 2GB 永久泄漏，而且
+            // 「导入前状态」的回滚点也没了（新包本来就不是它）。既然没有可用的 meta，
+            // 这份 target 无论新旧都救不回来：删掉，让状态回到「没有回滚点」。
+            // 注意必须在 meta 删除之后才判：这里 metaFile 已不存在，恰好说明
+            // 旧 meta 已被清、新 meta 没写成——正是要清理的情形。
+            if (!metaFile(ctx).isFile) runCatching { target.delete() }
             AppLog.w(TAG, "回滚点创建失败：${t.message}")
             Outcome.Skipped("回滚点创建失败（${t.message ?: "未知错误"}）；本次导入失败将无法自动回滚")
         }
@@ -249,6 +262,7 @@ internal object BackupRollback {
      * 内核绝不能再碰它——它一写（例如往半恢复的数据库里建会话），
      * 保留下来的那份回滚点下次也就恢复不出一致状态了。
      */
+    @Synchronized
     fun hasPendingPoint(ctx: Context): Boolean = runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrDefault(false)
 
     /**
@@ -258,17 +272,22 @@ internal object BackupRollback {
      * 不另写一条恢复路径，校验与路径防护完全一致。失败时**不删**回滚点：
      * 那是唯一一份能恢复的数据，删掉等于放弃。
      */
+    @Synchronized
     fun restore(
         ctx: Context,
         onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
     ): Result<Int> =
         runCatching {
+            // 只查 isFile 不够：包在而元信息读不出的「残局」也能通过，那样会拿
+            // 一份分类未知的包去覆盖用户数据。recoverPending 目前挡在前面，
+            // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
+            if (!isUsable(ctx)) throw IllegalStateException("回滚点不可用（包缺失或元信息不完整）")
             val file = pointFile(ctx)
-            if (!file.isFile) throw IllegalStateException("没有可用的回滚点")
             DataBackup.importLocal(ctx, file, onProgress)
         }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }
 
     /** 删除回滚点（导入成功、或回滚完成后调用）。 */
+    @Synchronized
     fun discard(ctx: Context) {
         runCatching { pointFile(ctx).delete() }
         runCatching { metaFile(ctx).delete() }
@@ -289,6 +308,7 @@ internal object BackupRollback {
      *
      * 写完标记之后才动回滚点本身：标记不落盘时宁可留着点让下次重新判断。
      */
+    @Synchronized
     fun commit(ctx: Context): Boolean =
         runCatching {
             pointDir(ctx).mkdirs()

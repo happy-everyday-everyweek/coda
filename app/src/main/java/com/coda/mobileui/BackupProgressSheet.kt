@@ -58,6 +58,20 @@ internal class BackupProgressSheet(
     private var lastAt = 0L
     private var lastPercent = -1
 
+    /**
+     * 后台侧的预判状态：`ui {}` 里那次节流判断要先把 runnable 排进主线程队列才生效，
+     * 而 rootfs 上小文件极多时一秒可能排进上百个「注定被丢掉」的 runnable，
+     * 把主线程消息队列灌满、拖慢同队列里的其他 UI 消息。这里先在调用线程做一次
+     * 同样口径的轻量判断，不过关就连队都不排。用原子量而不是锁：
+     * 热路径上不能有锁竞争。
+     */
+    private val gateAt =
+        java.util.concurrent.atomic
+            .AtomicLong(0L)
+    private val gatePercent =
+        java.util.concurrent.atomic
+            .AtomicInteger(-1)
+
     fun show(): BackupProgressSheet {
         sheet
             .content { col ->
@@ -105,6 +119,12 @@ internal class BackupProgressSheet(
         fraction: Float,
         detail: String? = null,
     ) {
+        // 后台预判（口径与下面 ui 块里一致：跨整百分点必过，否则看 120ms 窗口）。
+        val percent = (fraction.coerceIn(0f, 1f) * 100).toInt()
+        val now = SystemClock.uptimeMillis()
+        if (percent == gatePercent.get() && now - gateAt.get() < 120) return
+        gatePercent.set(percent)
+        gateAt.set(now)
         ui {
             if (closed) return@ui
             // 节流：跨整百分点或间隔超过 120ms 才刷新，和核心侧的节流同量级。

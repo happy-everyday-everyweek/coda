@@ -134,7 +134,11 @@ object DataBackup {
         // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
         // SAF 目标就留下一个截断的半截 zip。
         val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
-        if (onProgress !== NO_PROGRESS) totals.value
+        if (onProgress !== NO_PROGRESS) {
+            // 显式块而非裸表达式语句：读者一眼看出这是「强制求值，
+            // 让统计异常在开流前抛出」，也不会被误当成死代码。
+            totals.value
+        }
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
         return writePackage(ctx, out, selected, totals, onProgress)
     }
@@ -855,8 +859,16 @@ object DataBackup {
             // 都重新遍历一遍中央目录，条目多的包上就是 O(n²)。
             // 同样按 restorable 过滤：bytesDone 只累加真正恢复的字节，
             // 分母若含全部条目，部分恢复时两者永远不可能收敛。
+            // 任一条目 size 未知（流式写入的包为 -1/0）时整包按未知处理：
+            // bytesDone 累加的是真实字节，若分母只加了已知的，bytesDone 会超过
+            // bytesTotal，字节型指示器就会超过 100%。此时给 0，界面回退到条目比例。
+            val restorableEntries = entries.filter(restorable)
             val declaredBytes =
-                entries.filter(restorable).sumOf { it.size.coerceAtLeast(0L) }
+                if (restorableEntries.all { it.size >= 0 }) {
+                    restorableEntries.sumOf { it.size }
+                } else {
+                    0L
+                }
 
             fun report(name: String) {
                 val pct = if (toRestore > 0) (count * 100 / toRestore).coerceIn(0, 100) else -1

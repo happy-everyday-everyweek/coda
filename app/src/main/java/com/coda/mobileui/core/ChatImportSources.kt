@@ -108,6 +108,11 @@ internal object ChatImportSources {
                 val conversations = zip.readConversations() ?: return Detection(adapter, 0, 0)
                 return Detection(adapter, minOf(conversations.size, limit), conversations.size)
             }
+            // DeepSeek 不走按条目路径（它只以带 manifest 的 zip 出现），
+            // 但注册表按 `chat_session_index.json` 标记仍会命中它；此时
+            // entryPredicate 返回 null，再 return null 会让上层显示「没能识别出
+            // 支持的格式」——与 detectBare 的显式拒绝保持一致。
+            if (adapter.id == ChatImportRegistry.ADAPTER_DEEPSEEK) return null
             // 其余来源按条目计。谓词与 collectFromZip 共用 [entryPredicate]，
             // 免得新增来源时只改了识别漏了收集——那会变成「显示 N 条、导进 0 条」。
             val predicate = entryPredicate(adapter.id) ?: return null
@@ -142,9 +147,12 @@ internal object ChatImportSources {
     }
 
     /** 整份读入（有界）：只有聚合 JSON 需要，超过预算返回 null。 */
-    private fun readTextBounded(file: File): String? =
+    private fun readTextBounded(
+        file: File,
+        budget: Long = MAX_AGGREGATE_BYTES,
+    ): String? =
         runCatching {
-            file.inputStream().use { ChatImportRunner.readBounded(it, MAX_AGGREGATE_BYTES).toString(Charsets.UTF_8) }
+            file.inputStream().use { ChatImportRunner.readBounded(it, budget).toString(Charsets.UTF_8) }
         }.getOrNull()
 
     /**
@@ -257,6 +265,26 @@ internal object ChatImportSources {
             else -> null
         }
 
+    /**
+     * 收集 conversation 列表里的会话（chatgpt 的 zip / 裸文件两条路径共用）。
+     *
+     * 这里**不**发进度：import 循环随后会以同一总量逐个上报，两段进度混报会让
+     * 进度条从「15/15」倒退回「1/15」。取消仍然可在解析阶段生效——单个条目
+     * 允许到 64MB，几十个就是分钟级。
+     */
+    private fun collectConversations(
+        conversations: List<JSONObject>,
+        limit: Int,
+        out: MutableList<Interchange.Document>,
+        degradations: Interchange.Degradations,
+        isCancelled: () -> Boolean,
+    ) {
+        conversations.take(minOf(conversations.size, limit)).forEach { c ->
+            if (runCatching { isCancelled() }.getOrDefault(true)) return
+            out.add(ChatSourceParsers.chatgpt(c, degradations))
+        }
+    }
+
     private fun collectFromZip(
         zip: ZipFile,
         adapterId: String,
@@ -280,14 +308,7 @@ internal object ChatImportSources {
                         reasons.add("conversations.json 读取失败或过大")
                         return
                     }
-                val parseTotal = minOf(conversations.size, limit)
-                conversations.take(parseTotal).forEach { c ->
-                    // 解析阶段也要能取消：单个条目允许到 64MB，几十个就已经是分钟级，
-                    // 这段以前对用户完全不可见（没有进度、取消也进不来）。
-                    if (runCatching { isCancelled() }.getOrDefault(true)) return
-                    out.add(ChatSourceParsers.chatgpt(c, degradations))
-                    runCatching { onProgress(out.size, parseTotal) }
-                }
+                collectConversations(conversations, limit, out, degradations, isCancelled)
             }
 
             else -> {
@@ -370,8 +391,11 @@ internal object ChatImportSources {
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
     ) {
+        // 与 zip 条目路径共用同一预算：entryParser 里登记的 budget 在裸文件上
+        // 同样生效，否则同一份转录打包与否会得到不同的接受上限。
+        val budget = entryParser(adapterId, reasons, degradations)?.budget ?: MAX_AGGREGATE_BYTES
         val text =
-            readTextBounded(file) ?: run {
+            readTextBounded(file, budget) ?: run {
                 reasons.add("${file.name}：文件过大或读取失败")
                 return
             }
@@ -391,13 +415,7 @@ internal object ChatImportSources {
 
                 ChatImportRegistry.ADAPTER_CHATGPT -> {
                     // 裸 conversations.json：整个数组都是会话。
-                    val conversations = ChatSourceParsers.conversations(text)
-                    val total = minOf(conversations.size, limit)
-                    conversations.take(total).forEach { c ->
-                        if (runCatching { isCancelled() }.getOrDefault(true)) return
-                        out.add(ChatSourceParsers.chatgpt(c, degradations))
-                        runCatching { onProgress(out.size, total) }
-                    }
+                    collectConversations(ChatSourceParsers.conversations(text), limit, out, degradations, isCancelled)
                     null
                 }
 

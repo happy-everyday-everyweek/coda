@@ -1749,12 +1749,15 @@ class SettingsDetailActivity :
                 if (prepared != null) {
                     ChatImportRunner.probePrepared(prepared)
                 } else {
+                    // materialize 失败是「文件读不了或太大」，不是格式问题。
+                    // 合成 UNKNOWN 会让下面的提示列出全部来源的判定条件，误导排查。
                     ChatImportRunner.Probe(
                         ChatImportRunner.Source.UNKNOWN, 0, 0,
                     )
                 }
             val source = probe.source
             val count = probe.count
+            val unreadable = prepared == null
             val wp = ZController.get(this).workspacePath()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1775,6 +1778,11 @@ class SettingsDetailActivity :
                     prepared?.delete()
                     val hint =
                         when {
+                            // 读不了/太大的文件单独说一句：格式判定条件列表帮不上忙。
+                            unreadable -> {
+                                "无法读取所选文件，或文件过大。"
+                            }
+
                             source == ChatImportRunner.Source.CODA_BACKUP -> {
                                 "这是 Coda 自己的备份包，请用上面的「导入数据」。"
                             }
@@ -2156,11 +2164,28 @@ class SettingsDetailActivity :
                         }
 
                         is BackupRollback.Outcome.Skipped -> {
+                            // 存在上次未消费的回滚点时不能继续：那种情况下本次导入若失败，
+                            // 下次启动 recoverPending 拿到的是「上一次」的旧快照，会把数据
+                            // 退到更早的状态，而本次已写入的部分也被一起覆盖。文案已经
+                            // 要求先重启，这里就真的中止，而不是继续导入又说一遍。
+                            if (rollback.reason.startsWith("存在上次未完成导入的回滚点")) {
+                                progress.log("已中止：${rollback.reason}", emphasis = true)
+                                progress.dismiss()
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed) {
+                                        snack("存在未完成的自动恢复，请先重启应用再导入")
+                                    }
+                                }
+                                return@Thread
+                            }
                             // 没有回滚点也允许继续，但必须在开始前说清后果。
                             progress.log("未建回滚点：${rollback.reason}", emphasis = true)
                         }
                     }
-                    progress.indeterminate("正在导入…")
+                    // 不在这里预先切不确定态：importStaged 起步的第一个回调就带 hasTotal，
+                    // 会让进度的形态「确定 → 不确定 → 确定」白切一次，且 Material 在
+                    // 不确定态下设置进度有额外开销（见 ProgressLogView.indeterminate）。
+                    // 真正的无总量情况下，reportProgress 的 else 分支会自行切到不确定态。
                     val result =
                         try {
                             runCatching {
