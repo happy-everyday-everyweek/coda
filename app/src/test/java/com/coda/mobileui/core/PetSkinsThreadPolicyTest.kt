@@ -114,7 +114,7 @@ class PetSkinsThreadPolicyTest {
         )
         assertTrue(
             "重试预算应按请求的 attempt 参数传递",
-            Regex("""resolveCooperatively\(\s*app,\s*id,\s*onReady,\s*attempt \+ 1\s*\)""").containsMatchIn(source),
+            Regex("""resolveCooperatively\(\s*app,\s*id,\s*onReady,\s*attempt \+ 1,\s*isCancelled\s*\)""").containsMatchIn(source),
         )
     }
 

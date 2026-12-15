@@ -43,10 +43,12 @@ class PetView(
      */
     var skin: PetSkin = PetSkins.placeholder
         set(value) {
+            // 同一个实例直接短路（OCR #922 low）：先比引用再判 shouldApply，
+            // 否则等值但不同实例的真实皮肤会绕过 field === value 清缓存、触发重渲染。
+            if (field === value) return
             // 占位皮肤不覆盖已有的真实形象（OCR #922）：慢路径/解析失败时交付的是
             // 空调色板，直接套上去会让宠物凭空消失。判定规则统一在 PetSkinsThreadPolicy。
             if (!PetSkinsThreadPolicy.shouldApply(field, value)) return
-            if (field === value) return
             // 有真实形象落地就作废自愈令牌，避免挂起中的默认形象回填（OCR #922 high）。
             if (!PetSkinsThreadPolicy.isBlank(value)) selfHealToken++
             field = value
@@ -361,7 +363,12 @@ class PetView(
             post {
                 // owner 已经注入真实形象（自愈令牌作废）就不要再插一脚。
                 if (PetSkinsThreadPolicy.isBlank(skin) && token == selfHealToken) {
-                    PetSkins.resolveCooperatively(context.applicationContext, PetSkins.defaultId) { resolved ->
+                    val cancelled = { token != selfHealToken }
+                    PetSkins.resolveCooperatively(
+                        context.applicationContext,
+                        PetSkins.defaultId,
+                        isCancelled = cancelled,
+                    ) { resolved ->
                         // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
                         // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
                         if (token == selfHealToken && PetSkinsThreadPolicy.isBlank(skin)) {

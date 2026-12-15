@@ -315,6 +315,7 @@ object PetSkins {
      *
      * 任务被队列拒绝时不会立即调用 [onReady]，而是按本次请求自己的预算延迟重试
      * （最多 [MAX_RETRIES] 次），重试仍被拒则放弃。调用方不应依赖「一定会收到回调」。
+     * 带 `isCancelled` 的重载会在重试前先问一次，调用方已作废的请求不再入队。
      *
      * 结果可能在视图尚未挂载或已 detach 时到达：往视图上写皮肤是幂等的，挂载后照常
      * 显示，所以调用方**不需要**用 `isAttachedToWindow` 过滤；需要防的是迟到的旧结果，
@@ -325,7 +326,23 @@ object PetSkins {
         id: String,
         onReady: (PetSkin) -> Unit,
     ) {
-        resolveCooperatively(ctx, id, onReady, attempt = 0)
+        resolveCooperatively(ctx, id, onReady, attempt = 0, isCancelled = null)
+    }
+
+    /**
+     * 带取消判定的重载（OCR #922 medium）。
+     *
+     * 被队列拒绝后的延迟重试并不知道调用方的请求是否已经作废（令牌自增、视图销毁）：
+     * 没有 [isCancelled] 时，作废的请求仍会按预算继续往饱和队列压任务。
+     * 调用方传入自己的令牌判定，重试前先问一次。
+     */
+    fun resolveCooperatively(
+        ctx: Context,
+        id: String,
+        isCancelled: () -> Boolean,
+        onReady: (PetSkin) -> Unit,
+    ) {
+        resolveCooperatively(ctx, id, onReady, attempt = 0, isCancelled = isCancelled)
     }
 
     private fun resolveCooperatively(
@@ -333,6 +350,7 @@ object PetSkins {
         id: String,
         onReady: (PetSkin) -> Unit,
         attempt: Int,
+        isCancelled: (() -> Boolean)?,
     ) {
         // 绝大多数调用走这条：皮肤库已经在内存里，直接交付。
         // 纯内存读取，不切线程、不排队，也就不会因为 Bg 队列饱和而丢任务（#922）。
@@ -373,7 +391,12 @@ object PetSkins {
             if (attempt < MAX_RETRIES) {
                 AppLog.w(TAG, "皮肤解析任务未能排队，稍后重试（$id，第 ${attempt + 1} 次）")
                 mainHandler.postDelayed(
-                    { resolveCooperatively(app, id, onReady, attempt + 1) },
+                    {
+                        // 重试前先问一次：调用方已作废（令牌变了/视图销毁）就别再压队列了。
+                        if (isCancelled?.invoke() != true) {
+                            resolveCooperatively(app, id, onReady, attempt + 1, isCancelled)
+                        }
+                    },
                     RETRY_DELAY_MS,
                 )
             } else {

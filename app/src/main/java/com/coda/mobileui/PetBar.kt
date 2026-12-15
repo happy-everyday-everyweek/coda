@@ -97,7 +97,7 @@ class PetBar(
         val app = ctx.applicationContext
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
         val token = ++skinToken
-        PetSkins.resolveCooperatively(app, skinId) { skin ->
+        PetSkins.resolveCooperatively(app, skinId, isCancelled = { token != skinToken }) { skin ->
             // 迟到的旧请求直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
             // 不按 isAttachedToWindow 过滤（OCR #922 medium）：applySkin 常在挂载前调用
             // （onCreate/onStart），过滤掉会让解析结果永远落不到视图上；往视图写皮肤

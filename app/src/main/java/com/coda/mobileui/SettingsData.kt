@@ -116,8 +116,9 @@ object SettingsData {
             SettingRow.Category(
                 "coda_bot_appearance",
                 "形象与名称",
-                // 副标题只读内存快照，皮肤库未就绪时与「id 未命中」同用自定义图片这个文案，
-                // 不会先显示一种、加载完成后又变成另一种（OCR #922）。
+                // 副标题只读内存快照（不阻塞首页渲染）：皮肤库未就绪时先显示「自定义图片」
+                // 兜底，等快照就绪后的下一次渲染再改成真实标题——是有一次性的「先兜底
+                // 再修正」，不是永久的错误（OCR #922）。
                 "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId)}",
                 R.drawable.ic_person,
             ),
@@ -415,12 +416,15 @@ object SettingsData {
     }
 
     private fun skinsView(): SkinsView {
-        val skins = cachedPets()
+        // 只读一次快照（OCR #922 low）：分成两次读时，中间后台 prewarm 可能刚写入非空
+        // 快照，第二次读返回非 null，就会误判成「快照为空但内存也没有」而闪一下错误页。
+        val snapshot = cachedPetsSnapshot()
+        val skins = snapshot?.takeIf { it.isNotEmpty() } ?: PetSkins.cached()
         if (skins == null) {
             // 快照存在但为空、且内存兜底也没有：说明预热失败过，应显示不可用（带失败原因），
             // 而不是永远停在「正在读取」——否则 reasonFor 的文案在正是它要解释的场景里
             // 永远显示不出来（OCR #922 medium）。
-            return if (cachedPetsSnapshot() != null) SkinsView.Unavailable else SkinsView.Loading
+            return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
         }
         if (skins.isEmpty()) return SkinsView.Unavailable
         return SkinsView.Ready(skins)
@@ -507,6 +511,21 @@ object SettingsData {
     /** 写操作后作废相关快照，下次渲染重新读。 */
     fun invalidateSnapshots(prefix: String) {
         snapshots.invalidatePrefix(prefix)
+    }
+
+    /**
+     * 把已经读好的皮肤列表直接写进快照（OCR #922 low）。
+     *
+     * 皮肤选择器刚用 [com.coda.mobileui.core.PetSkins.allAsync] 读完列表，
+     * 若走 [invalidateSnapshots] 再让 [prewarm] 重读一遍，等于刚读过的 7 份内置资产
+     * 加自定义 manifest 又读一次。这里直接用手里这份结果更新快照与失败原因。
+     * 只能在主线程调用（与快照的其他读写一致：渲染路径在主线程）。
+     */
+    fun publishPets(skins: List<com.coda.mobileui.core.PetSkin>) {
+        if (skins.isNotEmpty()) {
+            SnapshotFallback.clearReason(SnapshotKeys.PETS)
+        }
+        snapshots.put(SnapshotKeys.PETS, skins, now())
     }
 
     /** 模型设置页：读取真实的供应商配置（provider_config.json），支持增删改。 */
@@ -1434,8 +1453,8 @@ object SettingsData {
      * Coda Bot 形象的标题（#922）。
      *
      * 以前直接调 PetSkins.all() 读盘；现在只读皮肤快照，不触碰磁盘。
-     * 皮肤库还没就绪时退回自定义图片这个文案——设置首页只是给分类做副标题，
-     * 不该为它阻塞渲染，也不需要调用方再兜一次底。
+     * 皮肤库还没就绪时退回自定义图片这个文案：设置首页只是给分类做副标题，
+     * 不该为它阻塞渲染；快照就绪后下一次渲染会变成真实标题（一次性修正）。
      */
     private fun codaBotSkinTitle(skinId: String): String = cachedPets()?.firstOrNull { it.id == skinId }?.title ?: CUSTOM_SKIN_TITLE
 

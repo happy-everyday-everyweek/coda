@@ -820,20 +820,22 @@ class SettingsDetailActivity :
                             .getOrElse { e ->
                                 // CancellationException 不是失败：用户离页时 asrScope.cancel() 会
                                 // 让 withContext 在恢复点抛它，吞掉就等于假装成功继续往下跑，
-                                // 随后在已销毁的 Activity 上弹 sheet。原样抛出保持协作式取消。
+                                // 随后在已销毁的 Activity 上弹 snack/sheet。原样抛出保持协作式取消。
                                 if (e is CancellationException) throw e
                                 AppLog.w("Settings", "读取皮肤列表失败：${e.message ?: e.javaClass.simpleName}")
-                                snack("皮肤资源读取失败，请重试")
+                                // 读盘期间用户可能已经离开本页：失败分支同样不能 snack
+                                // 在正在销毁的 Activity 上（OCR #922 low）。
+                                if (!isFinishing && !isDestroyed) snack("皮肤资源读取失败，请重试")
                                 return@launch
                             }
                     // 读盘期间用户可能已经离开本页：此时不要再弹选择框。
                     if (isFinishing || isDestroyed) return@launch
-                    // 一份都没读到（资产损坏）时不能弹空选择框：sheetPickList 的
+                    // 一份都没读到（资产损坏或瞬时 IO 失败）时不能弹空选择框：sheetPickList 的
                     // 回调按下标取 skins[which]，空列表会直接越界崩溃。
                     if (skins.isEmpty()) {
                         // 空结果也可能是瞬时 IO 失败，别断言「请重装应用」（OCR #922 low）；
-                        // 指向宠物页的「重新读取」重试入口。
-                        snack("皮肤资源不可用，可在宠物页点「重新读取」重试")
+                        // 此时「重新读取」行通常不在页面上，措辞只提示稍后重试。
+                        snack("皮肤资源读取失败，请稍后重试")
                         return@launch
                     }
                     sheetPickList(
@@ -842,10 +844,9 @@ class SettingsDetailActivity :
                         skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
                     ) { which ->
                         store.petSkinId = skins[which].id
-                        // allAsync 读的是磁盘上的最新皮肤，可能比 PETS 快照新（OCR #922 low）：
-                        // 不让快照失效的话，本页重绘仍按旧快照渲染，刚选中的自定义形象
-                        // 不在列表里，firstOrNull 落空后「当前形象」会静默显示成第一份。
-                        SettingsData.invalidateSnapshots(SnapshotKeys.PETS)
+                        // 用刚读到的列表直接更新 PETS 快照（OCR #922 low）：走 invalidateSnapshots
+                        // 会让 ensureSnapshot 再触发一次 prewarm，刚读的 7 份内置资产重读一遍。
+                        SettingsData.publishPets(skins)
                         renderPage()
                     }
                 }

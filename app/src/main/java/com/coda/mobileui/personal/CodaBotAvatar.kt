@@ -140,7 +140,7 @@ class CodaBotAvatar @JvmOverloads constructor(
         val appContext = context.applicationContext
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
         val token = ++skinToken
-        PetSkins.resolveCooperatively(appContext, profile.avatarSkinId) { next ->
+        PetSkins.resolveCooperatively(appContext, profile.avatarSkinId, isCancelled = { token != skinToken }) { next ->
             // 迟到的旧请求直接丢弃：只有最新一次 load 的皮肤能落到视图上（OCR #922）。
             // 占位皮肤（空调色板）不覆盖已渲染的真实形象：队列饱和/解析失败时
             // prepareCells(placeholder) 会得到零个格子，头像肉眼可见地变成纯底色，

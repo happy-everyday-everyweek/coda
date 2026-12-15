@@ -64,13 +64,16 @@ class PetStageView(
         if (!store.petSettingsVisible(pageKey)) {
             // GONE 本身已让本视图不占高度，再改 layoutParams 会在下次可见时留下高度 0 的残留
             visibility = View.GONE
+            // 作废在途请求：视图已经隐藏，上一次「可见」时发起的回调不能再把皮肤写进来，
+            // 否则再次可见若没重新 bind，会停留在旧的 skinId 上（OCR #922 medium）。
+            ++skinToken
             return
         }
         visibility = View.VISIBLE
         // 皮肤解析要读皮肤目录，放后台做（#922）：先按当前皮肤渲染，
         // 结果回到主线程再换，设置页打开时不再卡一下。
         val token = ++skinToken
-        PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId) { skin ->
+        PetSkins.resolveCooperatively(ctx.applicationContext, store.petSkinId, isCancelled = { token != skinToken }) { skin ->
             // 迟到的旧请求直接丢弃，避免覆盖更新的一次 bind。
             // 不按 isAttachedToWindow 过滤（OCR #922 medium）：bind 常在视图挂载前调用
             // （设置页在 apply{} 里构建），过滤掉会让解析结果永远落不到视图上；
