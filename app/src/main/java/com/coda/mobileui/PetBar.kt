@@ -11,7 +11,6 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.coda.mobileui.core.PetMood
-import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.SkinRequest
 
 /**
@@ -95,15 +94,12 @@ class PetBar(
         accentSoft: Int = 0,
     ) {
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
-        skinRequest.request(ctx, skinId) { skin ->
-            // 迟到的旧请求由 SkinRequest 的令牌直接丢弃：只有最新一次 applySkin 的结果能落到视图上。
+        skinRequest.request(ctx, skinId, current = { pet.skin }) { skin ->
+            // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
             // 不按 isAttachedToWindow 过滤（OCR #922 medium）：applySkin 常在挂载前调用
             // （onCreate/onStart），过滤掉会让解析结果永远落不到视图上；往视图写皮肤
-            // 是幂等的，挂载后照常显示。占位皮肤也不覆盖已渲染的真实形象
-            // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
-            if (PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
-                pet.skin = skin
-            }
+            // 是幂等的，挂载后照常显示。
+            pet.skin = skin
         }
     }
 

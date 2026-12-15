@@ -68,7 +68,7 @@ object PetSkins {
      * 纯内存读取，任何线程都能调，绝不触碰磁盘：给设置页这类「有就显示、没有就先画加载态」
      * 的调用方用，配合 [prime]/[allAsync] 在后台完成真正的加载。
      */
-    fun cached(): List<PetSkin>? = published?.toList()
+    fun cached(): List<PetSkin>? = published
 
     /** 默认形象：原项目的默认是 Clawd。 */
     val defaultId: String = "clawd"
@@ -84,8 +84,8 @@ object PetSkins {
      * 所以 UI 侧仍应优先用 [allAsync]（或先在后台 [prime]）。
      */
     fun all(ctx: Context): List<PetSkin> {
-        if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
-            published?.let { return it.toList() }
+        if (isMainThread()) {
+            published?.let { return it }
             if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
                 AppLog.w(TAG, "all() 在主线程调用：只返回内存缓存，磁盘加载已跳过（#922）")
             }
@@ -117,7 +117,35 @@ object PetSkins {
                     AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
                 }
             }
-        if (!queued) AppLog.w(TAG, "皮肤预热任务未能排队，本次启动将只使用内存缓存")
+        if (!queued) {
+            // 冷启动窗口正是队列最饱和的时刻：与 resolveCooperatively 对齐，
+            // 被拒后按小预算延迟重试，而不是整场会话只拿占位（OCR #922 medium）。
+            primeRetry(app, attempt = 0)
+        }
+    }
+
+    /** [prime] 被拒后的延迟重试：预算同 [resolveCooperatively]，避免队列长期饱和时无限重排。 */
+    private fun primeRetry(
+        app: Context,
+        attempt: Int,
+    ) {
+        if (attempt >= MAX_RETRIES) {
+            AppLog.w(TAG, "皮肤预热任务仍未能排队，放弃重试")
+            return
+        }
+        AppLog.w(TAG, "皮肤预热任务未能排队，稍后重试（第 ${attempt + 1} 次）")
+        mainHandler.postDelayed(
+            {
+                val queued =
+                    Bg.tryRun {
+                        runCatching { load(app) }.onFailure { e ->
+                            AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
+                        }
+                    }
+                if (!queued) primeRetry(app, attempt + 1)
+            },
+            RETRY_DELAY_MS,
+        )
     }
 
     /**
@@ -299,7 +327,7 @@ object PetSkins {
                 // 让 UI 先按默认网格布局，等后台结果到了再换（#922）。
                 // 与 [all] 共用同一条一次性告警：主线程误用 resolve 同样是掉帧前兆，
                 // 之前这里静默返回占位，文档承诺的误用信号对 resolve 路径完全失效。
-                if (PetSkinsThreadPolicy.isMemoryOnly(isMainThread())) {
+                if (isMainThread()) {
                     // 独立的一次性标志：all() 已先消费掉 warnMainThreadOnce，
                     // 再共用它的话这条 resolve 专属日志永远打不出来（OCR #922 low）。
                     if (PetSkinsThreadPolicy.warnResolveOnce()) {
@@ -341,10 +369,10 @@ object PetSkins {
         isCancelled: () -> Boolean,
         onReady: (PetSkin) -> Unit,
     ) {
-        resolveCooperatively(ctx, id, onReady, attempt = 0, isCancelled = isCancelled)
+        resolveCooperativelyRetry(ctx, id, onReady, attempt = 0, isCancelled = isCancelled)
     }
 
-    private fun resolveCooperatively(
+    private fun resolveCooperativelyRetry(
         ctx: Context,
         id: String,
         onReady: (PetSkin) -> Unit,
@@ -373,7 +401,7 @@ object PetSkins {
             // 空库可能是启动时瞬时 IO 失败；限频重载，成功后把结果送回本次请求的调用方
             // （OCR #922 medium）。调用方通常只请求一次，不送回就永远停在占位。
             maybeReloadEmpty(app) {
-                if (!isCancelled()) resolveCooperatively(app, id, onReady, attempt, isCancelled)
+                if (!isCancelled()) resolveCooperativelyRetry(app, id, onReady, attempt, isCancelled)
             }
             return
         }
@@ -385,38 +413,64 @@ object PetSkins {
         // 任务体里先做重活，再回主线程交付（OCR #922 high）：只 post 不解析时，
         // safeResolve 会跑在主线程，而主线程按策略不读盘、只能拿到占位皮肤，
         // 结果「慢路径」永远解析不出任何真实皮肤。
-        if (!Bg.tryRun { deliver(safeResolve(app, id), onReady) }) {
+        val queued =
+            Bg.tryRun {
+                val skin = safeResolve(app, id)
+                if (skin != null) {
+                    deliver(skin, onReady)
+                } else {
+                    // 解析失败不当作终态：占位会被 shouldApply 滤掉、本次请求静默结束，
+                    // 皮肤会一直空白。按预算重试，下次 IO 很可能就成功了（OCR #922 medium）。
+                    scheduleResolveRetry(app, id, onReady, attempt, isCancelled, "解析失败")
+                }
+            }
+        if (!queued) {
             // 启动窗口正是队列最饱和的时刻：被拒之后调用方通常不会再主动 bind/applySkin，
             // 只靠日志的话宠物会整场会话停在空白占位（OCR #922 medium）。延迟重试，
             // 队列缓过来之后自然能解析出真实皮肤。
-            // 重试预算按**本次请求**计数（attempt 参数），不能用全局计数器：
-            // 多个调用方/多个皮肤 id 共享一个计数器时，一方的成功会把另一方的预算清零，
-            // 一方被拒会吃掉另一方的预算（OCR #922 high）。
-            if (attempt < MAX_RETRIES) {
-                AppLog.w(TAG, "皮肤解析任务未能排队，稍后重试（$id，第 ${attempt + 1} 次）")
-                mainHandler.postDelayed(
-                    {
-                        // 重试前先问一次：调用方已作废（令牌变了/视图销毁）就别再压队列了。
-                        if (!isCancelled()) {
-                            resolveCooperatively(app, id, onReady, attempt + 1, isCancelled)
-                        }
-                    },
-                    RETRY_DELAY_MS,
-                )
-            } else {
-                AppLog.w(TAG, "皮肤解析任务仍未能排队，放弃重试：$id")
-            }
+            scheduleResolveRetry(app, id, onReady, attempt, isCancelled, "未能排队")
         }
     }
 
-    /** 在后台线程解析，失败退回占位皮肤而不是把异常抛给渲染路径。 */
+    /**
+     * 慢路径失败（队列被拒 / 解析异常）后的延迟重试。
+     *
+     * 重试预算按**本次请求**计数（attempt 参数），不能用全局计数器：
+     * 多个调用方/多个皮肤 id 共享一个计数器时，一方的成功会把另一方的预算清零，
+     * 一方被拒会吃掉另一方的预算（OCR #922 high）。
+     */
+    private fun scheduleResolveRetry(
+        app: Context,
+        id: String,
+        onReady: (PetSkin) -> Unit,
+        attempt: Int,
+        isCancelled: () -> Boolean,
+        reason: String,
+    ) {
+        if (attempt < MAX_RETRIES) {
+            AppLog.w(TAG, "皮肤解析任务$reason，稍后重试（$id，第 ${attempt + 1} 次）")
+            mainHandler.postDelayed(
+                {
+                    // 重试前先问一次：调用方已作废（令牌变了/视图销毁）就别再压队列了。
+                    if (!isCancelled()) {
+                        resolveCooperativelyRetry(app, id, onReady, attempt + 1, isCancelled)
+                    }
+                },
+                RETRY_DELAY_MS,
+            )
+        } else {
+            AppLog.w(TAG, "皮肤解析任务$reason，放弃重试：$id")
+        }
+    }
+
+    /** 在后台线程解析；失败返回 null（由调用方决定重试），不把异常抛给渲染路径。 */
     private fun safeResolve(
         app: Context,
         id: String,
-    ): PetSkin =
+    ): PetSkin? =
         runCatching { resolve(app, id) }.getOrElse { e ->
             AppLog.e(TAG, "解析皮肤 $id 失败", e)
-            placeholder
+            null
         }
 
     /** 把结果投递到主线程，保证 `onReady` 始终在主线程执行。 */
@@ -439,15 +493,26 @@ object PetSkins {
         onReloaded: () -> Unit,
     ) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastEmptyReloadAt < EMPTY_RELOAD_INTERVAL_MS) return
-        lastEmptyReloadAt = now
+        val wait = EMPTY_RELOAD_INTERVAL_MS - (now - lastEmptyReloadAt)
+        if (wait > 0 && lastEmptyReloadAt != 0L) {
+            // 限频窗口还没过：等到窗口结束再试，而不是直接放弃本次请求
+            // （OCR #922 medium：限频静默返回会让这次请求永远停在占位）。
+            mainHandler.postDelayed({ maybeReloadEmpty(app, onReloaded) }, wait)
+            return
+        }
         val queued =
             Bg.tryRun {
                 runCatching { load(app) }.onSuccess { merged ->
                     if (merged.isNotEmpty()) mainHandler.post { onReloaded() }
                 }
             }
-        if (!queued) AppLog.w(TAG, "空库重载任务未能排队")
+        if (queued) {
+            lastEmptyReloadAt = SystemClock.elapsedRealtime()
+        } else {
+            // 队列饱和：不消耗限频窗口，稍后重试（OCR #922 medium）。
+            AppLog.w(TAG, "空库重载任务未能排队，稍后重试")
+            mainHandler.postDelayed({ maybeReloadEmpty(app, onReloaded) }, RETRY_DELAY_MS)
+        }
     }
 
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -580,15 +645,6 @@ internal object PetSkinsThreadPolicy {
     private val warned = AtomicBoolean(false)
     private val warnedResolve = AtomicBoolean(false)
 
-    /**
-     * 是否只能读内存缓存（不读盘）。
-     *
-     * 主线程一律不读：listFiles + 逐文件 stat/readText/JSON 解析是同步阻塞 I/O，
-     * 在 UI 线程上跑会掉帧甚至 ANR——这正是 #922 要求「document and enforce」的那条契约。
-     * 用正名谓词，避免 `!shouldLoadFromDisk(...)` 这种双重否定（OCR #922 low）。
-     */
-    fun isMemoryOnly(mainThread: Boolean): Boolean = mainThread
-
     /** 主线程误用只记一条日志：渲染路径可能每帧都调，逐次刷日志会淹掉有用的信息。 */
     fun warnMainThreadOnce(): Boolean = warned.compareAndSet(false, true)
 
@@ -634,10 +690,17 @@ internal object PetSkinsThreadPolicy {
 internal class SkinRequest {
     private var token = 0
 
-    /** 发起一次请求；只有最新一次请求的结果会交给 [apply]。 */
+    /**
+     * 发起一次请求；只有最新一次请求、且通过 [PetSkinsThreadPolicy.shouldApply]
+     * 的结果才会交给 [apply]。
+     *
+     * 采纳规则收在这里，各视图不再各自复制 `shouldApply` 守卫——漏掉一次就会把
+     * 占位皮肤（空调色板）套到已渲染真实形象的视图上，宠物凭空消失（OCR #922 high）。
+     */
     fun request(
         ctx: Context,
         skinId: String,
+        current: () -> PetSkin?,
         apply: (PetSkin) -> Unit,
     ) {
         val t = ++token
@@ -646,7 +709,7 @@ internal class SkinRequest {
             skinId,
             isCancelled = { t != token },
         ) { skin ->
-            if (t == token) apply(skin)
+            if (t == token && PetSkinsThreadPolicy.shouldApply(current(), skin)) apply(skin)
         }
     }
 

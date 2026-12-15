@@ -5,7 +5,6 @@ import android.graphics.Color
 import android.view.View
 import android.widget.LinearLayout
 import com.coda.mobileui.core.PetMood
-import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.SkinRequest
 
 /**
@@ -72,15 +71,12 @@ class PetStageView(
         visibility = View.VISIBLE
         // 皮肤解析要读皮肤目录，放后台做（#922）：先按当前皮肤渲染，
         // 结果回到主线程再换，设置页打开时不再卡一下。
-        skinRequest.request(ctx, store.petSkinId) { skin ->
-            // 迟到的旧请求由 SkinRequest 的令牌直接丢弃，避免覆盖更新的一次 bind。
+        skinRequest.request(ctx, store.petSkinId, current = { pet.skin }) { skin ->
+            // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
             // 不按 isAttachedToWindow 过滤（OCR #922 medium）：bind 常在视图挂载前调用
             // （设置页在 apply{} 里构建），过滤掉会让解析结果永远落不到视图上；
-            // 往视图写皮肤是幂等的，挂载后照常显示。占位皮肤也不覆盖已渲染的真实形象
-            // （空调色板会把宠物清空，OCR #922 high），判定规则统一在 PetSkinsThreadPolicy。
-            if (PetSkinsThreadPolicy.shouldApply(pet.skin, skin)) {
-                pet.skin = skin
-            }
+            // 往视图写皮肤是幂等的，挂载后照常显示。
+            pet.skin = skin
         }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 

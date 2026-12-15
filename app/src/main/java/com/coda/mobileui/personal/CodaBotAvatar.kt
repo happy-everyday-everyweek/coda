@@ -11,7 +11,6 @@ import androidx.appcompat.widget.AppCompatImageView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
-import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.SkinRequest
 import com.google.android.material.color.MaterialColors
 
@@ -139,14 +138,11 @@ class CodaBotAvatar @JvmOverloads constructor(
         // 皮肤解析要读皮肤目录（#922）：放后台做，结果回到主线程再换。
         // 期间沿用当前皮肤/图片，不闪空白。
         // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
-        skinRequest.request(context, profile.avatarSkinId) { next ->
-            // 迟到的旧请求由 SkinRequest 的令牌直接丢弃：只有最新一次 load 的皮肤能落到视图上（OCR #922）。
-            // 占位皮肤（空调色板）不覆盖已渲染的真实形象：队列饱和/解析失败时
-            // prepareCells(placeholder) 会得到零个格子，头像肉眼可见地变成纯底色，
-            // 与上面「期间沿用当前皮肤，不闪空白」的承诺相悖。
+        skinRequest.request(context, profile.avatarSkinId, current = { skin }) { next ->
+            // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
             // 不按 isAttachedToWindow 过滤（OCR #922 high）：CodaBotPage 在 addView 之前
             // 就调用 load()，过滤掉会让首帧永远拿不到皮肤；写字段是幂等的，挂载后照常显示。
-            if (skin !== next && PetSkinsThreadPolicy.shouldApply(skin, next)) {
+            if (skin !== next) {
                 skin = next
                 prepareCells(next)
                 invalidate()

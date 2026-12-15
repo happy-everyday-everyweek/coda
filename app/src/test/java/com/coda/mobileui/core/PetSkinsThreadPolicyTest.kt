@@ -17,15 +17,38 @@ import org.junit.Test
 class PetSkinsThreadPolicyTest {
     @Test
     fun mainThreadNeverLoadsFromDisk() {
-        assertTrue(
-            "主线程读皮肤目录会掉帧甚至 ANR，这是 #922 要求强制的契约",
-            PetSkinsThreadPolicy.isMemoryOnly(mainThread = true),
+        // 主线程不读盘由 all()/resolve() 的 isMainThread() 守卫强制：这里用源码级
+        // 断言守住「没有绕过守卫的磁盘读」——直接调 all()/resolve() 的入口都先判线程。
+        val source = sourceOf("core/PetSkins.kt")
+        val allGuard = Regex("fun all\\(ctx: Context\\): List<PetSkin> \\{\\s*if \\(isMainThread\\(\\)\\)")
+        assertEquals(
+            "all() 必须先判 isMainThread()，主线程直接返回内存结果",
+            1,
+            allGuard.findAll(source).count(),
+        )
+        val resolveGuard =
+            Regex(
+                "if \\(isMainThread\\(\\)\\) \\{\\s*(?://[^\\n]*\\n\\s*)*if \\(PetSkinsThreadPolicy\\.warnResolveOnce\\(\\)\\)",
+            )
+        assertEquals(
+            "resolve() 必须先判 isMainThread()，主线程直接返回占位",
+            1,
+            resolveGuard.findAll(source).count(),
         )
     }
 
     @Test
     fun backgroundThreadLoadsFromDisk() {
-        assertFalse(PetSkinsThreadPolicy.isMemoryOnly(mainThread = false))
+        // 非主线程路径直接走 load(ctx)（磁盘读）：守卫只拦主线程，不能把后台读也堵死。
+        val source = sourceOf("core/PetSkins.kt")
+        val allBody =
+            source
+                .substringAfter("fun all(ctx: Context): List<PetSkin>")
+                .substringBefore("\n    }")
+        assertTrue(
+            "all() 的后台路径必须调用 load(ctx) 做真正的磁盘加载",
+            "return load(ctx)" in allBody,
+        )
     }
 
     @Test
@@ -95,7 +118,7 @@ class PetSkinsThreadPolicyTest {
         val source = sourceOf("core/PetSkins.kt")
         assertTrue(
             "resolveCooperatively 的慢路径必须把 safeResolve 交给 Bg，不能只 post 到主线程",
-            Regex("""Bg\.tryRun\s*\{\s*deliver\(\s*safeResolve\(\s*app,\s*id\s*\)""").containsMatchIn(source),
+            Regex("""Bg\.tryRun\s*\{\s*val skin = safeResolve\(\s*app,\s*id\s*\)""").containsMatchIn(source),
         )
         assertFalse(
             "慢路径不能出现「只 post、解析仍在主线程」的写法",
@@ -114,7 +137,7 @@ class PetSkinsThreadPolicyTest {
         )
         assertTrue(
             "重试预算应按请求的 attempt 参数传递",
-            Regex("""resolveCooperatively\(\s*app,\s*id,\s*onReady,\s*attempt \+ 1,\s*isCancelled\s*\)""").containsMatchIn(source),
+            Regex("""resolveCooperativelyRetry\(\s*app,\s*id,\s*onReady,\s*attempt \+ 1,\s*isCancelled\s*\)""").containsMatchIn(source),
         )
     }
 

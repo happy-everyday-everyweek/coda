@@ -365,9 +365,11 @@ class PetView(
             post {
                 // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
                 if (PetSkinsThreadPolicy.isBlank(skin)) {
-                    selfHeal.request(context, PetSkins.defaultId) { resolved ->
+                    selfHeal.request(context, PetSkins.defaultId, current = { skin }) { resolved ->
                         // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
                         // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
+                        // 线程约定：只有主线程调 onAttachedToWindow 这条路径；SkinRequest
+                        // 的令牌读写与 isCancelled 闭包都假设只在主线程使用（OCR #922 low）。
                         if (PetSkinsThreadPolicy.isBlank(skin)) skin = resolved
                     }
                 }
