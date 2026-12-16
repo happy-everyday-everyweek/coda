@@ -1790,7 +1790,7 @@ class SettingsDetailActivity :
                             source == ChatImportRunner.Source.DEEPSEEK -> {
                                 // count==0 是错误态而不是可导入包（OCR #820）：
                                 // 索引读不出/没有会话，点开始只会报 MISSING_INDEX。
-                                "包里没有可导入的会话（索引缺失、为空或无法读取）。"
+                                "包里没有可导入的会话（索引缺失、为空、条目数超限或无法读取）。"
                             }
 
                             source == ChatImportRunner.Source.UNKNOWN -> {
@@ -1804,7 +1804,7 @@ class SettingsDetailActivity :
                             else -> {
                                 // 非 DeepSeek 来源的 0 条：会话文件为空、超过堆预算
                                 // （ChatGPT 的 conversations.json 有 64MB 上限）或读不出来。
-                                "包里没有可导入的会话（会话文件为空、过大或无法读取）。"
+                                "包里没有可导入的会话（会话文件为空、过大、条目数超限或无法读取）。"
                             }
                         }
                     CodaSheet(this)
@@ -2101,6 +2101,12 @@ class SettingsDetailActivity :
                 com.coda.mobileui.core.DataBackup
                     .validateStaged(this, staged)
             runOnUiThread {
+                // 后台物化/预检可能耗时很久，回来时 Activity 可能已结束（用户退出了）。
+                // 不守卫的话这里会往已销毁的窗口 show 卡片，或泄漏 sheet。
+                if (isFinishing || isDestroyed) {
+                    runCatching { staged.close() }
+                    return@runOnUiThread
+                }
                 val precheck =
                     com.coda.mobileui.core.BackupImportFlow
                         .precheck(precheckFailure)
@@ -2178,9 +2184,8 @@ class SettingsDetailActivity :
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
                                 runOnUiThread {
-                                    if (!isFinishing && !isDestroyed) {
-                                        snack("存在未完成的自动恢复，请先重启应用再导入")
-                                    }
+                                    if (isFinishing || isDestroyed) return@runOnUiThread
+                                    snack("存在未完成的自动恢复，请先重启应用再导入")
                                     // 这里 stopCore() 已经跑过了：不重启的话用户会停在
                                     // 「核心已停止、界面还是旧设置」的状态里，和其他出口不一致。
                                     window.decorView.postDelayed({ relaunchApp() }, 900)

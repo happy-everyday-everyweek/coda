@@ -324,7 +324,6 @@ internal object ChatImportSources {
                     return
                 }
                 val units = names.filter(predicate)
-                val total = minOf(units.size, limit)
                 units.take(limit).forEach { name ->
                     if (runCatching { isCancelled() }.getOrDefault(true)) return
                     val text =
@@ -334,7 +333,8 @@ internal object ChatImportSources {
                         }
                     val doc = parse.parse(text, name) ?: return@forEach
                     if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
-                    runCatching { onProgress(out.size, total) }
+                    // 不在收集阶段发进度：与 collectConversations 一致。否则收集
+                    // 阶段先报到 N/N，随后的导入循环又从 1 重新上报，进度条倒跳。
                 }
             }
         }
@@ -427,7 +427,8 @@ internal object ChatImportSources {
                 }
 
                 else -> {
-                    null
+                    reasons.add("暂不支持的来源：$adapterId")
+                    return
                 }
             }
         if (doc != null) {

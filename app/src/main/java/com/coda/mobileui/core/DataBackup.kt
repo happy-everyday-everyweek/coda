@@ -474,11 +474,22 @@ object DataBackup {
      *
      * 供回滚点的可用空间闸用：导入会把包解压到磁盘，这笔空间与回滚点本身
      * 是两笔账，只看本机当前体积会漏掉「大包覆盖小环境」那种必然 ENOSPC 的导入。
+     *
+     * 流式写入的 zip 条目 size 为 -1（声明未知）：任一未知就整体返回 null，
+     * 让调用方按「未知」处理（见 importPackage 里的 declaredBytes 同款判断），
+     * 不能把 -1 吞成 0——那会让空间闸误以为这个包是空的而完全失效。
      */
     fun declaredUncompressedBytes(staged: StagedPackage): Long? =
         runCatching {
             ZipFile(staged.file).use { zip ->
-                zip.entries().asSequence().sumOf { if (it.isDirectory) 0L else it.size.coerceAtLeast(0L) }
+                val entries =
+                    zip
+                        .entries()
+                        .asSequence()
+                        .filterNot { it.isDirectory }
+                        .toList()
+                if (entries.any { it.size < 0 }) return@runCatching null
+                entries.sumOf { it.size }
             }
         }.getOrNull()
 
@@ -515,7 +526,8 @@ object DataBackup {
      * 写一个回滚点包（#1107）。
      *
      * 与 [export] 共用 [writePackage]：回滚点就是一份普通备份包，恢复时直接走
-     * [importStaged]。这样就不存在「回滚路径比导入路径宽松」的缺口，
+     * [importLocal]（**不是** [importStaged]：其 StagedPackage 的 close() 会删掉
+     * 回滚点文件）。这样就不存在「回滚路径比导入路径宽松」的缺口，
      * 也不需要第二套包格式。
      *
      * [totals] 可以由调用方传入：`BackupRollback.create` 刚刚为了体积闸遍历过整棵树，

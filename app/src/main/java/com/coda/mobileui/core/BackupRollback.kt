@@ -253,7 +253,13 @@ internal object BackupRollback {
      */
     private fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
 
-    /** 回滚点覆盖的分类；读不出时返回空集。 */
+    /**
+     * 回滚点覆盖的分类；读不出时返回空集。
+     *
+     * 注意「读不出」与「确实没有回滚点」在这里都返回空集：这是面向展示的
+     * 宽松查询（界面要能用空集表示「没得选」）。要判断「有没有一份未消费的
+     * 回滚点」不能用它，得用 [hasPendingPoint]——那个把读取失败保守当成「有」。
+     */
     fun categories(ctx: Context): Set<BackupCategory> =
         runCatching {
             val text = metaFile(ctx).takeIf { it.isFile }?.readText() ?: return@runCatching emptySet()
@@ -281,7 +287,20 @@ internal object BackupRollback {
      * 保留下来的那份回滚点下次也就恢复不出一致状态了。
      */
     @Synchronized
-    fun hasPendingPoint(ctx: Context): Boolean = runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrDefault(false)
+    fun hasPendingPoint(ctx: Context): Boolean =
+        runCatching {
+            // 完成标记在 = 上一次导入写完了，不存在「未消费的回滚点」。
+            if (commitFile(ctx).isFile) return@runCatching false
+            // 没有完成标记时，只要包或 meta 任意一个还在，就可能是未消费的回滚点。
+            // 包在而 meta 读不出来也算 pending——不能当成「没有」放行（fail-open）：
+            // create 会删掉旧 meta 并把新包覆盖上去，唯一一份导入前状态就没了。
+            // 与体积闸、可用空间闸用的 fail-closed 是同一原则。
+            hasPoint(ctx) || metaFile(ctx).isFile
+        }.getOrElse {
+            // 连文件状态都读不出（EIO 等）：保守当作还有 pending 点。
+            AppLog.w(TAG, "判断 pending 回滚点时读不出文件状态：${it.message}")
+            true
+        }
 
     /**
      * 把回滚点导回去。
@@ -351,6 +370,7 @@ internal object BackupRollback {
      *
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
+    @Synchronized
     fun recoverPending(ctx: Context): Boolean {
         // 上次导入其实已经写完了，只是没来得及删回滚点：不能再回滚，
         // 否则等于把一次成功的导入静默撤销。只清掉这份完好的点。

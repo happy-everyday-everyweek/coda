@@ -393,15 +393,10 @@ internal object ChatImportRunner {
                         deepSeekProbe(DeepSeekImport.pickRecent(index, limit).size, index.length())
                     }
 
-                    // manifest 存在但既不是 Coda 也不是 DeepSeek：仍要让注册表试一次
-                    // （只花条目列表 + 64KB 试读）。一个通用格式的导出包完全可能自带
-                    // 自己的 manifest.json——直接当「不认识」会把认得的包报成不支持。
-                    manifestEntry != null -> {
-                        probeGeneric(prepared, limit)
-                    }
-
-                    // 其余四个来源走注册表（#1107）：先按包内标记与试读识别，
-                    // 识别不出来才是真正的「不认识」。
+                    // manifest 存在但既不是 Coda 也不是 DeepSeek，以及没有 manifest
+                    // 的包：都交给注册表试一次（#1107）——一个通用格式的导出包完全
+                    // 可能自带自己的 manifest.json，直接当「不认识」会把认得的包报
+                    // 成不支持。
                     else -> {
                         probeGeneric(prepared, limit)
                     }
