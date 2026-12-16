@@ -271,12 +271,17 @@ class CodaSheetNavigateGuardTest {
         assumeTrue("找不到 CodaSheet.kt 源码，跳过源码级守卫", code != null)
 
         // dismiss() 必须先问当前页：给了 onCloseRequestBlock 就走它，而不是直接关卡片。
-        val dismiss = functionBody(code!!, "fun dismiss()")
-        assertTrue("#1097：CodaSheet 里找不到 dismiss()", dismiss != null)
+        // force = true 是程序性关闭的绕行出口（OCR medium），不能挡住真正的收尾。
+        val dismiss = functionBody(code!!, "fun dismiss(force: Boolean = false)")
+        assertTrue("#1097：CodaSheet 里找不到带 force 参数的 dismiss()", dismiss != null)
         assertTrue(
             "#1097：dismiss() 应当先让当前页接管关闭手势（onCloseRequestBlock）",
             dismiss!!.contains("onCloseRequestBlock") &&
                 dismiss.indexOf("onCloseRequestBlock") < dismiss.indexOf("isShowing = false"),
+        )
+        assertTrue(
+            "#1097：dismiss() 要保留 force 绕行出口，否则程序性关闭会被子页拦截成死循环",
+            dismiss.contains("force") && dismiss.contains("if (!force)"),
         )
 
         // 每页重建时复位，否则子页的接管会带到下一页。
