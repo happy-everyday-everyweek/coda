@@ -1,0 +1,8 @@
+00-settings-page sheets=0 top=-1
+01-picker-open sheets=1 top=995
+t+0 sheets=2 top=995
+02-t+60ms sheets=1 top=995
+03-t+180ms sheets=1 top=995
+04-t+300ms sheets=1 top=995
+05-t+500ms sheets=1 top=995
+06-t+900ms sheets=1 top=995
