@@ -427,6 +427,9 @@ object SettingsData {
             return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
         }
         if (skins.isEmpty()) return SkinsView.Unavailable
+        // 快照为空、本次靠内存兜底渲染：清掉与实际状态不符的失败记录（OCR #922 low）。
+        // 否则 hasSnapshot 已为 true、页面又渲染 Ready，失败原因会一直挂着且没有任何刷新入口。
+        if (snapshot != null && snapshot.isEmpty()) SnapshotFallback.clearReason(SnapshotKeys.PETS)
         return SkinsView.Ready(skins)
     }
 
@@ -1475,25 +1478,32 @@ object SettingsData {
 
     /** Coda Bot → 形象与名称。 */
     fun codaBotAppearance(ctx: Context): SettingsPage {
-        val view =
-            when (val v = skinsView()) {
-                SkinsView.Loading -> return loadingPage("形象与名称", SnapshotKeys.PETS)
-                SkinsView.Unavailable -> return unavailableSkinsPage("形象与名称")
-                is SkinsView.Ready -> v
-            }
-        val skins = view.skins
         val profile = codaBotProfile(ctx)
         val rows = mutableListOf<SettingRow>()
+        // 名称 / 本地图片 / 动画都不依赖皮肤：先渲染，只有「动画形象」的皮肤选项
+        // 等 skinsView（OCR #922 low：之前整页都被皮肤快照挡在后面，加载期间名称也看不到）。
         rows += SettingRow.Header("名称")
         rows += SettingRow.Value("显示名称", profile.name, "coda_bot_name")
         rows += SettingRow.Header("动画形象")
-        for (skin in skins) {
-            rows +=
-                SettingRow.Radio(
-                    skin.title,
-                    profile.avatarUri.isEmpty() && profile.avatarSkinId == skin.id,
-                    "coda_bot_skin=${skin.id}",
-                )
+        when (val v = skinsView()) {
+            SkinsView.Loading -> {
+                rows += SettingRow.Value("正在读取皮肤…", "稍后自动更新", "")
+            }
+
+            SkinsView.Unavailable -> {
+                rows += SettingRow.Value("皮肤资源不可用", "请稍后重试或重新读取", "settings_reload:${SnapshotKeys.PETS}")
+            }
+
+            is SkinsView.Ready -> {
+                for (skin in v.skins) {
+                    rows +=
+                        SettingRow.Radio(
+                            skin.title,
+                            profile.avatarUri.isEmpty() && profile.avatarSkinId == skin.id,
+                            "coda_bot_skin=${skin.id}",
+                        )
+                }
+            }
         }
         rows +=
             SettingRow.Value(
