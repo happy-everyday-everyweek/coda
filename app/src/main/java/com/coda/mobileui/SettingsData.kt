@@ -404,6 +404,9 @@ object SettingsData {
      * pet() / petAppearance() / codaBotAppearance() 共用：快照未就绪返回 [Loading]，
      * 空列表（或快照为空且无内存兜底）返回 [Unavailable]，否则返回非空列表 [Ready]。
      * 各页各写一遍这段判定，容易在改文案或重试键时只改到一处。
+     *
+     * 注意：这不是纯读取——快照为空但内存兜底可用时，会顺手清掉 PETS 的失败记录
+     * （仅在主线程渲染路径调用）。
      */
     private sealed interface SkinsView {
         object Loading : SkinsView
@@ -524,7 +527,7 @@ object SettingsData {
      * 加自定义 manifest 又读一次。这里直接用手里这份结果更新快照与失败原因。
      * 在主线程调用（选择器回调所在线程）；快照缓存是并发的，与 prewarm 的后台写入互不干扰。
      */
-    fun publishPets(skins: List<com.coda.mobileui.core.PetSkin>) {
+    fun publishPets(skins: List<PetSkin>) {
         if (skins.isNotEmpty()) {
             SnapshotFallback.clearReason(SnapshotKeys.PETS)
         }
@@ -1326,13 +1329,15 @@ object SettingsData {
         store: SettingsStore,
     ): SettingsPage {
         // 快照未就位就先画加载态，磁盘读取交给 [prewarm]（#922）。
-        val view =
+        val skins =
             when (val v = skinsView()) {
                 SkinsView.Loading -> return loadingPage("宠物", SnapshotKeys.PETS)
                 SkinsView.Unavailable -> return unavailableSkinsPage("宠物")
-                is SkinsView.Ready -> v
+                is SkinsView.Ready -> v.skins
             }
-        val current = view.skins.firstOrNull { it.id == store.petSkinId } ?: view.skins.first()
+        // Ready 的非空不变量只在 skinsView() 里隐式保证：保留局部兜底，
+        // 避免未来改动让 first() 重新引入旧的整页崩溃（OCR #922 low）。
+        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull() ?: return unavailableSkinsPage("宠物")
         val rows = mutableListOf<SettingRow>()
         // 顶部留一块给趴着的宠物本体，由设置页自己往里画。
         // key 必须是**页面 key**（这里就是 "pet"），PetStageView 拿它判断
@@ -1365,14 +1370,13 @@ object SettingsData {
     fun petAppearance(
         store: SettingsStore,
     ): SettingsPage {
-        val view =
+        val skins =
             when (val v = skinsView()) {
                 SkinsView.Loading -> return loadingPage("形象", SnapshotKeys.PETS)
                 SkinsView.Unavailable -> return unavailableSkinsPage("形象")
-                is SkinsView.Ready -> v
+                is SkinsView.Ready -> v.skins
             }
-        val skins = view.skins
-        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.first()
+        val current = skins.firstOrNull { it.id == store.petSkinId } ?: skins.firstOrNull() ?: return unavailableSkinsPage("形象")
         val rows = mutableListOf<SettingRow>()
         rows.add(SettingRow.Header("形象"))
         rows.add(SettingRow.Value("当前形象", current.title, "pet_skin"))
@@ -1491,7 +1495,13 @@ object SettingsData {
             }
 
             SkinsView.Unavailable -> {
-                rows += SettingRow.Value("皮肤资源不可用", "请稍后重试或重新读取", "settings_reload:${SnapshotKeys.PETS}")
+                val reason = SnapshotFallback.reasonFor(SnapshotKeys.PETS)
+                rows +=
+                    SettingRow.Value(
+                        "皮肤资源不可用",
+                        reason?.takeIf { it.isNotBlank() }?.let { "内置皮肤加载失败：$it" } ?: "请稍后重试或重新读取",
+                        "settings_reload:${SnapshotKeys.PETS}",
+                    )
             }
 
             is SkinsView.Ready -> {

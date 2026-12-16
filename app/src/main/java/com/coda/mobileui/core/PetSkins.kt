@@ -62,6 +62,13 @@ object PetSkins {
     @Volatile
     private var lastEmptyReloadAt = 0L
 
+    /** 上次记录「空库交付占位」告警的时间：节流用，避免每次交互都刷日志（OCR #922 low）。 */
+    @Volatile
+    private var lastEmptyWarnAt = 0L
+
+    /** load() 的内部锁：用私有对象而不是 this，避免外部对单例加锁拖住 IO 段（OCR #922 low）。 */
+    private val loadLock = Any()
+
     /**
      * 已经加载好的皮肤列表；从未加载过时返回 null（#922）。
      *
@@ -158,7 +165,7 @@ object PetSkins {
         // 两个线程会同时通过 cache 检查、重复加载资产，并把 cache/builtinLoaded/
         // published 三个写交错发布，读者可能看到 builtinLoaded=true 配半成品 cache。
         // 只在后台线程执行，锁实际上无竞争。
-        synchronized(this) {
+        synchronized(loadLock) {
             // 只有非空结果才缓存：全部内置资产读失败（空列表）多半是瞬时 IO 失败，
             // 记死会让缓存整场会话粘在空列表上，连设置页的「重新读取」也救不回来
             // （OCR #922 medium）。空结果每次 load() 重试——load() 只在后台线程执行，
@@ -192,8 +199,9 @@ object PetSkins {
             // base 就是 cache 那个 ArrayList，published === cache；调用方原地改列表
             // 会同时污染 cache 与 published。
             val merged = mergeCustom(ctx, builtin)
-            published = merged.toList()
-            merged.toList()
+            val snapshot = merged.toList()
+            published = snapshot
+            snapshot
         }
 
     private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
@@ -379,6 +387,8 @@ object PetSkins {
         attempt: Int,
         isCancelled: () -> Boolean,
     ) {
+        // 提交前也问一次：刚作废的请求别再占队列槽位（重试路径已各自检查，这里是首提交）。
+        if (isCancelled()) return
         // 绝大多数调用走这条：皮肤库已经在内存里，直接交付。
         // 纯内存读取，不切线程、不排队，也就不会因为 Bg 队列饱和而丢任务（#922）。
         cached()?.let { list ->
@@ -396,11 +406,16 @@ object PetSkins {
             // 空库期间先交付占位让调用方走完首次布局。调用方必须用
             // [PetSkinsThreadPolicy.shouldApply] 拦一次：已渲染真实形象时采纳占位
             // 会把宠物清空（OCR #922 high）。
-            AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
+            // 告警节流：空库会持续被渲染路径反复命中，逐次打日志会淹掉有用信息（OCR #922 low）。
+            val nowWarn = SystemClock.elapsedRealtime()
+            if (nowWarn - lastEmptyWarnAt >= EMPTY_RELOAD_INTERVAL_MS) {
+                lastEmptyWarnAt = nowWarn
+                AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
+            }
             deliver(placeholder, onReady)
             // 空库可能是启动时瞬时 IO 失败；限频重载，成功后把结果送回本次请求的调用方
             // （OCR #922 medium）。调用方通常只请求一次，不送回就永远停在占位。
-            maybeReloadEmpty(app) {
+            maybeReloadEmpty(app, attempt = 0) {
                 if (!isCancelled()) resolveCooperativelyRetry(app, id, onReady, attempt, isCancelled)
             }
             return
@@ -490,14 +505,20 @@ object PetSkins {
      */
     private fun maybeReloadEmpty(
         app: Context,
+        attempt: Int,
         onReloaded: () -> Unit,
     ) {
+        // 别的调用方可能已经重载成功：纯内存检查，先于限频判断（OCR #922 medium）。
+        if (cached()?.isNotEmpty() == true) {
+            mainHandler.post(onReloaded)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         val wait = EMPTY_RELOAD_INTERVAL_MS - (now - lastEmptyReloadAt)
         if (wait > 0 && lastEmptyReloadAt != 0L) {
-            // 限频窗口还没过：等到窗口结束再试，而不是直接放弃本次请求
+            // 限频窗口还没过：轮询间隔封顶在 RETRY_DELAY_MS，别让等待方干等整个窗口
             // （OCR #922 medium：限频静默返回会让这次请求永远停在占位）。
-            mainHandler.postDelayed({ maybeReloadEmpty(app, onReloaded) }, wait)
+            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt, onReloaded) }, minOf(wait, RETRY_DELAY_MS))
             return
         }
         val queued =
@@ -508,10 +529,12 @@ object PetSkins {
             }
         if (queued) {
             lastEmptyReloadAt = SystemClock.elapsedRealtime()
+        } else if (attempt < MAX_RETRIES) {
+            // 队列饱和：不消耗限频窗口，按重试预算稍后重试（OCR #922 high）。
+            AppLog.w(TAG, "空库重载任务未能排队，稍后重试（第 ${attempt + 1} 次）")
+            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt + 1, onReloaded) }, RETRY_DELAY_MS)
         } else {
-            // 队列饱和：不消耗限频窗口，稍后重试（OCR #922 medium）。
-            AppLog.w(TAG, "空库重载任务未能排队，稍后重试")
-            mainHandler.postDelayed({ maybeReloadEmpty(app, onReloaded) }, RETRY_DELAY_MS)
+            AppLog.w(TAG, "空库重载任务仍未能排队，放弃重试")
         }
     }
 

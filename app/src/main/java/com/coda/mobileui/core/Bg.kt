@@ -127,11 +127,10 @@ object Bg {
             // 当作 swallowed；这里显式抑制，因为日志已由拒绝策略给出。
             @Suppress("SwallowedException")
             return false
-        } catch (t: Throwable) {
-            // 兜底：execute 内部抛出的其他异常（含建线程时的 OutOfMemoryError）。
-            // 这里连 Error 一起兜住才符合 tryRun「不抛、只用返回值报告」的契约，
-            // 也与上面任务包装层的 Throwable 一致。
-            AppLog.w(TAG, "后台任务未被接受：${t.message ?: t.javaClass.simpleName}")
+        } catch (e: Exception) {
+            // 兜底：execute 内部抛出的运行时异常。Error（OOM 等）如实抛出，
+            // 不吞——这类状态继续排队重试只会更糟（OCR #922 medium）。
+            AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
             return false
         }
     }

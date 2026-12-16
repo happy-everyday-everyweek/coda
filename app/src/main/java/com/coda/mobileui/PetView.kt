@@ -16,6 +16,9 @@ import com.coda.mobileui.core.SkinRequest
 import com.coda.mobileui.core.PixelGrid
 import kotlin.math.min
 
+/** 挂载自愈的宽限时间：让 owner 在挂载后发起的解析先落地（OCR #922 medium）。 */
+private const val SELF_HEAL_GRACE_MS = 500L
+
 /**
  * 宠物渲染器。
  *
@@ -100,6 +103,9 @@ class PetView(
     private var current: ActorSnapshot? = null
 
     private val ticker = Runnable { onTick() }
+
+    /** 挂载自愈的延迟任务：留一个小窗口给 owner 的解析先落地，避免默认形象抢先显示（OCR #922）。 */
+    private val selfHealRunnable = Runnable { runSelfHeal() }
     private val paint = Paint()
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
@@ -346,6 +352,19 @@ class PetView(
         paint.alpha = 255
     }
 
+    /** 挂载自愈：仍处于占位且 owner 没注入真实形象时，解析默认形象（OCR #922）。 */
+    private fun runSelfHeal() {
+        // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
+        if (!PetSkinsThreadPolicy.isBlank(skin)) return
+        selfHeal.request(context, PetSkins.defaultId, current = { skin }) { resolved ->
+            // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
+            // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
+            // 线程约定：只有主线程调 onAttachedToWindow 这条路径；SkinRequest
+            // 的令牌读写与 isCancelled 闭包都假设只在主线程使用（OCR #922 low）。
+            if (PetSkinsThreadPolicy.isBlank(skin)) skin = resolved
+        }
+    }
+
     // ------------------------------------------------------------ 生命周期
 
     override fun onAttachedToWindow() {
@@ -362,18 +381,9 @@ class PetView(
         // 每次挂载作废上一次的挂起自愈，避免旧结果回填。
         selfHeal.invalidate()
         if (PetSkinsThreadPolicy.isBlank(skin)) {
-            post {
-                // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
-                if (PetSkinsThreadPolicy.isBlank(skin)) {
-                    selfHeal.request(context, PetSkins.defaultId, current = { skin }) { resolved ->
-                        // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
-                        // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
-                        // 线程约定：只有主线程调 onAttachedToWindow 这条路径；SkinRequest
-                        // 的令牌读写与 isCancelled 闭包都假设只在主线程使用（OCR #922 low）。
-                        if (PetSkinsThreadPolicy.isBlank(skin)) skin = resolved
-                    }
-                }
-            }
+            // 延迟小窗口再自愈：挂载通常早于 owner 的 applySkin/bind，立刻入队会让默认
+            // 形象先解析、先显示一瞬（OCR #922 medium）。
+            postDelayed(selfHealRunnable, SELF_HEAL_GRACE_MS)
         }
         scheduleTick()
     }
@@ -388,6 +398,8 @@ class PetView(
         // hold(false) -> pump() -> onTick() 会在末尾再 scheduleTick 一次，
         // 所以真正脱离窗口后必须最后再取消一遍。
         removeCallbacks(ticker)
+        // 未触发的自愈任务不能带着对视图的引用留在队列里（OCR #922 medium）。
+        removeCallbacks(selfHealRunnable)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
