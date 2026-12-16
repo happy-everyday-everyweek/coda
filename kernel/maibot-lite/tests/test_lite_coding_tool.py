@@ -176,14 +176,18 @@ async def test_terminal_timeout_tolerates_non_integer_argument() -> None:
 
 
 @pytest.mark.asyncio
-async def test_terminal_timeout_takes_last_number_of_compound_value() -> None:
-    """复合时长取最后一个数字：1m30s 是 90 秒而不是 1 秒（OCR 3 轮）。"""
+async def test_terminal_timeout_accumulates_compound_duration() -> None:
+    """复合时长按单位累加：1m30s 是 90 秒，不能只取第一个或最后一个数字。
+
+    取第一个会把 90 秒判成 1 秒、取最后一个判成 30 秒，分钟部分都丢了，
+    命令会被提前杀掉（OCR 3/4 轮）。
+    """
 
     host = _TimeoutEchoHost()
     configure_host_controller(host)
     provider = get_provider()
 
-    for raw, expected in (("1m30s", 30), ("2分钟45秒", 45), ("30s", 30)):
+    for raw in ("1m30s", "2分钟45秒", "30s", "1h5m", "30 秒"):
         invocation = SimpleNamespace(
             tool_name="context_run_terminal",
             arguments={"command": "ls", "timeout_seconds": raw},
@@ -191,7 +195,7 @@ async def test_terminal_timeout_takes_last_number_of_compound_value() -> None:
         result = await provider.invoke(invocation)
         assert result.success is True, raw
 
-    assert host.timeouts == [30, 45, 30]
+    assert host.timeouts == [90, 165, 30, 3900, 30]
     configure_host_controller(None)
 
 

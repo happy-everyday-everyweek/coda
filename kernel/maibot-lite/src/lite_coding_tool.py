@@ -301,13 +301,44 @@ def _timeout_seconds(raw: Any) -> int:
     if isinstance(raw, (int, float)):
         value = int(raw)
     else:
-        # 复合时长（"1m30s"、"2分钟30秒"）取**最后一个**数字：秒通常在末尾，
-        # 取第一个会把 90 秒解析成 1 秒，命令 1 秒就被杀（OCR 3 轮）。
-        matches = re.findall(r"-?\d+", str(raw))
-        if not matches:
+        value = _duration_seconds(str(raw))
+        if value is None:
             return _DEFAULT_TERMINAL_TIMEOUT
-        value = int(matches[-1])
     return value if value > 0 else _DEFAULT_TERMINAL_TIMEOUT
+
+
+_UNIT_SECONDS = {
+    "h": 3600,
+    "小时": 3600,
+    "m": 60,
+    "分": 60,
+    "分钟": 60,
+    "s": 1,
+    "秒": 1,
+}
+
+
+def _duration_seconds(text: str) -> Optional[int]:
+    """解析模型给的时长：纯数字、带单位（"30s"）、或复合时长（"1m30s"）。
+
+    不能只取第一个或最后一个数字——`"1m30s"` 取第一个得到 1 秒、取最后一个
+    得到 30 秒，都把分钟部分丢了（OCR 3 轮）。这里按单位累加：认得的单位乘
+    系数，认不出的整串退回默认（None）。负值交给调用方按「非正数→默认」处理。
+    """
+
+    stripped = text.strip()
+    if not stripped:
+        return None
+    # 纯数字（可带负号）没有单位，按秒。
+    if re.fullmatch(r"-?\d+", stripped):
+        return int(stripped)
+    total = 0
+    matched = 0
+    for number, unit in re.findall(r"(-?\d+)\s*(小时|分钟|秒|h|m|s)", stripped.lower()):
+        total += int(number) * _UNIT_SECONDS[unit]
+        matched += 1
+    # 一个单位都没认出来 → 不知道说的是多久，交给默认值。
+    return total if matched else None
 
 
 def configure_host_controller(controller: Any) -> None:
