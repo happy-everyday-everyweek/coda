@@ -275,13 +275,13 @@ def _ok_or_pending(tool_name: str, ok: bool, pending: Any, message: str) -> Tool
             tool_name=tool_name,
             success=True,
             content=f"{message}（动作已提交，结果待定，不要重试同一动作）",
-            error_message=None,
+            error_message="",
         )
     return ToolExecutionResult(
         tool_name=tool_name,
         success=ok,
         content=message,
-        error_message=None if ok else message,
+        error_message="" if ok else message,
     )
 
 
@@ -620,7 +620,7 @@ class CodingAgentToolProvider(ToolProvider):
                 tool_name=invocation.tool_name,
                 success=bool(payload.get("ok")),
                 content=str(payload.get("message") or ""),
-                error_message=None if payload.get("ok") else str(payload.get("message") or "审批失败"),
+                error_message="" if payload.get("ok") else str(payload.get("message") or "审批失败"),
             )
         if invocation.tool_name == "context_read_file":
             try:
@@ -638,7 +638,7 @@ class CodingAgentToolProvider(ToolProvider):
                 tool_name=invocation.tool_name,
                 success=ok,
                 content=str(payload.get("content") or "") if ok else "",
-                error_message=None if ok else str(payload.get("message") or "读取失败"),
+                error_message="" if ok else str(payload.get("message") or "读取失败"),
             )
         if invocation.tool_name == "context_run_terminal":
             command = str(invocation.arguments.get("command") or "")
@@ -669,7 +669,7 @@ class CodingAgentToolProvider(ToolProvider):
                 tool_name=invocation.tool_name,
                 success=ok,
                 content=str(payload.get("output") or ""),
-                error_message=None if ok else str(payload.get("message") or "命令失败"),
+                error_message="" if ok else str(payload.get("message") or "命令失败"),
             )
         action = str(invocation.arguments.get("action") or "").strip().lower()
         text = str(invocation.arguments.get("text") or "").strip()

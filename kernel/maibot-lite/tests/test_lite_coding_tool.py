@@ -255,3 +255,39 @@ async def test_terminal_timeout_handles_non_finite_numbers() -> None:
         assert result.success is True, raw
     assert host.timeouts == [20, 20, 20]
     configure_host_controller(None)
+
+
+@pytest.mark.asyncio
+async def test_successful_result_has_str_error_message() -> None:
+    """error_message 契约是 str（默认 ""），不能是 None。
+
+    get_history_content() 在 content 为空时会无条件调 self.error_message.strip()，
+    传 None 会 AttributeError（OCR high）。
+    """
+
+    configure_host_controller(_TimeoutEchoHost())
+    provider = get_provider()
+    invocation = SimpleNamespace(
+        tool_name="context_run_terminal",
+        arguments={"command": "ls"},
+    )
+    result = await provider.invoke(invocation)
+
+    assert isinstance(result.error_message, str)
+    assert result.error_message == ""
+    configure_host_controller(None)
+
+
+@pytest.mark.asyncio
+async def test_pending_result_has_str_error_message() -> None:
+    configure_host_controller(_PendingHost())
+    provider = get_provider()
+    invocation = SimpleNamespace(
+        tool_name="coding_agent",
+        arguments={"action": "send", "text": "做点什么"},
+    )
+    result = await provider.invoke(invocation)
+
+    assert result.success is True
+    assert isinstance(result.error_message, str)
+    configure_host_controller(None)
