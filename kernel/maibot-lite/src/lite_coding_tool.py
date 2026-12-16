@@ -301,10 +301,12 @@ def _timeout_seconds(raw: Any) -> int:
     if isinstance(raw, (int, float)):
         value = int(raw)
     else:
-        match = re.search(r"-?\d+", str(raw))
-        if not match:
+        # 复合时长（"1m30s"、"2分钟30秒"）取**最后一个**数字：秒通常在末尾，
+        # 取第一个会把 90 秒解析成 1 秒，命令 1 秒就被杀（OCR 3 轮）。
+        matches = re.findall(r"-?\d+", str(raw))
+        if not matches:
             return _DEFAULT_TERMINAL_TIMEOUT
-        value = int(match.group(0))
+        value = int(matches[-1])
     return value if value > 0 else _DEFAULT_TERMINAL_TIMEOUT
 
 
@@ -616,11 +618,12 @@ class CodingAgentToolProvider(ToolProvider):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
                 )
+            ok = _is_ok(payload)
             return ToolExecutionResult(
                 tool_name=invocation.tool_name,
-                success=bool(payload.get("ok")),
+                success=ok,
                 content=str(payload.get("message") or ""),
-                error_message="" if payload.get("ok") else str(payload.get("message") or "审批失败"),
+                error_message="" if ok else str(payload.get("message") or "审批失败"),
             )
         if invocation.tool_name == "context_read_file":
             try:
