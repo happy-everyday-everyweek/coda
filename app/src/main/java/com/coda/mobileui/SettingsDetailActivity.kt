@@ -2931,13 +2931,6 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
-    /**
-     * 「发现新版本」这一页的描述。
-     *
-     * 抽成独立函数，是因为它有两个承载方式：静默检查时新开一张卡片（[showUpdateSheet]），
-     * 用户点「检查更新」时则在原来那张卡里换页（[checkUpdate]）——两种入口共用同一份
-     * 标题、内容与按钮，避免改一处漏一处（#1097）。
-     */
     /** 导入结果页：确认页与（卡片被关后）新开页共用同一份描述。 */
     private fun CodaSheet.bindImportResultPage(summary: String) {
         title("导入结果")
@@ -2952,6 +2945,13 @@ class SettingsDetailActivity :
         }
     }
 
+    /**
+     * 「发现新版本」这一页的描述。
+     *
+     * 抽成独立函数，是因为它有两个承载方式：静默检查时新开一张卡片（[showUpdateSheet]），
+     * 用户点「检查更新」时则在原来那张卡里换页（[checkUpdate]）——两种入口共用同一份
+     * 标题、内容与按钮，避免改一处漏一处（#1097）。
+     */
     private fun CodaSheet.bindUpdatePage(r: com.coda.mobileui.core.UpdateChecker.Result) {
         val checker = com.coda.mobileui.core.UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
