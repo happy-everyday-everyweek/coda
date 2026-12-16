@@ -2168,13 +2168,22 @@ class SettingsDetailActivity :
                             // 下次启动 recoverPending 拿到的是「上一次」的旧快照，会把数据
                             // 退到更早的状态，而本次已写入的部分也被一起覆盖。文案已经
                             // 要求先重启，这里就真的中止，而不是继续导入又说一遍。
-                            if (rollback.reason.startsWith("存在上次未完成导入的回滚点")) {
+                            //
+                            // 用类型化的 cause 判，不匹配文案：文案改一个字，这里就会
+                            // 从「中止」悄悄退化成「照常继续」。
+                            if (rollback.cause == BackupRollback.SkipCause.PENDING_POINT) {
+                                // staged 是物化出来的整包副本（可能几个 GB），
+                                // 正常路径靠下面 import 的 finally 关掉；这条早退必须自己关。
+                                runCatching { staged.close() }
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
                                 runOnUiThread {
                                     if (!isFinishing && !isDestroyed) {
                                         snack("存在未完成的自动恢复，请先重启应用再导入")
                                     }
+                                    // 这里 stopCore() 已经跑过了：不重启的话用户会停在
+                                    // 「核心已停止、界面还是旧设置」的状态里，和其他出口不一致。
+                                    window.decorView.postDelayed({ relaunchApp() }, 900)
                                 }
                                 return@Thread
                             }

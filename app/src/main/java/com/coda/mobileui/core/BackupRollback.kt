@@ -65,10 +65,23 @@ internal object BackupRollback {
          *
          * [reason] 必须能解释「为什么没有」以及「失败后不能回滚」——
          * 用户需要在按下确认前就知道这一点。
+         *
+         * [cause] 是给调用方做控制流判断用的类型化原因：不能靠匹配 [reason]
+         * 的文案——文案改一个字，调用方就会从「中止导入」悄悄退化成「照常继续」。
          */
         data class Skipped(
             val reason: String,
+            val cause: SkipCause = SkipCause.OTHER,
         ) : Outcome
+    }
+
+    /** [Outcome.Skipped] 的类型化原因；只有需要调用方区别对待的才单列。 */
+    enum class SkipCause {
+        /** 存在上一次未消费的回滚点：必须先重启完成自动恢复，本次不能再导入。 */
+        PENDING_POINT,
+
+        /** 其他原因（体积超限、可用空间不足、写入失败等）：可以继续，只是不能自动回滚。 */
+        OTHER,
     }
 
     private fun pointDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
@@ -104,6 +117,7 @@ internal object BackupRollback {
         if (hasPendingPoint(ctx)) {
             return Outcome.Skipped(
                 "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
+                cause = SkipCause.PENDING_POINT,
             )
         }
         // 先按分类估算体积，超上限就不必真的写一遍再删。
@@ -170,6 +184,10 @@ internal object BackupRollback {
             // 元信息先写临时文件再改名：writeText 原地截断，进程死在写一半时
             // 会留下一个半截 JSON，而 [recoverPending] 正要靠它判断回滚点是否完整。
             val metaTmp = File(pointDir(ctx), "$META_NAME.tmp")
+            // 上一轮若在 writeText 之后、renameTo 之前被杀，会留下孤儿 metaTmp；
+            // 残局状态下 recoverPending 只保留文件不清理，它会反复累积。
+            // 与开头对 FILE_NAME.tmp 的预清理保持一致。
+            runCatching { metaTmp.delete() }
             metaTmp.writeText(
                 JSONObject()
                     .put("createdAt", System.currentTimeMillis())

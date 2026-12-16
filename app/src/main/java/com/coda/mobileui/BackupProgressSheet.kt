@@ -153,6 +153,10 @@ internal class BackupProgressSheet(
             // 新阶段的回调会被窗口判成「没变化」而整段丢掉。
             lastPercent = -1
             lastAt = 0L
+            // 后台预判闸同样要复位：gatePercent 停在旧确定阶段，新阶段开局
+            // 若恰好同百分点，回调在排进主线程队列之前就被丢掉了。
+            gatePercent.set(-1)
+            gateAt.set(0L)
             detail?.let { entryLine?.text = it }
         }
     }

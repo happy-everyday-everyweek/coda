@@ -391,6 +391,13 @@ internal object ChatImportSources {
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
     ) {
+        // 裸文件是「整份一个会话」：读取与解析可能几十秒，而这期间原本没有任何
+        // 回调，用户看不到任何动静。先报一次 0/1 让界面知道在干活（主循环随后
+        // 会报 1/1）。chatgpt 的裸 conversations.json 是数组、条数解析前未知，
+        // 报 0/1 会与随后的 1/N 对不上，故跳过它。
+        if (adapterId != ChatImportRegistry.ADAPTER_CHATGPT) {
+            runCatching { onProgress(0, 1) }
+        }
         // 与 zip 条目路径共用同一预算：entryParser 里登记的 budget 在裸文件上
         // 同样生效，否则同一份转录打包与否会得到不同的接受上限。
         val budget = entryParser(adapterId, reasons, degradations)?.budget ?: MAX_AGGREGATE_BYTES
