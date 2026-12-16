@@ -140,27 +140,32 @@ impl PaStore {
         match f(self) {
             Ok(value) => {
                 let depth = self.tx_depth;
-                if depth == 1 {
-                    self.conn.execute_batch("COMMIT")?;
+                let outcome = if depth == 1 {
+                    self.conn.execute_batch("COMMIT")
                 } else {
                     self.conn
-                        .execute_batch(&format!("RELEASE pa_sp_{}", depth - 1))?;
-                }
+                        .execute_batch(&format!("RELEASE pa_sp_{}", depth - 1))
+                };
+                // 无论 COMMIT/RELEASE 成败都要递减：若 COMMIT 失败就提前 return，
+                // tx_depth 会永远卡在「开事务中」，之后的事务会发出没有配对 BEGIN 的
+                // SAVEPOINT，嵌套/回滚语义全乱（OCR 2026-12-16）。
                 self.tx_depth = depth - 1;
+                outcome?;
                 Ok(value)
             }
             Err(error) => {
                 let depth = self.tx_depth;
-                if depth == 1 {
-                    self.conn.execute_batch("ROLLBACK")?;
+                let outcome = if depth == 1 {
+                    self.conn.execute_batch("ROLLBACK")
                 } else {
                     self.conn.execute_batch(&format!(
                         "ROLLBACK TO pa_sp_{}; RELEASE pa_sp_{};",
                         depth - 1,
                         depth - 1
-                    ))?;
-                }
+                    ))
+                };
                 self.tx_depth = depth - 1;
+                outcome?;
                 Err(error)
             }
         }

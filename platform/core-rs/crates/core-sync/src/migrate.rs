@@ -753,7 +753,7 @@ fn physical_of(legacy: &Value, message: &Map<String, Value>) -> u64 {
 }
 
 fn parse_hlc_value(hlc: &str) -> Result<u64, ()> {
-    let physical = hlc.split('.').next().ok_or(())?;
+    let physical = hlc.split(':').next().ok_or(())?;
     physical.parse::<u64>().map_err(|_| ())
 }
 

@@ -145,3 +145,36 @@ fn legacy_id_mapping_is_stable_across_calls() {
     assert_eq!(first, second);
     assert_eq!(first, "pm_16172a1394e5eeeb0000000000000000");
 }
+
+// OCR 2026-12-16：`parse_hlc_value` 曾用 '.' 分割 HLC，而 canonical HLC 是冒号分隔
+// `PPPPPPPPPPPPPPP:CCCCCC:node`。HLC 解析失败会静默回退到 lamport/ts，于是这种
+// 「真带 hlc 的 canonical 记录」被算错物理时间且测试没发现（Api们用例都没走 hlc 分支）。
+// 期望值由 Node planCanonicalMigration 对同一份输入算出并抄回。
+#[test]
+fn plan_parses_canonical_colon_separated_hlc() {
+    let records = vec![
+        json!({"id":"local-a","paId":"pa_h","sourceNode":"dev_a","hlc":"001700000000000:000000:dev_a","seq":1,"role":"user","content":"a"}),
+        json!({"id":"local-b","paId":"pa_h","sourceNode":"dev_a","hlc":"001700000000001:000000:dev_a","seq":2,"role":"user","content":"b"}),
+    ];
+    let plan = plan_canonical_migration(
+        &records,
+        MigrationOptions {
+            pa_id: Some("pa_h"),
+            ..Default::default()
+        },
+    );
+    let hlcs: Vec<&str> = plan
+        .messages
+        .iter()
+        .map(|m| m.get("hlc").and_then(Value::as_str).unwrap())
+        .collect();
+    assert_eq!(
+        hlcs,
+        vec![
+            "001700000000000:000000:dev_a",
+            "001700000000001:000000:dev_a",
+        ],
+        "赋号必须沿用冒号 HLC 的物理时间"
+    );
+    assert_eq!(plan.cursor.as_deref(), Some("001700000000001:000000:dev_a"));
+}
