@@ -1909,31 +1909,13 @@ class SettingsDetailActivity :
                 val summary = report.summary()
                 // 进度页 → 结果页：同一张卡片换页，不关掉再开一张（#1097）。
                 // 用户中途取消过的话卡片已经收了，那就照旧新开一张把结果交代清楚。
+                val resultPage: CodaSheet.() -> Unit = { bindImportResultPage(summary) }
                 if (progressSheet.isShowing) {
-                    progressSheet.navigate {
-                        title("导入结果")
-                        primaryAction("知道了") { it.dismiss() }
-                        content { col ->
-                            col.addView(
-                                TextView(this@SettingsDetailActivity).apply {
-                                    text = summary
-                                    textSize = 14f
-                                },
-                            )
-                        }
-                    }
+                    progressSheet.navigate(resultPage)
                 } else {
-                    CodaSheet(this@SettingsDetailActivity)
-                        .title("导入结果")
-                        .content { col ->
-                            col.addView(
-                                TextView(this@SettingsDetailActivity).apply {
-                                    text = summary
-                                    textSize = 14f
-                                },
-                            )
-                        }.primaryAction("知道了") { it.dismiss() }
-                        .show()
+                    val fresh = CodaSheet(this@SettingsDetailActivity)
+                    fresh.resultPage()
+                    fresh.show()
                 }
             }
         }.start()
@@ -2722,9 +2704,13 @@ class SettingsDetailActivity :
             sheet.content { col -> col.addView(sheetBodyText("正在加载分支与 PR…")) }
             sheet.show()
         }
+        // 换到克隆进度页之后，晚到的分支/PR 刷新不得再把进度页盖掉（OCR medium）：
+        // 原流程是关掉详情卡再开一张卡，refreshContent 落在已关的卡上是空操作。
+        var leftDetailPage = false
         // 克隆到工作区：仓库浏览的最后一公里。私有仓库凭容器内已同步的 hosts.yml 认证。
         sheet.primaryAction("克隆到工作区") { s ->
             // 详情页 → 克隆进度页是同一张卡片换页，不再关一张开一张（#1097）。
+            leftDetailPage = true
             cloneRepoToWorkspace(repo, s)
         }
         var branches: List<com.coda.mobileui.core.GitHub.Branch>? = null
@@ -2733,7 +2719,7 @@ class SettingsDetailActivity :
         var done = 0
 
         fun tryRender() {
-            if (done < 2) return
+            if (done < 2 || leftDetailPage) return
             val bs = branches
             val ps = pulls
             val fm = failMsg
@@ -2952,6 +2938,20 @@ class SettingsDetailActivity :
      * 用户点「检查更新」时则在原来那张卡里换页（[checkUpdate]）——两种入口共用同一份
      * 标题、内容与按钮，避免改一处漏一处（#1097）。
      */
+    /** 导入结果页：确认页与（卡片被关后）新开页共用同一份描述。 */
+    private fun CodaSheet.bindImportResultPage(summary: String) {
+        title("导入结果")
+        primaryAction("知道了") { it.dismiss() }
+        content { col ->
+            col.addView(
+                TextView(this@SettingsDetailActivity).apply {
+                    text = summary
+                    textSize = 14f
+                },
+            )
+        }
+    }
+
     private fun CodaSheet.bindUpdatePage(r: com.coda.mobileui.core.UpdateChecker.Result) {
         val checker = com.coda.mobileui.core.UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
@@ -3834,6 +3834,9 @@ class SettingsDetailActivity :
                 val sheet = into ?: CodaSheet(this@SettingsDetailActivity)
                 val pickPage: CodaSheet.() -> Unit = {
                     title("接口类型")
+                    // 用户手势（遮罩/返回）退回表单那一页，而不是把整张编辑卡关掉：
+                    // 表单里已填的 ID/端点/密钥还在，误触一次不必全部重打。
+                    onCloseRequest { if (back != null) back(sheet) else sheet.dismiss() }
                     content { col ->
                         col.removeAllViews()
                         options.forEach { (value, label) ->
@@ -4562,11 +4565,14 @@ class SettingsDetailActivity :
                 }
             }
         }
-        if (into != null) {
+        // 卡片在「正在识别」期间被用户关掉了的话（navigate 对已关的卡是空操作），
+        // 照 runChatImport 的兜底新开一张把结果交代清楚，别把识别结果丢了。
+        if (into != null && into.isShowing) {
             into.navigate(resultPage)
         } else {
-            sheet.resultPage()
-            sheet.show()
+            val fresh = CodaSheet(this@SettingsDetailActivity)
+            fresh.resultPage()
+            fresh.show()
         }
     }
 

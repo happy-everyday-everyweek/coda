@@ -812,10 +812,16 @@ class MainActivity : BaseActivity() {
         // 二次点击先把上一轮取消（OCR r9 medium）：字段被覆盖后旧循环
         // 就再也没人能停。onDismiss 是叠加链，闭包只认自己那轮的 cancel，
         // 且幂等——旧链残留触发时不会误伤新一轮。
-        updateDownloadCancel?.cancel()
+        // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
+        // 否则第二次会取消第一次下载、建一张新面板，而它的 navigate 又被
+        // CodaSheet 的 navigating 守卫丢掉，用户看到卡住的旧页面（OCR medium）。
+        if (updateDownloadCancel != null) return
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
-        sheet.onDismiss { cancel.cancel() }
+        sheet.onDismiss {
+            cancel.cancel()
+            if (updateDownloadCancel === cancel) updateDownloadCancel = null
+        }
         // 面板先建好再换页：navigate 要等旧内容淡出（Motion.STANDARD）才会跑新的
         // 内容块，这期间下载已经开始了。先建视图、把「开始下载」写进去，
         // 换页只是把这块已经写好一行的面板挂上去，早期回调不会丢。
@@ -862,6 +868,7 @@ class MainActivity : BaseActivity() {
                 )
             runOnUiThread {
                 panel.finish()
+                if (updateDownloadCancel === cancel) updateDownloadCancel = null
                 if (file == null) {
                     panel.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                 } else if (UpdateInstaller.install(activity, file)) {
@@ -1350,11 +1357,7 @@ class MainActivity : BaseActivity() {
             return
         }
         // 新会话必须先有工作区。输入框本身不拦（用户可以先写再选），只拦发送。
-        if (pendingNewSession && composerWorkspace == null) {
-            snack("先选择或创建一个工作区")
-            return
-        }
-        if (zc.currentSessionId == null && composerWorkspace == null) {
+        if (composerWorkspace == null && (pendingNewSession || zc.currentSessionId == null)) {
             snack("先选择或创建一个工作区")
             return
         }
@@ -1386,7 +1389,14 @@ class MainActivity : BaseActivity() {
         // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
         zc.setMode(protocolMode) { _, _ ->
             if (pendingNewSession || zc.currentSessionId == null) {
-                zc.newSession(workspaceOverride = composerWorkspace) { ok, msg ->
+                // 过了异步这层再兜一次底：newSession 拿到 null 会回落到默认工作区，
+                // 跟「新会话必须先有工作区」的规则矛盾（OCR medium）。
+                val ws = composerWorkspace
+                if (ws.isNullOrBlank()) {
+                    snack("先选择或创建一个工作区")
+                    return@setMode
+                }
+                zc.newSession(workspaceOverride = ws) { ok, msg ->
                     if (ok) {
                         pendingNewSession = false
                         composerWorkspace = null
@@ -3431,7 +3441,11 @@ class MainActivity : BaseActivity() {
             ui.postDelayed(ticker, 3000)
         }
         val stop = ticker
-        sheet.onDismiss { stop?.let { ui.removeCallbacks(it) } }
+        // 只在独立卡片上挂关闭回调：复用宿主卡时 navigate 不清 onDismiss 链，
+        // 每点一次「查看输出」都会多挂一条（OCR medium）；返回工作流的按钮已经负责停。
+        if (into == null) {
+            sheet.onDismiss { stop?.let { ui.removeCallbacks(it) } }
+        }
         val outputPage: CodaSheet.() -> Unit = {
             title(title)
             subtitle(bits.joinToString(" · "))
