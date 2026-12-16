@@ -1,0 +1,19 @@
+page: pet
+title: 宠物
+view: PetStageView h=0
+hdr: 总开关
+row: 启用宠物 ▸ 关掉后任何页面都不再出现 [switch=false]
+hdr: 设置
+cat: 形象 ▸ 当前：Clawd
+view: View h=8
+cat: 出现位置 ▸ 会话页、设置页分别是否显示
+view: View h=8
+cat: 行为 ▸ 动态效果与提示方式
+hdr: 它现在会做什么
+row: 运行中 ▸ 在输入框上方显示正在做什么
+view: View h=8
+row: 等你确认 ▸ 需要你点一下时提醒
+view: View h=8
+row: 做完了 ▸ 显示最后一句回复的首句
+view: View h=8
+row: 出错 ▸ 显示失败的工具名

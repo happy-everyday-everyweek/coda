@@ -1,0 +1,14 @@
+page: backup
+title: 数据备份
+hdr: 备份
+row: 导出数据 ▸ 按分类勾选，默认全选
+view: View h=8
+row: 导入数据 ▸ 从 Coda 备份恢复
+hdr: 从其他应用导入
+row: DeepSeek 聊天记录 ▸ 官网导出的 deepseek_data-*.zip
+view: View h=8
+row: 支持的来源与能力 ▸ 各来源能带过来什么、缺什么
+hdr: 当前数据
+row: 可备份内容 ▸ 设置 0 项 · 供应商 0 个 · 提示词 0 份
+view: View h=8
+row: 不包含 ▸ 本备份不含：Coda 会话记录、日志与应用本身

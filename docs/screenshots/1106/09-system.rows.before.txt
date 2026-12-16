@@ -1,0 +1,12 @@
+page: system
+title: 系统
+hdr: 运行状态
+row: 核心状态 ▸ 已停止
+view: View h=8
+row: 重启核心 ▸ 重新启动运行时；供应商等配置变更后生效
+hdr: 存储与日志
+row: 数据存储路径 ▸ 应用私有目录 files/zcode-data
+view: View h=8
+row: 清理临时文件 ▸ 删除运行时临时目录中的缓存文件
+view: View h=8
+row: 日志位置 ▸ 复制日志目录路径到剪贴板

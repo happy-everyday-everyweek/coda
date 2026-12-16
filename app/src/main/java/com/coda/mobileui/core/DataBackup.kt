@@ -798,17 +798,6 @@ object DataBackup {
         return total
     }
 
-    /** 当前可备份内容的说明，用于设置页展示。 */
-    fun describe(ctx: Context): String {
-        var keys = 0
-        PREFS.forEach { keys += ctx.getSharedPreferences(it, Context.MODE_PRIVATE).all.size }
-        val providers = ProviderStore.load(ctx).count { it.origin != ProviderStore.ProviderOrigin.BUILTIN }
-        val prompts =
-            listOf(AgentPrompt.globalFile(ctx), AgentPrompt.workspaceFile(ctx))
-                .count { it.isFile }
-        return "设置 $keys 项 · 供应商 $providers 个 · 提示词 $prompts 份"
-    }
-
     /**
      * 各分类的体积估算（字节），用于勾选界面显示「这一项有多大」。
      *
