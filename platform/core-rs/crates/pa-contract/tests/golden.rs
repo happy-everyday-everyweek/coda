@@ -26,6 +26,16 @@ fn with_profile(entries: &[Value], profile_id: &str) -> Vec<Value> {
         .map(|entry| {
             let mut object = entry.as_object().cloned().unwrap_or_default();
             object.insert("paId".to_string(), Value::String(profile_id.to_string()));
+            // 与 Node golden.test.mjs 的 toMessage 一致：createPaMessage 会补 schemaVersion/ts/origin。
+            object
+                .entry("schemaVersion".to_string())
+                .or_insert_with(|| Value::from(1));
+            object
+                .entry("ts".to_string())
+                .or_insert_with(|| Value::String("2026-01-01T00:00:00.000Z".to_string()));
+            object
+                .entry("origin".to_string())
+                .or_insert_with(|| Value::String("local".to_string()));
             Value::Object(object)
         })
         .collect()
@@ -59,7 +69,9 @@ fn rejects_invalid_message() {
         "attachments": [],
         "replyTo": null,
         "seq": 1,
-        "hlc": "001700000000000:000000:dev_a"
+        "ts": "2026-01-01T00:00:00.000Z",
+        "hlc": "001700000000000:000000:dev_a",
+        "schemaVersion": 1
     }))
     .unwrap();
     assert!(!validate_pa_message(&bad).is_empty());

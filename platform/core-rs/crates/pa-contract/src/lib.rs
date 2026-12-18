@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 pub const PA_SCHEMA_VERSION: u32 = 1;
 pub const PA_MESSAGE_ROLES: [&str; 3] = ["user", "assistant", "system"];
+pub const PA_MESSAGE_ORIGINS: [&str; 3] = ["local", "sync", "migration"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
@@ -37,7 +38,12 @@ pub struct PaMessage {
     #[serde(rename = "replyTo", default)]
     pub reply_to: Option<String>,
     pub seq: i64,
+    pub ts: String,
     pub hlc: String,
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: i64,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -107,6 +113,80 @@ fn is_id_of(id: &str, prefix: &str) -> bool {
     id.starts_with(&format!("{prefix}_")) && id.len() > prefix.len() + 1
 }
 
+/// 粗略的 ISO-8601 校验，镜像 Node `Date.parse(ts)` 的常见输入：
+/// `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM[:SS[.sss]](Z|±HH:MM)?`，并要求月/日/时/分/秒在合法范围。
+fn is_iso_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let parse_num = |range: std::ops::Range<usize>| -> Option<i64> {
+        text.get(range).and_then(|part| part.parse::<i64>().ok())
+    };
+    let Some(year) = parse_num(0..4) else {
+        return false;
+    };
+    let Some(month) = parse_num(5..7) else {
+        return false;
+    };
+    let Some(day) = parse_num(8..10) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return false;
+    }
+    if bytes.len() == 10 {
+        return true;
+    }
+    if !matches!(bytes[10], b'T' | b' ') {
+        return false;
+    }
+    let rest = &text[11..];
+    // 时间部分：HH:MM[:SS[.sss]]
+    let (clock, _zone) = match rest.find(|c| matches!(c, 'Z' | 'z' | '+' | '-')) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let mut parts = clock.split(':');
+    let Some(hour) = parts.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    let Some(minute) = parts.next().and_then(|v| v.parse::<i64>().ok()) else {
+        return false;
+    };
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+    if let Some(second_part) = parts.next() {
+        let second = second_part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .parse::<i64>()
+            .ok();
+        match second {
+            Some(value) if (0..=60).contains(&value) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub fn validate_pa_message(m: &PaMessage) -> Vec<String> {
     let mut errors = Vec::new();
     if !is_id_of(&m.id, "pm") {
@@ -124,6 +204,24 @@ pub fn validate_pa_message(m: &PaMessage) -> Vec<String> {
     if m.role == "user" && m.content.trim().is_empty() {
         errors.push("user message content must not be empty".to_string());
     }
+    for (index, attachment) in m.attachments.iter().enumerate() {
+        if !is_id_of(&attachment.artifact_id, "art") {
+            errors.push(format!(
+                "attachments[{index}].artifactId must be an art_ ID"
+            ));
+        }
+        if attachment.name.is_empty() {
+            errors.push(format!("attachments[{index}].name is required"));
+        }
+        if attachment.mime_type.is_empty() {
+            errors.push(format!("attachments[{index}].mimeType is required"));
+        }
+        if attachment.size < 0 {
+            errors.push(format!(
+                "attachments[{index}].size must be a non-negative integer"
+            ));
+        }
+    }
     if let Some(reply) = &m.reply_to {
         if !is_id_of(reply, "pm") {
             errors.push("replyTo must be null or a pm_ ID".to_string());
@@ -135,6 +233,9 @@ pub fn validate_pa_message(m: &PaMessage) -> Vec<String> {
     if m.seq < 1 {
         errors.push("seq must be a positive integer".to_string());
     }
+    if !is_iso_timestamp(&m.ts) {
+        errors.push("ts must be an ISO timestamp".to_string());
+    }
     match parse_hlc(&m.hlc) {
         Ok(hlc) => {
             if hlc.node != m.source_node {
@@ -142,6 +243,14 @@ pub fn validate_pa_message(m: &PaMessage) -> Vec<String> {
             }
         }
         Err(error) => errors.push(error),
+    }
+    if let Some(origin) = &m.origin {
+        if !PA_MESSAGE_ORIGINS.contains(&origin.as_str()) {
+            errors.push("origin must be one of local, sync, migration".to_string());
+        }
+    }
+    if m.schema_version < 1 {
+        errors.push("schemaVersion must be a positive integer".to_string());
     }
     errors
 }

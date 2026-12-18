@@ -12,7 +12,7 @@
 //! 保证「预览即所得」。落库、备份、切换与回滚在调用方（`core-journal`）。
 use serde_json::{json, Map, Value};
 
-use pa_contract::{canonical_json, format_hlc};
+use pa_contract::{canonical_json, format_hlc, parse_hlc};
 
 /// 迁移来源的默认节点 ID，与 Node `DEFAULT_MIGRATION_NODE` 一致。
 pub const DEFAULT_MIGRATION_NODE: &str = "dev_legacy_import";
@@ -202,14 +202,16 @@ pub fn to_canonical_pa_message(
         object.get("replyTo").cloned().unwrap_or(Value::Null),
     );
     out.insert("seq".to_string(), json!(seq));
-    out.insert(
-        "ts".to_string(),
-        object
-            .get("ts")
-            .or_else(|| object.get("createdAt"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
+    // 与 Node `toCanonicalPaMessage` 一致：ts ?? createdAt ?? new Date(parseHlcSafe(hlc)).toISOString()。
+    let ts = object
+        .get("ts")
+        .or_else(|| object.get("createdAt"))
+        .cloned()
+        .unwrap_or_else(|| {
+            let physical = parse_hlc(&hlc).map(|h| h.physical).unwrap_or(0);
+            json!(iso_from_millis(physical))
+        });
+    out.insert("ts".to_string(), ts);
     out.insert("hlc".to_string(), json!(hlc));
     out.insert(
         "origin".to_string(),
@@ -249,6 +251,33 @@ fn parse_iso_millis(text: &str) -> Option<u64> {
     let days = days_from_civil(year, month, day);
     let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some((seconds * 1000 + millis).max(0) as u64)
+}
+
+/// 毫秒 → ISO-8601 UTC（与 Node `new Date(ms).toISOString()` 同格式）。
+fn iso_from_millis(unix_ms: u64) -> String {
+    let secs = (unix_ms / 1000) as i64;
+    let millis = unix_ms % 1000;
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Howard Hinnant 的 civil_from_days：把「1970-01-01 起的天数」还原成公历年月日。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 算法）。
