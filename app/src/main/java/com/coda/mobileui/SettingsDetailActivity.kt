@@ -43,7 +43,6 @@ import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -846,6 +845,10 @@ class SettingsDetailActivity :
                 pickAccent()
             }
 
+            key == KEY_PALETTE_STYLE -> {
+                pickPaletteStyle()
+            }
+
             key == KEY_FONT_SCALE -> {
                 pickFontScale()
             }
@@ -1074,13 +1077,13 @@ class SettingsDetailActivity :
         val sheet = CodaSheet(this).title(title)
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
                 )
             val primary =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     androidx.appcompat.R.attr.colorPrimary,
                     neutral,
@@ -1313,7 +1316,7 @@ class SettingsDetailActivity :
                     text = it
                     textSize = 12f
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             com.google.android.material.R.attr.colorOnSurfaceVariant,
                             android.graphics.Color.GRAY,
@@ -1509,7 +1512,7 @@ class SettingsDetailActivity :
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 11f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurface,
                     android.graphics.Color.BLACK,
@@ -1598,7 +1601,7 @@ class SettingsDetailActivity :
                     return@runOnUiThread
                 }
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -1655,7 +1658,7 @@ class SettingsDetailActivity :
      */
     private fun showChatImportSources() {
         val neutral =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 android.graphics.Color.GRAY,
@@ -1728,7 +1731,7 @@ class SettingsDetailActivity :
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -1944,7 +1947,7 @@ class SettingsDetailActivity :
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val chosen = pendingBackupCategories.toMutableSet()
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -2105,7 +2108,7 @@ class SettingsDetailActivity :
             this.text = text
             textSize = 13f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -2121,7 +2124,7 @@ class SettingsDetailActivity :
             this.text = text
             textSize = 13f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -2141,7 +2144,7 @@ class SettingsDetailActivity :
             isAllCaps = false
             if (danger) {
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         androidx.appcompat.R.attr.colorError,
                         android.graphics.Color.RED,
@@ -2442,7 +2445,7 @@ class SettingsDetailActivity :
                 text = "等待浏览器中完成授权…"
                 textSize = 13f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -2463,7 +2466,7 @@ class SettingsDetailActivity :
                     text = dc.userCode
                     textSize = 28f
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             androidx.appcompat.R.attr.colorPrimary,
                             android.graphics.Color.WHITE,
@@ -2619,7 +2622,7 @@ class SettingsDetailActivity :
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             com.google.android.material.R.attr.colorOnSurfaceVariant,
                             android.graphics.Color.GRAY,
@@ -3172,15 +3175,50 @@ class SettingsDetailActivity :
                 cell.background = accentSwatch(color, index == store.accentIndex && !store.autoColor)
                 cell.contentDescription = SettingsStore.ACCENT_NAMES[index]
                 cell.setOnClickListener {
+                    // 手动选色即关闭自动取色：并明确告诉用户，否则会以为选了却没生效
+                    // （自动取色开着时壁纸取色会盖过手动选择）。
+                    val wasAuto = store.autoColor
                     store.accentIndex = index
                     store.customAccentHex = ""
                     store.autoColor = false
                     sheet.dismiss()
+                    if (wasAuto) snack("已关闭自动取色，改用所选主色")
                     recreate()
                 }
                 grid.addView(cell)
             }
             col.addView(grid)
+            // 当前自定义种子色的三段弧预览：让用户直接看到这套色板长什么样
+            // （纯色圆点看不出容器色与整体观感）。
+            SettingsStore.accentArgb(store.customAccentHex)?.let { seed ->
+                val row =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(16), dp(8), 0)
+                    }
+                row.addView(
+                    PaletteSwatchView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                        setSeed(seed, store.paletteStyle)
+                    },
+                )
+                row.addView(
+                    TextView(this).apply {
+                        text = "当前种子色预览 · ${PaletteStyleLabels.name(store.paletteStyle)}"
+                        textSize = 13f
+                        setPadding(dp(14), 0, 0, 0)
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+                col.addView(row)
+            }
             col.addView(
                 Button(this).apply {
                     text = getString(R.string.appearance_accent_custom)
@@ -3200,6 +3238,96 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
+    /**
+     * 配色风格选择：每种风格用三段弧预览**当前种子色**在该风格下的真实色板。
+     *
+     * 预览用的种子色：有自定义种子色就用它，否则用当前选中的预设色（让用户在没选
+     * 自定义色时也能看出风格差异）。色板在后台线程算，色块算完自动重绘。
+     */
+    private fun pickPaletteStyle() {
+        val seed = previewSeed()
+        val sheet = CodaSheet(this).title("配色风格")
+        sheet.content { col ->
+            com.coda.palette.PaletteStyle.entries.forEach { style ->
+                val selected = style == store.paletteStyle
+                val row =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        isClickable = true
+                    }
+                val swatch =
+                    PaletteSwatchView(this).apply {
+                        layoutParams =
+                            LinearLayout.LayoutParams(dp(44), dp(44))
+                        setSeed(seed, style)
+                    }
+                row.addView(swatch)
+                val texts =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14), 0, 0, 0)
+                    }
+                texts.addView(
+                    TextView(this).apply {
+                        text = PaletteStyleLabels.name(style)
+                        textSize = 16f
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurface,
+                                0xFF1B1B1B.toInt(),
+                            ),
+                        )
+                    },
+                )
+                texts.addView(
+                    TextView(this).apply {
+                        text = PaletteStyleLabels.description(style)
+                        textSize = 12f
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+                row.addView(texts)
+                row.addView(
+                    TextView(this).apply {
+                        text = if (selected) "✓" else ""
+                        textSize = 18f
+                        setPadding(dp(14), 0, 0, 0)
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                androidx.appcompat.R.attr.colorPrimary,
+                                0xFF6750A4.toInt(),
+                            ),
+                        )
+                    },
+                )
+                row.setOnClickListener {
+                    store.paletteStyle = style
+                    sheet.dismiss()
+                    recreate()
+                }
+                col.addView(row)
+            }
+        }
+        sheet.show()
+    }
+
+    /** 三段弧预览用的种子色：自定义种子色优先，否则用当前预设色。 */
+    private fun previewSeed(): Int =
+        SettingsStore.accentArgb(store.customAccentHex)
+            ?: SettingsStore.ACCENT_COLORS[
+                store.accentIndex.coerceIn(SettingsStore.ACCENT_COLORS.indices),
+            ]
+
     /** 色板色块：圆形填充，选中时描边。 */
     private fun accentSwatch(
         color: Int,
@@ -3211,7 +3339,7 @@ class SettingsDetailActivity :
             if (selected) {
                 setStroke(
                     dp(3),
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurface,
                         color,
@@ -3255,10 +3383,13 @@ class SettingsDetailActivity :
                 return
             }
             val color = parsed.toInt() or 0xFF000000.toInt()
+            // 手动选色即关闭自动取色，并明确提示（自动取色开着时会盖过手动选择的颜色）。
+            val wasAuto = store.autoColor
             store.customAccentHex = "#" + expanded.uppercase()
             store.accentIndex = SettingsStore.nearestAccentIndex(color)
             store.autoColor = false
             s.dismiss()
+            if (wasAuto) snack("已关闭自动取色，改用自定义种子色")
             recreate()
         }
         if (into != null) {
@@ -4301,14 +4432,14 @@ class SettingsDetailActivity :
     }
 
     private fun onSurfaceColor(): Int =
-        MaterialColors.getColor(
+        PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurface,
             android.graphics.Color.BLACK,
         )
 
     private fun onSurfaceVariantColor(): Int =
-        MaterialColors.getColor(
+        PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurfaceVariant,
             android.graphics.Color.GRAY,
@@ -4328,7 +4459,7 @@ class SettingsDetailActivity :
             TextView(this).apply {
                 textSize = 14f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurface,
                         android.graphics.Color.BLACK,
@@ -4341,7 +4472,7 @@ class SettingsDetailActivity :
             TextView(this).apply {
                 textSize = 12f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -4534,7 +4665,7 @@ class SettingsDetailActivity :
                 )
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -4673,7 +4804,7 @@ class SettingsDetailActivity :
                 .title(entry.event)
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -4843,7 +4974,7 @@ class SettingsDetailActivity :
             .title("开源许可")
             .content { col ->
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -5190,6 +5321,7 @@ class SettingsDetailActivity :
         /** 接入真实交互的设置键。 */
         const val KEY_AUTO_COLOR = "auto_color"
         const val KEY_ACCENT = "accent"
+        const val KEY_PALETTE_STYLE = "palette_style"
         const val KEY_FONT_SCALE = "font_scale"
         const val KEY_CODE_FONT_SIZE = "code_font_size"
         const val KEY_CODE_THEME_LIGHT = "code_theme_light"

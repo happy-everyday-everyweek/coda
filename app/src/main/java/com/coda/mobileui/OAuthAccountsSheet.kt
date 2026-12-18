@@ -14,7 +14,6 @@ import android.widget.TextView
 import android.widget.Toast
 import com.coda.mobileui.core.OAuthAccounts
 import com.coda.mobileui.core.OAuthProviders
-import com.google.android.material.color.MaterialColors
 import java.util.concurrent.Executors
 
 /**
@@ -46,7 +45,7 @@ class OAuthAccountsSheet(
     private fun color(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(host.window.decorView, attr, fallback)
+    ): Int = PaletteColors.getColor(host.window.decorView, attr, fallback)
 
     /**
      * 主题色缓存（#594）。
