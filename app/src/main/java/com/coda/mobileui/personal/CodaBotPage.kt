@@ -1,6 +1,7 @@
 package com.coda.mobileui.personal
 
 import com.coda.mobileui.Motion
+import com.coda.mobileui.PaletteColors
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -34,7 +35,6 @@ import com.coda.mobileui.topSafeInsetPx
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
-import com.coda.mobileui.PaletteColors
 
 /**
  * Bot 页：主界面内容区里与会话、设置同级的一个页面。

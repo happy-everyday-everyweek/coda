@@ -3182,7 +3182,11 @@ class SettingsDetailActivity :
                     store.customAccentHex = ""
                     store.autoColor = false
                     sheet.dismiss()
-                    if (wasAuto) snack("已关闭自动取色，改用所选主色")
+                    // 用 Toast 而不是 snack：紧跟着 recreate()，Snackbar 挂在旧视图树上
+                    // 会随 Activity 销毁立刻消失。
+                    if (wasAuto) {
+                        Toast.makeText(this@SettingsDetailActivity, "已关闭自动取色，改用所选主色", Toast.LENGTH_SHORT).show()
+                    }
                     recreate()
                 }
                 grid.addView(cell)
@@ -3248,6 +3252,24 @@ class SettingsDetailActivity :
         val seed = previewSeed()
         val sheet = CodaSheet(this).title("配色风格")
         sheet.content { col ->
+            if (store.autoColor) {
+                // 自动取色开着时系统壁纸取色会盖过种子色色板（BaseActivity 的 dynamicColor），
+                // 风格暂时不起作用——在页面上说明，别让用户以为点了没反应。
+                col.addView(
+                    TextView(this).apply {
+                        text = "自动取色已开启：配色风格只作用于手动选的主色，关闭自动取色后生效。"
+                        textSize = 12f
+                        setPadding(0, 0, 0, dp(8))
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+            }
             com.coda.palette.PaletteStyle.entries.forEach { style ->
                 val selected = style == store.paletteStyle
                 val row =
@@ -3311,6 +3333,10 @@ class SettingsDetailActivity :
                     },
                 )
                 row.setOnClickListener {
+                    if (style == store.paletteStyle) {
+                        sheet.dismiss()
+                        return@setOnClickListener
+                    }
                     store.paletteStyle = style
                     sheet.dismiss()
                     recreate()
@@ -3389,7 +3415,10 @@ class SettingsDetailActivity :
             store.accentIndex = SettingsStore.nearestAccentIndex(color)
             store.autoColor = false
             s.dismiss()
-            if (wasAuto) snack("已关闭自动取色，改用自定义种子色")
+            // 同主色选择：紧跟着 recreate()，snack 会随旧视图树消失，改用 Toast。
+            if (wasAuto) {
+                Toast.makeText(this@SettingsDetailActivity, "已关闭自动取色，改用自定义种子色", Toast.LENGTH_SHORT).show()
+            }
             recreate()
         }
         if (into != null) {
