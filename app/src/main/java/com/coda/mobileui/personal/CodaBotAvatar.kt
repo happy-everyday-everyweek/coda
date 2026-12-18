@@ -134,10 +134,17 @@ class CodaBotAvatar @JvmOverloads constructor(
         loadScaled(uri)
     }
 
+    override fun onDetachedFromWindow() {
+        // 视图离屏后作废在途皮肤请求：不再让 postDelayed 重试链持有本视图，
+        // 也不把迟到结果套到回收后的实例上（在途请求靠 SkinRequest 令牌过滤，
+        // OCR #922 low）。
+        skinRequest.invalidate()
+        super.onDetachedFromWindow()
+    }
+
     fun load(profile: CodaBotProfile) {
         // 皮肤解析要读皮肤目录（#922）：放后台做，结果回到主线程再换。
         // 期间沿用当前皮肤/图片，不闪空白。
-        // 令牌在主线程自增、在回调（也回到主线程）里比对，无需 volatile。
         skinRequest.request(context, profile.avatarSkinId, current = { skin }) { next ->
             // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
             // 不按 isAttachedToWindow 过滤（OCR #922 high）：CodaBotPage 在 addView 之前

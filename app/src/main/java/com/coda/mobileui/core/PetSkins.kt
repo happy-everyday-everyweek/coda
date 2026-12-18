@@ -112,24 +112,33 @@ object PetSkins {
      * 进程内预热：在后台把皮肤库加载进内存，之后主线程的 [all]/[resolve] 直接命中缓存。
      *
      * 应用启动时调用一次即可；重复调用是廉价的（命中 [cache]/指纹节流）。
+     *
+     * 线程约定：任意线程可调。被拒后的延迟重试一律 post 到主线程（[mainHandler]），
+     * 本方法不交付任何结果，也不会在调用线程上读盘（OCR #922 low）。
      */
     fun prime(ctx: Context) {
         val app = ctx.applicationContext
         // prime 被 Bg 拒绝时任务根本不会执行，连任务里的失败日志都打不出来：
         // 缓存整场会话都不会预热，之后每次主线程 all()/resolve() 都只拿得到空列表/占位皮肤
         // （OCR #922 medium）。用 tryRun 把「没排上队」这条信号打到调用方这一侧。
-        val queued =
-            Bg.tryRun {
-                runCatching { load(app) }.onFailure { e ->
-                    AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
-                }
-            }
-        if (!queued) {
+        if (!submitPrime(app)) {
             // 冷启动窗口正是队列最饱和的时刻：与 resolveCooperatively 对齐，
             // 被拒后按小预算延迟重试，而不是整场会话只拿占位（OCR #922 medium）。
             primeRetry(app, attempt = 0)
         }
     }
+
+    /**
+     * [prime] 的任务体：被拒返回 false，加载失败只记日志。
+     *
+     * prime 与 primeRetry 共用，避免预热逻辑与失败日志各写一遍后漂移（OCR #922 low）。
+     */
+    private fun submitPrime(app: Context): Boolean =
+        Bg.tryRun {
+            runCatching { load(app) }.onFailure { e ->
+                AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
 
     /** [prime] 被拒后的延迟重试：预算同 [resolveCooperatively]，避免队列长期饱和时无限重排。 */
     private fun primeRetry(
@@ -339,7 +348,10 @@ object PetSkins {
                     // 独立的一次性标志：all() 已先消费掉 warnMainThreadOnce，
                     // 再共用它的话这条 resolve 专属日志永远打不出来（OCR #922 low）。
                     if (PetSkinsThreadPolicy.warnResolveOnce()) {
-                        AppLog.w(TAG, "resolve() 在主线程调用且缓存未就绪：返回占位皮肤（#922）")
+                        // 区分「还没加载完」与「加载完但确实为空」（内置资产全读失败）：
+                        // 两种状态都返回占位，但排查方向完全不同（OCR #922 low）。
+                        val state = if (cached() == null) "缓存未就绪" else "皮肤库为空"
+                        AppLog.w(TAG, "resolve() 在主线程调用且$state：返回占位皮肤（#922）")
                     }
                     return placeholder
                 }
@@ -518,7 +530,13 @@ object PetSkins {
         if (wait > 0 && lastEmptyReloadAt != 0L) {
             // 限频窗口还没过：轮询间隔封顶在 RETRY_DELAY_MS，别让等待方干等整个窗口
             // （OCR #922 medium：限频静默返回会让这次请求永远停在占位）。
-            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt, onReloaded) }, minOf(wait, RETRY_DELAY_MS))
+            // 轮询同样受重试预算约束：否则空库期间会留下一条永不结束的 postDelayed 链，
+            // 一直扣住 onReloaded 与调用方闭包（OCR #922 medium）。
+            if (attempt >= MAX_RETRIES) {
+                AppLog.w(TAG, "空库重载等待超出重试预算，放弃本次轮询")
+                return
+            }
+            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt + 1, onReloaded) }, minOf(wait, RETRY_DELAY_MS))
             return
         }
         val queued =
@@ -569,33 +587,7 @@ object PetSkins {
             effects = emptyMap(),
             accessories = emptyMap(),
             states = emptyMap(),
-            interactions =
-                PetInteractions(
-                    notice = "",
-                    pet = "",
-                    petEnd = "",
-                    press = "",
-                    boopEnd = "",
-                    held = "",
-                    heldStill = "",
-                    drop = "",
-                    blink = "",
-                    join = "",
-                    leave = "",
-                    appear = "",
-                    vanish = "",
-                    hop = "",
-                    land = "",
-                    blinkPose = "",
-                    landDust = "",
-                    walkLeft = emptyList(),
-                    walkRight = emptyList(),
-                    lookLeft = "",
-                    lookRight = "",
-                    lookUp = "",
-                    lookDown = "",
-                    lookCenter = "",
-                ),
+            interactions = PetInteractions.EMPTY,
             props = emptyMap(),
         )
     }
@@ -711,6 +703,14 @@ internal object PetSkinsThreadPolicy {
  * 只在主线程使用（与各视图的 UI 状态一致）。
  */
 internal class SkinRequest {
+    /**
+     * 代际令牌。
+     *
+     * 约定：request()/invalidate() 在主线程调用；但 [isCancelled] 会在
+     * resolveCooperatively 的后台线程/重试链里求值，故加 @Volatile，
+     * 让误用时的行为至少是「读到新值」而不会是永久的脏读（OCR #922 medium）。
+     */
+    @Volatile
     private var token = 0
 
     /**

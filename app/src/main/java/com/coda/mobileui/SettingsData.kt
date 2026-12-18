@@ -286,7 +286,10 @@ object SettingsData {
      * 空快照视为「没有」：预热失败会落一份空列表（[SnapshotFallback]），若让它压过
      * 内存兜底，用户会被锁在错误页上，而内存里其实有一份能用的皮肤库（OCR #922 medium）。
      */
-    private fun cachedPets(): List<PetSkin>? = cachedPetsSnapshot()?.takeIf { it.isNotEmpty() } ?: PetSkins.cached()
+    private fun cachedPets(): List<PetSkin>? = cachedPetsFromSnapshot(cachedPetsSnapshot())
+
+    /** 快照 → 可用皮肤列表：空快照视为「没有」，退回 PetSkins 内存兜底（OCR #922 low）。 */
+    private fun cachedPetsFromSnapshot(snapshot: List<PetSkin>?): List<PetSkin>? = snapshot?.takeIf { it.isNotEmpty() } ?: PetSkins.cached()
 
     /**
      * 只看页面快照本身，不含 PetSkins 的内存兜底。
@@ -413,8 +416,7 @@ object SettingsData {
      * 快照已落空（且无内存兜底）返回 [Unavailable]，否则返回非空列表 [Ready]。
      * 各页各写一遍这段判定，容易在改文案或重试键时只改到一处。
      *
-     * 注意：这不是纯读取——快照为空但内存兜底可用时，会顺手清掉 PETS 的失败记录
-     * （仅在主线程渲染路径调用）。
+     * 纯读取：不修改任何快照或失败记录（清理交给写路径，OCR #922 low）。
      */
     private sealed interface SkinsView {
         object Loading : SkinsView
@@ -430,22 +432,14 @@ object SettingsData {
         // 只读一次快照（OCR #922 low）：分成两次读时，中间后台 prewarm 可能刚写入非空
         // 快照，第二次读返回非 null，就会误判成「快照为空但内存也没有」而闪一下错误页。
         val snapshot = cachedPetsSnapshot()
-        val skins = snapshot?.takeIf { it.isNotEmpty() } ?: PetSkins.cached()
-        if (skins == null) {
-            // 快照存在但为空、且内存兜底也没有：说明预热失败过，应显示不可用（带失败原因），
-            // 而不是永远停在「正在读取」——否则 reasonFor 的文案在正是它要解释的场景里
-            // 永远显示不出来（OCR #922 medium）。
+        val skins = cachedPetsFromSnapshot(snapshot)
+        // skins 为 null（快照缺失/为空且内存兜底也没有）与为空（内存兜底返回空列表）
+        // 两种情况的判定结果完全一致：快照已落空（预热真的交付了空库）才算「不可用」，
+        // 否则一律按加载态处理，等预热完成后由 onDone 重绘再判定，避免预热窗口内
+        // 闪一下错误页（OCR #922 medium/low，两个分支合并到一处防漂移）。
+        if (skins.isNullOrEmpty()) {
             return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
         }
-        // 快照已落空（预热真的交付了空库）才算「不可用」；快照还没落时内存空列表
-        // 只说明「还没读到」，按加载态处理，等预热完成后由 onDone 重绘再判定，
-        // 避免预热窗口内闪一下「皮肤资源不可用」错误页（OCR #922 low）。
-        if (skins.isEmpty()) {
-            return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
-        }
-        // 快照为空、本次靠内存兜底渲染：清掉与实际状态不符的失败记录（OCR #922 low）。
-        // 否则 hasSnapshot 已为 true、页面又渲染 Ready，失败原因会一直挂着且没有任何刷新入口。
-        if (snapshot != null && snapshot.isEmpty()) SnapshotFallback.clearReason(SnapshotKeys.PETS)
         return SkinsView.Ready(skins)
     }
 
@@ -463,8 +457,9 @@ object SettingsData {
         return SettingsPage(
             title,
             listOf(
-                petsUnavailableRow("内置皮肤加载失败，请重装应用"),
-                SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
+                // petsUnavailableRow 本身已带 settings_reload:PETS 动作，不再重复放一行「重新读取」
+                // 触发同一动作（OCR #922 low）。
+                petsUnavailableRow("内置皮肤加载失败，请重装应用（如果只是暂时读取失败，点这里重读）"),
             ),
         )
     }
@@ -546,7 +541,10 @@ object SettingsData {
      * 皮肤选择器刚用 [com.coda.mobileui.core.PetSkins.allAsync] 读完列表，
      * 若走 [invalidateSnapshots] 再让 [prewarm] 重读一遍，等于刚读过的 7 份内置资产
      * 加自定义 manifest 又读一次。这里直接用手里这份结果更新快照与失败原因。
-     * 在主线程调用（选择器回调所在线程）；快照缓存是并发的，与 prewarm 的后台写入互不干扰。
+     * 在主线程调用（选择器回调所在线程）；快照缓存是并发的（内存安全），但与 prewarm 的
+     * 后台写入是「后写覆盖」：若在途的 prewarm 晚于本次 publish 落盘，会用旧结果覆盖这里
+     * 刚写的新快照（极端情况是瞬时 IO 失败落的空快照）。已知取舍：TTL 过期后再次渲染会
+     * 重新预热，用户也可通过兜底页的重新读取恢复（OCR #922 low）。
      */
     fun publishPets(skins: List<PetSkin>) {
         // 空列表只由预热失败经 SnapshotFallback 落：发布侧写空会留下一份无原因的

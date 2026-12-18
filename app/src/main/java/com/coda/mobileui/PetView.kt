@@ -352,7 +352,13 @@ class PetView(
         paint.alpha = 255
     }
 
-    /** 挂载自愈：仍处于占位且 owner 没注入真实形象时，解析默认形象（OCR #922）。 */
+    /**
+     * 挂载自愈：仍处于占位且 owner 没注入真实形象时，解析默认形象（OCR #922）。
+     *
+     * 宽限期只是把自愈推后，并不与 owner 的请求协同：Bg 队列饱和时 owner 的解析
+     * 仍可能排在自愈之后，从而短暂闪过一次默认形象（最终状态仍正确）。这是已知
+     * 取舍，换的是「调用方漏注入时宠物不会永远空着」（OCR #922 low）。
+     */
     private fun runSelfHeal() {
         // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
         if (!PetSkinsThreadPolicy.isBlank(skin)) return
@@ -398,6 +404,10 @@ class PetView(
         // hold(false) -> pump() -> onTick() 会在末尾再 scheduleTick 一次，
         // 所以真正脱离窗口后必须最后再取消一遍。
         removeCallbacks(ticker)
+        // 作废在途的自愈请求（已提交的比未触发的更该撤）：迟到的默认形象不能
+        // 写进已脱离的视图，回调闭包也不再扣住本视图（OCR #922 medium）。
+        // 重新挂载时 onAttachedToWindow 会重新武装自愈，恢复不受影响。
+        selfHeal.invalidate()
         // 未触发的自愈任务不能带着对视图的引用留在队列里（OCR #922 medium）。
         removeCallbacks(selfHealRunnable)
     }
