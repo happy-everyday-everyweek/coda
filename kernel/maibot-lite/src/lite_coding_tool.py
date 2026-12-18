@@ -304,10 +304,17 @@ def _timeout_seconds(raw: Any) -> int:
         value = _duration_seconds(str(raw))
         if value is None:
             return _DEFAULT_TERMINAL_TIMEOUT
-    return value if value > 0 else _DEFAULT_TERMINAL_TIMEOUT
+    if value <= 0:
+        return _DEFAULT_TERMINAL_TIMEOUT
+    # 与 get_terminal_spec() 声明的 maximum 对齐：宿主侧 runContextCommand 也有
+    # 同一夹紧，这里不让 Python 侧依赖另一端的兜底。
+    return min(value, _MAX_TERMINAL_TIMEOUT)
 
+
+_MAX_TERMINAL_TIMEOUT = 30
 
 _UNIT_SECONDS = {
+    "ms": 0.001,
     "h": 3600,
     "小时": 3600,
     "m": 60,
@@ -335,7 +342,8 @@ def _duration_seconds(text: str) -> Optional[int]:
     lower = stripped.lower()
     # 数字部分允许小数（"0.5h" 是 1800 秒，不能被当成 "5h"）；单位备选里
     # 必须有裸 "分"，否则 "2分" / "1分30秒" 会匹配不到分钟、只留秒（OCR 5 轮）。
-    pattern = r"(-?\d+(?:\.\d+)?)\s*(小时|分钟|分|秒|h|m|s)"
+    # `ms` 必须排在 `m` 前面：否则 "500ms" 会匹配成 500 分钟（OCR 6 轮）。
+    pattern = r"(-?\d+(?:\.\d+)?)\s*(小时|分钟|分|秒|ms|h|m|s)"
     total = 0.0
     matched = 0
     for match in re.finditer(pattern, lower):
@@ -344,12 +352,15 @@ def _duration_seconds(text: str) -> Optional[int]:
     # 一个单位都没认出来 → 不知道说的是多久，交给默认值。
     if not matched:
         return None
-    # 还有没被任何匹配吃掉的数字，说明这串不是我们理解的时长（如 "半5分钟"），
-    # 宁可整体退回默认，也不要用残留数字重新解读出一个错误的时长。
+    # 还有没被匹配吃掉的字符（如 "半5分钟" 剩下的「半」），说明这串不是我们
+    # 理解的时长，整体退回默认——只查数字会放过残留的汉字。
     residual = re.sub(pattern, "", lower)
-    if re.search(r"\d", residual):
+    if residual.strip():
         return None
-    return int(total)
+    if total <= 0:
+        return int(total)
+    # 亚秒级（如 "500ms"）向上取到 1 秒，而不是取整成 0 再被调用方当成非法值。
+    return max(1, int(total))
 
 
 def configure_host_controller(controller: Any) -> None:

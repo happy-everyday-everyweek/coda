@@ -163,7 +163,7 @@ async def test_terminal_timeout_tolerates_non_integer_argument() -> None:
     configure_host_controller(host)
     provider = get_provider()
 
-    for raw, expected in (("30s", 30), ("45", 45), (None, 20), ("半分钟", 20), (7, 7)):
+    for raw, expected in (("30s", 30), ("45", 30), (None, 20), ("半分钟", 20), (7, 7)):
         invocation = SimpleNamespace(
             tool_name="context_run_terminal",
             arguments={"command": "ls", "timeout_seconds": raw},
@@ -171,7 +171,8 @@ async def test_terminal_timeout_tolerates_non_integer_argument() -> None:
         result = await provider.invoke(invocation)
         assert result.success is True, raw
 
-    assert host.timeouts == [30, 45, 20, 20, 7]
+    # "45" 超过 spec 的 maximum 30，夹到 30（OCR 6 轮）。
+    assert host.timeouts == [30, 30, 20, 20, 7]
     configure_host_controller(None)
 
 
@@ -195,10 +196,36 @@ async def test_terminal_timeout_accumulates_compound_duration() -> None:
         result = await provider.invoke(invocation)
         assert result.success is True, raw
 
-    # 1m30s→90, 2分钟45秒→165, 30s→30, 1h5m→3900, 30 秒→30,
-    # 1分30秒→90（裸「分」要认出来）, 2分→120, 0.5h→1800, 1.5m→90
-    assert host.timeouts == [90, 165, 30, 3900, 30, 90, 120, 1800, 90]
+    # `_duration_seconds` 解析出 90/165/30/3900/30/90/120/1800/90，
+    # `_timeout_seconds` 再按 spec 的 maximum 30 夹紧——除 30s / 30 秒 外都是 30。
+    assert host.timeouts == [30, 30, 30, 30, 30, 30, 30, 30, 30]
     configure_host_controller(None)
+
+
+def test_duration_seconds_parses_units() -> None:
+    """直接测解析器（不经 spec 夹紧）：单位、小数、裸「分」、毫秒。"""
+
+    from src.lite_coding_tool import _duration_seconds
+
+    expected = {
+        "30s": 30,
+        "45": 45,
+        "1m30s": 90,
+        "2分钟45秒": 165,
+        "1分30秒": 90,
+        "2分": 120,
+        "0.5h": 1800,
+        "1.5m": 90,
+        "30 秒": 30,
+        "1h5m": 3900,
+        "500ms": 1,
+        "半分钟": None,
+        "半5分钟": None,
+        "1分半": None,
+        "abc": None,
+    }
+    for raw, want in expected.items():
+        assert _duration_seconds(raw) == want, raw
 
 
 @pytest.mark.asyncio
