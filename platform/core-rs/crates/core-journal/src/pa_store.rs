@@ -430,6 +430,183 @@ impl PaStore {
         Ok(out)
     }
 
+    /// 追加一条审计记录。与 Node `appendAudit` 同语义：整条 entry 存进 `data` 列，
+    /// 同时把常用字段拆出来建索引；返回带 `id` 的完整记录。
+    pub fn append_audit(&mut self, entry: &Value) -> Result<Value, JournalError> {
+        self.ensure_open()?;
+        let text = serde_json::to_string(entry)
+            .map_err(|error| JournalError::Storage(error.to_string()))?;
+        let result_state = entry
+            .get("result")
+            .and_then(|result| result.get("state"))
+            .and_then(Value::as_str)
+            .map(|value| value.to_string());
+        self.conn.execute(
+            "INSERT INTO pa_audit (at, actor, action, decision, source_node, target_node, target_session_id, command_id, result_state, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                entry.get("at").and_then(Value::as_str).unwrap_or(""),
+                entry.get("actor").and_then(Value::as_str).unwrap_or(""),
+                entry.get("action").and_then(Value::as_str).unwrap_or(""),
+                entry.get("decision").and_then(Value::as_str).unwrap_or(""),
+                entry.get("sourceNode").and_then(Value::as_str).unwrap_or(""),
+                entry.get("targetNode").and_then(Value::as_str),
+                entry.get("targetSessionId").and_then(Value::as_str),
+                entry.get("commandId").and_then(Value::as_str),
+                result_state,
+                text,
+            ],
+        )?;
+        let mut out = entry.clone();
+        object_set(
+            &mut out,
+            "id",
+            serde_json::json!(self.conn.last_insert_rowid()),
+        );
+        Ok(out)
+    }
+
+    /// 查询审计记录（按 `at DESC, id DESC`）。过滤与分页规则同 Node `listAudit`。
+    pub fn list_audit(
+        &self,
+        limit: Option<i64>,
+        offset: Option<i64>,
+        actor: Option<&str>,
+        action: Option<&str>,
+        command_id: Option<&str>,
+        since: Option<&str>,
+    ) -> Result<Vec<Value>, JournalError> {
+        self.ensure_open()?;
+        let safe_limit = limit.map(|value| value.clamp(1, 500)).unwrap_or(50);
+        let safe_offset = offset.filter(|value| *value > 0).unwrap_or(0);
+        let mut clauses: Vec<&str> = Vec::new();
+        if actor.is_some() {
+            clauses.push("actor = ?");
+        }
+        if action.is_some() {
+            clauses.push("action = ?");
+        }
+        if command_id.is_some() {
+            clauses.push("command_id = ?");
+        }
+        if since.is_some() {
+            clauses.push("at >= ?");
+        }
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT data FROM pa_audit{where_clause} ORDER BY at DESC, id DESC LIMIT ? OFFSET ?"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(value) = actor {
+            bound.push(value.to_string().into());
+        }
+        if let Some(value) = action {
+            bound.push(value.to_string().into());
+        }
+        if let Some(value) = command_id {
+            bound.push(value.to_string().into());
+        }
+        if let Some(value) = since {
+            bound.push(value.to_string().into());
+        }
+        bound.push(safe_limit.into());
+        bound.push(safe_offset.into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(parse_json(&row?, "audit")?);
+        }
+        Ok(out)
+    }
+
+    /// 统计审计记录数（过滤规则同 Node `countAudit`：只看 actor / action / commandId）。
+    pub fn count_audit(
+        &self,
+        actor: Option<&str>,
+        action: Option<&str>,
+        command_id: Option<&str>,
+    ) -> Result<i64, JournalError> {
+        self.ensure_open()?;
+        let mut clauses: Vec<&str> = Vec::new();
+        if actor.is_some() {
+            clauses.push("actor = ?");
+        }
+        if action.is_some() {
+            clauses.push("action = ?");
+        }
+        if command_id.is_some() {
+            clauses.push("command_id = ?");
+        }
+        let where_clause = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!("SELECT COUNT(*) AS count FROM pa_audit{where_clause}");
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(value) = actor {
+            bound.push(value.to_string().into());
+        }
+        if let Some(value) = action {
+            bound.push(value.to_string().into());
+        }
+        if let Some(value) = command_id {
+            bound.push(value.to_string().into());
+        }
+        let count: i64 = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(bound), |row| row.get(0))?;
+        Ok(count)
+    }
+
+    /// 写入一次性确认记录；已存在则不改（`INSERT OR IGNORE`）。
+    /// 返回是否真的插入了（Node `insertAck` 的 `changes > 0`）。
+    pub fn insert_ack(
+        &mut self,
+        profile_id: &str,
+        notice_version: &str,
+        acknowledged_at: &str,
+        acknowledged_by: &str,
+    ) -> Result<bool, JournalError> {
+        self.ensure_open()?;
+        let changes = self.conn.execute(
+            "INSERT OR IGNORE INTO pa_ack (profile_id, notice_version, acknowledged_at, acknowledged_by) VALUES (?, ?, ?, ?)",
+            params![profile_id, notice_version, acknowledged_at, acknowledged_by],
+        )?;
+        Ok(changes > 0)
+    }
+
+    /// 读取确认记录（与 Node `getAck` 同形：没有则返回 `None`）。
+    pub fn get_ack(
+        &self,
+        profile_id: &str,
+        notice_version: &str,
+    ) -> Result<Option<Value>, JournalError> {
+        self.ensure_open()?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT profile_id AS profileId, notice_version AS noticeVersion, acknowledged_at AS acknowledgedAt, acknowledged_by AS acknowledgedBy FROM pa_ack WHERE profile_id = ? AND notice_version = ?",
+                params![profile_id, notice_version],
+                |row| {
+                    Ok(serde_json::json!({
+                        "profileId": row.get::<_, String>(0)?,
+                        "noticeVersion": row.get::<_, String>(1)?,
+                        "acknowledgedAt": row.get::<_, String>(2)?,
+                        "acknowledgedBy": row.get::<_, String>(3)?,
+                    }))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// 关闭连接。按值接收 `self`：rusqlite 的 `close` 要消费 `Connection`，
     /// 从 `&mut` 里移不出来，所以这里直接收下整个 store。
     pub fn close(mut self) -> Result<(), JournalError> {

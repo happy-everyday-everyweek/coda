@@ -200,9 +200,9 @@ const BOUNDARY = {
     note: "旧 Android messages.json 导出迁移，与 canonical 迁移共用同一套映射与落库",
   },
   "pa/audit.mjs": {
-    status: "reference",
-    rustPaths: [],
-    reason: "PA 审计日志写入/查询；pa_store 已有 pa_audit 表与 schema，查询接口归 S2-0208 切换时补",
+    status: "rust",
+    rustPaths: ["core-journal/src/pa_audit.rs", "core-journal/src/pa_store.rs"],
+    note: "PA 自主提示、一次性确认与行动审计（PA-105），含参数摘要脱敏与 Node 对拍",
   },
   "pa/runner.mjs": {
     status: "reference",
