@@ -509,7 +509,7 @@ class MainActivity : BaseActivity() {
                 }
             },
         )
-        // 初始态：新会话且未选工作区时胶囊是「运行位置」，否则是模型名。
+        // 初始态：键盘还没弹，胶囊先是「运行位置」，键盘一显出来就切模型（#1099）。
         syncHeaderPill()
         applyWideLayout()
         // 有 Shizuku 就顺手把自己这份无障碍服务打开；没有就安静跳过。
@@ -606,6 +606,9 @@ class MainActivity : BaseActivity() {
             if (visible != imeVisible) {
                 imeVisible = visible
                 updateSwipeIntercept()
+                // 键盘显隐是胶囊切换上下文的信号（#1099）：焦点监听器收不到
+                // 「按返回键收起键盘」这件事，只能靠这里。
+                refreshPillContext()
             }
             insets
         }
@@ -651,8 +654,8 @@ class MainActivity : BaseActivity() {
             // 提示条存活的持久入口。队列空才走双态选择。
             if (deferredRequests.isNotEmpty()) {
                 showDeferredSnackbar()
-            } else if (isRunTargetMode()) {
-                // 双态：新会话且未选工作区时是运行位置选择器，其余情况是模型选择器。
+            } else if (pillShowsRunTarget) {
+                // 双态跟着输入框焦点走（#1099）：收起键盘时是运行位置，聚焦打字时是模型。
                 toggleRunTargetPanel()
             } else {
                 toggleModelPanel()
@@ -6343,28 +6346,103 @@ class MainActivity : BaseActivity() {
      */
     private var pendingNewSession = false
 
-    /** 当前是否处于「运行位置」态：新对话且还没选工作区。 */
-    private fun isRunTargetMode(): Boolean = composerWorkspace == null && (pendingNewSession || zc.currentSessionId == null)
+    /**
+     * 胶囊此刻表示「运行位置」还是「模型」（#1099）。
+     *
+     * 收起键盘时是「这次在哪跑」，正在打字时换成「这次用什么模型」。两个设置
+     * 不再互相挤占同一个位置。
+     */
+    private var pillShowsRunTarget = true
 
-    /** 按当前状态刷新胶囊文案：新对话显示运行地点，已有会话显示模型。 */
-    private fun syncHeaderPill() {
-        val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
-        // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
-        // 指示，点它就重新弹出继续处理入口。
-        if (deferredRequests.isNotEmpty()) {
-            label.text = "待确认 ${deferredRequests.size} 个请求"
+    /** 初始上下文是否已确定：用来把启动时那次自动聚焦和真正的用户操作区分开。 */
+    private var pillContextSettled = false
+
+    /**
+     * 重算胶囊上下文；状态没变就不动，避免每次焦点抖动都闪一下。
+     *
+     * 判定用 [imeVisible] 而不是 `inputMessage.hasFocus()`：Android 上按返回键
+     * 或点空白处收起键盘并不会清除 EditText 的焦点，用 `hasFocus()` 会得到
+     * 「一直在打字」，收起键盘后胶囊永远回不到运行位置。本文件里
+     * [updateSwipeIntercept] 早就按「IME 可见性才是失焦的真信号」在处理，
+     * 这里沿用同一套信号源。
+     */
+    private fun refreshPillContext() {
+        val wantRunTarget = !imeVisible
+        if (wantRunTarget == pillShowsRunTarget) return
+        pillShowsRunTarget = wantRunTarget
+        // 启动时键盘弹出会带来第一次变化，这一次只是把初始态定下来，不是用户操作：
+        // 直接落文案，别让首帧淡入淡出像卡了一下。
+        // 有待确认请求时文案也不随上下文变（#1099 第 4 条）：内容没变就别闪。
+        if (!pillContextSettled || deferredRequests.isNotEmpty()) {
+            pillContextSettled = true
+            syncHeaderPill()
             return
         }
-        label.text =
-            if (isRunTargetMode()) {
+        crossFadePill()
+    }
+
+    /**
+     * 换文案时淡出再淡入（#1099）：直接换字会像卡了一下。
+     *
+     * 时长取 [Motion.QUICK]，与胶囊其它状态切换同一档。从当前 alpha 继续淡出，
+     * 不先把 alpha 拉回 1f：上一次淡入还没走完就再次切换时，强行归位会让旧文案
+     * 先跳成全不透明再淡出，看起来像闪了一下。
+     */
+    private fun crossFadePill() {
+        val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
+        label.animate().cancel()
+        val fadeOut = label.animate()
+        fadeOut
+            .alpha(0f)
+            .setDuration(Motion.QUICK)
+            .withEndAction {
+                syncHeaderPill()
+                label
+                    .animate()
+                    .alpha(1f)
+                    .setDuration(Motion.QUICK)
+                    .start()
+            }.start()
+    }
+
+    /** 按当前状态刷新胶囊文案：未聚焦显示运行地点，聚焦后显示模型。 */
+    private fun syncHeaderPill() {
+        val label = findViewById<TextView>(R.id.tv_header_pill) ?: return
+        val pill = findViewById<View>(R.id.header_pill)
+        // 有暂缓请求时胶囊显示待处理数（#745）：这是 Snackbar 之外的持久可见
+        // 指示，点它就重新弹出继续处理入口。焦点切换不能把这条盖掉。
+        if (deferredRequests.isNotEmpty()) {
+            // 可见文案也要走资源：只本地化读屏描述会让英文界面看到中文标签。
+            // 英文要分单复数（1 request / 2 requests），统一走 plurals。
+            label.text =
+                resources.getQuantityString(
+                    R.plurals.pill_deferred_label,
+                    deferredRequests.size,
+                    deferredRequests.size,
+                )
+            pill?.contentDescription =
+                resources.getQuantityString(
+                    R.plurals.pill_action_deferred,
+                    deferredRequests.size,
+                    deferredRequests.size,
+                )
+            return
+        }
+        if (pillShowsRunTarget) {
+            val device =
                 com.coda.mobileui.core.DeviceStore
                     .all(this)
                     .firstOrNull { it.id == composerDeviceId }
                     ?.name
                     ?: getString(R.string.run_target_this_device)
-            } else {
-                modelPillLabel.ifEmpty { getString(R.string.default_model) }
-            }
+            label.text = device
+            // 读屏要能区分两个动作：只说设备名，听不出点下去会做什么。
+            pill?.contentDescription = getString(R.string.pill_action_run_target, device)
+        } else {
+            val model = modelPillLabel.ifEmpty { getString(R.string.default_model) }
+            label.text = model
+            pill?.contentDescription = getString(R.string.pill_action_model, model)
+        }
     }
 
     /**
