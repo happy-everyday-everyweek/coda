@@ -332,13 +332,24 @@ def _duration_seconds(text: str) -> Optional[int]:
     # 纯数字（可带负号）没有单位，按秒。
     if re.fullmatch(r"-?\d+", stripped):
         return int(stripped)
-    total = 0
+    lower = stripped.lower()
+    # 数字部分允许小数（"0.5h" 是 1800 秒，不能被当成 "5h"）；单位备选里
+    # 必须有裸 "分"，否则 "2分" / "1分30秒" 会匹配不到分钟、只留秒（OCR 5 轮）。
+    pattern = r"(-?\d+(?:\.\d+)?)\s*(小时|分钟|分|秒|h|m|s)"
+    total = 0.0
     matched = 0
-    for number, unit in re.findall(r"(-?\d+)\s*(小时|分钟|秒|h|m|s)", stripped.lower()):
-        total += int(number) * _UNIT_SECONDS[unit]
+    for match in re.finditer(pattern, lower):
+        total += float(match.group(1)) * _UNIT_SECONDS[match.group(2)]
         matched += 1
     # 一个单位都没认出来 → 不知道说的是多久，交给默认值。
-    return total if matched else None
+    if not matched:
+        return None
+    # 还有没被任何匹配吃掉的数字，说明这串不是我们理解的时长（如 "半5分钟"），
+    # 宁可整体退回默认，也不要用残留数字重新解读出一个错误的时长。
+    residual = re.sub(pattern, "", lower)
+    if re.search(r"\d", residual):
+        return None
+    return int(total)
 
 
 def configure_host_controller(controller: Any) -> None:

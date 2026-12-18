@@ -187,7 +187,7 @@ async def test_terminal_timeout_accumulates_compound_duration() -> None:
     configure_host_controller(host)
     provider = get_provider()
 
-    for raw in ("1m30s", "2分钟45秒", "30s", "1h5m", "30 秒"):
+    for raw in ("1m30s", "2分钟45秒", "30s", "1h5m", "30 秒", "1分30秒", "2分", "0.5h", "1.5m"):
         invocation = SimpleNamespace(
             tool_name="context_run_terminal",
             arguments={"command": "ls", "timeout_seconds": raw},
@@ -195,7 +195,9 @@ async def test_terminal_timeout_accumulates_compound_duration() -> None:
         result = await provider.invoke(invocation)
         assert result.success is True, raw
 
-    assert host.timeouts == [90, 165, 30, 3900, 30]
+    # 1m30s→90, 2分钟45秒→165, 30s→30, 1h5m→3900, 30 秒→30,
+    # 1分30秒→90（裸「分」要认出来）, 2分→120, 0.5h→1800, 1.5m→90
+    assert host.timeouts == [90, 165, 30, 3900, 30, 90, 120, 1800, 90]
     configure_host_controller(None)
 
 
