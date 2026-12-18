@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import org.json.JSONArray
@@ -179,7 +180,10 @@ object DataBackup {
                     totals.value.entries > 0 -> (count * 100 / totals.value.entries).coerceIn(0, 100)
                     else -> -1
                 }
-            val now = System.currentTimeMillis()
+            // 单调钟（与 BackupProgressSheet 同款）：System.currentTimeMillis 会被
+            // NTP/手动改时间往回拨，now - lastReportAt 变负，时间窗口内的回调全被
+            // 判成「没到时间」丢掉，条目行冻结到墙钟追上来为止。
+            val now = SystemClock.uptimeMillis()
             val crossed = pct >= 0 && pct != lastPercent
             if (!crossed && now - lastReportAt < PROGRESS_INTERVAL_MS) return
             lastReportAt = now
@@ -482,14 +486,16 @@ object DataBackup {
     fun declaredUncompressedBytes(staged: StagedPackage): Long? =
         runCatching {
             ZipFile(staged.file).use { zip ->
-                val entries =
-                    zip
-                        .entries()
-                        .asSequence()
-                        .filterNot { it.isDirectory }
-                        .toList()
-                if (entries.any { it.size < 0 }) return@runCatching null
-                entries.sumOf { it.size }
+                // 流式累加，未知 size 即短路：不必把最多 20 万个 ZipEntry 物化成列表。
+                var total = 0L
+                val it = zip.entries()
+                while (it.hasMoreElements()) {
+                    val e = it.nextElement()
+                    if (e.isDirectory) continue
+                    if (e.size < 0) return@runCatching null
+                    total += e.size
+                }
+                total
             }
         }.getOrNull()
 
@@ -884,7 +890,9 @@ object DataBackup {
 
             fun report(name: String) {
                 val pct = if (toRestore > 0) (count * 100 / toRestore).coerceIn(0, 100) else -1
-                val now = System.currentTimeMillis()
+                // 单调钟：墙钟回拨会让 now - lastReportAt 变负，时间窗口内的回调
+                // 全被丢掉（见 BackupProgressSheet.progress 的同款说明）。
+                val now = SystemClock.uptimeMillis()
                 // 与导出侧同一套节流：跨整百分点必定上报；百分比未知（分母算不出）
                 // 时退回纯时间节流。旧写法 `pct < 0 || …` 会在未知分母时把所有回调
                 // 都丢掉，界面连「正在恢复某个条目」都看不到。

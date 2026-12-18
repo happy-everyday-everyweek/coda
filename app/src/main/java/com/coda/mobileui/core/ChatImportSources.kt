@@ -188,41 +188,24 @@ internal object ChatImportSources {
         val degradations = Interchange.Degradations()
         var imported = 0
         var skipped = 0
-        return runCatching {
-            val docs = mutableListOf<Interchange.Document>()
-            if (isZip(file)) {
-                ZipFile(file).use { zip ->
-                    collectFromZip(zip, adapterId, limit, reasons, docs, degradations, onProgress, isCancelled)
-                }
+        var done = 0
+        // 流式：每解析出一份文档就立刻转历史、建会话、丢弃，堆里任一时刻只有
+        // 当前这一份。原先先把全部 Document（含全部消息正文）攒进 docs 再起第二轮
+        // 循环——ChatGPT 导出那种 64MB 的 conversations.json 还要叠加上解析出的
+        // JSON 树，再叠一整份 Document 列表，移动端 256MB 堆很容易 OOM。
+        // 同一段循环里上报进度，也就不会有「收集期报到 N/N、导入期又从 1 开始」
+        // 的倒跳。
+        val emit: (Interchange.Document, Int, Int) -> Unit = { doc, total, index ->
+            // index 是该文档在本次导入中的序号（1 起），用于进度。
+            done = index
+            runCatching { onProgress(done, total) }
+            // 降级计数必须在 toMessages 里累加：stepText 才是真正产出
+            // 占位文本的地方，只看解析阶段会少报。
+            val messages = Interchange.toMessages(doc, degradations)
+            if (messages.isEmpty()) {
+                skipped++
+                reasons.add("${doc.title}：没有可导入的消息")
             } else {
-                collectBare(file, adapterId, limit, reasons, docs, degradations, onProgress, isCancelled)
-            }
-            if (docs.isEmpty()) {
-                // 取消导致的空集合不能说成「没有会话」——那是两回事：前者是用户
-                // 自己停的，后者是来源真的没内容。
-                reasons.add(
-                    if (runCatching { isCancelled() }.getOrDefault(true)) "已取消" else "没有可导入的会话",
-                )
-                return@runCatching ChatImportRunner.Report(0, 0, reasons, degradations = degradations.summary())
-            }
-            val total = docs.size
-            var done = 0
-            // 带标签的 for：取消必须 break 整个循环，而不是只跳过当前项。
-            loop@ for (doc in docs) {
-                if (runCatching { isCancelled() }.getOrDefault(true)) {
-                    reasons.add("已取消，剩余 ${total - done} 个未导入")
-                    break@loop
-                }
-                done++
-                runCatching { onProgress(done, total) }
-                // 降级计数必须在 toMessages 里累加：stepText 才是真正产出
-                // 占位文本的地方，只看解析阶段会少报。
-                val messages = Interchange.toMessages(doc, degradations)
-                if (messages.isEmpty()) {
-                    skipped++
-                    reasons.add("${doc.title}：没有可导入的消息")
-                    continue@loop
-                }
                 val history =
                     DeepSeekImport.importedHistory(
                         title = doc.title,
@@ -236,6 +219,27 @@ internal object ChatImportSources {
                     skipped++
                     reasons.add("${doc.title}：内核建会话失败")
                 }
+            }
+        }
+        // 取消时记录「已取消 / 剩余 N 个未导入」：done == 0 时 total 可能只是已解析
+        // 出来的那部分（收集阶段被取消），说「剩余 N 个」会少报——只说「已取消」。
+        val cancel: (Int) -> Unit = { total ->
+            reasons.add(if (done == 0) "已取消" else "已取消，剩余 ${total - done} 个未导入")
+        }
+        return runCatching {
+            if (isZip(file)) {
+                ZipFile(file).use { zip ->
+                    streamFromZip(zip, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+                }
+            } else {
+                streamBare(file, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+            }
+            if (imported == 0 && skipped == 0) {
+                // 取消导致的空集合不能说成「没有会话」——那是两回事：前者是用户
+                // 自己停的，后者是来源真的没内容。
+                reasons.add(
+                    if (runCatching { isCancelled() }.getOrDefault(true)) "已取消" else "没有可导入的会话",
+                )
             }
             ChatImportRunner.Report(imported, skipped, reasons, degradations = degradations.summary())
         }.getOrElse { e ->
@@ -266,34 +270,39 @@ internal object ChatImportSources {
         }
 
     /**
-     * 收集 conversation 列表里的会话（chatgpt 的 zip / 裸文件两条路径共用）。
+     * 逐个吐出 conversation 列表里的会话（chatgpt 的 zip / 裸文件两条路径共用）。
      *
-     * 这里**不**发进度：import 循环随后会以同一总量逐个上报，两段进度混报会让
-     * 进度条从「15/15」倒退回「1/15」。取消仍然可在解析阶段生效——单个条目
-     * 允许到 64MB，几十个就是分钟级。
+     * 进度与 emit 在同一段循环里：每份文档解析完立刻 emit（导入），没有
+     * 「先攒全量再导入」，也不会出现两段进度混报的倒跳。
      */
-    private fun collectConversations(
+    private fun streamConversations(
         conversations: List<JSONObject>,
         limit: Int,
-        out: MutableList<Interchange.Document>,
         degradations: Interchange.Degradations,
         isCancelled: () -> Boolean,
+        emit: (Interchange.Document, Int, Int) -> Unit,
+        cancel: (Int) -> Unit,
     ) {
-        conversations.take(minOf(conversations.size, limit)).forEach { c ->
-            if (runCatching { isCancelled() }.getOrDefault(true)) return
-            out.add(ChatSourceParsers.chatgpt(c, degradations))
+        val total = minOf(conversations.size, limit)
+        conversations.take(limit).forEachIndexed { i, c ->
+            if (runCatching { isCancelled() }.getOrDefault(true)) {
+                cancel(total)
+                return
+            }
+            emit(ChatSourceParsers.chatgpt(c, degradations), total, i + 1)
         }
     }
 
-    private fun collectFromZip(
+    private fun streamFromZip(
         zip: ZipFile,
         adapterId: String,
         limit: Int,
         reasons: MutableList<String>,
-        out: MutableList<Interchange.Document>,
         degradations: Interchange.Degradations,
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
+        emit: (Interchange.Document, Int, Int) -> Unit,
+        cancel: (Int) -> Unit,
     ) {
         val names =
             zip
@@ -308,14 +317,14 @@ internal object ChatImportSources {
                         reasons.add("conversations.json 读取失败或过大")
                         return
                     }
-                collectConversations(conversations, limit, out, degradations, isCancelled)
+                streamConversations(conversations, limit, degradations, isCancelled, emit, cancel)
             }
 
             else -> {
                 // 三个按条目走的来源共用同一段循环：过滤 → 截断 → 取消检查
-                // → 有界读取 → 解析 → 可用性检查 → 进度。原先每个来源抄一份，
-                // 差别只在解析函数与读取上限上；分开写会各自漂移（例如新加的
-                // 取消检查漏了一半），也容易把「显示 N 条、导进 0 条」这种
+                // → 有界读取 → 解析 → 可用性检查 → emit（含进度）。原先每个来源
+                // 抄一份，差别只在解析函数与读取上限上；分开写会各自漂移（例如
+                // 新加的取消检查漏了一半），也容易把「显示 N 条、导进 0 条」这种
                 // 识别/收集不一致的坑重新挖出来。
                 val predicate = entryPredicate(adapterId)
                 val parse = entryParser(adapterId, reasons, degradations)
@@ -324,17 +333,25 @@ internal object ChatImportSources {
                     return
                 }
                 val units = names.filter(predicate)
+                val total = minOf(units.size, limit)
+                var index = 0
                 units.take(limit).forEach { name ->
-                    if (runCatching { isCancelled() }.getOrDefault(true)) return
+                    if (runCatching { isCancelled() }.getOrDefault(true)) {
+                        cancel(total)
+                        return
+                    }
                     val text =
                         zip.readEntryText(name, parse.budget) ?: run {
                             reasons.add("$name：条目过大或读取失败")
                             return@forEach
                         }
                     val doc = parse.parse(text, name) ?: return@forEach
-                    if (Interchange.usable(doc)) out.add(doc) else reasons.add("$name：没有可导入的内容")
-                    // 不在收集阶段发进度：与 collectConversations 一致。否则收集
-                    // 阶段先报到 N/N，随后的导入循环又从 1 重新上报，进度条倒跳。
+                    if (Interchange.usable(doc)) {
+                        index++
+                        emit(doc, total, index)
+                    } else {
+                        reasons.add("$name：没有可导入的内容")
+                    }
                 }
             }
         }
@@ -381,58 +398,51 @@ internal object ChatImportSources {
             }
         }
 
-    private fun collectBare(
+    private fun streamBare(
         file: File,
         adapterId: String,
         limit: Int,
         reasons: MutableList<String>,
-        out: MutableList<Interchange.Document>,
         degradations: Interchange.Degradations,
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
+        emit: (Interchange.Document, Int, Int) -> Unit,
+        cancel: (Int) -> Unit,
     ) {
-        // 裸文件是「整份一个会话」：读取与解析可能几十秒，而这期间原本没有任何
-        // 回调，用户看不到任何动静。先报一次 0/1 让界面知道在干活（主循环随后
-        // 会报 1/1）。chatgpt 的裸 conversations.json 是数组、条数解析前未知，
-        // 报 0/1 会与随后的 1/N 对不上，故跳过它。
-        if (adapterId != ChatImportRegistry.ADAPTER_CHATGPT) {
+        // 先解析「怎么读、怎么解析」：不支持的来源在读取之前就拒绝——否则
+        // entryParser 为 null 时会退回 64MB 预算把整个文件读进堆再丢弃。
+        // 与 zip 条目路径共用同一个 entryParser，解析逻辑不会各写一份漂移。
+        val chatGptArray = adapterId == ChatImportRegistry.ADAPTER_CHATGPT
+        val parser = entryParser(adapterId, reasons, degradations)
+        if (!chatGptArray && parser == null) {
+            reasons.add("暂不支持的来源：$adapterId")
+            return
+        }
+        if (!chatGptArray) {
+            // 裸文件是「整份一个会话」：读取与解析可能几十秒，而这期间原本没有任何
+            // 回调，用户看不到任何动静。先报一次 0/1 让界面知道在干活。chatgpt 的
+            // 裸 conversations.json 是数组、条数解析前未知，报 0/1 会与随后的 1/N
+            // 对不上，故跳过它。
             runCatching { onProgress(0, 1) }
         }
-        // 与 zip 条目路径共用同一预算：entryParser 里登记的 budget 在裸文件上
-        // 同样生效，否则同一份转录打包与否会得到不同的接受上限。
-        val budget = entryParser(adapterId, reasons, degradations)?.budget ?: MAX_AGGREGATE_BYTES
+        val budget = parser?.budget ?: MAX_AGGREGATE_BYTES
         val text =
             readTextBounded(file, budget) ?: run {
                 reasons.add("${file.name}：文件过大或读取失败")
                 return
             }
-        val doc =
-            when (adapterId) {
-                ChatImportRegistry.ADAPTER_CODEX -> {
-                    ChatSourceParsers.codex(ChatSourceParsers.jsonlEvents(text))
-                }
-
-                ChatImportRegistry.ADAPTER_CLAUDE_CODE -> {
-                    ChatSourceParsers.claudeCode(ChatSourceParsers.jsonlEvents(text))
-                }
-
-                ChatImportRegistry.ADAPTER_INTERCHANGE -> {
-                    parseInterchange(text, file.name, reasons, degradations)
-                }
-
-                ChatImportRegistry.ADAPTER_CHATGPT -> {
-                    // 裸 conversations.json：整个数组都是会话。
-                    collectConversations(ChatSourceParsers.conversations(text), limit, out, degradations, isCancelled)
-                    null
-                }
-
-                else -> {
-                    reasons.add("暂不支持的来源：$adapterId")
-                    return
-                }
-            }
+        if (chatGptArray) {
+            // 裸 conversations.json：整个数组都是会话。
+            streamConversations(ChatSourceParsers.conversations(text), limit, degradations, isCancelled, emit, cancel)
+            return
+        }
+        if (runCatching { isCancelled() }.getOrDefault(true)) {
+            cancel(1)
+            return
+        }
+        val doc = parser?.parse?.invoke(text, file.name)
         if (doc != null) {
-            if (Interchange.usable(doc)) out.add(doc) else reasons.add("${file.name}：没有可导入的内容")
+            if (Interchange.usable(doc)) emit(doc, 1, 1) else reasons.add("${file.name}：没有可导入的内容")
         }
     }
 
@@ -521,11 +531,21 @@ internal object ChatImportSources {
      * 都读不到就退回第一个非目录条目。只要 64KB，不为了判类型把大文件读进内存。
      */
     private fun ZipFile.headText(names: List<String>): String {
+        // 单趟扫描按优先级取第一个：原来的链式 firstOrNull 会把（最多 20 万条的）
+        // 名字列表扫最多四遍。
+        fun priority(name: String): Int =
+            when {
+                name == "conversations.json" -> 0
+                name.endsWith(".jsonl") -> 1
+                name.endsWith(".json") -> 2
+                !name.endsWith("/") -> 3
+                else -> Int.MAX_VALUE
+            }
         val candidate =
-            names.firstOrNull { it == "conversations.json" }
-                ?: names.firstOrNull { it.endsWith(".jsonl") }
-                ?: names.firstOrNull { it.endsWith(".json") }
-                ?: names.firstOrNull { !it.endsWith("/") }
+            names
+                .asSequence()
+                .filter { priority(it) != Int.MAX_VALUE }
+                .minByOrNull { priority(it) }
                 ?: return ""
         val entry = getEntry(candidate) ?: return ""
         return runCatching { getInputStream(entry).use { readHead(it) } }.getOrDefault("")

@@ -170,6 +170,13 @@ internal object BackupRollback {
             // isUsable 会放行并拿错的分类去恢复——比不恢复更糟。先删掉元信息，
             // 中间态的 isUsable 必然为 false，只会被当成残局处理。
             runCatching { metaFile(ctx).delete() }
+            // 与体积闸同款 fail-closed：旧 meta 删不掉时不能继续换包。否则 rename
+            // 到 target 之后、新 meta 就位之前进程若被杀，「新包 + 旧 meta」共存，
+            // isUsable 会拿旧分类去恢复新包——比不恢复更糟。旧 meta 还在就跳过建点。
+            if (metaFile(ctx).isFile) {
+                runCatching { tmp.delete() }
+                return Outcome.Skipped("旧回滚点元信息无法清除；本次导入失败将无法自动回滚")
+            }
             // 先写临时文件再改名：写到一半失败时不能留下一个看起来可用的回滚点，
             // 否则失败路径会拿一个截断的包去恢复，把半截状态变成更糟的状态。
             if (!tmp.renameTo(target)) {
@@ -291,11 +298,15 @@ internal object BackupRollback {
         runCatching {
             // 完成标记在 = 上一次导入写完了，不存在「未消费的回滚点」。
             if (commitFile(ctx).isFile) return@runCatching false
-            // 没有完成标记时，只要包或 meta 任意一个还在，就可能是未消费的回滚点。
-            // 包在而 meta 读不出来也算 pending——不能当成「没有」放行（fail-open）：
-            // create 会删掉旧 meta 并把新包覆盖上去，唯一一份导入前状态就没了。
-            // 与体积闸、可用空间闸用的 fail-closed 是同一原则。
-            hasPoint(ctx) || metaFile(ctx).isFile
+            // 包在才算未消费的回滚点：恢复必须读包，包没了就再没有可恢复的东西。
+            // 包在而 meta 读不出来仍算 pending（复原成「残局」而非「没有」，避免
+            // create 删旧 meta 覆盖新包）。
+            //
+            // 不把「只有 meta、没有包」算作 pending：discard 先删包再删 meta，若删 meta
+            // 失败会留下孤儿 meta。若算 pending，recoverPending 走 !isUsable 返回 false、
+            // 这里返回 true 又拦住启动，且没有任何路径清理这份 meta——每次启动都被拦下，
+            // 死锁。孤儿 meta 是一小份垃圾：下次 create 的 metaFile.delete() 会清掉它。
+            hasPoint(ctx)
         }.getOrElse {
             // 连文件状态都读不出（EIO 等）：保守当作还有 pending 点。
             AppLog.w(TAG, "判断 pending 回滚点时读不出文件状态：${it.message}")

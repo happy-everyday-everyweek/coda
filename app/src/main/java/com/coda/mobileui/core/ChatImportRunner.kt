@@ -429,7 +429,7 @@ internal object ChatImportRunner {
         count: Int,
         total: Int,
     ): Probe {
-        val adapter = ChatImportRegistry.all().firstOrNull { it.id == ChatImportRegistry.ADAPTER_DEEPSEEK }
+        val adapter = ChatImportRegistry.byId(ChatImportRegistry.ADAPTER_DEEPSEEK)
         return Probe(
             source = Source.DEEPSEEK,
             count = count,

@@ -4,6 +4,8 @@ import android.app.Activity
 import android.os.SystemClock
 import android.widget.TextView
 import com.coda.mobileui.core.AppLog
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 备份 / 导入的进度卡片（#1107）。
@@ -65,12 +67,8 @@ internal class BackupProgressSheet(
      * 同样口径的轻量判断，不过关就连队都不排。用原子量而不是锁：
      * 热路径上不能有锁竞争。
      */
-    private val gateAt =
-        java.util.concurrent.atomic
-            .AtomicLong(0L)
-    private val gatePercent =
-        java.util.concurrent.atomic
-            .AtomicInteger(-1)
+    private val gateAt = AtomicLong(0L)
+    private val gatePercent = AtomicInteger(-1)
 
     fun show(): BackupProgressSheet {
         sheet

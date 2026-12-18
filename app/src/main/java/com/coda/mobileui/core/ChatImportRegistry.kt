@@ -94,6 +94,9 @@ internal object ChatImportRegistry {
     /** 已实现的适配器。 */
     fun all(): List<Adapter> = adapters
 
+    /** 按 id 取适配器；未登记的 id 返回 null。 */
+    fun byId(id: String?): Adapter? = adapters.firstOrNull { it.id == id }
+
     /**
      * 第二批来源：只在注册表预留，本期不实现。
      *
