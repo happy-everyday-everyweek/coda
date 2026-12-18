@@ -227,12 +227,18 @@ internal object ChatImportSources {
             reasons.add(if (done == 0) "已取消" else "已取消，剩余 ${total - done} 个未导入")
         }
         return runCatching {
+            // 不能用 `skipped += f()`：复合赋值先读 skipped 再求 f()，而 f() 里的
+            // emit 会把同名的 skipped 也加一遍，结果把第二次加的值又覆盖回旧值。
             if (isZip(file)) {
-                ZipFile(file).use { zip ->
-                    streamFromZip(zip, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
-                }
+                val streamSkipped =
+                    ZipFile(file).use { zip ->
+                        streamFromZip(zip, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+                    }
+                skipped += streamSkipped
             } else {
-                streamBare(file, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+                val streamSkipped =
+                    streamBare(file, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+                skipped += streamSkipped
             }
             if (imported == 0 && skipped == 0) {
                 // 取消导致的空集合不能说成「没有会话」——那是两回事：前者是用户
@@ -293,6 +299,11 @@ internal object ChatImportSources {
         }
     }
 
+    /**
+     * 返回被跳过的条目数（读取失败、解析失败、不可用）：这些与 DeepSeek 路径
+     * 的「读不出/解析不出/没消息」同样计入 Report.skipped，否则全是失败原因时
+     * 会同时报「已导入 0 个」和「跳过 0 个」，还多一条误导的「没有可导入的会话」。
+     */
     private fun streamFromZip(
         zip: ZipFile,
         adapterId: String,
@@ -303,7 +314,7 @@ internal object ChatImportSources {
         isCancelled: () -> Boolean,
         emit: (Interchange.Document, Int, Int) -> Unit,
         cancel: (Int) -> Unit,
-    ) {
+    ): Int {
         val names =
             zip
                 .entries()
@@ -315,9 +326,10 @@ internal object ChatImportSources {
                 val conversations =
                     zip.readConversations() ?: run {
                         reasons.add("conversations.json 读取失败或过大")
-                        return
+                        return 0
                     }
                 streamConversations(conversations, limit, degradations, isCancelled, emit, cancel)
+                return 0
             }
 
             else -> {
@@ -330,29 +342,38 @@ internal object ChatImportSources {
                 val parse = entryParser(adapterId, reasons, degradations)
                 if (predicate == null || parse == null) {
                     reasons.add("暂不支持的来源：$adapterId")
-                    return
+                    return 0
                 }
                 val units = names.filter(predicate)
                 val total = minOf(units.size, limit)
-                var index = 0
-                units.take(limit).forEach { name ->
+                var skipped = 0
+                units.take(limit).forEachIndexed { i, name ->
                     if (runCatching { isCancelled() }.getOrDefault(true)) {
                         cancel(total)
-                        return
+                        return skipped
                     }
+                    // 进度按「尝试到的位置」计：读取失败/解析失败也占一个位置，
+                    // 否则跳过若干条后进度永远到不了 total。
+                    val position = i + 1
                     val text =
                         zip.readEntryText(name, parse.budget) ?: run {
+                            skipped++
                             reasons.add("$name：条目过大或读取失败")
-                            return@forEach
+                            return@forEachIndexed
                         }
-                    val doc = parse.parse(text, name) ?: return@forEach
+                    val doc =
+                        parse.parse(text, name) ?: run {
+                            skipped++
+                            return@forEachIndexed
+                        }
                     if (Interchange.usable(doc)) {
-                        index++
-                        emit(doc, total, index)
+                        emit(doc, total, position)
                     } else {
+                        skipped++
                         reasons.add("$name：没有可导入的内容")
                     }
                 }
+                return skipped
             }
         }
     }
@@ -398,6 +419,7 @@ internal object ChatImportSources {
             }
         }
 
+    /** 同 [streamFromZip]，返回被跳过的条目数。 */
     private fun streamBare(
         file: File,
         adapterId: String,
@@ -408,7 +430,7 @@ internal object ChatImportSources {
         isCancelled: () -> Boolean,
         emit: (Interchange.Document, Int, Int) -> Unit,
         cancel: (Int) -> Unit,
-    ) {
+    ): Int {
         // 先解析「怎么读、怎么解析」：不支持的来源在读取之前就拒绝——否则
         // entryParser 为 null 时会退回 64MB 预算把整个文件读进堆再丢弃。
         // 与 zip 条目路径共用同一个 entryParser，解析逻辑不会各写一份漂移。
@@ -416,7 +438,7 @@ internal object ChatImportSources {
         val parser = entryParser(adapterId, reasons, degradations)
         if (!chatGptArray && parser == null) {
             reasons.add("暂不支持的来源：$adapterId")
-            return
+            return 0
         }
         if (!chatGptArray) {
             // 裸文件是「整份一个会话」：读取与解析可能几十秒，而这期间原本没有任何
@@ -429,21 +451,27 @@ internal object ChatImportSources {
         val text =
             readTextBounded(file, budget) ?: run {
                 reasons.add("${file.name}：文件过大或读取失败")
-                return
+                return 1
             }
         if (chatGptArray) {
             // 裸 conversations.json：整个数组都是会话。
             streamConversations(ChatSourceParsers.conversations(text), limit, degradations, isCancelled, emit, cancel)
-            return
+            return 0
         }
         if (runCatching { isCancelled() }.getOrDefault(true)) {
             cancel(1)
-            return
+            return 0
         }
         val doc = parser?.parse?.invoke(text, file.name)
         if (doc != null) {
-            if (Interchange.usable(doc)) emit(doc, 1, 1) else reasons.add("${file.name}：没有可导入的内容")
+            if (Interchange.usable(doc)) {
+                emit(doc, 1, 1)
+                return 0
+            }
+            reasons.add("${file.name}：没有可导入的内容")
+            return 1
         }
+        return 1
     }
 
     /**
