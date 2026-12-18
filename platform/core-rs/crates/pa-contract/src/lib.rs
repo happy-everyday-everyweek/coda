@@ -212,6 +212,7 @@ pub struct MergeOutcome {
     #[serde(rename = "idConflicts")]
     pub id_conflicts: Vec<IdConflict>,
     pub orphans: Vec<String>,
+    pub gaps: Vec<Value>,
     #[serde(rename = "rejectedIds")]
     pub rejected_ids: Vec<Option<String>>,
 }
@@ -261,6 +262,87 @@ fn find_seq_conflicts(messages: &[PaMessage]) -> Vec<SeqConflict> {
         }
     }
     conflicts
+}
+
+/// 报告每个来源节点的 seq 缺口（例如 1,2,4 缺 3）。缺口只用于诊断/游标，不影响合并顺序。
+/// 与 Node `findSeqGaps` 同语义：按 sourceNode 升序、missing 最多 `limit` 条、`truncated` 标出截断。
+pub fn find_seq_gaps(messages: &[Value], limit: usize) -> Vec<Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut by_node: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    for message in messages {
+        let source = message
+            .get("sourceNode")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        by_node.entry(source.to_string()).or_default().insert(seq);
+    }
+    let mut gaps = Vec::new();
+    for (source_node, seqs) in by_node {
+        let min = *seqs.iter().next().unwrap_or(&0);
+        let max = *seqs.iter().next_back().unwrap_or(&0);
+        if max - min + 1 == seqs.len() as i64 {
+            continue;
+        }
+        let mut missing: Vec<i64> = Vec::new();
+        let mut count: i64 = 0;
+        for seq in min..=max {
+            if seqs.contains(&seq) {
+                continue;
+            }
+            count += 1;
+            if (missing.len() as i64) < limit as i64 {
+                missing.push(seq);
+            }
+        }
+        gaps.push(json!({
+            "sourceNode": source_node,
+            "from": min,
+            "to": max,
+            "count": count,
+            "missing": missing,
+            "truncated": count > missing.len() as i64,
+        }));
+    }
+    gaps
+}
+
+/// 只解析 replyTo 关系，供 UI/同步层复用（与 Node `resolveReplyRelations` 同形）。
+pub fn resolve_reply_relations(messages: &[Value]) -> Vec<Value> {
+    use std::collections::HashSet;
+    let ids: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .collect();
+    messages
+        .iter()
+        .map(|message| {
+            let reply_to = message.get("replyTo").cloned().unwrap_or(Value::Null);
+            let resolved = if reply_to.is_null() {
+                Value::Null
+            } else {
+                Value::Bool(reply_to.as_str().map(|s| ids.contains(s)).unwrap_or(false))
+            };
+            json!({
+                "id": message.get("id").cloned().unwrap_or(Value::Null),
+                "replyTo": reply_to,
+                "resolved": resolved,
+            })
+        })
+        .collect()
+}
+
+/// 同步游标：返回消息集合中最大的 HLC；空集合返回 None（与 Node `cursorAt` 一致）。
+pub fn cursor_at(messages: &[Value]) -> Option<String> {
+    let mut parsed: Vec<PaMessage> = messages
+        .iter()
+        .filter_map(|m| serde_json::from_value(m.clone()).ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    parsed.sort_by(|a, b| compare_pa_messages(a, b).unwrap_or(std::cmp::Ordering::Equal));
+    parsed.last().map(|m| m.hlc.clone())
 }
 
 /// 合并本地与远端消息，算法与 pa/merge.mjs 完全一致。
@@ -326,6 +408,12 @@ pub fn merge_pa_messages(local: &[Value], incoming: &[Value]) -> MergeOutcome {
     }
     let duplicates = incoming_valid.len() - added_ids.len();
 
+    let message_values: Vec<Value> = messages
+        .iter()
+        .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+        .collect();
+    let gaps = find_seq_gaps(&message_values, 100);
+
     MergeOutcome {
         next_cursor: messages.last().map(|m| m.hlc.clone()),
         messages,
@@ -335,6 +423,7 @@ pub fn merge_pa_messages(local: &[Value], incoming: &[Value]) -> MergeOutcome {
         seq_conflicts,
         id_conflicts,
         orphans,
+        gaps,
         rejected_ids: rejected,
     }
 }
@@ -356,6 +445,7 @@ pub fn evaluate(local: &[Value], incoming: &[Value]) -> Value {
         "seqConflicts": outcome.seq_conflicts,
         "idConflicts": outcome.id_conflicts,
         "orphans": outcome.orphans,
+        "gaps": outcome.gaps,
         "rejectedIds": outcome.rejected_ids,
     })
 }
