@@ -24,15 +24,12 @@ import com.google.android.material.R as MaterialR
  * 明确取舍：那 75 处 XML 里的 `?attr/color*` 保持静态，改动量才收得住。
  */
 object PaletteColors {
-    /** 与 `MaterialColors.getColor(View, int, int)` 同签名。 */
+    /** 与 `MaterialColors.getColor(View, int, int)` 同签名；实际按 `view.context` 解析。 */
     fun getColor(
         view: View,
         attr: Int,
         fallback: Int,
-    ): Int {
-        val palette = paletteFor(view.context) ?: return MaterialColors.getColor(view, attr, fallback)
-        return roleColor(attr, palette) ?: MaterialColors.getColor(view, attr, fallback)
-    }
+    ): Int = getColor(view.context, attr, fallback)
 
     /** 与 `MaterialColors.getColor(View, int)` 同签名（无默认值版本）。 */
     fun getColor(
@@ -86,7 +83,7 @@ object PaletteColors {
     }
 
     /** 当前配置是否深色（与资源系统解析 `values-night` 的口径一致）。 */
-    private fun isDark(context: Context): Boolean =
+    internal fun isDark(context: Context): Boolean =
         (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 

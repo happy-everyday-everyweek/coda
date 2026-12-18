@@ -39,9 +39,11 @@ object SeedPaletteGenerator {
      * @param isDark 是否深色。true 时同一角色的 tone 会整体反向。
      * @param contrastLevel 对比度档位，用 [CONTRAST_LOW] / [CONTRAST_STANDARD] /
      *   [CONTRAST_HIGH]。
-     * @throws IllegalArgumentException contrastLevel 是 NaN。上游 `ContrastCurve.get()` 拿
-     *   NaN 过一遍比较会全部落到 else 分支，静默返回高对比度的值；接偏好设置或 Java 调用方
-     *   时这种输入是可能的，所以在这一层直接拒掉，而不是给出一套没人预期的色板。
+     * @throws IllegalArgumentException contrastLevel 是 NaN，或超出
+     *   [CONTRAST_LOW]..[CONTRAST_HIGH]（或幅内但不在三档常量上）。上游 `ContrastCurve.get()`
+     *   对 NaN 的全部比较都不成立、会静默返回高对比度的值，对越界值直接钳位到边界；
+     *   两者都会给出一套没人预期的色板，所以在这一层直接拒掉。规范只定义了三档常量，
+     *   中间值同样拒绝，避免「只暴露三个常量」的承诺形同虚设。
      */
     @JvmStatic
     @JvmOverloads
@@ -52,6 +54,9 @@ object SeedPaletteGenerator {
         contrastLevel: Double = CONTRAST_STANDARD,
     ): SeedPalette {
         require(!contrastLevel.isNaN()) { "contrastLevel 不能是 NaN" }
+        require(contrastLevel == CONTRAST_LOW || contrastLevel == CONTRAST_STANDARD || contrastLevel == CONTRAST_HIGH) {
+            "contrastLevel 只支持 $CONTRAST_LOW / $CONTRAST_STANDARD / $CONTRAST_HIGH，收到 $contrastLevel"
+        }
         val scheme = style.scheme(Hct.fromInt(seedArgb), isDark, contrastLevel)
         return fromScheme(scheme)
     }

@@ -111,6 +111,29 @@ class PaletteStateTest {
     }
 
     @Test
+    fun concurrentRequestersAllGetCallbackEvenWhenRacingCompletion() {
+        // 回归：认领/发布曾不在同一把锁里，后到的回调可能挂到已被摘走的等待列表上，
+        // 于是永远等不到结果。这里让大量线程在不同 key 上同时请求，断言每个回调都到。
+        val keys =
+            (0 until 8).map { i ->
+                PaletteState.Key(seed + i, PaletteStyle.TONAL_SPOT, isDark = false)
+            }
+        val total = keys.size * 4
+        val latch = CountDownLatch(total)
+        val threads =
+            (0 until total).map { i ->
+                Thread {
+                    val k = keys[i % keys.size]
+                    PaletteState.request(k) { latch.countDown() }
+                }
+            }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+        assertTrue("所有请求都应收到回调", latch.await(10, TimeUnit.SECONDS))
+        keys.forEach { assertNotNull(PaletteState.paletteFor(it)) }
+    }
+
+    @Test
     fun warmFillsCacheWithoutActivating() {
         PaletteState.warm(seed, PaletteStyle.TONAL_SPOT, isDark = false)
         // 预热只填缓存，不改变「当前生效」——那由 BaseActivity 按页面配置确认。

@@ -292,6 +292,31 @@ class SeedPaletteGeneratorTest {
     }
 
     /**
+     * 越界与中间对比度同样在入口被拒：上游会把越界值钳到边界、对中间值插值，
+     * 都会给出一套没人验证过的色板；规范只定义了三档常量。
+     */
+    @Test
+    fun `out-of-range and intermediate contrast levels are rejected`() {
+        listOf(2.0, -3.0, 0.37, -0.5, 1.5).forEach { level ->
+            try {
+                SeedPaletteGenerator.generate(SeedPaletteGolden.SEED, contrastLevel = level)
+                fail("contrastLevel=$level 应抛 IllegalArgumentException")
+            } catch (expected: IllegalArgumentException) {
+                assertTrue(
+                    "错误信息应带上收到的值：${expected.message}",
+                    expected.message.orEmpty().contains(level.toString()),
+                )
+            }
+        }
+        // 三档常量仍然全部可用。
+        listOf(
+            SeedPaletteGenerator.CONTRAST_LOW,
+            SeedPaletteGenerator.CONTRAST_STANDARD,
+            SeedPaletteGenerator.CONTRAST_HIGH,
+        ).forEach { SeedPaletteGenerator.generate(SeedPaletteGolden.SEED, contrastLevel = it) }
+    }
+
+    /**
      * 只带 SPEC_2021 实现，所以请求 2025/2026 必须当场报错。
      *
      * 静默返回 2021 会让调用方拿到「用 2021 算法算出来的 2025 色板」：颜色是错的，

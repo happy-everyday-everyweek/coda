@@ -52,6 +52,12 @@ object PaletteState {
     private val waiters = ConcurrentHashMap<Key, CopyOnWriteArrayList<(SeedPalette) -> Unit>>()
 
     /**
+     * 序列化「登记 waiter + 认领计算」与「发布结果 + 释放认领」两组动作。
+     * 只在读写在内存里做、不包住 compute()，所以持锁时间极短。
+     */
+    private val lock = Any()
+
+    /**
      * 当前生效的色板。由 [BaseActivity] 在 onCreate 里确认，[PaletteColors] 读取。
      *
      * volatile：写可能来自后台计算完成的线程，读在主线程的取色点。
@@ -70,7 +76,7 @@ object PaletteState {
         key: Key,
         palette: SeedPalette,
     ) {
-        cache[key] = palette
+        synchronized(lock) { cache[key] = palette }
         active = Entry(key, palette)
     }
 
@@ -107,25 +113,67 @@ object PaletteState {
             onReady(ready)
             return
         }
-        waiters.computeIfAbsent(key) { CopyOnWriteArrayList() }.add(onReady)
-        if (!inFlight.add(key)) return
+        // 登记 waiter 与认领计算必须在同一把锁里，且与后台任务的「发布」互斥：
+        // 否则并发调用可能把回调挂到已被任务摘走的列表上（inFlight 也被清掉了，
+        // 于是又提交一份重复任务），这个回调就永远等不到结果。
+        val claim =
+            synchronized(lock) {
+                val published = cache[key]
+                if (published != null) {
+                    Claim.Published(published)
+                } else {
+                    waiters.computeIfAbsent(key) { CopyOnWriteArrayList() }.add(onReady)
+                    if (inFlight.add(key)) Claim.Compute else Claim.Wait
+                }
+            }
+        when (claim) {
+            is Claim.Published -> {
+                // 回调放在锁外，避免用户回调持锁。
+                onReady(claim.palette)
+                return
+            }
+
+            Claim.Wait -> {
+                return
+            }
+
+            Claim.Compute -> {
+                // 自己去算，见下方 Bg.run
+            }
+        }
         Bg.run {
             val computed =
                 runCatching { compute(key) }
                     .onFailure { AppLog.e(TAG, "色板计算失败：$key", it) }
                     .getOrNull()
-            inFlight.remove(key)
-            val pending = waiters.remove(key) ?: return@run
+            val pending =
+                synchronized(lock) {
+                    if (computed != null) {
+                        // 条目上限：风格选择页会一次算出「9 风格 × 当前种子 × 明暗」，用户多换
+                        // 几次种子后缓存会持续增长。超限就整体清掉重新积累——最坏多算一次。
+                        if (cache.size >= MAX_CACHED_PALETTES) cache.clear()
+                        cache[key] = computed
+                    }
+                    inFlight.remove(key)
+                    waiters.remove(key).orEmpty()
+                }
             if (computed == null) return@run
-            // 条目上限：风格选择页会一次算出「9 风格 × 当前种子 × 明暗」，用户多换几次
-            // 种子后缓存会持续增长。超限就整体清掉重新积累——最坏只是多算一次。
-            if (cache.size >= MAX_CACHED_PALETTES) cache.clear()
-            cache[key] = computed
             pending.forEach { callback ->
                 runCatching { callback(computed) }
                     .onFailure { AppLog.e(TAG, "色板回调失败", it) }
             }
         }
+    }
+
+    /** [request] 在锁内决定的三条路：命中缓存直接回调、等别人算、自己算。 */
+    private sealed interface Claim {
+        class Published(
+            val palette: SeedPalette,
+        ) : Claim
+
+        data object Compute : Claim
+
+        data object Wait : Claim
     }
 
     /**
@@ -145,10 +193,12 @@ object PaletteState {
 
     /** 测试用：清空缓存与当前生效项。 */
     internal fun resetForTest() {
-        cache.clear()
-        inFlight.clear()
-        waiters.clear()
-        active = null
+        synchronized(lock) {
+            cache.clear()
+            inFlight.clear()
+            waiters.clear()
+            active = null
+        }
     }
 
     private const val TAG = "PaletteState"

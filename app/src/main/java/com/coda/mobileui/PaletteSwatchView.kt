@@ -52,7 +52,9 @@ class PaletteSwatchView
             style: PaletteStyle,
         ) {
             val key = PaletteState.Key(seed, style, isDarkConfiguration())
-            if (key == pendingKey) return
+            // 只有在已经拿到色板且 key 未变时才跳过；上一次计算失败（palette 仍为 null）
+            // 时允许再次提交，否则这个色块会永远空白。
+            if (key == pendingKey && palette != null) return
             pendingKey = key
             val ready = PaletteState.paletteFor(key)
             if (ready != null) {
@@ -73,9 +75,7 @@ class PaletteSwatchView
             }
         }
 
-        private fun isDarkConfiguration(): Boolean =
-            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        private fun isDarkConfiguration(): Boolean = PaletteColors.isDark(context)
 
         override fun onDraw(canvas: Canvas) {
             val p = palette ?: return
