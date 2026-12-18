@@ -407,3 +407,221 @@ pub fn create_workspace(
         "updatedAt": now,
     }))
 }
+
+/// 把路径解析为真实路径（尽量 realpath；路径不存在时逐级解析父目录再拼回文件名）。
+///
+/// 与 Node `canonicalPath` 同义：macOS 的 `/var` → `/private/var` 这类符号链接必须归一，
+/// 否则越界判断与 `git worktree list` 的比对会拿两种写法互相比较，误判成越界或不存在。
+pub fn canonical_path(input: &str) -> String {
+    let normalized = match normalize_workspace_path(input, is_windows_path(input)) {
+        Ok(value) => value,
+        Err(_) => return String::new(),
+    };
+    if normalized.is_empty() {
+        return String::new();
+    }
+    if let Ok(real) = std::fs::canonicalize(&normalized) {
+        return real.to_string_lossy().to_string();
+    }
+    let path = std::path::Path::new(&normalized);
+    let parent = match path.parent() {
+        Some(parent) => parent,
+        None => return normalized,
+    };
+    let parent_text = parent.to_string_lossy().to_string();
+    if parent_text.is_empty() || parent_text == normalized {
+        return normalized;
+    }
+    let parent_real = canonical_path(&parent_text);
+    if parent_real.is_empty() {
+        return normalized;
+    }
+    match path.file_name() {
+        Some(name) => {
+            let mut joined = parent_real;
+            let separator = if is_windows_path(&normalized) {
+                '\\'
+            } else {
+                '/'
+            };
+            if !joined.ends_with(separator) {
+                joined.push(separator);
+            }
+            joined.push_str(&name.to_string_lossy());
+            joined
+        }
+        None => normalized,
+    }
+}
+
+/// 为某线程创建隔离 worktree（SPEC 9.3「支持时创建隔离 worktree」）。
+///
+/// 与 Node `createWorktree` 同语义同返回形状。约束都返回明确错误码，不静默降级：
+/// - `baseRepo` 必须是真实 Git 仓库，否则 `not-a-git-repository`；
+/// - `targetPath` 必须严格位于 `rootDir` 之内，否则 `outside-root`；
+/// - `targetPath` 已存在则 `already-exists`，不覆盖用户目录；
+/// - 分支已存在时直接挂上，不擅自重置用户分支（不用 `-B`）。
+pub fn create_worktree(
+    base_repo: &str,
+    target_path: &str,
+    branch: &str,
+    root_dir: Option<&str>,
+    start_point: Option<&str>,
+    timeout_ms: u64,
+) -> Value {
+    let repo = inspect_git(base_repo, timeout_ms);
+    if repo["isRepo"] != json!(true) || repo["root"].is_null() {
+        return json!({
+            "ok": false,
+            "code": "not-a-git-repository",
+            "message": "baseRepo is not a git repository root",
+        });
+    }
+    let repo_root = repo["root"].as_str().unwrap_or("").to_string();
+    let root = canonical_path(root_dir.unwrap_or(&repo_root));
+    let target = canonical_path(target_path);
+    if target.is_empty() {
+        return json!({
+            "ok": false,
+            "code": "invalid-target",
+            "message": "targetPath is required",
+        });
+    }
+    // 不允许 target 就是 root 本身，否则等于把主工作区当成 worktree 覆盖掉。
+    let inside = is_path_inside(&root, &target, is_windows_path(&root)).unwrap_or(false);
+    if target == root || !inside {
+        return json!({
+            "ok": false,
+            "code": "outside-root",
+            "message": "targetPath must be inside rootDir",
+        });
+    }
+    if branch.is_empty() {
+        return json!({
+            "ok": false,
+            "code": "invalid-branch",
+            "message": "branch is required",
+        });
+    }
+    if std::path::Path::new(&target).exists() {
+        return json!({
+            "ok": false,
+            "code": "already-exists",
+            "message": "targetPath already exists",
+        });
+    }
+
+    // `-B` 会重置已有分支，风险太大；先探测分支是否存在，存在就直接挂，不存在才新建。
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = run_git(
+        &["rev-parse", "--verify", "--quiet", &branch_ref],
+        &repo_root,
+        timeout_ms,
+    )
+    .is_ok();
+    let added = if branch_exists {
+        run_git(
+            &["worktree", "add", &target, branch],
+            &repo_root,
+            timeout_ms,
+        )
+    } else {
+        run_git(
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                &target,
+                start_point.unwrap_or("HEAD"),
+            ],
+            &repo_root,
+            timeout_ms,
+        )
+    };
+    if let Err(message) = added {
+        return json!({
+            "ok": false,
+            "code": "git-failed",
+            "message": message,
+            "stderr": message,
+        });
+    }
+    let after = inspect_git(&target, timeout_ms);
+    json!({ "ok": true, "path": target, "branch": branch, "repo": after })
+}
+
+/// 移除 worktree。只移除登记在册的路径，不 rm 任意目录。
+pub fn remove_worktree(
+    base_repo: &str,
+    target_path: &str,
+    force: bool,
+    root_dir: Option<&str>,
+    timeout_ms: u64,
+) -> Value {
+    let repo = inspect_git(base_repo, timeout_ms);
+    if repo["isRepo"] != json!(true) || repo["root"].is_null() {
+        return json!({
+            "ok": false,
+            "code": "not-a-git-repository",
+            "message": "baseRepo is not a git repository root",
+        });
+    }
+    let repo_root = repo["root"].as_str().unwrap_or("").to_string();
+    let target = canonical_path(target_path);
+    let listed = match run_git(&["worktree", "list", "--porcelain"], &repo_root, timeout_ms) {
+        Ok(stdout) => stdout,
+        Err(message) => return json!({ "ok": false, "code": "git-failed", "message": message }),
+    };
+    let entries = parse_worktree_list(&listed);
+    let mut known = entries
+        .iter()
+        .any(|entry| entry["path"].as_str() == Some(target.as_str()));
+    if !known {
+        // git 回报的是真实路径，调用方给的可能是符号链接写法；逐条归一后再比一次。
+        for entry in &entries {
+            if let Some(path) = entry["path"].as_str() {
+                if canonical_path(path) == target {
+                    known = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !known {
+        return json!({
+            "ok": false,
+            "code": "unknown-worktree",
+            "message": "targetPath is not a registered worktree",
+        });
+    }
+    if let Some(dir) = root_dir {
+        let root = canonical_path(dir);
+        let inside = is_path_inside(&root, &target, is_windows_path(&root)).unwrap_or(false);
+        if target == root || !inside {
+            return json!({
+                "ok": false,
+                "code": "outside-root",
+                "message": "targetPath must be inside rootDir",
+            });
+        }
+    }
+    let removed = if force {
+        run_git(
+            &["worktree", "remove", &target, "--force"],
+            &repo_root,
+            timeout_ms,
+        )
+    } else {
+        run_git(&["worktree", "remove", &target], &repo_root, timeout_ms)
+    };
+    match removed {
+        Ok(_) => json!({ "ok": true, "path": target }),
+        Err(message) => json!({
+            "ok": false,
+            "code": "git-failed",
+            "message": message,
+            "stderr": message,
+        }),
+    }
+}
