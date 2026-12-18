@@ -1057,11 +1057,6 @@ object SettingsData {
                 "工具列表",
                 "dump_ui / screenshot / tap / long_press / swipe / tap_element / type_text / press_key / open_app / wait",
             )
-        rows +=
-            SettingRow.Value(
-                "调用方式",
-                "在对话中直接说，例如：帮我打开设置，找到电池，看看还剩多少电",
-            )
         if (enabled) {
             rows += SettingRow.Value("重新同步配置", "重新写入内核 MCP 配置", "phone_control_sync")
         }

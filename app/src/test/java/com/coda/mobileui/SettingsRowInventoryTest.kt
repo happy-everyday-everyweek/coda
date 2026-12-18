@@ -457,11 +457,19 @@ class SettingsRowInventoryTest {
         )
         // 但状态必须留：故障时这是唯一线索。
         assertTrue("开关副标题必须仍带运行时状态", block.contains("PhoneControl.statusText(ctx)"))
+        // 审查意见（#1127）：「调用方式」那行与「安全边界」同样没必要，已删。
+        assertFalse("「调用方式」不该留在手机控制页", block.contains("调用方式"))
+        assertFalse("「安全说明」不该留在手机控制页", block.contains("安全说明"))
 
         val activity =
             source("app/src/main/java/com/coda/mobileui/SettingsDetailActivity.kt")
                 ?: error("SettingsDetailActivity 未找到")
         assertTrue("首次开启应弹一次性卡片", activity.contains("fun showPhoneControlNotice()"))
+        // 审查意见（#1127）：卡片里那句「服务仅在本机回环上运行…」没必要，已删。
+        assertFalse(
+            "安全边界那句不该留在卡片里",
+            activity.contains("服务仅在本机回环上运行"),
+        )
         assertTrue(
             "勾选「不再提示」后应落库，否则每次都弹",
             activity.contains("store.phoneControlNoticeDismissed = true"),
