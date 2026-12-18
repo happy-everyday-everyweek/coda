@@ -785,6 +785,12 @@ class MainActivity : BaseActivity() {
 
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
+
+    /** 工作流输出页当前的 3 秒轮询 ticker；关闭卡片时由 onDismiss 停掉。 */
+    private var workflowOutputTicker: Runnable? = null
+
+    /** 已经挂过「停输出轮询」关闭回调的那张卡（navigate 不清 onDismiss 链，别重复挂）。 */
+    private var workflowOutputDismissSheet: CodaSheet? = null
     private fun updateBodyText(text: String): TextView =
         TextView(this).apply {
             this.text = text
@@ -815,7 +821,10 @@ class MainActivity : BaseActivity() {
         // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
         // 否则第二次会取消第一次下载、建一张新面板，而它的 navigate 又被
         // CodaSheet 的 navigating 守卫丢掉，用户看到卡住的旧页面（OCR medium）。
-        if (updateDownloadCancel != null) return
+        if (updateDownloadCancel != null) {
+            snack("已有下载在进行")
+            return
+        }
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
         sheet.onDismiss {
@@ -3430,6 +3439,8 @@ class MainActivity : BaseActivity() {
         // 仍在跑的 actor 跟一轮：3 秒刷新一次输出，关闭面板立刻停。
         // 这里只重渲染、不主动发请求：fillSubagentConversation 在自己判断"缓存为空且未失败"
         // 时才去 loadChildMessages，避免两条请求同时打同一个子会话。
+        // 上一页（可能也是输出页）的 ticker 先停掉，别让旧轮询继续画到新页上。
+        workflowOutputTicker?.let { ui.removeCallbacks(it) }
         if (actor.isActive) {
             ticker =
                 object : Runnable {
@@ -3441,10 +3452,18 @@ class MainActivity : BaseActivity() {
             ui.postDelayed(ticker, 3000)
         }
         val stop = ticker
-        // 只在独立卡片上挂关闭回调：复用宿主卡时 navigate 不清 onDismiss 链，
-        // 每点一次「查看输出」都会多挂一条（OCR medium）；返回工作流的按钮已经负责停。
-        if (into == null) {
-            sheet.onDismiss { stop?.let { ui.removeCallbacks(it) } }
+        workflowOutputTicker = stop
+        // 关闭回调必须每张卡都挂（含复用宿主卡）：用户可能用遮罩/返回直接关掉整张卡，
+        // 不挂的话 3 秒轮询会一直打到 actor 结束（OCR medium）。
+        // 每张卡只挂一条、回调读字段里最新的 ticker：navigate 不清 onDismiss 链，
+        // 反复点「查看输出」也不会把链越叠越长。
+        if (workflowOutputDismissSheet !== sheet) {
+            workflowOutputDismissSheet = sheet
+            sheet.onDismiss {
+                workflowOutputTicker?.let { ui.removeCallbacks(it) }
+                workflowOutputTicker = null
+                if (workflowOutputDismissSheet === sheet) workflowOutputDismissSheet = null
+            }
         }
         val outputPage: CodaSheet.() -> Unit = {
             title(title)
