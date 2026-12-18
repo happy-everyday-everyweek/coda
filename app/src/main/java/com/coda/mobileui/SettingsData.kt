@@ -354,7 +354,15 @@ object SettingsData {
 
                     // 皮肤库（#922）：读 7 份内置资产 + 自定义 manifest，必须留在后台。
                     key == SnapshotKeys.PETS -> {
-                        snapshots.put(SnapshotKeys.PETS, PetSkins.all(app), now())
+                        // all() 对单个资产的失败只跳过不抛：全部内置资产读失败时会
+                        // 「成功」地返回空列表，不走 onFailure 的 emptyFor，reasonFor
+                        // 就永远是 null，unavailableSkinsPage 只能显示「请重装应用」
+                        // （OCR #922 medium）。与 providers 的 anyCorrupt 处理一致：显式记下原因。
+                        val skins = PetSkins.all(app)
+                        if (skins.isEmpty()) {
+                            SnapshotFallback.recordReason(SnapshotKeys.PETS, "内置皮肤资产读取失败")
+                        }
+                        snapshots.put(SnapshotKeys.PETS, skins, now())
                     }
 
                     SnapshotKeys.isHooks(key) -> {
@@ -402,7 +410,7 @@ object SettingsData {
      * 皮肤库的页面状态（OCR #922 low / medium）。
      *
      * pet() / petAppearance() / codaBotAppearance() 共用：快照未就绪返回 [Loading]，
-     * 空列表（或快照为空且无内存兜底）返回 [Unavailable]，否则返回非空列表 [Ready]。
+     * 快照已落空（且无内存兜底）返回 [Unavailable]，否则返回非空列表 [Ready]。
      * 各页各写一遍这段判定，容易在改文案或重试键时只改到一处。
      *
      * 注意：这不是纯读取——快照为空但内存兜底可用时，会顺手清掉 PETS 的失败记录
@@ -429,7 +437,12 @@ object SettingsData {
             // 永远显示不出来（OCR #922 medium）。
             return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
         }
-        if (skins.isEmpty()) return SkinsView.Unavailable
+        // 快照已落空（预热真的交付了空库）才算「不可用」；快照还没落时内存空列表
+        // 只说明「还没读到」，按加载态处理，等预热完成后由 onDone 重绘再判定，
+        // 避免预热窗口内闪一下「皮肤资源不可用」错误页（OCR #922 low）。
+        if (skins.isEmpty()) {
+            return if (snapshot != null) SkinsView.Unavailable else SkinsView.Loading
+        }
         // 快照为空、本次靠内存兜底渲染：清掉与实际状态不符的失败记录（OCR #922 low）。
         // 否则 hasSnapshot 已为 true、页面又渲染 Ready，失败原因会一直挂着且没有任何刷新入口。
         if (snapshot != null && snapshot.isEmpty()) SnapshotFallback.clearReason(SnapshotKeys.PETS)
@@ -447,15 +460,23 @@ object SettingsData {
     private fun unavailableSkinsPage(title: String): SettingsPage {
         // 带上快照记录的失败原因：否则「请重装应用」会误导——多数情况只是皮肤目录
         // 瞬时 IO 失败（OCR #922 low）。reasonFor 为 null 时只显示固定文案。
-        val reason = SnapshotFallback.reasonFor(SnapshotKeys.PETS)
-        val detail = if (reason.isNullOrBlank()) "内置皮肤加载失败，请重装应用" else "内置皮肤加载失败：$reason"
         return SettingsPage(
             title,
             listOf(
-                SettingRow.Value("皮肤资源不可用", detail, ""),
+                petsUnavailableRow("内置皮肤加载失败，请重装应用"),
                 SettingRow.Value("重新读取", "如果只是暂时读取失败可以点这里", "settings_reload:${SnapshotKeys.PETS}"),
             ),
         )
+    }
+
+    /**
+     * 皮肤不可用行：统一标题、失败原因文案与重试键，避免各页手写复制漂移（OCR #922 medium）。
+     * [fallbackText] 是 reasonFor 为空时的兜底文案；有原因时统一显示「内置皮肤加载失败：原因」。
+     */
+    private fun petsUnavailableRow(fallbackText: String): SettingRow.Value {
+        val reason = SnapshotFallback.reasonFor(SnapshotKeys.PETS)
+        val detail = if (reason.isNullOrBlank()) fallbackText else "内置皮肤加载失败：$reason"
+        return SettingRow.Value("皮肤资源不可用", detail, "settings_reload:${SnapshotKeys.PETS}")
     }
 
     /** 当前页面需要哪个快照键；null 表示这一页不读磁盘。 */
@@ -528,9 +549,10 @@ object SettingsData {
      * 在主线程调用（选择器回调所在线程）；快照缓存是并发的，与 prewarm 的后台写入互不干扰。
      */
     fun publishPets(skins: List<PetSkin>) {
-        if (skins.isNotEmpty()) {
-            SnapshotFallback.clearReason(SnapshotKeys.PETS)
-        }
+        // 空列表只由预热失败经 SnapshotFallback 落：发布侧写空会留下一份无原因的
+        // Unavailable 快照，让兜底页只能显示「请重装应用」（OCR #922 low）。
+        if (skins.isEmpty()) return
+        SnapshotFallback.clearReason(SnapshotKeys.PETS)
         snapshots.put(SnapshotKeys.PETS, skins, now())
     }
 
@@ -1495,13 +1517,7 @@ object SettingsData {
             }
 
             SkinsView.Unavailable -> {
-                val reason = SnapshotFallback.reasonFor(SnapshotKeys.PETS)
-                rows +=
-                    SettingRow.Value(
-                        "皮肤资源不可用",
-                        reason?.takeIf { it.isNotBlank() }?.let { "内置皮肤加载失败：$it" } ?: "请稍后重试或重新读取",
-                        "settings_reload:${SnapshotKeys.PETS}",
-                    )
+                rows += petsUnavailableRow("请稍后重试或重新读取")
             }
 
             is SkinsView.Ready -> {
