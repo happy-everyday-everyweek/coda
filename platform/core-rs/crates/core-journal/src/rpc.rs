@@ -50,6 +50,79 @@ pub mod methods {
     pub const ARTIFACT_GET: &str = "core.artifact.get";
 }
 
+/// JSON-RPC 2.0 请求信封（与 Node `rpcRequest` 同形）。
+pub fn rpc_request(method: &str, params: Value, id: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+/// 成功响应信封（与 Node `rpcResult` 同形）。
+pub fn rpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// 错误响应信封（与 Node `rpcError` 同形）；`data` 为 `None` 时不带该字段。
+pub fn rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        if let Some(object) = error.as_object_mut() {
+            object.insert("data".to_string(), data);
+        }
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+}
+
+/// 通知（无 id，与 Node `rpcNotification` 同形）。
+pub fn rpc_notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+}
+
+/// 订阅推送：把事件包成 `core.event` 通知（与 Node `eventNotification` 同形）。
+pub fn event_notification(event: Value, ts: &str) -> Value {
+    rpc_notification("core.event", json!({ "event": event, "ts": ts }))
+}
+
+/// 是否为合法 RPC 请求（与 Node `isRpcRequest` 一致：对象 + jsonrpc==="2.0" +
+/// method 为字符串 + 存在 id 字段；无 id 即通知，返回 false）。
+pub fn is_rpc_request(message: &Value) -> bool {
+    message.is_object()
+        && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && message.get("method").and_then(Value::as_str).is_some()
+        && message.get("id").is_some()
+}
+
+/// 校验客户端协议版本；不合法返回 `{ok:false, code, message}`（与 Node `checkProtocolVersion` 同形）。
+pub fn check_protocol_version(client_version: &Value) -> Value {
+    let valid = matches!(client_version.as_i64(), Some(v) if (MIN_CLIENT_PROTOCOL..=PROTOCOL_VERSION).contains(&v));
+    if valid {
+        return json!({ "ok": true });
+    }
+    let display = match client_version {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        other => other.to_string(),
+    };
+    json!({
+        "ok": false,
+        "code": errors::VERSION_MISMATCH,
+        "message": format!("unsupported protocol version {display}"),
+    })
+}
+
+/// 欢迎帧（与 Node `welcome` 同形）：`{ protocolVersion, coreVersion, ...auth, ts }`。
+/// 注意 spread 顺序与 Node 一致——`auth` 可覆盖前两个固定字段，`ts` 最终覆盖。
+pub fn welcome(auth: Option<Value>, ts: &str) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("protocolVersion".to_string(), json!(PROTOCOL_VERSION));
+    out.insert("coreVersion".to_string(), json!(CORE_VERSION));
+    if let Some(Value::Object(map)) = auth {
+        for (key, value) in map {
+            out.insert(key, value);
+        }
+    }
+    out.insert("ts".to_string(), json!(ts));
+    Value::Object(out)
+}
+
 /// 内部错误码 → RPC 错误码，与 Node `CORE_ERROR_CODES` 逐项一致。
 pub fn rpc_code_for(core_code: &str) -> i64 {
     match core_code {
@@ -67,11 +140,7 @@ pub fn rpc_code_for(core_code: &str) -> i64 {
     }
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn rpc_error(id: Value, code: i64, message: &str, core_code: Option<&str>) -> Value {
+fn rpc_error_core(id: Value, code: i64, message: &str, core_code: Option<&str>) -> Value {
     let mut error = json!({ "code": code, "message": message });
     if let Some(core_code) = core_code {
         error["data"] = json!({ "coreCode": core_code });
@@ -80,7 +149,7 @@ fn rpc_error(id: Value, code: i64, message: &str, core_code: Option<&str>) -> Va
 }
 
 fn validation(message: &str) -> Value {
-    rpc_error(
+    rpc_error_core(
         Value::Null,
         errors::INVALID_REQUEST,
         message,
@@ -162,7 +231,7 @@ fn dispatch(
         methods::DIAGNOSTICS => diagnostics(journal, id),
         methods::COMMAND => match mutable {
             Some(mutable) => command(mutable, artifacts, host, id, &params),
-            None => rpc_error(
+            None => rpc_error_core(
                 id,
                 errors::UNSUPPORTED_CAPABILITY,
                 "core.command requires a mutable core (not available in read-only dispatch)",
@@ -181,7 +250,7 @@ fn dispatch(
         methods::ARTIFACT_STAT => artifact_stat(services, id, &params),
         methods::ARTIFACT_READ_CHUNK => artifact_read_chunk(services, id, &params),
         methods::ARTIFACT_GET => artifact_get(services, id, &params),
-        other => rpc_error(
+        other => rpc_error_core(
             id,
             errors::METHOD_NOT_FOUND,
             &format!("unknown method: {other}"),
@@ -191,7 +260,7 @@ fn dispatch(
 }
 
 fn validation_with_id(id: Option<Value>, message: &str) -> Value {
-    rpc_error(
+    rpc_error_core(
         id.unwrap_or(Value::Null),
         errors::INVALID_REQUEST,
         message,
@@ -206,7 +275,7 @@ fn hello(id: Value, params: &Value) -> Value {
         .and_then(Value::as_i64)
         .unwrap_or(PROTOCOL_VERSION);
     if requested < MIN_CLIENT_PROTOCOL || requested > PROTOCOL_VERSION {
-        return rpc_error(
+        return rpc_error_core(
             id,
             errors::VERSION_MISMATCH,
             &format!("unsupported protocol version {requested}"),
@@ -380,7 +449,7 @@ fn subscribe(journal: &Journal, id: Value, params: &Value) -> Value {
         // 不能悄悄返回一份空快照让客户端以为订阅成功。
         match journal.session_json(session_id) {
             Ok(None) => {
-                return rpc_error(
+                return rpc_error_core(
                     id,
                     errors::NOT_FOUND,
                     &format!("unknown session: {session_id}"),
@@ -656,7 +725,7 @@ fn enrich_session(journal: &Journal, session: &Value) -> Value {
 }
 
 fn invalid_params(id: Value, message: &str) -> Value {
-    rpc_error(
+    rpc_error_core(
         id,
         errors::INVALID_PARAMS,
         message,
@@ -678,23 +747,23 @@ fn event_json(event: &crate::StoredEvent) -> Value {
 
 fn journal_error(id: Value, error: JournalError) -> Value {
     match error {
-        JournalError::Validation(message) => rpc_error(
+        JournalError::Validation(message) => rpc_error_core(
             id,
             errors::INVALID_PARAMS,
             &message,
             Some("INVALID_ARGUMENT"),
         ),
         JournalError::DuplicateId(message) => {
-            rpc_error(id, errors::CONFLICT, &message, Some("CONFLICT"))
+            rpc_error_core(id, errors::CONFLICT, &message, Some("CONFLICT"))
         }
-        JournalError::Gap { expected, actual } => rpc_error(
+        JournalError::Gap { expected, actual } => rpc_error_core(
             id,
             errors::CONFLICT,
             &format!("event log gap: expected seq {expected}, got {actual}"),
             Some("CONFLICT"),
         ),
         JournalError::Storage(message) => {
-            rpc_error(id, errors::INTERNAL, &message, Some("INTERNAL"))
+            rpc_error_core(id, errors::INTERNAL, &message, Some("INTERNAL"))
         }
     }
 }
@@ -737,7 +806,7 @@ pub fn snapshot(
 
 fn unavailable(id: Value, what: &str) -> Value {
     // 明确报不可用，而不是返回空结果：空列表会让客户端以为「确实没有」。
-    rpc_error(
+    rpc_error_core(
         id,
         errors::UNSUPPORTED_CAPABILITY,
         &format!("{what} service is not attached to this core"),
@@ -769,7 +838,7 @@ fn terminal_read(services: &crate::services::CoreServices<'_>, id: Value, params
         .unwrap_or_default()
         .to_string();
     if terminal_id.is_empty() {
-        return rpc_error(
+        return rpc_error_core(
             id,
             errors::INVALID_PARAMS,
             "core.terminal.read requires params.terminalId",
@@ -796,7 +865,7 @@ fn terminal_read(services: &crate::services::CoreServices<'_>, id: Value, params
             out["capabilities"] = crate::terminal::TerminalService::capabilities();
             rpc_result(id, out)
         }
-        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+        Err(error) => rpc_error_core(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
     }
 }
 
@@ -886,7 +955,7 @@ fn artifact_stat(services: &crate::services::CoreServices<'_>, id: Value, params
     let artifact_id = match artifact_id(params, "core.artifact.stat") {
         Ok(value) => value,
         Err(message) => {
-            return rpc_error(
+            return rpc_error_core(
                 id,
                 errors::INVALID_PARAMS,
                 message.as_str().unwrap_or_default(),
@@ -899,7 +968,7 @@ fn artifact_stat(services: &crate::services::CoreServices<'_>, id: Value, params
             id,
             json!({ "artifact": enrich_artifact(&artifact, None, None) }),
         ),
-        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+        Err(error) => rpc_error_core(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
     }
 }
 
@@ -914,7 +983,7 @@ fn artifact_read_chunk(
     let artifact_id = match artifact_id(params, "core.artifact.readChunk") {
         Ok(value) => value,
         Err(message) => {
-            return rpc_error(
+            return rpc_error_core(
                 id,
                 errors::INVALID_PARAMS,
                 message.as_str().unwrap_or_default(),
@@ -953,7 +1022,7 @@ fn artifact_read_chunk(
                 }),
             )
         }
-        Err(error) => rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
+        Err(error) => rpc_error_core(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND")),
     }
 }
 
@@ -964,7 +1033,7 @@ fn artifact_get(services: &crate::services::CoreServices<'_>, id: Value, params:
     let artifact_id = match artifact_id(params, "core.artifact.get") {
         Ok(value) => value,
         Err(message) => {
-            return rpc_error(
+            return rpc_error_core(
                 id,
                 errors::INVALID_PARAMS,
                 message.as_str().unwrap_or_default(),
@@ -975,7 +1044,7 @@ fn artifact_get(services: &crate::services::CoreServices<'_>, id: Value, params:
     let record = match artifacts.stat(&artifact_id) {
         Ok(record) => record,
         Err(error) => {
-            return rpc_error(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND"))
+            return rpc_error_core(id, errors::NOT_FOUND, &error.to_string(), Some("NOT_FOUND"))
         }
     };
     let available = record["available"].as_bool().unwrap_or(false);
@@ -1043,7 +1112,7 @@ fn command(
     let normalized = match crate::commands::normalize(params) {
         Ok(value) => value,
         Err(error) => {
-            return rpc_error(
+            return rpc_error_core(
                 id,
                 errors::INVALID_PARAMS,
                 &error.message,
@@ -1083,7 +1152,7 @@ fn command(
             }
             rpc_result(id, result)
         }
-        Err(error) => rpc_error(
+        Err(error) => rpc_error_core(
             id,
             rpc_code_for(error.code),
             &error.message,
