@@ -1790,7 +1790,8 @@ class SettingsDetailActivity :
                             source == ChatImportRunner.Source.DEEPSEEK -> {
                                 // count==0 是错误态而不是可导入包（OCR #820）：
                                 // 索引读不出/没有会话，点开始只会报 MISSING_INDEX。
-                                "包里没有可导入的会话（索引缺失、为空、条目数超限或无法读取）。"
+                                // 条目数超限在 probePrepared 里归为 UNKNOWN，不会落到这个分支。
+                                "包里没有可导入的会话（索引缺失、为空或无法读取）。"
                             }
 
                             source == ChatImportRunner.Source.UNKNOWN -> {
@@ -2219,12 +2220,13 @@ class SettingsDetailActivity :
                     // 要留着给下次启动的 recoverPending 用），所以只查 hasPoint 会把
                     // 两种情况混在一起。
                     val rollbackAvailable = rollback is BackupRollback.Outcome.Created
-                    var rolledBack = false
-                    if (!succeeded && rollbackAvailable) {
-                        progress.log("导入失败，正在回滚…", emphasis = true)
-                        val rollbackResult = BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }
-                        rolledBack = rollbackResult.isSuccess
-                    }
+                    val rolledBack =
+                        if (!succeeded && rollbackAvailable) {
+                            progress.log("导入失败，正在回滚…", emphasis = true)
+                            BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }.isSuccess
+                        } else {
+                            false
+                        }
                     // 导入写完就立刻落「已完成」标记（#1107），早于任何清理：
                     // 清理会失败，进程也可能在「写完」与「删点」之间被强杀。
                     // 没有这个标记，下次启动的 recoverPending 会把一次成功的导入

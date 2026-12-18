@@ -372,12 +372,18 @@ class CoreRuntime(
                         .onFailure {
                             AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}")
                         }.getOrDefault(false)
-                // 回滚失败（返回 false 或抛错）且回滚点还在：数据处于半截状态。
-                // 这里必须让启动停下——内核一旦读到就会继续写（往半恢复的数据库
-                // 里建会话等），把保留下来的那份回滚点也一起作废，下次再想恢复
-                // 就回不到一致状态了。宁可这次起不来，等下次启动在数据未被内核
-                // 触碰前重试回滚。
-                if (!recovered && BackupRollback.hasPendingPoint(ctx)) {
+                // 回滚失败（返回 false 或抛错）且回滚点仍是「可重试」的一份
+                // （包与元信息完整、尚未打完成标记）：数据处于半截状态。这里必须
+                // 让启动停下——内核一旦读到就会继续写（往半恢复的数据库里建会话
+                // 等），把保留下来的那份回滚点也一起作废，下次再想恢复就回不到
+                // 一致状态了。宁可这次起不来，等下次启动在数据未被内核触碰前
+                // 重试回滚。
+                //
+                // 不用 hasPendingPoint：它把「残局」（包在、元信息读不出）也算
+                // pending，而 recoverPending 设计上永不对残局重试。用它的话应用
+                // 会永远被拦在启动之外，「请重启应用重试」也永远无效。残局走到
+                // 这里时按正常启动，用户会在界面上看到 rememberNotice 的告知。
+                if (!recovered && BackupRollback.isPendingRetryable(ctx)) {
                     msg = "上次导入未完成，自动回滚失败；请重启应用重试"
                 } else if (!ensureExtracted()) {
                     msg = "载荷解包失败"

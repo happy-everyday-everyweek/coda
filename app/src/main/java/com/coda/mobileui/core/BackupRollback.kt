@@ -314,6 +314,20 @@ internal object BackupRollback {
         }
 
     /**
+     * 是否有一份**可重试**的未消费回滚点：包与元信息完整、且尚未打完成标记。
+     *
+     * 只有这种状态 [recoverPending] 会真正尝试恢复；它失败（或抛错）后重启
+     * 重试才有意义。残局（包在、元信息读不出）不属于此列——recoverPending 设计上
+     * 永不重试它，若也拦住启动，应用将永远起不来且「请重启重试」永远无效。
+     */
+    @Synchronized
+    fun isPendingRetryable(ctx: Context): Boolean =
+        runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrElse {
+            AppLog.w(TAG, "判断可重试回滚点时读不出状态：${it.message}")
+            false
+        }
+
+    /**
      * 把回滚点导回去。
      *
      * 回滚点本身就是一个合法备份包，直接走 [DataBackup.importLocal]——
