@@ -21,6 +21,7 @@ pub const CURSOR_SCHEMA_VERSION: i64 = 1;
 /// 与 Node `CursorError.code` 同名，供 fixture 逐字比对。
 #[derive(Debug, PartialEq, Eq)]
 pub enum CursorError {
+    PeerRequired,
     InvalidSeq,
     ParseFailed,
     SchemaMismatch,
@@ -31,6 +32,7 @@ pub enum CursorError {
 impl CursorError {
     pub fn code(self) -> &'static str {
         match self {
+            CursorError::PeerRequired => "PEER_REQUIRED",
             CursorError::InvalidSeq => "INVALID_SEQ",
             CursorError::ParseFailed => "CURSOR_PARSE_FAILED",
             CursorError::SchemaMismatch => "CURSOR_SCHEMA_MISMATCH",
@@ -296,6 +298,135 @@ pub fn acknowledge_cursor(cursor: &mut Value, seq: i64) -> Result<i64, CursorErr
         cursor["ackSeq"] = Value::from(seq);
     }
     Ok(cursor.get("ackSeq").and_then(Value::as_i64).unwrap_or(0))
+}
+
+/// 生成游标 ID。Node 用 `randomUUID`（`cur_` + 32 位十六进制）；这里没有 uuid 依赖，
+/// 用「时间 + 单调计数」的 SHA-256 派生，保证唯一且可复现（与 `pa_migrate` 同思路）。
+static CURSOR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn new_cursor_id(now_iso: &str) -> String {
+    let count = CURSOR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = format!("coda-sync-cursor:{now_iso}:{count}");
+    format!("cur_{}", &sha256::digest_hex(seed.as_bytes())[..32])
+}
+
+/// 新建同步游标（与 Node `createSyncCursor` 同形）。
+///
+/// Node 的 `id` 是随机 UUID、`updatedAt` 取当前时间；这里 `id` 由时间+计数派生，
+/// `updatedAt` 由调用方传入（Rust 侧不内置系统时钟读取，保持纯函数、可测试）。
+pub fn create_sync_cursor(
+    peer_id: &str,
+    stream: &str,
+    now_iso: &str,
+) -> Result<Value, CursorError> {
+    if peer_id.is_empty() {
+        return Err(CursorError::PeerRequired);
+    }
+    Ok(serde_json::json!({
+        "schemaVersion": CURSOR_SCHEMA_VERSION,
+        "id": new_cursor_id(now_iso),
+        "peerId": peer_id,
+        "stream": stream,
+        "remoteSeq": 0,
+        "ackSeq": 0,
+        "snapshotVersion": 0,
+        "updatedAt": now_iso,
+        "lastError": Value::Null,
+    }))
+}
+
+/// `advanceCursor` 的结果。字段与 Node 返回对象对应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvanceOutcome {
+    /// 是否前进了一格（`seq == remoteSeq + 1`）。
+    pub advanced: bool,
+    /// 是否因重复（`seq <= remoteSeq`）被跳过。
+    pub skipped: bool,
+    /// 跳号缺口大小（`seq > remoteSeq + 1` 时为正）。
+    pub gap: i64,
+    /// 期望的下一个序号（仅跳号时给出）。
+    pub expected: Option<i64>,
+}
+
+/// 前进一格；跳号返回 gap 且**不修改游标**（与 Node `advanceCursor` 一致）。
+pub fn advance_cursor(
+    cursor: &mut Value,
+    seq: i64,
+    at_iso: &str,
+) -> Result<AdvanceOutcome, CursorError> {
+    if seq < 1 {
+        return Err(CursorError::InvalidSeq);
+    }
+    let remote = cursor.get("remoteSeq").and_then(Value::as_i64).unwrap_or(0);
+    if seq <= remote {
+        return Ok(AdvanceOutcome {
+            advanced: false,
+            skipped: true,
+            gap: 0,
+            expected: None,
+        });
+    }
+    if seq != remote + 1 {
+        return Ok(AdvanceOutcome {
+            advanced: false,
+            skipped: false,
+            gap: seq - remote - 1,
+            expected: Some(remote + 1),
+        });
+    }
+    cursor["remoteSeq"] = Value::from(seq);
+    cursor["updatedAt"] = Value::from(at_iso);
+    Ok(AdvanceOutcome {
+        advanced: true,
+        skipped: false,
+        gap: 0,
+        expected: None,
+    })
+}
+
+/// 解析游标（与 Node `parseCursor` 一致）：接受 JSON 字符串或对象；
+/// JSON 非法或非对象报 `CURSOR_PARSE_FAILED`，schema 版本不符报 `CURSOR_SCHEMA_MISMATCH`，
+/// 缺 `peerId`/`remoteSeq` 或 `remoteSeq` 为负报 `CURSOR_INVALID`。
+pub fn parse_cursor(input: &Value) -> Result<Value, CursorError> {
+    let parsed = match input {
+        Value::String(text) => {
+            serde_json::from_str::<Value>(text).map_err(|_| CursorError::ParseFailed)?
+        }
+        other => other.clone(),
+    };
+    if !parsed.is_object() {
+        return Err(CursorError::ParseFailed);
+    }
+    let schema = parsed.get("schemaVersion").and_then(Value::as_i64);
+    if schema != Some(CURSOR_SCHEMA_VERSION) {
+        return Err(CursorError::SchemaMismatch);
+    }
+    let peer_ok = parsed
+        .get("peerId")
+        .and_then(Value::as_str)
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    let remote_ok = parsed
+        .get("remoteSeq")
+        .and_then(Value::as_i64)
+        .map(|value| value >= 0)
+        .unwrap_or(false);
+    if !peer_ok || !remote_ok {
+        return Err(CursorError::Invalid);
+    }
+    Ok(parsed)
+}
+
+/// 能否从 `earliestRetainedSeq` 起续传：`remoteSeq + 1 >= earliestRetainedSeq`。
+/// 与 Node `canResumeFrom` 一致；没有游标时一律 false。
+pub fn can_resume_from(cursor: Option<&Value>, earliest_retained_seq: i64) -> bool {
+    match cursor {
+        None => false,
+        Some(value) => {
+            let remote = value.get("remoteSeq").and_then(Value::as_i64).unwrap_or(0);
+            remote + 1 >= earliest_retained_seq
+        }
+    }
 }
 
 /// 序列化游标，键顺序与 Node `serializeCursor`（`JSON.stringify` 的插入序）一致。
