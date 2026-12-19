@@ -155,6 +155,7 @@ class CodaBotPage(
             p.privateContextSize.toString(),
             p.replyStyle,
             p.privateReplyPaused.toString(),
+            p.kernelDebugLog.toString(),
             // 供应商端点与密钥也要进签名：只改 key 或 base URL 时上面几项不变，
             // 不重建运行时的话内核会一直用创建桥时的旧凭据。
             providerSignature(p.plannerProviderId, providers),

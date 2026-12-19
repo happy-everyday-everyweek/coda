@@ -1517,7 +1517,7 @@ object SettingsData {
      * 只读展示当前日志的统计与最近内容；真正的查看/复制/导出入口是页面里的操作行，
      * 由 SettingsDetailActivity 处理（它拿着 Activity 上下文才能做剪贴板与文件写入）。
      */
-    fun logsPage(): SettingsPage {
+    fun logsPage(ctx: Context): SettingsPage {
         val dir =
             com.coda.mobileui.core.AppLog
                 .dir()
@@ -1552,6 +1552,14 @@ object SettingsData {
                 // 「大小与行数」是动态数据，保留。
                 SettingRow.Header("存储位置"),
                 storageRow,
+                SettingRow.Header("排障"),
+                // #1102 B4：内核日志级别（默认 INFO）平时够用，排障时才需要 DEBUG。
+                SettingRow.Toggle(
+                    "内核调试日志",
+                    "开启后内核日志级别调到 DEBUG，重新打开 Bot 页后生效",
+                    codaBotProfile(ctx).kernelDebugLog,
+                    "kernel_debug_log",
+                ),
                 SettingRow.Header("操作"),
                 // Value 带 key 即可点击：这两个 key 由 SettingsDetailActivity 接。
                 SettingRow.Value("查看与导出", "在卡片里查看日志并复制或导出", "logs_view"),
