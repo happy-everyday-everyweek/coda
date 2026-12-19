@@ -751,6 +751,11 @@ class SettingsDetailActivity :
                     false
                 }
 
+                "sheet_blur_scrim" -> {
+                    store.sheetBlurScrim = checked
+                    false
+                }
+
                 else -> {
                     false
                 }

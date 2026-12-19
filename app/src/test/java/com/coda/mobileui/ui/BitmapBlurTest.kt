@@ -1,0 +1,102 @@
+package com.coda.mobileui.ui
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 遮罩背景模糊的纯逻辑约定（#1105）。
+ *
+ * 这些常数和运算决定了用户真正看到的东西：降采样倍数太小则模糊没意义、
+ * 太大则内存与耗时都上去；回落色一旦改动，截图失败时的观感就和旧版对不上。
+ */
+class BitmapBlurTest {
+    @Test
+    fun downsampleKeepsAtLeastOnePixel() {
+        // 极窄/极矮的窗口整除后是 0，createBitmap(0, …) 会直接抛异常。
+        assertEquals(1 to 1, BitmapBlur.downsampleSize(4, 4))
+        assertEquals(1 to 1, BitmapBlur.downsampleSize(1, 1))
+        assertEquals(1 to 1, BitmapBlur.downsampleSize(7, 9))
+    }
+
+    @Test
+    fun downsampleRejectsInvalidSize() {
+        assertNull(BitmapBlur.downsampleSize(0, 100))
+        assertNull(BitmapBlur.downsampleSize(100, 0))
+        assertNull(BitmapBlur.downsampleSize(-4, 100))
+        assertNull(BitmapBlur.downsampleSize(100, 100, factor = 0))
+    }
+
+    @Test
+    fun downsampleIsEighthOfSource() {
+        // 1080x2400 的典型手机屏 → 135x300，内存是全分辨率的 1/64。
+        assertEquals(135 to 300, BitmapBlur.downsampleSize(1080, 2400))
+    }
+
+    @Test
+    fun fallbackDimMatchesLegacyScrim() {
+        // 改造前遮罩就是 0x88000000：截图失败时必须还是这个颜色。
+        assertEquals(0x88000000.toInt(), BitmapBlur.FALLBACK_DIM)
+    }
+
+    @Test
+    fun blurDimIsLighterThanFallback() {
+        // 模糊已经压暗了背景，再叠旧版那么重的黑会糊成一片。
+        val blurAlpha = (BitmapBlur.BLUR_DIM ushr 24) and 0xFF
+        val fallbackAlpha = (BitmapBlur.FALLBACK_DIM ushr 24) and 0xFF
+        assertTrue("blur dim must be lighter", blurAlpha < fallbackAlpha)
+    }
+
+    @Test
+    fun blurKeepsUniformImageUnchanged() {
+        // 纯色图模糊后必须还是同一个颜色，否则整块遮罩会偏色。
+        val w = 8
+        val h = 8
+        val color = 0xFF3366CC.toInt()
+        val pixels = IntArray(w * h) { color }
+        val out = BitmapBlur.boxBlur(pixels, w, h, BitmapBlur.RADIUS)
+        assertArrayEquals(IntArray(w * h) { color }, out)
+    }
+
+    @Test
+    fun blurDoesNotMutateInput() {
+        // 调用方可能还要复用原数组（例如重试），入参必须保持原样。
+        val pixels = IntArray(16) { if (it % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
+        val copy = pixels.copyOf()
+        BitmapBlur.boxBlur(pixels, 4, 4, BitmapBlur.RADIUS)
+        assertArrayEquals(copy, pixels)
+    }
+
+    @Test
+    fun blurSpreadsSharpEdge() {
+        // 左黑右白的一条竖边：模糊后中间列必须出现介于两者之间的灰，
+        // 否则说明卷积根本没生效（这正是「看着加了模糊其实没糊」的故障形状）。
+        val w = 8
+        val h = 4
+        val pixels =
+            IntArray(w * h) { i ->
+                val x = i % w
+                if (x < w / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+            }
+        val out = BitmapBlur.boxBlur(pixels, w, h, radius = 1)
+        val middle = out[0 * w + (w / 2)]
+        val gray = middle and 0xFF
+        assertTrue("expected a mid-tone pixel, got $gray", gray in 1..254)
+    }
+
+    @Test
+    fun blurToleratesSizeMismatch() {
+        // 尺寸与数组对不上时不崩、不越界，原样返回副本。
+        val pixels = IntArray(10) { 0xFF123456.toInt() }
+        val out = BitmapBlur.boxBlur(pixels, 100, 100, BitmapBlur.RADIUS)
+        assertArrayEquals(pixels, out)
+    }
+
+    @Test
+    fun zeroRadiusIsIdentity() {
+        val pixels = IntArray(9) { it }
+        assertArrayEquals(pixels, BitmapBlur.boxBlur(pixels, 3, 3, radius = 0))
+    }
+}

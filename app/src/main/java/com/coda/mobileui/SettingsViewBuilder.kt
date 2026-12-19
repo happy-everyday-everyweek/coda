@@ -247,7 +247,9 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.row_title).text = row.title
                         findViewById<TextView>(R.id.row_subtitle).apply {
                             text = row.subtitle
-                            visibility = View.VISIBLE
+                            // 空描述不占位：纯效果开关（如卡片背景模糊）刻意不配
+                            // 说明文字，留着 VISIBLE 会多出一段空白高度。
+                            visibility = if (row.subtitle.isEmpty()) View.GONE else View.VISIBLE
                         }
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE

@@ -210,6 +210,10 @@ object SettingsData {
                 SettingRow.Value("主色", store.accentName(), "accent"),
                 SettingRow.Header("界面"),
                 SettingRow.Value("界面字号", store.fontScaleName(), "font_scale"),
+                // 半屏卡片遮罩的背景模糊（#1105）：纯效果开关，不配说明文字——
+                // 打开就能看见效果，写「开启后界面会有毛玻璃」是多余的。
+                // 位图模糊在所有受支持的版本上都能用，因此无需按版本隐藏该行。
+                SettingRow.Toggle("卡片背景模糊", "", store.sheetBlurScrim, "sheet_blur_scrim"),
                 SettingRow.Header("代码设置"),
                 SettingRow.Value("浅色代码主题", SettingsStore.codeThemeName(store.codeThemeLightIndex), "code_theme_light"),
                 SettingRow.Value("深色代码主题", SettingsStore.codeThemeName(store.codeThemeDarkIndex), "code_theme_dark"),
