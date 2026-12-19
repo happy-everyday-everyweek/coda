@@ -42,7 +42,6 @@
     <string name="tool_state_failed">Failed</string>
     <string name="settings_open_drawer">Open drawer</string>
     <string name="model_panel_default">Default</string>
-    <string name="model_panel_default_desc">Recommended model set</string>
     <string name="model_panel_add_provider_name">Add provider</string>
     <string name="strength_light">Light</string>
     <string name="strength_hint">Consumes your usage quota faster</string>
@@ -88,9 +87,6 @@
     <!-- 手机控制 -->
     <string name="phone_control_service_description">Coda phone control: lets the Agent read the screen content and perform taps, input, and swipes while in a conversation. Runs locally only and must be enabled manually.</string>
     <string name="phone_control_service_label">Coda phone control</string>
-    <string name="run_target_this_device">This device</string>
-    <string name="run_target_title">Run location</string>
-    <string name="run_target_local_note">Currently only runs on this device</string>
     <string name="workspace_pick_title">Workspace</string>
     <string name="workspace_create">Create workspace</string>
     <string name="workspace_none_hint">No workspace yet · a temporary one will be used</string>
