@@ -270,7 +270,7 @@ def _apply_log_level(config: Any, debug: bool) -> None:
 
     开 = DEBUG（排障用），关 = INFO（默认）。内核 logger 在模块导入时就把
     `LOG_CONFIG` 读进内存并给 handler 定级，只改 pydantic 配置不会立刻生效，
-    所以这里同时更新 `LOG_CONFIG` 与已建好的控制台 handler 级别。
+    所以这里同时更新 `LOG_CONFIG` 与已建好的控制台、文件两个 handler 级别。
 
     只调 `log.log_level` 是不够的：`console_log_level` / `file_log_level` 都在
     配置里有各自的默认值，`log_level` 只是「向下兼容」的兜底值，永远轮不到
@@ -280,13 +280,19 @@ def _apply_log_level(config: Any, debug: bool) -> None:
     level = "DEBUG" if debug else "INFO"
     config.log.log_level = level
     config.log.console_log_level = level
+    config.log.file_log_level = level
     try:
         from src.common import logger as kernel_logger
     except Exception:  # pragma: no cover - 内核未装载时只写配置
         return
     kernel_logger.LOG_CONFIG["log_level"] = level
     kernel_logger.LOG_CONFIG["console_log_level"] = level
-    kernel_logger.get_console_handler().setLevel(getattr(logging, level, logging.INFO))
+    kernel_logger.LOG_CONFIG["file_log_level"] = level
+    level_num = getattr(logging, level, logging.INFO)
+    kernel_logger.get_console_handler().setLevel(level_num)
+    # 排障要看的是实例目录 logs/ 下的文件日志，所以文件 handler 也得跟着调，
+    # 否则开关只影响控制台，落盘文件仍按内核默认（file_log_level 默认 DEBUG）。
+    kernel_logger.get_file_handler().setLevel(level_num)
     kernel_logger.configure_third_party_loggers()
 
 

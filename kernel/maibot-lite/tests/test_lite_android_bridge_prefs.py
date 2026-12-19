@@ -62,7 +62,9 @@ def test_non_positive_context_size_is_clamped_to_one() -> None:
 
 
 def _log_config() -> SimpleNamespace:
-    return SimpleNamespace(log=SimpleNamespace(log_level="INFO", console_log_level="INFO"))
+    return SimpleNamespace(
+        log=SimpleNamespace(log_level="INFO", console_log_level="INFO", file_log_level="INFO"),
+    )
 
 
 def test_debug_log_switch_raises_levels() -> None:
@@ -74,6 +76,7 @@ def test_debug_log_switch_raises_levels() -> None:
 
     assert config.log.log_level == "DEBUG"
     assert config.log.console_log_level == "DEBUG"
+    assert config.log.file_log_level == "DEBUG"
 
 
 def test_debug_log_switch_off_restores_info() -> None:
@@ -82,8 +85,10 @@ def test_debug_log_switch_off_restores_info() -> None:
     config = _log_config()
     config.log.log_level = "DEBUG"
     config.log.console_log_level = "DEBUG"
+    config.log.file_log_level = "DEBUG"
 
     _apply_log_level(config, False)
 
     assert config.log.log_level == "INFO"
     assert config.log.console_log_level == "INFO"
+    assert config.log.file_log_level == "INFO"
