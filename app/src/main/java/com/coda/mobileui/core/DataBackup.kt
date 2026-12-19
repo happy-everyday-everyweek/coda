@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import org.json.JSONArray
@@ -52,10 +53,64 @@ object DataBackup {
     private const val MAX_FILE_BYTES = 4L * 1024 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 8L * 1024 * 1024 * 1024
     private const val MAX_ENTRIES = 200_000
+
+    /**
+     * 两次进度回调的最小间隔。
+     *
+     * rootfs 里小文件动辄十几万个，逐条回调会让界面一秒刷新几百次，
+     * 反而卡住滚动。跨整百分点时不受这个间隔限制，保证 0→100 都有可见变化。
+     */
+    private const val PROGRESS_INTERVAL_MS = 120L
     private val PREFS_NAME = Regex("[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*")
 
     /** 需要备份的 SharedPreferences。 */
     private val PREFS = listOf("zcode_ui_settings", "zcode_bridge")
+
+    /**
+     * 一次进度快照（#1107）。
+     *
+     * 全量备份含 Linux rootfs，可达数百 MB、几十万个条目，耗时以分钟计。
+     * 没有这条通道时界面只能显示一句「导出」，用户看到的是「界面卡死」。
+     *
+     * [bytesTotal] / [entriesTotal] 是**估算**值：条目要等真正写进包才知道
+     * 压缩后大小，而解压端只有包内声明的未压缩大小。所以它们只用于进度条
+     * 的分母，不参与任何上限判定（上限一律按实际读到的字节数算）。
+     */
+    data class Progress(
+        /** 当前正在处理的条目名（包内路径）。 */
+        val entry: String,
+        val entriesDone: Int,
+        val entriesTotal: Int,
+        val bytesDone: Long,
+        val bytesTotal: Long,
+    ) {
+        /** 0f..1f；总数未知时返回 0f，调用方据此退回不确定态进度条。 */
+        val fraction: Float
+            get() =
+                // 用 Double 算比例：Float 在 2^24（约 16MB）以上就没有 1 字节的
+                // 分辨率了，多 GB 备份上比例会长时间不动再突然跳一格。
+                when {
+                    entriesTotal > 0 -> (entriesDone.toDouble() / entriesTotal).coerceIn(0.0, 1.0).toFloat()
+                    bytesTotal > 0 -> (bytesDone.toDouble() / bytesTotal).coerceIn(0.0, 1.0).toFloat()
+                    else -> 0f
+                }
+
+        /** 总量是否已知：未知时界面应显示不确定态，而不是一个永远不动的 0%。 */
+        val hasTotal: Boolean get() = entriesTotal > 0 || bytesTotal > 0
+    }
+
+    /**
+     * 进度回调；默认 [NO_PROGRESS]，旧调用点不必改签名。
+     *
+     * 默认值是一个具名单例而不是现造的 lambda，这样写路径可以靠引用相等
+     * （`onProgress === NO_PROGRESS`）判断「没人看进度」，省掉整棵树的预估遍历。
+     */
+    fun interface ProgressListener {
+        fun onProgress(progress: Progress)
+    }
+
+    /** 默认的无操作监听器；见 [ProgressListener] 的说明。 */
+    internal val NO_PROGRESS = ProgressListener { }
 
     /**
      * 导出到给定 Uri，返回写入的条目数；失败抛出异常。
@@ -67,8 +122,43 @@ object DataBackup {
         ctx: Context,
         uri: Uri,
         selected: Set<BackupCategory> = BackupCategory.DEFAULT,
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
+        // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
+        // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
+        //
+        // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
+        // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
+        // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
+        // 但只要有监听者，就必须在开输出流**之前**求值：统计会遍历整棵树，
+        // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
+        // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
+        // SAF 目标就留下一个截断的半截 zip。
+        val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
+        if (onProgress !== NO_PROGRESS) {
+            // 显式块而非裸表达式语句：读者一眼看出这是「强制求值，
+            // 让统计异常在开流前抛出」，也不会被误当成死代码。
+            totals.value
+        }
         val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
+        return writePackage(ctx, out, selected, totals, onProgress)
+    }
+
+    /**
+     * 打包到给定输出流，返回写入的条目数。
+     *
+     * 导出与回滚点共用这一份写入逻辑（#1107）：回滚点就是把「导入将要覆盖的
+     * 分类」按同一格式写成一个普通备份包，恢复时直接走 [importLocal]（**不是**
+     * [importStaged]：后者拿着会在 close() 时删文件的 StagedPackage，回滚点
+     * 绝不能被那样删掉）。不存在第二套包格式。
+     */
+    private fun writePackage(
+        ctx: Context,
+        out: java.io.OutputStream,
+        selected: Set<BackupCategory>,
+        totals: Lazy<Totals>,
+        onProgress: ProgressListener,
+    ): Int {
         var count = 0
         // 导出端也累计未压缩字节数：导入端按解压后大小判上限，不在这里拦就会
         // 写出一个能被创建、却永远导入失败的包。
@@ -76,6 +166,42 @@ object DataBackup {
         // 实际写进包的路径集合：清单只能引用这里面的条目，否则部分包恢复时
         // 会出现悬空链接或对不存在的文件 chmod。
         val exportedPaths = mutableSetOf<String>()
+
+        // 进度节流：rootfs 里小文件极多，每个条目都回调会让界面一秒刷新几百次。
+        // 只在跨过整百分点、或距离上次回调超过 [PROGRESS_INTERVAL_MS] 时上报。
+        var lastReportAt = 0L
+        var lastPercent = -1
+
+        fun report(name: String) {
+            // no-op 监听：连 totals 都不必求值，省掉整棵树的预估遍历。
+            if (onProgress === NO_PROGRESS) return
+            val pct =
+                when {
+                    totals.value.entries > 0 -> (count * 100 / totals.value.entries).coerceIn(0, 100)
+                    else -> -1
+                }
+            // 单调钟（与 BackupProgressSheet 同款）：System.currentTimeMillis 会被
+            // NTP/手动改时间往回拨，now - lastReportAt 变负，时间窗口内的回调全被
+            // 判成「没到时间」丢掉，条目行冻结到墙钟追上来为止。
+            val now = SystemClock.uptimeMillis()
+            val crossed = pct >= 0 && pct != lastPercent
+            if (!crossed && now - lastReportAt < PROGRESS_INTERVAL_MS) return
+            lastReportAt = now
+            lastPercent = pct
+            // 回调异常只丢一次进度刷新，不能让已经写了半天的包因为界面崩掉而失败。
+            runCatching {
+                onProgress.onProgress(
+                    Progress(
+                        entry = name,
+                        entriesDone = count,
+                        entriesTotal = totals.value.entries,
+                        bytesDone = totalBytes,
+                        bytesTotal = totals.value.bytes,
+                    ),
+                )
+            }
+        }
+
         ZipOutputStream(out).use { zip ->
             fun putText(
                 name: String,
@@ -90,6 +216,7 @@ object DataBackup {
                 exportedPaths += name
                 totalBytes += bytes.size
                 count++
+                report(name)
             }
 
             val execEntries = mutableListOf<String>()
@@ -110,6 +237,7 @@ object DataBackup {
                 totalBytes += size
                 if (file.canExecute()) execEntries += name
                 count++
+                report(name)
             }
 
             val symlinks = mutableListOf<Pair<String, String>>()
@@ -171,8 +299,10 @@ object DataBackup {
                 addTree(BackupCategory.DATABASES_DIR, it)
             }
             // no_backup 也是应用私有持久区，部分凭据与缓存放在这里。
-            ctx.noBackupFilesDir.takeIf { it.exists() }?.let {
-                addTree(BackupCategory.NO_BACKUP_DIR, it)
+            // 回滚点目录必须跳过：它本身是一份备份包，打进去会让备份里再套一份
+            // 自己，体积翻倍且每导出一次就套一层。
+            noBackupChildren(ctx).forEach { child ->
+                addTree("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
             }
 
             // 两份清单必须在所有文件条目之后写入：恢复时先落文件，再按清单补执行位与链接。
@@ -218,6 +348,20 @@ object DataBackup {
                     .put("partial", BackupCategory.isPartial(selected))
             putText(ENTRY_MANIFEST, manifest.toString(2))
         }
+        // 收尾一次 100%：估算总量与实际写入量总有细微差（内置 prefs 可能还没落成
+        // xml、清单条目按 3 条估算），不补这一下进度条会停在 98% 上，
+        // 用户看到的仍是「没做完」。
+        runCatching {
+            onProgress.onProgress(
+                Progress(
+                    entry = ENTRY_MANIFEST,
+                    entriesDone = count,
+                    entriesTotal = count,
+                    bytesDone = totalBytes,
+                    bytesTotal = totalBytes,
+                ),
+            )
+        }
         return count
     }
 
@@ -255,10 +399,11 @@ object DataBackup {
     fun import(
         ctx: Context,
         uri: Uri,
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
         withPackage(ctx, uri) { packageFile ->
             validatePackage(ctx, packageFile)
-            importPackage(ctx, packageFile)
+            importPackage(ctx, packageFile, onProgress)
         }
 
     /** 把 Uri 复制到私有临时文件后交给 [block]，结束时一定删掉临时文件。 */
@@ -328,6 +473,32 @@ object DataBackup {
         }
     }
 
+    /**
+     * 包内声明的未压缩总量（所有非目录条目之和）；读不出返回 null。
+     *
+     * 供回滚点的可用空间闸用：导入会把包解压到磁盘，这笔空间与回滚点本身
+     * 是两笔账，只看本机当前体积会漏掉「大包覆盖小环境」那种必然 ENOSPC 的导入。
+     *
+     * 流式写入的 zip 条目 size 为 -1（声明未知）：任一未知就整体返回 null，
+     * 让调用方按「未知」处理（见 importPackage 里的 declaredBytes 同款判断），
+     * 不能把 -1 吞成 0——那会让空间闸误以为这个包是空的而完全失效。
+     */
+    fun declaredUncompressedBytes(staged: StagedPackage): Long? =
+        runCatching {
+            ZipFile(staged.file).use { zip ->
+                // 流式累加，未知 size 即短路：不必把最多 20 万个 ZipEntry 物化成列表。
+                var total = 0L
+                val it = zip.entries()
+                while (it.hasMoreElements()) {
+                    val e = it.nextElement()
+                    if (e.isDirectory) continue
+                    if (e.size < 0) return@runCatching null
+                    total += e.size
+                }
+                total
+            }
+        }.getOrNull()
+
     /** 对已暂存的包做预检；通过返回 null。 */
     fun validateStaged(ctx: Context, staged: StagedPackage): String? =
         try {
@@ -338,13 +509,135 @@ object DataBackup {
             e.message ?: "无法读取备份文件"
         }
 
+    /**
+     * 直接导入应用自己的一个文件（#1107）。
+     *
+     * 回滚点就在 `noBackupFilesDir` 里，不必也不该经 contentResolver 再拷一遍：
+     * 多拷一次就是在磁盘最紧张的时候再多占一倍空间。这里直接按文件路径导入，
+     * **不**包成 [StagedPackage]——那个的 close() 会删文件，而回滚点在恢复失败时
+     * 必须保留下来，所有权不能交给调用方以外的人。
+     */
+    internal fun importLocal(
+        ctx: Context,
+        file: File,
+        onProgress: ProgressListener = NO_PROGRESS,
+    ): Int {
+        if (!file.isFile) throw IllegalStateException("无法读取备份文件")
+        if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
+        validatePackage(ctx, file)
+        return importPackage(ctx, file, onProgress)
+    }
+
+    /**
+     * 写一个回滚点包（#1107）。
+     *
+     * 与 [export] 共用 [writePackage]：回滚点就是一份普通备份包，恢复时直接走
+     * [importLocal]（**不是** [importStaged]：其 StagedPackage 的 close() 会删掉
+     * 回滚点文件）。这样就不存在「回滚路径比导入路径宽松」的缺口，
+     * 也不需要第二套包格式。
+     *
+     * [totals] 可以由调用方传入：`BackupRollback.create` 刚刚为了体积闸遍历过整棵树，
+     * 再估一遍就是接连两次全树 stat（大 rootfs 上多花十几秒，而且正好发生在
+     * 磁盘最吃紧的时刻）。传 null 时才现算。
+     */
+    internal fun writeRollbackPackage(
+        ctx: Context,
+        out: java.io.OutputStream,
+        selected: Set<BackupCategory>,
+        totals: Totals?,
+        onProgress: ProgressListener,
+    ): Int = writePackage(ctx, out, selected, lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) }, onProgress)
+
+    /**
+     * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
+     *
+     * 两件事原先各写一遍遍历（[categorySizes] 与 [estimateTotals]），回滚点创建时
+     * 接连跑两遍：全树 stat 在大 rootfs 上是十几秒，且正好发生在磁盘最吃紧的时刻。
+     * 合并成一次后两边都从同一个结果取，也保证体积闸与进度分母不会各算各的。
+     */
+    internal fun scanTotals(
+        ctx: Context,
+        selected: Set<BackupCategory>,
+    ): Pair<Map<BackupCategory, Long>, Totals> {
+        val perCat = mutableMapOf<BackupCategory, Long>()
+        var entries = 0
+        var bytes = 0L
+
+        fun record(
+            name: String,
+            size: Long,
+            counted: Boolean,
+        ) {
+            BackupCategory.of(name)?.let { cat -> perCat[cat] = (perCat[cat] ?: 0L) + size }
+            // 进度分母只算「本次会导出」的条目；per-cat 仍然全部收集，
+            // 因为体积闸要的是「将要被覆盖的分类有多大」。
+            if (counted && BackupCategory.shouldExport(name, selected)) {
+                entries++
+                bytes += size
+            }
+        }
+
+        fun walk(
+            entry: String,
+            file: File,
+        ) {
+            // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
+            if (isSymlink(file)) return
+            if (file.isFile) {
+                record(entry, file.length(), counted = true)
+                return
+            }
+            file.listFiles()?.forEach { child -> walk("$entry/${child.name}", child) }
+        }
+
+        // prefs 以 JSON 形式导出，体积与 xml 原文件不同量级但同一数量级，用原文件估算。
+        // 名单与导出侧同一套规则（内置两份 ∪ 已落盘的 xml），否则内置 prefs 还没写出来时
+        // 估算会漏条目，进度条提前满格。
+        val prefNames = LinkedHashSet(PREFS)
+        File(ctx.filesDir.parentFile, "shared_prefs")
+            .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
+            ?.map { it.name.removeSuffix(".xml") }
+            ?.filter { PREFS_NAME.matches(it) }
+            ?.forEach { prefNames += it }
+        prefNames.forEach { name ->
+            val xml = File(File(ctx.filesDir.parentFile, "shared_prefs"), "$name.xml")
+            record(
+                "${BackupCategory.PREFS_PREFIX}$name.json",
+                if (xml.isFile) xml.length() else 0L,
+                counted = true,
+            )
+        }
+        // 条目名必须用包内常量，不能用磁盘文件名：shouldExport 是按包内路径
+        // 判分类的，拿 "providers.json" 这种名字去问会得到 null，条目就被漏算了。
+        listOf(
+            ENTRY_PROVIDERS to ProviderStore.fileFor(ctx),
+            ENTRY_PROVIDER_META to ProviderStore.metaFileFor(ctx),
+            ENTRY_ASR_PROVIDERS to ProviderStore.asrFileFor(ctx),
+        ).forEach { (entry, file) -> if (file.isFile) record(entry, file.length(), counted = true) }
+        ctx.filesDir.listFiles()?.forEach { top ->
+            if (top.name !in SKIP_FILES_TOP) walk("${BackupCategory.FILES_PREFIX}${top.name}", top)
+        }
+        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
+            walk(BackupCategory.DATABASES_DIR, it)
+        }
+        noBackupChildren(ctx).forEach { child ->
+            walk("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
+        }
+        listOf(
+            ENTRY_GLOBAL_PROMPT to AgentPrompt.globalFile(ctx),
+            ENTRY_WORKSPACE_PROMPT to AgentPrompt.workspaceFile(ctx),
+        ).forEach { (entry, file) -> if (file.isFile) record(entry, file.length(), counted = true) }
+        return BackupCategory.entries.associateWith { perCat[it] ?: 0L } to Totals(entries, bytes)
+    }
+
     /** 导入已暂存且预检通过的包。校验放在导入路径内部，不能只依赖调用方先 validateStaged。 */
     fun importStaged(
         ctx: Context,
         staged: StagedPackage,
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         validatePackage(ctx, staged.file)
-        return importPackage(ctx, staged.file)
+        return importPackage(ctx, staged.file, onProgress)
     }
 
     /** 预检整个包；所有检查都在覆盖用户数据之前完成。 */
@@ -370,6 +663,17 @@ object DataBackup {
                     throw IllegalStateException("备份包含非法路径")
                 }
                 if (entry.size > MAX_FILE_BYTES) throw IllegalStateException("备份条目过大：$name")
+                // 导入侧也不能碰回滚点目录（#1107）：no-backup/ 是允许写入的区域，
+                // 但里面的 backup-rollback/ 是回滚点自身的家。导出侧已把它排除，
+                // 导入侧若不拦，一个精心构造的共享包就能在导入途中覆盖掉唯一一份
+                // 回滚快照、或伪造 rollback-committed 让启动恢复放弃回滚。
+                val noBackupRel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                if (name.startsWith(BackupCategory.NO_BACKUP_PREFIX) &&
+                    (noBackupRel == BackupRollback.DIR_NAME || noBackupRel.startsWith("${BackupRollback.DIR_NAME}/"))
+                ) {
+                    AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
+                    throw IllegalStateException("备份包含回滚点目录")
+                }
                 if (entry.size > 0) {
                     declaredTotal += entry.size
                     if (declaredTotal > MAX_TOTAL_BYTES) throw IllegalStateException("备份声明总量超过上限")
@@ -463,7 +767,14 @@ object DataBackup {
             }
 
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
-                ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                // 回滚点目录不可写（#1107）：validatePackage 已拦，这里再守一道，
+                // 免得将来有人绕过预检直接调导入时把回滚点覆盖掉或被伪造标记。
+                val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
+                    null
+                } else {
+                    ctx.noBackupFilesDir to rel
+                }
             }
 
             else -> {
@@ -529,6 +840,7 @@ object DataBackup {
     private fun importPackage(
         ctx: Context,
         packageFile: File,
+        onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         var count = 0
         var total = 0L
@@ -541,11 +853,68 @@ object DataBackup {
         // 两份文件清单同样缓冲：包内顺序不可信，必须等所有文件条目落盘后再应用。
         var modesText: String? = null
         var linksText: String? = null
+        // 进度节流，理由与导出侧相同：rootfs 里小文件极多，逐条回调会淹没界面。
+        var lastReportAt = 0L
+        var lastPercent = -1
         ZipFile(packageFile).use { zip ->
             val entries = zip.entries().asSequence().toList()
             entries.forEach { e ->
                 if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
             }
+            // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
+            // 未勾选的分类，用总数当分母会让进度条永远走不到头。
+            //
+            // 也要排除 ALWAYS 那三个元数据条目（manifest / symlinks / file-modes）：
+            // 它们在主循环里不计入 count（manifest 根本不进循环，另两个在循环之后才
+            // 应用），放进分母会让 entriesDone 最多只到 toRestore-3，进度条卡在比如
+            // 66% 直到最后一次强制回调跳到 100%。
+            val restorable = { e: java.util.zip.ZipEntry ->
+                !e.isDirectory && e.name !in BackupCategory.ALWAYS &&
+                    BackupCategory.shouldRestore(e.name, present)
+            }
+            val toRestore = entries.count(restorable)
+            // 包内声明的未压缩总量只算一次：放进下面的 report 里会让每次回调
+            // 都重新遍历一遍中央目录，条目多的包上就是 O(n²)。
+            // 同样按 restorable 过滤：bytesDone 只累加真正恢复的字节，
+            // 分母若含全部条目，部分恢复时两者永远不可能收敛。
+            // 任一条目 size 未知（流式写入的包为 -1/0）时整包按未知处理：
+            // bytesDone 累加的是真实字节，若分母只加了已知的，bytesDone 会超过
+            // bytesTotal，字节型指示器就会超过 100%。此时给 0，界面回退到条目比例。
+            val restorableEntries = entries.filter(restorable)
+            val declaredBytes =
+                if (restorableEntries.all { it.size >= 0 }) {
+                    restorableEntries.sumOf { it.size }
+                } else {
+                    0L
+                }
+
+            fun report(name: String) {
+                val pct = if (toRestore > 0) (count * 100 / toRestore).coerceIn(0, 100) else -1
+                // 单调钟：墙钟回拨会让 now - lastReportAt 变负，时间窗口内的回调
+                // 全被丢掉（见 BackupProgressSheet.progress 的同款说明）。
+                val now = SystemClock.uptimeMillis()
+                // 与导出侧同一套节流：跨整百分点必定上报；百分比未知（分母算不出）
+                // 时退回纯时间节流。旧写法 `pct < 0 || …` 会在未知分母时把所有回调
+                // 都丢掉，界面连「正在恢复某个条目」都看不到。
+                val crossed = pct in 0..100 && pct != lastPercent
+                if (!crossed && now - lastReportAt < PROGRESS_INTERVAL_MS) return
+                lastReportAt = now
+                lastPercent = pct
+                runCatching {
+                    onProgress.onProgress(
+                        Progress(
+                            entry = name,
+                            entriesDone = count,
+                            entriesTotal = toRestore,
+                            bytesDone = total,
+                            // ZipEntry.size 可能缺失（流式写入的包）：缺失按 0 处理，
+                            // 界面据 hasTotal 退回不确定态，而不是显示一个假的 100%。
+                            bytesTotal = declaredBytes,
+                        ),
+                    )
+                }
+            }
+
             for (entry in entries) {
                 if (entry.isDirectory) continue
                 val name = entry.name
@@ -578,10 +947,16 @@ object DataBackup {
                         }
 
                         name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                            // 导入循环不走 destinationFor，所以这条分支要自己拦回滚点目录：
+                            // 预检已拦，这里是第二道，防未来绕过 validatePackage 的调用。
+                            val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                            if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
+                                throw IllegalStateException("备份包含回滚点目录")
+                            }
                             total +=
                                 restoreEntry(
                                     ctx.noBackupFilesDir,
-                                    name.removePrefix(BackupCategory.NO_BACKUP_PREFIX),
+                                    rel,
                                     stream,
                                     MAX_FILE_BYTES,
                                 )
@@ -641,6 +1016,20 @@ object DataBackup {
                     }
                 }
                 if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份解压总量超过上限")
+                report(name)
+            }
+            // 收尾一次 100%：分母只统计「将要恢复」的条目，但节流会跳过若干次回调，
+            // 不补这一下进度条可能停在 99%。
+            runCatching {
+                onProgress.onProgress(
+                    Progress(
+                        entry = ENTRY_MANIFEST,
+                        entriesDone = toRestore,
+                        entriesTotal = toRestore,
+                        bytesDone = total,
+                        bytesTotal = if (declaredBytes > 0) declaredBytes else total,
+                    ),
+                )
             }
         }
         // 清单在全部文件条目之后应用（OCR #823）：手工包可能把清单排在前面，
@@ -804,50 +1193,7 @@ object DataBackup {
      * 只统计常规文件，符号链接按 0 算（它在包里只是一行清单）。
      * 遍历在调用线程同步执行，rootfs 大时较慢，调用方必须放后台。
      */
-    fun categorySizes(ctx: Context): Map<BackupCategory, Long> {
-        val out = mutableMapOf<BackupCategory, Long>()
-
-        fun add(
-            cat: BackupCategory,
-            bytes: Long,
-        ) {
-            out[cat] = (out[cat] ?: 0L) + bytes
-        }
-
-        fun treeSize(
-            entry: String,
-            file: File,
-        ) {
-            if (isSymlink(file)) return
-            if (file.isFile) {
-                BackupCategory.of(entry)?.let { add(it, file.length()) }
-                return
-            }
-            file.listFiles()?.forEach { child -> treeSize("$entry/${child.name}", child) }
-        }
-
-        // prefs 以 JSON 形式导出，体积与 xml 原文件不同量级但同一数量级，用原文件估算。
-        File(ctx.filesDir.parentFile, "shared_prefs")
-            .listFiles { f -> f.isFile && f.name.endsWith(".xml") }
-            ?.forEach { add(BackupCategory.PREFS, it.length()) }
-        listOf(
-            ProviderStore.fileFor(ctx),
-            ProviderStore.metaFileFor(ctx),
-            ProviderStore.asrFileFor(ctx),
-        ).forEach { if (it.isFile) add(BackupCategory.PROVIDERS, it.length()) }
-        listOf(AgentPrompt.globalFile(ctx), AgentPrompt.workspaceFile(ctx))
-            .forEach { if (it.isFile) add(BackupCategory.PROMPTS, it.length()) }
-        ctx.filesDir.listFiles()?.forEach { top ->
-            if (top.name !in SKIP_FILES_TOP) treeSize("${BackupCategory.FILES_PREFIX}${top.name}", top)
-        }
-        File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR).takeIf { it.exists() }?.let {
-            treeSize(BackupCategory.DATABASES_DIR, it)
-        }
-        ctx.noBackupFilesDir.takeIf { it.exists() }?.let {
-            treeSize(BackupCategory.NO_BACKUP_DIR, it)
-        }
-        return BackupCategory.entries.associateWith { out[it] ?: 0L }
-    }
+    fun categorySizes(ctx: Context): Map<BackupCategory, Long> = scanTotals(ctx, BackupCategory.entries.toSet()).first
 
     /**
      * 读一个包实际包含哪些分类，用于导入确认界面展示「会覆盖什么」。
@@ -860,16 +1206,28 @@ object DataBackup {
         uri: Uri,
     ): Set<BackupCategory> =
         runCatching {
-            withPackage(ctx, uri) { file ->
-                val present = mutableSetOf<BackupCategory>()
-                ZipFile(file).use { zip ->
-                    zip.entries().asSequence().forEach { e ->
-                        if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
-                    }
-                }
-                present
-            }
+            withPackage(ctx, uri) { file -> categoriesInFile(file) }
         }.getOrDefault(emptySet())
+
+    /**
+     * 同 [categoriesIn]，但直接读已暂存的包，不再把整包拷一遍（#1107）。
+     *
+     * **会抛异常**：读包失败与「包里确实没有分类」是两件事，前者必须让调用方
+     * 看得见——包已通过预检、这里再读失败说明是 IO 或临时文件问题，把它吞成
+     * 空集会让调用方把它当成「包是空的」，从而跳过回滚点保护。
+     */
+    @Throws(java.io.IOException::class, java.util.zip.ZipException::class)
+    fun categoriesInStaged(staged: StagedPackage): Set<BackupCategory> = categoriesInFile(staged.file)
+
+    private fun categoriesInFile(file: File): Set<BackupCategory> {
+        val present = mutableSetOf<BackupCategory>()
+        ZipFile(file).use { zip ->
+            zip.entries().asSequence().forEach { e ->
+                if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
+            }
+        }
+        return present
+    }
 
     /**
      * 流式读分类（OCR #820）：确认页只需要条目名，不必把几百 MB 的包
@@ -903,6 +1261,37 @@ object DataBackup {
             bytes >= 1024L -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024.0)
             else -> "$bytes B"
         }
+
+    /**
+     * 打包总量估算：进度条的分母。
+     *
+     * 只 stat 不读内容，代价远小于随后的压缩写入。走与导出完全相同的
+     * 遍历与过滤（`SKIP_FILES_TOP`、`shouldExport`、符号链接按 0 算），
+     * 所以条目数就是导出真正会写进去的条目数——两处各写一份遍历迟早会漂移，
+     * 那时进度条会在 100% 前停住或提前满格。
+     */
+    internal data class Totals(
+        val entries: Int,
+        val bytes: Long,
+    )
+
+    internal fun estimateTotals(
+        ctx: Context,
+        selected: Set<BackupCategory>,
+    ): Totals = scanTotals(ctx, selected).second
+
+    /**
+     * `noBackupFilesDir` 下真正参与备份的子项。
+     *
+     * 回滚点目录必须排除：它本身就是一份备份包，把它打进备份会让每个备份里
+     * 再套一份自己，体积翻倍，且每导出一次就多套一层。
+     */
+    private fun noBackupChildren(ctx: Context): List<File> =
+        ctx.noBackupFilesDir
+            .takeIf { it.exists() }
+            ?.listFiles()
+            ?.filter { it.name != BackupRollback.DIR_NAME }
+            ?: emptyList()
 
     private fun encode(value: Any?): JSONObject =
         when (value) {
@@ -962,6 +1351,24 @@ object DataBackup {
     fun defaultFileName(): String {
         val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
         return "coda-backup-$ts.zip"
+    }
+
+    /**
+     * 带分类标记的默认文件名（#1107）。
+     *
+     * 全量 `coda-backup-full-yyyyMMdd-HHmm.zip`，部分
+     * `coda-backup-partial-<分类缩写>-yyyyMMdd-HHmm.zip`。
+     * 原先无论勾了什么都是同一个名字，导出目录里一堆备份分不清哪个是哪个。
+     *
+     * 缩写按枚举声明序拼接，保证同一组勾选每次得到同一个名字。全选时仍用
+     * `full` 而不是把七个缩写全列上——那是全量的意思，写全反而更难认。
+     */
+    fun defaultFileName(selected: Set<BackupCategory>): String {
+        val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
+        if (!BackupCategory.isPartial(selected)) return "coda-backup-full-$ts.zip"
+        // 一个分类都没勾（界面会拦，但函数本身不能产出非法名）：退回不带标记的旧名。
+        val tags = BackupCategory.entries.filter { it in selected }.joinToString("-") { it.key }
+        return if (tags.isEmpty()) "coda-backup-$ts.zip" else "coda-backup-partial-$tags-$ts.zip"
     }
 
     /** 备份是否包含指定条目（导入前做一次格式校验，避免拿错文件静默覆盖）。 */

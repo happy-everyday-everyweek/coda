@@ -205,6 +205,44 @@ class ProgressLogView(
     }
 
     /**
+     * 切成确定进度并更新（#1107）。
+     *
+     * 备份与导入的条目数在开始前就能数出来，用不确定态的游走条只能表达
+     * 「在动」，表达不了「还剩多少」——几百 MB 的导出用户仍会觉得卡死。
+     * 总量未知（比如包内没声明大小）时调用方应改用 [indeterminate]。
+     *
+     * 这里用 0..1000 的整数刻度：MD3 的进度值是 Int，直接把百分比当刻度
+     * 会在 1% 以下全是 0；千分位足够细，也不至于每次回调都算浮点。
+     */
+    fun progress(fraction: Float) {
+        if (bar.isIndeterminate) {
+            bar.isIndeterminate = false
+            // setProgressCompat 会缓存上一次的确定值：不归零的话，再次切回确定态时
+            // 会从上次的残留值开始动画（而不是从 0），看起来像凭空跳了一格。
+            bar.max = PROGRESS_SCALE
+            bar.progress = 0
+        }
+        bar.setProgressCompat((fraction.coerceIn(0f, 1f) * PROGRESS_SCALE).toInt(), true)
+    }
+
+    /** 退回不确定态：总量未知时用，不能拿一个不动的 0% 冒充「有进度」。 */
+    fun indeterminate() {
+        if (!bar.isIndeterminate) {
+            // 先在**仍处于确定态**时归零，再切形态：Material 的
+            // BaseProgressIndicator.setProgress 在不确定态下会直接忽略并打一条
+            // 告警日志，所以切完再赋 0 既清不掉缓存值、又每次切换都刷一条警告。
+            bar.max = PROGRESS_SCALE
+            bar.progress = 0
+            bar.isIndeterminate = true
+        }
+    }
+
+    /** 确定进度的刻度上限。 */
+    private companion object {
+        const val PROGRESS_SCALE = 1000
+    }
+
+    /**
      * 最后一行。
      *
      * 给「需要原地更新的那类行」用：调用方 append 一行拿到它的引用，
