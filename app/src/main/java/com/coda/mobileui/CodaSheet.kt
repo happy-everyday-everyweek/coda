@@ -70,6 +70,14 @@ class CodaSheet(
     private var contentBlock: ((LinearLayout) -> Unit)? = null
     private var liveContentCol: LinearLayout? = null
     private var onDismissBlock: (() -> Unit)? = null
+
+    /**
+     * 当前这一页对「点遮罩 / 按返回」的处理。
+     *
+     * 子页（如「登录站点」选择器）关掉不该等于把整条流程收掉：给了这个块，
+     * 关闭手势就走它而不 dismiss 卡片。每页重建时复位，不会带到下一页。
+     */
+    private var onCloseRequestBlock: (() -> Unit)? = null
     private var compactMode = false
 
     private var root: FrameLayout? = null
@@ -133,6 +141,14 @@ class CodaSheet(
             primaryText = text
             primaryBlock = block
         }
+
+    /**
+     * 由当前这一页接管「点遮罩 / 按返回」。
+     *
+     * 子页（选站点这种可以退回上一页的选择器）用它在同一张卡片里退回，
+     * 而不是把整条流程连同卡片一起关掉。换页时自动复位，不会带到下一页。
+     */
+    fun onCloseRequest(block: () -> Unit): CodaSheet = apply { onCloseRequestBlock = block }
 
     /** 页脚次要按钮（与主按钮并排，描边样式）。 */
     fun secondaryAction(
@@ -992,6 +1008,7 @@ class CodaSheet(
                 secondaryText = secondaryText,
                 secondaryBlock = secondaryBlock,
                 contentBlock = contentBlock,
+                onCloseRequestBlock = onCloseRequestBlock,
             )
 
         // 关掉旧页：内容区与底部按钮一起淡出并轻微左移。
@@ -1043,6 +1060,7 @@ class CodaSheet(
         val secondaryText: String?,
         val secondaryBlock: ((CodaSheet) -> Unit)?,
         val contentBlock: ((LinearLayout) -> Unit)?,
+        val onCloseRequestBlock: (() -> Unit)?,
     )
 
     /** 把已淡出的卡片重建成新一页，并播放入场。 */
@@ -1065,6 +1083,7 @@ class CodaSheet(
         secondaryText = null
         secondaryBlock = null
         contentBlock = null
+        onCloseRequestBlock = null
         // 注意：dismiss 回调**不**随翻页清空（OCR 复审 high）。
         // OAuthSheet.show 只注册一次 teardown，之后每步 navigate 都不再注册；
         // 按页清会让第一次「继续」之后关卡片不再 teardown，轮询/WebView 全泄漏。
@@ -1089,6 +1108,9 @@ class CodaSheet(
             secondaryText = old.secondaryText
             secondaryBlock = old.secondaryBlock
             contentBlock = old.contentBlock
+            // 空页回滚也要把关闭拦截带回来（OCR medium）：否则视觉上回到了旧页，
+            // 遮罩/返回却不再被旧页接管，会把整条流程关掉。
+            onCloseRequestBlock = old.onCloseRequestBlock
         }
 
         // 重建这一页：标题 + 内容 + 底部按钮
@@ -1114,9 +1136,22 @@ class CodaSheet(
         }
     }
 
-    /** 关闭半屏卡片（播放退出动画后移除）。 */
-    fun dismiss() {
+    /**
+     * 关闭半屏卡片（播放退出动画后移除）。
+     *
+     * [force] 用于程序性关闭（流程结束、超时、收尾）：跳过当前页的关闭拦截，
+     * 真的把卡片关掉。用户手势（遮罩/返回）走 [dismiss]，会被当前页接管。
+     */
+    fun dismiss(force: Boolean = false) {
         if (!isShowing) return
+        // 当前页自己接管了关闭手势：让它决定是退回上一页还是真的关掉。
+        if (!force) {
+            val onCloseRequest = onCloseRequestBlock
+            if (onCloseRequest != null) {
+                onCloseRequest()
+                return
+            }
+        }
         isShowing = false
         // 记下这次关闭的代际与回调：动画跑完前可能又 show 一次，
         // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责
