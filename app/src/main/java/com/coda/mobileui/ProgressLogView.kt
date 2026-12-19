@@ -25,6 +25,8 @@ private fun themeColor(
     attr: Int,
     fallback: Int,
 ): Int {
+    // 有色角色先看种子色色板（路线 A），未命中再走主题属性。
+    PaletteColors.resolve(context, attr)?.let { return it }
     val tv = TypedValue()
     if (!context.theme.resolveAttribute(attr, tv, true)) return fallback
     // 关键：主题里的 colorPrimary 值是 @color/xxx 引用，此时 tv.data 是

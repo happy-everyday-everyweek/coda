@@ -7,7 +7,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.shape.ShapeAppearanceModel
@@ -300,7 +299,7 @@ object SettingsViewBuilder {
                             TextView(container.context).apply {
                                 text = "点方格查看当天用量"
                                 setTextColor(
-                                    MaterialColors.getColor(
+                                    PaletteColors.getColor(
                                         this,
                                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                                         android.graphics.Color.GRAY,
