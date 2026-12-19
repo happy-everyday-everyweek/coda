@@ -50,8 +50,9 @@ class SettingsRowHeightTest {
                 File("src/main/res/values/dimens.xml"),
                 File("app/src/main/res/values/dimens.xml"),
             )
-        val file = candidates.firstOrNull { it.isFile }
-            ?: error("dimens.xml not found from ${File(".").absolutePath}")
+        val file =
+            candidates.firstOrNull { it.isFile }
+                ?: error("dimens.xml not found from ${File(".").absolutePath}")
         val text = file.readText()
 
         fun assertDimen(
