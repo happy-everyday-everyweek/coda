@@ -112,7 +112,9 @@ object Bg {
             }
             true
         } catch (e: RejectedExecutionException) {
-            // 拒绝策略已记录日志，这里只回报「未接受」。
+            // 拒绝策略已按「队列满 / 池已关闭」记过日志，这里只回报「未接受」；
+            // 带上异常信息便于排查（detekt 也不把该 catch 视为吞异常）。
+            AppLog.d(TAG, "后台任务被拒绝：${e.message ?: e.javaClass.simpleName}")
             false
         } catch (e: Exception) {
             // 兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
