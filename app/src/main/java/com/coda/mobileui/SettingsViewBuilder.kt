@@ -27,8 +27,9 @@ interface SettingsActionListener {
 /**
  * 设置行的最小高度（MD3 ListItem 规范，issue #1103）。
  *
- * 单行 56dp、带副标题 72dp；系统字号放大时按 fontScale 同步放大，
+ * 无副标题 56dp、带副标题 72dp；系统字号放大时按 fontScale 同步放大，
  * 下限 48dp（最小触控目标，见 dimens.xml 的 touch_min）。
+ * 这里是"最小高"，标题自身换行或长副标题仍会把行撑得更高，不会被裁切。
  * 抽成纯函数，便于在 JVM 单元测试里钉住这三个数字。
  */
 internal object SettingsRowHeight {
@@ -37,18 +38,18 @@ internal object SettingsRowHeight {
     const val FLOOR_DP = 48f
 
     fun minHeightDp(
-        twoLine: Boolean,
+        hasSecondaryText: Boolean,
         fontScale: Float,
     ): Float {
-        val base = if (twoLine) TWO_LINE_DP else SINGLE_LINE_DP
+        val base = if (hasSecondaryText) TWO_LINE_DP else SINGLE_LINE_DP
         return maxOf(FLOOR_DP, base * fontScale)
     }
 
     fun minHeightPx(
-        twoLine: Boolean,
+        hasSecondaryText: Boolean,
         fontScale: Float,
         density: Float,
-    ): Int = (minHeightDp(twoLine, fontScale) * density + 0.5f).toInt()
+    ): Int = (minHeightDp(hasSecondaryText, fontScale) * density + 0.5f).toInt()
 }
 
 /**
@@ -258,7 +259,7 @@ object SettingsViewBuilder {
                             // 空白高度，行看起来像多了一段莫名间隙。
                             visibility = if (row.value.isEmpty()) View.GONE else View.VISIBLE
                         }
-                        applyRowMinHeight(this, twoLine = row.value.isNotEmpty())
+                        applyRowMinHeight(this, hasSecondaryText = row.value.isNotEmpty())
                         if (row.key.isNotEmpty() && listener != null) {
                             setOnClickListener { listener.onValueClick(row.key) }
                         } else {
@@ -277,7 +278,7 @@ object SettingsViewBuilder {
                             text = row.subtitle
                             visibility = View.VISIBLE
                         }
-                        applyRowMinHeight(this, twoLine = row.subtitle.isNotEmpty())
+                        applyRowMinHeight(this, hasSecondaryText = row.subtitle.isNotEmpty())
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE
                         switch.isChecked = row.checked
@@ -310,7 +311,7 @@ object SettingsViewBuilder {
                         radio.isFocusable = false
                         setTag(R.id.tag_setting_key, row.key)
                         radioRows += Triple(this, radio, radioGroup)
-                        applyRowMinHeight(this, twoLine = false)
+                        applyRowMinHeight(this, hasSecondaryText = false)
                     }
             }
 
@@ -382,12 +383,12 @@ object SettingsViewBuilder {
      */
     private fun applyRowMinHeight(
         view: View,
-        twoLine: Boolean,
+        hasSecondaryText: Boolean,
     ) {
         val res = view.resources
         val px =
             SettingsRowHeight.minHeightPx(
-                twoLine = twoLine,
+                hasSecondaryText = hasSecondaryText,
                 fontScale = res.configuration.fontScale,
                 density = res.displayMetrics.density,
             )

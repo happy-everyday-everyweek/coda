@@ -13,6 +13,8 @@
     app:cardElevation="0dp"
     app:strokeWidth="0dp">
 
+    <!-- 预绑定基线 56dp，同 view_settings_row.xml：运行时由
+         SettingsViewBuilder.applyRowMinHeight 按 SettingsRowHeight.SINGLE_LINE_DP 覆盖。 -->
     <LinearLayout
         android:id="@+id/row_inner"
         android:layout_width="match_parent"

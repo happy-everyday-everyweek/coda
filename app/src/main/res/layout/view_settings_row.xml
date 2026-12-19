@@ -13,6 +13,9 @@
     app:cardElevation="0dp"
     app:strokeWidth="0dp">
 
+    <!-- 预绑定基线 56dp：绑定时 SettingsViewBuilder.applyRowMinHeight 会按
+         SettingsRowHeight.SINGLE_LINE_DP（56dp）重设 row_inner.minimumHeight；
+         XML 无法引用 Kotlin 常量，两处 56dp 必须同步修改。 -->
     <LinearLayout
         android:id="@+id/row_inner"
         android:layout_width="match_parent"
