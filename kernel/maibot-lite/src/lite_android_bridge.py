@@ -273,7 +273,8 @@ def _apply_log_level(config: Any, debug: bool) -> None:
     所以这里同时更新 `LOG_CONFIG` 与已建好的控制台 handler 级别。
 
     只调 `log.log_level` 是不够的：`console_log_level` / `file_log_level` 都在
-    时它是「向下兼容」的兜底值，永远轮不到它决定级别（`common/logger.py`）。
+    配置里有各自的默认值，`log_level` 只是「向下兼容」的兜底值，永远轮不到
+    它决定级别（`common/logger.py`）。
     """
 
     level = "DEBUG" if debug else "INFO"
