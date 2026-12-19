@@ -669,11 +669,19 @@ class SettingsDetailActivity :
             if (checked) enableWebUi() else disableWebUi()
             return
         }
-        if (key == "coda_bot_pet_animation") {
+        // key → 字段写入器：单一事实来源。加开关只改这张表，不会出现
+        // if 条件与 when 分支失配（编译通过、存了个没变的 profile、开关静默失效）。
+        val writeCodaBotToggle: ((com.coda.mobileui.personal.CodaBotProfile, Boolean) -> Unit)? =
+            when (key) {
+                "coda_bot_reply_paused" -> { p, v -> p.privateReplyPaused = v }
+                "coda_bot_pet_animation" -> { p, v -> p.petAnimation = v }
+                else -> null
+            }
+        if (writeCodaBotToggle != null) {
             val profile =
                 com.coda.mobileui.personal.CodaBotStore
                     .profile(this)
-            profile.petAnimation = checked
+            writeCodaBotToggle(profile, checked)
             com.coda.mobileui.personal.CodaBotStore
                 .saveProfile(this, profile)
             renderPage()
@@ -4929,6 +4937,40 @@ class SettingsDetailActivity :
                 }
             }
 
+            "coda_bot_reply_style" -> {
+                codaBotTextSheet(
+                    "回复口吻",
+                    "Bot 平时说话的风格；留空沿用内核默认",
+                    profile.replyStyle,
+                    multiline = true,
+                ) {
+                    profile.replyStyle = it
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
+            "coda_bot_context_size" -> {
+                // 条数范围写成常量再拼进文案，避免以后改范围时UI文案和夹紧逻辑对不上。
+                val sizingMin = com.coda.mobileui.personal.CodaBotContextSize.MIN
+                val sizingMax = com.coda.mobileui.personal.CodaBotContextSize.MAX
+                codaBotNumberSheet(
+                    "上下文条数",
+                    "回复时参考的最近消息数量（$sizingMin–$sizingMax）",
+                    profile.privateContextSize,
+                    min = sizingMin,
+                    max = sizingMax,
+                ) { value ->
+                    // 范围已在卡片保存回调里校验过，这里直接赋值；
+                    // 落盘的兜底夹紧在 saveProfile 里，不在 UI 再夹一遍。
+                    profile.privateContextSize = value
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
             "coda_bot_persona_reset" -> {
                 sheetConfirm("恢复默认人设？", "当前人设会被内置描述替换", "恢复") {
                     profile.persona =
@@ -5036,6 +5078,89 @@ class SettingsDetailActivity :
             .primaryAction("保存") { sheet ->
                 sheet.dismiss()
                 onSave(input.text.toString().trim())
+            }.show()
+    }
+
+    /** 数字类设置卡：与文字卡同一套半屏样式，只收整数。 */
+    private fun codaBotNumberSheet(
+        title: String,
+        subtitle: String,
+        initial: Int,
+        min: Int,
+        max: Int,
+        onSave: (Int) -> Unit,
+    ) {
+        val input =
+            EditText(this).apply {
+                setText(initial.toString())
+                setSelection(text.length)
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        // 校验文案必须画在卡片里：snack 挂在 android.R.id.content 上，而卡片是
+        // 追加到 decor 的独立一层，底部 snack 会被不透明面板整个压住（OCR 2 轮）。
+        val errorView =
+            TextView(this).apply {
+                // 跟随主题错误色（夜间是 #F2B8B5），与 sheetWideButton 的 danger 同一写法；
+                // 写死红色在深色模式下会与界面格格不入。
+                setTextColor(
+                    MaterialColors.getColor(
+                        this@SettingsDetailActivity,
+                        androidx.appcompat.R.attr.colorError,
+                        0xFFFF5252.toInt(),
+                    ),
+                )
+                visibility = View.GONE
+            }
+        CodaSheet(this)
+            .compact()
+            .title(title)
+            .subtitle(subtitle)
+            .content { col ->
+                col.addView(
+                    input,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(10) },
+                )
+                col.addView(
+                    errorView,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(6) },
+                )
+            }.secondaryAction("取消") { it.dismiss() }
+            .primaryAction("保存") { sheet ->
+                // 空输入和纯数字但越界分开报，否则用户不知道是没填还是填错了；
+                // 越界在卡片内挡住并保留卡片，不关掉后悄悄夹紧——那样用户看不出值被改过。
+                fun fail(message: String) {
+                    errorView.text = message
+                    errorView.visibility = View.VISIBLE
+                }
+                val raw =
+                    input.text
+                        .toString()
+                        .trim()
+                if (raw.isEmpty()) {
+                    fail("请输入数字")
+                    return@primaryAction
+                }
+                // 用 Long 解析：超出 Int 范围的纯数字串（如 99999999999）也是数字，
+                // 应该落到范围提示，而不是笼统的「无效数字」。
+                val parsed = raw.toLongOrNull()
+                if (parsed == null) {
+                    fail("请输入有效数字")
+                    return@primaryAction
+                }
+                if (parsed !in min.toLong()..max.toLong()) {
+                    fail("请输入 $min–$max 之间的数字")
+                    return@primaryAction
+                }
+                sheet.dismiss()
+                onSave(parsed.toInt())
             }.show()
     }
 
