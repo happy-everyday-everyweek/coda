@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
+import com.coda.palette.PaletteStyle
 
 /**
  * 用户设置存储。
@@ -227,6 +228,14 @@ class SettingsStore private constructor(
     var customAccentHex: String
         get() = normalizeHex(readString(KEY_ACCENT_HEX, ""))
         set(value) = writeString(KEY_ACCENT_HEX, normalizeHex(value))
+
+    /**
+     * 配色风格（见 [com.coda.palette.PaletteStyle]）。持久化的是风格的 [PaletteStyle.id]，
+     * 认不出的值（更早/更晚版本的安装包写的）回落到默认风格，不抛异常。
+     */
+    var paletteStyle: PaletteStyle
+        get() = PaletteStyle.fromId(readString(KEY_PALETTE_STYLE, ""))
+        set(value) = writeString(KEY_PALETTE_STYLE, value.id)
 
     // ---------------------------------------------------------------- 宠物
 
@@ -470,6 +479,7 @@ class SettingsStore private constructor(
         private const val KEY_AUTO_COLOR = "auto_color"
         private const val KEY_ACCENT = "accent"
         private const val KEY_ACCENT_HEX = "accent_hex"
+        private const val KEY_PALETTE_STYLE = "palette_style"
 
         /** 归一化后的 6 位色值（不带 #），自定义主色用（OCR #896）。 */
         private val RGB_REGEX = Regex("^[0-9A-F]{6}$")
@@ -561,6 +571,20 @@ class SettingsStore private constructor(
             val rgb = if (text.length == 8) text.substring(2) else text
             // 用预编译的 Regex.matches 而不是 String.matches：后者每次调用都重新编译。
             return if (RGB_REGEX.matches(rgb)) "#$rgb" else ""
+        }
+
+        /**
+         * 把 `customAccentHex` 解析成不透明 ARGB（种子色）；不是合法色值就返回 null。
+         *
+         * 与 [normalizeHex] 走同一套归一化，所以「存得进去的」就「解得出来」，
+         * 两处不会因为规则不同而对不上。种子色一律补满 alpha（`0xFF000000`），
+         * 主题色不带透明度。
+         */
+        fun accentArgb(hex: String): Int? {
+            val normalized = normalizeHex(hex)
+            if (normalized.isEmpty()) return null
+            val rgb = normalized.removePrefix("#").toLongOrNull(16) ?: return null
+            return rgb.toInt() or 0xFF000000.toInt()
         }
 
         /**
