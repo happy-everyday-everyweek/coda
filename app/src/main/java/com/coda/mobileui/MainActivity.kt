@@ -5890,11 +5890,10 @@ class MainActivity : BaseActivity() {
             return
         }
         title.visibility = View.GONE
-        val recents = recentWorkspaces()
-        if (recents.isEmpty()) {
-            list.addView(pickerHint(getString(R.string.workspace_none_hint)))
-        }
-        for (path in recents) {
+        // 未选 / 无最近目录时不配说明行：发送按钮恒可用本身就是暗示，
+        // 用户点一下就成了，不需要先读一句「你还不能发」。东西落在哪由发完
+        // 之后工作区胶囊上的实际目录回答（#1115）。
+        for (path in recentWorkspaces()) {
             // 只显示最深一层目录名：完整路径太长，而且路径前缀对用户没有信息量。
             list.addView(pickerRow(java.io.File(path).name, onClick = { selectWorkspace(path) }))
         }
@@ -5914,20 +5913,6 @@ class MainActivity : BaseActivity() {
         }
         sheet.show()
     }
-
-    private fun pickerHint(text: String): View =
-        TextView(this).apply {
-            this.text = text
-            textSize = 13f
-            setTextColor(
-                com.coda.mobileui.PaletteColors.getColor(
-                    this@MainActivity,
-                    com.google.android.material.R.attr.colorOnSurfaceVariant,
-                    android.graphics.Color.GRAY,
-                ),
-            )
-            setPadding(dp(4), dp(6), dp(4), dp(10))
-        }
 
     private fun pickerRow(
         text: String,
