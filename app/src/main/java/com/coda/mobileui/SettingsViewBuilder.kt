@@ -239,8 +239,8 @@ object SettingsViewBuilder {
                         findViewById<View?>(R.id.category_inner)?.let { inner ->
                             inner.setPadding(cardTextInset, inner.paddingTop, cardTextInset, inner.paddingBottom)
                         }
-                        // 分类入口也是「标题 + 摘要」两行行，与 Value/Toggle 用同一套最小高。
-                        applyRowMinHeight(this, hasSecondaryText = row.summary.isNotEmpty(), innerId = R.id.category_inner)
+                        // 分类入口也是「标题 + 摘要」两行，与 Value/Toggle 用同一套最小高。
+                        applyRowMinHeight(findViewById(R.id.category_inner), hasSecondaryText = row.summary.isNotEmpty())
                         // 卡片外距由 render 统一按 horizontalInsetPx 设置，这里不再重复。
                     }
             }
@@ -256,7 +256,7 @@ object SettingsViewBuilder {
                             // 空白高度，行看起来像多了一段莫名间隙。
                             visibility = if (row.value.isEmpty()) View.GONE else View.VISIBLE
                         }
-                        applyRowMinHeight(this, hasSecondaryText = row.value.isNotEmpty())
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.value.isNotEmpty())
                         if (row.key.isNotEmpty() && listener != null) {
                             setOnClickListener { listener.onValueClick(row.key) }
                         } else {
@@ -275,7 +275,7 @@ object SettingsViewBuilder {
                             text = row.subtitle
                             visibility = View.VISIBLE
                         }
-                        applyRowMinHeight(this, hasSecondaryText = row.subtitle.isNotEmpty())
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.subtitle.isNotEmpty())
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE
                         switch.isChecked = row.checked
@@ -308,7 +308,7 @@ object SettingsViewBuilder {
                         radio.isFocusable = false
                         setTag(R.id.tag_setting_key, row.key)
                         radioRows += Triple(this, radio, radioGroup)
-                        applyRowMinHeight(this, hasSecondaryText = false)
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = false)
                     }
             }
 
@@ -378,13 +378,14 @@ object SettingsViewBuilder {
      * 按 MD3 ListItem 规范设置行内容区的最小高度：无副标题 56dp、带副标题 72dp，
      * 随系统 fontScale 放大，下限 touch_min（48dp）。基础值与 XML 共用
      * dimens.xml 的 settings_row_min_height_*，见 [SettingsRowHeight]。
+     *
+     * [inner] 由调用方按 id 从布局取出（非空），布局里 id 缺失会直接抛出而不是静默失效。
      */
     private fun applyRowMinHeight(
-        view: View,
+        inner: View,
         hasSecondaryText: Boolean,
-        innerId: Int = R.id.row_inner,
     ) {
-        val res = view.resources
+        val res = inner.resources
         val basePx =
             res.getDimensionPixelSize(
                 if (hasSecondaryText) {
@@ -394,8 +395,7 @@ object SettingsViewBuilder {
                 },
             )
         val floorPx = res.getDimensionPixelSize(R.dimen.touch_min)
-        view.findViewById<View?>(innerId)?.minimumHeight =
-            SettingsRowHeight.scaledMinHeightPx(basePx, res.configuration.fontScale, floorPx)
+        inner.minimumHeight = SettingsRowHeight.scaledMinHeightPx(basePx, res.configuration.fontScale, floorPx)
     }
 
     /** 组首只给上圆角、组末只给下圆角，组内其余行是直角。 */
