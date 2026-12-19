@@ -71,26 +71,26 @@ public class SchemeContent extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         sourceColorHctList.size() > 1
                 && platform == Platform.WATCH
-                && sourceColorHctList.get(0).toInt() != sourceColorHctList.get(1).toInt()
+                && requireSourceColorHct(sourceColorHctList).toInt() != sourceColorHctList.get(1).toInt()
             ? TonalPalette.fromHueAndChroma(
                 sourceColorHctList.get(1).getHue(), sourceColorHctList.get(1).getChroma())
             : ColorSpecs.get(specVersion)
                 .getTertiaryPalette(
-                    Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                    Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.CONTENT, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.CONTENT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }

@@ -58,22 +58,22 @@ public class SchemeTonalSpot extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.TONAL_SPOT, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.TONAL_SPOT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

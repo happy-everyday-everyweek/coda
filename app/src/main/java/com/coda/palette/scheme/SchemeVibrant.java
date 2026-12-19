@@ -58,22 +58,22 @@ public class SchemeVibrant extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.VIBRANT, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.VIBRANT, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

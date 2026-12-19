@@ -58,22 +58,22 @@ public class SchemeRainbow extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.RAINBOW, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.RAINBOW, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

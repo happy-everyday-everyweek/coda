@@ -45,7 +45,7 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
    `com.coda.palette.annotations` 下的等价声明（errorprone 只是静态分析提示，不在 app
    编译类路径上）。
 
-另有一处**有意偏离上游**：
+另有一组**有意偏离上游**（都在评审中确认过的缺陷，逐条改写并保留注释）：
 
 5. **`scheme/Scheme.java` 的 `hashCode()`** 不再用 `System.identityHashCode(this)` 起头，
    改为常量种子加参与 `equals()` 的 29 个颜色字段。上游这版违反 equals/hashCode 契约
@@ -53,6 +53,23 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
    标着「automatically generated. Do not modify it」，所以偏离必须记在这里。
    改动不涉及算法与色值，golden 断言不受影响。`Scheme` 目前在本仓库无人引用，生成器走的
    是按身份比较的 `DynamicScheme` 体系。
+6. **`scheme/Scheme.java` 的 `equals()`** 由 `instanceof Scheme` 改为 `getClass() != object.getClass()`：
+   上游写法下 `base.equals(sub) == true` 而 `sub.equals(base) == false`，违反对称性；改为同类比较后
+   与字段型 `hashCode()` 一致，也不会让子类实例与父类实例互相「等值」。
+7. **9 个 `scheme/Scheme*` 子类的列表构造器**：`super(...)` 参数里原先把 `sourceColorHctList.get(0)`
+   直接写进各 `get*Palette(...)` 调用，Java 先求值参数再进父类构造器，空列表会先抛
+   `IndexOutOfBoundsException`，绕过 `DynamicScheme` 构造器里的空列表校验。现在统一调用
+   `DynamicScheme.requireSourceColorHct(sourceColorHctList)`（先校验 null/空，抛
+   `IllegalArgumentException("sourceColorHctList cannot be empty")`，与父类一致，再返回首个种子色）。
+8. **`palettes/TonalPalette.java`**：去掉 `KeyColor.maxChroma` 里对原始 `double` 自动装箱后的
+   死判断 `newChroma != null`（直接 put）；`averageArgb` 末尾的 `>>> 0` 是移位 0 的空操作，去掉。
+   两处都不改变计算结果。
+9. **`temperature/TemperatureCache.java`**：顺时针循环里 `index` 从 `i`（≥1）开始，其后的
+   `while (index < 0)` 永远进不去（是从逆时针循环抄过来的），删掉该死循环；保留 `index >= size`
+   的取模归一。
+10. **`dynamiccolor/DynamicColor.java`**：删掉 `Builder.extendSpecVersion(...)` 与
+     `validateExtendedColor(...)`——本期只保留 SPEC_2021 规范，这两个方法只会被已删掉的
+    2025/2026 规范调用，本仓库没有任何调用方，留着是死代码（同时去掉不再使用的 `SpecVersion` import）。
 
 配合第 3 条，`dynamiccolor/ColorSpecs.java`、`dynamiccolor/DynamicScheme.java` 与
 `dynamiccolor/MaterialDynamicColors.java` 都只服务 SPEC_2021：请求非 `SPEC_2021` 的规范版本、
@@ -69,7 +86,7 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 | 位置 | 上游问题 | 对本仓库的影响 | 处理 |
 | --- | --- | --- | --- |
 | `ColorSpec2021.getTone` 的 `aIsNearer` | `DARKER` 与 `LIGHTER` 都写 `!scheme.isDark`，两者不可区分；`RELATIVE_*` 不匹配任何分支 | **无**。27 个角色用到的 `ToneDeltaPair` 只有 `NEARER` 与（仅 `*Fixed` 系列的）`LIGHTER`，没有 `DARKER`/`RELATIVE_*`；`NEARER` 走第一支、恒为 true | 不改，代码注释里写明 |
-| `TonalPalette.KeyColor.maxChroma` | `newChroma != null` 是对 `double` 自动装箱的死判断 | 无（无害） | 不改，注释写明 |
+| `TonalPalette.KeyColor.maxChroma` | `newChroma != null` 是对 `double` 自动装箱的死判断 | 无（无害） | **已改**（见第 8 条，直接 put） |
 | `DynamicColor.hctCache` | 普通 `HashMap`，`getHct` 里 get→clear→put 无同步 | **无**。`MaterialDynamicColors` 每个访问器都 new 新实例，生成器每次 `generate()` 的实例互不共享，缓存不跨线程复用 | 不改，注释写明 |
 | `Cam16.tempArray` | 实例级可变缓冲 | **无**。所有内部调用点都是局部 `Cam16`，从不跨线程共享 | 不改，注释写明 |
 | `ColorSpec2021.onSecondaryFixed` | 缺 `isMonochrome` 分支（其他 `on*Fixed` 都有） | **无**。27 个角色不包含它，只有 `*Fixed` 系列会用 | 不改，注释写明 |
@@ -77,8 +94,9 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 | `ColorSpecs.get(SpecVersion, boolean)` | 静默忽略入参、恒返回 SPEC_2021 | 有（会让请求 2025 的调用方拿到错颜色） | **已改**：非 `SPEC_2021` 或 `isExtendedFidelity` 直接抛 `IllegalArgumentException`；`DynamicScheme` 固定 SPEC_2021 并拒绝 `Variant.CMF` |
 | `Scheme.hashCode()` | 用 `identityHashCode` 起头，违反 equals/hashCode 契约 | 有（放进 HashMap 查不到） | **已改**：常量种子 + 29 个比较字段 |
 
-结论：只有 `ColorSpecs` 与 `Scheme.hashCode` 两处影响本仓库，都改了；其余六处不影响，
-不改，理由写在各处代码注释里。
+结论：`ColorSpecs`、`Scheme.hashCode`/`equals` 与 `Scheme*` 空列表校验影响本仓库或属明确缺陷，
+已改（第 5–7 条）；`TonalPalette`、`TemperatureCache`、`DynamicColor.extendSpecVersion` 三处是
+不改色值的死代码/空操作，也一并清理（第 8–10 条）。其余几处不影响，不改，理由写在各处代码注释里。
 
 ## 正确性
 

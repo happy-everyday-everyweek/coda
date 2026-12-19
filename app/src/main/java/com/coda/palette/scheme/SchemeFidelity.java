@@ -68,22 +68,22 @@ public class SchemeFidelity extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.FIDELITY, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.FIDELITY, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

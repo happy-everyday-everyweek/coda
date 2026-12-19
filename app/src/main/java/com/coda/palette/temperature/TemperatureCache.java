@@ -195,9 +195,6 @@ public final class TemperatureCache {
     int cwCount = count - ccwCount - 1;
     for (int i = 1; i < (cwCount + 1); i++) {
       int index = i;
-      while (index < 0) {
-        index = allColors.size() + index;
-      }
       if (index >= allColors.size()) {
         index = index % allColors.size();
       }

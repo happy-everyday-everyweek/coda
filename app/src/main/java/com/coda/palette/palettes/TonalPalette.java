@@ -122,7 +122,7 @@ public final class TonalPalette {
     int red = Math.round((red1 + red2) / 2f);
     int green = Math.round((green1 + green2) / 2f);
     int blue = Math.round((blue1 + blue2) / 2f);
-    return (255 << 24 | (red & 255) << 16 | (green & 255) << 8 | (blue & 255)) >>> 0;
+    return 255 << 24 | (red & 255) << 16 | (green & 255) << 8 | (blue & 255);
   }
 
   /** Key color is a color that represents the hue and chroma of a tonal palette. */
@@ -190,15 +190,9 @@ public final class TonalPalette {
     }
 
     // Find the maximum chroma for a given tone
-    // 上游已知问题（#208）：`Double newChroma = ...getChroma()` 是自动装箱，getChroma() 返回
-    // 原始 double，所以 `newChroma != null` 恒真、是死判断。无害（走得到 put），只是读起来像
-    // 没写完的移植。保持与上游逐字一致，不改。
     private double maxChroma(int tone) {
       if (chromaCache.get(tone) == null) {
-        Double newChroma = Hct.from(hue, MAX_CHROMA_VALUE, tone).getChroma();
-        if (newChroma != null) {
-          chromaCache.put(tone, newChroma);
-        }
+        chromaCache.put(tone, Hct.from(hue, MAX_CHROMA_VALUE, tone).getChroma());
       }
       return chromaCache.get(tone);
     }

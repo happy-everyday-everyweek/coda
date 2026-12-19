@@ -189,6 +189,21 @@ public class DynamicScheme {
     this.errorPalette = errorPalette.orElse(TonalPalette.fromHueAndChroma(25.0, 84.0));
   }
 
+  /**
+   * 校验种子色列表非空并返回第一个种子色。
+   *
+   * <p>各 {@code Scheme*} 子类要在 {@code super(...)} 的参数里用第一个种子色算调色板，而 Java
+   * 先求值参数再执行父类构造器；若直接写 {@code sourceColorHctList.get(0)}，空列表会在子类
+   * 构造器里抛 IndexOutOfBoundsException，绕开本类构造器里的空列表校验。子类统一调用本方法，
+   * 保证空列表拿到的是与 {@link #DynamicScheme} 一致的 IllegalArgumentException。
+   */
+  protected static Hct requireSourceColorHct(List<Hct> sourceColorHctList) {
+    if (sourceColorHctList == null || sourceColorHctList.isEmpty()) {
+      throw new IllegalArgumentException("sourceColorHctList cannot be empty");
+    }
+    return sourceColorHctList.get(0);
+  }
+
   public static DynamicScheme from(DynamicScheme other, boolean isDark) {
     return from(other, isDark, other.contrastLevel);
   }

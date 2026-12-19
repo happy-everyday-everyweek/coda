@@ -58,22 +58,22 @@ public class SchemeFruitSalad extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.FRUIT_SALAD, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.FRUIT_SALAD, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

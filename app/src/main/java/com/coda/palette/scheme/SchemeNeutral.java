@@ -58,22 +58,22 @@ public class SchemeNeutral extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.NEUTRAL, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.NEUTRAL, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

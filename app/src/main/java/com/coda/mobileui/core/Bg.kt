@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -66,6 +67,9 @@ object Bg {
                 val n = overflow.incrementAndGet()
                 AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n）")
             }
+            // 抛出被拒绝异常：tryRun 才能把「没提交成功」告诉调用方（比如 PaletteState
+            // 要据此清掉认领，否则该键永远卡在 inFlight 里等不到结果）。
+            throw RejectedExecutionException("后台任务被拒绝")
         }
     // 核心线程也要能被回收（OCR low #827）：corePoolSize == maximumPoolSize 时
     // 不打开这个开关，30s 的 keepAlive 对核心线程完全不生效，16 条线程会活到进程结束。
@@ -84,6 +88,18 @@ object Bg {
      * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
      */
     fun run(block: () -> Unit) {
+        tryRun(block)
+    }
+
+    /**
+     * 同 [run]，但把「任务是否被接受」以返回值告诉调用方。
+     *
+     * 队列满或池已关闭时任务会被拒绝（见上面的拒绝策略），此前调用方无从得知；需要
+     * 「没提交成功就回滚自己状态」的调用方（如 PaletteState 的 inFlight 认领）用这个。
+     *
+     * @return true 表示任务已提交到线程池；false 表示被拒绝（已记日志，block 不会执行）。
+     */
+    fun tryRun(block: () -> Unit): Boolean =
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
@@ -94,10 +110,13 @@ object Bg {
                     AppLog.e(TAG, "后台任务失败", t)
                 }
             }
+            true
+        } catch (e: RejectedExecutionException) {
+            // 拒绝策略已记录日志，这里只回报「未接受」。
+            false
         } catch (e: Exception) {
-            // 自定义拒绝策略只记录不抛：队列满、池关闭都在策略里处理掉了，正常不会走到这里。
-            // 仅作兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
+            // 兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
             AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
+            false
         }
-    }
 }

@@ -59,22 +59,22 @@ public class SchemeMonochrome extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.MONOCHROME, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.MONOCHROME, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

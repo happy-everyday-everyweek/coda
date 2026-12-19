@@ -694,7 +694,7 @@ public class Scheme {
     if (this == object) {
       return true;
     }
-    if (!(object instanceof Scheme)) {
+    if (object == null || getClass() != object.getClass()) {
       return false;
     }
 

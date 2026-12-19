@@ -141,26 +141,35 @@ object PaletteState {
                 // 自己去算，见下方 Bg.run
             }
         }
-        Bg.run {
-            val computed =
-                runCatching { compute(key) }
-                    .onFailure { AppLog.e(TAG, "色板计算失败：$key", it) }
-                    .getOrNull()
-            val pending =
-                synchronized(lock) {
-                    if (computed != null) {
-                        // 条目上限：风格选择页会一次算出「9 风格 × 当前种子 × 明暗」，用户多换
-                        // 几次种子后缓存会持续增长。超限就整体清掉重新积累——最坏多算一次。
-                        if (cache.size >= MAX_CACHED_PALETTES) cache.clear()
-                        cache[key] = computed
+        val submitted =
+            Bg.tryRun {
+                val computed =
+                    runCatching { compute(key) }
+                        .onFailure { AppLog.e(TAG, "色板计算失败：$key", it) }
+                        .getOrNull()
+                val pending =
+                    synchronized(lock) {
+                        if (computed != null) {
+                            // 条目上限：风格选择页会一次算出「9 风格 × 当前种子 × 明暗」，用户多换
+                            // 几次种子后缓存会持续增长。超限就整体清掉重新积累——最坏多算一次。
+                            if (cache.size >= MAX_CACHED_PALETTES) cache.clear()
+                            cache[key] = computed
+                        }
+                        inFlight.remove(key)
+                        waiters.remove(key).orEmpty()
                     }
-                    inFlight.remove(key)
-                    waiters.remove(key).orEmpty()
+                if (computed == null) return@tryRun
+                pending.forEach { callback ->
+                    runCatching { callback(computed) }
+                        .onFailure { AppLog.e(TAG, "色板回调失败", it) }
                 }
-            if (computed == null) return@run
-            pending.forEach { callback ->
-                runCatching { callback(computed) }
-                    .onFailure { AppLog.e(TAG, "色板回调失败", it) }
+            }
+        if (!submitted) {
+            // 线程池拒绝了任务（队列满 / 池已关闭）：清掉认领，否则这个键会永远卡在
+            // inFlight 里，之后所有 request(key) 都会挂在 waiters 上等不到结果。
+            synchronized(lock) {
+                inFlight.remove(key)
+                waiters.remove(key)
             }
         }
     }

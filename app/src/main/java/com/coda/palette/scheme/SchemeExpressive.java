@@ -59,22 +59,22 @@ public class SchemeExpressive extends DynamicScheme {
         specVersion,
         ColorSpecs.get(specVersion)
             .getPrimaryPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getSecondaryPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getTertiaryPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getNeutralVariantPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel),
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel),
         ColorSpecs.get(specVersion)
             .getErrorPalette(
-                Variant.EXPRESSIVE, sourceColorHctList.get(0), isDark, platform, contrastLevel));
+                Variant.EXPRESSIVE, requireSourceColorHct(sourceColorHctList), isDark, platform, contrastLevel));
   }
 }
 

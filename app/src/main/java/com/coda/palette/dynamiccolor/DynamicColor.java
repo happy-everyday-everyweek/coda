@@ -20,7 +20,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.coda.palette.annotations.CanIgnoreReturnValue;
 import com.coda.palette.contrast.Contrast;
-import com.coda.palette.dynamiccolor.ColorSpec.SpecVersion;
 import com.coda.palette.hct.Hct;
 import com.coda.palette.palettes.TonalPalette;
 import com.coda.palette.utils.MathUtils;
@@ -484,77 +483,6 @@ public final class DynamicColor {
       return this;
     }
 
-    @CanIgnoreReturnValue
-    Builder extendSpecVersion(SpecVersion specVersion, DynamicColor extendedColor) {
-      validateExtendedColor(specVersion, extendedColor);
-
-      return new Builder()
-          .setName(this.name)
-          .setIsBackground(this.isBackground)
-          .setPalette(
-              (s) -> {
-                Function<DynamicScheme, TonalPalette> palette =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.palette
-                        : this.palette;
-                return palette != null ? palette.apply(s) : null;
-              })
-          .setTone(
-              (s) -> {
-                Function<DynamicScheme, Double> tone =
-                    s.specVersion.compareTo(specVersion) >= 0 ? extendedColor.tone : this.tone;
-                return tone != null ? tone.apply(s) : null;
-              })
-          .setChromaMultiplier(
-              (s) -> {
-                Function<DynamicScheme, Double> chromaMultiplier =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.chromaMultiplier
-                        : this.chromaMultiplier;
-                return chromaMultiplier != null ? chromaMultiplier.apply(s) : 1.0;
-              })
-          .setBackground(
-              (s) -> {
-                Function<DynamicScheme, DynamicColor> background =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.background
-                        : this.background;
-                return background != null ? background.apply(s) : null;
-              })
-          .setSecondBackground(
-              (s) -> {
-                Function<DynamicScheme, DynamicColor> secondBackground =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.secondBackground
-                        : this.secondBackground;
-                return secondBackground != null ? secondBackground.apply(s) : null;
-              })
-          .setContrastCurve(
-              (s) -> {
-                Function<DynamicScheme, ContrastCurve> contrastCurve =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.contrastCurve
-                        : this.contrastCurve;
-                return contrastCurve != null ? contrastCurve.apply(s) : null;
-              })
-          .setToneDeltaPair(
-              (s) -> {
-                Function<DynamicScheme, ToneDeltaPair> toneDeltaPair =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.toneDeltaPair
-                        : this.toneDeltaPair;
-                return toneDeltaPair != null ? toneDeltaPair.apply(s) : null;
-              })
-          .setOpacity(
-              (s) -> {
-                Function<DynamicScheme, Double> opacity =
-                    s.specVersion.compareTo(specVersion) >= 0
-                        ? extendedColor.opacity
-                        : this.opacity;
-                return opacity != null ? opacity.apply(s) : null;
-              });
-    }
-
     public DynamicColor build() {
       if (this.background == null && this.secondBackground != null) {
         throw new IllegalArgumentException(
@@ -579,33 +507,6 @@ public final class DynamicColor {
           this.contrastCurve,
           this.toneDeltaPair,
           this.opacity);
-    }
-
-    private void validateExtendedColor(SpecVersion specVersion, DynamicColor extendedColor) {
-      if (!this.name.equals(extendedColor.name)) {
-        throw new IllegalArgumentException(
-            "Attempting to extend color "
-                + this.name
-                + " with color "
-                + extendedColor.name
-                + " of different name for spec version "
-                + specVersion
-                + ".");
-      }
-      if (this.isBackground != extendedColor.isBackground) {
-        throw new IllegalArgumentException(
-            "Attempting to extend color "
-                + this.name
-                + " as a "
-                + (this.isBackground ? "background" : "foreground")
-                + " with color "
-                + extendedColor.name
-                + " as a "
-                + (extendedColor.isBackground ? "background" : "foreground")
-                + " for spec version "
-                + specVersion
-                + ".");
-      }
     }
   }
 }
