@@ -25,6 +25,33 @@ interface SettingsActionListener {
 }
 
 /**
+ * 设置行的最小高度（MD3 ListItem 规范，issue #1103）。
+ *
+ * 单行 56dp、带副标题 72dp；系统字号放大时按 fontScale 同步放大，
+ * 下限 48dp（最小触控目标，见 dimens.xml 的 touch_min）。
+ * 抽成纯函数，便于在 JVM 单元测试里钉住这三个数字。
+ */
+internal object SettingsRowHeight {
+    const val SINGLE_LINE_DP = 56f
+    const val TWO_LINE_DP = 72f
+    const val FLOOR_DP = 48f
+
+    fun minHeightDp(
+        twoLine: Boolean,
+        fontScale: Float,
+    ): Float {
+        val base = if (twoLine) TWO_LINE_DP else SINGLE_LINE_DP
+        return maxOf(FLOOR_DP, base * fontScale)
+    }
+
+    fun minHeightPx(
+        twoLine: Boolean,
+        fontScale: Float,
+        density: Float,
+    ): Int = (minHeightDp(twoLine, fontScale) * density + 0.5f).toInt()
+}
+
+/**
  * 设置行渲染。
  *
  * 形状对齐 Lawnchair 16 的 MD3 分组实现（PreferenceGroupItem）：
@@ -231,6 +258,7 @@ object SettingsViewBuilder {
                             // 空白高度，行看起来像多了一段莫名间隙。
                             visibility = if (row.value.isEmpty()) View.GONE else View.VISIBLE
                         }
+                        applyRowMinHeight(this, twoLine = row.value.isNotEmpty())
                         if (row.key.isNotEmpty() && listener != null) {
                             setOnClickListener { listener.onValueClick(row.key) }
                         } else {
@@ -249,6 +277,7 @@ object SettingsViewBuilder {
                             text = row.subtitle
                             visibility = View.VISIBLE
                         }
+                        applyRowMinHeight(this, twoLine = row.subtitle.isNotEmpty())
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE
                         switch.isChecked = row.checked
@@ -281,6 +310,7 @@ object SettingsViewBuilder {
                         radio.isFocusable = false
                         setTag(R.id.tag_setting_key, row.key)
                         radioRows += Triple(this, radio, radioGroup)
+                        applyRowMinHeight(this, twoLine = false)
                     }
             }
 
@@ -345,6 +375,24 @@ object SettingsViewBuilder {
     /** 该 Custom 行是否会真正渲染出视图；未知 kind 在 buildRow 里返回 null。 */
     private fun SettingRow.Custom.isRenderable(): Boolean =
         kind == SettingRow.Custom.KIND_HEATMAP || kind == SettingRow.Custom.KIND_PET_STAGE
+
+    /**
+     * 按 MD3 ListItem 规范设置行内容区的最小高度（单行 56dp / 两行 72dp），
+     * 随系统 fontScale 放大，下限 48dp。见 [SettingsRowHeight]。
+     */
+    private fun applyRowMinHeight(
+        view: View,
+        twoLine: Boolean,
+    ) {
+        val res = view.resources
+        val px =
+            SettingsRowHeight.minHeightPx(
+                twoLine = twoLine,
+                fontScale = res.configuration.fontScale,
+                density = res.displayMetrics.density,
+            )
+        view.findViewById<View?>(R.id.row_inner)?.minimumHeight = px
+    }
 
     /** 组首只给上圆角、组末只给下圆角，组内其余行是直角。 */
     private fun applyGroupShape(
