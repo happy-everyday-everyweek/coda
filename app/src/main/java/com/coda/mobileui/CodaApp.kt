@@ -33,6 +33,21 @@ class CodaApp : Application() {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         }
         if (!isMainProcess()) return
+        // 种子色色板预热：自定义主色的整套色板在后台线程先算出来，首个页面就能命中
+        // 缓存，主线程不用等。明暗两套都算——这里读到的 configuration 未必已经反映
+        // 用户刚切的主题模式，两套都备着最稳。计算失败不影响启动，页面会走回落色板。
+        Bg.run {
+            try {
+                val store = SettingsStore.get(applicationContext)
+                val seed = SettingsStore.accentArgb(store.customAccentHex)
+                if (seed != null) {
+                    PaletteState.warm(seed, store.paletteStyle, isDark = false)
+                    PaletteState.warm(seed, store.paletteStyle, isDark = true)
+                }
+            } catch (e: Exception) {
+                AppLog.e(TAG, "色板预热失败", e)
+            }
+        }
         // 手机控制：开关开启时恢复本地 MCP 服务器（供内核连接）。
         // 启动含 socket 绑定、token 落盘等 IO，与下面的扩展装载一样放进后台线程，
         // 不能挂在 onCreate 上拖慢冷启动。

@@ -1,6 +1,7 @@
 package com.coda.mobileui.personal
 
 import com.coda.mobileui.Motion
+import com.coda.mobileui.PaletteColors
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -32,7 +33,6 @@ import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.setupEdgeToEdge
 import com.coda.mobileui.topSafeInsetPx
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 
@@ -822,7 +822,7 @@ class CodaBotPage(
         }, LinearLayout.LayoutParams(-1, -2))
     }
 
-    private fun attr(id: Int): Int = MaterialColors.getColor(this, id, Color.GRAY)
+    private fun attr(id: Int): Int = PaletteColors.getColor(this, id, Color.GRAY)
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + .5f).toInt()
     private fun statusBarHeight(): Int = context.topSafeInsetPx()
     private fun toast(value: String) = Toast.makeText(host, value, Toast.LENGTH_SHORT).show()

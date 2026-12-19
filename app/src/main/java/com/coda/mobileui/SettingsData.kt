@@ -208,6 +208,7 @@ object SettingsData {
                     "auto_color",
                 ),
                 SettingRow.Value("主色", store.accentName(), "accent"),
+                SettingRow.Value("配色风格", PaletteStyleLabels.name(store.paletteStyle), "palette_style"),
                 SettingRow.Header("界面"),
                 SettingRow.Value("界面字号", store.fontScaleName(), "font_scale"),
                 SettingRow.Header("代码设置"),
