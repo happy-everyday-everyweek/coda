@@ -1,0 +1,25 @@
+page: appearance
+title: 外观
+hdr: 主题
+row: 跟随系统 [radio=true] card_h=154 inner_h=154 inner_min=154
+view: View h=8
+row: 浅色 [radio=false] card_h=154 inner_h=154 inner_min=154
+view: View h=8
+row: 深色 [radio=false] card_h=154 inner_h=154 inner_min=154
+hdr: 主题色
+row: 自动取色 ▸ 跟随系统壁纸取色；系统不支持时使用下面的主色 [switch=true] card_h=262 inner_h=262 inner_min=198
+view: View h=8
+row: 主色 ▸ 自动取色 card_h=198 inner_h=198 inner_min=198
+hdr: 界面
+row: 界面字号 ▸ 默认 card_h=198 inner_h=198 inner_min=198
+hdr: 代码设置
+row: 浅色代码主题 ▸ 默认 card_h=198 inner_h=198 inner_min=198
+view: View h=8
+row: 深色代码主题 ▸ 默认 card_h=198 inner_h=198 inner_min=198
+view: View h=8
+row: 代码字号 ▸ 默认 card_h=198 inner_h=198 inner_min=198
+view: View h=8
+row: 显示行号 ▸ 在代码内容和差异视图中显示行号 [switch=true] card_h=198 inner_h=198 inner_min=198
+view: View h=8
+row: 长行自动换行 ▸ 代码内容过长时自动换行 [switch=false] card_h=198 inner_h=198 inner_min=198
+container_h=2692
