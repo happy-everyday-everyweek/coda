@@ -3,6 +3,7 @@ import android.app.Application
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.ext.Extensions
@@ -33,6 +34,9 @@ class CodaApp : Application() {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         }
         if (!isMainProcess()) return
+        // 皮肤库预热（#922）：all()/resolve() 要读 7 份内置资产与自定义 manifest，
+        // 以前是 UI 线程按需读。启动时在后台读一次，之后所有 UI 路径都只读内存。
+        PetSkins.prime(this)
         // 手机控制：开关开启时恢复本地 MCP 服务器（供内核连接）。
         // 启动含 socket 绑定、token 落盘等 IO，与下面的扩展装载一样放进后台线程，
         // 不能挂在 onCreate 上拖慢冷启动。

@@ -11,8 +11,13 @@ import com.coda.mobileui.core.PetActor
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
+import com.coda.mobileui.core.SkinRequest
 import com.coda.mobileui.core.PixelGrid
 import kotlin.math.min
+
+/** 挂载自愈的宽限时间：让 owner 在挂载后发起的解析先落地（OCR #922 medium）。 */
+private const val SELF_HEAL_GRACE_MS = 500L
 
 /**
  * 宠物渲染器。
@@ -26,9 +31,30 @@ import kotlin.math.min
 class PetView(
     context: Context,
 ) : View(context) {
-    var skin: PetSkin = PetSkins.resolve(context, PetSkins.defaultId)
+    /**
+     * 挂载自愈令牌：owner 一注入真实形象就作废，让挂起中的自愈结果作废（OCR #922 high）。
+     * 与 PetBar/PetStageView 的 skinRequest 同思路，但作用域是「本视图的自愈」。
+     */
+    private val selfHeal = SkinRequest()
+
+    /**
+     * 当前皮肤。
+     *
+     * 初值刻意用 [PetSkins.placeholder] 而不是 PetSkins.resolve()（#922）：
+     * 构造发生在主线程的布局路径上，而 resolve 会读皮肤目录、解析 JSON。
+     * 占位皮肤与内置皮肤同为 18×10 网格，首帧布局不会跳；真实皮肤由
+     * PetBar/PetStageView 通过 [PetSkins.resolveCooperatively] 在后台解析后注入。
+     */
+    var skin: PetSkin = PetSkins.placeholder
         set(value) {
+            // 同一个实例直接短路（OCR #922 low）：先比引用再判 shouldApply，
+            // 否则等值但不同实例的真实皮肤会绕过 field === value 清缓存、触发重渲染。
             if (field === value) return
+            // 占位皮肤不覆盖已有的真实形象（OCR #922）：慢路径/解析失败时交付的是
+            // 空调色板，直接套上去会让宠物凭空消失。判定规则统一在 PetSkinsThreadPolicy。
+            if (!PetSkinsThreadPolicy.shouldApply(field, value)) return
+            // 有真实形象落地就作废自愈令牌，避免挂起中的默认形象回填（OCR #922 high）。
+            if (!PetSkinsThreadPolicy.isBlank(value)) selfHeal.invalidate()
             field = value
             gridCache.clear()
             bitmapCache.clear()
@@ -77,6 +103,9 @@ class PetView(
     private var current: ActorSnapshot? = null
 
     private val ticker = Runnable { onTick() }
+
+    /** 挂载自愈的延迟任务：留一个小窗口给 owner 的解析先落地，避免默认形象抢先显示（OCR #922）。 */
+    private val selfHealRunnable = Runnable { runSelfHeal() }
     private val paint = Paint()
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
@@ -323,10 +352,45 @@ class PetView(
         paint.alpha = 255
     }
 
+    /**
+     * 挂载自愈：仍处于占位且 owner 没注入真实形象时，解析默认形象（OCR #922）。
+     *
+     * 宽限期只是把自愈推后，并不与 owner 的请求协同：Bg 队列饱和时 owner 的解析
+     * 仍可能排在自愈之后，从而短暂闪过一次默认形象（最终状态仍正确）。这是已知
+     * 取舍，换的是「调用方漏注入时宠物不会永远空着」（OCR #922 low）。
+     */
+    private fun runSelfHeal() {
+        // owner 已经注入真实形象（skin 不再是占位）就不要再插一脚。
+        if (!PetSkinsThreadPolicy.isBlank(skin)) return
+        selfHeal.request(context, PetSkins.defaultId, current = { skin }) { resolved ->
+            // 结果回来时视图可能已经 detach：写皮肤幂等、挂载后照常显示，
+            // 因此不按 isAttachedToWindow 过滤；要防的是迟到的旧结果（令牌）。
+            // 线程约定：只有主线程调 onAttachedToWindow 这条路径；SkinRequest
+            // 的令牌读写与 isCancelled 闭包都假设只在主线程使用（OCR #922 low）。
+            if (PetSkinsThreadPolicy.isBlank(skin)) skin = resolved
+        }
+    }
+
     // ------------------------------------------------------------ 生命周期
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        // 兜底自愈（#922）：构造时用的是占位皮肤，正常路径由 PetBar/PetStageView
+        // 在后台解析后注入真实皮肤。万一有调用方忘了注入，这里补一次，
+        // 避免宠物永远停在「什么都不画」的占位状态。
+        //
+        // 但挂载通常**早于** owner 的 applySkin/bind（OCR #922）：直接入队会和用户
+        // 真正想要的形象抢同一个 Bg 队列。owner 的解析在 Bg 线程里跑，post 执行时
+        // 它多半还没落地，`skin` 仍是占位——靠 skin 判断「有没有人已发起解析」是
+        // 不成立的（OCR #922 high）。因此用「挂载这一代」的令牌：owner 一注入真实
+        // 形象就把令牌作废，自愈的迟到结果直接丢弃，默认形象不会盖掉用户选的。
+        // 每次挂载作废上一次的挂起自愈，避免旧结果回填。
+        selfHeal.invalidate()
+        if (PetSkinsThreadPolicy.isBlank(skin)) {
+            // 延迟小窗口再自愈：挂载通常早于 owner 的 applySkin/bind，立刻入队会让默认
+            // 形象先解析、先显示一瞬（OCR #922 medium）。
+            postDelayed(selfHealRunnable, SELF_HEAL_GRACE_MS)
+        }
         scheduleTick()
     }
 
@@ -340,6 +404,12 @@ class PetView(
         // hold(false) -> pump() -> onTick() 会在末尾再 scheduleTick 一次，
         // 所以真正脱离窗口后必须最后再取消一遍。
         removeCallbacks(ticker)
+        // 作废在途的自愈请求（已提交的比未触发的更该撤）：迟到的默认形象不能
+        // 写进已脱离的视图，回调闭包也不再扣住本视图（OCR #922 medium）。
+        // 重新挂载时 onAttachedToWindow 会重新武装自愈，恢复不受影响。
+        selfHeal.invalidate()
+        // 未触发的自愈任务不能带着对视图的引用留在队列里（OCR #922 medium）。
+        removeCallbacks(selfHealRunnable)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {

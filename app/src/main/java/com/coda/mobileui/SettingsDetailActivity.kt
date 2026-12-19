@@ -37,6 +37,7 @@ import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
 import com.coda.mobileui.core.OAuthProviders
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
@@ -45,6 +46,7 @@ import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
@@ -494,7 +496,7 @@ class SettingsDetailActivity :
             }
 
             PAGE_PET -> {
-                SettingsData.pet(store, this)
+                SettingsData.pet(store)
             }
 
             PAGE_CODA_BOT_APPEARANCE -> {
@@ -524,7 +526,7 @@ class SettingsDetailActivity :
             }
 
             PAGE_PET_APPEARANCE -> {
-                SettingsData.petAppearance(store, this)
+                SettingsData.petAppearance(store)
             }
 
             PAGE_PET_PLACES -> {
@@ -804,16 +806,49 @@ class SettingsDetailActivity :
             }
 
             key == "pet_skin" -> {
-                val skins =
-                    com.coda.mobileui.core.PetSkins
-                        .all(this)
-                sheetPickList(
-                    "宠物形象",
-                    skins.map { it.title },
-                    skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
-                ) { which ->
-                    store.petSkinId = skins[which].id
-                    renderPage()
+                // 皮肤列表要读皮肤目录（#922）：用 PetSkins 的协程包装在 IO 线程读，
+                // 回到主线程再弹选择框。这一页本身已经靠 pets 快照渲染，这里只是
+                // 用户主动点开选择器，读一次目录无妨——但不能读在主线程上。
+                val ctx = applicationContext
+                asrScope.launch {
+                    // allAsync 可能抛异常：load() 只在「单个资产」外面包了 try/catch，
+                    // 而 signatureOf 会 readBytes 刚才 listFiles 出来的自定义清单——
+                    // 这中间文件被删掉就会抛 IOException。asrScope 是 SupervisorJob 且
+                    // 没有 CoroutineExceptionHandler，未捕获的异常会走到默认处理器直接崩掉进程。
+                    val skins =
+                        runCatching { PetSkins.allAsync(ctx) }
+                            .getOrElse { e ->
+                                // CancellationException 不是失败：用户离页时 asrScope.cancel() 会
+                                // 让 withContext 在恢复点抛它，吞掉就等于假装成功继续往下跑，
+                                // 随后在已销毁的 Activity 上弹 snack/sheet。原样抛出保持协作式取消。
+                                if (e is CancellationException) throw e
+                                AppLog.w("Settings", "读取皮肤列表失败：${e.message ?: e.javaClass.simpleName}")
+                                // 读盘期间用户可能已经离开本页：失败分支同样不能 snack
+                                // 在正在销毁的 Activity 上（OCR #922 low）。
+                                if (!isFinishing && !isDestroyed) snack("皮肤资源读取失败，请重试")
+                                return@launch
+                            }
+                    // 读盘期间用户可能已经离开本页：此时不要再弹选择框。
+                    if (isFinishing || isDestroyed) return@launch
+                    // 一份都没读到（资产损坏或瞬时 IO 失败）时不能弹空选择框：sheetPickList 的
+                    // 回调按下标取 skins[which]，空列表会直接越界崩溃。
+                    if (skins.isEmpty()) {
+                        // 空结果也可能是瞬时 IO 失败，别断言「请重装应用」（OCR #922 low）；
+                        // 此时「重新读取」行通常不在页面上，措辞只提示稍后重试。
+                        snack("皮肤资源读取失败，请稍后重试")
+                        return@launch
+                    }
+                    sheetPickList(
+                        "宠物形象",
+                        skins.map { it.title },
+                        skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
+                    ) { which ->
+                        store.petSkinId = skins[which].id
+                        // 用刚读到的列表直接更新 PETS 快照（OCR #922 low）：走 invalidateSnapshots
+                        // 会让 ensureSnapshot 再触发一次 prewarm，刚读的 7 份内置资产重读一遍。
+                        SettingsData.publishPets(skins)
+                        renderPage()
+                    }
                 }
             }
 
@@ -4114,7 +4149,7 @@ class SettingsDetailActivity :
      *
      * 不用 lifecycleScope：那需要 activity-ktx 依赖，本项目没引。
      * 自己建一个反而更明确——页面销毁时在 onDestroy 里 cancel 掉，
-     * 所有 ASR 任务（含录音器、WebSocket 会话）一起收干净。
+     * 本页所有异步任务（ASR 录音器/WebSocket 会话，以及皮肤列表等 UI 侧 IO）一起收干净。
      */
     private val asrScope =
         kotlinx.coroutines.CoroutineScope(

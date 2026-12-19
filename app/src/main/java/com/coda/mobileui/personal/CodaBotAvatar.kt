@@ -11,6 +11,7 @@ import androidx.appcompat.widget.AppCompatImageView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.SkinRequest
 import com.google.android.material.color.MaterialColors
 
 private const val TAG = "CodaBotAvatar"
@@ -71,6 +72,15 @@ class CodaBotAvatar @JvmOverloads constructor(
     @Volatile
     private var decodeToken = 0
 
+    /**
+     * 皮肤请求令牌：每次 load 自增，只有最新一次的结果会被应用（OCR #922 high）。
+     *
+     * 与 [decodeToken] 同理但独立：皮肤走 PetSkins 的 Bg 队列，头像走解码线程，
+     * 两条路径互不相关，不能共用一个令牌。后台解析可能乱序完成，
+     * 没有这个令牌时快速切换 profile 会让旧皮肤盖掉新皮肤。
+     */
+    private val skinRequest = SkinRequest()
+
     private companion object {
         /**
          * 解码专用后台线程：进程内共享一条，串行执行。
@@ -124,11 +134,26 @@ class CodaBotAvatar @JvmOverloads constructor(
         loadScaled(uri)
     }
 
+    override fun onDetachedFromWindow() {
+        // 视图离屏后作废在途皮肤请求：不再让 postDelayed 重试链持有本视图，
+        // 也不把迟到结果套到回收后的实例上（在途请求靠 SkinRequest 令牌过滤，
+        // OCR #922 low）。
+        skinRequest.invalidate()
+        super.onDetachedFromWindow()
+    }
+
     fun load(profile: CodaBotProfile) {
-        val next = PetSkins.resolve(context, profile.avatarSkinId)
-        if (skin !== next) {
-            skin = next
-            prepareCells(next)
+        // 皮肤解析要读皮肤目录（#922）：放后台做，结果回到主线程再换。
+        // 期间沿用当前皮肤/图片，不闪空白。
+        skinRequest.request(context, profile.avatarSkinId, current = { skin }) { next ->
+            // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
+            // 不按 isAttachedToWindow 过滤（OCR #922 high）：CodaBotPage 在 addView 之前
+            // 就调用 load()，过滤掉会让首帧永远拿不到皮肤；写字段是幂等的，挂载后照常显示。
+            if (skin !== next) {
+                skin = next
+                prepareCells(next)
+                invalidate()
+            }
         }
         if (profile.avatarUri.isNotEmpty()) {
             // OCR low #33：直接 setImageURI 会把整张大图解码进控件，相册原图动辄

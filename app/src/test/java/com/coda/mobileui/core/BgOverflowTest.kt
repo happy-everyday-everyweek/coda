@@ -67,4 +67,34 @@ class BgOverflowTest {
         assertTrue(before >= 0)
         assertTrue(Bg.overflowCount() >= before)
     }
+
+    /**
+     * tryRun 必须如实报告「没进队列」（OCR #922 high）。
+     *
+     * 拒绝策略只记录不抛时，`ThreadPoolExecutor.execute()` 会正常返回，tryRun 就永远
+     * 返回 true，调用方的兜底分支形同虚设——皮肤解析会一直等一个不会来的回调。
+     * 这里在真实饱和下断言：至少有一次提交被如实判为「未接受」。
+     */
+    @Test
+    fun `饱和时 tryRun 如实报告未接受`() {
+        val release = CountDownLatch(1)
+        val rejected = AtomicInteger(0)
+        val accepted = AtomicInteger(0)
+        // 远超 16 线程 + 128 队列，必然触发拒绝。
+        repeat(400) {
+            if (Bg.tryRun { release.await(5, TimeUnit.SECONDS) }) {
+                accepted.incrementAndGet()
+            } else {
+                rejected.incrementAndGet()
+            }
+        }
+        release.countDown()
+        assertTrue("饱和时没有任何任务被接受，测试前提不成立", accepted.get() > 0)
+        assertTrue(
+            "饱和时 tryRun 从未报告拒绝，调用方将无从兜底（已接受 ${accepted.get()}）",
+            rejected.get() > 0,
+        )
+        // 拒绝必须可观测：溢出计数与 tryRun 的 false 是同一件事的两种读法。
+        assertTrue("有任务被拒绝却没有溢出计数", Bg.overflowCount() > 0)
+    }
 }
