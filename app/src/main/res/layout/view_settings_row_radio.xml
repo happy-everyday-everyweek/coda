@@ -13,14 +13,14 @@
     app:cardElevation="0dp"
     app:strokeWidth="0dp">
 
-    <!-- 预绑定基线 56dp，同 view_settings_row.xml：运行时由
-         SettingsViewBuilder.applyRowMinHeight 按 SettingsRowHeight.SINGLE_LINE_DP 覆盖。 -->
+    <!-- 预绑定基线取 @dimen/settings_row_min_height_single；运行时由
+         SettingsViewBuilder.applyRowMinHeight 按同一 dimen 与 fontScale 覆盖。 -->
     <LinearLayout
         android:id="@+id/row_inner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
-        android:minHeight="56dp"
+        android:minHeight="@dimen/settings_row_min_height_single"
         android:orientation="horizontal">
 
         <TextView

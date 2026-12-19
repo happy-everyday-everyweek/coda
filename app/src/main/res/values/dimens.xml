@@ -21,6 +21,14 @@
     <dimen name="touch_min">48dp</dimen>
 
     <!--
+        设置行最小高（MD3 ListItem）：无副标题 56dp、带副标题 72dp。
+        运行时 SettingsViewBuilder.applyRowMinHeight 读取这两个值，按系统
+        fontScale 放大，并以 touch_min（48dp）为下限。XML 与代码共用这一来源。
+    -->
+    <dimen name="settings_row_min_height_single">56dp</dimen>
+    <dimen name="settings_row_min_height_two_line">72dp</dimen>
+
+    <!--
         消息区左缘（#53）。
 
         之前 AI 正文 12dp、工具行与气泡 16dp，长对话里正文与紧跟其后的工具行

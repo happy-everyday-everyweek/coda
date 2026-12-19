@@ -33,23 +33,18 @@ interface SettingsActionListener {
  * 抽成纯函数，便于在 JVM 单元测试里钉住这三个数字。
  */
 internal object SettingsRowHeight {
+    // 规范数字用于纯 JVM 用例和 dimens 一致性校验；运行时统一读
+    // values/dimens.xml 的 settings_row_min_height_*，避免 XML 与代码手工同步。
     const val SINGLE_LINE_DP = 56f
     const val TWO_LINE_DP = 72f
     const val FLOOR_DP = 48f
 
-    fun minHeightDp(
-        hasSecondaryText: Boolean,
+    /** 基础像素高按 fontScale 放大，并以最小触控目标为下限。 */
+    fun scaledMinHeightPx(
+        basePx: Int,
         fontScale: Float,
-    ): Float {
-        val base = if (hasSecondaryText) TWO_LINE_DP else SINGLE_LINE_DP
-        return maxOf(FLOOR_DP, base * fontScale)
-    }
-
-    fun minHeightPx(
-        hasSecondaryText: Boolean,
-        fontScale: Float,
-        density: Float,
-    ): Int = (minHeightDp(hasSecondaryText, fontScale) * density + 0.5f).toInt()
+        floorPx: Int,
+    ): Int = maxOf(floorPx, (basePx * fontScale + 0.5f).toInt())
 }
 
 /**
@@ -244,6 +239,8 @@ object SettingsViewBuilder {
                         findViewById<View?>(R.id.category_inner)?.let { inner ->
                             inner.setPadding(cardTextInset, inner.paddingTop, cardTextInset, inner.paddingBottom)
                         }
+                        // 分类入口也是「标题 + 摘要」两行行，与 Value/Toggle 用同一套最小高。
+                        applyRowMinHeight(this, hasSecondaryText = row.summary.isNotEmpty(), innerId = R.id.category_inner)
                         // 卡片外距由 render 统一按 horizontalInsetPx 设置，这里不再重复。
                     }
             }
@@ -378,21 +375,27 @@ object SettingsViewBuilder {
         kind == SettingRow.Custom.KIND_HEATMAP || kind == SettingRow.Custom.KIND_PET_STAGE
 
     /**
-     * 按 MD3 ListItem 规范设置行内容区的最小高度（单行 56dp / 两行 72dp），
-     * 随系统 fontScale 放大，下限 48dp。见 [SettingsRowHeight]。
+     * 按 MD3 ListItem 规范设置行内容区的最小高度：无副标题 56dp、带副标题 72dp，
+     * 随系统 fontScale 放大，下限 touch_min（48dp）。基础值与 XML 共用
+     * dimens.xml 的 settings_row_min_height_*，见 [SettingsRowHeight]。
      */
     private fun applyRowMinHeight(
         view: View,
         hasSecondaryText: Boolean,
+        innerId: Int = R.id.row_inner,
     ) {
         val res = view.resources
-        val px =
-            SettingsRowHeight.minHeightPx(
-                hasSecondaryText = hasSecondaryText,
-                fontScale = res.configuration.fontScale,
-                density = res.displayMetrics.density,
+        val basePx =
+            res.getDimensionPixelSize(
+                if (hasSecondaryText) {
+                    R.dimen.settings_row_min_height_two_line
+                } else {
+                    R.dimen.settings_row_min_height_single
+                },
             )
-        view.findViewById<View?>(R.id.row_inner)?.minimumHeight = px
+        val floorPx = res.getDimensionPixelSize(R.dimen.touch_min)
+        view.findViewById<View?>(innerId)?.minimumHeight =
+            SettingsRowHeight.scaledMinHeightPx(basePx, res.configuration.fontScale, floorPx)
     }
 
     /** 组首只给上圆角、组末只给下圆角，组内其余行是直角。 */
