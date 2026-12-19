@@ -1,0 +1,4 @@
+# S2-0201：Rust 工具链固定。CI 与本机都用同一个 stable 通道，升级需单独 PR 并重跑 golden。
+[toolchain]
+channel = "1.75.0"
+components = ["rustfmt", "clippy"]

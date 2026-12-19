@@ -1,0 +1,1773 @@
+{
+  "format": "coda.contract.golden",
+  "version": 1,
+  "generatedBy": "tools/contract-golden.mjs",
+  "events": {
+    "kinds": [
+      "message",
+      "reasoning",
+      "tool",
+      "plan",
+      "error",
+      "subagent",
+      "status",
+      "interaction",
+      "terminal",
+      "artifact",
+      "notification",
+      "session",
+      "turn",
+      "run"
+    ],
+    "coreScoped": [
+      "notification",
+      "session"
+    ],
+    "cases": [
+      {
+        "name": "session-without-sessionId",
+        "event": {
+          "kind": "session",
+          "sessionId": null,
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": []
+      },
+      {
+        "name": "message-without-sessionId",
+        "event": {
+          "kind": "message",
+          "sessionId": null,
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": [
+          "missing sessionId"
+        ]
+      },
+      {
+        "name": "tool-with-sessionId",
+        "event": {
+          "kind": "tool",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 7,
+          "ts": ""
+        },
+        "errors": []
+      },
+      {
+        "name": "unknown-kind",
+        "event": {
+          "kind": "nope",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 1,
+          "ts": ""
+        },
+        "errors": [
+          "invalid kind"
+        ]
+      },
+      {
+        "name": "zero-seq",
+        "event": {
+          "kind": "message",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 0,
+          "ts": ""
+        },
+        "errors": [
+          "invalid seq"
+        ]
+      },
+      {
+        "name": "fractional-seq",
+        "event": {
+          "kind": "message",
+          "sessionId": "s_1",
+          "payload": {},
+          "seq": 1.5,
+          "ts": ""
+        },
+        "errors": [
+          "invalid seq"
+        ]
+      },
+      {
+        "name": "not-an-object",
+        "event": "message",
+        "errors": [
+          "event must be object"
+        ]
+      }
+    ]
+  },
+  "commands": {
+    "kinds": [
+      "session.create",
+      "session.resume",
+      "session.fork",
+      "turn.send",
+      "turn.steer",
+      "turn.stop",
+      "interaction.answer",
+      "model.set",
+      "workspace.create",
+      "terminal.open",
+      "terminal.resize",
+      "terminal.close",
+      "artifact.put",
+      "pa.send",
+      "device.pair"
+    ],
+    "states": [
+      "accepted",
+      "dispatched",
+      "succeeded",
+      "failed",
+      "expired",
+      "superseded",
+      "unknown"
+    ],
+    "transitions": [
+      {
+        "from": "accepted",
+        "to": "accepted",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "accepted",
+        "to": "succeeded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "failed",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "expired",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "superseded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "unknown",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "dispatched",
+        "to": "accepted",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "succeeded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "failed",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "expired",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "superseded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "unknown",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "succeeded",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: succeeded"
+      },
+      {
+        "from": "failed",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: failed"
+      },
+      {
+        "from": "expired",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: expired"
+      },
+      {
+        "from": "superseded",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: superseded"
+      },
+      {
+        "from": "unknown",
+        "to": "accepted",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "dispatched",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "succeeded",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "failed",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "expired",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "superseded",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "unknown",
+        "ok": false,
+        "error": "command already terminal: unknown"
+      }
+    ]
+  },
+  "receipts": {
+    "states": [
+      "accepted",
+      "dispatched",
+      "succeeded",
+      "failed",
+      "expired",
+      "superseded",
+      "unknown"
+    ],
+    "androidNames": {
+      "STARTED": "dispatched",
+      "DONE": "succeeded",
+      "FAILED": "failed",
+      "UNKNOWN": "unknown"
+    },
+    "pairs": [
+      {
+        "from": "android",
+        "input": "STARTED",
+        "expect": "dispatched"
+      },
+      {
+        "from": "android",
+        "input": "DONE",
+        "expect": "succeeded"
+      },
+      {
+        "from": "android",
+        "input": "FAILED",
+        "expect": "failed"
+      },
+      {
+        "from": "android",
+        "input": "UNKNOWN",
+        "expect": "unknown"
+      },
+      {
+        "from": "canonical",
+        "input": "accepted",
+        "expect": "STARTED",
+        "terminal": false
+      },
+      {
+        "from": "canonical",
+        "input": "dispatched",
+        "expect": "STARTED",
+        "terminal": false
+      },
+      {
+        "from": "canonical",
+        "input": "succeeded",
+        "expect": "DONE",
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "failed",
+        "expect": "FAILED",
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "expired",
+        "expect": null,
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "superseded",
+        "expect": null,
+        "terminal": true
+      },
+      {
+        "from": "canonical",
+        "input": "unknown",
+        "expect": "UNKNOWN",
+        "terminal": true
+      }
+    ],
+    "unknown": [
+      {
+        "input": "DONE ",
+        "canonical": null
+      },
+      {
+        "input": "succeeded",
+        "canonical": "succeeded"
+      },
+      {
+        "input": "",
+        "canonical": null
+      },
+      {
+        "input": null,
+        "canonical": null
+      }
+    ],
+    "transitions": [
+      {
+        "from": "accepted",
+        "to": "accepted",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "accepted",
+        "to": "succeeded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "failed",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "expired",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "superseded",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "accepted",
+        "to": "unknown",
+        "ok": false,
+        "error": "accepted can only → dispatched"
+      },
+      {
+        "from": "dispatched",
+        "to": "accepted",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "dispatched",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "succeeded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "failed",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "expired",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "superseded",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "dispatched",
+        "to": "unknown",
+        "ok": true,
+        "error": null
+      },
+      {
+        "from": "succeeded",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "succeeded",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: succeeded"
+      },
+      {
+        "from": "failed",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "failed",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: failed"
+      },
+      {
+        "from": "expired",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "expired",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: expired"
+      },
+      {
+        "from": "superseded",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "superseded",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: superseded"
+      },
+      {
+        "from": "unknown",
+        "to": "accepted",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "dispatched",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "succeeded",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "failed",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "expired",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "superseded",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      },
+      {
+        "from": "unknown",
+        "to": "unknown",
+        "ok": false,
+        "error": "receipt already terminal: unknown"
+      }
+    ]
+  },
+  "cursors": {
+    "schemaVersion": 1,
+    "advance": [
+      {
+        "name": "advance-by-one",
+        "remoteSeq": 0,
+        "seq": 1,
+        "outcome": {
+          "advanced": true,
+          "skipped": false,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 1
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "advance-from-middle",
+        "remoteSeq": 5,
+        "seq": 6,
+        "outcome": {
+          "advanced": true,
+          "skipped": false,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 6
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "gap",
+        "remoteSeq": 5,
+        "seq": 9,
+        "outcome": {
+          "advanced": false,
+          "skipped": false,
+          "gap": 3,
+          "expected": 6,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "already-seen",
+        "remoteSeq": 5,
+        "seq": 3,
+        "outcome": {
+          "advanced": false,
+          "skipped": true,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "duplicate",
+        "remoteSeq": 5,
+        "seq": 5,
+        "outcome": {
+          "advanced": false,
+          "skipped": true,
+          "gap": 0,
+          "expected": null,
+          "remoteSeq": 5
+        },
+        "error": null,
+        "resumable": true
+      },
+      {
+        "name": "invalid-zero",
+        "remoteSeq": 0,
+        "seq": 0,
+        "outcome": null,
+        "error": {
+          "code": "INVALID_SEQ",
+          "message": "seq must be a positive integer"
+        },
+        "resumable": true
+      },
+      {
+        "name": "invalid-negative",
+        "remoteSeq": 0,
+        "seq": -2,
+        "outcome": null,
+        "error": {
+          "code": "INVALID_SEQ",
+          "message": "seq must be a positive integer"
+        },
+        "resumable": true
+      }
+    ],
+    "parse": [
+      {
+        "name": "valid",
+        "json": "{\"schemaVersion\":1,\"peerId\":\"peer_1\",\"remoteSeq\":4}",
+        "ok": true,
+        "code": null,
+        "remoteSeq": 4
+      },
+      {
+        "name": "bad-json",
+        "json": "{not json",
+        "ok": false,
+        "code": "CURSOR_PARSE_FAILED",
+        "remoteSeq": null
+      },
+      {
+        "name": "not-object",
+        "json": "3",
+        "ok": false,
+        "code": "CURSOR_PARSE_FAILED",
+        "remoteSeq": null
+      },
+      {
+        "name": "schema-mismatch",
+        "json": "{\"schemaVersion\":2,\"peerId\":\"peer_1\",\"remoteSeq\":4}",
+        "ok": false,
+        "code": "CURSOR_SCHEMA_MISMATCH",
+        "remoteSeq": null
+      },
+      {
+        "name": "missing-peer",
+        "json": "{\"schemaVersion\":1,\"remoteSeq\":4}",
+        "ok": false,
+        "code": "CURSOR_INVALID",
+        "remoteSeq": null
+      },
+      {
+        "name": "negative-seq",
+        "json": "{\"schemaVersion\":1,\"peerId\":\"peer_1\",\"remoteSeq\":-1}",
+        "ok": false,
+        "code": "CURSOR_INVALID",
+        "remoteSeq": null
+      }
+    ]
+  },
+  "sessions": {
+    "states": [
+      "idle",
+      "running",
+      "queued",
+      "stopped",
+      "failed",
+      "unknown"
+    ],
+    "cases": [
+      {
+        "name": "valid",
+        "session": {
+          "id": "ses_1",
+          "nodeId": "dev_a",
+          "environmentId": "env_x",
+          "agentInstanceId": "ai_1",
+          "workspaceId": "ws_1",
+          "providerThreadId": null,
+          "model": null,
+          "options": {},
+          "state": "idle",
+          "title": null,
+          "archived": false,
+          "unread": 0,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "2023-11-14T22:13:20.000Z",
+          "lastActivityAt": null
+        },
+        "errors": []
+      },
+      {
+        "name": "bad-id-and-state",
+        "session": {
+          "id": "bad",
+          "nodeId": "dev_a",
+          "environmentId": "env_x",
+          "agentInstanceId": "ai_1",
+          "workspaceId": "ws_1",
+          "options": {},
+          "state": "nope",
+          "archived": "yes",
+          "unread": -1,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "not-iso",
+          "lastActivityAt": "2023-11-14T22:13:20.000Z"
+        },
+        "errors": [
+          "id must be an id with prefix \"ses_\"",
+          "state must be one of idle|running|queued|stopped|failed|unknown",
+          "archived must be boolean",
+          "unread must be a non-negative integer",
+          "updatedAt must be an ISO-8601 UTC timestamp"
+        ]
+      },
+      {
+        "name": "empty",
+        "session": {},
+        "errors": [
+          "id must be an id with prefix \"ses_\"",
+          "nodeId must be an id with prefix \"dev_\"",
+          "environmentId must be an id with prefix \"env_\"",
+          "agentInstanceId must be an id with prefix \"ai_\"",
+          "workspaceId must be an id with prefix \"ws_\"",
+          "options must be a plain object",
+          "state must be one of idle|running|queued|stopped|failed|unknown",
+          "archived must be boolean",
+          "unread must be a non-negative integer",
+          "createdAt must be an ISO-8601 UTC timestamp",
+          "updatedAt must be an ISO-8601 UTC timestamp"
+        ]
+      },
+      {
+        "name": "fractional-iso",
+        "session": {
+          "id": "ses_2",
+          "nodeId": "dev_b",
+          "environmentId": "env_y",
+          "agentInstanceId": "ai_2",
+          "workspaceId": "ws_2",
+          "providerThreadId": "thr_1",
+          "model": "m1",
+          "options": {},
+          "state": "running",
+          "title": "t",
+          "archived": false,
+          "unread": 3,
+          "createdAt": "2023-11-14T22:13:20.123Z",
+          "updatedAt": "2023-11-14T22:13:21.9Z",
+          "lastActivityAt": "2023-11-14T22:13:22.123456789Z"
+        },
+        "errors": []
+      },
+      {
+        "name": "null-lastActivityAt",
+        "session": {
+          "id": "ses_3",
+          "nodeId": "dev_c",
+          "environmentId": "env_z",
+          "agentInstanceId": "ai_3",
+          "workspaceId": "ws_3",
+          "providerThreadId": null,
+          "model": null,
+          "options": {},
+          "state": "stopped",
+          "title": null,
+          "archived": true,
+          "unread": 0,
+          "createdAt": "2023-11-14T22:13:20.000Z",
+          "updatedAt": "2023-11-14T22:13:20.000Z",
+          "lastActivityAt": null
+        },
+        "errors": []
+      }
+    ]
+  },
+  "sync": {
+    "stable": [
+      {
+        "name": "object-keys-sorted",
+        "value": {
+          "b": 2,
+          "a": 1,
+          "c": {
+            "z": 1,
+            "a": 2
+          }
+        },
+        "out": "{\"a\":1,\"b\":2,\"c\":{\"a\":2,\"z\":1}}"
+      },
+      {
+        "name": "array",
+        "value": [
+          1,
+          "two",
+          {
+            "b": 1,
+            "a": 2
+          },
+          null,
+          true
+        ],
+        "out": "[1,\"two\",{\"a\":2,\"b\":1},null,true]"
+      },
+      {
+        "name": "scalars",
+        "value": {
+          "n": 3.5,
+          "s": "x",
+          "b": false,
+          "nil": null
+        },
+        "out": "{\"b\":false,\"n\":3.5,\"nil\":null,\"s\":\"x\"}"
+      }
+    ],
+    "hash": [
+      {
+        "name": "object",
+        "value": {
+          "b": 2,
+          "a": 1
+        },
+        "out": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+      },
+      {
+        "name": "string",
+        "value": "hello",
+        "out": "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+      },
+      {
+        "name": "nested",
+        "value": {
+          "a": [
+            {
+              "z": 1,
+              "y": 2
+            }
+          ]
+        },
+        "out": "d666211d29d07ebd9659562d4368ea39dcd39c31d70f63faa86f49398ba01dbb"
+      }
+    ],
+    "orderKey": [
+      {
+        "name": "canonical",
+        "message": {
+          "id": "pm_1",
+          "paId": "pa_sync",
+          "sourceNode": "dev_a",
+          "hlc": "0001.0.dev_a",
+          "seq": 1,
+          "role": "user",
+          "content": "c-pm_1"
+        },
+        "out": "0001.0.dev_a|dev_a|pm_1"
+      },
+      {
+        "name": "without-id",
+        "message": {
+          "hlc": "0001.0.dev_a",
+          "sourceNode": "dev_a"
+        },
+        "out": "0001.0.dev_a|dev_a|"
+      }
+    ],
+    "sort": [
+      {
+        "name": "by-hlc",
+        "messages": [
+          {
+            "id": "pm_3",
+            "paId": "pa_sync",
+            "sourceNode": "dev_b",
+            "hlc": "0003.0.dev_b",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_3"
+          },
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          },
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          },
+          {
+            "id": "pm_4",
+            "paId": "pa_sync",
+            "sourceNode": "dev_b",
+            "hlc": "0004.0.dev_b",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_4"
+          }
+        ],
+        "out": [
+          "pm_1",
+          "pm_2",
+          "pm_3",
+          "pm_4"
+        ]
+      },
+      {
+        "name": "single",
+        "messages": [
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          }
+        ],
+        "out": [
+          "pm_2"
+        ]
+      }
+    ],
+    "mergeLog": [
+      {
+        "name": "disjoint",
+        "local": [
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          },
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          }
+        ],
+        "remote": [
+          {
+            "id": "pm_3",
+            "paId": "pa_sync",
+            "sourceNode": "dev_b",
+            "hlc": "0003.0.dev_b",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_3"
+          },
+          {
+            "id": "pm_4",
+            "paId": "pa_sync",
+            "sourceNode": "dev_b",
+            "hlc": "0004.0.dev_b",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_4"
+          }
+        ],
+        "out": [
+          {
+            "id": "pm_1",
+            "conflict": false,
+            "alternateHash": null
+          },
+          {
+            "id": "pm_2",
+            "conflict": false,
+            "alternateHash": null
+          },
+          {
+            "id": "pm_3",
+            "conflict": false,
+            "alternateHash": null
+          },
+          {
+            "id": "pm_4",
+            "conflict": false,
+            "alternateHash": null
+          }
+        ]
+      },
+      {
+        "name": "overlap-identical",
+        "local": [
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          },
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          }
+        ],
+        "remote": [
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          },
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          }
+        ],
+        "out": [
+          {
+            "id": "pm_1",
+            "conflict": false,
+            "alternateHash": null
+          },
+          {
+            "id": "pm_2",
+            "conflict": false,
+            "alternateHash": null
+          }
+        ]
+      },
+      {
+        "name": "overlap-conflict",
+        "local": [
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          }
+        ],
+        "remote": [
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "different"
+          }
+        ],
+        "out": [
+          {
+            "id": "pm_1",
+            "conflict": true,
+            "alternateHash": "f2dd4a4305eb0b1c2d5f66f2b064863d1ab462d8b5dcd25dcd5f57f1525fb6b0"
+          }
+        ]
+      },
+      {
+        "name": "empty-local",
+        "local": [],
+        "remote": [
+          {
+            "id": "pm_1",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0001.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_1"
+          },
+          {
+            "id": "pm_3",
+            "paId": "pa_sync",
+            "sourceNode": "dev_b",
+            "hlc": "0003.0.dev_b",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_3"
+          }
+        ],
+        "out": [
+          {
+            "id": "pm_1",
+            "conflict": false,
+            "alternateHash": null
+          },
+          {
+            "id": "pm_3",
+            "conflict": false,
+            "alternateHash": null
+          }
+        ]
+      },
+      {
+        "name": "empty-remote",
+        "local": [
+          {
+            "id": "pm_2",
+            "paId": "pa_sync",
+            "sourceNode": "dev_a",
+            "hlc": "0002.0.dev_a",
+            "seq": 1,
+            "role": "user",
+            "content": "c-pm_2"
+          }
+        ],
+        "remote": [],
+        "out": [
+          {
+            "id": "pm_2",
+            "conflict": false,
+            "alternateHash": null
+          }
+        ]
+      }
+    ],
+    "orderOps": [
+      {
+        "name": "shuffled",
+        "ops": [
+          {
+            "seq": 3
+          },
+          {
+            "seq": 1
+          },
+          {
+            "seq": 2
+          }
+        ],
+        "out": [
+          1,
+          2,
+          3
+        ]
+      },
+      {
+        "name": "single",
+        "ops": [
+          {
+            "seq": 7
+          }
+        ],
+        "out": [
+          7
+        ]
+      }
+    ],
+    "mergeCursors": [
+      {
+        "name": "a-leads",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 5,
+          "ackSeq": 2,
+          "snapshotVersion": 1
+        },
+        "b": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 3,
+          "ackSeq": 1,
+          "snapshotVersion": 0
+        },
+        "out": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 5,
+          "ackSeq": 2,
+          "snapshotVersion": 1
+        },
+        "error": null
+      },
+      {
+        "name": "b-leads",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 2,
+          "ackSeq": 1,
+          "snapshotVersion": 0
+        },
+        "b": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 8,
+          "ackSeq": 4,
+          "snapshotVersion": 3
+        },
+        "out": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 8,
+          "ackSeq": 4,
+          "snapshotVersion": 3
+        },
+        "error": null
+      },
+      {
+        "name": "mismatch-peer",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 2,
+          "ackSeq": 0,
+          "snapshotVersion": 0
+        },
+        "b": {
+          "peerId": "peer_2",
+          "stream": "ops",
+          "remoteSeq": 3,
+          "ackSeq": 0,
+          "snapshotVersion": 0
+        },
+        "out": null,
+        "error": {
+          "code": "CURSOR_MISMATCH",
+          "message": "cannot merge cursors from different peers/streams"
+        }
+      },
+      {
+        "name": "mismatch-stream",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 2,
+          "ackSeq": 0,
+          "snapshotVersion": 0
+        },
+        "b": {
+          "peerId": "peer_1",
+          "stream": "pa",
+          "remoteSeq": 3,
+          "ackSeq": 0,
+          "snapshotVersion": 0
+        },
+        "out": null,
+        "error": {
+          "code": "CURSOR_MISMATCH",
+          "message": "cannot merge cursors from different peers/streams"
+        }
+      },
+      {
+        "name": "equal-seq-newer-b",
+        "a": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 1,
+          "snapshotVersion": 0,
+          "updatedAt": "2023-11-14T22:00:00.000Z"
+        },
+        "b": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 3,
+          "snapshotVersion": 2,
+          "updatedAt": "2023-11-14T22:13:20.000Z"
+        },
+        "out": {
+          "peerId": "peer_1",
+          "stream": "ops",
+          "remoteSeq": 4,
+          "ackSeq": 3,
+          "snapshotVersion": 2
+        },
+        "error": null
+      }
+    ],
+    "lamport": [
+      {
+        "name": "tick-only",
+        "initial": 0,
+        "calls": [
+          [
+            "tick",
+            null
+          ],
+          [
+            "tick",
+            null
+          ],
+          [
+            "tick",
+            null
+          ]
+        ],
+        "out": [
+          {
+            "method": "tick",
+            "value": 1
+          },
+          {
+            "method": "tick",
+            "value": 2
+          },
+          {
+            "method": "tick",
+            "value": 3
+          }
+        ],
+        "final": 3
+      },
+      {
+        "name": "observe-advances",
+        "initial": 0,
+        "calls": [
+          [
+            "observe",
+            5
+          ],
+          [
+            "tick",
+            null
+          ],
+          [
+            "observe",
+            3
+          ],
+          [
+            "tick",
+            null
+          ]
+        ],
+        "out": [
+          {
+            "method": "observe",
+            "arg": 5,
+            "value": 5
+          },
+          {
+            "method": "tick",
+            "value": 6
+          },
+          {
+            "method": "observe",
+            "arg": 3,
+            "value": 6
+          },
+          {
+            "method": "tick",
+            "value": 7
+          }
+        ],
+        "final": 7
+      },
+      {
+        "name": "observe-below-nochange",
+        "initial": 5,
+        "calls": [
+          [
+            "observe",
+            2
+          ],
+          [
+            "observe",
+            9
+          ],
+          [
+            "observe",
+            7
+          ]
+        ],
+        "out": [
+          {
+            "method": "observe",
+            "arg": 2,
+            "value": 5
+          },
+          {
+            "method": "observe",
+            "arg": 9,
+            "value": 9
+          },
+          {
+            "method": "observe",
+            "arg": 7,
+            "value": 9
+          }
+        ],
+        "final": 9
+      }
+    ],
+    "nextExpected": [
+      {
+        "name": "zero",
+        "remoteSeq": 0,
+        "out": 1
+      },
+      {
+        "name": "mid",
+        "remoteSeq": 5,
+        "out": 6
+      },
+      {
+        "name": "missing",
+        "remoteSeq": null,
+        "out": 1
+      }
+    ],
+    "ack": [
+      {
+        "name": "increase",
+        "remoteSeq": 5,
+        "ackSeq": 3,
+        "before": 0,
+        "out": 3
+      },
+      {
+        "name": "decrease-ignored",
+        "remoteSeq": 5,
+        "ackSeq": 1,
+        "before": 0,
+        "out": 1
+      },
+      {
+        "name": "equal-nochange",
+        "remoteSeq": 5,
+        "ackSeq": 5,
+        "before": 0,
+        "out": 5
+      }
+    ],
+    "serialize": [
+      {
+        "name": "basic",
+        "out": "{\"schemaVersion\":1,\"id\":\"cur_fixture\",\"peerId\":\"peer_1\",\"stream\":\"ops\",\"remoteSeq\":4,\"ackSeq\":0,\"snapshotVersion\":0,\"updatedAt\":\"2023-11-14T22:13:20.000Z\",\"lastError\":null}"
+      },
+      {
+        "name": "zero",
+        "out": "{\"schemaVersion\":1,\"id\":\"cur_fixture\",\"peerId\":\"peer_2\",\"stream\":\"ops\",\"remoteSeq\":0,\"ackSeq\":0,\"snapshotVersion\":0,\"updatedAt\":\"2023-11-14T22:13:20.000Z\",\"lastError\":null}"
+      }
+    ]
+  }
+}
