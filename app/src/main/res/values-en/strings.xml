@@ -44,6 +44,7 @@
     <string name="model_panel_default">Default</string>
     <string name="model_panel_add_provider_name">Add provider</string>
     <string name="strength_light">Light</string>
+    <string name="strength_hint">Consumes your usage quota faster</string>
     <string name="strength_reset">Reset strength</string>
     <string name="model_panel_current_model">%1$s ›</string>
     <string name="model_panel_add_provider">Provider configuration will be available in a future version</string>

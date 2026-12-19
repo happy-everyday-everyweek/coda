@@ -44,6 +44,7 @@
     <string name="model_panel_default">默认</string>
     <string name="model_panel_add_provider_name">添加供应商</string>
     <string name="strength_light">轻度</string>
+    <string name="strength_hint">更快消耗使用额度</string>
     <string name="strength_reset">重置强度</string>
     <string name="model_panel_current_model">%1$s ›</string>
     <string name="model_panel_add_provider">供应商配置将在后续版本提供</string>

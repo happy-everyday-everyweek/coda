@@ -6173,12 +6173,22 @@ class MainActivity : BaseActivity() {
     ) {
         val card = inflater.inflate(R.layout.view_strength_card, container, false)
         val labelView = card.findViewById<TextView>(R.id.strength_label)
+        val hintView = card.findViewById<TextView>(R.id.strength_hint)
         val modelView = card.findViewById<TextView>(R.id.strength_model)
         val slider = card.findViewById<StrengthSliderView>(R.id.strength_slider)
 
-        // Max 档不再用一句「更快消耗使用额度」说明（#1115）：标签本来就写 Max，
-        // 滑杆在 Max 档会点亮星星——控件已经把「这是最高档」说清楚了。
-        fun sync(index: Int) {
+        val rowView = card.findViewById<View>(R.id.strength_row)
+
+        // Max 档：整行隐去，卡片上只出现“更快消耗使用额度”，短暂显示后自动回到常规布局。
+        fun sync(
+            index: Int,
+            showHint: Boolean = false,
+        ) {
+            val isMax = index == StrengthSliderView.LEVELS.size - 1
+            val hideRow = isMax && showHint
+            TransitionManager.beginDelayedTransition(card as ViewGroup, AutoTransition().setDuration(Motion.STANDARD))
+            rowView.visibility = if (hideRow) View.GONE else View.VISIBLE
+            hintView.visibility = if (hideRow) View.VISIBLE else View.GONE
             labelView.text = StrengthSliderView.LEVELS[index]
             modelView.text =
                 getString(
@@ -6187,11 +6197,24 @@ class MainActivity : BaseActivity() {
                 )
         }
 
+        /** 进入 Max 档先显示那句提示，2.5 秒后自动回到常规布局。 */
+        fun syncWithHint(index: Int) {
+            val isMax = index == StrengthSliderView.LEVELS.size - 1
+            sync(index, showHint = isMax)
+            if (isMax) {
+                card.postDelayed({
+                    if (strengthLevel == StrengthSliderView.LEVELS.size - 1) {
+                        sync(strengthLevel, showHint = false)
+                    }
+                }, 2500)
+            }
+        }
+
         slider.setLevel(strengthLevel, animate = false)
-        sync(strengthLevel)
+        sync(strengthLevel, showHint = false)
         slider.onLevelChanged = {
             strengthLevel = it
-            sync(it)
+            syncWithHint(it)
             // 提交到真实运行时：UI 五档映射到当前模型的协议档位
             val lv = strengthIndexToLevel(it)
             if (lv != null && lv != zc.currentThoughtLevel && zc.currentSessionId != null) {

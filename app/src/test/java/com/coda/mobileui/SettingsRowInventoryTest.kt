@@ -412,8 +412,6 @@ class SettingsRowInventoryTest {
             listOf(
                 // 只有一项的运行位置选择器，选项本身就是说明
                 "run_target_local_note",
-                // 设置项名称已经表达「更快消耗额度」
-                "strength_hint",
                 // 分组标题「默认」已经表达「推荐的」
                 "model_panel_default_desc",
             ).forEach { key ->
@@ -433,12 +431,29 @@ class SettingsRowInventoryTest {
                 "app/src/main/res/layout/view_strength_card.xml",
                 "app/src/main/res/layout/view_model_list.xml",
             ).joinToString("\n") { source(it) ?: error("$it 未找到") }
-        listOf("strength_hint", "model_panel_default_desc").forEach { key ->
+        listOf("model_panel_default_desc").forEach { key ->
             assertFalse("布局里不该再引用已删除的 $key", layouts.contains("@string/$key"))
         }
-        // 驱动 hint 视图的那段代码也必须一起删，否则 findViewById 返回 null。
+    }
+
+    /**
+     * Max 档的「更快消耗使用额度」提示**必须保留**（审查意见 #1127）。
+     *
+     * 这块的语义要对齐 Codex：进入 Max 档整行隐去、只显示这句提示，
+     * 2.5 秒后回到常规布局。它不是在复述标题，而是告知「这一档会更快消耗额度」。
+     */
+    @Test
+    fun maxTierHintIsKept() {
+        listOf("values/strings.xml" to "更快消耗使用额度", "values-en/strings.xml" to "Consumes your usage quota faster")
+            .forEach { (locale, text) ->
+                val xml = source("app/src/main/res/$locale") ?: error("$locale 未找到")
+                assertTrue("$locale 应保留 strength_hint", xml.contains("name=\"strength_hint\""))
+            }
+        val layout = source("app/src/main/res/layout/view_strength_card.xml") ?: error("布局未找到")
+        assertTrue("布局应有 strength_hint 视图", layout.contains("@+id/strength_hint"))
         val main = source("app/src/main/java/com/coda/mobileui/MainActivity.kt") ?: error("MainActivity 未找到")
-        assertFalse("MainActivity 不该再 findViewById(R.id.strength_hint)", main.contains("R.id.strength_hint"))
+        assertTrue("应该引用 strength_hint 视图", main.contains("R.id.strength_hint"))
+        assertTrue("进入 Max 档应走 syncWithHint", main.contains("syncWithHint"))
     }
 
     /**
