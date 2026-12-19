@@ -102,7 +102,7 @@ class SettingsDetailActivity :
                 .OpenDocument(),
         ) { uri: Uri? -> if (uri != null) confirmImportCategories(uri) }
 
-    /** 从 DeepSeek 导出包导入聊天记录（#733）。 */
+    /** 从已注册平台的导出包导入聊天记录（#733 / #1107，入口对各来源通用）。 */
     private val chatImportLauncher =
         registerForActivityResult(
             androidx.activity.result.contract.ActivityResultContracts
@@ -1796,10 +1796,14 @@ class SettingsDetailActivity :
 
                             source == ChatImportRunner.Source.UNKNOWN -> {
                                 // 全部未命中时逐个说明为什么放弃，比一句「不支持」有用（#734）。
+                                // 条目数超过 DeepSeekImport.MAX_ENTRIES 的包在 probePrepared
+                                // 里也会归到 UNKNOWN，而 rejectReasons() 不含这条——补一句，
+                                // 否则一个本来认得的格式会被说成「不认识」。
                                 "没能识别出支持的格式。各来源的判定条件：\n" +
                                     com.coda.mobileui.core.ChatImportRegistry
                                         .rejectReasons()
-                                        .joinToString("\n")
+                                        .joinToString("\n") +
+                                    "\n（也可能是条目数超过导入上限）"
                             }
 
                             else -> {
