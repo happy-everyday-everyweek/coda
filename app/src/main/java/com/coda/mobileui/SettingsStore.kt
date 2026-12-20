@@ -326,6 +326,16 @@ class SettingsStore private constructor(
         get() = readBoolean(KEY_WEB_UI_NOTICE_DISMISSED, false)
         set(value) = writeBoolean(KEY_WEB_UI_NOTICE_DISMISSED, value)
 
+    /**
+     * 手机控制首次开启时那次说明卡片是否已被用户勾选「不再提示」。
+     *
+     * 与 Web UI 同理（#1115）：那段「允许 Agent 读取屏幕、点击、输入」的安全说明
+     * 不再常驻设置页占掉半屏，只在第一次开启时讲一次。
+     */
+    var phoneControlNoticeDismissed: Boolean
+        get() = readBoolean(KEY_PHONE_CONTROL_NOTICE_DISMISSED, false)
+        set(value) = writeBoolean(KEY_PHONE_CONTROL_NOTICE_DISMISSED, value)
+
     /** 当前生效的主色名称（自动取色时为系统取色）。 */
     fun accentName(): String =
         when {
@@ -503,6 +513,7 @@ class SettingsStore private constructor(
         private const val KEY_PET_IN_OTHER_SETTINGS = "pet_in_other_settings"
         private const val KEY_WEB_UI_ENABLED = "web_ui_enabled"
         private const val KEY_WEB_UI_NOTICE_DISMISSED = "web_ui_notice_dismissed"
+        private const val KEY_PHONE_CONTROL_NOTICE_DISMISSED = "phone_control_notice_dismissed"
 
         const val MODE_SYSTEM = 0
         const val MODE_LIGHT = 1
