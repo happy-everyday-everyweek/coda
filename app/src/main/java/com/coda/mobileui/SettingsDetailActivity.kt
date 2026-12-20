@@ -5320,7 +5320,7 @@ class SettingsDetailActivity :
                 // 跟随主题错误色（夜间是 #F2B8B5），与 sheetWideButton 的 danger 同一写法；
                 // 写死红色在深色模式下会与界面格格不入。
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         androidx.appcompat.R.attr.colorError,
                         0xFFFF5252.toInt(),
