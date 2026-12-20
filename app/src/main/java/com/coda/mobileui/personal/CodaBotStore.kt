@@ -42,6 +42,13 @@ data class CodaBotProfile(
      * （`runtime.py:1092` 把基础频率归零 → 静默轮次只消费消息）。
      */
     var privateReplyPaused: Boolean = false,
+    /**
+     * 内核调试日志（#1102 B4）：开 = 内核日志级别 DEBUG，关 = INFO。
+     *
+     * 排障开关：内核日志落在实例目录 logs/ 下，默认 INFO 会漏掉细节。
+     * 它只在建桥时写进内核，改完要重建 bridge 才生效（同其他内核偏好）。
+     */
+    var kernelDebugLog: Boolean = false,
 )
 
 data class CodaBotMessage(
@@ -114,6 +121,7 @@ object CodaBotStore {
                 ),
             replyStyle = p.getString("reply_style", "") ?: "",
             privateReplyPaused = p.getBoolean("private_reply_paused", false),
+            kernelDebugLog = p.getBoolean("kernel_debug_log", false),
         )
     }
 
@@ -147,6 +155,7 @@ object CodaBotStore {
             .putInt("private_context_size", contextSize)
             .putString("reply_style", profile.replyStyle)
             .putBoolean("private_reply_paused", profile.privateReplyPaused)
+            .putBoolean("kernel_debug_log", profile.kernelDebugLog)
             .apply()
     }
 

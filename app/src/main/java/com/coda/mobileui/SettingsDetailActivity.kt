@@ -549,7 +549,7 @@ class SettingsDetailActivity :
             else -> {
                 // 日志页每次打开都重新统计，不读启动时的缓存快照。
                 // 静态页表现已为空（OCR low #829）：直接按 key 分派，不再查表。
-                if (pageKey == "logs") SettingsData.logsPage() else SettingsData.system(this)
+                if (pageKey == "logs") SettingsData.logsPage(this) else SettingsData.system(this)
             }
         }
     }
@@ -674,6 +674,7 @@ class SettingsDetailActivity :
             when (key) {
                 "coda_bot_reply_paused" -> { p, v -> p.privateReplyPaused = v }
                 "coda_bot_pet_animation" -> { p, v -> p.petAnimation = v }
+                "kernel_debug_log" -> { p, v -> p.kernelDebugLog = v }
                 else -> null
             }
         if (writeCodaBotToggle != null) {

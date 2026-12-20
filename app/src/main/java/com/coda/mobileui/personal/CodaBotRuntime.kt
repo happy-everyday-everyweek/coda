@@ -22,8 +22,6 @@ class CodaBotRuntime(
         fun onError(message: String)
         fun controlSession(action: String, text: String, sessionId: String): String
         fun listSessions(): String
-        fun sendToSession(sessionId: String, text: String): String
-        fun stopSession(sessionId: String): String
         fun listModels(sessionId: String): String
         fun selectModel(sessionId: String, providerId: String, modelId: String, level: String): String
         fun approveTool(requestKey: String, decision: String): String
@@ -159,12 +157,6 @@ class CodaBotRuntime(
 
                     override fun listSessions(): String = guard("list_sessions") { sessionListJson() }
 
-                    override fun sendToSession(sessionId: String, text: String): String =
-                        guard("send_to_session") { sendToSessionBlocking(sessionId, text) }
-
-                    override fun stopSession(sessionId: String): String =
-                        guard("stop_session") { stopSessionBlocking(sessionId) }
-
                     override fun listModels(sessionId: String): String =
                         guard("list_models") { modelListJson(sessionId) }
 
@@ -187,12 +179,14 @@ class CodaBotRuntime(
                 profile.userName,
                 listOf(profile.persona, profile.systemPrompt).filter { it.isNotBlank() }.joinToString("\n\n"),
                 profile.userAbout,
-                providerConfig(profile.plannerProviderId, profile.plannerModel, "planner"),
-                providerConfig(profile.replyProviderId, profile.replyModel, "reply"),
+                providerConfig(profile.plannerProviderId, profile.plannerModel),
+                providerConfig(profile.replyProviderId, profile.replyModel),
                 // #1102 B1/B3/B2：上下文条数、回复口吻、暂停主动回复。
                 profile.privateContextSize,
                 profile.replyStyle,
                 profile.privateReplyPaused,
+                // #1102 B4：内核日志级别（排障开关）。
+                profile.kernelDebugLog,
             )
         bridge = created
         return created
@@ -286,48 +280,6 @@ class CodaBotRuntime(
             .put("current_session_id", codingAgent.activeSessionId().orEmpty())
             .put("sessions", items)
             .toString()
-    }
-
-    private fun sendToSessionBlocking(sessionId: String, text: String): String {
-        if (sessionId.isBlank()) return result(false, "会话 id 为空")
-        if (text.isBlank()) return result(false, "内容为空")
-        val latch = java.util.concurrent.CountDownLatch(1)
-        val gate = CodaBotTiming.Gate()
-        var ok = false
-        var detail = ""
-        codingAgent.sendTo(sessionId, text) { success, message ->
-            if (gate.claim()) {
-                ok = success
-                detail = message
-                latch.countDown()
-            }
-        }
-        val timedOut = !latch.await(CodaBotTiming.WAIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        if (timedOut) gate.close()
-        // 超时不能报「发送超时」了事：消息可能已经发出去了，重试会重复发（#157）。
-        val outcome =
-            CodaBotTiming.waitOutcome(timedOut, ok, if (ok) "已发送" else detail.ifBlank { "发送失败" }, "send")
-        return pendingResult(outcome)
-    }
-
-    private fun stopSessionBlocking(sessionId: String): String {
-        if (sessionId.isBlank()) return result(false, "会话 id 为空")
-        val latch = java.util.concurrent.CountDownLatch(1)
-        val gate = CodaBotTiming.Gate()
-        var ok = false
-        var detail = ""
-        codingAgent.stopSession(sessionId) { success, message ->
-            if (gate.claim()) {
-                ok = success
-                detail = message
-                latch.countDown()
-            }
-        }
-        val timedOut = !latch.await(CodaBotTiming.WAIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-        if (timedOut) gate.close()
-        return pendingResult(
-            CodaBotTiming.waitOutcome(timedOut, ok, if (ok) "已停止" else detail.ifBlank { "停止失败" }, "stop"),
-        )
     }
 
     private fun modelListJson(sessionId: String): String {
@@ -605,7 +557,7 @@ class CodaBotRuntime(
      * 于是 anthropic-messages、doubao-web-anonymous 这类协议必然失败，
      * contextWindow 与 supportsToolCall 也只能吃内核默认值。
      */
-    private fun providerConfig(providerId: String, model: String, task: String): String {
+    private fun providerConfig(providerId: String, model: String): String {
         val provider = ProviderStore.load(context).firstOrNull { it.id == providerId }
             ?: throw IllegalStateException("找不到模型供应商：$providerId")
         return JSONObject()
@@ -613,7 +565,6 @@ class CodaBotRuntime(
             .put("base_url", provider.baseUrl)
             .put("api_key", provider.apiKey)
             .put("model", model)
-            .put("task", task)
             .put("api_type", provider.apiType)
             .put("context_window", provider.contextWindow)
             .put("supports_tool_call", provider.supportsToolCall)
