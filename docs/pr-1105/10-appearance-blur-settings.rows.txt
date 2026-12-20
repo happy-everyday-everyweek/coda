@@ -1,0 +1,40 @@
+page: appearance
+title: 外观
+hdr: 主题
+row: 跟随系统 [radio=true]
+view: View h=8
+row: 浅色 [radio=false]
+view: View h=8
+row: 深色 [radio=false]
+hdr: 主题色
+row: 自动取色 ▸ 跟随系统壁纸取色；系统不支持时使用下面的主色 [switch=true]
+view: View h=8
+row: 主色 ▸ 自动取色
+hdr: 界面
+row: 界面字号 ▸ 默认
+hdr: 模糊
+row: 卡片遮罩模糊 [switch=true]
+view: View h=8
+row: 顶栏模糊 [switch=true]
+view: View h=8
+row: 底部栏模糊 [switch=true]
+hdr: 玻璃
+row: 顶栏玻璃 [switch=true]
+view: View h=8
+row: 底部栏玻璃 [switch=true]
+hdr: 模糊强度
+row: 轻 [radio=false]
+view: View h=8
+row: 标准 [radio=true]
+view: View h=8
+row: 强 [radio=false]
+hdr: 代码设置
+row: 浅色代码主题 ▸ 默认
+view: View h=8
+row: 深色代码主题 ▸ 默认
+view: View h=8
+row: 代码字号 ▸ 默认
+view: View h=8
+row: 显示行号 ▸ 在代码内容和差异视图中显示行号 [switch=true]
+view: View h=8
+row: 长行自动换行 ▸ 代码内容过长时自动换行 [switch=false]
