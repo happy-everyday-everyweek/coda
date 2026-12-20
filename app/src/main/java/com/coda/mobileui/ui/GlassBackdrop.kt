@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.coda.mobileui.SettingsStore
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
 
 /**
@@ -165,6 +166,7 @@ class GlassBackdrop(
                     bmp.getPixels(it, 0, bmp.width, 0, 0, bmp.width, bmp.height)
                 }
             } catch (t: Throwable) {
+                AppLog.e(TAG, "玻璃底图截图失败", t)
                 null
             } finally {
                 snapshot?.recycle()
@@ -203,6 +205,8 @@ class GlassBackdrop(
     }
 
     companion object {
+        private const val TAG = "GlassBackdrop"
+
         /** 玻璃上的半透明表面色：用 `?attr/colorSurface` 叠 0.72 alpha。 */
         fun tintOf(view: View): Int {
             val surface =
