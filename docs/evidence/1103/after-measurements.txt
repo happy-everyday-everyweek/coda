@@ -1,0 +1,18 @@
+### after home
+host=SettingsActivity
+group_header: x=0px (0.00dp) textX=198px (72.00dp)
+title: x=0px (0.00dp) textX=88px (32.00dp)
+card: x=44px (16.00dp) textX=44px (16.00dp)
+row_content: x=44px (16.00dp) textX=88px (32.00dp)
+row_text: x=198px (72.00dp) textX=198px (72.00dp)
+### after detail
+host=SettingsDetailActivity(about)
+title: x=0px (0.00dp) textX=88px (32.00dp)
+card: x=44px (16.00dp) textX=44px (16.00dp)
+row_text: x=88px (32.00dp) textX=88px (32.00dp)
+### after sheet
+host=CodaSheet(embedded settings)
+panelX=44px (16.00dp)
+title: x=88px (32.00dp) relPanelX=44 px (16.00dp) textX=132px (48.00dp) textRelPanel=88px (32.00dp)
+card: x=88px (32.00dp) relPanelX=44 px (16.00dp) textX=88px (32.00dp) textRelPanel=44px (16.00dp)
+row_text: x=132px (48.00dp) relPanelX=88 px (32.00dp) textX=132px (48.00dp) textRelPanel=88px (32.00dp)
