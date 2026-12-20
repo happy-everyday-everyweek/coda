@@ -231,6 +231,53 @@ class _AndroidBotBridge:
 
 
 
+# 与宿主 `CodaBotContextSize` 保持一致的兜底范围。
+_MIN_CONTEXT_SIZE = 1
+_MAX_CONTEXT_SIZE = 500
+
+
+def _apply_chat_preferences(
+    config: Any,
+    private_context_size: int,
+    reply_style: str,
+    private_reply_paused: bool,
+) -> None:
+    """把宿主的聊天偏好写进内核配置（#1102 B1/B3/B2）。
+
+    这三项以前写死成内核默认，用户填的人设管不到说话风格与上下文长度。
+    私聊走 `max_private_context_size`（`maisaka/runtime.py` 按 `is_group_session`
+    选），群聊的 `max_context_size` 不适用于 Coda Bot。
+
+    `reply_style` 留空时回到内核默认风格；给的值不合法时也不能把配置写坏。
+    """
+
+    try:
+        # 上下限与宿主 `CodaBotContextSize` 对齐：这里只做兜底，越界取边界值
+        # 而不是把超大数字写进内核配置。
+        config.chat.max_private_context_size = min(
+            _MAX_CONTEXT_SIZE,
+            max(_MIN_CONTEXT_SIZE, int(private_context_size)),
+        )
+    except (TypeError, ValueError):
+        pass
+    if isinstance(reply_style, str) and reply_style.strip():
+        config.personality.reply_style = reply_style.strip()
+    else:
+        # global_config 是**进程级单例**，重建桥时只 reload model 作用域，
+        # 上一次写进去的自定义风格仍留在内存里。「留空」必须显式回填内核默认，
+        # 否则用户清空口吻后仍然沿用旧风格（OCR 2 轮）。
+        config.personality.reply_style = _default_reply_style()
+    config.chat.reply_timing.private_reply_paused = bool(private_reply_paused)
+
+
+def _default_reply_style() -> str:
+    """内核 schema 里 `personality.reply_style` 的默认值。"""
+
+    from src.config.official_configs import PersonalityConfig
+
+    return str(PersonalityConfig.model_fields["reply_style"].default)
+
+
 def create_bridge(
     instance_dir: str,
     host: Any,
@@ -240,6 +287,9 @@ def create_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
 ) -> _AndroidBotBridge:
     """供 Chaquopy 调用的入口；模型配置必须在导入 src 前落盘。"""
 
@@ -270,6 +320,7 @@ def create_bridge(
         "这些工具都不是替用户直接完成工作的工具，需要交付代码时应规划并控制 Coding Agent 完成。"
     )
     global_config.personality.behavior_style = persona
+    _apply_chat_preferences(global_config, private_context_size, reply_style, private_reply_paused)
     if user_about.strip():
         global_config.personality.personality += f"\n你正在和{user_name}相处。关于对方：{user_about.strip()}"
     configure_host_controller(host)
@@ -285,6 +336,9 @@ def create_android_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
 ) -> _AndroidBotBridge:
     return create_bridge(
         instance_dir,
@@ -295,4 +349,7 @@ def create_android_bridge(
         user_about,
         planner_json,
         reply_json,
+        private_context_size,
+        reply_style,
+        private_reply_paused,
     )

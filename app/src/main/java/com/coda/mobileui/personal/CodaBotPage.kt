@@ -150,6 +150,11 @@ class CodaBotPage(
             p.plannerModel,
             p.replyProviderId,
             p.replyModel,
+            // 聊天偏好也要进签名（#1102 B1/B2/B3）：它们只在建桥时写进内核配置，
+            // 不进签名的话改完设置页面不会重建桥，开关看起来就是坏的。
+            p.privateContextSize.toString(),
+            p.replyStyle,
+            p.privateReplyPaused.toString(),
             // 供应商端点与密钥也要进签名：只改 key 或 base URL 时上面几项不变，
             // 不重建运行时的话内核会一直用创建桥时的旧凭据。
             providerSignature(p.plannerProviderId, providers),

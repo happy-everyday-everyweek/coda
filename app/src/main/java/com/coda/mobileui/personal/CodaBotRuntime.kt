@@ -189,6 +189,10 @@ class CodaBotRuntime(
                 profile.userAbout,
                 providerConfig(profile.plannerProviderId, profile.plannerModel, "planner"),
                 providerConfig(profile.replyProviderId, profile.replyModel, "reply"),
+                // #1102 B1/B3/B2：上下文条数、回复口吻、暂停主动回复。
+                profile.privateContextSize,
+                profile.replyStyle,
+                profile.privateReplyPaused,
             )
         bridge = created
         return created
