@@ -7,6 +7,6 @@
     <!-- 高度动画句柄：反复展开/收起时用来取消上一个动画（#540）。 -->
     <item name="coda_height_animator" type="id" />
     <item name="coda_press_settling" type="id" />
-    <!-- 标记 SettingsViewBuilder.render 的根容器，供 CodaSheet 判断标题是否要对齐卡片文字。 -->
+    <!-- 标记 SettingsViewBuilder.render 的根容器，值为卡片文字缩进 px，供 CodaSheet 判断标题是否要对齐。 -->
     <item name="coda_settings_list" type="id" />
 </resources>

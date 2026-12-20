@@ -815,35 +815,35 @@ class CodaSheet(
     }
 
     /**
-     * 内容里嵌了 [SettingsViewBuilder] 渲染的设置卡片时，把标题/副标题再缩进
-     * settings_card_text_inset：卡片文字 = 内容区 content_padding_h(16) +
-     * 卡片内距(16) = 32dp（相对面板），标题也落在 32dp，两者同一竖线。
+     * 内容里嵌了 [SettingsViewBuilder] 渲染的设置卡片时，把标题/副标题缩进到
+     * 卡片文字同一条竖线：卡片文字 = 内容区 content_padding_h(16) + 卡片文字缩进
+     * （sheet 内嵌时 cardInset=0，即 settings_card_text_inset 16）= 32dp（相对面板）。
+     * 缩进量直接读 SettingsViewBuilder 写进 `coda_settings_list` tag 的实际值
+     * （cardInset + cardTextInset），不假设宿主传了 horizontalInsetPx = 0。
+     * 没有设置卡片的 sheet 内容不缩进，标题保持 16dp。
      */
     private fun alignSheetTitleWithSettingsList(
         contentCol: LinearLayout,
         titles: Pair<TextView?, TextView?>,
     ) {
-        if (!hasSettingsList(contentCol)) return
-        // 只在 sheet 内嵌（horizontalInsetPx = 0）时成立：卡片外距归零，
-        // 卡片文字相对内容列 = settings_card_text_inset，缩进量取同一个值即可同线。
-        val indent = activity.resources.getDimensionPixelSize(R.dimen.settings_card_text_inset)
+        val settingsInset = findSettingsListTextInset(contentCol) ?: return
+        // 内容列左缘已有 content_padding_h，标题 Padding 再加卡片文字缩进即为同线。
         titles.first?.let { title ->
-            title.setPadding(indent, title.paddingTop, 0, title.paddingBottom)
+            title.setPadding(settingsInset, title.paddingTop, 0, title.paddingBottom)
         }
         titles.second?.let { subtitle ->
-            subtitle.setPadding(indent, subtitle.paddingTop, 0, subtitle.paddingBottom)
+            subtitle.setPadding(settingsInset, subtitle.paddingTop, 0, subtitle.paddingBottom)
         }
     }
 
-    private fun hasSettingsList(view: ViewGroup): Boolean {
-        if (view.getTag(R.id.coda_settings_list) == true) return true
+    /** 递归查找第一个带 coda_settings_list tag 的容器并返回其卡片文字缩进（px）。 */
+    private fun findSettingsListTextInset(view: View): Int? {
+        (view.getTag(R.id.coda_settings_list) as? Int)?.let { return it }
+        if (view !is ViewGroup) return null
         for (i in 0 until view.childCount) {
-            val child = view.getChildAt(i)
-            if (child.getTag(R.id.coda_settings_list) == true) return true
-            if (child is TextView) continue
-            if (child is ViewGroup && hasSettingsList(child)) return true
+            findSettingsListTextInset(view.getChildAt(i))?.let { return it }
         }
-        return false
+        return null
     }
 
     /**

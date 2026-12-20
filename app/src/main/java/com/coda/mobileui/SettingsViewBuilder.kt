@@ -77,9 +77,6 @@ object SettingsViewBuilder {
         onCategoryClick: ((String) -> Unit)? = null,
     ) {
         val inflater = LayoutInflater.from(context)
-        // 标记这是设置列表的根容器：CodaSheet 看到后会把自己的标题缩进到
-        // 卡片文字同一竖线（content_padding_h + settings_card_text_inset）。
-        container.setTag(R.id.coda_settings_list, true)
         val corner = context.resources.getDimension(R.dimen.settings_card_corner)
         // 卡片自身的左右外距。传 0 时清零，其余情况沿用布局里的 settings_card_margin。
         val cardMargin = context.resources.getDimensionPixelSize(R.dimen.settings_card_margin)
@@ -106,6 +103,11 @@ object SettingsViewBuilder {
         val categoryIconInset =
             context.resources.getDimensionPixelSize(R.dimen.settings_category_icon) +
                 context.resources.getDimensionPixelSize(R.dimen.settings_category_icon_gap)
+        // 记录卡片文字相对容器左缘的缩进（cardInset + cardTextInset），供 CodaSheet
+        // 把标题/副标题对齐到同一条竖线；重复 render 复用同一容器时覆盖为最新值，
+        // 不会残留旧值。CodaSheet 内嵌设置列表请传 horizontalInsetPx = 0，
+        // 否则缩进量会包含 cardInset，标题会按实际卡片文字位置对齐。
+        container.setTag(R.id.coda_settings_list, cardInset + cardTextInset)
 
         // 未知 kind 的 Custom 行 buildRow 只会返回 null，但在这之前它已经推进了
         // radioGroup、并把相邻行当成分组边界——不可见的行会悄悄切断单选互斥与卡片分组，
@@ -127,14 +129,14 @@ object SettingsViewBuilder {
                 header.findViewById<TextView>(R.id.header_title).text = row.title
                 // 分组首行决定标题缩进：Category 行带 24dp 图标 + 16dp 间隔，
                 // 标题按卡片外距 + 卡片内距 + 图标位对齐到分类文字左缘；
-                // 其余行（Value/Toggle/Radio）没有图标，按卡片外距 + 卡片内距。
+                // 其余行（Value/Toggle/Radio，以及可见的 Custom 行：热力图、宠物舞台）
+                // 没有图标，按卡片外距 + 卡片内距。
+                // visibleRows 已过滤掉不可渲染的 Custom 行，直接取分组首行即可。
                 val firstContent =
                     visibleRows
                         .drop(index + 1)
                         .takeWhile { it !is SettingRow.Header }
-                        .firstOrNull { candidate ->
-                            candidate !is SettingRow.Custom || candidate.kind == SettingRow.Custom.KIND_HEATMAP
-                        }
+                        .firstOrNull()
                 val headerInset =
                     cardInset + cardTextInset + (if (firstContent is SettingRow.Category) categoryIconInset else 0)
                 header.setPadding(headerInset, header.paddingTop, headerInset, header.paddingBottom)
@@ -278,7 +280,9 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.row_title).text = row.title
                         findViewById<TextView>(R.id.row_subtitle).apply {
                             text = row.subtitle
-                            visibility = View.VISIBLE
+                            // 空描述不占位：与 Value 行一致，空副标题隐藏，
+                            // 否则空 TextView 仍占一行高度，56dp 单行最小高失去意义。
+                            visibility = if (row.subtitle.isEmpty()) View.GONE else View.VISIBLE
                         }
                         applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.subtitle.isNotEmpty())
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
