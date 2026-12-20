@@ -26,15 +26,15 @@
 
         <ImageView
             android:id="@+id/category_icon"
-            android:layout_width="24dp"
-            android:layout_height="24dp"
+            android:layout_width="@dimen/settings_category_icon"
+            android:layout_height="@dimen/settings_category_icon"
             android:contentDescription="@null"
             android:tint="?attr/colorOnSurfaceVariant" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="16dp"
+            android:layout_marginStart="@dimen/settings_category_icon_gap"
             android:layout_weight="1"
             android:orientation="vertical"
             android:paddingTop="12dp"
