@@ -40,6 +40,7 @@ import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.UpdateChecker
+import com.coda.mobileui.ui.GlassBackdrop
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.Workspaces
@@ -6619,7 +6620,7 @@ class MainActivity : BaseActivity() {
         val content = findViewById<View>(R.id.content_area) ?: return
         val topBar = findViewById<View>(R.id.top_bar) ?: return
         val bottomBar = findViewById<View>(R.id.bottom_bar) ?: return
-        val tint = com.coda.mobileui.ui.GlassBackdrop.tintOf(content)
+        val tint = GlassBackdrop.tintOf(content)
         // 兜底色取主题的表面色（不透明）：底图还没算出来 / 失败时它顶上，
         // 文字仍然可读，不会漏出后面的内容。
         val surface =
@@ -6629,7 +6630,7 @@ class MainActivity : BaseActivity() {
                 android.graphics.Color.WHITE,
             )
         val topGlassRef =
-            com.coda.mobileui.ui.GlassBackdrop(
+            GlassBackdrop(
                 topBar,
                 content,
                 blurEnabled = { it.blurTopBar },
@@ -6641,7 +6642,7 @@ class MainActivity : BaseActivity() {
                 topGlass = it
             }
         val bottomGlassRef =
-            com.coda.mobileui.ui.GlassBackdrop(
+            GlassBackdrop(
                 bottomBar,
                 content,
                 blurEnabled = { it.blurBottomBar },
@@ -6671,12 +6672,14 @@ class MainActivity : BaseActivity() {
         // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。
         // 顶栏/底部区高度只有布局后才非 0，所以等第一次 layout 再读，并且只补一次。
         var paddedOnce = false
+
         fun padScrollOnce() {
             if (paddedOnce) return
             val topH = topBar.height
             val bottomH = bottomBar.height
             if (topH <= 0 || bottomH <= 0) return
             paddedOnce = true
+
             fun padScroll(view: View) {
                 val sv = view as? android.widget.ScrollView ?: return
                 sv.clipToPadding = false
