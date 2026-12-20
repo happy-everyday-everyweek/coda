@@ -99,4 +99,42 @@ class BitmapBlurTest {
         val pixels = IntArray(9) { it }
         assertArrayEquals(pixels, BitmapBlur.boxBlur(pixels, 3, 3, radius = 0))
     }
+
+    @Test
+    fun strengthRadiiAreMonotonicAndMatchDefault() {
+        // 三档必须越强越糊；默认档必须落在「标准」上，且其半径仍是原先写死的 3。
+        assertTrue("radii must increase", BitmapBlur.RADII == BitmapBlur.RADII.sorted())
+        assertEquals(3, BitmapBlur.RADII.size)
+        assertEquals(3, BitmapBlur.radiusFor(BitmapBlur.DEFAULT_STRENGTH))
+        assertEquals(3, BitmapBlur.radiusFor(1))
+    }
+
+    @Test
+    fun strengthIndexOutOfRangeFallsBackSafely() {
+        // 持久化里的档位可能是旧版本遗留的越界值：及时钳住，不抛异常。
+        assertEquals(BitmapBlur.radiusFor(0), BitmapBlur.radiusFor(-1))
+        assertEquals(BitmapBlur.radiusFor(2), BitmapBlur.radiusFor(99))
+    }
+
+    @Test
+    fun strongerStrengthBlursMore() {
+        // 同一张条纹图：强档应当把边界抹得更平——相邻像素的最大落差比轻档小。
+        val w = 16
+        val h = 1
+        val pixels = IntArray(w) { if (it < w / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
+
+        fun maxStep(radius: Int): Int {
+            val out = BitmapBlur.boxBlur(pixels, w, h, radius)
+            var max = 0
+            for (i in 1 until w) {
+                val d = kotlin.math.abs((out[i] and 0xFF) - (out[i - 1] and 0xFF))
+                if (d > max) max = d
+            }
+            return max
+        }
+        assertTrue(
+            "strong must smooth the edge more, got ${maxStep(BitmapBlur.radiusFor(2))} vs ${maxStep(BitmapBlur.radiusFor(0))}",
+            maxStep(BitmapBlur.radiusFor(2)) < maxStep(BitmapBlur.radiusFor(0)),
+        )
+    }
 }

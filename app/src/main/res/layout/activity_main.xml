@@ -6,17 +6,19 @@
     android:layout_height="match_parent"
     android:background="?attr/colorSurface">
 
-    <LinearLayout
+    <!-- 改用 FrameLayout：内容区铺满全屏，顶栏与底部输入区叠在其上，
+         这样滚动内容能滑到它们后面，玻璃拟态才有东西可模糊。 -->
+    <FrameLayout
         android:id="@+id/main_content"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical">
+        android:layout_height="match_parent">
 
         <!-- 顶栏：左菜单 / 中模型选择 / 右工作区 -->
         <FrameLayout
             android:id="@+id/top_bar"
             android:layout_width="match_parent"
             android:layout_height="56dp"
+            android:layout_gravity="top"
             android:paddingStart="4dp"
             android:paddingEnd="4dp">
 
@@ -86,8 +88,7 @@
         <FrameLayout
             android:id="@+id/content_area"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1">
+            android:layout_height="match_parent">
 
             <!--
                 空态。中间的欢迎语换成了工作区选择器：新会话必须先有工作区，
@@ -277,124 +278,141 @@
             </LinearLayout>
         </FrameLayout>
 
-        <!-- 宠物条：输入框上方，常驻显示（空闲时也在，会呼吸眨眼打瞌睡） -->
+        <!-- 底部区：宠物条 + 输入区。叠在内容区之上（layout_gravity=bottom），
+             让滚动内容能从下方经过，玻璃拟态才有内容可模糊。 -->
         <FrameLayout
-            android:id="@+id/pet_bar_host"
+            android:id="@+id/bottom_bar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingStart="16dp"
-            android:paddingEnd="16dp" />
+            android:layout_gravity="bottom">
 
-        <!-- 输入区 -->
-        <LinearLayout
-            android:id="@+id/composer_container"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingStart="12dp"
-            android:paddingTop="4dp"
-            android:paddingEnd="12dp"
-            android:paddingBottom="12dp">
+            <!-- 宠物条 + 输入区的垂直排列；玻璃层会盖在它下面（index 0 平铺整个 bottom_bar）。 -->
+            <LinearLayout
+                android:id="@+id/bottom_bar_content"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
 
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:stateListAnimator="@null"
-                app:cardBackgroundColor="?attr/colorSurfaceContainer"
-                app:cardCornerRadius="28dp"
-                app:cardElevation="0dp"
-                app:cardUseCompatPadding="false"
-                app:strokeWidth="0dp">
+                <!-- 宠物条：输入框上方，常驻显示（空闲时也在，会呼吸眨眼打瞌睡） -->
+                <FrameLayout
+                    android:id="@+id/pet_bar_host"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp" />
 
+                <!-- 输入区 -->
                 <LinearLayout
+                    android:id="@+id/composer_container"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:paddingStart="8dp"
+                    android:paddingStart="12dp"
                     android:paddingTop="4dp"
-                    android:paddingEnd="8dp"
-                    android:paddingBottom="6dp">
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="12dp">
 
-                    <HorizontalScrollView
-                        android:id="@+id/attach_scroll"
+                    <com.google.android.material.card.MaterialCardView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:paddingStart="6dp"
-                        android:paddingTop="6dp"
-                        android:paddingEnd="6dp"
-                        android:scrollbars="none"
-                        android:visibility="gone">
+                        android:stateListAnimator="@null"
+                        app:cardBackgroundColor="?attr/colorSurfaceContainer"
+                        app:cardCornerRadius="28dp"
+                        app:cardElevation="0dp"
+                        app:cardUseCompatPadding="false"
+                        app:strokeWidth="0dp">
 
                         <LinearLayout
-                            android:id="@+id/attach_chips"
-                            android:layout_width="wrap_content"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
+                            android:orientation="vertical"
+                            android:paddingStart="8dp"
+                            android:paddingTop="4dp"
+                            android:paddingEnd="8dp"
+                            android:paddingBottom="6dp">
 
-                    <com.coda.mobileui.MarkdownEditText
-                        android:id="@+id/input_message"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:background="@null"
-                        android:gravity="top|start"
-                        android:hint="@string/composer_hint"
-                        android:importantForAutofill="no"
-                        android:inputType="textMultiLine|textCapSentences"
-                        android:maxLines="6"
-                        android:minLines="2"
-                        android:paddingStart="10dp"
-                        android:paddingTop="10dp"
-                        android:paddingEnd="10dp"
-                        android:paddingBottom="6dp"
-                        android:textColor="?attr/colorOnSurface"
-                        android:textColorHint="?attr/colorOnSurfaceVariant"
-                        android:textSize="16sp" />
+                            <HorizontalScrollView
+                                android:id="@+id/attach_scroll"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingStart="6dp"
+                                android:paddingTop="6dp"
+                                android:paddingEnd="6dp"
+                                android:scrollbars="none"
+                                android:visibility="gone">
 
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                                <LinearLayout
+                                    android:id="@+id/attach_chips"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:orientation="horizontal" />
+                            </HorizontalScrollView>
 
-                        <ImageButton
-                            android:id="@+id/btn_attach"
-                            android:layout_width="@dimen/touch_min"
-                            android:layout_height="@dimen/touch_min"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="@string/attach"
-                            android:src="@drawable/ic_add"
-                            android:tint="?attr/colorOnSurfaceVariant" />
+                            <com.coda.mobileui.MarkdownEditText
+                                android:id="@+id/input_message"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:background="@null"
+                                android:gravity="top|start"
+                                android:hint="@string/composer_hint"
+                                android:importantForAutofill="no"
+                                android:inputType="textMultiLine|textCapSentences"
+                                android:maxLines="6"
+                                android:minLines="2"
+                                android:paddingStart="10dp"
+                                android:paddingTop="10dp"
+                                android:paddingEnd="10dp"
+                                android:paddingBottom="6dp"
+                                android:textColor="?attr/colorOnSurface"
+                                android:textColorHint="?attr/colorOnSurfaceVariant"
+                                android:textSize="16sp" />
 
-                        <Space
-                            android:layout_width="0dp"
-                            android:layout_height="1dp"
-                            android:layout_weight="1" />
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
 
-                        <!-- 外层保留 FrameLayout：MainActivity 按 ViewGroup 遍历子 ImageView
-                             做长按换图标动画，换成 ImageButton 会破坏该逻辑。 -->
-                        <FrameLayout
-                            android:id="@+id/btn_send"
-                            android:layout_width="@dimen/touch_min"
-                            android:layout_height="@dimen/touch_min"
-                            android:background="@drawable/btn_send_bg"
-                            android:clickable="true"
-                            android:contentDescription="@string/send"
-                            android:focusable="true">
+                                <ImageButton
+                                    android:id="@+id/btn_attach"
+                                    android:layout_width="@dimen/touch_min"
+                                    android:layout_height="@dimen/touch_min"
+                                    android:background="?attr/selectableItemBackgroundBorderless"
+                                    android:contentDescription="@string/attach"
+                                    android:src="@drawable/ic_add"
+                                    android:tint="?attr/colorOnSurfaceVariant" />
 
-                            <ImageView
-                                android:layout_width="22dp"
-                                android:layout_height="22dp"
-                                android:layout_gravity="center"
-                                android:contentDescription="@null"
-                                android:src="@drawable/ic_arrow_up"
-                                android:tint="?attr/colorOnPrimary" />
-                        </FrameLayout>
-                    </LinearLayout>
+                                <Space
+                                    android:layout_width="0dp"
+                                    android:layout_height="1dp"
+                                    android:layout_weight="1" />
+
+                                <!-- 外层保留 FrameLayout：MainActivity 按 ViewGroup 遍历子 ImageView
+                                     做长按换图标动画，换成 ImageButton 会破坏该逻辑。 -->
+                                <FrameLayout
+                                    android:id="@+id/btn_send"
+                                    android:layout_width="@dimen/touch_min"
+                                    android:layout_height="@dimen/touch_min"
+                                    android:background="@drawable/btn_send_bg"
+                                    android:clickable="true"
+                                    android:contentDescription="@string/send"
+                                    android:focusable="true">
+
+                                    <ImageView
+                                        android:layout_width="22dp"
+                                        android:layout_height="22dp"
+                                        android:layout_gravity="center"
+                                        android:contentDescription="@null"
+                                        android:src="@drawable/ic_arrow_up"
+                                        android:tint="?attr/colorOnPrimary" />
+                                </FrameLayout>
+                            </LinearLayout>
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
                 </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-        </LinearLayout>
-    </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
+    </FrameLayout>
 
     <!-- 抽屉：贴左边缘 + 右侧圆角；内容由 MainActivity 动态构建 -->
     <FrameLayout

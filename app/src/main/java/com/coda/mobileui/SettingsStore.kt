@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.ui.BitmapBlur
 
 /**
  * 用户设置存储。
@@ -128,15 +129,57 @@ class SettingsStore private constructor(
         get() = readBoolean(KEY_WRAP_LONG_LINES, false)
         set(value) = writeBoolean(KEY_WRAP_LONG_LINES, value)
 
-    /**
-     * 半屏卡片遮罩的背景模糊（#1105）。
-     *
-     * 默认关闭：模糊需要一次截图 + 降采样 + 后台模糊，是有成本的装饰效果，
-     * 默认开启会让所有卡片都多这一份开销。用户主动在「外观」里打开才生效。
-     */
-    var sheetBlurScrim: Boolean
-        get() = readBoolean(KEY_SHEET_BLUR_SCRIM, false)
-        set(value) = writeBoolean(KEY_SHEET_BLUR_SCRIM, value)
+    // ---- 模糊与玻璃（#1105） ----
+    //
+    // 粒度照 InstallerX-Revived：每个模糊位置一个独立布尔键，模糊（blur）与玻璃（glass）
+    // 也分开——模糊是「把背后内容糊掉」，玻璃是「半透明 + 描边 + 高光」的玻璃拟态，
+    // 用户可能只要其中一个。不要合成一个「启用毛玻璃」总开关。
+    //
+    // 默认值：API 31+ 默认开，低版本默认关。低版本在设置页隐藏这些开关（不可用的选项
+    // 不占位），但**不删配置项**——将来系统升级后能直接沿用。
+    //
+    // 注：这里的位图模糊本身不依赖平台模糊 API，低版本也能跑；「低版本默认关」是照
+    // 需求方的要求（与 InstallerX 对 blur 的版本钳制一致），不是技术限制。
+
+    /** 默认值：API 31+ 开、以下关。 */
+    private val blurDefaultOn: Boolean
+        get() = android.os.Build.VERSION.SDK_INT >= 31
+
+    /** 半屏卡片遮罩的模糊（#1105）。 */
+    var blurSheetScrim: Boolean
+        get() = readBoolean(KEY_BLUR_SHEET_SCRIM, blurDefaultOn)
+        set(value) = writeBoolean(KEY_BLUR_SHEET_SCRIM, value)
+
+    /** 顶栏模糊：把顶栏背后经过的内容糊掉。 */
+    var blurTopBar: Boolean
+        get() = readBoolean(KEY_BLUR_TOP_BAR, blurDefaultOn)
+        set(value) = writeBoolean(KEY_BLUR_TOP_BAR, value)
+
+    /** 底部栏模糊：把底部栏背后经过的内容糊掉。 */
+    var blurBottomBar: Boolean
+        get() = readBoolean(KEY_BLUR_BOTTOM_BAR, blurDefaultOn)
+        set(value) = writeBoolean(KEY_BLUR_BOTTOM_BAR, value)
+
+    /** 顶栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
+    var glassTopBar: Boolean
+        get() = readBoolean(KEY_GLASS_TOP_BAR, blurDefaultOn)
+        set(value) = writeBoolean(KEY_GLASS_TOP_BAR, value)
+
+    /** 底部栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
+    var glassBottomBar: Boolean
+        get() = readBoolean(KEY_GLASS_BOTTOM_BAR, blurDefaultOn)
+        set(value) = writeBoolean(KEY_GLASS_BOTTOM_BAR, value)
+
+    /** 模糊强度档位（对应 BLUR_STRENGTH_NAMES 的下标：轻 / 标准 / 强）。 */
+    var blurStrengthIndex: Int
+        get() = readInt(KEY_BLUR_STRENGTH, BitmapBlur.DEFAULT_STRENGTH).coerceIn(BLUR_STRENGTH_NAMES.indices)
+        set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
+
+    /** 模糊强度档位的显示名。 */
+    fun blurStrengthName(): String = BLUR_STRENGTH_NAMES[blurStrengthIndex.coerceIn(BLUR_STRENGTH_NAMES.indices)]
+
+    /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
+    fun blurSettingsAvailable(): Boolean = blurDefaultOn
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
@@ -487,7 +530,12 @@ class SettingsStore private constructor(
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"
         private const val KEY_CODE_FONT_SIZE = "code_font_size"
-        private const val KEY_SHEET_BLUR_SCRIM = "sheet_blur_scrim"
+        private const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
+        private const val KEY_BLUR_TOP_BAR = "blur_top_bar"
+        private const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
+        private const val KEY_GLASS_TOP_BAR = "glass_top_bar"
+        private const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
+        private const val KEY_BLUR_STRENGTH = "blur_strength"
         private const val KEY_CODE_THEME_LIGHT = "code_theme_light"
         private const val KEY_CODE_THEME_DARK = "code_theme_dark"
         private const val KEY_CHAT_AUTO_SCROLL = "chat_auto_scroll"
@@ -618,6 +666,8 @@ class SettingsStore private constructor(
 
         val CODE_FONT_SIZES: List<Float> = listOf(11f, 13f, 15f, 17f)
         val CODE_FONT_SIZE_NAMES: List<String> = listOf("小", "默认", "大", "特大")
+
+        val BLUR_STRENGTH_NAMES: List<String> = listOf("轻", "标准", "强")
 
         val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 

@@ -299,7 +299,7 @@ class CodaSheet(
         scrimImage = scrimView
         // 背景模糊默认关闭（#1105）：只有用户在「外观」里打开才截快照。
         // 关着时不截一张图、不占后台线程，遮罩就是原来的 0x88000000 纯色。
-        blurWanted = SettingsStore.get(activity).sheetBlurScrim
+        blurWanted = SettingsStore.get(activity).blurSheetScrim
         if (blurWanted) {
             // 快照必须在 rootView 挂上 decor 之前拍：否则拍到的就是卡片自己。
             captureScrimBlur(decor)
@@ -1319,6 +1319,8 @@ class CodaSheet(
                 return
             }
         val gen = generation
+        // 强度档位在主线程先读出来：后台线程不再碰 SettingsStore（SharedPreferences 快照）。
+        val blurRadius = BitmapBlur.radiusFor(SettingsStore.get(activity).blurStrengthIndex)
         // 截图本身必须在主线程：View.draw 不是线程安全的。
         // 只画一次、且画在降采样尺寸的画布上，省掉全分辨率位图那 1/64 之外的开销。
         val small =
@@ -1347,7 +1349,7 @@ class CodaSheet(
             if (pixels == null) return@run
             val blurredPixels =
                 runCatching {
-                    BitmapBlur.boxBlur(pixels, size.first, size.second, BitmapBlur.RADIUS)
+                    BitmapBlur.boxBlur(pixels, size.first, size.second, blurRadius)
                 }.getOrNull() ?: return@run
             val result =
                 runCatching {

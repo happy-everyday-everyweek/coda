@@ -18,6 +18,27 @@ object BitmapBlur {
      */
     const val DOWNSAMPLE = 8
 
+    /**
+     * 模糊强度三档的盒式模糊半径（降采样后的像素），对应设置里的「轻 / 标准 / 强」。
+     *
+     * 标准档就是原先写死的 3；放大回全屏约等于 24px，接近系统毛玻璃。
+     */
+    val RADII: List<Int> = listOf(1, 3, 5)
+
+    /** 默认档位（「标准」）的下标。 */
+    const val DEFAULT_STRENGTH = 1
+
+    /**
+     * 把强度档位下标换成模糊半径；越界时钳到合法范围。
+     *
+     * 暴露成函数而不是让调用方直接取 `RADII[i]`，是因为调用方拿到的下标
+     * 来自持久化设置或旧版本遗留值，越界数组访问会直接抛异常。
+     */
+    fun radiusFor(
+        strength: Int,
+        radii: List<Int> = RADII,
+    ): Int = radii.getOrElse(strength.coerceIn(radii.indices)) { RADII[DEFAULT_STRENGTH] }
+
     /** 盒式模糊半径（降采样后的像素）。放大回全屏约等于 24px，接近系统毛玻璃。 */
     const val RADIUS = 3
 

@@ -651,6 +651,11 @@ class SettingsDetailActivity :
                 store.fontScaleIndex = value
                 recreate()
             }
+
+            key.startsWith("blur_strength=") -> {
+                store.blurStrengthIndex = value
+                renderPage()
+            }
         }
     }
 
@@ -751,8 +756,28 @@ class SettingsDetailActivity :
                     false
                 }
 
-                "sheet_blur_scrim" -> {
-                    store.sheetBlurScrim = checked
+                "blur_sheet_scrim" -> {
+                    store.blurSheetScrim = checked
+                    false
+                }
+
+                "blur_top_bar" -> {
+                    store.blurTopBar = checked
+                    false
+                }
+
+                "blur_bottom_bar" -> {
+                    store.blurBottomBar = checked
+                    false
+                }
+
+                "glass_top_bar" -> {
+                    store.glassTopBar = checked
+                    false
+                }
+
+                "glass_bottom_bar" -> {
+                    store.glassBottomBar = checked
                     false
                 }
 

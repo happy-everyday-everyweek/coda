@@ -606,6 +606,8 @@ class MainActivity : BaseActivity() {
             setPadding(paddingStart, bar, paddingEnd, 0)
         }
 
+        setupGlassChrome()
+
         // 抽屉被直接收起（返回键、点空白、手势）时把全屏状态复位，保证下次打开仍是半屏
         drawerLayout.addDrawerListener(
             object : DrawerLayout.SimpleDrawerListener() {
@@ -5137,6 +5139,9 @@ class MainActivity : BaseActivity() {
         BrowserControl.attachActivity(this)
         // 从设置页回来时，宠物形象与三项开关可能已经改过，这里重新套一遍。
         applyPetSettings()
+        // 模糊/玻璃开关也可能在设置页改过：重新套用一遍。
+        topGlass?.refresh()
+        bottomGlass?.refresh()
         // 实验性 Web UI：开关开着且资产就位时自动恢复服务（App 重启后端口会换新，
         // 由设置页与通知里的地址兜底展示）。启动失败只落日志，不打扰界面。
         if (SettingsStore.get(this).webUiEnabled && !WebUiHost.isRunning() && WebUiHost.isDownloaded(this)) {
@@ -6593,6 +6598,101 @@ class MainActivity : BaseActivity() {
             if (ta.hasValue(0)) ta.getColor(0, fallback) else fallback
         } finally {
             ta.recycle()
+        }
+    }
+
+    /** 顶栏 / 底部工具栏的玻璃拟态（#1105 第 4 条）：内容区铺满全屏，顶栏和输入区叠在上面。 */
+    private var topGlass: com.coda.mobileui.ui.GlassBackdrop? = null
+    private var bottomGlass: com.coda.mobileui.ui.GlassBackdrop? = null
+    private var glassRefreshPosted = false
+
+    /**
+     * 把顶栏与底部区变成玻璃：给它们各挂一个模糊底图层，并在滚动时刷新。
+     *
+     * 内容区（content_area）在布局里已经铺满全屏，顶栏与底部区叠在其上，
+     * 所以滚动时内容会从它们后面经过，玻璃层截的正是那一块。
+     *
+     * 首次挂载要等布局完成（此时宽高才非 0），所以安排在 post 里；
+     * 滚动刷新做了节流（每帧最多一次），避免滚动时频繁截图。
+     */
+    private fun setupGlassChrome() {
+        val content = findViewById<View>(R.id.content_area) ?: return
+        val topBar = findViewById<View>(R.id.top_bar) ?: return
+        val bottomBar = findViewById<View>(R.id.bottom_bar) ?: return
+        val tint = com.coda.mobileui.ui.GlassBackdrop.tintOf(content)
+        // 兜底色取主题的表面色（不透明）：底图还没算出来 / 失败时它顶上，
+        // 文字仍然可读，不会漏出后面的内容。
+        val surface =
+            com.google.android.material.color.MaterialColors.getColor(
+                content,
+                com.google.android.material.R.attr.colorSurface,
+                android.graphics.Color.WHITE,
+            )
+        val topGlassRef =
+            com.coda.mobileui.ui.GlassBackdrop(
+                topBar,
+                content,
+                blurEnabled = { it.blurTopBar },
+                glassEnabled = { it.glassTopBar },
+                tint = tint,
+                fallback = surface,
+            ).also {
+                it.attach()
+                topGlass = it
+            }
+        val bottomGlassRef =
+            com.coda.mobileui.ui.GlassBackdrop(
+                bottomBar,
+                content,
+                blurEnabled = { it.blurBottomBar },
+                glassEnabled = { it.glassBottomBar },
+                tint = tint,
+                fallback = surface,
+            ).also {
+                it.attach()
+                bottomGlass = it
+            }
+
+        // 内容区里的滚动容器（空态与对话视图都是 ScrollView）滚动时刷新玻璃。
+        fun refreshGlass() {
+            if (glassRefreshPosted) return
+            glassRefreshPosted = true
+            // 每帧最多刷新一次：滚动回调可能一帧来好几次。
+            content.postOnAnimation {
+                glassRefreshPosted = false
+                topGlassRef.refresh()
+                bottomGlassRef.refresh()
+            }
+        }
+        (emptyState as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
+        (chatView as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
+
+        // 内容首屏可能直接被顶栏挡住：给两个滚动容器加顶部/底部内边距，
+        // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。
+        // 顶栏/底部区高度只有布局后才非 0，所以等第一次 layout 再读，并且只补一次。
+        var paddedOnce = false
+        fun padScrollOnce() {
+            if (paddedOnce) return
+            val topH = topBar.height
+            val bottomH = bottomBar.height
+            if (topH <= 0 || bottomH <= 0) return
+            paddedOnce = true
+            fun padScroll(view: View) {
+                val sv = view as? android.widget.ScrollView ?: return
+                sv.clipToPadding = false
+                sv.setPadding(sv.paddingLeft, sv.paddingTop + topH, sv.paddingRight, sv.paddingBottom + bottomH)
+            }
+            padScroll(emptyState)
+            padScroll(chatView)
+        }
+        // 布局完成、尺寸确定后再截第一张；顶栏高度、底部区高度都在此时才能读到。
+        content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            padScrollOnce()
+            refreshGlass()
+        }
+        content.post {
+            padScrollOnce()
+            refreshGlass()
         }
     }
 

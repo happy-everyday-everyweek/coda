@@ -189,6 +189,27 @@ object SettingsData {
         )
 
     /**
+     * 模糊与玻璃设置行（#1105）：每个位置一个独立开关，模糊与玻璃也分开。
+     * 低版本返回空数组——整组隐藏（不可用的选项不占位），但配置项仍在 SettingsStore。
+     */
+    private fun blurRows(store: SettingsStore): Array<SettingRow> {
+        if (!store.blurSettingsAvailable()) return emptyArray()
+        return listOf(
+            SettingRow.Header("模糊"),
+            SettingRow.Toggle("卡片遮罩模糊", "", store.blurSheetScrim, "blur_sheet_scrim"),
+            SettingRow.Toggle("顶栏模糊", "", store.blurTopBar, "blur_top_bar"),
+            SettingRow.Toggle("底部栏模糊", "", store.blurBottomBar, "blur_bottom_bar"),
+            SettingRow.Header("玻璃"),
+            SettingRow.Toggle("顶栏玻璃", "", store.glassTopBar, "glass_top_bar"),
+            SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, "glass_bottom_bar"),
+            SettingRow.Header("模糊强度"),
+            SettingRow.Radio("轻", store.blurStrengthIndex == 0, "blur_strength=0"),
+            SettingRow.Radio("标准", store.blurStrengthIndex == 1, "blur_strength=1"),
+            SettingRow.Radio("强", store.blurStrengthIndex == 2, "blur_strength=2"),
+        ).toTypedArray()
+    }
+
+    /**
      * 外观页：全部是真实生效的设置。
      * 主题模式、主色、自动取色、界面字号会立即应用并持久化；代码显示项会被保存。
      */
@@ -210,10 +231,10 @@ object SettingsData {
                 SettingRow.Value("主色", store.accentName(), "accent"),
                 SettingRow.Header("界面"),
                 SettingRow.Value("界面字号", store.fontScaleName(), "font_scale"),
-                // 半屏卡片遮罩的背景模糊（#1105）：纯效果开关，不配说明文字——
-                // 打开就能看见效果，写「开启后界面会有毛玻璃」是多余的。
-                // 位图模糊在所有受支持的版本上都能用，因此无需按版本隐藏该行。
-                SettingRow.Toggle("卡片背景模糊", "", store.sheetBlurScrim, "sheet_blur_scrim"),
+                // 模糊与玻璃（#1105）：每个位置一个独立开关，模糊（blur）与玻璃（glass）
+                // 也分开——用户可能只要其中一个。开关名说清位置，不配说明文字（#1115）。
+                // 低版本整组隐藏：不可用的选项不占位（配置项仍保留，见 SettingsStore）。
+                *blurRows(store),
                 SettingRow.Header("代码设置"),
                 SettingRow.Value("浅色代码主题", SettingsStore.codeThemeName(store.codeThemeLightIndex), "code_theme_light"),
                 SettingRow.Value("深色代码主题", SettingsStore.codeThemeName(store.codeThemeDarkIndex), "code_theme_dark"),
