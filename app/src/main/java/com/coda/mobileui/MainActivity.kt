@@ -6667,7 +6667,7 @@ class MainActivity : BaseActivity() {
             // 被间隔挡住时重新排一次，保证滚动停下后底图最终跟上（不会一直停在旧帧）。
 
             fun maybeRefresh() {
-                val now = System.currentTimeMillis()
+                val now = android.os.SystemClock.uptimeMillis()
                 if (now - glassLastRefreshAt < 60L) {
                     content.postOnAnimation { maybeRefresh() }
                     return
@@ -6719,8 +6719,8 @@ class MainActivity : BaseActivity() {
 
         // Activity 销毁时释放玻璃层持有的位图，避免泄漏。
         glassRelease = {
-            topGlassRef.clear()
-            bottomGlassRef.clear()
+            topGlassRef.release()
+            bottomGlassRef.release()
         }
     }
 

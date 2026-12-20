@@ -59,6 +59,12 @@ class GlassBackdrop(
     private var generation = 0
     private var attached = false
 
+    /** 每帧刷新时记住上次的兜底色，避免每次滚动都新建一个 ColorDrawable。 */
+    private var lastBackground: Int? = null
+
+    /** 已释放：后台结果回来时发现宿主已不在，直接回收位图而不是泄漏。 */
+    private var released = false
+
     private fun glassDrawable(): Drawable {
         // 玻璃 = 半透明表面色 + 描边 + 顶部高光（三层叠起来）。
         val tintLayer =
@@ -116,10 +122,11 @@ class GlassBackdrop(
         glassOverlay.visibility = if (glassOn) View.VISIBLE else View.GONE
         // 底图的兜底色：开模糊时先用表面色垫着（底图到了会盖掉），
         // 只开玻璃（半透明）时用透明，才能透出背后的内容；两者都关时回到原来的不透明表面。
-        blurImage.background =
-            ColorDrawable(
-                if (!blurOn && glassOn) Color.TRANSPARENT else fallback,
-            )
+        val background = if (!blurOn && glassOn) Color.TRANSPARENT else fallback
+        if (background != lastBackground) {
+            lastBackground = background
+            blurImage.background = ColorDrawable(background)
+        }
         if (!blurOn) {
             clear()
             return
@@ -182,7 +189,8 @@ class GlassBackdrop(
                     Bitmap.createBitmap(blurred, size.first, size.second, Bitmap.Config.ARGB_8888)
                 }.getOrNull() ?: return@run
             host.post {
-                if (gen != generation) {
+                // 宿主已销毁 / 已释放 / 结果过期：位图不会有人接管，必须当场回收。
+                if (released || gen != generation || !host.isAttachedToWindow) {
                     result.recycle()
                     return@post
                 }
@@ -194,6 +202,13 @@ class GlassBackdrop(
 
     /** 清掉底图，露出兜底色。 */
     fun clear() {
+        generation++
+        clearBitmap()
+    }
+
+    /** 宿主销毁时调用：丢弃在途结果并回收持有的位图。 */
+    fun release() {
+        released = true
         generation++
         clearBitmap()
     }

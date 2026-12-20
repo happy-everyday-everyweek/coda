@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
-import com.coda.mobileui.ui.BitmapBlur
 
 /**
  * 用户设置存储。
@@ -172,11 +171,8 @@ class SettingsStore private constructor(
 
     /** 模糊强度档位（对应 BLUR_STRENGTH_NAMES 的下标：轻 / 标准 / 强）。 */
     var blurStrengthIndex: Int
-        get() = readInt(KEY_BLUR_STRENGTH, BitmapBlur.DEFAULT_STRENGTH).coerceIn(BLUR_STRENGTH_NAMES.indices)
+        get() = readInt(KEY_BLUR_STRENGTH, DEFAULT_BLUR_STRENGTH_INDEX).coerceIn(BLUR_STRENGTH_NAMES.indices)
         set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
-
-    /** 模糊强度档位的显示名。 */
-    fun blurStrengthName(): String = BLUR_STRENGTH_NAMES[blurStrengthIndex]
 
     /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
     fun blurSettingsAvailable(): Boolean = blurDefaultOn
@@ -668,6 +664,9 @@ class SettingsStore private constructor(
         val CODE_FONT_SIZE_NAMES: List<String> = listOf("小", "默认", "大", "特大")
 
         val BLUR_STRENGTH_NAMES: List<String> = listOf("轻", "标准", "强")
+
+        /** 默认模糊强度档位（「标准」）；与 BitmapBlur.radiusFor 的默认档位对应。 */
+        const val DEFAULT_BLUR_STRENGTH_INDEX = 1
 
         val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 
