@@ -93,22 +93,25 @@ class GlassBackdrop(
         val parent = host as? FrameLayout ?: return
         // 模糊底图放在最底层（index 0）；玻璃覆盖层只比它高一层（index 1），
         // 保证宿主的按钮/卡片仍在两层之上。
-        parent.addView(
-            blurImage,
-            0,
+        //
+        // 层要盖住整个 host——包括它的 padding 区（top_bar 的 paddingTop 是状态栏
+        // 高度、左右 4dp）。直接 MATCH_PARENT 会被布局进 padding 里，状态栏那条和
+        // 两侧就露出未模糊的内容，出现接缝。用负 margin 撑出 padding 区，并关掉
+        // host 的 clipToPadding，层才真的铺满。
+        parent.clipToPadding = false
+        parent.clipChildren = false
+        val lp =
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        parent.addView(
-            glassOverlay,
-            1,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
+            )
+
+        lp.leftMargin = -host.paddingLeft
+        lp.topMargin = -host.paddingTop
+        lp.rightMargin = -host.paddingRight
+        lp.bottomMargin = -host.paddingBottom
+        parent.addView(blurImage, 0, lp)
+        parent.addView(glassOverlay, 1, FrameLayout.LayoutParams(lp))
         attached = true
     }
 
