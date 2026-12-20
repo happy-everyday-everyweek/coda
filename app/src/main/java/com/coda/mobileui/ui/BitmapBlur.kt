@@ -93,6 +93,10 @@ object BitmapBlur {
         if (radius < 1) return out
 
         fun pass(horizontal: Boolean) {
+            // 读的是本趟开始前的冻结快照，写的是 out。
+            // 若直接读 out，窗口滑出/滑入的元素会读到本趟刚写进去的模糊值，
+            // 累加和就漂了（结果不再是盒式平均，会出亮度条纹）。
+            val src = out.copyOf()
             val span = radius * 2 + 1
             val limit = if (horizontal) width else height
             val other = if (horizontal) height else width
@@ -103,7 +107,7 @@ object BitmapBlur {
                 var sumB = 0
                 for (i in -radius..radius) {
                     val idx = i.coerceIn(0, limit - 1)
-                    val p = if (horizontal) out[line * width + idx] else out[idx * width + line]
+                    val p = if (horizontal) src[line * width + idx] else src[idx * width + line]
                     sumA += (p ushr 24) and 0xFF
                     sumR += (p ushr 16) and 0xFF
                     sumG += (p ushr 8) and 0xFF
@@ -117,8 +121,8 @@ object BitmapBlur {
 
                     val addIdx = (i + radius + 1).coerceAtMost(limit - 1)
                     val subIdx = (i - radius).coerceAtLeast(0)
-                    val add = if (horizontal) out[line * width + addIdx] else out[addIdx * width + line]
-                    val sub = if (horizontal) out[line * width + subIdx] else out[subIdx * width + line]
+                    val add = if (horizontal) src[line * width + addIdx] else src[addIdx * width + line]
+                    val sub = if (horizontal) src[line * width + subIdx] else src[subIdx * width + line]
                     sumA += ((add ushr 24) and 0xFF) - ((sub ushr 24) and 0xFF)
                     sumR += ((add ushr 16) and 0xFF) - ((sub ushr 16) and 0xFF)
                     sumG += ((add ushr 8) and 0xFF) - ((sub ushr 8) and 0xFF)

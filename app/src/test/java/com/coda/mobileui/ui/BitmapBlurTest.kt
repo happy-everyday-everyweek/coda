@@ -137,4 +137,60 @@ class BitmapBlurTest {
             maxStep(BitmapBlur.radiusFor(2)) < maxStep(BitmapBlur.radiusFor(0)),
         )
     }
+
+    @Test
+    fun blurMatchesReferenceBoxAverage() {
+        // 滑动窗口每趟必须从本趟开始前的快照读窗口：如果边滑边读已被覆盖的 out，
+        // 累加和会漂，结果就不再是盒式平均（出亮度条纹）。这里和暴力重算逐像素比对。
+        val w = 24
+        val h = 24
+        val pixels =
+            IntArray(w * h) { i ->
+                val x = i % w
+                val y = i / w
+                0xFF000000.toInt() or (((x * 5) and 0xFF) shl 16) or (((y * 7) and 0xFF) shl 8) or ((x + y) * 3 and 0xFF)
+            }
+        for (radius in listOf(1, 3, 5)) {
+            val actual = BitmapBlur.boxBlur(pixels, w, h, radius)
+            val expected = referenceBoxBlur(pixels, w, h, radius)
+            assertArrayEquals("radius=$radius must match the reference box average", expected, actual)
+        }
+    }
+
+    /** 每次从冻结副本全量重算的盒式平均，作为滑动窗口版的对照。 */
+    private fun referenceBoxBlur(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        radius: Int,
+    ): IntArray {
+        var out = pixels.copyOf()
+        val span = radius * 2 + 1
+        repeat(3) {
+            for (horizontal in listOf(true, false)) {
+                val src = out.copyOf()
+                val limit = if (horizontal) width else height
+                val other = if (horizontal) height else width
+                for (line in 0 until other) {
+                    for (i in 0 until limit) {
+                        var a = 0
+                        var r = 0
+                        var g = 0
+                        var b = 0
+                        for (j in -radius..radius) {
+                            val idx = (i + j).coerceIn(0, limit - 1)
+                            val p = if (horizontal) src[line * width + idx] else src[idx * width + line]
+                            a += (p ushr 24) and 0xFF
+                            r += (p ushr 16) and 0xFF
+                            g += (p ushr 8) and 0xFF
+                            b += p and 0xFF
+                        }
+                        val v = ((a / span) shl 24) or ((r / span) shl 16) or ((g / span) shl 8) or (b / span)
+                        if (horizontal) out[line * width + i] = v else out[i * width + line] = v
+                    }
+                }
+            }
+        }
+        return out
+    }
 }
