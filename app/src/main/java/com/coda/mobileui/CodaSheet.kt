@@ -823,20 +823,25 @@ class CodaSheet(
         contentCol: LinearLayout,
         titles: Pair<TextView?, TextView?>,
     ) {
-        if (!hasSettingsListChild(contentCol)) return
+        if (!hasSettingsList(contentCol)) return
+        // 只在 sheet 内嵌（horizontalInsetPx = 0）时成立：卡片外距归零，
+        // 卡片文字相对内容列 = settings_card_text_inset，缩进量取同一个值即可同线。
         val indent = activity.resources.getDimensionPixelSize(R.dimen.settings_card_text_inset)
-        titles.first?.setPadding(indent, titles.first?.paddingTop ?: 0, 0, titles.first?.paddingBottom ?: 0)
+        titles.first?.let { title ->
+            title.setPadding(indent, title.paddingTop, 0, title.paddingBottom)
+        }
         titles.second?.let { subtitle ->
             subtitle.setPadding(indent, subtitle.paddingTop, 0, subtitle.paddingBottom)
         }
     }
 
-    private fun hasSettingsListChild(view: ViewGroup): Boolean {
+    private fun hasSettingsList(view: ViewGroup): Boolean {
+        if (view.getTag(R.id.coda_settings_list) == true) return true
         for (i in 0 until view.childCount) {
             val child = view.getChildAt(i)
             if (child.getTag(R.id.coda_settings_list) == true) return true
             if (child is TextView) continue
-            if (child is ViewGroup && hasSettingsListChild(child)) return true
+            if (child is ViewGroup && hasSettingsList(child)) return true
         }
         return false
     }

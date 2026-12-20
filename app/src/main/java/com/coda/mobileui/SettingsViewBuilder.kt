@@ -129,10 +129,12 @@ object SettingsViewBuilder {
                 // 标题按卡片外距 + 卡片内距 + 图标位对齐到分类文字左缘；
                 // 其余行（Value/Toggle/Radio）没有图标，按卡片外距 + 卡片内距。
                 val firstContent =
-                    visibleRows.drop(index + 1).firstOrNull { candidate ->
-                        candidate !is SettingRow.Header &&
-                            (candidate !is SettingRow.Custom || candidate.kind == SettingRow.Custom.KIND_HEATMAP)
-                    }
+                    visibleRows
+                        .drop(index + 1)
+                        .takeWhile { it !is SettingRow.Header }
+                        .firstOrNull { candidate ->
+                            candidate !is SettingRow.Custom || candidate.kind == SettingRow.Custom.KIND_HEATMAP
+                        }
                 val headerInset =
                     cardInset + cardTextInset + (if (firstContent is SettingRow.Category) categoryIconInset else 0)
                 header.setPadding(headerInset, header.paddingTop, headerInset, header.paddingBottom)
@@ -170,7 +172,7 @@ object SettingsViewBuilder {
                 container.addView(gap)
             }
             val view =
-                buildRow(inflater, container, row, radioRows, listener, onCategoryClick, horizontalInsetPx, cardTextInset, radioGroup)
+                buildRow(inflater, container, row, radioRows, listener, onCategoryClick, cardTextInset, radioGroup)
                     ?: return@forEachIndexed
             if (!isCustom) applyGroupShape(view, corner, isFirstInGroup, isLastInGroup)
             // 两层缩进各管一层：卡片外距（cardInset）随宿主归零，
@@ -215,11 +217,11 @@ object SettingsViewBuilder {
         radioRows: MutableList<Triple<View, MaterialRadioButton, Int>>,
         listener: SettingsActionListener?,
         onCategoryClick: ((String) -> Unit)?,
-        // 卡片外距与卡片内文字内距由 render 算好后传进来。
+        // 卡片内文字内距由 render 算好后传进来；卡片外距由 render 统一设置，
+        // buildRow 不再接收 horizontalInsetPx。
         // 不能在这里直接引用 render 的局部量——buildRow 是独立函数，
         // 看不到那边的局部量（CI 报过 Unresolved reference）。
-        horizontalInsetPx: Int = -1,
-        /** 卡片内文字内距。独立于 horizontalInsetPx，见 render 里的说明。 */
+        /** 卡片内文字内距。独立于卡片外距，见 render 里的说明。 */
         cardTextInset: Int = 0,
         /** 当前单选分组号，由 render 维护。 */
         radioGroup: Int = 0,
