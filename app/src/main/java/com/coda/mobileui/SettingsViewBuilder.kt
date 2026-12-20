@@ -221,10 +221,9 @@ object SettingsViewBuilder {
         // buildRow 不再接收 horizontalInsetPx。
         // 不能在这里直接引用 render 的局部量——buildRow 是独立函数，
         // 看不到那边的局部量（CI 报过 Unresolved reference）。
-
-        /** 卡片内文字内距。独立于卡片外距，见 render 里的说明。 */
+        // cardTextInset：卡片内文字内距，独立于卡片外距，见 render 里的说明。
         cardTextInset: Int = 0,
-        /** 当前单选分组号，由 render 维护。 */
+        // 当前单选分组号，由 render 维护。
         radioGroup: Int = 0,
     ): View? =
         // Header 在 render 里提前处理，不会进到这里；不再保留不可达的 null 分支。
