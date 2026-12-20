@@ -756,27 +756,27 @@ class SettingsDetailActivity :
                     false
                 }
 
-                "blur_sheet_scrim" -> {
+                KEY_BLUR_SHEET_SCRIM -> {
                     store.blurSheetScrim = checked
                     false
                 }
 
-                "blur_top_bar" -> {
+                KEY_BLUR_TOP_BAR -> {
                     store.blurTopBar = checked
                     false
                 }
 
-                "blur_bottom_bar" -> {
+                KEY_BLUR_BOTTOM_BAR -> {
                     store.blurBottomBar = checked
                     false
                 }
 
-                "glass_top_bar" -> {
+                KEY_GLASS_TOP_BAR -> {
                     store.glassTopBar = checked
                     false
                 }
 
-                "glass_bottom_bar" -> {
+                KEY_GLASS_BOTTOM_BAR -> {
                     store.glassBottomBar = checked
                     false
                 }
@@ -5226,5 +5226,12 @@ class SettingsDetailActivity :
         const val KEY_CODE_THEME_DARK = "code_theme_dark"
         const val KEY_CODE_LINE_NUMBERS = "code_line_numbers"
         const val KEY_CODE_WRAP = "code_wrap"
+
+        /** 模糊与玻璃（#1105）：每个位置一个键，模糊与玻璃分开。 */
+        const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
+        const val KEY_BLUR_TOP_BAR = "blur_top_bar"
+        const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
+        const val KEY_GLASS_TOP_BAR = "glass_top_bar"
+        const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
     }
 }

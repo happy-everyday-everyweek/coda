@@ -137,8 +137,8 @@ class GlassBackdrop(
         source.getLocationInWindow(srcLoc)
         val offsetX = hostLoc[0] - srcLoc[0]
         val offsetY = hostLoc[1] - srcLoc[1]
-        if (offsetY >= srcH || offsetY + hostH <= 0) {
-            // host 完全不在 source 范围内：清空底图，露出兜底色。
+        if (offsetY >= srcH || offsetY + hostH <= 0 || offsetX >= srcW || offsetX + hostW <= 0) {
+            // host 完全不在 source 范围内（纵向或横向）：清空底图，露出兜底色。
             clear()
             return
         }
@@ -148,9 +148,12 @@ class GlassBackdrop(
         val radius = BitmapBlur.radiusFor(store.blurStrengthIndex)
 
         // 只截 host 那一条：画在降采样尺寸的画布上，平移让 host 区域对齐画布左上角。
-        val snapshot =
-            runCatching {
+        // 亲手管理 snapshot 的生命周期：draw 抛异常时也要把它回收掉，不能泄漏。
+        var snapshot: Bitmap? = null
+        val pixels =
+            try {
                 val bmp = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
+                snapshot = bmp
                 val canvas = Canvas(bmp)
                 canvas.scale(
                     size.first / hostW.toFloat(),
@@ -158,18 +161,16 @@ class GlassBackdrop(
                 )
                 canvas.translate(-offsetX.toFloat(), -offsetY.toFloat())
                 source.draw(canvas)
-                bmp
-            }.getOrNull() ?: return
+                IntArray(bmp.width * bmp.height).also {
+                    bmp.getPixels(it, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                }
+            } catch (t: Throwable) {
+                null
+            } finally {
+                snapshot?.recycle()
+            } ?: return
 
         Bg.run {
-            val pixels =
-                runCatching {
-                    IntArray(snapshot.width * snapshot.height).also {
-                        snapshot.getPixels(it, 0, snapshot.width, 0, 0, snapshot.width, snapshot.height)
-                    }
-                }.getOrNull()
-            snapshot.recycle()
-            if (pixels == null) return@run
             val blurred =
                 runCatching {
                     BitmapBlur.boxBlur(pixels, size.first, size.second, radius)

@@ -1829,6 +1829,9 @@ class MainActivity : BaseActivity() {
         // 模糊覆盖层持有的位图要显式释放，否则 Activity 销毁后仍占着整屏像素。
         blurRequested = false
         clearBlurOverlay()
+        // 顶栏/底部栏的玻璃底图同样要释放。
+        glassRelease?.invoke()
+        glassRelease = null
         botPage?.close()
         botPage = null
         // 搜索页的后台取数线程与去抖回调同样不能比 Activity 活得久（#658）。
@@ -6606,6 +6609,7 @@ class MainActivity : BaseActivity() {
     private var topGlass: com.coda.mobileui.ui.GlassBackdrop? = null
     private var bottomGlass: com.coda.mobileui.ui.GlassBackdrop? = null
     private var glassRefreshPosted = false
+    private var glassLastRefreshAt = 0L
 
     /**
      * 把顶栏与底部区变成玻璃：给它们各挂一个模糊底图层，并在滚动时刷新。
@@ -6658,46 +6662,70 @@ class MainActivity : BaseActivity() {
         fun refreshGlass() {
             if (glassRefreshPosted) return
             glassRefreshPosted = true
-            // 每帧最多刷新一次：滚动回调可能一帧来好几次。
-            content.postOnAnimation {
+            // 每帧最多刷新一次，再加一个最小间隔（~60ms）：每次刷新都要在主线程
+            // 软件绘制整棵内容树，按帧刷太贵；玻璃底图是糊的，60ms 的步进看不出差别。
+            // 被间隔挡住时重新排一次，保证滚动停下后底图最终跟上（不会一直停在旧帧）。
+
+            fun maybeRefresh() {
+                val now = System.currentTimeMillis()
+                if (now - glassLastRefreshAt < 60L) {
+                    content.postOnAnimation { maybeRefresh() }
+                    return
+                }
                 glassRefreshPosted = false
+                glassLastRefreshAt = now
                 topGlassRef.refresh()
                 bottomGlassRef.refresh()
             }
+            content.postOnAnimation { maybeRefresh() }
         }
         (emptyState as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
         (chatView as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
 
         // 内容首屏可能直接被顶栏挡住：给两个滚动容器加顶部/底部内边距，
         // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。
-        // 顶栏/底部区高度只有布局后才非 0，所以等第一次 layout 再读，并且只补一次。
-        var paddedOnce = false
+        // 顶栏/底部区高度不是常数（IME 弹出会撑高底部区），所以每次 layout 变化都按
+        // 高度差增量补齐，而不是只补一次。
+        var lastTopH = 0
+        var lastBottomH = 0
 
-        fun padScrollOnce() {
-            if (paddedOnce) return
+        fun padScrollToBars() {
             val topH = topBar.height
             val bottomH = bottomBar.height
             if (topH <= 0 || bottomH <= 0) return
-            paddedOnce = true
+            if (topH == lastTopH && bottomH == lastBottomH) return
+            val deltaTop = topH - lastTopH
+            val deltaBottom = bottomH - lastBottomH
+            lastTopH = topH
+            lastBottomH = bottomH
 
             fun padScroll(view: View) {
                 val sv = view as? android.widget.ScrollView ?: return
                 sv.clipToPadding = false
-                sv.setPadding(sv.paddingLeft, sv.paddingTop + topH, sv.paddingRight, sv.paddingBottom + bottomH)
+                sv.setPadding(sv.paddingLeft, sv.paddingTop + deltaTop, sv.paddingRight, sv.paddingBottom + deltaBottom)
             }
             padScroll(emptyState)
             padScroll(chatView)
         }
         // 布局完成、尺寸确定后再截第一张；顶栏高度、底部区高度都在此时才能读到。
         content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            padScrollOnce()
+            padScrollToBars()
             refreshGlass()
         }
         content.post {
-            padScrollOnce()
+            padScrollToBars()
             refreshGlass()
         }
+
+        // Activity 销毁时释放玻璃层持有的位图，避免泄漏。
+        glassRelease = {
+            topGlassRef.clear()
+            bottomGlassRef.clear()
+        }
     }
+
+    /** 销毁时要释放的玻璃底图（见 setupGlassChrome）。 */
+    private var glassRelease: (() -> Unit)? = null
 
     /** 顶部避让高度：取系统状态栏高度与挖孔安全区的较大者（沉浸式下 WindowInsets 会返回 0）。 */
     private fun topSafeInset(): Int {

@@ -194,19 +194,21 @@ object SettingsData {
      */
     private fun blurRows(store: SettingsStore): Array<SettingRow> {
         if (!store.blurSettingsAvailable()) return emptyArray()
-        return listOf(
-            SettingRow.Header("模糊"),
-            SettingRow.Toggle("卡片遮罩模糊", "", store.blurSheetScrim, "blur_sheet_scrim"),
-            SettingRow.Toggle("顶栏模糊", "", store.blurTopBar, "blur_top_bar"),
-            SettingRow.Toggle("底部栏模糊", "", store.blurBottomBar, "blur_bottom_bar"),
-            SettingRow.Header("玻璃"),
-            SettingRow.Toggle("顶栏玻璃", "", store.glassTopBar, "glass_top_bar"),
-            SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, "glass_bottom_bar"),
-            SettingRow.Header("模糊强度"),
-            SettingRow.Radio("轻", store.blurStrengthIndex == 0, "blur_strength=0"),
-            SettingRow.Radio("标准", store.blurStrengthIndex == 1, "blur_strength=1"),
-            SettingRow.Radio("强", store.blurStrengthIndex == 2, "blur_strength=2"),
-        ).toTypedArray()
+        val rows =
+            mutableListOf<SettingRow>(
+                SettingRow.Header("模糊"),
+                SettingRow.Toggle("卡片遮罩模糊", "", store.blurSheetScrim, "blur_sheet_scrim"),
+                SettingRow.Toggle("顶栏模糊", "", store.blurTopBar, "blur_top_bar"),
+                SettingRow.Toggle("底部栏模糊", "", store.blurBottomBar, "blur_bottom_bar"),
+                SettingRow.Header("玻璃"),
+                SettingRow.Toggle("顶栏玻璃", "", store.glassTopBar, "glass_top_bar"),
+                SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, "glass_bottom_bar"),
+                SettingRow.Header("模糊强度"),
+            )
+        SettingsStore.BLUR_STRENGTH_NAMES.forEachIndexed { index, name ->
+            rows += SettingRow.Radio(name, store.blurStrengthIndex == index, "blur_strength=$index")
+        }
+        return rows.toTypedArray()
     }
 
     /**

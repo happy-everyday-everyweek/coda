@@ -141,9 +141,9 @@ class SettingsStore private constructor(
     // 注：这里的位图模糊本身不依赖平台模糊 API，低版本也能跑；「低版本默认关」是照
     // 需求方的要求（与 InstallerX 对 blur 的版本钳制一致），不是技术限制。
 
-    /** 默认值：API 31+ 开、以下关。 */
+    /** 默认值：API 31+（Android 12）开、以下关。 */
     private val blurDefaultOn: Boolean
-        get() = android.os.Build.VERSION.SDK_INT >= 31
+        get() = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
 
     /** 半屏卡片遮罩的模糊（#1105）。 */
     var blurSheetScrim: Boolean
@@ -176,7 +176,7 @@ class SettingsStore private constructor(
         set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
 
     /** 模糊强度档位的显示名。 */
-    fun blurStrengthName(): String = BLUR_STRENGTH_NAMES[blurStrengthIndex.coerceIn(BLUR_STRENGTH_NAMES.indices)]
+    fun blurStrengthName(): String = BLUR_STRENGTH_NAMES[blurStrengthIndex]
 
     /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
     fun blurSettingsAvailable(): Boolean = blurDefaultOn

@@ -37,10 +37,11 @@ object BitmapBlur {
     fun radiusFor(
         strength: Int,
         radii: List<Int> = RADII,
-    ): Int = radii.getOrElse(strength.coerceIn(radii.indices)) { RADII[DEFAULT_STRENGTH] }
-
-    /** 盒式模糊半径（降采样后的像素）。放大回全屏约等于 24px，接近系统毛玻璃。 */
-    const val RADIUS = 3
+    ): Int {
+        // 空列表不能 coerceIn：coerceIn 对空区间会抛 IllegalArgumentException。
+        if (radii.isEmpty()) return 0
+        return radii[strength.coerceIn(radii.indices)]
+    }
 
     /**
      * 模糊不可用时的遮罩色：与改造前的 `0x88000000` 完全一致。

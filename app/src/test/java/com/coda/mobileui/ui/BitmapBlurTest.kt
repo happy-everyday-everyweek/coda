@@ -56,7 +56,7 @@ class BitmapBlurTest {
         val h = 8
         val color = 0xFF3366CC.toInt()
         val pixels = IntArray(w * h) { color }
-        val out = BitmapBlur.boxBlur(pixels, w, h, BitmapBlur.RADIUS)
+        val out = BitmapBlur.boxBlur(pixels, w, h, BitmapBlur.radiusFor(BitmapBlur.DEFAULT_STRENGTH))
         assertArrayEquals(IntArray(w * h) { color }, out)
     }
 
@@ -65,7 +65,7 @@ class BitmapBlurTest {
         // 调用方可能还要复用原数组（例如重试），入参必须保持原样。
         val pixels = IntArray(16) { if (it % 2 == 0) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
         val copy = pixels.copyOf()
-        BitmapBlur.boxBlur(pixels, 4, 4, BitmapBlur.RADIUS)
+        BitmapBlur.boxBlur(pixels, 4, 4, BitmapBlur.radiusFor(BitmapBlur.DEFAULT_STRENGTH))
         assertArrayEquals(copy, pixels)
     }
 
@@ -90,7 +90,7 @@ class BitmapBlurTest {
     fun blurToleratesSizeMismatch() {
         // 尺寸与数组对不上时不崩、不越界，原样返回副本。
         val pixels = IntArray(10) { 0xFF123456.toInt() }
-        val out = BitmapBlur.boxBlur(pixels, 100, 100, BitmapBlur.RADIUS)
+        val out = BitmapBlur.boxBlur(pixels, 100, 100, BitmapBlur.radiusFor(BitmapBlur.DEFAULT_STRENGTH))
         assertArrayEquals(pixels, out)
     }
 

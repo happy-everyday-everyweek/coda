@@ -13,77 +13,6 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <!-- 顶栏：左菜单 / 中模型选择 / 右工作区 -->
-        <FrameLayout
-            android:id="@+id/top_bar"
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_gravity="top"
-            android:paddingStart="4dp"
-            android:paddingEnd="4dp">
-
-            <ImageButton
-                android:id="@+id/btn_menu"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_gravity="start|center_vertical"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/menu"
-                android:src="@drawable/ic_menu"
-                android:tint="?attr/colorOnSurfaceVariant" />
-
-            <!-- 顶部胶囊：双态。新会话且未选工作区时是「运行位置」（这台设备），
-                 其余情况仍是模型选择器。切换逻辑在 MainActivity 的 syncHeaderPill()。
-                 文案由代码动态注入（模型名 / 待确认数），这里左右留出与图标按钮同宽的
-                 56dp，并把文字限制为单行省略（上限 156dp = 最窄屏可用宽度减去内边距
-                 与 20dp 箭头图标），避免长模型名把胶囊撑到两侧按钮上。 -->
-            <LinearLayout
-                android:id="@+id/header_pill"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:layout_marginStart="56dp"
-                android:layout_marginEnd="56dp"
-                android:minHeight="@dimen/touch_min"
-                android:background="@drawable/bg_pill"
-                android:clickable="true"
-                android:focusable="true"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:paddingStart="14dp"
-                android:paddingEnd="8dp">
-
-                <TextView
-                    android:id="@+id/tv_header_pill"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:maxWidth="156dp"
-                    android:text="@string/default_model"
-                    android:textAppearance="?attr/textAppearanceTitleMedium"
-                    android:textColor="?attr/colorOnSurface" />
-
-                <ImageView
-                    android:layout_width="20dp"
-                    android:layout_height="20dp"
-                    android:layout_marginStart="2dp"
-                    android:contentDescription="@null"
-                    android:src="@drawable/ic_expand_more"
-                    android:tint="?attr/colorOnSurfaceVariant" />
-            </LinearLayout>
-
-            <ImageButton
-                android:id="@+id/btn_workspace"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_gravity="end|center_vertical"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/workspace"
-                android:src="@drawable/ic_folder"
-                android:tint="?attr/colorOnSurfaceVariant" />
-        </FrameLayout>
-
         <!-- 内容区：空态 / 对话视图 -->
         <FrameLayout
             android:id="@+id/content_area"
@@ -278,6 +207,78 @@
             </LinearLayout>
         </FrameLayout>
 
+        <!-- 顶栏：左菜单 / 中模型选择 / 右工作区 -->
+        <FrameLayout
+            android:id="@+id/top_bar"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_gravity="top"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp">
+
+            <ImageButton
+                android:id="@+id/btn_menu"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_gravity="start|center_vertical"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/menu"
+                android:src="@drawable/ic_menu"
+                android:tint="?attr/colorOnSurfaceVariant" />
+
+            <!-- 顶部胶囊：双态。新会话且未选工作区时是「运行位置」（这台设备），
+                 其余情况仍是模型选择器。切换逻辑在 MainActivity 的 syncHeaderPill()。
+                 文案由代码动态注入（模型名 / 待确认数），这里左右留出与图标按钮同宽的
+                 56dp，并把文字限制为单行省略（上限 156dp = 最窄屏可用宽度减去内边距
+                 与 20dp 箭头图标），避免长模型名把胶囊撑到两侧按钮上。 -->
+            <LinearLayout
+                android:id="@+id/header_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:layout_marginStart="56dp"
+                android:layout_marginEnd="56dp"
+                android:minHeight="@dimen/touch_min"
+                android:background="@drawable/bg_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingEnd="8dp">
+
+                <TextView
+                    android:id="@+id/tv_header_pill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:maxWidth="156dp"
+                    android:text="@string/default_model"
+                    android:textAppearance="?attr/textAppearanceTitleMedium"
+                    android:textColor="?attr/colorOnSurface" />
+
+                <ImageView
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:layout_marginStart="2dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_expand_more"
+                    android:tint="?attr/colorOnSurfaceVariant" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/btn_workspace"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_gravity="end|center_vertical"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/workspace"
+                android:src="@drawable/ic_folder"
+                android:tint="?attr/colorOnSurfaceVariant" />
+        </FrameLayout>
+
+
         <!-- 底部区：宠物条 + 输入区。叠在内容区之上（layout_gravity=bottom），
              让滚动内容能从下方经过，玻璃拟态才有内容可模糊。 -->
         <FrameLayout
@@ -289,9 +290,9 @@
             <!-- 宠物条 + 输入区的垂直排列；玻璃层会盖在它下面（index 0 平铺整个 bottom_bar）。 -->
             <LinearLayout
                 android:id="@+id/bottom_bar_content"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical">
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
 
                 <!-- 宠物条：输入框上方，常驻显示（空闲时也在，会呼吸眨眼打瞌睡） -->
                 <FrameLayout
