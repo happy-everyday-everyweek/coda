@@ -26,8 +26,8 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），
-  # 这个接口要求 actions: read；缺了会 403，门禁变成误判。
+  # 门禁步骤要读本 run 的 artifact（actions/runs/<id>/artifacts），智能跳过要查
+  # 该分支历史上成功的 OCR 运行与 artifact；两处都要求 actions: read，缺了会 403。
   actions: read
 
 # 同一个 PR 的新审查取消旧的，避免并发跑两遍烧额度。
@@ -98,6 +98,7 @@ jobs:
             });
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
+            core.setOutput('head_ref', pullRequest.head.ref);
 
       - name: Check secrets
         id: guard
@@ -111,9 +112,149 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # 智能跳过（工单 #1093，规则 3：纯同步直通）。
+      #
+      # 分支此前已通过 OCR，本次只是 merge 了上游 dev/main、自身没有新增实质改动时，
+      # 不再重跑十几分钟的扫描。判定由 tools/ocr_smart_skip.py 完成，算法见该文件
+      # 的模块注释，用例见 tools/test_ocr_smart_skip.py。
+      #
+      # 判定脚本从**默认分支**取（这一步带着 GITHUB_TOKEN，不能执行 PR head 里的代码，
+      # 也不能执行 PR base 里的——base 可以由任何有推送权限的人创建）；仓库在
+      # $RUNNER_TEMP 里单独拉取，不污染工作区、不影响 OCR 自己的检出。
+      #
+      # fail-closed：默认 skip=false，任何异常（拉不到仓库、默认分支上还没有这个脚本、
+      # API 失败、合并冲突、重放 tree 不一致）都只打 ::notice:: 并照原逻辑跑完整审查，
+      # 绝不「未审放行」。
+      - name: Smart skip decision
+        id: smart-skip
+        # 只对自动触发的 pull_request 事件生效：/open-code-review 是明确要求重新审查，
+        # 不能因为「只是同步了上游」就被静默跳过。
+        if: steps.guard.outputs.skip != 'true' && github.event_name == 'pull_request'
+        # 判定失败必须退回原逻辑，而不是让 job 变红或直接放行。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ steps.pr-context.outputs.head_ref || github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch }}
+        run: |
+          set -uo pipefail
+          # 默认值写到单独的文件里，判定脚本成功后用它覆盖 GITHUB_OUTPUT；
+          # 这样同一个 key 只出现一次，不依赖重复 key 的「后者生效」。
+          DEFAULT_OUT="$RUNNER_TEMP/ocr-smart-skip-default"
+          DECISION_OUT=""
+          printf 'skip=false\nreason=未执行判定，按原逻辑审查\n' > "$DEFAULT_OUT"
+          # 每个出口只写 GITHUB_OUTPUT 一次。
+
+          PRECHECK="$RUNNER_TEMP/ocr-precheck"
+          SCRIPT="$RUNNER_TEMP/ocr_smart_skip.py"
+          # 下面会把 job token 写进这个仓库的 git config：结束时必须删掉，
+          # 免得在自托管/复用的 runner 上把凭据留在磁盘上。
+          trap 'rm -rf "$PRECHECK" "$SCRIPT" "$DEFAULT_OUT" "$DECISION_OUT"' EXIT
+          rm -rf "$PRECHECK"
+          git init -q "$PRECHECK"
+          git -C "$PRECHECK" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          # 私有仓库匿名 fetch 会 401，优化就永远不会生效。这里用 job token 走 git 传输
+          # （与 actions/checkout 相同的机制）。token 写进这个临时仓库的 config，
+          # fetch 全部结束后立刻 unset，step 退出时整个目录也会被 trap 删掉。
+          git -C "$PRECHECK" config http.extraheader "AUTHORIZATION: bearer ${GH_TOKEN}"
+          # 抹掉凭据：unset 失败（比如 config 锁）就退回到直接删掉 config 里的那一行，
+          # 不能静默留下 token。
+          drop_git_auth() {
+            git -C "$PRECHECK" config --unset-all http.extraheader 2>/dev/null || true
+            if git -C "$PRECHECK" config --get-all http.extraheader >/dev/null 2>&1; then
+              sed -i '/extraheader/d' "$PRECHECK/.git/config" 2>/dev/null || true
+            fi
+          }
+
+          # 只拉判定需要的引用：PR head（refs/pull/<n>/head，fork PR 同样有）、dev、main。
+          # 判定要回溯 head 的第一父链、要判断各同步合并的父提交是否已在上游，
+          # 所以必须是**完整**历史——浅克隆会让 rev-list 直接失败。同时显式写 refspec，
+          # 不用 remote add 装上的 refs/heads/* 通配，免得把几十条陈旧 agent 分支也拖下来。
+          # 逐个拉：某个分支不存在（例如仓库没有 main）不该让整次判定作废。
+          FETCH_REFS=(
+            "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-head"
+            "+refs/heads/dev:refs/remotes/origin/dev"
+            "+refs/heads/main:refs/remotes/origin/main"
+          )
+          FETCHED=0
+          for ref in "${FETCH_REFS[@]}"; do
+            if timeout 300 git -C "$PRECHECK" fetch -q --no-tags --filter=blob:none origin "$ref"; then
+              FETCHED=$((FETCHED + 1))
+            else
+              echo "::notice::拉取 ${ref} 失败，忽略。"
+            fi
+          done
+          if [ "$FETCHED" -eq 0 ]; then
+            drop_git_auth
+            echo "::warning::拉取仓库历史失败，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 判定脚本从**默认分支**取，不用 PR 的 base：base 分支可以由任何有推送权限
+          # 的人创建，用 base 上的脚本等于允许其代码在本 step（带 token）里执行。
+          SCRIPT_REV="refs/remotes/origin/default"
+          if ! timeout 300 git -C "$PRECHECK" fetch -q --no-tags --filter=blob:none origin \
+              "+refs/heads/${DEFAULT_REF}:${SCRIPT_REV}"; then
+            drop_git_auth
+            echo "::warning::拉取 ${DEFAULT_REF} 失败，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 这里还不能抹掉凭据：--filter=blob:none 下 blob 不在本地，`git show`
+          # 以及后面判定脚本里的合并重放都会向 promisor remote 按需拉取，匿名会 401。
+          if ! git -C "$PRECHECK" show "${SCRIPT_REV}:tools/ocr_smart_skip.py" > "$SCRIPT"; then
+            drop_git_auth
+            echo "::warning::${DEFAULT_REF} 上还没有 tools/ocr_smart_skip.py，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          UPSTREAM_ARGS=()
+          for branch in dev main; do
+            if git -C "$PRECHECK" rev-parse --verify --quiet "refs/remotes/origin/${branch}" >/dev/null; then
+              UPSTREAM_ARGS+=(--upstream "refs/remotes/origin/${branch}")
+            fi
+          done
+          if [ "${#UPSTREAM_ARGS[@]}" -eq 0 ]; then
+            drop_git_auth
+            echo "::warning::没有可用的上游分支引用，跳过判定，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BRANCH_ARGS=()
+          if [ -n "${HEAD_BRANCH:-}" ]; then
+            BRANCH_ARGS=(--branch "$HEAD_BRANCH")
+          fi
+
+          DECISION_OUT="$RUNNER_TEMP/ocr-smart-skip-decision"
+          cp "$DEFAULT_OUT" "$DECISION_OUT"
+          if python3 "$SCRIPT" sync-passthrough \
+            --root "$PRECHECK" \
+            --repo "$GITHUB_REPOSITORY" \
+            --head "$HEAD_SHA" \
+            ${BRANCH_ARGS[@]+"${BRANCH_ARGS[@]}"} \
+            "${UPSTREAM_ARGS[@]}" \
+            --github-output "$DECISION_OUT"; then
+            cp "$DECISION_OUT" "$GITHUB_OUTPUT"
+            if grep -q '^skip=true$' "$DECISION_OUT"; then
+              REASON=$(sed -n 's/^reason=//p' "$DECISION_OUT")
+              printf '### OCR 智能跳过\n\n本次跳过 OpenCodeReview 扫描：%s\n' "$REASON" >> "$GITHUB_STEP_SUMMARY" || true
+            fi
+          else
+            echo "::warning::判定脚本异常退出，按原逻辑审查。"
+            cp "$DEFAULT_OUT" "$GITHUB_OUTPUT"
+          fi
+          # 脚本跑完，git 传输到此为止：抹掉凭据（trap 还会删掉整个目录）。
+          drop_git_auth
+          rm -f "$DECISION_OUT" "$DEFAULT_OUT"
+
       - name: Run OpenCodeReview
         id: ocr
-        if: steps.guard.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true' && steps.smart-skip.outputs.skip != 'true'
         # 钉到完整提交 SHA（v1.14.10），不用可变的 main：本步骤能拿到
         # OCR_LLM_URL / OCR_LLM_AUTH_TOKEN，job 还有 pull-requests: write，上游 main
         # 一旦被强推或劫持，这些密钥与写权限就会在多仓 PR 上被执行。升级时改 SHA 并核对版本。

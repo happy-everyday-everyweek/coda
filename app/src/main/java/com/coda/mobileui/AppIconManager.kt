@@ -68,6 +68,32 @@ object AppIconManager {
     ): Boolean = applied == slot && targetEnabled
 
     /**
+     * 执行一次可能抛异常的组件查询/设置，失败时记下根因并返回 false。
+     *
+     * 三处调用点都要求「失败当作 false 继续走」，但**必须**把 Throwable 写进日志：
+     * 清单缺失、SecurityException、设备策略拦截在现场只能靠日志区分，吞掉异常
+     * 只剩一个 false 无法定位（#887）。收敛成一个辅助函数，避免三份拷贝再次
+     * 各自演化——#887 正是因为 `apply()` 的两处漏了日志、只修了 `applyWith` 一处。
+     *
+     * [message] 用 lambda 传，只有真的失败时才拼字符串。
+     *
+     * `inline`：`applyWith` 里最多调用 9 次，内联后调用点不再为两个 lambda 各分配
+     * 一个 Function 对象；函数体很小，内联代价可以忽略。
+     *
+     * 两个 lambda 都是 `crossinline`：允许内联但不能在调用方 lambda 里写非局部
+     * `return`。否则调用方一旦写了，会直接从外层函数返回，整个
+     * `runCatching → onFailure 记日志 → 默认 false` 管道被绕过，#887 要保证的
+     * 「失败必记根因、必落 false」契约就被静默击穿。
+     */
+    private inline fun loggedOrFalse(
+        crossinline message: () -> String,
+        crossinline block: () -> Boolean,
+    ): Boolean =
+        runCatching(block)
+            .onFailure { AppLog.e(TAG, message(), it) }
+            .getOrDefault(false)
+
+    /**
      * 按 [planFor] 逐个设置组件。
      *
      * 目标别名的启用排在最前面，但它**可能失败**（清单缺失、SecurityException）。
@@ -81,12 +107,8 @@ object AppIconManager {
     ): Boolean {
         var allOk = true
         for ((alias, state) in planFor(slot)) {
-            // 失败必须带上根因：清单缺失、SecurityException、设备策略拦截在
-            // 现场排查时靠日志区分，吞掉 Throwable 只剩 false 无法定位。
-            val ok =
-                runCatching { set(alias, state) }
-                    .onFailure { AppLog.e(TAG, "设置组件 $alias 状态 $state 失败", it) }
-                    .getOrElse { false }
+            // 失败必须带上根因，见 [loggedOrFalse]。
+            val ok = loggedOrFalse({ "设置组件 $alias 状态 $state 失败" }) { set(alias, state) }
             if (!ok) {
                 allOk = false
                 if (state == STATE_ENABLED) return false
@@ -113,7 +135,12 @@ object AppIconManager {
         val target = slot.coerceIn(0, ALIASES.size - 1)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val targetComponent = ComponentName(packageName, "$packageName.${ALIASES[target]}")
-        val targetEnabled = runCatching { isEnabled(manager, targetComponent) }.getOrDefault(false)
+        // 读取当前状态失败（binder 拒绝、SecurityException 等）时按“未启用”处理，
+        // 但必须把根因记进日志：否则与普通的“未启用”无从区分，重跑后现场仍无法定位。
+        val targetEnabled =
+            loggedOrFalse({ "读取目标别名启用状态失败（槽位 $target）" }) {
+                isEnabled(manager, targetComponent)
+            }
         if (shouldSkip(target, prefs.getInt(KEY_APPLIED, -1), targetEnabled)) return
 
         val allOk =
@@ -128,7 +155,9 @@ object AppIconManager {
         // 策略拦截）只留下一个重复入口，若因此永不记账，每次页面创建都会重跑 9 步计划、
         // 反复刷新启动器图标，而且永远不可能成功。
         val targetLanded =
-            runCatching { manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED }.getOrDefault(false)
+            loggedOrFalse({ "回读目标别名启用状态失败（槽位 $target）" }) {
+                manager.getComponentEnabledSetting(targetComponent) == STATE_ENABLED
+            }
         if (targetLanded) {
             prefs.edit().putInt(KEY_APPLIED, target).apply()
             if (!allOk) {

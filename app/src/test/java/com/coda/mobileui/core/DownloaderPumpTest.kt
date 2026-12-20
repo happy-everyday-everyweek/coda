@@ -181,6 +181,31 @@ class DownloaderPumpTest {
     }
 
     @Test
+    fun `完成上报沿用最后一次速度而不是清零`() {
+        // #849：进度条在 100% 处跌回 0，是因为收尾上报硬编码了速度 0。
+        // 时钟推进 250ms 触发一次中途上报（算出非零速度），收尾时复用该值。
+        val speeds = mutableListOf<Long>()
+        val clock = longArrayOf(0L)
+        Downloader.pump(
+            // 第一段 1MB 触发按字节上报，第二段让时间走满 250ms。
+            input = ByteArrayInputStream(ByteArray(2 * 1024 * 1024)),
+            out = ByteArrayOutputStream(),
+            total = 2L * 1024 * 1024,
+            progress = Downloader.Progress { _, _, bytesPerSec -> speeds.add(bytesPerSec) },
+            cancel = null,
+            hash = false,
+            now = {
+                // 每次取时钟推进 100ms：第一次上报按字节达标，之后按时间达标。
+                clock[0] += 100
+                clock[0]
+            },
+        )
+        assertTrue("中途应算出过非零速度", speeds.any { it > 0 })
+        // 收尾那次（最后一个元素）不能被打回 0。
+        assertTrue("完成时的速度被清零了", speeds.last() > 0)
+    }
+
+    @Test
     fun `进度按字节或时间任一达标就上报`() {
         // 攒够 1MB：即使时间没走也要报。
         assertTrue(Downloader.shouldReport(done = 1_048_576, lastBytes = 0, nowMs = 10, lastMs = 10))
