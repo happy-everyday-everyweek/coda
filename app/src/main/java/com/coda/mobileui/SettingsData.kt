@@ -211,6 +211,7 @@ object SettingsData {
                 SettingRow.Value("配色风格", PaletteStyleLabels.name(store.paletteStyle), "palette_style"),
                 SettingRow.Header("界面"),
                 SettingRow.Value("界面字号", store.fontScaleName(), "font_scale"),
+                *blurRows(store),
                 SettingRow.Header("代码设置"),
                 SettingRow.Value("浅色代码主题", SettingsStore.codeThemeName(store.codeThemeLightIndex), "code_theme_light"),
                 SettingRow.Value("深色代码主题", SettingsStore.codeThemeName(store.codeThemeDarkIndex), "code_theme_dark"),
@@ -221,6 +222,65 @@ object SettingsData {
                 SettingRow.Toggle("长行自动换行", "代码内容过长时自动换行", store.wrapLongLines, "code_wrap"),
             ),
         )
+
+    /**
+     * 模糊 / 玻璃设置行（#1105 / #1136）。
+     *
+     * 只在支持跨窗口模糊的系统版本（API 31+，RenderEffect）上显示；低版本整组隐藏，
+     * 键仍保留。开关默认跟随系统开关，用户按位置手动覆盖（SettingsStore 的显式布尔值优先）。
+     * 按 #1115 的提示最小化原则，开关行不写解释性副标题。
+     */
+    private fun blurRows(store: SettingsStore): Array<SettingRow> {
+        if (!store.blurSettingsAvailable()) return emptyArray()
+        val strengthIndex = store.blurStrengthIndex
+        return arrayOf(
+            SettingRow.Header("模糊"),
+            SettingRow.Toggle(
+                "卡片遮罩模糊",
+                "",
+                store.blurSheetScrim,
+                SettingsStore.KEY_BLUR_SHEET_SCRIM,
+            ),
+            SettingRow.Toggle(
+                "顶栏模糊",
+                "",
+                store.blurTopBar,
+                SettingsStore.KEY_BLUR_TOP_BAR,
+            ),
+            SettingRow.Toggle(
+                "底部栏模糊",
+                "",
+                store.blurBottomBar,
+                SettingsStore.KEY_BLUR_BOTTOM_BAR,
+            ),
+            SettingRow.Header("玻璃"),
+            SettingRow.Toggle(
+                "顶栏玻璃",
+                "",
+                store.glassTopBar,
+                SettingsStore.KEY_GLASS_TOP_BAR,
+            ),
+            SettingRow.Toggle(
+                "底部栏玻璃",
+                "",
+                store.glassBottomBar,
+                SettingsStore.KEY_GLASS_BOTTOM_BAR,
+            ),
+            SettingRow.Header("模糊强度"),
+            *blurStrengthRows(strengthIndex),
+        )
+    }
+
+    /** 模糊强度三档单选：key 为 `blur_strength=<下标>`，与 SettingsDetailActivity 的值解析一致。 */
+    private fun blurStrengthRows(strengthIndex: Int): Array<SettingRow> =
+        SettingsStore.BLUR_STRENGTH_NAMES
+            .mapIndexed { index, name ->
+                SettingRow.Radio(
+                    name,
+                    strengthIndex == index,
+                    "${SettingsStore.KEY_BLUR_STRENGTH}=$index",
+                )
+            }.toTypedArray()
 
     // ------------------------------------------------------------ 读快照（#615）
 
