@@ -205,8 +205,9 @@ object SettingsData {
                 SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, SettingsDetailActivity.KEY_GLASS_BOTTOM_BAR),
                 SettingRow.Header("模糊强度"),
             )
+        val currentStrength = store.blurStrengthIndex
         SettingsStore.BLUR_STRENGTH_NAMES.forEachIndexed { index, name ->
-            rows += SettingRow.Radio(name, store.blurStrengthIndex == index, "blur_strength=$index")
+            rows += SettingRow.Radio(name, currentStrength == index, "${SettingsStore.KEY_BLUR_STRENGTH}=$index")
         }
         return rows.toTypedArray()
     }

@@ -652,7 +652,7 @@ class SettingsDetailActivity :
                 recreate()
             }
 
-            key.startsWith("blur_strength=") -> {
+            key.startsWith("${SettingsStore.KEY_BLUR_STRENGTH}=") -> {
                 store.blurStrengthIndex = value
                 renderPage()
             }
@@ -5226,11 +5226,11 @@ class SettingsDetailActivity :
         const val KEY_CODE_LINE_NUMBERS = "code_line_numbers"
         const val KEY_CODE_WRAP = "code_wrap"
 
-        /** 模糊与玻璃（#1105）：每个位置一个键，模糊与玻璃分开。 */
-        const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
-        const val KEY_BLUR_TOP_BAR = "blur_top_bar"
-        const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
-        const val KEY_GLASS_TOP_BAR = "glass_top_bar"
-        const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
+        /** 模糊与玻璃（#1105）：键统一由 SettingsStore 持有，避免两份字面量漂移。 */
+        const val KEY_BLUR_SHEET_SCRIM = SettingsStore.KEY_BLUR_SHEET_SCRIM
+        const val KEY_BLUR_TOP_BAR = SettingsStore.KEY_BLUR_TOP_BAR
+        const val KEY_BLUR_BOTTOM_BAR = SettingsStore.KEY_BLUR_BOTTOM_BAR
+        const val KEY_GLASS_TOP_BAR = SettingsStore.KEY_GLASS_TOP_BAR
+        const val KEY_GLASS_BOTTOM_BAR = SettingsStore.KEY_GLASS_BOTTOM_BAR
     }
 }

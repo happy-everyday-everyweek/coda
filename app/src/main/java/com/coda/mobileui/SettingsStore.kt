@@ -140,9 +140,9 @@ class SettingsStore private constructor(
     // 注：这里的位图模糊本身不依赖平台模糊 API，低版本也能跑；「低版本默认关」是照
     // 需求方的要求（与 InstallerX 对 blur 的版本钳制一致），不是技术限制。
 
-    /** 默认值：API 31+（Android 12）开、以下关。 */
-    private val blurDefaultOn: Boolean
-        get() = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    /** 默认值：API 31+（Android 12）开、以下关。进程内不变，初始化一次即可。 */
+    private val blurDefaultOn: Boolean =
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
 
     /** 半屏卡片遮罩的模糊（#1105）。 */
     var blurSheetScrim: Boolean
@@ -526,12 +526,12 @@ class SettingsStore private constructor(
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"
         private const val KEY_CODE_FONT_SIZE = "code_font_size"
-        private const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
-        private const val KEY_BLUR_TOP_BAR = "blur_top_bar"
-        private const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
-        private const val KEY_GLASS_TOP_BAR = "glass_top_bar"
-        private const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
-        private const val KEY_BLUR_STRENGTH = "blur_strength"
+        const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
+        const val KEY_BLUR_TOP_BAR = "blur_top_bar"
+        const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
+        const val KEY_GLASS_TOP_BAR = "glass_top_bar"
+        const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
+        const val KEY_BLUR_STRENGTH = "blur_strength"
         private const val KEY_CODE_THEME_LIGHT = "code_theme_light"
         private const val KEY_CODE_THEME_DARK = "code_theme_dark"
         private const val KEY_CHAT_AUTO_SCROLL = "chat_auto_scroll"
