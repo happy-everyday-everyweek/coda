@@ -30,7 +30,6 @@ class ProviderMappingTest(unittest.TestCase):
         ns = load_funcs()
         cls.client_type = staticmethod(ns["_client_type"])
         cls.auth_fields = staticmethod(ns["_auth_fields"])
-        cls.capability = staticmethod(ns["_model_capability_lines"])
 
     def test_openai_default(self):
         self.assertEqual(self.client_type({}), "openai")
@@ -67,20 +66,12 @@ class ProviderMappingTest(unittest.TestCase):
         f = self.auth_fields({"api_type": "openai", "api_key": ""})
         self.assertEqual(f["auth_type"], "none")
 
-    def test_no_phantom_model_fields(self):
-        # 这两个键不在 ModelInfo schema 里，写了会被 from_dict 剥掉。
-        lines = self.capability({"context_window": 128000, "supports_tool_call": False})
-        joined = "\n".join(lines)
-        self.assertNotIn("max_context_size", joined)
-        self.assertNotIn("supports_tool_call", joined)
-
-    def test_output_limit_maps_to_max_tokens(self):
-        lines = self.capability({"max_output_tokens": 4096})
-        self.assertEqual(lines, ["max_tokens = 4096"])
-
-    def test_zero_output_limit_omitted(self):
-        self.assertEqual(self.capability({"max_output_tokens": 0}), [])
-        self.assertEqual(self.capability({}), [])
+    def test_no_dead_capability_branch(self):
+        # #1102 A2：曾经有个读 max_output_tokens 写 max_tokens 的展开，但宿主
+        # 从不发这个键，永远是空操作 —— 已删掉，别再复活。
+        text = SRC.read_text(encoding="utf-8")
+        self.assertNotIn("def _model_capability_lines", text)
+        self.assertNotIn("max_output_tokens", text)
 
 
 if __name__ == "__main__":

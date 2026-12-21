@@ -221,9 +221,9 @@ class GlassBackdrop(
     }
 
     private fun clearBitmap() {
-        val old = (blurImage.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+        // 只摘掉 drawable，不立刻 recycle：RenderThread 可能还在采样上一帧的位图，
+        // 同步回收会偶发 "trying to use a recycled bitmap"。降采样小图交给 GC。
         blurImage.setImageDrawable(null)
-        if (old != null && !old.isRecycled) old.recycle()
     }
 
     companion object {

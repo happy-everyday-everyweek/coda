@@ -7,7 +7,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.shape.ShapeAppearanceModel
@@ -280,8 +279,9 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.row_title).text = row.title
                         findViewById<TextView>(R.id.row_subtitle).apply {
                             text = row.subtitle
-                            // 空描述不占位：与 Value 行一致，空副标题隐藏，
-                            // 否则空 TextView 仍占一行高度，56dp 单行最小高失去意义。
+                            // 空副标题不占位：与 Value 行同口径（OCR #1127）。
+                            // 空 TextView 会带上 2dp marginTop 又多占一行，同组里凭空
+                            // 多出一段间隙，56dp 单行最小高也就失去意义。
                             visibility = if (row.subtitle.isEmpty()) View.GONE else View.VISIBLE
                         }
                         applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.subtitle.isNotEmpty())
@@ -337,7 +337,7 @@ object SettingsViewBuilder {
                             TextView(container.context).apply {
                                 text = "点方格查看当天用量"
                                 setTextColor(
-                                    MaterialColors.getColor(
+                                    PaletteColors.getColor(
                                         this,
                                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                                         android.graphics.Color.GRAY,

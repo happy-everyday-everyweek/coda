@@ -397,6 +397,138 @@ class SettingsRowInventoryTest {
 
     // ------------------------------------------------- 必须保留的类别（一行不少）
 
+    // ------------------------------------------------- 提示文本最小化（#1115）
+
+    /**
+     * 提示类字符串里，「解释已可见信息」的那几个必须真的从资源里消失。
+     *
+     * 判定标准（#1115）：这句话删掉之后，用户会不会做错事或不知道该做什么。
+     * 不会 → 删。这几个的共同点是：控件本身已经把同一件事说完了。
+     */
+    @Test
+    fun restatingHintStringsAreGoneFromBothLocales() {
+        listOf("values/strings.xml", "values-en/strings.xml").forEach { locale ->
+            val xml = source("app/src/main/res/$locale") ?: error("$locale 未找到")
+            listOf(
+                // 只有一项的运行位置选择器，选项本身就是说明
+                "run_target_local_note",
+                // 分组标题「默认」已经表达「推荐的」
+                "model_panel_default_desc",
+            ).forEach { key ->
+                assertFalse(
+                    "$locale 里不该再有 $key（#1115 判定：控件已表达同一件事）",
+                    xml.contains("name=\"$key\""),
+                )
+            }
+        }
+    }
+
+    /** 删了字符串就得删调用点：布局与代码里不能再引用这些 key。 */
+    @Test
+    fun deletedHintStringsHaveNoCallSites() {
+        val layouts =
+            listOf(
+                "app/src/main/res/layout/view_strength_card.xml",
+                "app/src/main/res/layout/view_model_list.xml",
+            ).joinToString("\n") { source(it) ?: error("$it 未找到") }
+        listOf("model_panel_default_desc").forEach { key ->
+            assertFalse("布局里不该再引用已删除的 $key", layouts.contains("@string/$key"))
+        }
+    }
+
+    /**
+     * Max 档的「更快消耗使用额度」提示**必须保留**（审查意见 #1127）。
+     *
+     * 这块的语义要对齐 Codex：进入 Max 档整行隐去、只显示这句提示，
+     * 2.5 秒后回到常规布局。它不是在复述标题，而是告知「这一档会更快消耗额度」。
+     */
+    @Test
+    fun maxTierHintIsKept() {
+        listOf("values/strings.xml" to "更快消耗使用额度", "values-en/strings.xml" to "Consumes your usage quota faster")
+            .forEach { (locale, text) ->
+                val xml = source("app/src/main/res/$locale") ?: error("$locale 未找到")
+                assertTrue("$locale 应保留 strength_hint", xml.contains("name=\"strength_hint\""))
+            }
+        val layout = source("app/src/main/res/layout/view_strength_card.xml") ?: error("布局未找到")
+        assertTrue("布局应有 strength_hint 视图", layout.contains("@+id/strength_hint"))
+        val main = source("app/src/main/java/com/coda/mobileui/MainActivity.kt") ?: error("MainActivity 未找到")
+        assertTrue("应该引用 strength_hint 视图", main.contains("R.id.strength_hint"))
+        assertTrue("进入 Max 档应走 syncWithHint", main.contains("syncWithHint"))
+    }
+
+    /**
+     * 手机控制的安全说明从常驻副标题改成首次开启时的一次性卡片。
+     *
+     * 删掉之后不能变成「什么都没说」：开关关着时开关本身就是提示，
+     * 而首次开启前必须把安全边界讲清楚——所以卡片要真的存在，
+     * 并且「不再提示」要落到 SettingsStore 上。
+     */
+    @Test
+    fun phoneControlSafetyTextMovedToFirstEnableNotice() {
+        val block = pageBody("fun phoneControl(")
+        // 状态必须留：故障时这是唯一线索。
+        assertTrue("开关副标题必须仍带运行时状态", block.contains("PhoneControl.statusText(ctx)"))
+        // 审查意见（#1127）：「调用方式」那行与「安全边界」同样没必要，已删。
+        assertFalse("「调用方式」不该留在手机控制页", block.contains("调用方式"))
+        assertFalse("「安全说明」不该留在手机控制页", block.contains("安全说明"))
+
+        val activity =
+            source("app/src/main/java/com/coda/mobileui/SettingsDetailActivity.kt")
+                ?: error("SettingsDetailActivity 未找到")
+        assertTrue("首次开启应弹一次性卡片", activity.contains("fun showPhoneControlNotice()"))
+        // 审查意见（#1127）：卡片里那句「服务仅在本机回环上运行…」没必要，已删。
+        assertFalse(
+            "安全边界那句不该留在卡片里",
+            activity.contains("服务仅在本机回环上运行"),
+        )
+        assertTrue(
+            "勾选「不再提示」后应落库，否则每次都弹",
+            activity.contains("store.phoneControlNoticeDismissed = true"),
+        )
+        val store = source("app/src/main/java/com/coda/mobileui/SettingsStore.kt") ?: error("SettingsStore 未找到")
+        assertTrue("标记要持久化，才能跨重建与重启只提示一次", store.contains("var phoneControlNoticeDismissed"))
+    }
+
+    /**
+     * 删文案的地方必须有控件表达（#1115 第 2 条），不能变成「没有反馈」。
+     *
+     * 浏览器控制页删掉了「当前状态」行，但「开关开着、引擎却从没起来」是个
+     * 真实故障态：那时每条命令都回 backend_unavailable，用户否则完全看不出问题。
+     */
+    @Test
+    fun browserPageStillExposesEngineNotReady() {
+        val block = pageBody("fun browser(")
+        // 措辞不能暗示故障：引擎本来就按需懒启动，功能正常时也可能不在。
+        assertTrue("引擎当前不在时必须仍能看见状态", block.contains("按需启动"))
+        assertTrue("就绪时也要能区分", block.contains("运行中"))
+        assertFalse("coda-webview 是纯实现细节，不该回到界面", block.contains("coda-webview"))
+
+        val control = source("app/src/main/java/com/coda/mobileui/core/BrowserControl.kt") ?: error("BrowserControl 未找到")
+        assertTrue("需要一个只暴露状态的访问器", control.contains("fun hasEngineInstance()"))
+    }
+
+    /**
+     * 副标题只是在复述标题的行，副标题要删掉（#1115 第 4 条）。
+     *
+     * 这几个是「删掉副标题，用户不会做错事也不会不知道做什么」的典型：
+     * 标题已经说完，副标题只是把它说长一遍。
+     */
+    @Test
+    fun subtitlesThatOnlyRestateTheirTitleAreGone() {
+        listOf(
+            "fun browser(" to "清除浏览器数据", // 副标题原本就是「清除」
+            "fun logsPage(" to "查看与导出", // 副标题复述「查看」「导出」
+            "fun github(" to "仓库", // 副标题描述点进去必然看到的列表
+        ).forEach { (signature, title) ->
+            val block = pageBody(signature)
+            val row =
+                Regex("""SettingRow\.Value\(\s*"${Regex.escape(title)}"\s*,\s*"([^"]*)"""")
+                    .find(block)
+                    ?: error("$signature 里找不到「$title」这一行")
+            assertEquals("「$title」的副标题只是在复述标题，应留空", "", row.groupValues[1])
+        }
+    }
+
     /**
      * 错误态 / 加载态 / 空状态 / 动态数据必须留着（验收条件）。
      *

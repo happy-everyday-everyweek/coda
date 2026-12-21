@@ -214,7 +214,7 @@ class CodaSheet(
     private fun color(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(activity.window.decorView, attr, fallback)
+    ): Int = PaletteColors.getColor(activity.window.decorView, attr, fallback)
 
     private fun cardHeightPx(): Int = (fullScreenH * HALF_RATIO).toInt()
 
@@ -1421,10 +1421,11 @@ class CodaSheet(
 
     /** 释放遮罩上的位图；不清会让整张快照跟着实例一直留在内存里。 */
     private fun clearScrimBitmap(image: ImageView) {
-        val old = (image.drawable as? BitmapDrawable)?.bitmap
+        // 只摘掉 drawable，不立刻 recycle：ImageView 可能正处于淡入动画 / 上一帧仍在
+        // RenderThread 上采样，同步回收会偶发 "trying to use a recycled bitmap"。
+        // 背景图是降采样小图，交给 GC 即可。
         image.setImageDrawable(null)
         image.foreground = null
-        if (old != null && !old.isRecycled) old.recycle()
     }
 
     /**
