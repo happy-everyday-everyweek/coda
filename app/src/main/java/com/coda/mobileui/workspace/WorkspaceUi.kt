@@ -71,6 +71,7 @@ internal data class WsRow(
 
 /** 卡片外壳：底色 surfaceContainerLow、圆角与设置页一致、零描边零阴影。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsCard(
     modifier: Modifier = Modifier,
     shape: Shape = RoundedCornerShape(WsCardCorner),
@@ -84,6 +85,7 @@ internal fun WsCard(
 
 /** 分组标题，对齐设置页：48dp 高、水平 16dp、主题色加粗。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsSectionHeader(
     text: String,
     modifier: Modifier = Modifier,
@@ -107,6 +109,7 @@ internal fun WsSectionHeader(
 
 /** 分组卡片：组首只保留上圆角、组末只保留下圆角，相邻行之间插一条与页面背景同色的细缝。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsCardGroup(
     rows: List<WsRow>,
     modifier: Modifier = Modifier,
@@ -140,6 +143,7 @@ internal fun WsCardGroup(
 /** 卡片里的一行（内部实现）。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+@Suppress("FunctionName")
 internal fun WsRowView(
     row: WsRow,
     modifier: Modifier = Modifier,
@@ -207,6 +211,7 @@ internal fun WsRowView(
 
 /** 信息卡：标题 + 若干行说明，整张可点。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsInfoCard(
     iconRes: Int?,
     title: String,
@@ -270,6 +275,7 @@ internal fun WsInfoCard(
 
 /** 分组内的空态/提示文字：与卡片同一档留白。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsHint(
     text: String,
     modifier: Modifier = Modifier,
@@ -284,6 +290,7 @@ internal fun WsHint(
 
 /** 操作区：并列的描边按钮；宽度不足时自动改成一列（#1005）。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsActionArea(
     actions: List<WsAction>,
     modifier: Modifier = Modifier,
@@ -314,6 +321,7 @@ internal fun WsActionArea(
 
 /** 操作区里的一个描边按钮。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsActionButton(
     action: WsAction,
     modifier: Modifier = Modifier,
@@ -350,6 +358,7 @@ internal fun WsActionButton(
 
 /** 卡片（半屏）里的一行菜单项：图标 + 标题 + 副标题。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsSheetRow(
     iconRes: Int?,
     title: String,
@@ -393,6 +402,7 @@ internal fun WsSheetRow(
 
 /** 圆角胶囊按钮（Git 控制卡与编辑器头部）。 */
 @Composable
+@Suppress("FunctionName")
 internal fun WsPillButton(
     text: String,
     filled: Boolean,

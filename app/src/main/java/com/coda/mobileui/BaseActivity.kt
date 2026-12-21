@@ -4,13 +4,13 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
-import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.ui.CodaTheme
 import com.google.android.material.color.DynamicColors
 import com.kyant.backdrop.backdrops.LayerBackdrop
@@ -60,9 +60,9 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
         // 还原成应用预设，依赖大字号阅读的用户进应用后字反而变小。
         config.fontScale =
             newBase.resources.configuration.fontScale *
-                SettingsStore.FONT_SCALES[
-                    store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
-                ]
+            SettingsStore.FONT_SCALES[
+                store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
+            ]
         super.attachBaseContext(newBase.createConfigurationContext(config))
     }
 

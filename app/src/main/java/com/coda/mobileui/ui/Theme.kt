@@ -3,7 +3,6 @@ package com.coda.mobileui.ui
 import android.content.Context
 import android.content.res.Configuration
 import android.util.TypedValue
-import androidx.appcompat.R as AppCompatR
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -16,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.coda.mobileui.PaletteColors
 import com.coda.palette.SeedPalette
+import androidx.appcompat.R as AppCompatR
 import com.google.android.material.R as MaterialR
 
 /**
@@ -30,6 +30,7 @@ import com.google.android.material.R as MaterialR
  * 这样 `PaletteColors` 的「有色角色走代码侧收口」在 Compose 下自然延续，不需要 XML 资源。
  */
 @Composable
+@Suppress("FunctionName")
 fun CodaTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -56,7 +57,11 @@ fun codaColorScheme(
     val palette = PaletteColors.activePalette(context)
     if (palette != null) return paletteColorScheme(context, palette)
     val fallback = if (dark) DarkFallbacks else LightFallbacks
-    fun attr(attr: Int, key: String): Color = attrColor(context, attr, fallback.getValue(key))
+
+    fun attr(
+        attr: Int,
+        key: String,
+    ): Color = attrColor(context, attr, fallback.getValue(key))
 
     return androidx.compose.material3.ColorScheme(
         primary = attr(AppCompatR.attr.colorPrimary, "primary"),
@@ -155,10 +160,17 @@ internal fun attrColor(
     if (context.theme.resolveAttribute(attr, tv, true)) {
         val argb =
             when {
-                tv.resourceId != 0 ->
+                tv.resourceId != 0 -> {
                     runCatching { ContextCompat.getColor(context, tv.resourceId) }.getOrNull()
-                tv.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT -> tv.data
-                else -> null
+                }
+
+                tv.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT -> {
+                    tv.data
+                }
+
+                else -> {
+                    null
+                }
             }
         if (argb != null) return Color(argb)
     }

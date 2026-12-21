@@ -22,7 +22,7 @@ import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.highlight.Highlight
 import java.util.function.Consumer
 
-/**
+/*
  * 界面模糊/玻璃的 Compose 基础设施（#1136）。
  *
  * - 模糊库：`io.github.kyant0:backdrop`（Kyant0/AndroidLiquidGlass），不再手写位图模糊；

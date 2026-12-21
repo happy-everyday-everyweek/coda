@@ -130,7 +130,11 @@ class ComposeSheetTest {
     }
 
     /** 在浮层上点一个点：派发 ACTION_DOWN + ACTION_UP（浮层根是全屏遮罩）。 */
-    private fun tapOverlay(activity: SheetHostActivity, x: Float, y: Float) {
+    private fun tapOverlay(
+        activity: SheetHostActivity,
+        x: Float,
+        y: Float,
+    ) {
         val overlay = overlayView(activity) ?: error("浮层不存在")
         val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x, y, 0)
         val up = MotionEvent.obtain(0L, 10L, MotionEvent.ACTION_UP, x, y, 0)
@@ -433,9 +437,10 @@ class SheetHostActivity : ComponentActivity() {
             CodaTheme {
                 androidx.compose.material3.Surface(
                     color = androidx.compose.material3.MaterialTheme.colorScheme.background,
-                    modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+                    modifier =
+                        androidx.compose.ui.Modifier
+                            .fillMaxSize(),
                 ) {}
-
             }
         }
     }

@@ -210,8 +210,7 @@ class SettingsStore private constructor(
         set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
 
     /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
-    fun blurSettingsAvailable(): Boolean =
-        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    fun blurSettingsAvailable(): Boolean = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int

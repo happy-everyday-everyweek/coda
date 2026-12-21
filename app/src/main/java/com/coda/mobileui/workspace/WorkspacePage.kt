@@ -36,6 +36,7 @@ abstract class WorkspacePage(
 
     /** 页面内容（Compose）。容器只在当前标签上组合它。 */
     @Composable
+    @Suppress("FunctionName")
     abstract fun Content(backdrop: LayerBackdrop)
 
     /** 标签页被切到前台。 */

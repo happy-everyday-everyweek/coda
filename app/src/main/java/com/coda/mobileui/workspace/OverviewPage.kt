@@ -284,6 +284,7 @@ class OverviewPage(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun LocationCard() {
         val current = snapshot
         val err = loadError

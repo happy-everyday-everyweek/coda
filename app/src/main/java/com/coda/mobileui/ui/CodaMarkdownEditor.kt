@@ -96,6 +96,7 @@ internal data class MarkSpan(
  * 「外部 value 更新 + 输入法组词」时把光标重置到末尾。
  */
 @Composable
+@Suppress("FunctionName")
 fun MarkdownEditor(
     value: String,
     onValueChange: (String) -> Unit,

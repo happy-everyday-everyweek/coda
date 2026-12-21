@@ -400,6 +400,7 @@ private class GitCanvasPaints(
  * （文字走 Android Paint，和原来的字形度量保持一致）。
  */
 @Composable
+@Suppress("FunctionName")
 internal fun GitCanvas(
     state: GitCanvasState,
     modifier: Modifier = Modifier,
@@ -521,6 +522,7 @@ private fun DrawScope.drawGitCanvas(
     if (to < from) return
 
     fun textLeft(): Float = leftPad + state.laneCount * laneWidth + 10f * d
+
     fun laneColorOf(commit: Git.Commit): Int = laneColors[state.laneColorIndex(commit)]
 
     canvas.save()

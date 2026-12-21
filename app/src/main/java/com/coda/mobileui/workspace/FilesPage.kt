@@ -453,6 +453,7 @@ open class FilesPage(
 
     /** 一栏：点击空白处把活动栏切过来，内容滚动位置保存在页面里（切标签不丢）。 */
     @Composable
+    @Suppress("FunctionName")
     private fun Pane(
         side: Side,
         modifier: Modifier = Modifier,
@@ -476,6 +477,7 @@ open class FilesPage(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun LeftPaneContent() {
         val pack = archive
         if (pack != null) {
@@ -518,6 +520,7 @@ open class FilesPage(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun RightPaneContent() {
         val dir = rightDir ?: current
         WsSectionHeader("右栏")
@@ -551,6 +554,7 @@ open class FilesPage(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun ArchivePane(pack: File) {
         if (archiveLoading) {
             WsHint("正在读取压缩包…")
@@ -663,6 +667,7 @@ open class FilesPage(
     // ------------------------------------------------------------ 编辑器界面
 
     @Composable
+    @Suppress("FunctionName")
     private fun EditorPane() {
         val scheme = MaterialTheme.colorScheme
         val text = editorText.text
@@ -742,6 +747,7 @@ open class FilesPage(
 
     /** 编辑器头部的文字按钮。 */
     @Composable
+    @Suppress("FunctionName")
     private fun EditorChip(
         text: String,
         click: () -> Unit,
@@ -766,6 +772,7 @@ open class FilesPage(
      * visualTransformation 的形式叠上去（文本本身不变，输入法组词不受影响）。
      */
     @Composable
+    @Suppress("FunctionName")
     private fun EditorBody(
         highlighted: AnnotatedString?,
         modifier: Modifier = Modifier,
@@ -790,9 +797,10 @@ open class FilesPage(
                 val lr = layoutState.value
                 if (lr == null) 0 else lr.getLineForOffset(editorText.selection.start.coerceIn(0, text.length))
             }
-        val gutter = remember(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant, codeSizeSp) {
-            buildGutter(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant)
-        }
+        val gutter =
+            remember(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant, codeSizeSp) {
+                buildGutter(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant)
+            }
         val visual =
             remember(text, highlighted) {
                 VisualTransformation { offsetMapping ->
@@ -805,13 +813,21 @@ open class FilesPage(
             }
         val guideStepPx =
             remember(codeSizeSp, indentUnit) {
-                textMeasurer.measure(indentUnit, codeStyle).size.width.toFloat()
+                textMeasurer
+                    .measure(indentUnit, codeStyle)
+                    .size.width
+                    .toFloat()
             }
         val guideColor = scheme.onSurfaceVariant.copy(alpha = 0.18f)
         val currentLineTint = scheme.primary.copy(alpha = 0.10f)
         val padLeftPx = with(density) { 6.dp.toPx() }
         val padTopPx = with(density) { 6.dp.toPx() }
-        val digits = text.count { it == '\n' }.plus(1).toString().length
+        val digits =
+            text
+                .count { it == '\n' }
+                .plus(1)
+                .toString()
+                .length
         val gutterWidth =
             with(density) {
                 textMeasurer
@@ -924,6 +940,7 @@ open class FilesPage(
      * 仍是 Compose。换掉它需要改 MarkdownRender（不在本次工作区迁移范围内）。
      */
     @Composable
+    @Suppress("FunctionName")
     private fun MarkdownPreview(modifier: Modifier = Modifier) {
         val context = LocalContext.current
         val scheme = MaterialTheme.colorScheme
@@ -1178,7 +1195,11 @@ open class FilesPage(
         // 后者会强清 dirty 并让 hasUnsavedEditor 失效，未保存编辑被静默丢弃。
         detachedFile = true
         // 解除绑定后状态栏改走只读分支：字节数按当前正文算，并清掉旧路径的大小缓存。
-        previewBytes = editorText.text.toByteArray(editorCharset).size.toLong()
+        previewBytes =
+            editorText.text
+                .toByteArray(editorCharset)
+                .size
+                .toLong()
         sizeCachePath = null
         refreshEditorTitle()
         refreshCursorStatus()

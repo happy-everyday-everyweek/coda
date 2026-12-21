@@ -523,6 +523,7 @@ class ComposeCodaSheet(
 
     /** 浮层根：状态都在这里读，show/dismiss/navigate 触发重组。 */
     @Composable
+    @Suppress("FunctionName")
     private fun ComposeCodaSheetLayer() {
         val visible = visibleState.value
         val spec = pageState.value
@@ -578,6 +579,7 @@ class ComposeCodaSheet(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun Scrim(
         visible: Boolean,
         backdrop: Backdrop?,
@@ -608,8 +610,7 @@ class ComposeCodaSheet(
                         backdrop = backdrop!!,
                         shape = { RectangleShape },
                         effects = { blur(blurRadiusPx) },
-                    )
-                    .background(BlurScrimDim)
+                    ).background(BlurScrimDim)
                     .then(click)
             } else {
                 Modifier
@@ -633,6 +634,7 @@ class ComposeCodaSheet(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun SheetPanel(
         visible: Boolean,
         spec: PageSpec,
@@ -646,6 +648,7 @@ class ComposeCodaSheet(
         val density = LocalDensity.current
         val densityDensity = density.density
         val dpScale = densityDensity
+
         fun dp(v: Float): Float = v * dpScale
         val cornerBaseDp = dimensionResource(R.dimen.corner_panel).value
         val insetH = dimensionResource(R.dimen.content_padding_h)
@@ -773,14 +776,12 @@ class ComposeCodaSheet(
                             } else {
                                 Modifier.height(panelHeightDp(fullDp, dockProgress, compact = false))
                             },
-                        )
-                        .graphicsLayer {
+                        ).graphicsLayer {
                             translationY =
                                 (if (compact) dock.compactOffset else 0f) +
-                                    (1f - visibility) * enterShiftPx
+                                (1f - visibility) * enterShiftPx
                             transformOrigin = TransformOrigin(0.5f, 1f)
-                        }
-                        .shadow(
+                        }.shadow(
                             elevation = Dp(24f * (if (compact) 1f else (1f - dockProgress))),
                             shape = shape,
                             clip = false,
@@ -830,8 +831,7 @@ class ComposeCodaSheet(
                                                 width = 1.dp,
                                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
                                                 shape = RoundedCornerShape(20.dp),
-                                            )
-                                            .clickable { invoke { spec.headerActionBlock?.invoke(this) } }
+                                            ).clickable { invoke { spec.headerActionBlock?.invoke(this) } }
                                             .padding(horizontal = 14.dp, vertical = 7.dp),
                                 )
                             }
@@ -845,10 +845,14 @@ class ComposeCodaSheet(
                     AnimatedContent(
                         targetState = spec,
                         transitionSpec = {
-                            (fadeIn(tween(Motion.QUICK.toInt(), easing = FastOutSlowInEasing)) +
-                                slideInHorizontally { it / 14 }) togetherWith
-                                (fadeOut(tween(Motion.QUICK.toInt())) +
-                                    slideOutHorizontally { -it / 14 })
+                            (
+                                fadeIn(tween(Motion.QUICK.toInt(), easing = FastOutSlowInEasing)) +
+                                    slideInHorizontally { it / 14 }
+                            ) togetherWith
+                                (
+                                    fadeOut(tween(Motion.QUICK.toInt())) +
+                                        slideOutHorizontally { -it / 14 }
+                                )
                         },
                         label = "sheetPage",
                         modifier = contentModifier,
@@ -918,6 +922,7 @@ class ComposeCodaSheet(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun SheetFooterButton(
         label: String,
         filled: Boolean,

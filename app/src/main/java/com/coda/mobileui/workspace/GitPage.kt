@@ -1292,6 +1292,7 @@ class GitPage(
 
     /** 底部控制卡：标题 + 说明 + 一排胶囊按钮。 */
     @Composable
+    @Suppress("FunctionName")
     private fun ControlCard(
         state: Control,
         onHeight: (Int) -> Unit,
@@ -1347,5 +1348,4 @@ class GitPage(
             }
         }
     }
-
 }

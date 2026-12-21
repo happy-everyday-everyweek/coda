@@ -94,7 +94,9 @@ class TerminalPage(
     /** reader 线程先攒到这里，主线程一次取走：避免每个读块都 post 一个任务。 */
     private val incoming = StringBuilder()
     private val incomingLock = Any()
-    private val pumpScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pumpScheduled =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
     private val echo = StringBuilder()
 
     // OCR r12：reader 线程要按会话身份决定是否追加缓冲，process 在主线程写、
@@ -307,6 +309,7 @@ class TerminalPage(
 
     /** 终端区与顶部之间的分隔保持黑底：附加键区两行，与 Termux 默认键位一致。 */
     @Composable
+    @Suppress("FunctionName")
     private fun KeyBar() {
         Column(
             modifier =
@@ -321,6 +324,7 @@ class TerminalPage(
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun KeyRow(keys: List<KeySpec>) {
         Row(Modifier.fillMaxWidth().height(34.dp)) {
             keys.forEach { spec ->
@@ -331,6 +335,7 @@ class TerminalPage(
 
     /** 一个附加键：修饰键切换常亮；普通键轻点发送，按住上滑发送第二功能。 */
     @Composable
+    @Suppress("FunctionName")
     private fun KeyCell(
         spec: KeySpec,
         modifier: Modifier = Modifier,
@@ -341,7 +346,9 @@ class TerminalPage(
             // 文字颜色本身无法做属性动画，用轻微缩放表达状态切换：激活时放大一点，取消时回位。
             val scale by androidx.compose.animation.core.animateFloatAsState(
                 targetValue = if (armed) 1.08f else 1f,
-                animationSpec = androidx.compose.animation.core.tween(Motion.TAP_MS.toInt()),
+                animationSpec =
+                    androidx.compose.animation.core
+                        .tween(Motion.TAP_MS.toInt()),
                 label = "modifierScale",
             )
             Box(

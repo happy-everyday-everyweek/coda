@@ -229,11 +229,15 @@ class SettingsDetailActivity :
     private fun extrasKind(): String? =
         when (pageKey) {
             PAGE_USAGE -> "usage"
+
             PAGE_PLUGINS -> "plugins"
+
             // 市场页同样吃 plugins 数据源（OCR #820）：漏了它时拉取失败
             // 只会永远停在「正在读取…」，没有错误页与重试。
             PAGE_PLUGIN_MARKET -> "plugins"
+
             PAGE_MCP -> "mcp"
+
             else -> null
         }
 
@@ -1320,7 +1324,9 @@ class SettingsDetailActivity :
     }
 
     /** 插件配置项的输入状态（旧版按 View 类型取 EditText / MaterialSwitch）。 */
-    private class PluginOptionState(opt: CodaExtras.PluginConfigOption) {
+    private class PluginOptionState(
+        opt: CodaExtras.PluginConfigOption,
+    ) {
         val text = mutableStateOf(CodaExtras.anyToText(opt.current ?: opt.default))
         val checked = mutableStateOf((opt.current as? Boolean) ?: (opt.default as? Boolean) ?: false)
     }
@@ -1795,9 +1801,9 @@ class SettingsDetailActivity :
                 SettingsSheetText(
                     text =
                         "仅预留未实现：" +
-                        com.coda.mobileui.core.ChatImportRegistry
-                            .reserved()
-                            .joinToString("、"),
+                            com.coda.mobileui.core.ChatImportRegistry
+                                .reserved()
+                                .joinToString("、"),
                     modifier = Modifier.padding(top = 10.dp),
                 )
             }.primaryAction("知道了") { it.dismiss() }
@@ -1820,7 +1826,9 @@ class SettingsDetailActivity :
                     ChatImportRunner.probePrepared(prepared)
                 } else {
                     ChatImportRunner.Probe(
-                        ChatImportRunner.Source.UNKNOWN, 0, 0,
+                        ChatImportRunner.Source.UNKNOWN,
+                        0,
+                        0,
                     )
                 }
             val source = probe.source
@@ -2079,7 +2087,10 @@ class SettingsDetailActivity :
             // 多 GB 的包拷两遍。staged 在导入线程 finally 里 close；预检
             // 失败路径也要 close，不能让临时文件活过进程。
             val staged =
-                runCatching { com.coda.mobileui.core.DataBackup.stage(this, uri) }.getOrElse {
+                runCatching {
+                    com.coda.mobileui.core.DataBackup
+                        .stage(this, uri)
+                }.getOrElse {
                     runOnUiThread { snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）") }
                     return@Thread
                 }
@@ -2812,7 +2823,9 @@ class SettingsDetailActivity :
         // 清单预算也是后台长任务，关卡片/销毁页面必须能停，与下载同口径。
         // 二次点击先取消上一轮（OCR r11）：与下载同口径，字段覆盖后旧检查无人能停。
         updateCheckCancel?.cancel()
-        val checkCancel = com.coda.mobileui.core.Downloader.Cancel()
+        val checkCancel =
+            com.coda.mobileui.core.Downloader
+                .Cancel()
         updateCheckCancel = checkCancel
         sheet?.onDismiss { checkCancel.cancel() }
         Bg.run {
@@ -2925,7 +2938,9 @@ class SettingsDetailActivity :
         // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。
         // 二次点击先取消上一轮（OCR r9 medium）：字段覆盖后旧循环无人能停。
         updateDownloadCancel?.cancel()
-        val cancel = com.coda.mobileui.core.Downloader.Cancel()
+        val cancel =
+            com.coda.mobileui.core.Downloader
+                .Cancel()
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         val log = ProgressLogState()

@@ -95,7 +95,7 @@ class WorkspaceActivity : BaseActivity() {
         /** 底栏上方的分隔线高度：名义高度要把这条算进去。 */
         private const val BOTTOM_BAR_DIVIDER_DP = 1f
 
-        /** 编辑器上限：与文件页保持一致，入口统一把关。 */
+        // 编辑器上限：与文件页保持一致，入口统一把关。
         // 与文件页同一常量（OCR #821）：2_000_000 与 2MiB 不一致，
         // 两层闸门之间的文件列表放行、打开被拒。
         private const val MAX_EDITOR_BYTES = FilesPage.MAX_EDIT_BYTES
@@ -724,8 +724,7 @@ class WorkspaceActivity : BaseActivity() {
      * 与 [promotePage] 配合使用（OCR low #828）：promote 对「本来就是常驻」也返回
      * false，而这种情况不会自己变好，调用方必须能区分它，否则每次改动都要重扫一遍标签。
      */
-    fun isPagePinned(page: WorkspacePage): Boolean =
-        tabs.firstOrNull { it.page === page }?.let { !it.data.preview } ?: false
+    fun isPagePinned(page: WorkspacePage): Boolean = tabs.firstOrNull { it.page === page }?.let { !it.data.preview } ?: false
 
     /** 页面用：把自己从预览转成常驻。找不到标签时返回 false，调用方还能再试。 */
     fun promotePage(page: WorkspacePage): Boolean {
@@ -1176,13 +1175,18 @@ class WorkspaceActivity : BaseActivity() {
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
+    @Suppress("FunctionName")
     private fun WorkspaceScreen(backdrop: LayerBackdrop) {
         val context = LocalContext.current
         val density = LocalDensity.current
         val scheme = MaterialTheme.colorScheme
         val topInset = with(density) { context.topSafeInsetPx().toDp() }
         val bottomInset = with(density) { context.bottomSafeInsetPx().toDp() }
-        val screenWidth = with(density) { context.resources.displayMetrics.widthPixels.toDp() }
+        val screenWidth =
+            with(density) {
+                context.resources.displayMetrics.widthPixels
+                    .toDp()
+            }
         val terminal = activePage()?.kind == WorkspaceTabs.TERMINAL
         val pageBackground = if (terminal) Color(terminalBarBackground) else scheme.surface
         val barBackground = if (terminal) Color(terminalBarBackground) else scheme.surfaceContainerLow
@@ -1206,7 +1210,8 @@ class WorkspaceActivity : BaseActivity() {
                 tween(
                     durationMillis =
                         if (exiting) {
-                            com.coda.mobileui.Motion.STANDARD.toInt()
+                            com.coda.mobileui.Motion.STANDARD
+                                .toInt()
                         } else {
                             (Motion.LARGE_MS * (1f - startFraction)).toLong().coerceAtLeast(Motion.SETTLE_MS).toInt()
                         },
@@ -1335,6 +1340,7 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun RowScope.ToolSlot(content: @Composable () -> Unit) {
         Box(
             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -1345,6 +1351,7 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun ToolIcon(
         iconRes: Int,
         label: String,
@@ -1367,6 +1374,7 @@ class WorkspaceActivity : BaseActivity() {
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
+    @Suppress("FunctionName")
     private fun OverviewPanel(
         topInset: androidx.compose.ui.unit.Dp,
         barTick: Int,
@@ -1455,6 +1463,7 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     @Composable
+    @Suppress("FunctionName")
     private fun TabCard(
         entry: OpenTab,
         modifier: Modifier = Modifier,

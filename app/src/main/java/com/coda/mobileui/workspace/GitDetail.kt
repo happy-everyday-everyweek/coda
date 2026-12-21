@@ -155,6 +155,7 @@ internal class GitDetailState {
 
 /** Git 详情页（Compose）。 */
 @Composable
+@Suppress("FunctionName")
 internal fun GitDetailPane(
     state: GitDetailState,
     onBack: () -> Unit,
@@ -284,6 +285,7 @@ private fun detailListener(state: GitDetailState): SettingsActionListener =
     }
 
 @Composable
+@Suppress("FunctionName")
 private fun DetailHint(text: String) {
     Text(
         text = text,
@@ -295,6 +297,7 @@ private fun DetailHint(text: String) {
 
 /** 等宽代码卡：git show / 合并输出这类纯文本。 */
 @Composable
+@Suppress("FunctionName")
 private fun DetailCodeCard(text: String) {
     val scheme = MaterialTheme.colorScheme
     Surface(
@@ -314,6 +317,7 @@ private fun DetailCodeCard(text: String) {
 
 /** 输入页：一个输入框 + 一行「确定」。 */
 @Composable
+@Suppress("FunctionName")
 private fun DetailInput(block: GitDetailBlock.Input) {
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current

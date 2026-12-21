@@ -316,6 +316,7 @@ internal fun resolveSkinSafely(
  * 组合时把设置里的「减少动态」同步进 [PetBarState]；气泡按文字有无淡入淡出。
  */
 @Composable
+@Suppress("FunctionName")
 fun PetBar(
     state: PetBarState,
     modifier: Modifier = Modifier,
@@ -409,6 +410,7 @@ private fun blendPetBubbleText(
  * 形象取设置里选的那份；点一下逗它（原项目的「来回蹭」交互）。
  */
 @Composable
+@Suppress("FunctionName")
 fun PetStage(
     pageKey: String,
     modifier: Modifier = Modifier,
@@ -460,6 +462,7 @@ fun PetStage(
  * 控件高度 = 基框 + 上下各两格（旧 onMeasure 同口径）。
  */
 @Composable
+@Suppress("FunctionName")
 fun PetSprite(
     state: PetBarState,
     modifier: Modifier = Modifier,

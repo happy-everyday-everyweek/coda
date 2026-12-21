@@ -55,7 +55,9 @@ class PromptEditorActivity : BaseActivity() {
      * 加载期间用户输入、读失败这两条分支都会导致整份提示词被覆盖，
      * 而它们只在真机的时序缝隙里出现。
      */
-    private val gate = com.coda.mobileui.core.PromptLoadGate()
+    private val gate =
+        com.coda.mobileui.core
+            .PromptLoadGate()
 
     /**
      * 用户是否真的动过输入框。
@@ -258,11 +260,21 @@ class PromptEditorActivity : BaseActivity() {
             // 真正的失败原因反而看不见。
             val msg =
                 when {
-                    d.error != null && d.needsReload ->
+                    d.error != null && d.needsReload -> {
                         "读取失败：${d.error}；你在加载期间的输入已保留，可点「重新加载」取回磁盘正文"
-                    d.error != null -> "读取失败：${d.error}；可点「重新加载」重试"
-                    d.needsReload -> "加载期间已输入内容，未套用磁盘正文；可点「重新加载」用磁盘内容替换，或先复制你的输入"
-                    else -> null
+                    }
+
+                    d.error != null -> {
+                        "读取失败：${d.error}；可点「重新加载」重试"
+                    }
+
+                    d.needsReload -> {
+                        "加载期间已输入内容，未套用磁盘正文；可点「重新加载」用磁盘内容替换，或先复制你的输入"
+                    }
+
+                    else -> {
+                        null
+                    }
                 }
             msg?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         }
@@ -300,8 +312,7 @@ class PromptEditorActivity : BaseActivity() {
                 }
                 userEdited = false
                 loadFromDisk()
-            }
-            .show()
+            }.show()
     }
 
     private fun saveAndFinish() {
@@ -360,7 +371,8 @@ class PromptEditorActivity : BaseActivity() {
                     // 「恢复默认」是清空文件让内核回落内置模板。清完后必须把基线一起重置，
                     // 否则设置页会把它显示成「已清空」而不是「默认」（#403 的配套消费方）。
                     com.coda.mobileui.core.SystemPrompts.itemOf(file.name)?.let {
-                        com.coda.mobileui.core.SystemPrompts.resetBaseline(this, it)
+                        com.coda.mobileui.core.SystemPrompts
+                            .resetBaseline(this, it)
                     } ?: run {
                         // 基线条目缺失时至少留痕（#403 配套契约）：静默跳过会让设置页
                         // 把默认状态显示成「已清空」而非「默认」。
@@ -370,8 +382,7 @@ class PromptEditorActivity : BaseActivity() {
                     setResult(RESULT_OK)
                     finish()
                 }
-            }
-            .show()
+            }.show()
     }
 
     private fun confirmDiscard() {
@@ -383,8 +394,7 @@ class PromptEditorActivity : BaseActivity() {
             .primaryAction("放弃") { sheet ->
                 sheet.dismiss()
                 finish()
-            }
-            .show()
+            }.show()
     }
 
     companion object {

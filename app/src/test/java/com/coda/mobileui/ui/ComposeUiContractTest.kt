@@ -146,8 +146,8 @@ class ComposeUiContractTest {
             .forEach { api -> assertTrue("ui/CodaWidgets.kt 缺少迁移后的 $api", widgets.contains(api)) }
         val model = main("java/com/coda/mobileui/UsageHeatmapModel.kt").readText()
         assertTrue("热力图纯逻辑应留在 UsageHeatmapModel.kt", model.contains("object UsageHeatmapView"))
-        val swatch = main("java/com/coda/mobileui/PaletteSwatchModel.kt").readText()
-        assertTrue("色板几何应留在 PaletteSwatchModel.kt", swatch.contains("object PaletteSwatchGeometry"))
+        val swatch = main("java/com/coda/mobileui/PaletteSwatchGeometry.kt").readText()
+        assertTrue("色板几何应留在 PaletteSwatchGeometry.kt", swatch.contains("object PaletteSwatchGeometry"))
         val contract = main("java/com/coda/mobileui/SettingsContract.kt").readText()
         assertTrue("设置行高度契约应留在 SettingsContract.kt", contract.contains("object SettingsRowHeight"))
         assertTrue("设置行回调契约应留在 SettingsContract.kt", contract.contains("interface SettingsActionListener"))

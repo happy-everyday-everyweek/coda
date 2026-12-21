@@ -139,7 +139,7 @@ internal val MotionM3: CubicBezierEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 /**
  * 点阵脉冲的几何与节奏常量（与旧 LatticeLoaderView 一致，纯值便于测试/复用）。
  *
- * 与旧 View 一样，[dMs] / [cycleMs] 是 Float 毫秒量级参与相位回卷：单格错相 108ms、
+ * 与旧 View 一样，[D_MS] / [CYCLE_MS] 是 Float 毫秒量级参与相位回卷：单格错相 108ms、
  * 全程 864ms。
  */
 internal object LatticeTiming {
@@ -156,25 +156,26 @@ internal object LatticeTiming {
     const val BOX_DP: Float = 22f
 
     /** 单格边长与格间距（dp）。 */
-    const val cellDp: Float = 6f
-    const val gapDp: Float = 2f
+    const val CELL_DP: Float = 6f
+    const val GAP_DP: Float = 2f
 
     /** 单格错相时长与整圈时长（毫秒）。 */
-    const val dMs: Float = 108f
-    const val cycleMs: Float = 864f
+    const val D_MS: Float = 108f
+    const val CYCLE_MS: Float = 864f
 
     /** 静止帧透明度（非峰值档）。 */
-    const val idle: Float = 0.15f
+    const val IDLE: Float = 0.15f
 }
 
 /**
  * Lattice 点阵脉冲指示器：3x3 网格按 orbit 图案（外圈顺时针、中心为洞）级联点亮。
  *
- * 动画参数复刻 react-bits 的 LatticeLoader：关键帧 0/100% 为 idle、18/42% 为峰值、
- * 62% 回到 idle，缓动 cubic-bezier(0.77, 0, 0.175, 1)。
+ * 动画参数复刻 react-bits 的 LatticeLoader：关键帧 0/100% 为 IDLE、18/42% 为峰值、
+ * 62% 回到 IDLE，缓动 cubic-bezier(0.77, 0, 0.175, 1)。
  * [animating] 为 false 时停在静止帧（不跑时钟）。尺寸由外部 modifier 决定，默认 22dp。
  */
 @Composable
+@Suppress("FunctionName")
 fun LatticeLoader(
     modifier: Modifier = Modifier,
     color: Color = LocalContentColor.current,
@@ -203,15 +204,15 @@ fun LatticeLoader(
         // 按 22dp 的盒子等比缩放：View 版 3 格 + 2 隙 = 22dp，这里让格子铺满可用空间。
         val design = LatticeTiming.BOX_DP.dp.toPx()
         val scale = side / design
-        val cell = LatticeTiming.cellDp.dp.toPx() * scale
-        val gap = LatticeTiming.gapDp.dp.toPx() * scale
+        val cell = LatticeTiming.CELL_DP.dp.toPx() * scale
+        val gap = LatticeTiming.GAP_DP.dp.toPx() * scale
         val radius = (cell * 0.25f).coerceAtLeast(1f)
         var idx = 0
         for (row in 0 until 3) {
             for (col in 0 until 3) {
                 val unit = LatticeTiming.cells[idx]
                 idx++
-                val alpha = if (unit < 0) LatticeTiming.idle * 0.47f else latticeCellAlpha(timeMs, unit)
+                val alpha = if (unit < 0) LatticeTiming.IDLE * 0.47f else latticeCellAlpha(timeMs, unit)
                 if (alpha <= 0.004f) continue
                 drawRoundRect(
                     color = color,
@@ -235,18 +236,18 @@ internal fun latticeCellAlpha(
     t: Long,
     unit: Int,
 ): Float {
-    val ti = t - (unit * LatticeTiming.dMs).toLong()
-    if (ti < 0L) return LatticeTiming.idle
-    return latticePulse((ti % LatticeTiming.cycleMs.toLong()).toFloat() / LatticeTiming.cycleMs)
+    val ti = t - (unit * LatticeTiming.D_MS).toLong()
+    if (ti < 0L) return LatticeTiming.IDLE
+    return latticePulse((ti % LatticeTiming.CYCLE_MS.toLong()).toFloat() / LatticeTiming.CYCLE_MS)
 }
 
-/** 关键帧 0/100% idle、18/42% peak、62% idle。 */
+/** 关键帧 0/100% IDLE、18/42% peak、62% IDLE。 */
 internal fun latticePulse(p: Float): Float =
     when {
-        p < 0.18f -> LatticeTiming.idle + (1f - LatticeTiming.idle) * latticeEase(p / 0.18f)
+        p < 0.18f -> LatticeTiming.IDLE + (1f - LatticeTiming.IDLE) * latticeEase(p / 0.18f)
         p < 0.42f -> 1f
-        p < 0.62f -> 1f - (1f - LatticeTiming.idle) * latticeEase((p - 0.42f) / 0.2f)
-        else -> LatticeTiming.idle
+        p < 0.62f -> 1f - (1f - LatticeTiming.IDLE) * latticeEase((p - 0.42f) / 0.2f)
+        else -> LatticeTiming.IDLE
     }
 
 /** cubic-bezier(0.77, 0, 0.175, 1)：给定进度 x 返回对应插值（二分求解，与 View 版同算法）。 */
@@ -327,6 +328,7 @@ object StatusMark {
  * 之后的 status / 颜色变化才走过渡。
  */
 @Composable
+@Suppress("FunctionName")
 fun StatusMark(
     status: String,
     modifier: Modifier = Modifier,
@@ -673,6 +675,7 @@ class SendModeState {
  * 不画任何底色：参考交互里没有胶囊，只有文字与点。
  */
 @Composable
+@Suppress("FunctionName")
 fun SendModeStrip(
     state: SendModeState,
     modifier: Modifier = Modifier,
@@ -746,6 +749,7 @@ fun SendModeStrip(
 
 /** 单行的圆点/高亮大点/箭头（与 View 版 onDraw 的 near 插值同口径）。 */
 @Composable
+@Suppress("FunctionName")
 private fun SendModeDot(
     near: Float,
     accent: Color,
@@ -828,6 +832,7 @@ internal fun strengthLevelAtX(
  * （OCR #820：不能把未确认值持久化）。对外只在档位真正变化时回调 [onLevelChanged]。
  */
 @Composable
+@Suppress("FunctionName")
 fun StrengthSlider(
     level: Int,
     onLevelChanged: (Int) -> Unit,
@@ -1218,6 +1223,7 @@ internal fun blendArgb(
  * [palette] 为 null 时什么都不画（与旧 View 的 palette 未就绪一致）。
  */
 @Composable
+@Suppress("FunctionName")
 fun PaletteSwatch(
     palette: SeedPalette?,
     modifier: Modifier = Modifier,
@@ -1347,6 +1353,7 @@ private fun rememberHeatmapColors(): HeatmapColors {
  * 与旧 SettingsViewBuilder 的行为一致。
  */
 @Composable
+@Suppress("FunctionName")
 fun UsageHeatmap(
     data: JSONObject?,
     modifier: Modifier = Modifier,
@@ -1382,6 +1389,7 @@ fun UsageHeatmap(
  * （格间隙不算命中、标签区不算命中），孤立点击才算，滚动/拖动不误触。
  */
 @Composable
+@Suppress("FunctionName")
 private fun UsageHeatmapGrid(
     weeks: List<List<UsageHeatmapView.Cell?>>,
     colors: HeatmapColors,
@@ -1732,6 +1740,7 @@ class ProgressLogState {
  * 就是系统 APK 安装界面那种形态；自绘位移公式在相位切换处会瞬移（旧实现已换掉）。
  */
 @Composable
+@Suppress("FunctionName")
 fun ProgressLog(
     state: ProgressLogState,
     modifier: Modifier = Modifier,
@@ -1794,6 +1803,7 @@ fun ProgressLog(
  * 解码在后台线程，换头像/换尺寸时旧请求作废。图片加载失败或 uri 非法时回落像素形象。
  */
 @Composable
+@Suppress("FunctionName")
 fun CodaBotAvatar(
     profile: CodaBotProfile,
     modifier: Modifier = Modifier,

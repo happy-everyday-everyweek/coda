@@ -835,9 +835,7 @@ object SettingsData {
     }
 
     /** 插件页：数据来自运行时 plugins/overview（界面层异步加载后传入）。 */
-    fun plugins(
-        data: JSONObject?,
-    ): SettingsPage {
+    fun plugins(data: JSONObject?): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         val ov = CodaExtras.parsePluginsOverview(data)
         if (ov == null) {
@@ -898,9 +896,7 @@ object SettingsData {
     }
 
     /** 插件市场全页：市场源列表、可用插件安装与索引刷新。 */
-    fun pluginMarket(
-        data: JSONObject?,
-    ): SettingsPage {
+    fun pluginMarket(data: JSONObject?): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         val ov = CodaExtras.parsePluginsOverview(data)
         if (ov == null) {
@@ -953,9 +949,7 @@ object SettingsData {
     }
 
     /** MCP 服务器页：数据来自运行时 mcp/list（界面层异步加载后传入）。 */
-    fun mcp(
-        data: JSONObject?,
-    ): SettingsPage {
+    fun mcp(data: JSONObject?): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("已配置服务器")
         if (data == null) {
@@ -1377,8 +1371,7 @@ object SettingsData {
             ),
         )
 
-    /** 静态页面表；日志页每次打开都要重新统计，不缓存在这里，直接调 [logsPage]。 */
-
+    // 静态页面表；日志页每次打开都要重新统计，不缓存在这里，直接调 [logsPage]。
 
     /**
      * 系统提示词页。

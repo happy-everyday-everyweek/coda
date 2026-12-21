@@ -188,7 +188,7 @@ class LatticeLoaderViewLifecycleGuardTest {
         for (unit in 0 until 9) {
             assertEquals(
                 "#974：静止帧（t=0）第 $unit 格应为 idle",
-                LatticeTiming.idle,
+                LatticeTiming.IDLE,
                 latticeCellAlpha(0L, unit),
                 0.001f,
             )
@@ -196,7 +196,7 @@ class LatticeLoaderViewLifecycleGuardTest {
         // 时钟跑起来后（同一格稍后时刻）不再等于静止帧——说明动画确实由 timeMs 驱动。
         assertTrue(
             "时钟推进后应有格子在变化",
-            (0 until 9).any { latticeCellAlpha(300L, it) > LatticeTiming.idle + 0.01f },
+            (0 until 9).any { latticeCellAlpha(300L, it) > LatticeTiming.IDLE + 0.01f },
         )
     }
 

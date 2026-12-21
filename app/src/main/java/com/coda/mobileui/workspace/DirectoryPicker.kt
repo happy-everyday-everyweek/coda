@@ -66,7 +66,6 @@ object DirectoryPicker {
         state.load()
     }
 
-
     /**
      * 目标目录是否可用（OCR low #67 的延续 + #958）：只读挂载/受保护目录能打开能浏览，
      * 但 .coda 状态永远存不下。

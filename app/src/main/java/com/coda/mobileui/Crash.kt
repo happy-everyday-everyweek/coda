@@ -41,7 +41,9 @@ import java.util.Locale
  */
 object CrashGuard {
     /** 检查与置位必须原子：并发 install 时两个线程都过 if 会重复包装处理器链。 */
-    private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val installed =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
     fun install(app: Application) {
         // :crash 进程不安装：崩溃页自身抛异常时（坏主题、渲染超大日志 OOM、OEM Activity
@@ -242,8 +244,10 @@ class CrashActivity : ComponentActivity() {
                 getString(R.string.crash_log_path, path)
             }
         val dark =
-            (resources.configuration.uiMode and
-                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            (
+                resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            ) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
         setContent {
             // 崩溃页不依赖 CodaTheme/SettingsStore：只做最基本的 Material3 配色，
@@ -308,6 +312,7 @@ class CrashActivity : ComponentActivity() {
         }.getOrNull()
 
     @Composable
+    @Suppress("FunctionName")
     private fun CrashScreen(
         title: String,
         pathText: String,

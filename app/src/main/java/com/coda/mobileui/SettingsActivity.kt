@@ -161,7 +161,9 @@ class SettingsActivity : BaseActivity() {
             MotionEvent.ACTION_POINTER_DOWN,
             MotionEvent.ACTION_POINTER_UP,
             MotionEvent.ACTION_CANCEL,
-            -> swipeArmed = false
+            -> {
+                swipeArmed = false
+            }
 
             MotionEvent.ACTION_UP -> {
                 val dx = ev.x - swipeStartX

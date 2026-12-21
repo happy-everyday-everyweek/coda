@@ -147,6 +147,7 @@ private fun groupDiff(
  * 冲突文件也走这里（[DiffMode.CONFLICT]）：`<<<<<<<` 红、`=======` 主色、`>>>>>>>` 绿。
  */
 @Composable
+@Suppress("FunctionName")
 internal fun DiffContent(
     text: String,
     mode: DiffMode = DiffMode.DIFF,
@@ -197,6 +198,7 @@ internal fun DiffContent(
 }
 
 @Composable
+@Suppress("FunctionName")
 private fun DiffHint(
     text: String,
     modifier: Modifier = Modifier,
@@ -211,23 +213,25 @@ private fun DiffHint(
 
 /** 一张文件卡：与设置页同形（surfaceContainerLow、圆角 16dp、零描边零阴影）。 */
 @Composable
+@Suppress("FunctionName")
 private fun DiffFileCard(
     group: DiffGroup,
     green: Color,
     red: Color,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val body = remember(group, green, red, scheme.primary, scheme.onSurfaceVariant) {
-        // 单文件过长时截断：一张卡片塞几千行只会卡住滚动。
-        styledDiff(
-            group.lines.take(FILE_CARD_LINE_LIMIT),
-            group.kinds.take(FILE_CARD_LINE_LIMIT),
-            green,
-            red,
-            scheme.primary,
-            scheme.onSurfaceVariant,
-        )
-    }
+    val body =
+        remember(group, green, red, scheme.primary, scheme.onSurfaceVariant) {
+            // 单文件过长时截断：一张卡片塞几千行只会卡住滚动。
+            styledDiff(
+                group.lines.take(FILE_CARD_LINE_LIMIT),
+                group.kinds.take(FILE_CARD_LINE_LIMIT),
+                green,
+                red,
+                scheme.primary,
+                scheme.onSurfaceVariant,
+            )
+        }
     Surface(
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
         shape = RoundedCornerShape(16.dp),
