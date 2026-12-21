@@ -1184,7 +1184,11 @@ class CodaSheet(
                 // 拖拽关/下滑手势造成的位移先复位：否则卡片会停在被拖的位置不动，只换内容（OCR medium）。
                 panel?.let { p ->
                     if (p.translationY != 0f) {
-                        p.animate().translationY(0f).setDuration(Motion.QUICK).start()
+                        p
+                            .animate()
+                            .translationY(0f)
+                            .setDuration(Motion.QUICK)
+                            .start()
                     }
                 }
                 onCloseRequest()
