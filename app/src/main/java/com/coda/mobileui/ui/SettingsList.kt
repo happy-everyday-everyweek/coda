@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -530,14 +528,9 @@ private fun renderHeatmapRow(
                     .fillMaxWidth()
                     .padding(horizontal = SettingsSpacing.CardTextInset, vertical = SettingsSpacing.TextVertical),
         ) {
-            Box(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-            ) {
-                UsageHeatmap(data = row.data)
-            }
+            // 横向滚动由 UsageHeatmap 自己负责（它内部已有 horizontalScroll），
+            // 这里不能再套一层：嵌套横向滚动会在测量时拿到无限最大宽度而抛错。
+            UsageHeatmap(data = row.data, modifier = Modifier.fillMaxWidth())
         }
     }
 }
