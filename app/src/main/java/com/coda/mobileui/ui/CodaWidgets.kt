@@ -93,7 +93,6 @@ import androidx.compose.ui.unit.sp
 import com.coda.mobileui.Motion
 import com.coda.mobileui.PaletteState
 import com.coda.mobileui.PaletteSwatchGeometry
-import com.coda.mobileui.PaletteSwatchView
 import com.coda.mobileui.UsageHeatmapView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.CodaExtras
@@ -1243,8 +1242,8 @@ fun PaletteSwatch(
             cornerRadius = CornerRadius(radius, radius),
         )
         // 三段弧：留出一圈内边距，弧宽取色块边长的 22%。
-        val stroke = side * PaletteSwatchView.STROKE_RATIO
-        val inset = stroke / 2f + side * PaletteSwatchView.RING_INSET_RATIO
+        val stroke = side * PaletteSwatchGeometry.STROKE_RATIO
+        val inset = stroke / 2f + side * PaletteSwatchGeometry.RING_INSET_RATIO
         val arcSize = Size(side - inset * 2f, side - inset * 2f)
         for (arc in PaletteSwatchGeometry.arcs(palette)) {
             drawArc(

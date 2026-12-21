@@ -218,16 +218,6 @@ class OAuthSheet(
         }
     }
 
-    /**
-     * 旧 View 版卡片的过渡桥（#1136）：尚未迁移的调用方仍按旧签名编译。
-     *
-     * 旧卡片装不下 Compose 内容，这里直接以自己的 Compose 卡片打开流程。
-     * 调用方迁到 [ComposeCodaSheet] 后本重载由 lead 删除。
-     */
-    fun attachTo(target: CodaSheet) {
-        target.dismiss()
-        show()
-    }
 
     // ---------------------------------------------------------------- 三步
 

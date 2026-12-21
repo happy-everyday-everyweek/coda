@@ -19,7 +19,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.WorkspaceRoots
 import com.coda.mobileui.ui.ComposeCodaSheet
@@ -67,22 +66,6 @@ object DirectoryPicker {
         state.load()
     }
 
-    /**
-     * 旧 View 版卡片的过渡桥（#1136）：尚未迁移的调用方仍按旧签名编译。
-     *
-     * 旧卡片装不下 Compose 内容：先关掉它，再以自己的 Compose 卡片打开选择器。
-     * 调用方迁到 [ComposeCodaSheet] 后本重载由 lead 删除。
-     */
-    fun attachTo(
-        into: CodaSheet,
-        activity: Activity,
-        caption: String,
-        startAt: File,
-        onPicked: (File) -> Unit,
-    ) {
-        into.dismiss()
-        show(activity, caption, startAt, onPicked)
-    }
 
     /**
      * 目标目录是否可用（OCR low #67 的延续 + #958）：只读挂载/受保护目录能打开能浏览，
