@@ -3546,10 +3546,9 @@ class SettingsDetailActivity :
                 group,
                 rows,
                 // 这张列表已经在 CodaSheet 的 content 里，而 CodaSheet 本身
-                // 已经用 content_padding_h 做过左右留白。这里再套一层 20dp，
-                // 卡片文字就会比上面的标题多缩进 20dp——截图里「OpenAI 兼容」
-                // 与「添加供应商」标题没对齐就是这个原因。传 0 让卡片边缘
-                // 与标题落在同一条竖线。
+                // 已经用 content_padding_h（16dp）做过左右留白。这里传 0 让卡片
+                // 贴齐 sheet 留白：卡片内文字 = 内容区 16dp + settings_card_text_inset(16dp)
+                // = 32dp，CodaSheet 会把标题同步缩进到 32dp，落在同一条竖线。
                 horizontalInsetPx = 0,
                 listener =
                     object : SettingsActionListener {
@@ -3626,8 +3625,8 @@ class SettingsDetailActivity :
                                 OAuthSheet(this@SettingsDetailActivity, p).attachTo(sheet)
                             }
                         },
-                    // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h 留白；
-                    // 再传 20dp 会叠加成双倍缩进，卡片左缘与标题对不齐。
+                    // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h（16dp）留白；
+                    // 这里传 0 让卡片内文字（+16dp 卡片内距 = 32dp）与缩进后的 sheet 标题对齐。
                     horizontalInsetPx = 0,
                 )
             }
@@ -3858,8 +3857,8 @@ class SettingsDetailActivity :
                             }
                         }
                     },
-                // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h 留白；
-                // 再传 20dp 会叠加成双倍缩进，卡片左缘与标题对不齐。
+                // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h（16dp）留白；
+                // 这里传 0 让卡片内文字（+16dp 卡片内距 = 32dp）与缩进后的 sheet 标题对齐。
                 horizontalInsetPx = 0,
             )
         }
