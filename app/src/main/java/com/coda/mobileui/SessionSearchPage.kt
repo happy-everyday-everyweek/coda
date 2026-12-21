@@ -1,22 +1,47 @@
 package com.coda.mobileui
 
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
-import android.text.SpannableString
-import android.text.TextWatcher
-import android.text.style.StyleSpan
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup.LayoutParams.MATCH_PARENT
-import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
-import android.widget.ImageButton
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.SearchLogic
@@ -27,45 +52,66 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * 会话搜索页。
+ * 会话搜索页的一条附加结果（非会话命中：#747）。
  *
- * 形态取自 Claude 安卓端：搜索是独立的一页（其内部屏名 SearchChats），入口挂在侧栏
- * 与首页（其埋点 ConversationSearchEntryPoint 取值含 home/drawer/title_bar），
- * 结果行给「标题命中 + 一行上下文」（对应其接口返回的 title_matches 与 matched_snippet）。
+ * [matched] 是真正命中的原文；provider 按全文匹配时填这里，避免页面二次过滤误删（#659）。
+ * 必须排在 run 之前：run 是最后一个参数，调用方普遍用 trailing lambda 传它。
  */
-class SessionSearchPage(
-    private val host: MainActivity,
+data class SessionSearchExtra(
+    val section: String,
+    val title: String,
+    val subtitle: String,
+    val matched: String? = null,
+    val run: () -> Unit,
+)
+
+/** 搜索页的结果行（渲染用，不再直接持有 View）。 */
+sealed interface SessionSearchRow {
+    data class Session(
+        val session: ZSessionInfo,
+    ) : SessionSearchRow
+
+    data class Section(
+        val title: String,
+    ) : SessionSearchRow
+
+    data class Extra(
+        val extra: SessionSearchExtra,
+    ) : SessionSearchRow
+
+    data class More(
+        val remaining: Int,
+    ) : SessionSearchRow
+}
+
+/**
+ * 会话搜索页的状态与后台搜索（#1136 迁移为 Compose）。
+ *
+ * 搜索行为与旧版 View 实现一致：输入去抖 180ms、取数放单线程后台池、序号丢弃过期结果、
+ * 首屏最多 50 行 + 「显示更多」每次补 50 行，分组头按 section 聚拢（#658 #659 #660 #661）。
+ * 界面只读 [query] / [rows] / [hintVisible] 三个 Compose 状态。
+ */
+class SessionSearchState(
     private val sessions: () -> List<ZSessionInfo>,
     /**
-     * 附加结果 provider（#747）。
-     *
-     * 第二个参数是**主线程取好的会话快照**：provider 在搜索线程跑，
+     * 附加结果 provider。第二个参数是**主线程取好的会话快照**：provider 在搜索线程跑，
      * 直接遍历 zc.sessions 会抛 CME 并被吞成空结果。
      */
-    private val extras: (String, List<com.coda.mobileui.core.ZSessionInfo>) -> List<Extra>,
-    /**
-     * 主线程取会话快照。**必传**（OCR medium）：extras 的会话内容命中全靠它，
-     * 默认空表会让漏传的调用方静默丢掉全部会话搜索结果——正是 #747 的症状，
-     * 且没有编译错误也没有日志。契约在编译期强制。
-     */
-    private val zcSessionSnapshot: () -> List<com.coda.mobileui.core.ZSessionInfo>,
-    private val onClose: () -> Unit,
-    private val onPick: (ZSessionInfo) -> Unit,
+    private val extras: (String, List<ZSessionInfo>) -> List<SessionSearchExtra>,
+    /** 主线程取会话快照。extras 的会话内容命中全靠它。 */
+    private val zcSessionSnapshot: () -> List<ZSessionInfo>,
 ) {
-    /** 会话以外的可搜索对象：设置分类、Coda Bot、图片等。 */
-    data class Extra(
-        val section: String,
-        val title: String,
-        val subtitle: String,
-        /**
-         * 真正命中的原文；provider 按全文匹配时填这里，避免页面二次过滤误删（#659）。
-         * 必须排在 run 之前：run 是最后一个参数，调用方普遍用 trailing lambda 传它。
-         */
-        val matched: String? = null,
-        val run: () -> Unit,
-    )
+    /** 当前查询文本（输入框绑定的值）。 */
+    var query by mutableStateOf("")
+        private set
 
-    private val dp: (Float) -> Int = { (it * host.resources.displayMetrics.density).toInt() }
+    /** 当前要渲染的结果行。 */
+    var rows by mutableStateOf<List<SessionSearchRow>>(emptyList())
+        private set
+
+    /** 是否显示「没有匹配的会话」。 */
+    var hintVisible by mutableStateOf(false)
+        private set
 
     // 每个按键都同步跑 extras() 会在大历史上卡住 UI 线程（#658）：
     // 去抖 180ms，取数放后台，序号丢弃过期结果。
@@ -86,134 +132,46 @@ class SessionSearchPage(
         }
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
-    private lateinit var input: EditText
-    private lateinit var results: LinearLayout
-    private lateinit var hint: TextView
+    /** 最近一次 paint 的输入，供「显示更多」原样重画。 */
+    private var lastAll: List<ZSessionInfo> = emptyList()
+    private var lastExtras: List<SessionSearchExtra> = emptyList()
+    private var lastPaintQuery: String = ""
 
-    val view: View by lazy { build() }
-
-    private fun build(): View {
-        val root =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(color(com.google.android.material.R.attr.colorSurface))
-            }
-        val bar =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4f), dp(8f), dp(12f), dp(8f))
-            }
-        bar.addView(
-            ImageButton(host).apply {
-                setImageResource(R.drawable.ic_arrow_back)
-                background = null
-                setColorFilter(color(com.google.android.material.R.attr.colorOnSurface))
-                val size = dp(40f)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
-                setOnClickListener { onClose() }
-            },
-        )
-        input =
-            EditText(host).apply {
-                hint = host.getString(R.string.drawer_search_hint)
-                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
-                setHintTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                background = null
-                isSingleLine = true
-                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                addTextChangedListener(
-                    object : TextWatcher {
-                        override fun beforeTextChanged(
-                            s: CharSequence?,
-                            a: Int,
-                            b: Int,
-                            c: Int,
-                        ) = Unit
-
-                        override fun onTextChanged(
-                            s: CharSequence?,
-                            a: Int,
-                            b: Int,
-                            c: Int,
-                        ) {
-                            scheduleSearch(s?.toString().orEmpty())
-                        }
-
-                        override fun afterTextChanged(s: Editable?) = Unit
-                    },
-                )
-            }
-        bar.addView(input)
-        root.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-
-        val scroll =
-            ScrollView(host).apply {
-                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
-            }
-        results =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(8f), dp(4f), dp(8f), dp(24f))
-            }
-        scroll.addView(results, android.view.ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        root.addView(scroll)
-        hint =
-            TextView(host).apply {
-                text = "没有匹配的会话"
-                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                setPadding(dp(16f), dp(16f), dp(16f), dp(16f))
-                visibility = View.GONE
-            }
-        root.addView(hint, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        renderInitial()
-        return root
-    }
-
-    fun open() {
-        // 重进必刷新（OCR #822）：上次查询也是空串时 shouldSkipRender("","")
-        // 会跳过渲染，页面隐藏期间新建/改名的会话不出现。
-        lastQuery = null
-        // 重进回到首屏行数上限（OCR medium）：不沿用上次点开的「显示更多」。
-        renderLimitQuery = null
-        input.setText("")
-        input.requestFocus()
-        input.post {
-            val imm = host.getSystemService(InputMethodManager::class.java)
-            imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-        }
-    }
-
-    fun close() {
-        val imm = host.getSystemService(InputMethodManager::class.java)
-        imm?.hideSoftInputFromWindow(input.windowToken, 0)
-    }
-
-    /** 页面已销毁（OCR #822）：迟到 TextWatcher/在途任务都不得再动视图。 */
+    /** 页面已销毁（OCR #822）：迟到任务 / 回调都不得再动状态。 */
     @Volatile
     private var released = false
-    /** 去抖调度：相同查询直接跳过，取数放后台线程（#658）。 */
-    /** 输入去抖（毫秒）：连打时合并成一次搜索。 */
+
     private companion object {
+        /** 输入去抖（毫秒）：连打时合并成一次搜索。 */
         const val SEARCH_DEBOUNCE_MS = 180L
 
-        /** 首屏最多渲染的会话行数（OCR medium）：宽查询不再一次性 inflate 全部历史。 */
+        /** 首屏最多渲染的会话行数（OCR medium）：宽查询不再一次性展开全部历史。 */
         const val INITIAL_RESULT_LIMIT = 50
 
         /** 每次点「显示更多」追加的行数。 */
         const val RESULT_LIMIT_STEP = 50
     }
 
+    /** 进入搜索页：重进必刷新（OCR #822），回到首屏上限（OCR medium），清空输入框。 */
+    fun open() {
+        lastQuery = null
+        renderLimitQuery = null
+        query = ""
+        scheduleSearch("")
+    }
+
+    /** 输入框文本变化。 */
+    fun onQueryChanged(raw: String) {
+        query = raw
+        scheduleSearch(raw)
+    }
+
+    /** 去抖调度：相同查询直接跳过，取数放后台线程（#658）。 */
     private fun scheduleSearch(raw: String) {
-        if (released || !::results.isInitialized) return
+        if (released) return
         val q = raw.trim()
         lastQuery?.let {
-            if (SearchLogic
-                    .shouldSkipRender(it, q)
-            ) {
+            if (SearchLogic.shouldSkipRender(it, q)) {
                 return
             }
         }
@@ -288,27 +246,15 @@ class SessionSearchPage(
         searchPool.shutdownNow()
     }
 
-    /**
-     * 首次填充。
-     *
-     * 走与按键相同的去抖/后台路径（OCR high）：build() 在主线程跑，同步
-     * sessions()（可能读全部会话索引文件）+ 全量 paint 会让首次打开卡顿甚至 ANR。
-     * 按键处理早已交给 [scheduleSearch]，这里只可能是空查询，所以不再收参数、
-     * 也不再走「非空查询要调 extras」的分支（OCR low #830）——留着那段等于
-     * 允许一条同步取数的旁路重新长回来。
-     */
-    private fun renderInitial() {
-        if (!::results.isInitialized) return
-        scheduleSearch("")
-    }
-
     private fun paint(
         q: String,
         all: List<ZSessionInfo>,
-        rawExtras: List<Extra>,
+        rawExtras: List<SessionSearchExtra>,
     ) {
-        if (!::results.isInitialized) return
-        results.removeAllViews()
+        if (released) return
+        lastAll = all
+        lastExtras = rawExtras
+        lastPaintQuery = q
         val matched =
             if (q.isEmpty()) {
                 all.sortedByDescending { it.updatedAt }
@@ -317,7 +263,7 @@ class SessionSearchPage(
                     .filter { it.title.contains(q, ignoreCase = true) || (it.workspacePath ?: "").contains(q, true) }
                     .sortedByDescending { it.updatedAt }
             }
-        hint.visibility = if (matched.isEmpty() && q.isNotEmpty()) View.VISIBLE else View.GONE
+        var hint = matched.isEmpty() && q.isNotEmpty()
         // 查询变化时回到首屏上限，避免上次点开的「显示更多」延续到新结果。
         if (renderLimitQuery != q) {
             renderLimitQuery = q
@@ -327,172 +273,243 @@ class SessionSearchPage(
         val others =
             rawExtras.filter {
                 SearchLogic.keeps(
-                    SearchLogic
-                        .ExtraHit(it.section, it.title, it.subtitle, it.matched),
+                    SearchLogic.ExtraHit(it.section, it.title, it.subtitle, it.matched),
                     q,
                 )
             }
-        // 结果按页渲染（OCR medium）：ScrollView + LinearLayout 没有视图复用，
-        // 一次性 inflate 整段会话历史会让 measure/layout 正比于历史长度，
-        // 宽查询（单字符）下尤其明显。首屏只渲染上限行，其余点「显示更多」补一批。
+        // 结果按页渲染（OCR medium）：首屏只渲染上限行，其余点「显示更多」补一批。
         val limit = renderLimit
         val total = matched.size + others.size
         var rendered = 0
+        val out = ArrayList<SessionSearchRow>(minOf(total, limit) + 4)
         matched.take(limit).forEach { session ->
-            results.addView(row(session, q))
+            out += SessionSearchRow.Session(session)
             rendered++
         }
         // 按 section 聚拢后再渲染：provider 结果按文件/行交错，逐个比较会让分组头重复（#660）。
         SearchLogic.groupBySection(others) { it.section }.forEach { (section, group) ->
             if (rendered >= limit) return@forEach
-            results.addView(
-                TextView(host).apply {
-                    text = section
-                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                    setPadding(dp(12f), dp(14f), dp(12f), dp(4f))
-                },
-            )
+            out += SessionSearchRow.Section(section)
             val room = limit - rendered
             group.take(room).forEach { extra ->
-                results.addView(
-                    LinearLayout(host).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-                        isClickable = true
-                        setOnClickListener { extra.run() }
-                        addView(
-                            TextView(host).apply {
-                                text = highlight(extra.title, q)
-                                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-                                setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
-                                maxLines = 1
-                                ellipsize = android.text.TextUtils.TruncateAt.END
-                            },
-                        )
-                        if (extra.subtitle.isNotEmpty()) {
-                            addView(
-                                TextView(host).apply {
-                                    text = extra.subtitle
-                                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-                                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                                    maxLines = 1
-                                    ellipsize = android.text.TextUtils.TruncateAt.END
-                                    setPadding(0, dp(3f), 0, 0)
-                                },
-                            )
-                        }
-                    },
-                )
+                out += SessionSearchRow.Extra(extra)
                 rendered++
             }
         }
         if (rendered < total) {
-            results.addView(
-                moreRow(total - rendered) {
-                    // 只补当前查询的剩余行；已换查询或已销毁就不动。
-                    if (!released && lastQuery == q) {
-                        renderLimit += RESULT_LIMIT_STEP
-                        paint(q, all, rawExtras)
-                    }
-                },
-            )
+            out += SessionSearchRow.More(total - rendered)
         }
-        if (others.isNotEmpty()) hint.visibility = View.GONE
+        if (others.isNotEmpty()) hint = false
+        rows = out
+        hintVisible = hint
     }
 
-    /** 「显示更多」：宽查询下分页补渲染，避免一次性 inflate 整段历史（OCR medium）。 */
-    private fun moreRow(
-        remaining: Int,
-        onClick: () -> Unit,
-    ): View =
-        TextView(host).apply {
-            text = "显示更多（还有 $remaining 条）"
-            gravity = Gravity.CENTER
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-            setPadding(dp(12f), dp(14f), dp(12f), dp(14f))
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
+    /** 「显示更多」：宽查询下分页补渲染，只补当前查询的剩余行。 */
+    fun showMore() {
+        if (released) return
+        val q = lastPaintQuery
+        if (lastQuery != q) return
+        renderLimit += RESULT_LIMIT_STEP
+        paint(q, lastAll, lastExtras)
+    }
 
-    private fun row(
+    /** 一行结果的次行说明（工作区 basename + 时间），命中父目录时补一行路径前缀。 */
+    internal fun subtitleOf(
         session: ZSessionInfo,
         q: String,
-    ): View {
-        val row =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
-                isClickable = true
-                setOnClickListener { onPick(session) }
-            }
-        val title = session.title.ifEmpty { "未命名会话" }
-        row.addView(
-            TextView(host).apply {
-                text = highlight(title, q)
-                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(color(com.google.android.material.R.attr.colorOnSurface))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            },
-        )
-        // 次行对应 Claude 结果里的 matched_snippet：本地没有服务端片段，用工作区与时间代替。
-        // basename 为空（workspacePath="/"）时不能拼出前导 " · "（#661）。
+    ): String {
         val where = session.workspacePath?.takeIf { it.isNotEmpty() }?.let { File(it).name }
         val time = timeFormat.format(Date(session.updatedAt))
-        // 查询命中父目录时，光显示 basename 看不出匹配理由，补一行命中的路径前缀。
-        val ctx =
-            SearchLogic
-                .pathContext(session.workspacePath, q)
-        val sub =
-            SearchLogic
-                .subtitle(where, time)
-        row.addView(
-            TextView(host).apply {
-                text = sub
-                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(3f), 0, 0)
-            },
-        )
-        if (ctx != null) {
-            row.addView(
-                TextView(host).apply {
-                    text = highlight(ctx, q)
-                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setTextColor(color(com.google.android.material.R.attr.colorOnSurfaceVariant))
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.START
-                    setPadding(0, dp(2f), 0, 0)
-                },
-            )
-        }
-        return row
+        return SearchLogic.subtitle(where, time)
     }
 
-    private fun highlight(
+    internal fun pathContextOf(
+        session: ZSessionInfo,
+        q: String,
+    ): String? = SearchLogic.pathContext(session.workspacePath, q)
+
+    /** 标题/正文命中高亮：把查询词加粗。 */
+    internal fun highlight(
         text: String,
         q: String,
-    ): CharSequence {
-        if (q.isEmpty()) return text
+    ): AnnotatedString {
+        if (q.isEmpty()) return AnnotatedString(text)
         val start = text.indexOf(q, ignoreCase = true)
-        if (start < 0) return text
-        return SpannableString(text).apply {
-            setSpan(StyleSpan(Typeface.BOLD), start, start + q.length, 0)
+        if (start < 0) return AnnotatedString(text)
+        return buildAnnotatedString {
+            append(text.substring(0, start))
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(text.substring(start, start + q.length)) }
+            append(text.substring(start + q.length))
         }
     }
+}
 
-    private fun color(attr: Int): Int {
-        val value = android.util.TypedValue()
-        host.theme.resolveAttribute(attr, value, true)
-        return if (value.resourceId != 0) {
-            androidx.core.content.ContextCompat
-                .getColor(host, value.resourceId)
-        } else {
-            value.data
+/**
+ * 会话搜索页（Compose 版，#1136）。
+ *
+ * 形态取自 Claude 安卓端：搜索是独立的一页（内部屏名 SearchChats），结果行给
+ * 「标题命中 + 一行上下文」。页面只在主界面内容区里换页，不新开 Activity。
+ */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun SessionSearchPage(
+    state: SessionSearchState,
+    onClose: () -> Unit,
+    onPick: (ZSessionInfo) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    // 重进必刷新 + 聚焦输入框唤起键盘
+    LaunchedEffect(state) {
+        state.open()
+        runCatching { focus.requestFocus() }
+        keyboard?.show()
+    }
+    // 离开页面时收起键盘
+    DisposableEffect(state) {
+        onDispose { keyboard?.hide() }
+    }
+    Column(
+        modifier
+            .fillMaxSize()
+            .background(scheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = null,
+                    tint = scheme.onSurface,
+                )
+            }
+            Box(Modifier.weight(1f)) {
+                if (state.query.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.drawer_search_hint),
+                        fontSize = 16.sp,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+                BasicTextField(
+                    value = state.query,
+                    onValueChange = { state.onQueryChanged(it) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = scheme.onSurface, fontSize = 16.sp),
+                    cursorBrush = SolidColor(scheme.primary),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+            }
+        }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
+        ) {
+            val q = state.query.trim()
+            state.rows.forEach { row ->
+                when (row) {
+                    is SessionSearchRow.Session -> {
+                        val session = row.session
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { onPick(session) }
+                                .padding(12.dp),
+                        ) {
+                            Text(
+                                text = state.highlight(session.title.ifEmpty { "未命名会话" }, q),
+                                fontSize = 15.sp,
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = state.subtitleOf(session, q),
+                                fontSize = 12.sp,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 3.dp),
+                            )
+                            state.pathContextOf(session, q)?.let { ctx ->
+                                Text(
+                                    text = state.highlight(ctx, q),
+                                    fontSize = 11.sp,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.StartEllipsis,
+                                    modifier = Modifier.padding(top = 2.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    is SessionSearchRow.Section -> {
+                        Text(
+                            text = row.title,
+                            fontSize = 12.sp,
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
+                        )
+                    }
+
+                    is SessionSearchRow.Extra -> {
+                        val extra = row.extra
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { extra.run() }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = state.highlight(extra.title, q),
+                                fontSize = 15.sp,
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (extra.subtitle.isNotEmpty()) {
+                                Text(
+                                    text = extra.subtitle,
+                                    fontSize = 12.sp,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    is SessionSearchRow.More -> {
+                        Text(
+                            text = "显示更多（还有 ${row.remaining} 条）",
+                            fontSize = 13.sp,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { state.showMore() }
+                                    .padding(horizontal = 12.dp, vertical = 14.dp),
+                        )
+                    }
+                }
+            }
+            if (state.hintVisible) {
+                Text(
+                    text = "没有匹配的会话",
+                    fontSize = 13.sp,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
         }
     }
 }
