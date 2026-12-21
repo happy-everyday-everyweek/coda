@@ -40,7 +40,7 @@ object DirectoryPicker {
         onPicked: (File) -> Unit,
     ) {
         val sheet = ComposeCodaSheet(activity)
-        attachTo(sheet, activity, caption, startAt, onPicked)
+        bind(sheet, activity, caption, startAt, onPicked)
         sheet.show()
     }
 
@@ -48,6 +48,8 @@ object DirectoryPicker {
      * 在一张**已经打开**的 Compose 卡片里就地显示目录选择器。
      *
      * 工作区菜单点"切换工作区目录"走这条路：菜单卡片原地换成选择器，不再关一张开一张。
+     * 卡片尚未显示时（[show] 场景、或调用方稍后才 `show()`）不能走 [ComposeCodaSheet.navigate]
+     * ——它只用于同卡换页，未显示时直接返回，会弹出一张空白卡片；这时直接填第一页。
      */
     fun attachTo(
         into: ComposeCodaSheet,
@@ -56,13 +58,32 @@ object DirectoryPicker {
         startAt: File,
         onPicked: (File) -> Unit,
     ) {
-        val state = PickerState(currentDirOf(startAt))
-        into.navigate {
-            title(caption)
-            content { PickerContent(state) }
-            primaryAction("选择此目录") { confirmAction(state, into, activity, onPicked) }
+        if (into.isShowing) {
+            val state = PickerState(currentDirOf(startAt))
+            into.navigate {
+                title(caption)
+                content { PickerContent(state) }
+                primaryAction("选择此目录") { confirmAction(state, into, activity, onPicked) }
+            }
+            into.onDismiss { state.dispose() }
+            state.load()
+        } else {
+            bind(into, activity, caption, startAt, onPicked)
         }
-        into.onDismiss { state.dispose() }
+    }
+
+    private fun bind(
+        sheet: ComposeCodaSheet,
+        activity: Activity,
+        caption: String,
+        startAt: File,
+        onPicked: (File) -> Unit,
+    ) {
+        val state = PickerState(currentDirOf(startAt))
+        sheet.title(caption)
+        sheet.content { PickerContent(state) }
+        sheet.primaryAction("选择此目录") { confirmAction(state, sheet, activity, onPicked) }
+        sheet.onDismiss { state.dispose() }
         state.load()
     }
 

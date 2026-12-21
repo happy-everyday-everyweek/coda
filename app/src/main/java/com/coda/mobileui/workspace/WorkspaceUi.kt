@@ -408,6 +408,7 @@ internal fun WsPillButton(
     filled: Boolean,
     fontSize: Float,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(21.dp)
@@ -421,7 +422,7 @@ internal fun WsPillButton(
                 .border(1.dp, scheme.onSurface.copy(alpha = 0.25f), shape)
         }
     Box(
-        modifier = base.clickable { onClick() },
+        modifier = base.clickable(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center,
     ) {
         Text(

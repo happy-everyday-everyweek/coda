@@ -56,6 +56,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.LayerBackdrop
@@ -256,17 +257,37 @@ class TerminalPage(
                 }
                 // 1×1 的可见输入框：完全不可见的节点拿不到输入法焦点。
                 // 里面始终留一个哨兵空格，输入法插入/删除都能从文本变化里看出来。
-                var imeValue by remember { mutableStateOf(IME_SENTINEL) }
+                var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL)) }
                 BasicTextField(
                     value = imeValue,
                     onValueChange = { next ->
-                        val old = imeValue
-                        imeValue = IME_SENTINEL
-                        val inserted = next.replaceFirst(old, "")
-                        if (inserted.isEmpty()) {
-                            // 删除了哨兵里的字符：对应一次退格。
-                            if (next.length < old.length) typeText(BACKSPACE)
-                        } else {
+                        if (next.composition != null) {
+                            // 输入法组词中（拼音等）：候选串只是中间态，留在输入框里保留 composing 区，
+                            // 不发给 shell；等 commit（composition 结束）再统一送进会话（旧
+                            // TerminalInput 忽略 setComposingText 的口径）。
+                            imeValue = next
+                            return@BasicTextField
+                        }
+                        val old = imeValue.text
+                        imeValue = TextFieldValue(IME_SENTINEL)
+                        val text = next.text
+                        if (text.isEmpty()) {
+                            // 哨兵被删掉：对应一次退格（结束后哨兵复位）。
+                            typeText(BACKSPACE)
+                            return@BasicTextField
+                        }
+                        if (text.length < old.length && !text.startsWith(IME_SENTINEL)) {
+                            // 删除局部字符：文本变短，对应一次退格。
+                            typeText(BACKSPACE)
+                            return@BasicTextField
+                        }
+                        val inserted =
+                            if (text.startsWith(IME_SENTINEL)) {
+                                text.substring(IME_SENTINEL.length)
+                            } else {
+                                text.replaceFirst(old, "")
+                            }
+                        if (inserted.isNotEmpty()) {
                             // 输入法提交（含粘贴多字符）：typeText 内部按字符分流。
                             typeText(inserted)
                         }

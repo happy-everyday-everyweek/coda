@@ -152,7 +152,6 @@ class PetBarState(
         accentSoft: Int = 0,
     ) {
         // 三个主题色参数保留签名（旧调用点会传），这里不使用：皮肤颜色全在 manifest 里。
-        if (accent == 0 && accentLight == 0 && accentSoft == 0) Unit
         requestedSkinId = skinId
         val app = ctx.applicationContext
         Thread {
@@ -483,9 +482,11 @@ fun PetSprite(
         while (true) {
             if (!reduceMotion) {
                 actor.step()
-                val next = actor.snapshot()
-                if (next != snapshot) snapshot = next
             }
+            // 减少动态效果时不推进动画，但仍要刷新快照：showRunning → showWaiting → showDone
+            // 这些情绪变化只改 actor，不刷新快照的话像素宠物会停在最初那一帧。
+            val next = actor.snapshot()
+            if (next != snapshot) snapshot = next
             delay(tickMs)
         }
     }

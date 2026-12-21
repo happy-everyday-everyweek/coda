@@ -163,8 +163,6 @@ class SettingsStore private constructor(
         systemEnabled: Boolean = isSystemBlurEnabled(),
     ): Boolean = if (snapshot.contains(key)) readBoolean(key, false) else systemEnabled
 
-    private fun blurEffective(key: String): Boolean = isBlurEffective(key)
-
     /** 模糊/玻璃设置被修改时递增，Compose 读它触发重组（用户手动覆盖后立即生效）。 */
     private val blurRevisionState = androidx.compose.runtime.mutableStateOf(0)
 
@@ -181,27 +179,27 @@ class SettingsStore private constructor(
 
     /** 半屏卡片遮罩的模糊。 */
     var blurSheetScrim: Boolean
-        get() = blurEffective(KEY_BLUR_SHEET_SCRIM)
+        get() = isBlurEffective(KEY_BLUR_SHEET_SCRIM)
         set(value) = writeBlur(KEY_BLUR_SHEET_SCRIM, value)
 
     /** 顶栏模糊：把顶栏背后经过的内容糊掉。 */
     var blurTopBar: Boolean
-        get() = blurEffective(KEY_BLUR_TOP_BAR)
+        get() = isBlurEffective(KEY_BLUR_TOP_BAR)
         set(value) = writeBlur(KEY_BLUR_TOP_BAR, value)
 
     /** 底部栏模糊：把底部栏背后经过的内容糊掉。 */
     var blurBottomBar: Boolean
-        get() = blurEffective(KEY_BLUR_BOTTOM_BAR)
+        get() = isBlurEffective(KEY_BLUR_BOTTOM_BAR)
         set(value) = writeBlur(KEY_BLUR_BOTTOM_BAR, value)
 
     /** 顶栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
     var glassTopBar: Boolean
-        get() = blurEffective(KEY_GLASS_TOP_BAR)
+        get() = isBlurEffective(KEY_GLASS_TOP_BAR)
         set(value) = writeBlur(KEY_GLASS_TOP_BAR, value)
 
     /** 底部栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
     var glassBottomBar: Boolean
-        get() = blurEffective(KEY_GLASS_BOTTOM_BAR)
+        get() = isBlurEffective(KEY_GLASS_BOTTOM_BAR)
         set(value) = writeBlur(KEY_GLASS_BOTTOM_BAR, value)
 
     /** 模糊强度档位（对应 BLUR_STRENGTH_NAMES 的下标：轻 / 标准 / 强）。 */

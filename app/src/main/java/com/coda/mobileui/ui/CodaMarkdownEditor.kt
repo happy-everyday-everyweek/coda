@@ -129,8 +129,11 @@ fun MarkdownEditor(
     BasicTextField(
         value = fieldValue,
         onValueChange = { next ->
+            // 与本地上一帧文本比（不是与已组合的 [value] 比）：同一帧内连续两次输入事件时
+            // value 还是旧值，比 value 会把第二次输入吞掉、随后又被重组回滚。
+            val prev = fieldValue.text
             fieldValue = next
-            if (next.text != value) onValueChange(next.text)
+            if (next.text != prev) onValueChange(next.text)
         },
         modifier = modifier.fillMaxWidth(),
         textStyle = textStyle,

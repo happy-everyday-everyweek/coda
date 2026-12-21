@@ -21,10 +21,8 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -113,6 +111,9 @@ fun SettingsList(
     val cardInset = horizontalInset ?: SettingsSpacing.CardMargin
     val cardColor = MaterialTheme.colorScheme.surfaceContainer
     val pageColor = MaterialTheme.colorScheme.background
+    // 单选项点选后的本地选中态：按分组作用域 key 共享（同组所有无线电行读同一份），
+    // 点一下立即互斥、不等宿主回传；宿主重建（rows 变化）后回到 row.checked。
+    val pickedByGroup = remember(visibleRows) { mutableStateMapOf<String, String>() }
 
     Column(modifier) {
         visibleRows.forEachIndexed { index, row ->
@@ -182,12 +183,10 @@ fun SettingsList(
                 }
 
                 is SettingRow.Radio -> {
-                    // 单选项点选后的选中态只作用于本视觉分组（同一分组项共用
-                    // 以段首为键的 remembered 状态），点一下立即互斥、不等宿主回传；
-                    // 宿主重建（rows 变化）后回到 row.checked。
+                    // 单选项点选后的选中态只作用于本视觉分组（按分组作用域 key 共享同一份状态），
+                    // 点一下立即互斥、不等宿主回传；宿主重建（rows 变化）后回到 row.checked。
                     val scopeKey = groupScopeKey(visibleRows, index)
-                    val picked = remember(visibleRows, scopeKey) { mutableStateOf<String?>(null) }
-                    val pickedKey = picked.value
+                    val pickedKey = pickedByGroup[scopeKey]
                     val checked =
                         if (pickedKey != null && row.key.isNotEmpty()) {
                             pickedKey == row.key
@@ -204,7 +203,7 @@ fun SettingsList(
                         onPicked = {
                             // 空 key / 无回调继续走宿主的 row.checked，不改本地点选态。
                             if (row.key.isNotEmpty() && listener != null) {
-                                picked.value = row.key
+                                pickedByGroup[scopeKey] = row.key
                             }
                         },
                     )

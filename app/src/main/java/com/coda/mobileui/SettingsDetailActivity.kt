@@ -1532,8 +1532,8 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 日志卡片的请求代际：按卡片身份计数，切一次级别递增一次。 */
-    private val logsGeneration = java.util.IdentityHashMap<ComposeCodaSheet, Int>()
+    /** 日志卡片的请求代际：按卡片身份计数，切一次级别递增一次（WeakHashMap 随卡片关闭回收）。 */
+    private val logsGeneration = java.util.WeakHashMap<ComposeCodaSheet, Int>()
 
     private fun nextLogsGeneration(sheet: ComposeCodaSheet): Int {
         val next = (logsGeneration[sheet] ?: 0) + 1
@@ -2528,7 +2528,6 @@ class SettingsDetailActivity :
                         status.value =
                             when {
                                 step.timedOut -> "已超时，请重新发起连接"
-                                statusCode == "pending" || statusCode == "slow_down" -> "连接已结束"
                                 else -> msg ?: "连接失败"
                             }
                         stopGitHubPolling()
@@ -3548,6 +3547,7 @@ class SettingsDetailActivity :
     private fun ProviderFormFields(
         state: ProviderFormState,
         onSaveAndTest: (() -> Unit)? = null,
+        onTypeChanged: (String) -> Unit = {},
     ) {
         val isLlm = state.kindOfRecord == ProviderStore.ProviderKind.LLM
         val isAsr = state.kindOfRecord == ProviderStore.ProviderKind.ASR
@@ -3560,7 +3560,7 @@ class SettingsDetailActivity :
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .clickable { showProviderTypePicker(state) }
+                    .clickable { showProviderTypePicker(state, onTypeChanged) }
                     .padding(top = 6.dp, bottom = 2.dp),
         )
         SettingsSheetField(
@@ -3647,7 +3647,10 @@ class SettingsDetailActivity :
     }
 
     /** 接口类型选择器：允许创建后再切换，避免选错一次就只能删掉重建。 */
-    private fun showProviderTypePicker(state: ProviderFormState) {
+    private fun showProviderTypePicker(
+        state: ProviderFormState,
+        onTypeChanged: (String) -> Unit = {},
+    ) {
         val options =
             listOf(
                 "openai-chat-completions" to "OpenAI 兼容（chat/completions）",
@@ -3663,6 +3666,7 @@ class SettingsDetailActivity :
                     selected = value == current,
                     onClick = {
                         state.typeOfRecord.value = value
+                        onTypeChanged(value)
                         sheet.dismiss()
                     },
                 )
@@ -3695,7 +3699,12 @@ class SettingsDetailActivity :
             )
             subtitle("接口类型：$initialType")
             secondaryAction("取消") { it.dismiss() }
-            content { ProviderFormFields(state) }
+            content {
+                ProviderFormFields(
+                    state = state,
+                    onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
+                )
+            }
             primaryAction("保存") { s ->
                 val record = state.buildRecord()
                 if (record == null) {

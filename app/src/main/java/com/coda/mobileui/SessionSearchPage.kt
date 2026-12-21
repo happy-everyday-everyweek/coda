@@ -113,6 +113,15 @@ class SessionSearchState(
     var hintVisible by mutableStateOf(false)
         private set
 
+    /**
+     * 当前 [rows] 对应的查询词（与 [rows] 同批次更新）。
+     *
+     * 渲染高亮 / 路径上下文必须用它而不是输入框里实时的 [query]：去抖 180ms 与后台搜索
+     * 期间两者不一致，用实时 query 会把旧结果按新词高亮（高亮不到、路径前缀也对不上）。
+     */
+    var paintedQuery by mutableStateOf("")
+        private set
+
     // 每个按键都同步跑 extras() 会在大历史上卡住 UI 线程（#658）：
     // 去抖 180ms，取数放后台，序号丢弃过期结果。
     private val searchHandler = Handler(Looper.getMainLooper())
@@ -255,6 +264,7 @@ class SessionSearchState(
         lastAll = all
         lastExtras = rawExtras
         lastPaintQuery = q
+        paintedQuery = q
         val matched =
             if (q.isEmpty()) {
                 all.sortedByDescending { it.updatedAt }
@@ -383,7 +393,7 @@ fun SessionSearchPage(
             IconButton(onClick = onClose) {
                 Icon(
                     painter = painterResource(R.drawable.ic_arrow_back),
-                    contentDescription = null,
+                    contentDescription = stringResource(R.string.settings_back),
                     tint = scheme.onSurface,
                 )
             }
@@ -411,7 +421,8 @@ fun SessionSearchPage(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
         ) {
-            val q = state.query.trim()
+            // 高亮/路径上下文跟当前 rows 对应的查询走，不用输入框里尚未生效的实时文本。
+            val q = state.paintedQuery
             state.rows.forEach { row ->
                 when (row) {
                     is SessionSearchRow.Session -> {

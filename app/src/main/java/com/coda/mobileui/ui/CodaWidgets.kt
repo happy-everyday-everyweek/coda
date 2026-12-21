@@ -12,6 +12,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -98,6 +99,7 @@ import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PixelGrid
+import com.coda.mobileui.heatCellFor
 import com.coda.mobileui.hitCell
 import com.coda.mobileui.personal.CodaBotProfile
 import com.coda.mobileui.quantileLeveler
@@ -531,10 +533,15 @@ private fun rememberMotionFloat(
 ): Float {
     val value by animateFloatAsState(
         targetValue = target,
-        animationSpec = tween(durationMillis = motionMs, delayMillis = delayMs, easing = easing),
+        animationSpec =
+            if (animate) {
+                tween(durationMillis = motionMs, delayMillis = delayMs, easing = easing)
+            } else {
+                snap()
+            },
         label = "motion-float",
     )
-    return if (animate) value else target
+    return value
 }
 
 /** 跟随目标颜色的过渡值：`animate` 为 false 时直接跳变（首次组合）。 */
@@ -581,7 +588,10 @@ object SendModeView {
     const val BOTTOM_DOT_CENTER_DP: Float = 161f
 }
 
-/** 拖动映射：向上移动即向下选择（与参考一致）。行程按行距四舍五入到最近一档。 */
+/**
+ * 拖动映射：手指上移（deltaY 为负）选更靠前的项（下标变小），下移选更靠后的项
+ * （与参考一致，[SendModeView.MODES] 从上到下 0..2）。行程按行距四舍五入到最近一档。
+ */
 fun sendModeSelectionForDrag(
     baseIndex: Int,
     deltaY: Float,
@@ -629,7 +639,7 @@ class SendModeState {
 
     /** 记录长按起点，用于把手指位移换算成选项。新一轮手势从「未取消」开始。 */
     fun beginDrag() {
-        dragBaseIndex = if (selectedIndex >= 0) selectedIndex else dragBaseIndex
+        dragBaseIndex = selectedIndex.coerceIn(0, SendModeView.MODES.lastIndex)
         if (isCancelling) isCancelling = false
     }
 
@@ -1101,15 +1111,6 @@ private fun applyStrengthDrag(
     if (snapped != currentLevel) onLevel(snapped)
 }
 
-/** 轨道上的一颗星点（x/y 是控件内 px 坐标）。 */
-private data class SliderStar(
-    val x: Float,
-    val y: Float,
-    val radius: Float,
-    val phase: Float,
-    val speed: Float,
-)
-
 /** 粒子：x 是轨道比例，y 是相对轨道中心的 px 偏移，dx/dy 单位 px/s。 */
 private class SliderParticle(
     var x: Float,
@@ -1168,6 +1169,30 @@ private fun advanceSliderParticles(
 /** 轨道宽度兜底：极端情况下宽度为 0 时避免除零。 */
 private fun trackPixelSafe(v: Float): Float = if (v <= 1f) 1f else v
 
+/** 一颗轨道星点的随机种子（0..1，缓存一次，避免每帧重建 38 颗星与 Random）。 */
+private class StarSeed(
+    val fx: Float,
+    val fy: Float,
+    val fr: Float,
+    val phase: Float,
+    val speed: Float,
+)
+
+/** 38 颗固定种子随机分布（与旧实现 Random(7) 的取值顺序一致）。 */
+private val strengthStarSeeds: List<StarSeed> =
+    run {
+        val random = Random(7)
+        List(38) {
+            StarSeed(
+                fx = random.nextFloat(),
+                fy = random.nextFloat(),
+                fr = random.nextFloat(),
+                phase = random.nextFloat() * 6.2832f,
+                speed = 0.5f + random.nextFloat() * 1.1f,
+            )
+        }
+    }
+
 /** 轨道星点：38 颗固定种子随机分布，缓慢闪烁（正弦驱动）。 */
 private fun DrawScope.drawStrengthStars(
     clock: Float,
@@ -1179,20 +1204,14 @@ private fun DrawScope.drawStrengthStars(
     trackHeight: Float,
     dpScale: Float,
 ) {
-    val random = Random(7)
-    repeat(38) {
-        val star =
-            SliderStar(
-                x = left + random.nextFloat() * (right - left),
-                y = centerY + (random.nextFloat() - 0.5f) * trackHeight * 0.72f,
-                radius = (0.8f + random.nextFloat() * 1.7f) * dpScale,
-                phase = random.nextFloat() * 6.2832f,
-                speed = 0.5f + random.nextFloat() * 1.1f,
-            )
+    for (seed in strengthStarSeeds) {
+        val x = left + seed.fx * (right - left)
+        val y = centerY + (seed.fy - 0.5f) * trackHeight * 0.72f
+        val radius = (0.8f + seed.fr * 1.7f) * dpScale
         val alpha =
-            (0.28f + 0.5f * (0.5f + 0.5f * sin(clock * star.speed + star.phase)))
+            (0.28f + 0.5f * (0.5f + 0.5f * sin(clock * seed.speed + seed.phase)))
                 .coerceIn(0f, 1f) * starsAlpha
-        drawCircle(color = color.copy(alpha = alpha), radius = star.radius, center = Offset(star.x, star.y))
+        drawCircle(color = color.copy(alpha = alpha), radius = radius, center = Offset(x, y))
     }
 }
 
@@ -1595,7 +1614,7 @@ private fun usageHeatmapFromDaily(root: JSONObject?): List<List<UsageHeatmapView
         val v = byDate[key] ?: 0L
         // 首周从周日开始、末周补齐到周六：这两段里有日期根本不在统计范围内。
         // 发 null 而不是 level=0 的格子，否则点上去会显示「无活动」。
-        col += usageHeatCellFor(key, first, last, v, levelOf)
+        col += heatCellFor(key, first, last, v, levelOf)
         if (col.size == 7) {
             out += col
             col = mutableListOf()
@@ -1633,20 +1652,6 @@ private fun formatHeatmapDate(cal: Calendar): String {
     val d = cal.get(Calendar.DAY_OF_MONTH)
     return "${cal.get(Calendar.YEAR)}-${if (m < 10) "0$m" else "$m"}-${if (d < 10) "0$d" else "$d"}"
 }
-
-/** 生成热图的一格；不在 [first]..[last] 区间内的日期返回 null（与旧 heatCellFor 同口径）。 */
-private fun usageHeatCellFor(
-    key: String,
-    first: String,
-    last: String,
-    tokens: Long,
-    levelOf: (Long) -> Int,
-): UsageHeatmapView.Cell? =
-    if (key < first || key > last) {
-        null
-    } else {
-        UsageHeatmapView.Cell(levelOf(tokens), tokens, 0, key)
-    }
 
 /** 某格的描述文字（与旧 UsageHeatmapView.describe 同口径）。 */
 internal fun usageHeatmapDescribe(cell: UsageHeatmapView.Cell?): String? {

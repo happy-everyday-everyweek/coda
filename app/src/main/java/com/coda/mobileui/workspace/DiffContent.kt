@@ -28,7 +28,7 @@ private const val FILE_CARD_LINE_LIMIT = 600
 internal enum class DiffMode { DIFF, CONFLICT }
 
 /** 一张文件卡：文件名、内容行与逐行分类（与 [lines] 等长）。 */
-private class DiffGroup(
+private data class DiffGroup(
     val name: String,
     val lines: List<String>,
     val kinds: List<DiffLineKind>,
@@ -165,7 +165,7 @@ internal fun DiffContent(
         if (mode == DiffMode.DIFF) {
             // 统计交给 DiffLines：它维护 hunk 状态，hunk 内的 ---/+++ 内容行不会被漏计（#499）。
             // 分类一次、两处复用（OCR r1）：kinds 统一 classify 后同时喂给 stat 与各卡片着色。
-            val stat = DiffLines.stat(render.lines, render.kinds)
+            val stat = remember(render) { DiffLines.stat(render.lines, render.kinds) }
             val summary =
                 buildString {
                     if (stat.files > 0) append("${stat.files} 个文件 · ")

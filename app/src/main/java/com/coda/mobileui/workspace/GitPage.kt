@@ -86,8 +86,8 @@ class GitPage(
         val readFailed: Boolean = false,
     )
 
-    /** 控制卡要展示的一组文案与按钮。 */
-    private class Control(
+    /** 控制卡要展示的一组文案与按钮（data class：内容相同则 AnimatedContent 不重播过渡）。 */
+    private data class Control(
         val title: String,
         val subtitle: String?,
         val actions: List<Pair<String, () -> Unit>>,
@@ -150,6 +150,11 @@ class GitPage(
 
     init {
         canvas.onPick = { commit -> pick(commit) }
+        canvas.onClearPick = {
+            picked = null
+            canvas.selected = null
+            rebuildControl()
+        }
     }
 
     override fun onShown() {
@@ -1274,6 +1279,8 @@ class GitPage(
                 Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
                     AnimatedContent(
                         targetState = control,
+                        // 文案相同就不重播过渡（按钮 lambda 每次重建都是新实例，不能靠 data class 相等）。
+                        contentKey = { it?.let { c -> Triple(c.title, c.subtitle, c.actions.map { a -> a.first }) } },
                         transitionSpec = {
                             // 新卡从下方 8dp 淡入，旧卡同时淡出：状态切换不该是一下子换掉内容。
                             (fadeIn(tween(Motion.PANEL_MS.toInt())) + slideInVertically { it / 4 }) togetherWith
@@ -1282,7 +1289,12 @@ class GitPage(
                         label = "gitControl",
                     ) { state ->
                         if (state != null) {
-                            ControlCard(state = state, onHeight = { controlHeight = it })
+                            // 过渡期间旧卡还在淡出：禁掉它的按钮，避免点到过期操作（#535）。
+                            ControlCard(
+                                state = state,
+                                enabled = state === control,
+                                onHeight = { controlHeight = it },
+                            )
                         }
                     }
                 }
@@ -1295,6 +1307,7 @@ class GitPage(
     @Suppress("FunctionName")
     private fun ControlCard(
         state: Control,
+        enabled: Boolean,
         onHeight: (Int) -> Unit,
     ) {
         val scheme = MaterialTheme.colorScheme
@@ -1338,6 +1351,7 @@ class GitPage(
                                 text = action.first,
                                 filled = index == 0 && state.filled,
                                 fontSize = size,
+                                enabled = enabled,
                                 modifier = Modifier.weight(1f).height(42.dp),
                             ) {
                                 action.second()
