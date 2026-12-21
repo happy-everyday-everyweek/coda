@@ -10,6 +10,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
@@ -82,7 +83,9 @@ fun rememberBlurEffective(key: String): Boolean {
 fun rememberBlurRadiusPx(): Float {
     val context = LocalContext.current
     val store = remember(context) { SettingsStore.get(context) }
-    val index = store.blurStrengthIndex.coerceIn(SettingsStore.BLUR_STRENGTH_DP.indices)
+    // 读 blurRevision 以便切换模糊强度后立即重组（与 rememberBlurEffective 同口径）。
+    val revision = store.blurRevision
+    val index = remember(revision) { store.blurStrengthIndex }.coerceIn(SettingsStore.BLUR_STRENGTH_DP.indices)
     val density = LocalDensity.current.density
     return SettingsStore.BLUR_STRENGTH_DP[index] * density
 }
@@ -113,15 +116,26 @@ fun Modifier.codaGlassSurface(
             base
         }
     }
-    return this.drawBackdrop(
-        backdrop = backdrop!!,
-        shape = { shape },
-        effects = { blur(blurRadiusPx) },
-        highlight = if (glassEnabled) ({ Highlight.Default }) else null,
-        shadow = null,
-        innerShadow = null,
-        onDrawSurface = {
-            drawRect(surface.copy(alpha = if (glassEnabled) 0.55f else 0.80f))
-        },
-    )
+    // backdrop 1.0.2 的 DrawBackdropNode 覆盖了 shouldAutoInvalidate = false（1.0.4 才移除，
+    // 即 upstream「Fix drawing may not update」）：参数（blurRadiusPx / glassEnabled / shape /
+    // surface）变化时 DrawBackdropElement.update 只更新 renderEffect 而不 invalidateDraw，
+    // 画面可能不刷新直到别的失效。这里在 drawBackdrop 外层挂一个捕获这些参数的
+    // drawWithContent（默认 shouldAutoInvalidate=true）：参数变化 → 重组 → 节点 update →
+    // 自动 invalidateDraw 整条 draw 链，drawBackdrop 的 renderEffect 更新才被真正画出来。
+    val invalidationParams = listOf(blurRadiusPx, glassEnabled, surface, shape, backdrop)
+    return this
+        .drawWithContent {
+            // 列表只用于让 lambda 身份随参数变化（恒真判断保住捕获，不是业务条件）。
+            if (invalidationParams.isNotEmpty()) drawContent()
+        }.drawBackdrop(
+            backdrop = backdrop!!,
+            shape = { shape },
+            effects = { blur(blurRadiusPx) },
+            highlight = if (glassEnabled) ({ Highlight.Default }) else null,
+            shadow = null,
+            innerShadow = null,
+            onDrawSurface = {
+                drawRect(surface.copy(alpha = if (glassEnabled) 0.55f else 0.80f))
+            },
+        )
 }

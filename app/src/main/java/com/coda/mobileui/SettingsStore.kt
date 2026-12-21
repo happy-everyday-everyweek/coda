@@ -207,7 +207,10 @@ class SettingsStore private constructor(
     /** 模糊强度档位（对应 BLUR_STRENGTH_NAMES 的下标：轻 / 标准 / 强）。 */
     var blurStrengthIndex: Int
         get() = readInt(KEY_BLUR_STRENGTH, DEFAULT_BLUR_STRENGTH_INDEX).coerceIn(BLUR_STRENGTH_NAMES.indices)
-        set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
+        set(value) {
+            writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
+            blurRevisionState.value = blurRevisionState.value + 1
+        }
 
     /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
     fun blurSettingsAvailable(): Boolean = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
