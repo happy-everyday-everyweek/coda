@@ -32,6 +32,20 @@ class SettingsRowInventoryTest {
         return null
     }
 
+    /** `app/src/main` 目录（与 [source] 同一套向上查找，找不到就报错）。 */
+    private val mainDir: File by lazy {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (dir != null) {
+            val candidate = File(dir, "app/src/main/res/values/strings.xml")
+            if (candidate.isFile) return@lazy File(dir, "app/src/main")
+            dir = dir.parentFile
+        }
+        error("cannot locate app/src/main from ${File(".").absolutePath}")
+    }
+
+    /** `app/src/main/java` 下的全部 Kotlin 源码（#1136 之后 UI 只在这里）。 */
+    private fun mainKotlinSources(): List<File> = File(mainDir, "java").walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+
     private val settingsData: String by lazy {
         source("app/src/main/java/com/coda/mobileui/SettingsData.kt")
             ?: error("SettingsData.kt 未找到")
@@ -423,16 +437,39 @@ class SettingsRowInventoryTest {
         }
     }
 
-    /** 删了字符串就得删调用点：布局与代码里不能再引用这些 key。 */
+    /**
+     * 删了字符串就得删调用点：代码里不能再引用这些 key。
+     *
+     * #1136 迁移后 UI 全部是 Compose，旧的 `view_strength_card.xml` / `view_model_list.xml`
+     * 已随 `res/layout` 一并删除；引用点只可能出现在 `app/src/main/java` 的 Kotlin 源码里。
+     * 这里扫整份主源码（`R.string.<key>` 与 `getString(R.string.<key>)` 两种写法都覆盖），
+     * 并顺带确认 `res/layout` 确实为空——否则「没有调用点」可能只是布局被搬走了。
+     */
     @Test
     fun deletedHintStringsHaveNoCallSites() {
-        val layouts =
-            listOf(
-                "app/src/main/res/layout/view_strength_card.xml",
-                "app/src/main/res/layout/view_model_list.xml",
-            ).joinToString("\n") { source(it) ?: error("$it 未找到") }
-        listOf("model_panel_default_desc").forEach { key ->
-            assertFalse("布局里不该再引用已删除的 $key", layouts.contains("@string/$key"))
+        val layoutDir = File(mainDir, "res/layout")
+        val layouts = layoutDir.listFiles { file -> file.extension == "xml" } ?: emptyArray()
+        assertTrue("res/layout 下不应再有布局 XML，实际：${layouts.map { it.name }}", layouts.isEmpty())
+
+        val sources = mainKotlinSources()
+        assertTrue("主源码不应为空（路径定位失败？）", sources.isNotEmpty())
+        listOf("model_panel_default_desc", "run_target_local_note").forEach { key ->
+            val callers =
+                sources.filter { file ->
+                    val text = file.readText()
+                    text.contains("R.string.$key") || text.contains("@string/$key")
+                }
+            assertTrue(
+                "不该再有已删除的 $key 的调用点，实际：${callers.map { it.name }}",
+                callers.isEmpty(),
+            )
+        }
+        // 字符串资源本身也必须已删（两个语言各一份），否则「删了字符串」只是假象。
+        listOf("values/strings.xml", "values-en/strings.xml").forEach { locale ->
+            val xml = source("app/src/main/res/$locale") ?: error("$locale 未找到")
+            listOf("model_panel_default_desc", "run_target_local_note").forEach { key ->
+                assertFalse("$locale 里不该再有 $key", xml.contains("name=\"$key\""))
+            }
         }
     }
 
@@ -441,6 +478,10 @@ class SettingsRowInventoryTest {
      *
      * 这块的语义要对齐 Codex：进入 Max 档整行隐去、只显示这句提示，
      * 2.5 秒后回到常规布局。它不是在复述标题，而是告知「这一档会更快消耗额度」。
+     *
+     * #1136 迁移后提示不再是 `view_strength_card.xml` 里的 `@+id/strength_hint` 视图：
+     * 文案在 `ui/MainScreen.kt` 的强度页里按 `state.strengthHint` 换成提示文本，
+     * 状态在 `ui/MainUi.kt`，开关与 2.5 秒回落仍在 `MainActivity.onStrengthChanged`。
      */
     @Test
     fun maxTierHintIsKept() {
@@ -448,12 +489,23 @@ class SettingsRowInventoryTest {
             .forEach { (locale, text) ->
                 val xml = source("app/src/main/res/$locale") ?: error("$locale 未找到")
                 assertTrue("$locale 应保留 strength_hint", xml.contains("name=\"strength_hint\""))
+                assertTrue("$locale 的 strength_hint 文案不能改：$text", xml.contains(">$text<"))
             }
-        val layout = source("app/src/main/res/layout/view_strength_card.xml") ?: error("布局未找到")
-        assertTrue("布局应有 strength_hint 视图", layout.contains("@+id/strength_hint"))
+        // 展示点：强度页在 state.strengthHint 为真时只显示提示文案（整行隐去档位/模型名）。
+        val screen = source("app/src/main/java/com/coda/mobileui/ui/MainScreen.kt") ?: error("MainScreen.kt 未找到")
+        val hintAt = screen.indexOf("state.strengthHint")
+        assertTrue("强度页必须按 state.strengthHint 切换显示", hintAt >= 0)
+        assertTrue("提示文本必须引用 R.string.strength_hint", screen.contains("stringResource(R.string.strength_hint)"))
+        // 状态位在 MainUi：默认关，Max 档时由 MainActivity 打开、2.5 秒后关。
+        val ui = source("app/src/main/java/com/coda/mobileui/ui/MainUi.kt") ?: error("MainUi.kt 未找到")
+        assertTrue("MainUi 应有 strengthHint 状态", ui.contains("var strengthHint by mutableStateOf(false)"))
         val main = source("app/src/main/java/com/coda/mobileui/MainActivity.kt") ?: error("MainActivity 未找到")
-        assertTrue("应该引用 strength_hint 视图", main.contains("R.id.strength_hint"))
-        assertTrue("进入 Max 档应走 syncWithHint", main.contains("syncWithHint"))
+        assertTrue("进入 Max 档应置 ui.strengthHint = isMax", main.contains("ui.strengthHint = isMax"))
+        assertTrue("离开 Max 档 / 超时后应清掉提示", main.contains("ui.strengthHint = false"))
+        assertTrue("Max 档判定取 StrengthSliderView.LEVELS 的末档", main.contains("StrengthSliderView.LEVELS.size - 1"))
+        assertTrue("提示应在 2.5 秒后自动回落", main.contains("2_500L"))
+        // 旧 View 的 id 引用不该再回到代码里（视图已随布局删除）。
+        assertFalse("MainActivity 不应再引用已删除的 R.id.strength_hint", main.contains("R.id.strength_hint"))
     }
 
     /**
