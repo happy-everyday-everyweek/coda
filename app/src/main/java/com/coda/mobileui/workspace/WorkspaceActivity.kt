@@ -1,47 +1,89 @@
 package com.coda.mobileui.workspace
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
-import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.ImageButton
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.coda.mobileui.BaseActivity
-import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.R
-import com.coda.mobileui.applyBottomInsetWithIme
-import com.coda.mobileui.applyTopSystemBarInset
+import com.coda.mobileui.bottomSafeInsetPx
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
-import com.coda.mobileui.padForBottomSafeInset
 import com.coda.mobileui.setupEdgeToEdge
 import com.coda.mobileui.topSafeInsetPx
+import com.coda.mobileui.ui.ComposeCodaSheet
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
-import kotlin.math.roundToInt
 
 /**
  * 标签页容器。
  *
- * 页面内容由各标签自行渲染，容器负责装配、切换、历史前进后退与状态存取。
+ * 页面内容由各标签自行渲染（#1136 起是 Compose），容器负责装配、切换、历史前进后退与
+ * 状态存取。底栏、标签总览、状态提示与弹出卡片也都在 Compose 里绘制，容器只保留
+ * 标签集合、历史与持久化这些状态。
  */
 class WorkspaceActivity : BaseActivity() {
     private val tag = "WorkspaceActivity"
@@ -63,9 +105,6 @@ class WorkspaceActivity : BaseActivity() {
         private val terminalBarForeground = 0xFFE0E0E0.toInt()
         private val terminalBarDivider = 0xFF2A2A2A.toInt()
         private val terminalBarPill = 0xFF1F1F1F.toInt()
-
-        /** 编辑器高亮的合并窗口：输入停顿这么久之后才重扫一遍。 */
-        private const val HIGHLIGHT_DEBOUNCE_MS = 120L
 
         /**
          * 打开工作区。
@@ -102,51 +141,40 @@ class WorkspaceActivity : BaseActivity() {
     lateinit var env: LinuxEnv
         private set
 
-    private val tabs = mutableListOf<OpenTab>()
+    private val tabs = mutableStateListOf<OpenTab>()
     private val history = ArrayDeque<String>()
     private val ahead = ArrayDeque<String>()
     private val worker = Executors.newFixedThreadPool(3)
     private val main = Handler(Looper.getMainLooper())
 
-    /** 底部工具条，标签页用它避让底部区域。 */
-    lateinit var bottomBar: View
-        private set
+    /** 底栏状态版本：历史/前进/标签数变化时自增，驱动 Compose 重组。 */
+    private var barTick by mutableIntStateOf(0)
+
+    /** 当前标签 id。 */
+    private var activeId by mutableStateOf<String?>(null)
+
+    /** 标签总览是否展开。 */
+    private var overviewVisible by mutableStateOf(false)
+
+    /** 顶部状态提示；null 表示不显示。 */
+    private var statusText by mutableStateOf<String?>(null)
+
+    /** 边缘右滑退出中的状态：Compose 侧据此播放滑出动画并结束页面。 */
+    private var exiting by mutableStateOf(false)
+
+    /** 「刷新当前标签」的压暗回亮：自增触发一次闪动。 */
+    private var refreshTick by mutableIntStateOf(0)
+
+    /** 进入时的跟手比例（0 = 没拖过，走完整展开）。 */
+    private val startFraction by lazy { intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f) }
 
     /**
-     * 底栏实测高度；首次布局前 height 还是 0，回退到名义高度（#559）。
+     * 底栏名义高度（含分隔线与底部系统栏避让）。
      *
-     * restoreTabs 期间页面在 onShown 里就要拿它算底部留白，
-     * 那时布局还没发生，返回 0 会让最后一行被底栏盖住。
+     * 页面在 onShown 里就要拿它算底部留白；Compose 下底栏高度由常量与系统栏高度直接得出，
+     * 不再等一次布局测量。
      */
-    fun bottomBarHeight(): Int {
-        val nominal = dp(BOTTOM_BAR_DP + BOTTOM_BAR_DIVIDER_DP)
-        return if (::bottomBar.isInitialized) bottomBar.height.takeIf { it > 0 } ?: nominal else nominal
-    }
-
-    /**
-     * 把一次重活推迟到输入停顿后再做，期间重复请求只保留最后一次。
-     *
-     * 编辑器用它在改动后合并重扫：每敲一个字都整篇上色没有必要，合并到一次更省。
-     */
-    fun scheduleHighlight(task: Runnable) {
-        main.removeCallbacks(task)
-        main.postDelayed(task, HIGHLIGHT_DEBOUNCE_MS)
-    }
-
-    private lateinit var container: FrameLayout
-    private lateinit var pageHost: FrameLayout
-    private lateinit var backButton: ImageButton
-    private lateinit var aheadButton: ImageButton
-    private lateinit var countButton: TextView
-    private lateinit var statusView: TextView
-    private lateinit var dividerLine: View
-
-    /** 底栏里的图标按钮，切页换配色时统一改它们的着色。 */
-    private val toolButtons = mutableListOf<ImageButton>()
-
-    private var activeId: String? = null
-    private var overview: View? = null
-    private var overviewGrid: LinearLayout? = null
+    fun bottomBarHeight(): Int = dp(BOTTOM_BAR_DP + BOTTOM_BAR_DIVIDER_DP) + bottomSafeInsetPx()
 
     private var envState = 0
     private val envWaiters = mutableListOf<(Boolean) -> Unit>()
@@ -174,16 +202,13 @@ class WorkspaceActivity : BaseActivity() {
         // 存储彻底不可写时给出可见说明而不是崩溃（#764）：root() 不再硬抛，
         // 但用户必须知道文件读写会失败，否则看到的是「操作没反应」。
         Workspaces.storageError?.let {
-            android.widget.Toast
-                .makeText(this, it, android.widget.Toast.LENGTH_LONG)
-                .show()
+            Toast.makeText(this, it, Toast.LENGTH_LONG).show()
         }
-        setContentView(buildContainer())
+        setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         restoreTabs()
-        // 入场完全由上面的 translationX 负责：关掉平台默认的 Activity 转场，
+        // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
         // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
         overridePendingTransition(0, 0)
-        enterFromDrawerShape()
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -200,7 +225,7 @@ class WorkspaceActivity : BaseActivity() {
      * 与手势返回的行为不一致。
      */
     private fun handleBack() {
-        if (overview != null) {
+        if (overviewVisible) {
             hideOverview()
             return
         }
@@ -289,7 +314,7 @@ class WorkspaceActivity : BaseActivity() {
                             .getOrDefault(false)
                     main.post {
                         // destroy 后 worker 任务仍可能跑完（shutdown 不中断在途任务）：
-                        // 这里若照常回调，waiter 们会去碰已 detach 的视图。
+                        // 这里若照常回调，waiter 们会去碰已销毁的页面。
                         if (isFinishing || isDestroyed) return@post
                         envState = if (ok) 2 else -1
                         hideStatus()
@@ -344,8 +369,7 @@ class WorkspaceActivity : BaseActivity() {
         }
         persist()
         Workspaces.select(this, target)
-        for (entry in tabs) {
-            pageHost.removeView(entry.page.view)
+        for (entry in tabs.toList()) {
             entry.page.onClosed()
             releaseEditorBuffer(entry.data.state)
         }
@@ -360,207 +384,6 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     // ---------------------------------------------------------------- 装配
-
-    /**
-     * 进入工作区的动画：页面从右侧推入，与跟手预览完全同一侧、同一尺寸。
-     *
-     * 容器始终全宽、只布局一次，用平移来展开：从手指已经拖出的比例接着滑到 0。
-     * 松手时预览占的是屏幕右侧 [fraction] 宽度，这里也从右侧同一位置起步，
-     * 两块矩形重合，才谈得上「接着展开」。时长与缓动统一取 [Motion]。
-     */
-    private fun enterFromDrawerShape() {
-        val screenWidth = resources.displayMetrics.widthPixels
-        if (screenWidth <= 0) return
-        // 跟手比例由入口通过 Intent 传入；没有再回落到完整展开。
-        val fraction = intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f)
-        container.layoutParams = container.layoutParams.apply { width = MATCH }
-        container.requestLayout()
-        if (fraction >= 1f) {
-            container.translationX = 0f
-            return
-        }
-        container.translationX = screenWidth * (1f - fraction)
-        container
-            .animate()
-            .translationX(0f)
-            .setDuration((Motion.LARGE_MS * (1f - fraction)).toLong().coerceAtLeast(Motion.SETTLE_MS))
-            .setInterpolator(Motion.standard)
-            .start()
-    }
-
-    private fun buildContainer(): View {
-        container =
-            FrameLayout(this).apply {
-                // 底色由 applyChromePalette 按当前页面决定，这里先不留默认色。
-            }
-
-        pageHost =
-            FrameLayout(this).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-            }
-        // 状态栏避让。不能用 applyTopSystemBarInset：沉浸式下 WindowInsets 会返回 0，
-        // 那样页面内容会顶到屏幕最上面、被状态栏与挖孔压住（这是工作区之前的实际情况）。
-        // 这里改用固定高度（状态栏与挖孔取较大者），与聊天页顶栏同一套口径。
-        // 内边距加在 pageHost 而不是各页面里，所有页面一次性都避让到。
-        pageHost.setPadding(0, topSafeInsetPx(), 0, 0)
-        container.addView(pageHost)
-
-        val bottom =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
-            }
-        dividerLine = line()
-        bottom.addView(dividerLine)
-        bottom.addView(toolRow())
-        // 底部工具栏也要让开系统导航栏：否则最下面一行按钮会被手势条压住。
-        bottom.padForBottomSafeInset()
-        bottomBar = bottom
-        container.addView(bottom)
-        applyChromePalette()
-
-        statusView =
-            TextView(this).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(onSurfaceVariant)
-                setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_tool_card)
-                visibility = View.GONE
-                layoutParams =
-                    FrameLayout
-                        .LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                        // container 没有顶部安全区，状态芯片要自己让开状态栏/挖孔（#558）。
-                        .apply { topMargin = dp(16f) + topSafeInsetPx() }
-            }
-        container.addView(statusView)
-        container.applyBottomInsetWithIme()
-        return container
-    }
-
-    private fun toolRow(): View {
-        val row =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MATCH, dp(BOTTOM_BAR_DP))
-            }
-        backButton = toolButton(R.drawable.ic_arrow_back, "返回") { handleBack() }
-        aheadButton = toolButton(R.drawable.ic_arrow_forward, "前进") { if (ahead.isNotEmpty()) stepAhead() }
-        row.addView(slot(backButton))
-        row.addView(slot(aheadButton))
-        val addButton = toolButton(R.drawable.ic_add, "新建标签页") { showNewTabSheet() }
-        val moreButton = toolButton(R.drawable.ic_more_vert, "更多操作") { showMenu() }
-        row.addView(slot(addButton))
-        countButton =
-            TextView(this).apply {
-                text = "1"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                gravity = Gravity.CENTER
-                isClickable = true
-                setOnClickListener { toggleOverview() }
-                setOnLongClickListener {
-                    activeId?.let { showTabActions(it) }
-                    true
-                }
-                layoutParams = FrameLayout.LayoutParams(dp(40f), dp(28f), Gravity.CENTER)
-            }
-        row.addView(slot(countButton))
-        row.addView(slot(moreButton))
-        // 只登记底栏自己的按钮：toolButton 也被标签总览的头部用到，在那里换色会把
-        // 总览面板里的关闭图标改成深灰，在面板底色上看不见。
-        toolButtons += listOf(backButton, aheadButton, addButton, moreButton)
-        return row
-    }
-
-    /**
-     * 顶栏（状态栏区域）与底栏的配色跟随当前页面。
-     *
-     * 状态栏是隐藏的，顶部那条安全区露出的是容器底色：终端页必须一起转黑，否则会在
-     * 终端顶上留一条白色，与整片黑色割裂。其余页面用主题的 surface 与卡片色。
-     */
-    private fun applyChromePalette() {
-        if (!::bottomBar.isInitialized) return
-        val terminal = tabs.firstOrNull { it.data.id == activeId }?.page?.kind == WorkspaceTabs.TERMINAL
-        val background = if (terminal) terminalBarBackground else surfaceContainerLow
-        val foreground = if (terminal) terminalBarForeground else onSurfaceVariant
-        container.setBackgroundColor(if (terminal) terminalBarBackground else surface)
-        bottomBar.setBackgroundColor(background)
-        dividerLine.setBackgroundColor(if (terminal) terminalBarDivider else outline)
-        countButton.setTextColor(foreground)
-        countButton.background = pill(if (terminal) terminalBarPill else surfaceContainerHigh)
-        for (button in toolButtons) button.setColorFilter(foreground)
-    }
-
-    private fun slot(child: View): View =
-        FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
-            addView(child)
-        }
-
-    private fun toolButton(
-        iconRes: Int,
-        /** 读屏名称（#87）：纯图标按钮必须有，否则 TalkBack 只报「按钮」。 */
-        label: String,
-        click: () -> Unit,
-    ): ImageButton =
-        ImageButton(this).apply {
-            setImageResource(iconRes)
-            contentDescription = label
-            // 默认按主题前景着色：底栏会在切页时再覆盖，标签总览头部的图标则用这个默认值。
-            setColorFilter(onSurface)
-            background = null
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            // 触控区 48dp、图标视觉仍靠 padding 收在中间（#87）：
-            // 扩大可点区域而不是放大图标。
-            val size = dp(48f)
-            layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
-            minimumWidth = size
-            minimumHeight = size
-            setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
-            setOnClickListener { click() }
-            // 底栏图标很密，按下只做轻微缩放、不做透明度：缩放在 40dp 的方块里最清楚。
-            setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v
-                            .animate()
-                            .scaleX(0.88f)
-                            .scaleY(0.88f)
-                            .setDuration(Motion.TAP_MS)
-                            .setInterpolator(Motion.standard)
-                            .start()
-                    }
-
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v
-                            .animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(Motion.SETTLE_MS)
-                            .setInterpolator(Motion.settle)
-                            .start()
-                    }
-                }
-                false
-            }
-        }
-
-    private fun line(): View =
-        View(this).apply {
-            // OCR low #561：dp() 是 toInt() 截断，0.7dp 在 1x 密度下变 0px，
-            // 发丝分割线直接消失。四舍五入并保底 1px。
-            val hairline = (0.7f * resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
-            layoutParams = LinearLayout.LayoutParams(MATCH, hairline)
-        }
-
-    private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
-        android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(8f).toFloat()
-            setColor(fill)
-        }
-
-    // ---------------------------------------------------------------- 标签
 
     private fun restoreTabs() {
         // 路径回落与迁移失败必须让用户看到（#93）：否则文件「消失」了却没有任何解释。
@@ -611,7 +434,6 @@ class WorkspaceActivity : BaseActivity() {
                 val placeholder = tabs.firstOrNull()
                 tabs.clear()
                 placeholder?.let {
-                    pageHost.removeView(it.page.view)
                     // 占位页 onShown 时把 stateListener 挂上了进程级 ZController，
                     // 不调 onClosed 摘掉就强引用 OverviewPage→Activity，
                     // 每次带存档冷启动/切根都泄漏整个 Activity（#802）。
@@ -630,17 +452,13 @@ class WorkspaceActivity : BaseActivity() {
                     // 清除同样在守卫内：旧根的迟到 onError 不得抹新恢复的脏标志。
                     persistDroppedDuringRestore = false
                 }
-                com.coda.mobileui.core.AppLog
-                    .w("WorkspaceTabs", "恢复标签失败，保留概览页")
+                AppLog.w("WorkspaceTabs", "恢复标签失败，保留概览页")
             },
         )
     }
 
     private fun attach(data: WorkspaceTab): OpenTab {
         val page = createPage(data)
-        val view = page.view
-        view.visibility = View.GONE
-        pageHost.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
         return OpenTab(data, page)
     }
 
@@ -683,9 +501,7 @@ class WorkspaceActivity : BaseActivity() {
     ) {
         // 入口统一把关：文件页的「以文本打开」也会走到这里，不能只在列表层限制。
         blockedEditorReason(File(path))?.let {
-            android.widget.Toast
-                .makeText(this, it, android.widget.Toast.LENGTH_SHORT)
-                .show()
+            Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
             return
         }
         val existing =
@@ -718,7 +534,7 @@ class WorkspaceActivity : BaseActivity() {
             // 被顶替的预览标签可能有未保存编辑（改动即转常驻，但 200ms 判脏去抖
             // 与在途保存都没承诺转成功）：同 closeTab 一致先问过再扔（OCR medium）。
             // 移除必须放进确认后的路径：先 remove 再问的话，用户一拒绝
-            // 标签就从 tabs 里消失了而视图还挂在 pageHost 上，状态对不上。
+            // 标签就从 tabs 里消失了，状态对不上。
             val oldPage = old.page as? FilesPage
             if (oldPage != null && oldPage.hasUnsavedEditor()) {
                 oldPage.requestLeaveEditor { canLeave ->
@@ -749,7 +565,6 @@ class WorkspaceActivity : BaseActivity() {
         preview: Boolean,
         path: String,
     ) {
-        pageHost.removeView(old.page.view)
         old.page.onClosed()
         releaseEditorBuffer(old.data.state)
         history.remove(old.data.id)
@@ -866,7 +681,6 @@ class WorkspaceActivity : BaseActivity() {
         val slot = tabs.indexOfFirst { it.data.preview }
         if (slot >= 0) {
             val old = tabs.removeAt(slot)
-            pageHost.removeView(old.page.view)
             old.page.onClosed()
             releaseEditorBuffer(old.data.state)
             history.remove(old.data.id)
@@ -900,7 +714,6 @@ class WorkspaceActivity : BaseActivity() {
         val entry = tabs.firstOrNull { it.data.id == id } ?: return false
         if (!PreviewPromotion.promote(entry.data)) return false
         updateBar()
-        if (overview != null) fillGrid()
         persist()
         return true
     }
@@ -944,7 +757,6 @@ class WorkspaceActivity : BaseActivity() {
         ahead.clear()
         setActive(id)
         persist()
-        if (overview != null) fillGrid()
     }
 
     /** 不记历史的切换。 */
@@ -952,22 +764,8 @@ class WorkspaceActivity : BaseActivity() {
         val next = tabs.firstOrNull { it.data.id == id } ?: return
         if (activeId != id) {
             tabs.firstOrNull { it.data.id == activeId }?.let { previous ->
-                previous.page.view.visibility = View.GONE
                 previous.page.onHidden()
             }
-            next.page.view.visibility = View.VISIBLE
-            // 轻量淡入：切页时给一次明确的"内容换了"的反馈，不做位移动画以免与
-            // 各页自身的滚动位置打架。
-            next.page.view
-                .animate()
-                .cancel()
-            next.page.view.alpha = 0f
-            next.page.view
-                .animate()
-                .alpha(1f)
-                .setDuration(Motion.SETTLE_MS)
-                .setInterpolator(Motion.standard)
-                .start()
             activeId = id
             next.page.onShown()
         }
@@ -1005,10 +803,6 @@ class WorkspaceActivity : BaseActivity() {
         val index = tabs.indexOfFirst { it.data.id == id }
         if (index < 0) return
         val entry = tabs.removeAt(index)
-        entry.page.view
-            .animate()
-            .cancel()
-        pageHost.removeView(entry.page.view)
         entry.page.onClosed()
         releaseEditorBuffer(entry.data.state)
         history.remove(id)
@@ -1025,9 +819,6 @@ class WorkspaceActivity : BaseActivity() {
         }
         updateBar()
         persist()
-        // 总览就是标签管理页：关掉标签后必须重建网格，否则卡片仍停在原处，
-        // 点关闭看起来像没反应。
-        if (overview != null) fillGrid()
     }
 
     private fun closeOthers(keep: String) {
@@ -1084,31 +875,9 @@ class WorkspaceActivity : BaseActivity() {
         }
     }
 
+    /** 底栏状态变化：自增版本号驱动 Compose 重组。 */
     private fun updateBar() {
-        val canBack = history.isNotEmpty()
-        backButton.isEnabled = canBack
-        // 可用/禁用不再直接跳到目标值：淡一下，眼睛能看出"能点了"这件事发生了变化。
-        fadeToolButton(backButton, if (canBack) 1f else 0.35f)
-        val canAhead = ahead.isNotEmpty()
-        aheadButton.isEnabled = canAhead
-        fadeToolButton(aheadButton, if (canAhead) 1f else 0.35f)
-        countButton.crossFadeText(tabs.size.toString())
-        applyChromePalette()
-    }
-
-    /** 底栏图标的状态切换：透明度过渡，避免一下子跳过去。 */
-    private fun fadeToolButton(
-        button: ImageButton,
-        target: Float,
-    ) {
-        if (button.alpha == target) return
-        button.animate().cancel()
-        button
-            .animate()
-            .alpha(target)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .start()
+        barTick++
     }
 
     // 单线程：连续切标签会连发多次 persist，串行写才不会互相覆盖
@@ -1186,284 +955,15 @@ class WorkspaceActivity : BaseActivity() {
     // ------------------------------------------------------------ 标签总览
 
     private fun toggleOverview() {
-        if (overview != null) hideOverview() else showOverview()
+        if (overviewVisible) hideOverview() else showOverview()
     }
 
     private fun showOverview() {
-        val scrim =
-            FrameLayout(this).apply {
-                setBackgroundColor(0x99000000.toInt())
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                alpha = 0f
-                // OCR low #560：面板以 MATCH/MATCH 铺满整个 scrim 且可点击，
-                // 点击背景永远命中面板，这里的监听器不可能触发，已删除。
-                // 「关闭总览」走标题栏关闭按钮或返回键。
-            }
-        val panel =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(surface)
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                isClickable = true
-            }
-        val header =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                // 概览是覆盖整屏的面板，标题栏必须自己让开状态栏与挖孔
-                setPadding(dp(16f), dp(14f) + topSafeInsetPx(), dp(10f), dp(8f))
-            }
-        header.addView(
-            TextView(this).apply {
-                text = "标签页"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                setTextColor(onSurface)
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            },
-        )
-        header.addView(toolButton(R.drawable.ic_close_lucide, "关闭标签总览") { hideOverview() })
-        panel.addView(header)
-
-        val scroll =
-            ScrollView(this).apply {
-                isFillViewport = true
-                layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
-            }
-        val grid =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12f), 0, dp(12f), dp(16f))
-            }
-        overviewGrid = grid
-        scroll.addView(grid, ViewGroup.LayoutParams(MATCH, WRAP))
-        panel.addView(scroll)
-
-        val footer =
-            FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
-                setPadding(0, dp(8f), 0, dp(20f))
-            }
-        footer.addView(
-            ImageView(this).apply {
-                setImageResource(R.drawable.ic_add)
-                setColorFilter(onPrimary)
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_circle_button)
-                val size = dp(52f)
-                layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
-                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-                setOnClickListener {
-                    hideOverview()
-                    showNewTabSheet()
-                }
-            },
-        )
-        panel.addView(footer)
-
-        fillGrid()
-        scrim.addView(panel)
-        container.addView(scrim)
-        overview = scrim
-        // 遮罩淡入 + 面板轻微上移，给"管理页被拉起"的方向感。
-        panel.translationY = dp(24f).toFloat()
-        scrim
-            .animate()
-            .alpha(1f)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-        panel
-            .animate()
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-    }
-
-    private fun fillGrid() {
-        val grid = overviewGrid ?: return
-        grid.removeAllViews()
-        var index = 0
-        var rowIndex = 0
-        while (index < tabs.size) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (slot in 0 until 2) {
-                val params =
-                    LinearLayout.LayoutParams(0, WRAP, 1f).apply {
-                        if (slot == 0) rightMargin = dp(5f) else leftMargin = dp(5f)
-                    }
-                val entry = tabs.getOrNull(index + slot)
-                if (entry == null) {
-                    row.addView(View(this), params)
-                } else {
-                    row.addView(tabCard(entry), params)
-                }
-            }
-            grid.addView(
-                row,
-                LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10f) },
-            )
-            // 逐行错开入场：网格整体重建时如果一起出现，看着像闪了一下；
-            // 每行晚 24ms 出来，读起来是"卡片一张张落位"。
-            row.alpha = 0f
-            row.translationY = dp(10f).toFloat()
-            row
-                .animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay((rowIndex * 24L).coerceAtMost(180L))
-                .setDuration(Motion.PANEL_MS)
-                .setInterpolator(Motion.standard)
-                .start()
-            rowIndex++
-            index += 2
-        }
-    }
-
-    private fun tabCard(entry: OpenTab): View {
-        val selected = entry.data.id == activeId
-        val card =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14f), dp(12f), dp(10f), dp(14f))
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_tab_card)
-                isClickable = true
-                setOnClickListener {
-                    selectTab(entry.data.id)
-                    hideOverview()
-                }
-            }
-        // 按下轻微缩放：卡片是管理页里唯一的可点对象，给一次即时反馈。
-        // 返回 false 让点击与关闭按钮继续照常派发。
-        card.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v
-                        .animate()
-                        .scaleX(0.97f)
-                        .scaleY(0.97f)
-                        .setDuration(Motion.TAP_MS)
-                        .setInterpolator(Motion.standard)
-                        .start()
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v
-                        .animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(Motion.SETTLE_MS)
-                        .setInterpolator(Motion.settle)
-                        .start()
-                }
-            }
-            false
-        }
-        val head =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-        head.addView(
-            ImageView(this).apply {
-                setImageResource(iconFor(entry.data.kind))
-                setColorFilter(if (selected) primary else onSurfaceVariant)
-                layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { rightMargin = dp(8f) }
-            },
-        )
-        head.addView(
-            TextView(this).apply {
-                text = WorkspaceTabs.labelOf(entry.data)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(if (selected) primary else onSurface)
-                // 预览标签用斜体区分：它会被下一个打开的文件顶替，名字不是"固定"的。
-                if (entry.data.preview) typeface = Typeface.create("sans-serif", Typeface.ITALIC)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            },
-        )
-        head.addView(
-            ImageView(this).apply {
-                setImageResource(R.drawable.ic_close_lucide)
-                contentDescription = "关闭标签"
-                setColorFilter(onSurfaceVariant)
-                // 48dp 触控区（#87）：30dp 的关闭图标很容易误触相邻卡片。
-                val size = dp(48f)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                minimumWidth = size
-                minimumHeight = size
-                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-                setOnClickListener {
-                    // 淡出动画放到关闭确认之后（OCR #821）：脏编辑器会先弹确认，
-                    // 用户取消时卡片若已淡出就永远留在总览里不可见。
-                    // 干净标签立即淡出；脏标签等 canClose 通过再淡出并关闭。
-                    val page = entry.page
-                    if (page is FilesPage && page.hasUnsavedEditor()) {
-                        page.requestLeaveEditor { canClose ->
-                            if (canClose) {
-                                // 保存回调可能晚于总览被收起（OCR r10）：卡片已
-                                // detach 时动画只排队不执行，withEndAction 永远
-                                // 不跑，标签关不掉。detach 就直接关。
-                                if (!card.isAttachedToWindow) {
-                                    closeTabNow(entry.data.id)
-                                    return@requestLeaveEditor
-                                }
-                                card
-                                    .animate()
-                                    .scaleX(0.92f)
-                                    .scaleY(0.92f)
-                                    .alpha(0f)
-                                    .setDuration(Motion.SETTLE_MS)
-                                    .setInterpolator(Motion.standard)
-                                    .withEndAction { closeTabNow(entry.data.id) }
-                                    .start()
-                            }
-                        }
-                        return@setOnClickListener
-                    }
-                    // 先让这张卡缩一下再真正关掉，避免网格里"凭空少一格"
-                    card
-                        .animate()
-                        .scaleX(0.92f)
-                        .scaleY(0.92f)
-                        .alpha(0f)
-                        .setDuration(Motion.SETTLE_MS)
-                        .setInterpolator(Motion.standard)
-                        .withEndAction { closeTab(entry.data.id) }
-                        .start()
-                }
-            },
-        )
-        card.addView(head)
-        val detail = entry.page.subtitle()
-        card.addView(
-            TextView(this).apply {
-                text = if (detail.isNullOrEmpty()) entry.page.title else detail
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(onSurfaceVariant)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                setPadding(0, dp(8f), 0, 0)
-                minLines = 2
-            },
-        )
-        return card
+        overviewVisible = true
     }
 
     private fun hideOverview() {
-        val view = overview ?: return
-        overview = null
-        overviewGrid = null
-        // 淡出后再摘除；期间新开的遮罩以 alpha 动画覆盖，不做等待。
-        view
-            .animate()
-            .alpha(0f)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .withEndAction {
-                if (view.parent === container) container.removeView(view)
-            }.start()
-        view.isClickable = false
+        overviewVisible = false
     }
 
     // -------------------------------------------------------------- 弹出面板
@@ -1473,7 +973,7 @@ class WorkspaceActivity : BaseActivity() {
      *
      * [into] 非空表示就地换页（从标签菜单点"新建标签页"进来），复用那张卡片。
      */
-    private fun showNewTabSheet(into: CodaSheet? = null) {
+    private fun showNewTabSheet(into: ComposeCodaSheet? = null) {
         val kinds =
             listOf(
                 WorkspaceTabs.OVERVIEW,
@@ -1481,75 +981,55 @@ class WorkspaceActivity : BaseActivity() {
                 WorkspaceTabs.GIT,
                 WorkspaceTabs.TERMINAL,
             )
-        // 真正承载这一页的卡片：就地换页时是宿主，否则是稍后新建的那张。
-        // 用一个容器持有，闭包在构建时就能拿到正确的引用。
-        val holder = arrayOfNulls<CodaSheet>(1)
-
-        fun fill(column: LinearLayout) {
-            column.removeAllViews()
+        val sheet = into ?: ComposeCodaSheet(this).title("新建标签页")
+        val rows: @Composable ColumnScope.() -> Unit = {
             for (kind in kinds) {
-                column.addView(
-                    sheetRow(iconFor(kind), WorkspaceTabs.label(kind), describeKind(kind)) {
-                        holder[0]?.dismiss()
-                        createTab(kind, null)
-                    },
-                )
+                WsSheetRow(iconFor(kind), WorkspaceTabs.label(kind), describeKind(kind)) {
+                    sheet.dismiss()
+                    createTab(kind, null)
+                }
             }
         }
         if (into != null) {
-            holder[0] = into
             into.navigate {
                 title("新建标签页")
-                content { column -> fill(column) }
+                content { rows() }
                 primaryAction("关闭") { it.dismiss() }
             }
             return
         }
-        val sheet = CodaSheet(this).title("新建标签页")
-        holder[0] = sheet
-        sheet.content { column -> fill(column) }
+        sheet.content { rows() }
         sheet.show()
     }
 
     private fun showTabActions(
         id: String,
-        into: CodaSheet? = null,
+        into: ComposeCodaSheet? = null,
     ) {
         val label = tabs.firstOrNull { it.data.id == id }?.let { WorkspaceTabs.labelOf(it.data) } ?: "标签"
         // 菜单页就地换到"标签操作"时，宿主是那张已经打开的卡；否则自己新建一张。
-        val holder = arrayOfNulls<CodaSheet>(1)
-
-        fun fill(column: LinearLayout) {
-            column.removeAllViews()
-            column.addView(
-                sheetRow(R.drawable.ic_close_lucide, "关闭标签", null) {
-                    holder[0]?.dismiss()
-                    closeTab(id)
-                },
-            )
-            column.addView(
-                sheetRow(R.drawable.ic_close_lucide, "关闭其他标签", null) {
-                    holder[0]?.dismiss()
-                    closeOthers(id)
-                },
-            )
-            column.addView(
-                sheetRow(R.drawable.ic_add, "新建标签页", null) {
-                    holder[0]?.let { showNewTabSheet(it) }
-                },
-            )
+        val sheet = into ?: ComposeCodaSheet(this).title(label)
+        val rows: @Composable ColumnScope.() -> Unit = {
+            WsSheetRow(R.drawable.ic_close_lucide, "关闭标签", null) {
+                sheet.dismiss()
+                closeTab(id)
+            }
+            WsSheetRow(R.drawable.ic_close_lucide, "关闭其他标签", null) {
+                sheet.dismiss()
+                closeOthers(id)
+            }
+            WsSheetRow(R.drawable.ic_add, "新建标签页", null) {
+                showNewTabSheet(sheet)
+            }
         }
         if (into != null) {
-            holder[0] = into
             into.navigate {
                 title(label)
-                content { column -> fill(column) }
+                content { rows() }
             }
             return
         }
-        val sheet = CodaSheet(this).title(label)
-        holder[0] = sheet
-        sheet.content { column -> fill(column) }
+        sheet.content { rows() }
         sheet.show()
     }
 
@@ -1569,36 +1049,33 @@ class WorkspaceActivity : BaseActivity() {
         // 页面自己的菜单（Git 的提交/分支/拉取/推送、文件页的新建等）之前从未被渲染，
         // 这些动作只能靠控制卡，入口等于不存在。这里合并进同一个菜单。
         val items = baseItems + pageItems.filter { it !in baseItems }
-        val sheet = CodaSheet(this).title(root.name.ifEmpty { "工作区" }).subtitle(root.absolutePath)
-        sheet.content { column ->
-            column.removeAllViews()
+        val sheet = ComposeCodaSheet(this).title(root.name.ifEmpty { "工作区" }).subtitle(root.absolutePath)
+        sheet.content {
             for (item in items) {
-                column.addView(
-                    sheetRow(null, item, null) {
-                        when (item) {
-                            // 这两项原本"关掉菜单再开新卡"，改成同一张卡就地换页
-                            "新建标签页" -> {
-                                showNewTabSheet(sheet)
-                            }
+                WsSheetRow(null, item, null) {
+                    when (item) {
+                        // 这两项原本"关掉菜单再开新卡"，改成同一张卡就地换页
+                        "新建标签页" -> {
+                            showNewTabSheet(sheet)
+                        }
 
-                            "切换工作区目录" -> {
-                                pickRoot(sheet)
-                            }
+                        "切换工作区目录" -> {
+                            pickRoot(sheet)
+                        }
 
-                            else -> {
-                                sheet.dismiss()
-                                when (item) {
-                                    "标签总览" -> showOverview()
-                                    "刷新当前标签" -> refreshActivePage()
-                                    "关闭当前标签" -> activeId?.let { closeTab(it) }
-                                    "关闭其他标签" -> activeId?.let { closeOthers(it) }
-                                    "关闭全部标签" -> closeAll()
-                                    else -> page?.onMenuItem(item)
-                                }
+                        else -> {
+                            sheet.dismiss()
+                            when (item) {
+                                "标签总览" -> showOverview()
+                                "刷新当前标签" -> refreshActivePage()
+                                "关闭当前标签" -> activeId?.let { closeTab(it) }
+                                "关闭其他标签" -> activeId?.let { closeOthers(it) }
+                                "关闭全部标签" -> closeAll()
+                                else -> page?.onMenuItem(item)
                             }
                         }
-                    },
-                )
+                    }
+                }
             }
         }
         sheet.show()
@@ -1606,84 +1083,19 @@ class WorkspaceActivity : BaseActivity() {
 
     /** 刷新当前标签：先压暗再回亮，给一次看得见的确认。 */
     private fun refreshActivePage() {
-        val page = activePage() ?: return
+        if (activePage() == null) return
         // 刷新大多很快，内容原样重画时用户看不出发生过什么。
         // 先轻微压暗再回亮，给一次"确实刷新了"的确认感。
-        val view = page.view
-        view.animate().cancel()
-        view
-            .animate()
-            .alpha(0.55f)
-            .setDuration(Motion.TAP_MS)
-            .setInterpolator(Motion.standard)
-            .withEndAction {
-                page.onMenuItem("刷新")
-                view
-                    .animate()
-                    .alpha(1f)
-                    .setDuration(Motion.PANEL_MS)
-                    .setInterpolator(Motion.standard)
-                    .start()
-            }.start()
+        refreshTick++
     }
 
     /** 选择工作区目录；[into] 非空时就地换页，不再关菜单另开一张。 */
-    private fun pickRoot(into: CodaSheet? = null) {
+    private fun pickRoot(into: ComposeCodaSheet? = null) {
         if (into != null) {
             DirectoryPicker.attachTo(into, this, "选择工作区目录", root) { switchRoot(it) }
         } else {
             DirectoryPicker.show(this, "选择工作区目录", root) { switchRoot(it) }
         }
-    }
-
-    private fun sheetRow(
-        iconRes: Int?,
-        text: String,
-        detail: String?,
-        click: () -> Unit,
-    ): View {
-        val row =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(12f), 0, dp(12f))
-                isClickable = true
-                setOnClickListener { click() }
-                pressFeedback(pressedAlpha = 0.6f)
-            }
-        if (iconRes != null) {
-            row.addView(
-                ImageView(this).apply {
-                    setImageResource(iconRes)
-                    setColorFilter(onSurfaceVariant)
-                    layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { rightMargin = dp(14f) }
-                },
-            )
-        }
-        val texts =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            }
-        texts.addView(
-            TextView(this).apply {
-                this.text = text
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(onSurface)
-            },
-        )
-        if (!detail.isNullOrEmpty()) {
-            texts.addView(
-                TextView(this).apply {
-                    this.text = detail
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(2f), 0, 0)
-                },
-            )
-        }
-        row.addView(texts)
-        return row
     }
 
     private fun describeKind(kind: String): String =
@@ -1717,7 +1129,7 @@ class WorkspaceActivity : BaseActivity() {
 
             MotionEvent.ACTION_MOVE -> {
                 // MOVE 阶段过阈值即接管（#788）：UP 的返回值只说明有子视图
-                // 消费过 DOWN——ScrollView/可点击行/终端几乎恒真，靠它判
+                // 消费过 DOWN——滚动列表/可点击行/终端几乎恒真，靠它判
                 // 「没人要这个手势」等于返回手势永不触发。横向位移明确压过
                 // 纵向时给子视图发 CANCEL 收回序列，自己接管；纵向滚动先过
                 // 阈值则解除武装，列表滚动不受影响（#557 语义保留）。
@@ -1757,16 +1169,353 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun slideOut() {
         // 边缘右滑是容器侧的退出路径：先归位再询问，避免取消后界面停在半滑出状态。
-        container.translationX = 0f
-        guardDirtyEditor {
-            container
-                .animate()
-                .translationX(container.width.toFloat())
-                .setDuration(com.coda.mobileui.Motion.STANDARD)
-                .withEndAction {
-                    container.translationX = 0f
-                    finish()
-                }.start()
+        guardDirtyEditor { exiting = true }
+    }
+
+    // ---------------------------------------------------------------- 界面（Compose）
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun WorkspaceScreen(backdrop: LayerBackdrop) {
+        val context = LocalContext.current
+        val density = LocalDensity.current
+        val scheme = MaterialTheme.colorScheme
+        val topInset = with(density) { context.topSafeInsetPx().toDp() }
+        val bottomInset = with(density) { context.bottomSafeInsetPx().toDp() }
+        val screenWidth = with(density) { context.resources.displayMetrics.widthPixels.toDp() }
+        val terminal = activePage()?.kind == WorkspaceTabs.TERMINAL
+        val pageBackground = if (terminal) Color(terminalBarBackground) else scheme.surface
+        val barBackground = if (terminal) Color(terminalBarBackground) else scheme.surfaceContainerLow
+        val barForeground = if (terminal) Color(terminalBarForeground) else scheme.onSurfaceVariant
+        val barDivider = if (terminal) Color(terminalBarDivider) else scheme.outlineVariant
+        val barPill = if (terminal) Color(terminalBarPill) else scheme.surfaceContainerHigh
+
+        // 入场：从手指已经拖出的比例接着滑到 0；退场：整体滑到屏幕右侧再结束页面。
+        var entered by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { entered = true }
+        val offsetX by animateFloatAsState(
+            targetValue =
+                if (exiting) {
+                    screenWidth.value
+                } else if (entered) {
+                    0f
+                } else {
+                    screenWidth.value * (1f - startFraction)
+                },
+            animationSpec =
+                tween(
+                    durationMillis =
+                        if (exiting) {
+                            com.coda.mobileui.Motion.STANDARD.toInt()
+                        } else {
+                            (Motion.LARGE_MS * (1f - startFraction)).toLong().coerceAtLeast(Motion.SETTLE_MS).toInt()
+                        },
+                ),
+            label = "workspaceSlide",
+        )
+        LaunchedEffect(exiting) {
+            if (exiting) {
+                delay(com.coda.mobileui.Motion.STANDARD)
+                finish()
+            }
+        }
+
+        // 「刷新当前标签」的压暗回亮。
+        var flash by remember { mutableStateOf(false) }
+        LaunchedEffect(refreshTick) {
+            if (refreshTick > 0) {
+                flash = true
+                delay(Motion.TAP_MS)
+                activePage()?.onMenuItem("刷新")
+                flash = false
+            }
+        }
+        val pageAlpha by animateFloatAsState(
+            targetValue = if (flash) 0.55f else 1f,
+            animationSpec = tween(durationMillis = if (flash) Motion.TAP_MS.toInt() else Motion.PANEL_MS.toInt()),
+            label = "refreshFlash",
+        )
+
+        // 读一下底栏版本号：历史/前进/标签数变化时让底栏与总览重组。
+        val bar = barTick
+        val active = tabs.firstOrNull { it.data.id == activeId }
+        val canBack = bar >= 0 && history.isNotEmpty()
+        val canAhead = bar >= 0 && ahead.isNotEmpty()
+
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { translationX = offsetX * density.density }
+                    .background(pageBackground),
+        ) {
+            // 页面内容：顶部让开状态栏与挖孔（固定高度，沉浸式下 WindowInsets 会返回 0）。
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .padding(top = topInset)
+                        .graphicsLayer { alpha = pageAlpha },
+            ) {
+                if (active != null) {
+                    key(active.data.id) { active.page.Content(backdrop) }
+                }
+            }
+
+            // 底栏：分隔线 + 工具行；底部让开系统导航栏。
+            Column(
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(barBackground)
+                        .padding(bottom = bottomInset),
+            ) {
+                Box(Modifier.fillMaxWidth().height(BOTTOM_BAR_DIVIDER_DP.dp).background(barDivider))
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(BOTTOM_BAR_DP.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToolSlot {
+                        ToolIcon(R.drawable.ic_arrow_back, "返回", barForeground, enabled = canBack) { handleBack() }
+                    }
+                    ToolSlot {
+                        ToolIcon(R.drawable.ic_arrow_forward, "前进", barForeground, enabled = canAhead) {
+                            if (ahead.isNotEmpty()) stepAhead()
+                        }
+                    }
+                    ToolSlot {
+                        ToolIcon(R.drawable.ic_add, "新建标签页", barForeground) { showNewTabSheet() }
+                    }
+                    ToolSlot {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(barPill)
+                                    .combinedClickable(
+                                        onClick = { toggleOverview() },
+                                        onLongClick = { activeId?.let { showTabActions(it) } },
+                                    ).padding(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text(text = tabs.size.toString(), color = barForeground, fontSize = 13.sp)
+                        }
+                    }
+                    ToolSlot {
+                        ToolIcon(R.drawable.ic_more_vert, "更多操作", barForeground) { showMenu() }
+                    }
+                }
+            }
+
+            // 顶部状态提示：从上方轻轻落下。
+            AnimatedVisibility(
+                visible = statusText != null,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = topInset + 16.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = scheme.surfaceContainerLow,
+                ) {
+                    Text(
+                        text = statusText.orEmpty(),
+                        color = scheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            // 标签总览：覆盖整屏，标题栏自己让开状态栏与挖孔。
+            if (overviewVisible) {
+                OverviewPanel(topInset = topInset, barTick = bar)
+            }
+        }
+    }
+
+    @Composable
+    private fun RowScope.ToolSlot(content: @Composable () -> Unit) {
+        Box(
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
+        }
+    }
+
+    @Composable
+    private fun ToolIcon(
+        iconRes: Int,
+        label: String,
+        tint: Color,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = label,
+                tint = tint.copy(alpha = if (enabled) 1f else 0.35f),
+            )
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun OverviewPanel(
+        topInset: androidx.compose.ui.unit.Dp,
+        barTick: Int,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val scroll = rememberScrollState()
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000)),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize().background(scheme.surface),
+            ) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, top = topInset + 14.dp, end = 10.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "标签页",
+                        color = scheme.onSurface,
+                        fontSize = 18.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = { hideOverview() }, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close_lucide),
+                            contentDescription = "关闭标签总览",
+                            tint = scheme.onSurface,
+                        )
+                    }
+                }
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(scroll)
+                            .padding(horizontal = 12.dp),
+                ) {
+                    // 读一下版本号：预览标签转常驻、切换选中后卡片要跟着刷新。
+                    if (barTick >= 0) {
+                        tabs.toList().chunked(2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                pair.forEach { entry ->
+                                    TabCard(entry, Modifier.weight(1f))
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(scheme.primary)
+                                .clickable {
+                                    hideOverview()
+                                    showNewTabSheet()
+                                },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = "新建标签页",
+                            tint = scheme.onPrimary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun TabCard(
+        entry: OpenTab,
+        modifier: Modifier = Modifier,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val selected = entry.data.id == activeId
+        val detail = entry.page.subtitle()
+        Surface(
+            modifier =
+                modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable {
+                        selectTab(entry.data.id)
+                        hideOverview()
+                    },
+            shape = RoundedCornerShape(16.dp),
+            color = scheme.surfaceContainerLow,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, top = 12.dp, end = 10.dp, bottom = 14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(iconFor(entry.data.kind)),
+                        contentDescription = null,
+                        tint = if (selected) scheme.primary else scheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = WorkspaceTabs.labelOf(entry.data),
+                        color = if (selected) scheme.primary else scheme.onSurface,
+                        fontSize = 15.sp,
+                        fontStyle = if (entry.data.preview) FontStyle.Italic else FontStyle.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(48.dp)
+                                .clickable { closeTab(entry.data.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close_lucide),
+                            contentDescription = "关闭标签",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = if (detail.isNullOrEmpty()) entry.page.title else detail,
+                    color = scheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    minLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
         }
     }
 
@@ -1774,18 +1523,12 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun showStatus(text: String) {
         if (isFinishing || isDestroyed) return
-        val wasVisible = statusView.visibility == View.VISIBLE
-        statusView.text = text
-        if (wasVisible) return
-        // 从上方轻轻落下：状态条是"浮在上面的一行提示"，给它一个来源方向。
-        statusView.visibility = View.VISIBLE
-        statusView.enterFrom(-dp(8f).toFloat(), Motion.SETTLE_MS)
+        statusText = text
     }
 
     private fun hideStatus() {
         if (isFinishing || isDestroyed) return
-        if (statusView.visibility != View.VISIBLE) return
-        statusView.exitTo(-dp(6f).toFloat()) { statusView.visibility = View.GONE }
+        statusText = null
     }
 
     private fun toast(text: String) {
@@ -1794,57 +1537,4 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
-
-    /**
-     * 主题属性解析缓存（#563）。
-     *
-     * 之前每次 color(attr) 都新建 TypedValue 并重新解析：applyChromePalette 一次约 9 个，
-     * 而它在每次标签切换/关闭时都跑；tabCard/sheetRow/fillGrid 还逐行解析。
-     * 主题或配置变化时由 [invalidateThemeCache] 清空。
-     */
-    private val colorCache = HashMap<Int, Int>()
-
-    private fun color(attr: Int): Int =
-        colorCache.getOrPut(attr) {
-            val value = TypedValue()
-            if (theme.resolveAttribute(attr, value, true)) {
-                if (value.resourceId != 0) ContextCompat.getColor(this, value.resourceId) else value.data
-            } else {
-                0xFF808080.toInt()
-            }
-        }
-
-    /** 主题/配置变了：丢掉解析结果，下次访问重新解析。 */
-    private fun invalidateThemeCache() {
-        colorCache.clear()
-    }
-
-    /**
-     * 深色模式切换、字体缩放等配置变化会换掉主题属性值，
-     * 缓存必须在这里失效，否则界面会留着旧配色（#563）。
-     */
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
-        super.onConfigurationChanged(newConfig)
-        invalidateThemeCache()
-        applyChromePalette()
-    }
-
-    private val surface: Int get() = color(com.google.android.material.R.attr.colorSurface)
-
-    private val onSurface: Int get() = color(com.google.android.material.R.attr.colorOnSurface)
-
-    private val onSurfaceVariant: Int
-        get() = color(com.google.android.material.R.attr.colorOnSurfaceVariant)
-
-    private val surfaceContainerLow: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerLow)
-
-    private val surfaceContainerHigh: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerHigh)
-
-    private val onPrimary: Int get() = color(com.google.android.material.R.attr.colorOnPrimary)
-
-    private val primary: Int get() = color(androidx.appcompat.R.attr.colorPrimary)
-
-    private val outline: Int get() = color(com.google.android.material.R.attr.colorOutlineVariant)
 }
