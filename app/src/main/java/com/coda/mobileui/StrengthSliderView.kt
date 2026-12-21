@@ -17,7 +17,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.PathInterpolator
-import com.google.android.material.color.MaterialColors
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -54,7 +53,7 @@ class StrengthSliderView
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 // 不再写死白色：浅色模式的轨道是浅灰，白滑块对比度接近 1:1，看不见当前档位。
                 color =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@StrengthSliderView,
                         androidx.appcompat.R.attr.colorPrimary,
                         Color.WHITE,
@@ -88,13 +87,13 @@ class StrengthSliderView
         private var clock = 0f
 
         private val trackColor =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorSurfaceContainerHighest,
                 Color.LTGRAY,
             )
         private val primaryColor =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 androidx.appcompat.R.attr.colorPrimary,
                 Color.BLACK,

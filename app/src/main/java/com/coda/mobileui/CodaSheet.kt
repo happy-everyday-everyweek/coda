@@ -20,7 +20,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import com.google.android.material.color.MaterialColors
 
 /**
  * 标准半屏卡片容器：
@@ -186,7 +185,7 @@ class CodaSheet(
     private fun color(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(activity.window.decorView, attr, fallback)
+    ): Int = PaletteColors.getColor(activity.window.decorView, attr, fallback)
 
     private fun cardHeightPx(): Int = (fullScreenH * HALF_RATIO).toInt()
 

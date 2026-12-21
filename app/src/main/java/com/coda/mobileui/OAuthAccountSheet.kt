@@ -15,7 +15,6 @@ import android.widget.Toast
 import com.coda.mobileui.core.OAuthAccounts
 import com.coda.mobileui.core.OAuthActions
 import com.coda.mobileui.core.OAuthProviders
-import com.google.android.material.color.MaterialColors
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
@@ -69,7 +68,7 @@ class OAuthAccountSheet(
     private fun color(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(host.window.decorView, attr, fallback)
+    ): Int = PaletteColors.getColor(host.window.decorView, attr, fallback)
 
     private val onSurface: Int
         get() = color(com.google.android.material.R.attr.colorOnSurface, Color.WHITE)
