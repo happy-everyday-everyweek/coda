@@ -1059,6 +1059,9 @@ class CodaSheet(
             // 过期 runnable 不得动 navigating（OCR #822）：它可能属于新一代
             // 在途过渡，清掉会击穿连点守卫。
             if (!shouldApplyDismiss(myGen, generation)) {
+                // 这张卡已经换代/关了：排队的换页也不能留给下一次过渡去跑
+                // （否则旧页会落到重新 show 出来的卡上，OCR medium）。
+                pendingNavigate = null
                 return@postDelayed
             }
             if (!col.isAttachedToWindow) {
@@ -1191,6 +1194,9 @@ class CodaSheet(
                             .start()
                     }
                 }
+                // 常规模式的拖拽改的是高度不是位移（applyDock 缩高度）：同样要复位，
+                // 否则上一页会被重建进一张已经缩小的卡片里（OCR medium）。
+                if (!compactMode && (dockProgress != 0f || panel?.height != cardHeightPx())) snapTo(0f)
                 onCloseRequest()
                 return
             }

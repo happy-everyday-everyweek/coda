@@ -3538,6 +3538,7 @@ class MainActivity : BaseActivity() {
                 secondaryAction("返回工作流") { self ->
                     // 输出页要走了，停止 3 秒轮询，别对着已经脱离视图树的内容继续画。
                     ticker?.let { ui.removeCallbacks(it) }
+                    state.ticker = null
                     back(self)
                 }
             }

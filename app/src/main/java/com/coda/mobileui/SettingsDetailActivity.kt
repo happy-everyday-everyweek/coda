@@ -4467,6 +4467,15 @@ class SettingsDetailActivity :
     /** 本页正在跑的识别任务；换页或取消时一起取消。 */
     private var asrJob: kotlinx.coroutines.Job? = null
 
+    /**
+     * 当前这一轮一次性识别的身份标记。
+     *
+     * 卡片被复用后 onDismiss 链会叠加（CodaSheet 的 onDismiss 是累加不是覆盖）：
+     * 上一轮的关闭回调还拿着 keepIdentifying=false，却读共享的 asrJob 字段，
+     * 会把新一轮正在跑的识别任务取消掉（OCR high）。只让属于当前这一轮的回调动手。
+     */
+    private var asrRunToken: Any? = null
+
     /** 权限申请返回后要接着测的供应商。 */
     private var pendingAsrTest: ProviderStore.Provider? = null
 
@@ -4536,6 +4545,9 @@ class SettingsDetailActivity :
             }
         // 用信号控制「什么时候停」，而不是让 UI 直接碰录音器。
         val stop = kotlinx.coroutines.CompletableDeferred<Unit>()
+        // 这一轮的身份标记：卡片复用后 onDismiss 链会叠加，旧闭包不能拿共享 asrJob 去取消新一轮（OCR high）。
+        val runToken = Any()
+        asrRunToken = runToken
         // 任意关闭路径都要收尾：返回键 / 点卡片外区域不会走这两个按钮回调，
         // 之前那种情况下 stop 永不 complete，录音会一直跑到 MAX_RECORD_MS（#607）。
         // 用意图标记区分「停止并识别」与「其它关闭」：前者要留着任务去上传，
@@ -4578,7 +4590,9 @@ class SettingsDetailActivity :
             }
             onDismiss {
                 // 幂等：complete 对已完成的 Deferred 返回 false，cancel 对已结束的 Job 是空操作。
-                if (!keepIdentifying && asrJob?.isActive == true) {
+                // 只对属于自己这一轮的回调生效：卡片被复用后 onDismiss 链叠加，
+                // 旧闭包不能拿共享 asrJob 字段取消新一轮的识别任务（OCR high）。
+                if (!keepIdentifying && asrRunToken === runToken && asrJob?.isActive == true) {
                     stop.complete(Unit)
                     asrJob?.cancel()
                     asrJob = null
