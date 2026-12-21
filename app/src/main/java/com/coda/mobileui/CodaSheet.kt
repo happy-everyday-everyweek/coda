@@ -389,31 +389,9 @@ class CodaSheet(
             },
         )
 
-        if (!titleText.isNullOrEmpty()) {
-            contentCol.addView(
-                TextView(activity).apply {
-                    text = titleText
-                    textSize = 22f
-                    setTextColor(onSurface)
-                    typeface =
-                        android.graphics.Typeface.create(
-                            "sans-serif-medium",
-                            android.graphics.Typeface.NORMAL,
-                        )
-                },
-            )
-        }
-        if (!subtitleText.isNullOrEmpty()) {
-            contentCol.addView(
-                TextView(activity).apply {
-                    text = subtitleText
-                    textSize = 14f
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(6f), 0, dp(2f))
-                },
-            )
-        }
+        val titles = addTitleAndSubtitle(contentCol, onSurface, onSurfaceVariant)
         contentBlock?.invoke(contentCol)
+        alignSheetTitleWithSettingsList(contentCol, titles)
 
         // 页脚按钮（可选：单主按钮，或 副+主 双按钮）
         if (primaryText != null || secondaryText != null) {
@@ -667,7 +645,7 @@ class CodaSheet(
             }
         }
         grabberRow?.setPadding(0, topPad, 0, 0)
-        // 横向内边距与标题/正文同源（insetH），写死 20dp 会在 show 后立即错位。
+        // 横向内边距与标题/正文同源（insetH，16dp），写死旧值会在 show 后立即错位。
         footerRow?.setPadding(insetH(), dp(10f), insetH(), dp(24f) + (navBarH * p).toInt())
     }
 
@@ -801,12 +779,72 @@ class CodaSheet(
         contentCol.requestLayout()
     }
 
+    /** 标题/副标题视图（可能为 null）；返回给设置列表对齐逻辑调整水平内边距。 */
+    private fun addTitleAndSubtitle(
+        contentCol: LinearLayout,
+        onSurface: Int,
+        onSurfaceVariant: Int,
+    ): Pair<TextView?, TextView?> {
+        var titleView: TextView? = null
+        var subtitleView: TextView? = null
+        if (!titleText.isNullOrEmpty()) {
+            titleView =
+                TextView(activity).apply {
+                    text = titleText
+                    textSize = 22f
+                    setTextColor(onSurface)
+                    typeface =
+                        android.graphics.Typeface.create(
+                            "sans-serif-medium",
+                            android.graphics.Typeface.NORMAL,
+                        )
+                }
+            contentCol.addView(titleView)
+        }
+        if (!subtitleText.isNullOrEmpty()) {
+            subtitleView =
+                TextView(activity).apply {
+                    text = subtitleText
+                    textSize = 14f
+                    setTextColor(onSurfaceVariant)
+                    setPadding(0, dp(6f), 0, dp(2f))
+                }
+            contentCol.addView(subtitleView)
+        }
+        return titleView to subtitleView
+    }
+
     /**
-     * 按当前字段重建"标题 + 内容 + 底部按钮"，不动卡片外壳。
-     *
-     * navigate() 用它换页；show() 首次构建时逻辑与这里一致，但为了不改动已验证的
-     * 首次展开流程，只在这里复刻一份等价实现（标题、内容、按钮的样式与间距完全相同）。
+     * 内容里嵌了 [SettingsViewBuilder] 渲染的设置卡片时，把标题/副标题缩进到
+     * 卡片文字同一条竖线：卡片文字 = 内容区 content_padding_h(16) + 卡片文字缩进
+     * （sheet 内嵌时 cardInset=0，即 settings_card_text_inset 16）= 32dp（相对面板）。
+     * 缩进量直接读 SettingsViewBuilder 写进 `coda_settings_list` tag 的实际值
+     * （cardInset + cardTextInset），不假设宿主传了 horizontalInsetPx = 0。
+     * 没有设置卡片的 sheet 内容不缩进，标题保持 16dp。
      */
+    private fun alignSheetTitleWithSettingsList(
+        contentCol: LinearLayout,
+        titles: Pair<TextView?, TextView?>,
+    ) {
+        val settingsInset = findSettingsListTextInset(contentCol) ?: return
+        // 内容列左缘已有 content_padding_h，标题 Padding 再加卡片文字缩进即为同线。
+        titles.first?.let { title ->
+            title.setPadding(settingsInset, title.paddingTop, 0, title.paddingBottom)
+        }
+        titles.second?.let { subtitle ->
+            subtitle.setPadding(settingsInset, subtitle.paddingTop, 0, subtitle.paddingBottom)
+        }
+    }
+
+    /** 递归查找第一个带 coda_settings_list tag 的容器并返回其卡片文字缩进（px）。 */
+    private fun findSettingsListTextInset(view: View): Int? {
+        (view.getTag(R.id.coda_settings_list) as? Int)?.let { return it }
+        if (view !is ViewGroup) return null
+        for (i in 0 until view.childCount) {
+            findSettingsListTextInset(view.getChildAt(i))?.let { return it }
+        }
+        return null
+    }
 
     /**
      * 按当前 headerAction 字段重建操作行：新页定义了才显示，没定义就移除。
@@ -864,31 +902,10 @@ class CodaSheet(
         footerRow = null
 
         contentCol.removeAllViews()
-        if (!titleText.isNullOrEmpty()) {
-            contentCol.addView(
-                TextView(activity).apply {
-                    text = titleText
-                    textSize = 22f
-                    setTextColor(onSurface)
-                    typeface =
-                        android.graphics.Typeface.create(
-                            "sans-serif-medium",
-                            android.graphics.Typeface.NORMAL,
-                        )
-                },
-            )
-        }
-        if (!subtitleText.isNullOrEmpty()) {
-            contentCol.addView(
-                TextView(activity).apply {
-                    text = subtitleText
-                    textSize = 14f
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(6f), 0, dp(2f))
-                },
-            )
-        }
+        contentCol.setTag(R.id.coda_settings_list, null)
+        val titles = addTitleAndSubtitle(contentCol, onSurface, onSurfaceVariant)
         contentBlock?.invoke(contentCol)
+        alignSheetTitleWithSettingsList(contentCol, titles)
 
         if (primaryText != null || secondaryText != null) {
             val footer =
@@ -1239,9 +1256,10 @@ class CodaSheet(
     /**
      * 卡片内容的水平边距。
      *
-     * 全项目共用 R.dimen.content_padding_h：标题、内容、页脚按钮都用它，
-     * 因此三者左缘必然对齐。之前内容区 24dp、页脚 20dp、设置行又各自带
-     * 16dp，加上外层页面自己的边距，每个页面看起来的留白都不一样。
+     * 全项目共用 R.dimen.content_padding_h（16dp，唯一 gutter 基准）：
+     * 标题、内容、页脚按钮都用它。内嵌设置卡片时卡片贴齐这层留白，
+     * 卡片文字再多出 settings_card_text_inset（16dp）到 32dp，
+     * 标题也由 [alignSheetTitleWithSettingsList] 同步缩进到 32dp。
      */
     private fun insetH(): Int = activity.resources.getDimensionPixelSize(R.dimen.content_padding_h)
 
