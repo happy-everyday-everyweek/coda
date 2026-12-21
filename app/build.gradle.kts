@@ -234,6 +234,16 @@ dependencies {
 
 // 单元测试：Robolectric 4.18.1 需要 native runtime；本机离线依赖目录可用
 // -ProbolectricDepsDir=... 传入（CI 不传时由 Robolectric 自己按需下载）。
+// CI 的单测步骤用 -x installDebugPythonRequirements 跳过 Chaquopy 的 pip 安装；
+// 但 isIncludeAndroidResources=true 后单测需要打包 debug 资源，会触发
+// generateDebugPythonRequirementsAssets。该任务要求 build/python/pip/<variant> 目录存在
+// （平时由 installDebugPythonRequirements 创建），这里在执行前补建空目录，避免 CI 失败。
+tasks.matching { it.name.matches(Regex("generate\\w+PythonRequirementsAssets")) }.configureEach {
+    val variant = Regex("generate(\\w+)PythonRequirementsAssets").find(name)!!.groupValues[1]
+    val pipDir = layout.buildDirectory.dir("python/pip/${variant.replaceFirstChar { it.lowercase() }}")
+    doFirst { pipDir.get().asFile.mkdirs() }
+}
+
 tasks.withType<Test>().configureEach {
     jvmArgs("--enable-native-access=ALL-UNNAMED")
     maxHeapSize = "3g"
