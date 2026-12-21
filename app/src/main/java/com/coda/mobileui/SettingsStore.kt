@@ -30,6 +30,9 @@ class SettingsStore private constructor(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /** 读取系统模糊开关需要 application context（WindowManager 不持有 Activity）。 */
+    private val appContext: Context = context.applicationContext
+
     /**
      * 固定键设置的内存快照（OCR #898）。
      *
@@ -128,6 +131,87 @@ class SettingsStore private constructor(
     var wrapLongLines: Boolean
         get() = readBoolean(KEY_WRAP_LONG_LINES, false)
         set(value) = writeBoolean(KEY_WRAP_LONG_LINES, value)
+
+    // ---- 模糊与玻璃（#1105 / #1136） ----
+    //
+    // 粒度沿用 #1105：卡片遮罩 / 顶栏 / 底部栏各一个模糊开关，顶栏 / 底部栏各一个玻璃开关，
+    // 模糊强度三档。键名保持 blur_* / glass_* 不变，已有配置不丢。
+    //
+    // 默认值改为「跟随系统」：系统通过 WindowManager.addCrossWindowBlurEnabledListener
+    // 暴露模糊开关（省电模式/无障碍会关掉），未显式覆盖的位置直接取系统开关；
+    // 用户手动拨过某个位置的开关后写入显式布尔值，以用户覆盖为准（#1136）。
+    // 低于 Android 12 没有 RenderEffect 模糊，整组设置隐藏，但键仍保留。
+
+    /** 当前系统模糊开关（API 31+ 的 isCrossWindowBlurEnabled；低版本恒为 false）。 */
+    fun isSystemBlurEnabled(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) return false
+        val wm = appContext.getSystemService(android.view.WindowManager::class.java) ?: return false
+        return wm.isCrossWindowBlurEnabled
+    }
+
+    /** 某个位置的模糊/玻璃是否被用户显式覆盖（而非跟随系统）。 */
+    fun hasExplicitOverride(key: String): Boolean = snapshot.contains(key)
+
+    /**
+     * 某个位置的模糊/玻璃最终是否生效。
+     *
+     * 显式覆盖优先；没覆盖时跟随 [systemEnabled]（Compose 侧传入实时监听的系统开关，
+     * 默认读 [isSystemBlurEnabled]）。
+     */
+    fun isBlurEffective(
+        key: String,
+        systemEnabled: Boolean = isSystemBlurEnabled(),
+    ): Boolean = if (snapshot.contains(key)) readBoolean(key, false) else systemEnabled
+
+    private fun blurEffective(key: String): Boolean = isBlurEffective(key)
+
+    /** 模糊/玻璃设置被修改时递增，Compose 读它触发重组（用户手动覆盖后立即生效）。 */
+    private val blurRevisionState = androidx.compose.runtime.mutableStateOf(0)
+
+    val blurRevision: Int
+        get() = blurRevisionState.value
+
+    private fun writeBlur(
+        key: String,
+        value: Boolean,
+    ) {
+        writeBoolean(key, value)
+        blurRevisionState.value = blurRevisionState.value + 1
+    }
+
+    /** 半屏卡片遮罩的模糊。 */
+    var blurSheetScrim: Boolean
+        get() = blurEffective(KEY_BLUR_SHEET_SCRIM)
+        set(value) = writeBlur(KEY_BLUR_SHEET_SCRIM, value)
+
+    /** 顶栏模糊：把顶栏背后经过的内容糊掉。 */
+    var blurTopBar: Boolean
+        get() = blurEffective(KEY_BLUR_TOP_BAR)
+        set(value) = writeBlur(KEY_BLUR_TOP_BAR, value)
+
+    /** 底部栏模糊：把底部栏背后经过的内容糊掉。 */
+    var blurBottomBar: Boolean
+        get() = blurEffective(KEY_BLUR_BOTTOM_BAR)
+        set(value) = writeBlur(KEY_BLUR_BOTTOM_BAR, value)
+
+    /** 顶栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
+    var glassTopBar: Boolean
+        get() = blurEffective(KEY_GLASS_TOP_BAR)
+        set(value) = writeBlur(KEY_GLASS_TOP_BAR, value)
+
+    /** 底部栏玻璃：半透明 + 描边 + 高光的玻璃拟态表面。 */
+    var glassBottomBar: Boolean
+        get() = blurEffective(KEY_GLASS_BOTTOM_BAR)
+        set(value) = writeBlur(KEY_GLASS_BOTTOM_BAR, value)
+
+    /** 模糊强度档位（对应 BLUR_STRENGTH_NAMES 的下标：轻 / 标准 / 强）。 */
+    var blurStrengthIndex: Int
+        get() = readInt(KEY_BLUR_STRENGTH, DEFAULT_BLUR_STRENGTH_INDEX).coerceIn(BLUR_STRENGTH_NAMES.indices)
+        set(value) = writeInt(KEY_BLUR_STRENGTH, value.coerceIn(BLUR_STRENGTH_NAMES.indices))
+
+    /** 模糊/玻璃相关的设置项是否在当前系统版本上可用（低版本隐藏这些开关）。 */
+    fun blurSettingsAvailable(): Boolean =
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
 
     /** 代码字号档位（对应 CODE_FONT_SIZES 的下标）。 */
     var codeFontSizeIndex: Int
@@ -497,6 +581,12 @@ class SettingsStore private constructor(
         private const val KEY_SHOW_LINE_NUMBERS = "code_show_line_numbers"
         private const val KEY_WRAP_LONG_LINES = "code_wrap_long_lines"
         private const val KEY_CODE_FONT_SIZE = "code_font_size"
+        const val KEY_BLUR_SHEET_SCRIM = "blur_sheet_scrim"
+        const val KEY_BLUR_TOP_BAR = "blur_top_bar"
+        const val KEY_BLUR_BOTTOM_BAR = "blur_bottom_bar"
+        const val KEY_GLASS_TOP_BAR = "glass_top_bar"
+        const val KEY_GLASS_BOTTOM_BAR = "glass_bottom_bar"
+        const val KEY_BLUR_STRENGTH = "blur_strength"
         private const val KEY_CODE_THEME_LIGHT = "code_theme_light"
         private const val KEY_CODE_THEME_DARK = "code_theme_dark"
         private const val KEY_CHAT_AUTO_SCROLL = "chat_auto_scroll"
@@ -642,6 +732,14 @@ class SettingsStore private constructor(
 
         val CODE_FONT_SIZES: List<Float> = listOf(11f, 13f, 15f, 17f)
         val CODE_FONT_SIZE_NAMES: List<String> = listOf("小", "默认", "大", "特大")
+
+        val BLUR_STRENGTH_NAMES: List<String> = listOf("轻", "标准", "强")
+
+        /** 默认模糊强度档位（「标准」）。 */
+        const val DEFAULT_BLUR_STRENGTH_INDEX = 1
+
+        /** 三档模糊强度对应的 backdrop 模糊半径（dp）：轻 / 标准 / 强。 */
+        val BLUR_STRENGTH_DP: List<Float> = listOf(8f, 16f, 24f)
 
         val CODE_THEMES: List<String> = listOf("默认", "GitHub", "Monokai", "Solarized", "One Dark")
 

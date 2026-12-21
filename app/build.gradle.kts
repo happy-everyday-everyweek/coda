@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
     id("com.chaquo.python")
 }
 
@@ -90,6 +91,8 @@ android {
     buildFeatures {
         // 更新检查要读 BuildConfig.VERSION_CODE / UPDATE_CHANNEL / 仓库地址
         buildConfig = true
+        // 界面全部迁到 Jetpack Compose（#1136）。
+        compose = true
     }
     lint {
         // targetSdk 固定 28 是本项目的有意选择，按项关掉这条政策告警，其余致命检查保留。
@@ -120,6 +123,8 @@ android {
             // 纯逻辑单测跑在 JVM 上，不愿为 android.* 桩方法单独写 mock；
             // 让未实现的桩返回默认值，测试只触碰真正的纯函数。
             isReturnDefaultValues = true
+            // Robolectric 离屏截图/Compose 渲染测试需要真实的 res/assets。
+            isIncludeAndroidResources = true
         }
     }
 }
@@ -178,6 +183,19 @@ kotlin {
 }
 
 dependencies {
+    // ---- Jetpack Compose（#1136）----
+    // BOM 与 backdrop 1.0.2 对齐到 Compose 1.10.0（material3 1.4.0），
+    // backdrop 1.0.2 的 Kotlin stdlib 是 2.2.21，能被 Kotlin 2.2.20 编译器读取。
+    val composeBom = platform("androidx.compose:compose-bom:2025.12.01")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.10.1")
+    // 玻璃/模糊：Kyant0/AndroidLiquidGlass（Apache-2.0），替代手写位图模糊。
+    implementation("io.github.kyant0:backdrop:1.0.2")
+
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("com.google.android.material:material:1.13.0")
     // AI 回复的 Markdown 渲染（加粗、列表、代码块、引用、链接等）
@@ -205,6 +223,28 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // 让解析类逻辑能在 JVM 上真跑 org.json，而不是对着 android.jar 的桩断言
     testImplementation("org.json:json:20240303")
+    // Robolectric + Compose UI 测试：离屏渲染真实 Activity/Composable 成位图（无模拟器环境用）。
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
+
+// 单元测试：Robolectric 4.18.1 需要 native runtime；本机离线依赖目录可用
+// -ProbolectricDepsDir=... 传入（CI 不传时由 Robolectric 自己按需下载）。
+tasks.withType<Test>().configureEach {
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    maxHeapSize = "3g"
+    rootProject.findProperty("robolectricDepsDir")?.toString()?.let { dir ->
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", rootProject.file(dir).absolutePath)
+    }
+    rootProject.findProperty("shotsOutDir")?.toString()?.let { dir ->
+        outputs.upToDateWhen { false }
+        systemProperty("shots.outDir", rootProject.file(dir).absolutePath)
+    }
 }
 
 // release 必须用正式密钥签名：仓库内 keystore/coda-debug.jks 的口令是公开的 "android"，
