@@ -5,11 +5,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.SettingsActionListener
+import com.coda.mobileui.SettingsData
+import com.coda.mobileui.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -148,6 +151,38 @@ class SettingsListTest {
         composeRule.onNodeWithText("外观").performClick()
         composeRule.waitForIdle()
         assertEquals(listOf("appearance"), categories)
+    }
+
+    /**
+     * 用真实的外观页数据（SettingsData.appearance）渲染，确认迁移后的 SettingsList
+     * 能承载线上行清单：主题 / 主题色 / 界面 / 模糊 / 玻璃 / 模糊强度 / 代码设置。
+     *
+     * 行清单本身由 [SettingsDataBlurRowsTest] 按纯数据守；这里守的是这些行真的能排出来
+     * （分组标题、开关、单选、值行、长文本都不崩），且模糊/玻璃分组（SDK 34）在页面上可见。
+     */
+    @Test
+    fun rendersRealAppearancePageRowsIncludingBlurGroup() {
+        val store = SettingsStore.get(composeRule.activity.applicationContext)
+        val page = SettingsData.appearance(store)
+        setList(page.rows, null)
+        composeRule.waitForIdle()
+        listOf("主题", "主题色", "界面", "模糊", "玻璃", "模糊强度", "代码设置").forEach { header ->
+            composeRule.onNodeWithText(header).assertExists()
+        }
+        // 「自动取色」既是开关标题，也是「主色」值行的副标题（autoColor 默认开），所以按集合断言。
+        assertTrue(
+            "自动取色开关应渲染",
+            composeRule.onAllNodesWithText("自动取色").fetchSemanticsNodes().isNotEmpty(),
+        )
+        composeRule.onNodeWithText("卡片遮罩模糊").assertExists()
+        composeRule.onNodeWithText("顶栏玻璃").assertExists()
+        // 三档模糊强度（「标准」同时是配色风格的默认值，所以按集合断言而不是唯一节点）。
+        listOf("轻", "标准", "强").forEach { level ->
+            assertTrue(
+                "模糊强度档位「$level」应渲染",
+                composeRule.onAllNodesWithText(level).fetchSemanticsNodes().isNotEmpty(),
+            )
+        }
     }
 
     @Test
