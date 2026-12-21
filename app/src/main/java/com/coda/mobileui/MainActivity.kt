@@ -6707,7 +6707,11 @@ class MainActivity : BaseActivity() {
             lastTopH = topH
             lastBottomH = bottomH
 
-            fun padScroll(view: View, baseTop: Int, baseBottom: Int) {
+            fun padScroll(
+                view: View,
+                baseTop: Int,
+                baseBottom: Int,
+            ) {
                 val sv = view as? android.widget.ScrollView ?: return
                 sv.clipToPadding = false
                 sv.setPadding(sv.paddingLeft, baseTop + topH, sv.paddingRight, baseBottom + bottomH)

@@ -1355,7 +1355,8 @@ class CodaSheet(
                 decor.draw(canvas)
                 bitmap
             } catch (t: Throwable) {
-                com.coda.mobileui.core.AppLog.e("CodaSheet", "遮罩模糊截图失败", t)
+                com.coda.mobileui.core.AppLog
+                    .e("CodaSheet", "遮罩模糊截图失败", t)
                 shot?.recycle()
                 shot = null
                 null
