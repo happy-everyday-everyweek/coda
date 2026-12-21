@@ -2929,8 +2929,9 @@ class SettingsDetailActivity :
                     // 原来这里是叠第二张卡（下面那张进度卡留在原地），关掉新卡会露出旧卡，
                     // 看起来像卡片重建了一次（#1097）。
                     else -> {
-                        val target = sheet
-                        if (target == null) showUpdateSheet(r) else target.navigate { bindUpdatePage(r) }
+                        // silent 已在上面的 if (silent) 分支里返回，走到这里 sheet 必然非空。
+                        val target = sheet ?: return@runOnUiThread
+                        target.navigate { bindUpdatePage(r) }
                     }
                 }
             }
@@ -3038,11 +3039,21 @@ class SettingsDetailActivity :
     ) {
         val activity = this
         // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。
-        // 二次点击先取消上一轮（OCR r9 medium）：字段覆盖后旧循环无人能停。
+        // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
+        // 否则第二次会取消第一次下载，而它的 navigate 又被 CodaSheet 的
+        // navigating 守卫丢掉，用户看到卡住的旧页面（OCR medium）。
+        // 与 MainActivity.startUpdate 同一道守卫。
+        if (updateDownloadCancel != null) {
+            snack("已有下载在进行")
+            return
+        }
         updateDownloadCancel?.cancel()
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
-        sheet.onDismiss { cancel.cancel() }
+        sheet.onDismiss {
+            cancel.cancel()
+            if (updateDownloadCancel === cancel) updateDownloadCancel = null
+        }
         // 面板先建好再换页：navigate 要等旧内容淡出（Motion.STANDARD）才跑新的内容块，
         // 这期间下载已经开始。先建视图、写好第一行，换页只是把它挂上去。
         val panel = ProgressLogView(activity)
@@ -3088,6 +3099,7 @@ class SettingsDetailActivity :
                     },
                 )
             runOnUiThread {
+                if (updateDownloadCancel === cancel) updateDownloadCancel = null
                 if (file == null) {
                     panel.finish()
                     panel.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
@@ -3195,10 +3207,14 @@ class SettingsDetailActivity :
         into: CodaSheet? = null,
     ) {
         val sheet = into ?: CodaSheet(this)
+        // 状态行先建好：navigate 的过渡窗口内 refreshContent 会被 applyNextPage 整页
+        // 重建盖掉（快失败分支——目录已存在 / 环境不可用——几毫秒内就会撞上这个窗口，
+        // 用户会停在「正在克隆到工作区…」）。先建视图，失败时只改它的文本。
+        val statusText = sheetBodyText("正在克隆到工作区…")
         val startPage: CodaSheet.() -> Unit = {
             title("克隆 ${repo.name}")
             subtitle(repo.fullName)
-            content { col -> col.addView(sheetBodyText("正在克隆到工作区…")) }
+            content { col -> col.addView(statusText) }
         }
         if (into != null) {
             into.navigate(startPage)
@@ -3215,7 +3231,7 @@ class SettingsDetailActivity :
                 )
             if (target.exists()) {
                 runOnUiThread {
-                    sheet.refreshContent { col -> col.addView(sheetBodyText("目录已存在：${target.name}")) }
+                    statusText.text = "目录已存在：${target.name}"
                 }
                 return@run
             }
@@ -3224,7 +3240,7 @@ class SettingsDetailActivity :
                     .LinuxEnv(this)
             if (!env.isReady() && !env.ensureReady {}) {
                 runOnUiThread {
-                    sheet.refreshContent { col -> col.addView(sheetBodyText("Linux 环境不可用，无法克隆")) }
+                    statusText.text = "Linux 环境不可用，无法克隆"
                 }
                 return@run
             }
@@ -4011,7 +4027,9 @@ class SettingsDetailActivity :
                     title("接口类型")
                     // 用户手势（遮罩/返回）退回表单那一页，而不是把整张编辑卡关掉：
                     // 表单里已填的 ID/端点/密钥还在，误触一次不必全部重打。
-                    onCloseRequest { if (back != null) back(sheet) else sheet.dismiss() }
+                    // 只有真的有上一页可退时才接管关闭手势：独立模式下若把 dismiss
+                    // 重定向给自己（dismiss → onCloseRequest → dismiss）会无限递归。
+                    if (back != null) onCloseRequest { back(sheet) }
                     content { col ->
                         col.removeAllViews()
                         options.forEach { (value, label) ->
@@ -4689,7 +4707,6 @@ class SettingsDetailActivity :
         result: AsrTester.Result,
         into: CodaSheet? = null,
     ) {
-        val sheet = into ?: CodaSheet(this)
         val body =
             TextView(this).apply {
                 textSize = 14f

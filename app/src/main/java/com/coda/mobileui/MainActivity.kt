@@ -39,6 +39,7 @@ import com.coda.mobileui.core.GitHub
 import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
+import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
@@ -1369,57 +1370,104 @@ class MainActivity : BaseActivity() {
             snack("核心未就绪，正在查看本地缓存（只读）")
             return
         }
-        // 新会话必须先有工作区。输入框本身不拦（用户可以先写再选），只拦发送。
-        if (composerWorkspace == null && (pendingNewSession || zc.currentSessionId == null)) {
-            snack("先选择或创建一个工作区")
-            return
-        }
+        // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
         val protocolMode = SendModes.toProtocol(mode)
         zc.setDefaultMode(protocolMode)
         hideSettingsPage()
         val atts = buildAttachmentsJson()
 
-        fun doSend() {
-            // 思考计时从发送那一刻开始
-            lastSendAt = System.currentTimeMillis()
-            todoStatusCache.clear()
-            maybeAutoScrollToBottom(true)
-            zc.send(text, atts) { ok, msg ->
+        // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
+        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        val startingNew = pendingNewSession || zc.currentSessionId == null
+        if (!startingNew) {
+            zc.setMode(protocolMode) { _, _ -> deliverMessage(text, atts) }
+            return
+        }
+        // 建目录要落盘（mkdirs + 可写探测），放在主线程会在点发送这一帧卡住；
+        // 目录建不出来时必须说清楚，否则会话建不起来，用户只看到「新建会话失败」。
+        val explicit = composerWorkspace
+        val root = Workspaces.root(this)
+        Bg.run {
+            val outcome =
+                TempWorkspace.resolve(
+                    explicit = explicit,
+                    root = root,
+                    now = System.currentTimeMillis(),
+                    // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
+                    pruneNow = false,
+                )
+            runOnUiThread {
+                startNewSession(
+                    text = text,
+                    atts = atts,
+                    protocolMode = protocolMode,
+                    outcome = outcome,
+                    autoTemp = explicit.isNullOrBlank(),
+                )
+            }
+        }
+    }
+
+    /**
+     * 用刚准备好的工作区新建会话，建好后再把消息发出去（#1098）。
+     *
+     * 这里不再重判 `pendingNewSession || currentSessionId == null`：目录已经按「新建会话」
+     * 建出来了，中途会话状态变化（恢复、重连）不能把它丢下换成别的会话——
+     * 那既让消息落到别处，也在 tmp 里留一个没人用的空壳。
+     */
+    private fun startNewSession(
+        text: String,
+        atts: org.json.JSONArray?,
+        protocolMode: String,
+        outcome: TempWorkspace.Outcome,
+        autoTemp: Boolean,
+    ) {
+        val dir = outcome.dir
+        if (dir == null) {
+            snack(outcome.error ?: "无法准备会话工作区")
+            return
+        }
+        zc.setMode(protocolMode) { _, _ ->
+            zc.newSession(workspaceOverride = dir.absolutePath) { ok, msg ->
                 if (ok) {
-                    // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
-                    if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
-                    // 附件同理，避免把发送过程中新加的文件一起清掉。
-                    if (buildAttachmentsJson() == atts) {
-                        pendingAttachments.clear()
-                        renderAttachChips()
+                    pendingNewSession = false
+                    composerWorkspace = null
+                    if (autoTemp) {
+                        // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
+                        val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
+                        Bg.run { TempWorkspace.prune(tmp) }
                     }
-                    updateSendAvailability()
+                    deliverMessage(text, atts)
                 } else {
-                    snack("发送失败: $msg")
+                    // 会话没建成：刚建的空目录一并收掉，别让用户下次清理时才发现。
+                    if (autoTemp) Bg.run { TempWorkspace.discard(dir) }
+                    snack("新建会话失败: $msg")
                 }
             }
         }
-        // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
-        zc.setMode(protocolMode) { _, _ ->
-            if (pendingNewSession || zc.currentSessionId == null) {
-                // 过了异步这层再兜一次底：newSession 拿到 null 会回落到默认工作区，
-                // 跟「新会话必须先有工作区」的规则矛盾（OCR medium）。
-                val ws = composerWorkspace
-                if (ws.isNullOrBlank()) {
-                    snack("先选择或创建一个工作区")
-                    return@setMode
+    }
+
+    /** 把这一条消息交给运行时，成功后就地收拾输入框与附件。 */
+    private fun deliverMessage(
+        text: String,
+        atts: org.json.JSONArray?,
+    ) {
+        // 思考计时从发送那一刻开始
+        lastSendAt = System.currentTimeMillis()
+        todoStatusCache.clear()
+        maybeAutoScrollToBottom(true)
+        zc.send(text, atts) { ok, msg ->
+            if (ok) {
+                // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
+                if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
+                // 附件同理，避免把发送过程中新加的文件一起清掉。
+                if (buildAttachmentsJson() == atts) {
+                    pendingAttachments.clear()
+                    renderAttachChips()
                 }
-                zc.newSession(workspaceOverride = ws) { ok, msg ->
-                    if (ok) {
-                        pendingNewSession = false
-                        composerWorkspace = null
-                        doSend()
-                    } else {
-                        snack("新建会话失败: $msg")
-                    }
-                }
+                updateSendAvailability()
             } else {
-                doSend()
+                snack("发送失败: $msg")
             }
         }
     }
@@ -3443,20 +3491,6 @@ class MainActivity : BaseActivity() {
         // 仍在跑的 actor 跟一轮：3 秒刷新一次输出，关闭面板立刻停。
         // 这里只重渲染、不主动发请求：fillSubagentConversation 在自己判断"缓存为空且未失败"
         // 时才去 loadChildMessages，避免两条请求同时打同一个子会话。
-        // 上一页（可能也是输出页）的 ticker 先停掉，别让旧轮询继续画到新页上。
-        workflowOutputTicker?.let { ui.removeCallbacks(it) }
-        if (actor.isActive) {
-            ticker =
-                object : Runnable {
-                    override fun run() {
-                        render()
-                        ui.postDelayed(this, 3000)
-                    }
-                }
-            ui.postDelayed(ticker, 3000)
-        }
-        val stop = ticker
-        workflowOutputTicker = stop
         // 关闭回调必须每张卡都挂（含复用宿主卡）：用户可能用遮罩/返回直接关掉整张卡，
         // 不挂的话 3 秒轮询会一直打到 actor 结束（OCR medium）。
         // 每张卡只挂一条、回调读字段里最新的 ticker：navigate 不清 onDismiss 链，
@@ -3470,6 +3504,21 @@ class MainActivity : BaseActivity() {
             }
         }
         val outputPage: CodaSheet.() -> Unit = {
+            // 只有这一页真的被挂上去才起轮询：navigate 可能因过渡中 or 卡片已关被
+            // 静默丢弃，那样 ticker 会一直画在挂不上的视图树上（OCR low）。
+            workflowOutputTicker?.let { ui.removeCallbacks(it) }
+            ticker =
+                if (actor.isActive) {
+                    object : Runnable {
+                        override fun run() {
+                            render()
+                            ui.postDelayed(this, 3000)
+                        }
+                    }.also { ui.postDelayed(it, 3000) }
+                } else {
+                    null
+                }
+            workflowOutputTicker = ticker
             title(title)
             subtitle(bits.joinToString(" · "))
             content { col ->
@@ -3480,7 +3529,7 @@ class MainActivity : BaseActivity() {
                 // 从工作流卡进来：给一条回到工作流页的退路，否则换页之后就只剩这张输出页。
                 secondaryAction("返回工作流") { self ->
                     // 输出页要走了，停止 3 秒轮询，别对着已经脱离视图树的内容继续画。
-                    stop?.let { ui.removeCallbacks(it) }
+                    ticker?.let { ui.removeCallbacks(it) }
                     back(self)
                 }
             }

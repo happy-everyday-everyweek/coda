@@ -132,11 +132,11 @@ class OAuthSheet(
      * show 与 attachTo 共用同一份描述：站点选择这类子页换回主流程时也用它复原，
      * 三处各写一遍必然会有一步漏掉按钮或关闭回调。
      */
-    private fun CodaSheet.bindStepPage() {
+    private fun CodaSheet.bindStepPage(primaryLabel: String = if (step == 2) "完成" else "继续") {
         title("添加 ${provider.name}")
         subtitle(provider.vendor)
         content { column -> renderStep(column) }
-        primaryAction("继续") { self -> onPrimary(self) }
+        primaryAction(primaryLabel) { self -> onPrimary(self) }
         secondaryAction("取消") { self -> self.dismiss() }
         // onDismiss 是叠加链、navigate 也不清空它：站点选择来回换页会每次再挂一条，
         // 虽然 teardown 幂等，但没必要让关闭时跑一长串。同一张卡只注册一次。
@@ -878,13 +878,7 @@ class OAuthSheet(
         // 用 navigate 而不是 refreshContent：三步之间（免责 → 授权 → 确认）
         // 标题、内容、底部按钮文案都要跟着变，而且需要一次平滑过渡。
         // refreshContent 只换内容、不重建底栏，之前"继续/完成"的文案因此一直没更新过。
-        self.navigate {
-            title("添加 ${provider.name}")
-            subtitle(provider.vendor)
-            content { column -> renderStep(column) }
-            primaryAction(if (step == 2) "完成" else "继续") { next -> onPrimary(next) }
-            secondaryAction("取消") { s -> s.dismiss() }
-        }
+        self.navigate { bindStepPage() }
     }
 
     /** 轮询插件，直到授权成功、失败，或超过插件的会话有效期。 */
