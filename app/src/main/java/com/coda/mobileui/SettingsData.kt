@@ -197,12 +197,12 @@ object SettingsData {
         val rows =
             mutableListOf<SettingRow>(
                 SettingRow.Header("模糊"),
-                SettingRow.Toggle("卡片遮罩模糊", "", store.blurSheetScrim, "blur_sheet_scrim"),
-                SettingRow.Toggle("顶栏模糊", "", store.blurTopBar, "blur_top_bar"),
-                SettingRow.Toggle("底部栏模糊", "", store.blurBottomBar, "blur_bottom_bar"),
+                SettingRow.Toggle("卡片遮罩模糊", "", store.blurSheetScrim, SettingsDetailActivity.KEY_BLUR_SHEET_SCRIM),
+                SettingRow.Toggle("顶栏模糊", "", store.blurTopBar, SettingsDetailActivity.KEY_BLUR_TOP_BAR),
+                SettingRow.Toggle("底部栏模糊", "", store.blurBottomBar, SettingsDetailActivity.KEY_BLUR_BOTTOM_BAR),
                 SettingRow.Header("玻璃"),
-                SettingRow.Toggle("顶栏玻璃", "", store.glassTopBar, "glass_top_bar"),
-                SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, "glass_bottom_bar"),
+                SettingRow.Toggle("顶栏玻璃", "", store.glassTopBar, SettingsDetailActivity.KEY_GLASS_TOP_BAR),
+                SettingRow.Toggle("底部栏玻璃", "", store.glassBottomBar, SettingsDetailActivity.KEY_GLASS_BOTTOM_BAR),
                 SettingRow.Header("模糊强度"),
             )
         SettingsStore.BLUR_STRENGTH_NAMES.forEachIndexed { index, name ->

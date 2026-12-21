@@ -1323,9 +1323,12 @@ class CodaSheet(
         val blurRadius = BitmapBlur.radiusFor(SettingsStore.get(activity).blurStrengthIndex)
         // 截图本身必须在主线程：View.draw 不是线程安全的。
         // 只画一次、且画在降采样尺寸的画布上，省掉全分辨率位图那 1/64 之外的开销。
+        // 截图位图要自己管生命周期：draw 抛异常（例如 OOM）时也要回收，不能泄漏。
+        var shot: Bitmap? = null
         val small =
-            runCatching {
+            try {
                 val bitmap = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
+                shot = bitmap
                 val canvas = Canvas(bitmap)
                 canvas.scale(
                     size.first / w.toFloat(),
@@ -1333,7 +1336,12 @@ class CodaSheet(
                 )
                 decor.draw(canvas)
                 bitmap
-            }.getOrNull()
+            } catch (t: Throwable) {
+                com.coda.mobileui.core.AppLog.e("CodaSheet", "遮罩模糊截图失败", t)
+                shot?.recycle()
+                shot = null
+                null
+            }
         if (small == null) {
             blurWanted = false
             return

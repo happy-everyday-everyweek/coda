@@ -603,8 +603,14 @@ class MainActivity : BaseActivity() {
         // 顶栏避让顶部状态栏与挖孔：沉浸式下 WindowInsets 会返回 0，所以固定留出状态栏高度。
         findViewById<View>(R.id.top_bar).apply {
             val bar = topSafeInset()
-            layoutParams = layoutParams.apply { height = dp(56) + bar }
+            val barHeight = dp(56) + bar
+            layoutParams = layoutParams.apply { height = barHeight }
             setPadding(paddingStart, bar, paddingEnd, 0)
+            // 内容区现在铺满全屏（顶栏叠在上面），模型面板的遮罩原来是「从顶栏下方展开」，
+            // 所以要给遮罩补出顶栏高度的 paddingTop，卡片才不会被顶栏盖住。
+            findViewById<View>(R.id.model_panel_scrim)?.let { scrim ->
+                scrim.setPadding(scrim.paddingLeft, barHeight, scrim.paddingRight, scrim.paddingBottom)
+            }
         }
 
         setupGlassChrome()
@@ -6684,8 +6690,12 @@ class MainActivity : BaseActivity() {
 
         // 内容首屏可能直接被顶栏挡住：给两个滚动容器加顶部/底部内边距，
         // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。
-        // 顶栏/底部区高度不是常数（IME 弹出会撑高底部区），所以每次 layout 变化都按
-        // 高度差增量补齐，而不是只补一次。
+        // 顶栏/底部区高度不是常数（IME 弹出会撑高底部区），所以每次 layout 变化
+        // 都按「原始 padding + 当前栏高」的绝对值重设（幂等，不会因瞬时高度累积漂移）。
+        val baseEmptyTop = (emptyState as? View)?.paddingTop ?: 0
+        val baseEmptyBottom = (emptyState as? View)?.paddingBottom ?: 0
+        val baseChatTop = (chatView as? View)?.paddingTop ?: 0
+        val baseChatBottom = (chatView as? View)?.paddingBottom ?: 0
         var lastTopH = 0
         var lastBottomH = 0
 
@@ -6694,18 +6704,16 @@ class MainActivity : BaseActivity() {
             val bottomH = bottomBar.height
             if (topH <= 0 || bottomH <= 0) return
             if (topH == lastTopH && bottomH == lastBottomH) return
-            val deltaTop = topH - lastTopH
-            val deltaBottom = bottomH - lastBottomH
             lastTopH = topH
             lastBottomH = bottomH
 
-            fun padScroll(view: View) {
+            fun padScroll(view: View, baseTop: Int, baseBottom: Int) {
                 val sv = view as? android.widget.ScrollView ?: return
                 sv.clipToPadding = false
-                sv.setPadding(sv.paddingLeft, sv.paddingTop + deltaTop, sv.paddingRight, sv.paddingBottom + deltaBottom)
+                sv.setPadding(sv.paddingLeft, baseTop + topH, sv.paddingRight, baseBottom + bottomH)
             }
-            padScroll(emptyState)
-            padScroll(chatView)
+            padScroll(emptyState, baseEmptyTop, baseEmptyBottom)
+            padScroll(chatView, baseChatTop, baseChatBottom)
         }
         // 布局完成、尺寸确定后再截第一张；顶栏高度、底部区高度都在此时才能读到。
         content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
