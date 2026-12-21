@@ -1,0 +1,13 @@
+[package]
+name = "pa-contract"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Coda canonical PA 契约（S2-0101/0104）：与 platform/pa/schema.mjs + merge.mjs 同源"
+
+# S2-0201：Rust 核心迁移的第一个 crate。这里只放「唯一 canonical PA 契约」的领域模型与
+# 确定性合并，用来对齐 Node 参考实现（golden fixtures）。数据库/RPC/进程监督等后续 crate
+# 都依赖它，禁止各自定义 PA 排序或去重规则。
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,12 @@
+# Gitleaks 误报指纹（每行一条；由 gitleaks-action 打印的 "echo ... >> .gitleaksignore" 生成）
+#
+# 这些命中都来自「测试用的假凭据」：
+#   - platform/test/adapters/fixtures.test.mjs、platform/test/security/secrets.test.mjs
+#     里写死的 sk-abcdefghijklmnop / abcdef0123456789 是脱敏逻辑的输入样例，
+#     不是可用的服务凭据；换成别的字符串就测不到 redactText 的真实行为。
+#   - platform/fixtures/adapters/probes/codebuddy.json 记录的是 codebuddy --serve
+#     在 CI 里随机打印的 localhost 一次性口令，该文件已改为 REDACTED-LOCAL-SERVER-PASSWORD；
+#     历史提交里的那一份仍需忽略，否则每次扫描都会重复报同一条。
+c1c63ff16fd2f68ca8f4d40cee9d8067f6e9ee42:platform/fixtures/adapters/probes/codebuddy.json:generic-api-key:187
+726450d536a3036f137a5b2af500a4ee13c7d92d:platform/test/adapters/fixtures.test.mjs:generic-api-key:46
+726450d536a3036f137a5b2af500a4ee13c7d92d:platform/test/security/secrets.test.mjs:generic-api-key:119
