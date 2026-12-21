@@ -89,14 +89,14 @@ object BitmapBlur {
         // 尺寸与数组对不上时不做任何运算，原样返回副本：
         // 越界会让 getPixels/createBitmap 抛异常，模糊失败不该把卡片拖下水。
         if (width <= 0 || height <= 0 || width * height != pixels.size) return pixels.copyOf()
-        val out = pixels.copyOf()
-        if (radius < 1) return out
+        if (radius < 1) return pixels.copyOf()
+        // 两张缓冲交替读写：每趟从 src 读、写到 dst，趟结束交换角色。
+        // 比「每趟 out.copyOf() 冻结快照」少 5 次整块拷贝。
+        var src = pixels.copyOf()
+        var dst = IntArray(pixels.size)
 
         fun pass(horizontal: Boolean) {
-            // 读的是本趟开始前的冻结快照，写的是 out。
-            // 若直接读 out，窗口滑出/滑入的元素会读到本趟刚写进去的模糊值，
-            // 累加和就漂了（结果不再是盒式平均，会出亮度条纹）。
-            val src = out.copyOf()
+            // 读 src（本趟开始前的内容），写 dst，不读本趟刚写进去的值。
             val span = radius * 2 + 1
             val limit = if (horizontal) width else height
             val other = if (horizontal) height else width
@@ -117,7 +117,7 @@ object BitmapBlur {
                     val value =
                         ((sumA / span) shl 24) or ((sumR / span) shl 16) or
                             ((sumG / span) shl 8) or (sumB / span)
-                    if (horizontal) out[line * width + i] = value else out[i * width + line] = value
+                    if (horizontal) dst[line * width + i] = value else dst[i * width + line] = value
 
                     val addIdx = (i + radius + 1).coerceAtMost(limit - 1)
                     val subIdx = (i - radius).coerceAtLeast(0)
@@ -133,8 +133,10 @@ object BitmapBlur {
 
         repeat(3) {
             pass(true)
+            src = dst.also { dst = src } // 交换：写满的缓冲成为下一趟的输入
             pass(false)
+            src = dst.also { dst = src }
         }
-        return out
+        return src
     }
 }

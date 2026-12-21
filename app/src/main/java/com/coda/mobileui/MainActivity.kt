@@ -601,16 +601,19 @@ class MainActivity : BaseActivity() {
             insets
         }
         // 顶栏避让顶部状态栏与挖孔：沉浸式下 WindowInsets 会返回 0，所以固定留出状态栏高度。
-        findViewById<View>(R.id.top_bar).apply {
-            val bar = topSafeInset()
-            val barHeight = dp(56) + bar
-            layoutParams = layoutParams.apply { height = barHeight }
-            setPadding(paddingStart, bar, paddingEnd, 0)
-            // 内容区现在铺满全屏（顶栏叠在上面），模型面板的遮罩原来是「从顶栏下方展开」，
-            // 所以要给遮罩补出顶栏高度的 paddingTop，卡片才不会被顶栏盖住。
-            findViewById<View>(R.id.model_panel_scrim)?.let { scrim ->
-                scrim.setPadding(scrim.paddingLeft, barHeight, scrim.paddingRight, scrim.paddingBottom)
+        val barHeight =
+            findViewById<View>(R.id.top_bar).run {
+                val bar = topSafeInset()
+                val topH = dp(56) + bar
+                layoutParams = layoutParams.apply { height = topH }
+                setPadding(paddingStart, bar, paddingEnd, 0)
+                topH
             }
+        // 内容区现在铺满全屏（顶栏叠在上面），模型面板的遮罩原来是「从顶栏下方展开」，
+        // 所以要给遮罩补出顶栏高度的 paddingTop，卡片才不会被顶栏盖住。
+        // 注意从 Activity 查（遮罩是 top_bar 的兄弟节点，不是子视图）。
+        findViewById<View>(R.id.model_panel_scrim)?.let { scrim ->
+            scrim.setPadding(scrim.paddingLeft, barHeight, scrim.paddingRight, scrim.paddingBottom)
         }
 
         setupGlassChrome()
@@ -6673,6 +6676,11 @@ class MainActivity : BaseActivity() {
             // 被间隔挡住时重新排一次，保证滚动停下后底图最终跟上（不会一直停在旧帧）。
 
             fun maybeRefresh() {
+                // Activity 已销毁并释放过玻璃层：不再刷新，避免碰已回收的位图。
+                if (glassRelease == null) {
+                    glassRefreshPosted = false
+                    return
+                }
                 val now = android.os.SystemClock.uptimeMillis()
                 if (now - glassLastRefreshAt < 60L) {
                     content.postOnAnimation { maybeRefresh() }
@@ -6687,6 +6695,11 @@ class MainActivity : BaseActivity() {
         }
         (emptyState as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
         (chatView as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
+        // 新消息追加会改变滚动容器子布局的高度，但 ScrollView 自己是 match_parent、
+        // 尺寸不变，content_area 不会因此重新布局——监听子视图的 layout 变化补一次刷新，
+        // 否则底图会停在旧帧。
+        (emptyState as? android.widget.ScrollView)?.getChildAt(0)?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshGlass() }
+        (chatView as? android.widget.ScrollView)?.getChildAt(0)?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshGlass() }
 
         // 内容首屏可能直接被顶栏挡住：给两个滚动容器加顶部/底部内边距，
         // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。

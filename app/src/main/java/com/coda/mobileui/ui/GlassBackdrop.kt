@@ -90,7 +90,11 @@ class GlassBackdrop(
 
     fun attach() {
         if (attached) return
-        val parent = host as? FrameLayout ?: return
+        val parent = host as? FrameLayout
+        if (parent == null) {
+            AppLog.e(TAG, "GlassBackdrop 的 host 必须是 FrameLayout，模糊/玻璃不会生效")
+            return
+        }
         // 模糊底图放在最底层（index 0）；玻璃覆盖层只比它高一层（index 1），
         // 保证宿主的按钮/卡片仍在两层之上。
         //
@@ -117,7 +121,7 @@ class GlassBackdrop(
 
     /** 重新拍一张并刷新模糊底图；调用方负责节流。 */
     fun refresh() {
-        if (!attached) return
+        if (!attached || released) return
         val store = SettingsStore.get(host.context)
         // 玻璃开关只影响覆盖层；模糊开关只影响底图——两者互不依赖。
         val glassOn = glassEnabled(store)

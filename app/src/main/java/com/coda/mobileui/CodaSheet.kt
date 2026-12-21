@@ -1,5 +1,6 @@
 package com.coda.mobileui
 
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
@@ -8,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.view.Gravity
@@ -18,11 +20,13 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.ui.BitmapBlur
 import com.google.android.material.color.MaterialColors
@@ -88,7 +92,7 @@ class CodaSheet(
      * 对同窗口子 View 没有任何效果，所以这里走位图路线：
      * 打开时对内容区截一次图、降采样、后台模糊、放大绘制。
      */
-    private var scrimImage: android.widget.ImageView? = null
+    private var scrimImage: ImageView? = null
 
     /**
      * 本次展示是否还需要这张模糊图。
@@ -186,7 +190,7 @@ class CodaSheet(
                 try {
                     block()
                 } catch (e: Exception) {
-                    com.coda.mobileui.core.AppLog
+                    AppLog
                         .w("CodaSheet", "dismiss 回调失败：${e.message}")
                 }
             }
@@ -288,8 +292,8 @@ class CodaSheet(
         // 底色始终保留半透明黑——模糊还没算好、算失败、或根本截不到图时，
         // 看到的就是改造前的 0x88000000 压黑，不会白屏也不会跳变。
         val scrimView =
-            android.widget.ImageView(activity).apply {
-                scaleType = android.widget.ImageView.ScaleType.FIT_XY
+            ImageView(activity).apply {
+                scaleType = ImageView.ScaleType.FIT_XY
                 setBackgroundColor(BitmapBlur.FALLBACK_DIM)
                 alpha = 0f
                 setOnClickListener { dismiss() }
@@ -1355,7 +1359,7 @@ class CodaSheet(
                 decor.draw(canvas)
                 bitmap
             } catch (t: Throwable) {
-                com.coda.mobileui.core.AppLog
+                AppLog
                     .e("CodaSheet", "遮罩模糊截图失败", t)
                 shot?.recycle()
                 shot = null
@@ -1402,12 +1406,12 @@ class CodaSheet(
                 clearScrimBitmap(image)
                 // 快照本身不透明，压暗只能画在它**上面**：background 会被位图整个盖住，
                 // 所以用 foreground 叠一层很淡的黑，保住卡片边缘与浅色背景的对比。
-                image.foreground = android.graphics.drawable.ColorDrawable(BitmapBlur.BLUR_DIM)
+                image.foreground = ColorDrawable(BitmapBlur.BLUR_DIM)
                 // 从纯色压黑淡入到模糊图：模糊是异步算出来的，直接替换会看到
                 // 「先黑一下、再突然变亮变糊」的跳变。
                 image.setImageAlpha(0)
                 image.setImageBitmap(result)
-                android.animation.ObjectAnimator
+                ObjectAnimator
                     .ofInt(image, "imageAlpha", 0, 255)
                     .setDuration(Motion.STANDARD)
                     .start()
@@ -1416,7 +1420,7 @@ class CodaSheet(
     }
 
     /** 释放遮罩上的位图；不清会让整张快照跟着实例一直留在内存里。 */
-    private fun clearScrimBitmap(image: android.widget.ImageView) {
+    private fun clearScrimBitmap(image: ImageView) {
         val old = (image.drawable as? BitmapDrawable)?.bitmap
         image.setImageDrawable(null)
         image.foreground = null
