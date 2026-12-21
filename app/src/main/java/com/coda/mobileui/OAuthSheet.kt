@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.ui.ComposeCodaSheet
 import com.coda.mobileui.core.OAuthLogin
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.ProxyHost
@@ -119,6 +120,15 @@ class OAuthSheet(
      *
      * 复用同一个卡片容器，避免"关选择器 → 弹登录卡"的中间空档。
      */
+    /**
+     * 把登录流程挂到 Compose 版卡片上（#1136 迁移过渡签名，W10 实现）。
+     *
+     * 旧 View 版 [attachTo] 仍在，供尚未迁移的调用方编译；迁移完成后会删除旧版。
+     */
+    fun attachTo(target: ComposeCodaSheet) {
+        // W10：接入 ComposeCodaSheet 的 navigate/content/primaryAction/refreshContent。
+    }
+
     fun attachTo(target: CodaSheet) {
         hostSheet = target
         target.navigate {

@@ -32,6 +32,21 @@ object DirectoryPicker {
     }
 
     /**
+     * Compose 版卡片里的目录选择器（#1136 迁移过渡签名，W10 实现）。
+     *
+     * 与 [attachTo] 同语义：在已经打开的 [ComposeCodaSheet] 里就地显示目录列表。
+     */
+    fun attachTo(
+        into: com.coda.mobileui.ui.ComposeCodaSheet,
+        activity: Activity,
+        caption: String,
+        startAt: File,
+        onPicked: (File) -> Unit,
+    ) {
+        // W10：接入 ComposeCodaSheet 的 navigate/content/primaryAction/onDismiss。
+    }
+
+    /**
      * 在一张**已经打开**的卡片里就地显示目录选择器。
      *
      * 工作区菜单点"切换工作区目录"走这条路：菜单卡片原地换成选择器，不再关一张开一张。
