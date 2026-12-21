@@ -1,0 +1,8 @@
+text: Web UI
+text: 实验性功能
+text: 功能状态
+text: 实验性：功能与接口可能随时调整，不建议长期依赖
+text: 总开关
+text: 启用 Web UI在局域网内通过浏览器访问本机会话 · 未启动
+text: 前端资产
+text: 尚未下载首次使用需联网从 GitHub 拉取（约几 MB）

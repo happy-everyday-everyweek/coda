@@ -1,0 +1,7 @@
+text: 数据备份
+text: 备份
+text: 导出数据按分类勾选，默认全选
+text: 导入数据从 Coda 备份恢复
+text: 从其他应用导入
+text: DeepSeek 聊天记录官网导出的 deepseek_data-*.zip
+text: 支持的来源与能力各来源能带过来什么、缺什么
