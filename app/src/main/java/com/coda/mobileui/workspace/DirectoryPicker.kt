@@ -1,23 +1,37 @@
 package com.coda.mobileui.workspace
 
 import android.app.Activity
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.coda.mobileui.CodaSheet
-import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.WorkspaceRoots
+import com.coda.mobileui.ui.ComposeCodaSheet
 import java.io.File
 
 /**
- * 目录选择器：在卡片里逐级浏览目录，选定后回调。
+ * 目录选择器（Compose 版，#1136）：在卡片里逐级浏览目录，选定后回调。
  *
  * 只列目录，不做任何写入，避免误选到不可写的位置。
+ *
+ * 卡片是 [ComposeCodaSheet]，目录与子目录列表都是 Compose 状态（[PickerState]），
+ * 进入子目录只是改状态、由重组刷新行列表；子目录的读取仍放在后台线程。
  */
 object DirectoryPicker {
     fun show(
@@ -26,30 +40,38 @@ object DirectoryPicker {
         startAt: File,
         onPicked: (File) -> Unit,
     ) {
-        val sheet = CodaSheet(activity)
-        bind(sheet, activity, caption, startAt, onPicked)
+        val sheet = ComposeCodaSheet(activity)
+        attachTo(sheet, activity, caption, startAt, onPicked)
         sheet.show()
     }
 
     /**
-     * Compose 版卡片里的目录选择器（#1136 迁移过渡签名，W10 实现）。
+     * 在一张**已经打开**的 Compose 卡片里就地显示目录选择器。
      *
-     * 与 [attachTo] 同语义：在已经打开的 [ComposeCodaSheet] 里就地显示目录列表。
+     * 工作区菜单点"切换工作区目录"走这条路：菜单卡片原地换成选择器，不再关一张开一张。
      */
     fun attachTo(
-        into: com.coda.mobileui.ui.ComposeCodaSheet,
+        into: ComposeCodaSheet,
         activity: Activity,
         caption: String,
         startAt: File,
         onPicked: (File) -> Unit,
     ) {
-        // W10：接入 ComposeCodaSheet 的 navigate/content/primaryAction/onDismiss。
+        val state = PickerState(currentDirOf(startAt))
+        into.navigate {
+            title(caption)
+            content { PickerContent(state) }
+            primaryAction("选择此目录") { confirmAction(state, into, activity, onPicked) }
+        }
+        into.onDismiss { state.dispose() }
+        state.load()
     }
 
     /**
-     * 在一张**已经打开**的卡片里就地显示目录选择器。
+     * 旧 View 版卡片的过渡桥（#1136）：尚未迁移的调用方仍按旧签名编译。
      *
-     * 工作区菜单点"切换工作区目录"走这条路：菜单卡片原地换成选择器，不再关一张开一张。
+     * 旧卡片装不下 Compose 内容：先关掉它，再以自己的 Compose 卡片打开选择器。
+     * 调用方迁到 [ComposeCodaSheet] 后本重载由 lead 删除。
      */
     fun attachTo(
         into: CodaSheet,
@@ -58,95 +80,8 @@ object DirectoryPicker {
         startAt: File,
         onPicked: (File) -> Unit,
     ) {
-        into.navigate {
-            title(caption)
-            content { column ->
-                // navigate 之后 content 闭包拿到的是新列，交给 bind 里的渲染逻辑刷新
-                // OCR low #503：caption/onPicked 只用于本函数其余部分，bindContent 不再收。
-                bindContent(into, activity, startAt, column)
-            }
-            primaryAction("选择此目录") { confirmAction(into, activity, startAt, onPicked) }
-        }
-        into.onDismiss { removeDir(into) }
-    }
-
-    /**
-     * 记录每个宿主当前所在目录：就地换页时目录内导航要能就地刷新。
-     *
-     * 真正的弱引用键（#502，OCR #821 修正）：表按身份存 WeakReference→目录，
-     * 不再直接强引用 CodaSheet。Activity 旋转/finish 不走 dismiss() 时，
-     * 宿主被 GC 后条目由 prune 回收；另外挂 OnAttachStateChangeListener，
-     * 视图从窗口分离时主动清掉条目，不必等 GC。
-     */
-    private val currentDir =
-        java.util.Collections.synchronizedMap(
-            java.util.IdentityHashMap<java.lang.ref.WeakReference<CodaSheet>, File>(),
-        )
-
-    private fun dirOf(sheet: CodaSheet): File? {
-        synchronized(currentDir) {
-            for ((ref, dir) in currentDir) if (ref.get() === sheet) return dir
-        }
-        return null
-    }
-
-    private fun setDir(
-        sheet: CodaSheet,
-        dir: File,
-    ) {
-        synchronized(currentDir) {
-            val existing = currentDir.keys.firstOrNull { it.get() === sheet }
-            currentDir[existing ?: java.lang.ref.WeakReference(sheet)] = dir
-        }
-    }
-
-    private fun removeDir(sheet: CodaSheet) {
-        synchronized(currentDir) {
-            currentDir.keys.removeAll { it.get() === sheet || it.get() == null }
-        }
-    }
-
-    /** 记住目录，并保证视图分离时清理，避免静态表持有已销毁的 Activity。 */
-    private fun track(
-        sheet: CodaSheet,
-        dir: File,
-        anchor: View?,
-    ) {
-        setDir(sheet, dir)
-        if (anchor == null) {
-            prune()
-            return
-        }
-        // 视图分离时**只回收已死的弱引用**，不删活着的宿主（OCR #960）：
-        // CodaSheet.show() 会先移除旧根视图（触发 onViewDetachedFromWindow）再对同一个
-        // 实例重新调 contentBlock，就地 navigate 也会重建内容。若分离即 removeDir，
-        // 重新显示时会退回 startAt，用户浏览到的目录被清掉。真正的清理由 onDismiss
-        // 与确认路径负责；未被显式关闭的宿主由弱引用在 GC 后由 prune 收走。
-        anchor.addOnAttachStateChangeListener(
-            object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: View) = Unit
-
-                override fun onViewDetachedFromWindow(v: View) {
-                    v.removeOnAttachStateChangeListener(this)
-                    prune()
-                }
-            },
-        )
-        prune()
-    }
-
-    /**
-     * 清掉已被回收的宿主条目。
-     *
-     * 只按「弱引用已空」清（#801）：track 在 contentBlock 里同步执行，
-     * 那时 CodaSheet.show 还没把 isShowing 置 true，按 !isShowing 清会把
-     * 刚登记的宿主立刻删掉。活着但尚未显示的宿主不能动；
-     * 已显示又关闭的宿主由 onDismiss / onViewDetached 主动清。
-     */
-    private fun prune() {
-        synchronized(currentDir) {
-            currentDir.keys.removeAll { it.get() == null }
-        }
+        into.dismiss()
+        show(activity, caption, startAt, onPicked)
     }
 
     /**
@@ -171,169 +106,161 @@ object DirectoryPicker {
     private fun currentDirOf(startAt: File): File = if (startAt.isDirectory) startAt else startAt.parentFile ?: File("/")
 
     /**
-     * 确认动作（attachTo/bind 两个入口共用）：解析目标 → 可写校验 → 回调 → 清理并关闭。
-     * 之前两处各抄一份，任何后续调整都得改两遍、容易漏改。
+     * 确认动作（两条入口共用）：解析目标 → 可写校验 → 回调 → 清理并关闭。
      */
     private fun confirmAction(
-        sheet: CodaSheet,
+        state: PickerState,
+        sheet: ComposeCodaSheet,
         activity: Activity,
-        startAt: File,
         onPicked: (File) -> Unit,
     ) {
-        val target = dirOf(sheet) ?: currentDirOf(startAt)
+        val target = state.current
         // 可写探测仍是磁盘 IO（isDirectory + canWrite），不能挂在点击处理的主线程上
         // （OCR #958）：放到后台，回来再走回调。
         Bg.run {
             val ok = writable(target)
-            main.post {
+            pickerMain.post {
                 if (!ok) {
                     Toast.makeText(activity, "该目录不可写，无法作为工作区", Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                // 回调里抛异常也要保证清理（OCR #959）：否则卡片留在原地、表里还留着
-                // 这个宿主的旧目录，下一次打开会从错误的目录开始。
+                // 回调里抛异常也要保证清理（OCR #959）：否则卡片留在原地。
                 try {
                     onPicked(target)
                 } finally {
-                    removeDir(sheet)
+                    state.dispose()
                     sheet.dismiss()
                 }
             }
         }
     }
+}
 
-    private fun bind(
-        sheet: CodaSheet,
-        activity: Activity,
-        caption: String,
-        startAt: File,
-        onPicked: (File) -> Unit,
-    ) {
-        sheet.title(caption)
-        sheet.content { column -> bindContent(sheet, activity, startAt, column) }
-        sheet.primaryAction("选择此目录") { confirmAction(sheet, activity, startAt, onPicked) }
-        sheet.onDismiss { removeDir(sheet) }
+/** 目录列表在后台线程读取，结果回主线程刷新状态。 */
+private val pickerMain = Handler(Looper.getMainLooper())
+
+/**
+ * 选择器的浏览状态：当前目录、子目录列表与读取轮次。
+ *
+ * 列表读取放在后台线程（目录条目多时单次可达上百毫秒，原来在点击处理里同步
+ * listFiles，连点会明显卡顿甚至在慢速/受保护存储上 ANR，OCR #992）。
+ */
+private class PickerState(
+    startDir: File,
+) {
+    /** 当前浏览到的目录。 */
+    var current by mutableStateOf(startDir)
+        private set
+
+    /** 子目录列表；null 表示还在读取。 */
+    var children by mutableStateOf<List<File>?>(null)
+        private set
+
+    /** 读取失败（无权限/存储不可用）；空目录与读取失败必须分开（#505）。 */
+    var failed by mutableStateOf(false)
+        private set
+
+    /** 读取轮次：快速连点两级时，先发的请求可能后回来，旧结果据此丢弃。 */
+    private var generation = 0
+
+    /** 进入某个目录并重新读取子目录。 */
+    fun enter(dir: File) {
+        current = dir
+        load()
     }
 
-    private fun bindContent(
-        sheet: CodaSheet,
-        activity: Activity,
-        startAt: File,
-        column: LinearLayout,
-    ) {
-        if (dirOf(sheet) == null) track(sheet, currentDirOf(startAt), column)
-
-        // OCR low #506：先赋空 lambda 再覆盖是死代码，直接声明局部渲染函数。
-        fun render(col: LinearLayout) {
-            // 标题/副标题由 CodaSheet 注入同一列（show/navigate 先加标题再回调
-            // contentBlock），整列 removeAllViews 会连 caption 一起抹掉且不会补回。
-            // 选择器自己的行单独放一层容器、只清这层；宿主重建整列时容器随之重建。
-            val list =
-                col.findViewWithTag<LinearLayout>(ROWS_TAG)
-                    ?: LinearLayout(activity)
-                        .apply {
-                            orientation = LinearLayout.VERTICAL
-                            tag = ROWS_TAG
-                        }.also { col.addView(it) }
-            list.removeAllViews()
-            val current = dirOf(sheet) ?: currentDirOf(startAt)
-            list.addView(pathLabel(activity, current))
-            val parent = current.parentFile
-            if (parent != null) {
-                list.addView(
-                    entry(activity, "上一级", true) {
-                        setDir(sheet, parent)
-                        // 直接就地重画行容器：refreshContent 会整列清空且不回填
-                        // 标题/副标题（CodaSheet.kt refreshContent 只 removeAllViews +
-                        // 调 contentBlock），caption 会因此丢失。
-                        render(col)
-                    },
-                )
-            }
-            // 目录列表要读存储（外置存储走 FUSE），目录条目多时单次可达上百毫秒；
-            // 原来在点击处理里同步 listFiles，连点会明显卡顿甚至在慢速/受保护存储上 ANR
-            // （OCR #992）。这里放到后台线程，只把结果回主线程刷新行容器。
-            Bg.run {
-                // listFiles() 对「空目录」与「无权限/IO 错误」都返回 null，不能一律当空（#505）。
-                // 目录/隐藏名过滤折进同一次遍历，不再为非目录条目物化 File 对象。
-                val listed =
-                    runCatching {
-                        current.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
-                    }.getOrNull()
-                val children = listed?.sortedBy { it.name.lowercase() }
-                main.post {
-                    // 用户快速连点两级时，先发的请求可能后回来：目录已经变了就丢弃，
-                    // 否则旧结果会盖掉新目录的行。宿主被关掉时行容器已不在，同样直接退出。
-                    if (dirOf(sheet) != current) return@post
-                    val rows = col.findViewWithTag<LinearLayout>(ROWS_TAG) ?: return@post
-                    if (children == null) {
-                        rows.addView(entry(activity, "无法读取此目录（权限不足或存储不可用）", false) {})
-                        rows.addView(
-                            entry(activity, "重试", true) {
-                                render(col)
-                            },
-                        )
-                    } else {
-                        if (children.isEmpty()) {
-                            rows.addView(entry(activity, "此目录下没有子目录", false) {})
-                        }
-                        for (dir in children) {
-                            rows.addView(
-                                entry(activity, dir.name, true) {
-                                    setDir(sheet, dir)
-                                    // 同上：就地重画，caption/副标题保持不动。
-                                    render(col)
-                                },
-                            )
-                        }
-                    }
+    /** 读取当前目录的子目录。 */
+    fun load() {
+        val dir = current
+        val gen = ++generation
+        children = null
+        failed = false
+        Bg.run {
+            // listFiles() 对「空目录」与「无权限/IO 错误」都返回 null，不能一律当空（#505）。
+            // 目录/隐藏名过滤折进同一次遍历，不再为非目录条目物化 File 对象。
+            val listed =
+                runCatching {
+                    dir.listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
+                }.getOrNull()
+            val sorted = listed?.sortedBy { it.name.lowercase() }
+            pickerMain.post {
+                // 用户快速连点两级时，先发的请求可能后回来：目录已经变了就丢弃，
+                // 否则旧结果会盖掉新目录的行。
+                if (gen != generation) return@post
+                if (sorted == null) {
+                    failed = true
+                    children = emptyList()
+                } else {
+                    failed = false
+                    children = sorted
                 }
             }
         }
-        render(column)
     }
 
-    /** 选择器行容器的 tag：render 只清这一层，不动 CodaSheet 注入的标题/副标题。 */
-    private const val ROWS_TAG = "dir_picker_rows"
+    /** 卡片关闭：让在途的读取结果作废。 */
+    fun dispose() {
+        generation++
+    }
+}
 
-    /** 回主线程刷新行容器用（目录列表在 Bg 线程读）。 */
-    private val main = android.os.Handler(android.os.Looper.getMainLooper())
-
-    private fun dp(
-        activity: Activity,
-        value: Float,
-    ): Int = (value * activity.resources.displayMetrics.density).toInt()
-
-    private fun pathLabel(
-        activity: Activity,
-        path: File,
-    ): TextView =
-        TextView(activity).apply {
-            text = path.absolutePath
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-            setPadding(0, 0, 0, dp(activity, 8f))
+/** 选择器内容：路径 + 「上一级」 + 子目录（或读取失败的重试入口）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun PickerContent(state: PickerState) {
+    val current = state.current
+    val children = state.children
+    Text(
+        text = current.absolutePath,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 13.sp,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+    )
+    val parent = current.parentFile
+    if (parent != null) {
+        PickerEntry("上一级", true) { state.enter(parent) }
+    }
+    when {
+        children == null -> {
+            // 读取中：只显示路径与「上一级」。
         }
 
-    private fun entry(
-        activity: Activity,
-        name: String,
-        enabled: Boolean,
-        click: () -> Unit,
-    ): View {
-        val row =
-            TextView(activity).apply {
-                text = name
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                gravity = Gravity.CENTER_VERTICAL
-                // 触摸目标至少 48dp：原先写死 14px，在 3x 屏上只有 4.7dp（#504）。
-                val vert = dp(activity, 14f)
-                setPadding(0, vert, 0, vert)
-                minimumHeight = dp(activity, 48f)
-                alpha = if (enabled) 1f else 0.5f
+        state.failed -> {
+            PickerEntry("无法读取此目录（权限不足或存储不可用）", false) {}
+            PickerEntry("重试", true) { state.load() }
+        }
+
+        else -> {
+            if (children.isEmpty()) {
+                PickerEntry("此目录下没有子目录", false) {}
             }
-        if (enabled) row.setOnClickListener { click() }
-        return row
+            children.forEach { dir ->
+                PickerEntry(dir.name, true) { state.enter(dir) }
+            }
+        }
     }
+}
+
+/** 一行目录条目：触摸目标至少 48dp（旧版写死 14px，在 3x 屏上只有 4.7dp，#504）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun PickerEntry(
+    name: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = name,
+        color = MaterialTheme.colorScheme.onSurface,
+        fontSize = 15.sp,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(vertical = 14.dp)
+                .alpha(if (enabled) 1f else 0.5f),
+    )
 }
