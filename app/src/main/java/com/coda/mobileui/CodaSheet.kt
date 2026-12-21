@@ -108,6 +108,15 @@ class CodaSheet(
     /** navigate() 的过渡进行中标记，防止连点导致两次换页叠加。 */
     private var navigating = false
 
+    /**
+     * 过渡进行中又被要求换页时暂存下来，这次过渡结束后再跑（OCR medium）。
+     *
+     * 换页是异步的（淡出 Motion.STANDARD 后才 rebuild）。识别结果、更新检查结果、
+     * 子页退回这类回调可能赶在这个窗口里到达；直接丢弃会让界面停在旧页上。
+     * 后到的那次覆盖先到的（用户最后一次意图为准）。
+     */
+    private var pendingNavigate: (CodaSheet.() -> Unit)? = null
+
     /** 每次 show/dismiss 递增；退出动画用它判断自己是否已经过期。 */
     private var generation = 0L
 
@@ -991,8 +1000,11 @@ class CodaSheet(
         // 此时换页会把内容重建到正在下沉的卡片上（OCR medium）。
         if (!isShowing) return
         val col = liveContentCol ?: return
-        // 过渡期间再来一次会叠加两个 postDelayed，内容次序会乱，直接忽略。
-        if (navigating) return
+        // 过渡期间再来一次：排队等这次过渡结束后再跑，后到的覆盖先到的（OCR medium）。
+        if (navigating) {
+            pendingNavigate = block
+            return
+        }
         navigating = true
         val myGen = generation
         // 先记下当前页描述：新页若什么都没定义，要原样填回去
@@ -1037,6 +1049,7 @@ class CodaSheet(
                 // 但这条过渡的旗标必须放开，否则 navigating 永远为 true，
                 // 之后再也换不了页（OCR medium）。
                 navigating = false
+                pendingNavigate = null
                 return@postDelayed
             }
             try {
@@ -1044,6 +1057,10 @@ class CodaSheet(
             } finally {
                 // 重建中途抛异常也要放开限制
                 navigating = false
+                // 过渡期间排队的那次换页现在跑（OCR medium）。
+                val queued = pendingNavigate
+                pendingNavigate = null
+                if (queued != null && isShowing) navigate(queued)
             }
         }, fadeOut + 10)
     }
@@ -1147,10 +1164,18 @@ class CodaSheet(
         if (!force) {
             val onCloseRequest = onCloseRequestBlock
             if (onCloseRequest != null) {
+                // 拖拽关/下滑手势造成的位移先复位：否则卡片会停在被拖的位置不动，只换内容（OCR medium）。
+                panel?.let { p ->
+                    if (p.translationY != 0f) {
+                        p.animate().translationY(0f).setDuration(Motion.QUICK).start()
+                    }
+                }
                 onCloseRequest()
                 return
             }
         }
+        // 卡片要真的关了：排队中的换页没有接收者，丢掉（避免落到下一次 show 的卡片上）。
+        pendingNavigate = null
         isShowing = false
         // 记下这次关闭的代际与回调：动画跑完前可能又 show 一次，
         // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责

@@ -789,11 +789,20 @@ class MainActivity : BaseActivity() {
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
 
-    /** 工作流输出页当前的 3 秒轮询 ticker；关闭卡片时由 onDismiss 停掉。 */
-    private var workflowOutputTicker: Runnable? = null
+    /**
+     * 每张输出卡当前这一页的 3 秒轮询 ticker（key 是输出页所在的那张卡）。
+     *
+     * 按卡记而不是一个共享字段：两张输出卡可能同时开着（独立卡 + 工作流宿主卡），
+     * 一个共享字段会被前者的换页停掉后者的轮询，关一张卡还会把另一张的 ticker 清掉（OCR high）。
+     * 每张卡只挂一条 onDismiss（navigate 不清 onDismiss 链，别重复挂）。
+     */
+    private class WorkflowOutputTicker {
+        var ticker: Runnable? = null
 
-    /** 已经挂过「停输出轮询」关闭回调的那张卡（navigate 不清 onDismiss 链，别重复挂）。 */
-    private var workflowOutputDismissSheet: CodaSheet? = null
+        var dismissRegistered: Boolean = false
+    }
+
+    private val workflowOutputTickers = java.util.WeakHashMap<CodaSheet, WorkflowOutputTicker>()
     private fun updateBodyText(text: String): TextView =
         TextView(this).apply {
             this.text = text
@@ -3493,20 +3502,19 @@ class MainActivity : BaseActivity() {
         // 时才去 loadChildMessages，避免两条请求同时打同一个子会话。
         // 关闭回调必须每张卡都挂（含复用宿主卡）：用户可能用遮罩/返回直接关掉整张卡，
         // 不挂的话 3 秒轮询会一直打到 actor 结束（OCR medium）。
-        // 每张卡只挂一条、回调读字段里最新的 ticker：navigate 不清 onDismiss 链，
-        // 反复点「查看输出」也不会把链越叠越长。
-        if (workflowOutputDismissSheet !== sheet) {
-            workflowOutputDismissSheet = sheet
+        // 每张卡一条、只停自己那张卡的 ticker：两张输出卡同时开着时互不干扰（OCR high）。
+        val state = workflowOutputTickers.getOrPut(sheet) { WorkflowOutputTicker() }
+        if (!state.dismissRegistered) {
+            state.dismissRegistered = true
             sheet.onDismiss {
-                workflowOutputTicker?.let { ui.removeCallbacks(it) }
-                workflowOutputTicker = null
-                if (workflowOutputDismissSheet === sheet) workflowOutputDismissSheet = null
+                state.ticker?.let { ui.removeCallbacks(it) }
+                state.ticker = null
             }
         }
         val outputPage: CodaSheet.() -> Unit = {
             // 只有这一页真的被挂上去才起轮询：navigate 可能因过渡中 or 卡片已关被
             // 静默丢弃，那样 ticker 会一直画在挂不上的视图树上（OCR low）。
-            workflowOutputTicker?.let { ui.removeCallbacks(it) }
+            state.ticker?.let { ui.removeCallbacks(it) }
             ticker =
                 if (actor.isActive) {
                     object : Runnable {
@@ -3518,7 +3526,7 @@ class MainActivity : BaseActivity() {
                 } else {
                     null
                 }
-            workflowOutputTicker = ticker
+            state.ticker = ticker
             title(title)
             subtitle(bits.joinToString(" · "))
             content { col ->
@@ -6148,15 +6156,9 @@ class MainActivity : BaseActivity() {
         imm?.hideSoftInputFromWindow(inputMessage.windowToken, 0)
     }
 
-    /**
-     * 发送按钮的可用状态。
-     *
-     * 新会话必须先有工作区，但输入框保持可输入——用户可以先写，再去选地方，
-     * 不应该因为没选工作区就整个输不进去。
-     */
+    /** 发送按钮的可用状态。 */
     private fun updateSendAvailability() {
-        val hasTarget = if (pendingNewSession) composerWorkspace != null else (zc.currentSessionId != null || composerWorkspace != null)
-        val ready = !zc.cacheOnly && hasTarget
+        val ready = !zc.cacheOnly
         findViewById<View>(R.id.btn_send)?.apply {
             alpha = if (ready) 1f else 0.4f
         }

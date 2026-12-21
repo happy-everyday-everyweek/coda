@@ -1865,10 +1865,13 @@ class SettingsDetailActivity :
         if (chatImportRunning) {
             snack("导入正在进行，请等它结束")
             prepared?.delete()
+            // 确认页已经交出去了（handedOff 不再删包），这里不能让它停在「开始导入」上。
+            into?.dismiss()
             return
         }
         if (prepared == null) {
             snack("导入包已失效，请重新选择文件")
+            into?.dismiss()
             return
         }
         chatImportRunning = true
@@ -2931,7 +2934,13 @@ class SettingsDetailActivity :
                     else -> {
                         // silent 已在上面的 if (silent) 分支里返回，走到这里 sheet 必然非空。
                         val target = sheet ?: return@runOnUiThread
-                        target.navigate { bindUpdatePage(r) }
+                        if (target.isShowing) {
+                            target.navigate { bindUpdatePage(r) }
+                        } else {
+                            // 卡片在检查期间被用户关掉了：navigate 对已关的卡是空操作，
+                            // 别把「有新版本」这个结果吞掉，照旧弹一张新的（OCR medium）。
+                            showUpdateSheet(r)
+                        }
                     }
                 }
             }
@@ -3040,14 +3049,12 @@ class SettingsDetailActivity :
         val activity = this
         // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。
         // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
-        // 否则第二次会取消第一次下载，而它的 navigate 又被 CodaSheet 的
-        // navigating 守卫丢掉，用户看到卡住的旧页面（OCR medium）。
+        // 否则第二次会取消第一次下载再开一轮，用户看到的进度页会错乱（OCR medium）。
         // 与 MainActivity.startUpdate 同一道守卫。
         if (updateDownloadCancel != null) {
             snack("已有下载在进行")
             return
         }
-        updateDownloadCancel?.cancel()
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
         sheet.onDismiss {
@@ -4517,7 +4524,10 @@ class SettingsDetailActivity :
         model: String,
         into: CodaSheet? = null,
     ) {
-        val sheet = into ?: CodaSheet(this)
+        // 传进来的卡可能已被用户关掉：对已关的卡 navigate 是空操作，录音却在后台
+        // 开始了（没有界面也没有取消入口）。已关时改新开一张（OCR medium）。
+        val showIn = into?.takeIf { it.isShowing }
+        val sheet = showIn ?: CodaSheet(this)
         val statusText =
             TextView(this).apply {
                 text = "正在录音…说一句话后点「停止并识别」"
@@ -4576,8 +4586,8 @@ class SettingsDetailActivity :
                 }
             }
         }
-        if (into != null) {
-            into.navigate(recordPage)
+        if (showIn != null) {
+            showIn.navigate(recordPage)
         } else {
             sheet.recordPage()
             sheet.show()
@@ -4607,7 +4617,9 @@ class SettingsDetailActivity :
         into: CodaSheet? = null,
     ) {
         val model = provider.models.firstOrNull().orEmpty()
-        val sheet = into ?: CodaSheet(this)
+        // 同 startOnceAsr：传进来的卡已被关掉时不能依赖 navigate（空操作），改新开一张。
+        val showIn = into?.takeIf { it.isShowing }
+        val sheet = showIn ?: CodaSheet(this)
         val liveText =
             TextView(this).apply {
                 text = ""
@@ -4647,8 +4659,8 @@ class SettingsDetailActivity :
                 }
             }
         }
-        if (into != null) {
-            into.navigate(livePage)
+        if (showIn != null) {
+            showIn.navigate(livePage)
         } else {
             sheet.livePage()
             sheet.show()
