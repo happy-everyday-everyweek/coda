@@ -105,11 +105,13 @@ import com.coda.mobileui.personal.CodaBotProfile
 import com.coda.mobileui.quantileLeveler
 import com.coda.palette.PaletteStyle
 import com.coda.palette.SeedPalette
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.Calendar
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -1125,6 +1127,9 @@ private class SliderParticle(
 /** 粒子推进节拍（毫秒）：位移按真实经过时间推进，高刷屏上不会比 60Hz 跑得更快。 */
 private const val PARTICLE_TICK_MS: Int = 48
 
+/** 等色板计算结果的上限（毫秒）：计算失败时 PaletteState.request 不回调，靠它兜底避免挂起。 */
+private const val PALETTE_REQUEST_TIMEOUT_MS: Long = 10_000L
+
 /** Max 档的粒子：16 颗随机方向扩散，寿命约 1/1.1 秒（与 View 版同口径）。 */
 private fun spawnSliderParticles(
     out: MutableList<SliderParticle>,
@@ -1288,8 +1293,9 @@ fun PaletteSwatch(
  * 按「种子 × 风格 × 明暗」取色板：命中缓存立刻返回，否则在后台线程算，
  * 算好前返回 null（与旧 PaletteSwatchView.setSeed 同口径）。
  *
- * PaletteState.request 未命中缓存时在后台线程异步回调；这里在 Dispatchers.Default 上
- * 发起请求并用 CompletableDeferred 等回调（跨线程发布安全），不阻塞主线程。
+ * PaletteState.request 未命中缓存时在后台线程异步回调；这里挂起等待回调（跨线程发布安全），
+ * 不阻塞主线程。计算失败时 request 不会回调（PaletteState 的既定口径），所以等待带超时兜底，
+ * 超时按「算不出来」回落，不能让 LaunchedEffect 永久挂起。
  */
 @Composable
 fun rememberSeedPalette(
@@ -1301,19 +1307,22 @@ fun rememberSeedPalette(
     val key = remember(seed, style, dark) { PaletteState.Key(seed, style, dark) }
     var palette by remember(key) { mutableStateOf(PaletteState.paletteFor(key)) }
     LaunchedEffect(key) {
-        if (PaletteState.paletteFor(key) != null) {
-            palette = PaletteState.paletteFor(key)
+        val cached = PaletteState.paletteFor(key)
+        if (cached != null) {
+            palette = cached
             return@LaunchedEffect
         }
+        // 不用 CompletableDeferred.await()：计算失败时回调永不触发，会永久挂起并泄漏协程；
+        // 超时兜底后按「算不出来」回落（palette 保持 null，继续用兜底色板）。
         val computed =
-            withContext(Dispatchers.Default) {
-                // request 未命中缓存时在后台线程异步回调（命中缓存时在调用线程同步返回）；
-                // 用 CompletableDeferred 等回调，跨线程发布安全且不阻塞主线程。
-                val deferred = CompletableDeferred<SeedPalette>()
-                PaletteState.request(key) { computedPalette -> deferred.complete(computedPalette) }
-                deferred.await()
+            withTimeoutOrNull(PALETTE_REQUEST_TIMEOUT_MS) {
+                suspendCancellableCoroutine<SeedPalette> { cont ->
+                    PaletteState.request(key) { computedPalette ->
+                        if (cont.isActive) cont.resume(computedPalette)
+                    }
+                }
             }
-        palette = computed
+        if (computed != null) palette = computed
     }
     return palette
 }

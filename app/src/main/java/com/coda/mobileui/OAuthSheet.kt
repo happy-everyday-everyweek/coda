@@ -484,6 +484,10 @@ class OAuthSheet(
                             p?.finish()
                             p?.append(text, emphasis = true)
                             AppLog.d("OAuthSheet", "begin failed: $reason provider=${provider.id} realm=$realmNow")
+                            // 与网关准备失败的终态同一口径：给出重试入口，否则底部主按钮仍是
+                            // 之前的文案，点下去只会提示「请先完成授权」，没有可恢复路径。
+                            prepareFailed = true
+                            setPrimary("重试", primaryRetryPrepare)
                         } else {
                             // 授权链接要占满这一页，日志面板收起来只留一句结论。
                             p?.finish()
@@ -959,17 +963,11 @@ class OAuthSheet(
      * [rebuild] 以 step=1 重新渲染授权页，才会真正再跑 prepare/begin。
      */
     private fun showAuthNotice(text: String) {
-        // 进度面板还在就追加一行，否则用 Toast（与旧版可见性兜底一致）。
-        val panel = progress
-        if (panel != null) {
-            panel.append(text, emphasis = true)
-        } else {
-            toast(text)
-        }
         // 授权页还在跑的话先停加载：新页面会把它从组合里摘掉（onRelease 负责销毁）。
         webView?.stopLoading()
         webUrl = null
         webTimedOut = false
+        // 文本直接写进下面的终态面板（旧面板随即被替换，再向旧面板追加或弹 Toast 都看不见）。
         val idle = ProgressLogState()
         idle.append(text, emphasis = true)
         // 失败/超时是终态：与 startAuthorize 的三个终态分支一样收掉进度条。

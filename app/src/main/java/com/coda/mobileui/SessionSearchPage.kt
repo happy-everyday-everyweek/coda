@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.SearchLogic
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -324,10 +325,7 @@ class SessionSearchState(
     }
 
     /** 一行结果的次行说明（工作区 basename + 时间），命中父目录时补一行路径前缀。 */
-    internal fun subtitleOf(
-        session: ZSessionInfo,
-        q: String,
-    ): String {
+    internal fun subtitleOf(session: ZSessionInfo): String {
         val where = session.workspacePath?.takeIf { it.isNotEmpty() }?.let { File(it).name }
         val time = timeFormat.format(Date(session.updatedAt))
         return SearchLogic.subtitle(where, time)
@@ -375,6 +373,9 @@ fun SessionSearchPage(
     LaunchedEffect(state) {
         state.open()
         runCatching { focus.requestFocus() }
+        // requestFocus 是异步的（下一次焦点轮次才真正落到输入框），立刻 show() 可能让
+        // 软键盘绑到尚未获得焦点的窗口；稍等一帧再唤起（旧实现用 input.post 推迟，同口径）。
+        delay(250)
         keyboard?.show()
     }
     // 离开页面时收起键盘
@@ -441,7 +442,7 @@ fun SessionSearchPage(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = state.subtitleOf(session, q),
+                                text = state.subtitleOf(session),
                                 fontSize = 12.sp,
                                 color = scheme.onSurfaceVariant,
                                 maxLines = 1,
