@@ -824,6 +824,11 @@ class SettingsDetailActivity :
                 // 回到主线程再弹选择框。这一页本身已经靠 pets 快照渲染，这里只是
                 // 用户主动点开选择器，读一次目录无妨——但不能读在主线程上。
                 val ctx = applicationContext
+
+                // 失败分支与空结果分支共用：先确认 Activity 未在销毁再 snack（OCR #922 low）。
+                fun fail(msg: String) {
+                    if (!isFinishing && !isDestroyed) snack(msg)
+                }
                 asrScope.launch {
                     // allAsync 可能抛异常：load() 只在「单个资产」外面包了 try/catch，
                     // 而 signatureOf 会 readBytes 刚才 listFiles 出来的自定义清单——
@@ -837,9 +842,7 @@ class SettingsDetailActivity :
                                 // 随后在已销毁的 Activity 上弹 snack/sheet。原样抛出保持协作式取消。
                                 if (e is CancellationException) throw e
                                 AppLog.w("Settings", "读取皮肤列表失败：${e.message ?: e.javaClass.simpleName}")
-                                // 读盘期间用户可能已经离开本页：失败分支同样不能 snack
-                                // 在正在销毁的 Activity 上（OCR #922 low）。
-                                if (!isFinishing && !isDestroyed) snack("皮肤资源读取失败，请重试")
+                                fail("皮肤资源读取失败，请重试")
                                 return@launch
                             }
                     // 读盘期间用户可能已经离开本页：此时不要再弹选择框。
@@ -849,13 +852,15 @@ class SettingsDetailActivity :
                     if (skins.isEmpty()) {
                         // 空结果也可能是瞬时 IO 失败，别断言「请重装应用」（OCR #922 low）；
                         // 此时「重新读取」行通常不在页面上，措辞只提示稍后重试。
-                        snack("皮肤资源读取失败，请稍后重试")
+                        fail("皮肤资源读取失败，请稍后重试")
                         return@launch
                     }
                     sheetPickList(
                         "宠物形象",
                         skins.map { it.title },
-                        skins.indexOfFirst { it.id == store.petSkinId }.coerceAtLeast(0),
+                        // 当前 id 不在列表里（例如自定义皮肤已删）时不标记任何项为已选，
+                        // 而不把第一项当作选中项（OCR #922 low）。
+                        skins.indexOfFirst { it.id == store.petSkinId },
                     ) { which ->
                         store.petSkinId = skins[which].id
                         // 用刚读到的列表直接更新 PETS 快照（OCR #922 low）：走 invalidateSnapshots

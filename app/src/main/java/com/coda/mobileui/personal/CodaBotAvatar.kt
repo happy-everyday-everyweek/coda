@@ -13,7 +13,6 @@ import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.PaletteColors
 import com.coda.mobileui.core.SkinRequest
-import com.google.android.material.color.MaterialColors
 
 private const val TAG = "CodaBotAvatar"
 
