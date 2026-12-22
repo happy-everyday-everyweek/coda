@@ -13,6 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -116,14 +117,29 @@ class CornerDotsCanvasTest {
      * Choreographer 帧回调，不会卡住。
      */
     private fun advance(ms: Long) {
-        rule.mainClock.advanceTimeBy(ms)
-        // 主线程上排队的任务：ContentObserver 回调、AndroidUiDispatcher 上的 LaunchedEffect 协程
-        // （setState / pose 更新都发生在这里）。
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
-        // 效果里的 snapshot 写入（新的 pose / running=false 等）要再走一帧重组 + 重新录制绘制
-        // 显示列表，下一次 draw() 才看得到。
-        rule.mainClock.advanceTimeByFrame()
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(FRAME_FLUSH_MS))
+        // 把测试线程写入的 snapshot 状态（requested.value 等）立刻通知给 Recomposer 与绘制失效
+        // 观察者，否则全局写入观察者要等下一次主线程空闲才派发，帧推进顺序会受到宿主机调度影响。
+        Snapshot.sendApplyNotifications()
+        // 按 16ms 一帧交错推进：测试时钟出一帧（重组/绘制）→ 让主线程把排队的任务跑掉
+        // （AndroidUiDispatcher 上的 LaunchedEffect 协程 setState / pose 更新、ContentObserver 回调），
+        // 下一帧再把效果里的 snapshot 写入画出来。不用无界的 idle()/waitForIdle()：
+        // 帧循环跑着时它们可能永远等不到 idle。
+        var remaining = ms
+        while (remaining > 0L) {
+            val step = minOf(FRAME_STEP_MS, remaining)
+            rule.mainClock.advanceTimeBy(step)
+            Snapshot.sendApplyNotifications()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(step))
+            Snapshot.sendApplyNotifications()
+            remaining -= step
+        }
+        // 收尾两帧：效果里的状态写入（新的 pose / running=false 等）需要重组 + 重新录制显示列表。
+        repeat(FRAME_FLUSH_FRAMES) {
+            rule.mainClock.advanceTimeByFrame()
+            Snapshot.sendApplyNotifications()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(FRAME_STEP_MS))
+        }
+        Snapshot.sendApplyNotifications()
     }
 
     /** 把当前 decorView 按 320×320 手动测量/布局/绘制到白底位图（无模拟器环境的离屏渲染方式）。 */
@@ -608,7 +624,10 @@ class CornerDotsCanvasTest {
         /** 外部状态写入 → 快照通知 → 重组 → 副作用 → 重绘 的有界推进时间。 */
         const val CHANGE_SETTLE_MS = 96L
 
-        /** 额外一帧（帧间隔 16ms）的收尾推进时间。 */
-        const val FRAME_FLUSH_MS = 16L
+        /** 每帧推进的毫秒数（Compose 测试时钟的帧间隔 16ms）。 */
+        const val FRAME_STEP_MS = 16L
+
+        /** 推进结束后额外冲刷的帧数（让效果里的状态写入完成重组与重绘）。 */
+        const val FRAME_FLUSH_FRAMES = 2
     }
 }
