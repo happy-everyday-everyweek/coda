@@ -32,6 +32,8 @@ internal object ChatImportRunner {
         val skipped: Int,
         val reasons: List<String>,
         val reject: DeepSeekImport.Reject? = null,
+        /** 降级说明（丢掉了什么）；空表示没有降级。 */
+        val degradations: String? = null,
     ) {
         fun summary(): String =
             if (reject != null) {
@@ -47,6 +49,9 @@ internal object ChatImportRunner {
                     if (skipped > 0) append("，跳过 $skipped 个")
                     if (reasons.isNotEmpty()) append("\n").append(reasons.take(5).joinToString("\n"))
                     if (reasons.size > 5) append("\n…另有 ${reasons.size - 5} 条")
+                    // 降级必须如实披露：用户要知道「哪些内容没过来」，
+                    // 否则会以为导入器漏了内容。
+                    if (!degradations.isNullOrBlank()) append("\n").append(degradations)
                 }
             }
     }
@@ -55,7 +60,27 @@ internal object ChatImportRunner {
     enum class Source {
         CODA_BACKUP,
         DEEPSEEK,
+
+        /** 其余四个经注册表识别的来源（#1107）；具体是哪个看 [Probe.adapterId]。 */
+        CHATGPT,
+        CODEX,
+        CLAUDE_CODE,
+        INTERCHANGE,
         UNKNOWN,
+        ;
+
+        companion object {
+            /** 注册表 id → 来源；未登记的 id 归到 UNKNOWN。 */
+            fun ofAdapter(id: String?): Source =
+                when (id) {
+                    ChatImportRegistry.ADAPTER_DEEPSEEK -> DEEPSEEK
+                    ChatImportRegistry.ADAPTER_CHATGPT -> CHATGPT
+                    ChatImportRegistry.ADAPTER_CODEX -> CODEX
+                    ChatImportRegistry.ADAPTER_CLAUDE_CODE -> CLAUDE_CODE
+                    ChatImportRegistry.ADAPTER_INTERCHANGE -> INTERCHANGE
+                    else -> UNKNOWN
+                }
+        }
     }
 
     /** 一次物化后的探测结果（OCR #820）：来源识别与计数共用同一份临时文件。 */
@@ -65,6 +90,12 @@ internal object ChatImportRunner {
         val count: Int,
         /** 索引里的会话总数：大于 count 说明发生了截断，确认页必须如实披露。 */
         val totalInIndex: Int,
+        /** 注册表适配器 id（仅 [Source.CHATGPT] 等四个来源有值）。 */
+        val adapterId: String? = null,
+        /** 面向用户的来源名，如「ChatGPT 官方导出」。 */
+        val adapterTitle: String? = null,
+        /** 该来源的能力说明：能带过来什么、带不过来什么。 */
+        val capability: String? = null,
     )
 
     /** 来源识别 + 计数合并为一次落盘（原先各拷一遍整包，共三次 IO）。 */
@@ -83,8 +114,32 @@ internal object ChatImportRunner {
         limit: Int = DeepSeekImport.DEFAULT_SESSION_LIMIT,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
+        // 确认页已经识别过来源，这里沿用它的结论，避免为了判断走哪条路径
+        // 再把聚合 JSON 读一遍（ChatGPT 的 conversations.json 可达几十 MB）。
+        adapterId: String? = null,
         createSession: (JSONObject) -> Boolean,
     ): Report {
+        // 不传 adapterId 时才现探一次。界面上唯一的生产调用方（SettingsDetailActivity）
+        // 一定传：确认页已经识别过来源，走到这里再探一遍等于把最大的 conversations.json
+        // 解析第二次（第三次在 ChatImportSources.import 内部）。这个回退只为
+        // 测试与直接调用方保留，别在生产路径上新加调用点。
+        val probe = if (adapterId == null) probePrepared(prepared, limit) else null
+        val id = adapterId ?: probe?.adapterId
+        // 注册表里的其余四个来源走通用转换路径（#1107）。
+        if (id != null && id != ChatImportRegistry.ADAPTER_DEEPSEEK) {
+            return ChatImportSources.import(prepared, id, limit, onProgress, isCancelled, createSession)
+        }
+        // 调用方没传 adapterId、回退探测也认不出任何来源（Coda 备份 / UNKNOWN）：
+        // 不能落进下面的 DeepSeek 解析路径，那会给出一份误导的 DeepSeek 形态报告。
+        if (adapterId == null && id == null) {
+            val reason =
+                if (probe?.source == Source.CODA_BACKUP) {
+                    "这是 Coda 备份，请走「导入数据」而不是聊天记录导入"
+                } else {
+                    "不是 DeepSeek 导出，且未识别出支持的来源"
+                }
+            return Report(0, 0, listOf(reason))
+        }
         val reasons = mutableListOf<String>()
         var imported = 0
         var skipped = 0
@@ -317,27 +372,85 @@ internal object ChatImportRunner {
         limit: Int = DeepSeekImport.DEFAULT_SESSION_LIMIT,
     ): Probe =
         runCatching {
-            ZipFile(prepared).use { zip ->
-                if (!DeepSeekImport.withinLimit(zip.size().toLong(), DeepSeekImport.MAX_ENTRIES.toLong())) {
+            // 裸 .jsonl / .json 不是 zip（Codex、Claude Code 常见形态），
+            // 直接交给注册表，不要在这里当成损坏的压缩包拒掉。
+            val zip = runCatching { ZipFile(prepared) }.getOrNull() ?: return@runCatching probeGeneric(prepared, limit)
+            zip.use { z ->
+                if (!DeepSeekImport.withinLimit(z.size().toLong(), DeepSeekImport.MAX_ENTRIES.toLong())) {
                     return@use Probe(Source.UNKNOWN, 0, 0)
                 }
-                val names = zip.entries().asSequence().map { it.name }.toList()
-                val manifestEntry = zip.getEntry("manifest.json") ?: return@use Probe(Source.UNKNOWN, 0, 0)
+                val names =
+                    z
+                        .entries()
+                        .asSequence()
+                        .map { it.name }
+                        .toList()
+                // manifest 不是必需的：只有 Coda 备份与 DeepSeek 导出带它。
+                val manifestEntry = z.getEntry("manifest.json")
+                // 显式判空而不是靠 JSONObject("") 抛异常：读不出/超长时
+                // manifest 为 null，落到下面 manifestEntry != null 当不认识。
                 val manifest =
-                    runCatching {
-                        JSONObject(zip.readMetaLimited(manifestEntry) ?: return@use Probe(Source.UNKNOWN, 0, 0))
-                    }.getOrNull() ?: return@use Probe(Source.UNKNOWN, 0, 0)
-                val source =
-                    when {
-                        manifest.optString("app") == "coda" -> Source.CODA_BACKUP
-                        DeepSeekImport.looksLikeDeepSeek(names, manifest) -> Source.DEEPSEEK
-                        else -> Source.UNKNOWN
+                    manifestEntry?.let { entry ->
+                        z.readMetaLimited(entry)?.let { text ->
+                            runCatching { JSONObject(text) }.getOrNull()
+                        }
                     }
-                if (source != Source.DEEPSEEK) return@use Probe(source, 0, 0)
-                val index = readIndex(zip) ?: return@use Probe(source, 0, 0)
-                Probe(source, DeepSeekImport.pickRecent(index, limit).size, index.length())
+                when {
+                    manifest?.optString("app") == "coda" -> {
+                        Probe(Source.CODA_BACKUP, 0, 0)
+                    }
+
+                    manifest != null && DeepSeekImport.looksLikeDeepSeek(names, manifest) -> {
+                        val index = readIndex(z) ?: return@use deepSeekProbe(0, 0)
+                        deepSeekProbe(DeepSeekImport.pickRecent(index, limit).size, index.length())
+                    }
+
+                    // manifest 存在但既不是 Coda 也不是 DeepSeek，以及没有 manifest
+                    // 的包：都交给注册表试一次（#1107）——一个通用格式的导出包完全
+                    // 可能自带自己的 manifest.json，直接当「不认识」会把认得的包报
+                    // 成不支持。
+                    else -> {
+                        probeGeneric(prepared, limit)
+                    }
+                }
             }
         }.getOrDefault(Probe(Source.UNKNOWN, 0, 0))
+
+    private fun probeGeneric(
+        prepared: File,
+        limit: Int,
+    ): Probe {
+        val detected = ChatImportSources.detect(prepared, limit) ?: return Probe(Source.UNKNOWN, 0, 0)
+        return Probe(
+            source = Source.ofAdapter(detected.adapter.id),
+            count = detected.count,
+            totalInIndex = detected.total,
+            adapterId = detected.adapter.id,
+            adapterTitle = detected.adapter.title,
+            capability = detected.adapter.capability,
+        )
+    }
+
+    /**
+     * DeepSeek 的探测结果也要带上适配器信息（#1107）。
+     *
+     * 确认页的标题与能力说明都取自 [Probe]，只给通用来源填会让 DeepSeek 的
+     * 确认页退回一个笼统的「聊天记录」——它恰恰是用户最多的一条路径。
+     */
+    private fun deepSeekProbe(
+        count: Int,
+        total: Int,
+    ): Probe {
+        val adapter = ChatImportRegistry.byId(ChatImportRegistry.ADAPTER_DEEPSEEK)
+        return Probe(
+            source = Source.DEEPSEEK,
+            count = count,
+            totalInIndex = total,
+            adapterId = adapter?.id,
+            adapterTitle = adapter?.title,
+            capability = adapter?.capability,
+        )
+    }
 
     /** 把 Uri 落到私有临时文件后交给 [block]，结束时一定删掉。 */
     private fun <T> withTempPackage(

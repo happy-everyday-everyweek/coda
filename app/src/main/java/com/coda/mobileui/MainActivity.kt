@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.GitWorkspace
@@ -1233,6 +1234,42 @@ class MainActivity : BaseActivity() {
                 renderFromController()
                 // 无会话时也预取命令表：输入“/”即可看到内置命令
                 zc.refreshWorkspacePresentation(null)
+            }
+            // 回滚结论与启动成败无关（#1107）：recoverPending 在 runtime.start 内部
+            // 已经跑完，而核心启动失败恰恰是「上次导入被中断」最常见的场景。
+            // 放在 if 外面，失败分支也能告知用户数据被退回或回滚点已保留。
+            //
+            // takeNotice 要读盘：这里是主线程、又在启动关键路径上，
+            // 读盘交给后台线程，结论回来再提示（文件很小，晚一两帧没关系）。
+            // takeNotice 不再删磁盘副本：展示确认后由 ackNotice 删，避免
+            // 「已读未展示」之间进程被杀导致提示永久丢失。
+            Bg.run {
+                val notice =
+                    runCatching { BackupRollback.takeNotice(this@MainActivity) }
+                        .onFailure { AppLog.w("MainActivity", "读取回滚通知失败：${it.message}") }
+                        .getOrNull()
+                if (notice != null) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) {
+                            // 展示不了就把通知放回去：takeNotice 已清内存副本，
+                            // 这里不还回去这条一次性提示就永久丢了——而它被持久化
+                            // 正是为了撑过这种「启动读到了、UI 却不在」的情况。
+                            runCatching {
+                                BackupRollback.rememberNotice(this@MainActivity, notice)
+                            }.onFailure { AppLog.w("MainActivity", "写回回滚通知失败：${it.message}") }
+                            return@runOnUiThread
+                        }
+                        // 和本文件其余后台→UI 的跳转一样先判存活：这条线程由启动回调
+                        // 发起，可能在用户离开或 Activity 已销毁之后才走到这里，
+                        // 那时再往已拆的内容视图上挂 Snackbar 会崩或静默失败。
+                        snack(notice)
+                        // 删盘放到后台：与 takeNotice 的读盘同理，主线程上不碰磁盘。
+                        Bg.run {
+                            runCatching { BackupRollback.ackNotice(this@MainActivity) }
+                                .onFailure { AppLog.w("MainActivity", "删除回滚通知失败：${it.message}") }
+                        }
+                    }
+                }
             }
         }
     }

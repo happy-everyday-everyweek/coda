@@ -17,6 +17,7 @@ import com.coda.mobileui.personal.CodaBotProfile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -250,6 +251,22 @@ class CodaWidgetsTest {
         assertEquals(ProgressLogState.MAX_LINES, many.lines.size)
         assertEquals("行 10", many.lines.first().text)
         assertEquals("行 ${ProgressLogState.MAX_LINES + 9}", many.lines.last().text)
+        // 确定进度（#1107）：默认不确定态；progress 进入确定态并钳制到 0..1，
+        // indeterminate 退回不确定态，reset 清掉进度。
+        val determinate = ProgressLogState()
+        assertNull(determinate.fraction)
+        determinate.progress(0.5f)
+        assertEquals(0.5f, determinate.fraction)
+        determinate.progress(1.5f)
+        assertEquals(1f, determinate.fraction)
+        determinate.progress(-0.5f)
+        assertEquals(0f, determinate.fraction)
+        determinate.indeterminate()
+        assertNull(determinate.fraction)
+        determinate.progress(0.25f)
+        determinate.reset()
+        assertNull(determinate.fraction)
+        assertTrue(determinate.running)
     }
 
     // ------------------------------------------------------------ Robolectric 渲染冒烟

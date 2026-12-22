@@ -1,0 +1,492 @@
+package com.coda.mobileui.core
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * 导入前的回滚点（#1107）。
+ *
+ * `importPackage` 边解压边覆盖：中途失败（磁盘满、权限、条目损坏）时本机数据
+ * 已经写了一半，而 `shared_prefs`、`databases`、`rootfs` 被写坏一半是无法自愈的。
+ * 原先唯一的处理是「失败也重启应用以恢复一致状态」——那其实是承认回不来。
+ *
+ * ## 做法
+ *
+ * 导入前把**将要被覆盖的分类**按普通备份包的格式写一份到 `noBackupFilesDir`，
+ * 失败时再把它导回去。用同一套包格式而不是另建机制：回滚本身就是一次导入，
+ * 校验、路径防护、上限全部复用，不存在「回滚路径比导入路径更宽松」的缺口。
+ *
+ * ## 约束（issue 明确要求）
+ *
+ * - 回滚点会占双倍存储，**必须在界面上说清**；
+ * - 空间不足时优雅跳过而不是失败：没有回滚点也应当允许导入，只是要如实告知；
+ * - 不写进包格式：`SCHEMA` 不变，回滚点是纯运行时机制；
+ * - 导入成功后删除，失败恢复后也删除（留着只会在下次导入前被覆盖）。
+ */
+internal object BackupRollback {
+    /**
+     * 回滚点所在目录（`noBackupFilesDir/backup-rollback`）。
+     *
+     * 单独一层目录而不是直接放在 noBackupFilesDir 根下：导出侧要按目录名
+     * 整体跳过它，散着放就得逐文件判断，漏一个就会把回滚包打进备份里。
+     */
+    const val DIR_NAME = "backup-rollback"
+
+    /** 回滚点文件名：固定名字，一次只保留最新一份。 */
+    private const val FILE_NAME = "rollback-point.zip"
+
+    /**
+     * 随包记录的元信息（分类、时间）。
+     *
+     * 不是装饰：[recoverPending] 靠它判断回滚点是否完整、覆盖了哪几类。
+     * 包在、元信息读不出时按「残局」处理——保留文件但不自动恢复。
+     */
+    private const val META_NAME = "rollback-point.json"
+
+    /**
+     * 回滚点体积上限。
+     *
+     * issue 建议 2GB。超过就跳过：为了一次可能成功的导入先占掉 2GB，
+     * 在本来就可能「磁盘满」的场景里只会让导入更容易失败。
+     */
+    const val MAX_BYTES = 2L * 1024 * 1024 * 1024
+
+    /** 建点结果。每种都要能直接展示给用户，不能只说「跳过」。 */
+    sealed interface Outcome {
+        /** 已建好，[categories] 是它覆盖的分类。 */
+        data class Created(
+            val categories: Set<BackupCategory>,
+            val bytes: Long,
+        ) : Outcome
+
+        /**
+         * 没有建点，但导入可以继续。
+         *
+         * [reason] 必须能解释「为什么没有」以及「失败后不能回滚」——
+         * 用户需要在按下确认前就知道这一点。
+         *
+         * [cause] 是给调用方做控制流判断用的类型化原因：不能靠匹配 [reason]
+         * 的文案——文案改一个字，调用方就会从「中止导入」悄悄退化成「照常继续」。
+         */
+        data class Skipped(
+            val reason: String,
+            val cause: SkipCause = SkipCause.OTHER,
+        ) : Outcome
+    }
+
+    /** [Outcome.Skipped] 的类型化原因；只有需要调用方区别对待的才单列。 */
+    enum class SkipCause {
+        /** 存在上一次未消费的回滚点：必须先重启完成自动恢复，本次不能再导入。 */
+        PENDING_POINT,
+
+        /** 其他原因（体积超限、可用空间不足、写入失败等）：可以继续，只是不能自动回滚。 */
+        OTHER,
+    }
+
+    private fun pointDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
+
+    private fun pointFile(ctx: Context): File = File(pointDir(ctx), FILE_NAME)
+
+    private fun metaFile(ctx: Context): File = File(pointDir(ctx), META_NAME)
+
+    /**
+     * 导入前建点：把 [willRestore] 里的分类打成回滚包。
+     *
+     * 只打包**包里确实存在**的分类。未包含的分类导入时本来就不动，
+     * 把它们也打进回滚点纯属浪费空间，还会在回滚时把它们一并覆盖回去。
+     *
+     * 调用方必须放后台线程：这里会遍历 rootfs。
+     */
+    @Synchronized
+    fun create(
+        ctx: Context,
+        willRestore: Set<BackupCategory>,
+        // 本次要导入的包**解压后**的声明总量，用于可用空间闸：只按「本机将要被
+        // 覆盖的内容」算会漏掉「把一个大包导到一个小环境上」——那种情况下
+        // 回滚点还没建完，导入自己就已经把磁盘写满了。传 0 表示未知（保守取 0，
+        // 仍保留「两倍当前体积」那道闸）。
+        importBytes: Long = 0L,
+        onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
+    ): Outcome {
+        if (willRestore.isEmpty()) return Outcome.Skipped("包里没有可恢复的分类")
+        // 上一次导入留下一个尚未消费、且可重试的回滚点（启动回滚失败时我们故意保留它）：
+        // 再建新点会把它整个覆盖掉，而它对应的才是真正的导入前状态；被覆盖后
+        // 万一本次又失败，回滚只会退回到「上一次的半截状态」，真正的前状态就没了。
+        // 这里直接跳过建点，让用户先重启完成恢复。
+        //
+        // 判据必须是「可重试」的 pending（isPendingRetryable）而不是「磁盘上有包」：
+        // 残局（包在、元信息读不出）recoverPending 永不重试、启动路径也不会被它拦停，
+        // 若把它也算作阻塞，残局会永远把每次导入挡成 PENDING_POINT（中止并重启 →
+        // 还是残局），用户再也导不进来。
+        if (isPendingRetryable(ctx)) {
+            return Outcome.Skipped(
+                "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
+                cause = SkipCause.PENDING_POINT,
+            )
+        }
+        // 残局（包在、元信息读不出）没有任何恢复路径：清掉旧包与 meta，回到「没有
+        // 回滚点」的干净状态再建新点。清不掉时下面 rename 会覆盖 target，同样无害。
+        if (hasPoint(ctx) && !isUsable(ctx)) {
+            AppLog.w(TAG, "回滚点残局（元信息不可读），清理后继续建点")
+            runCatching { pointFile(ctx).delete() }
+            runCatching { metaFile(ctx).delete() }
+        }
+        // 先按分类估算体积，超上限就不必真的写一遍再删。
+        //
+        // 估算失败必须**跳过建点**（fail-closed）：把异常吞成空表会让 estimated 变成 0，
+        // 同时绕过下面两道闸——MAX_BYTES 上限与可用空间检查——于是回滚包在毫无
+        // 体积约束的情况下写出，可能超过 2GB 策略并把磁盘写满，正好是这个特性要防的
+        // ENOSPC 场景。读不出体积时宁可没有回滚点，也不能无界地写。
+        val (sizes, totals) =
+            runCatching { DataBackup.scanTotals(ctx, willRestore) }.getOrElse {
+                AppLog.w(TAG, "分类体积读取失败，跳过建点：${it.message}")
+                return Outcome.Skipped("无法估算回滚点体积；本次导入失败将无法自动回滚")
+            }
+        val estimated = willRestore.sumOf { sizes[it] ?: 0L }
+        if (estimated > MAX_BYTES) {
+            return Outcome.Skipped(
+                "预计 ${DataBackup.formatBytes(estimated)}，超过回滚点上限 " +
+                    "${DataBackup.formatBytes(MAX_BYTES)}；本次导入失败将无法自动回滚",
+            )
+        }
+        // 估算之外还要看真实可用空间：估算只看要备份的内容，没算上同时存在
+        // 的旧回滚点与导入本身要解压出来的量。留一倍余量，宁可不建点也不要在
+        // 写回滚点的途中把磁盘写满——那正好是导入最容易失败的时刻。
+        //
+        // 读不出可用空间时按 0 处理并**跳过建点**：这类检查必须 fail-closed。
+        // 旧写法 `free in 1 until …` 把 0 排除在下界外，等于「读不出就当空间够」，
+        // 恰好把这道检查要防的磁盘满场景放了过去。
+        val free = runCatching { ctx.noBackupFilesDir.usableSpace }.getOrDefault(0L)
+        // 两笔账都要算：回滚点自身占 estimated（留一倍余量取 2×），
+        // 导入解压本身还要 importBytes——后者可能是前者的很多倍（大包覆盖小环境）。
+        // 两者取和的保守上界，宁可不建点也不要写到一半把磁盘写满。
+        val needed = estimated * 2 + importBytes.coerceAtLeast(0L)
+        if (free < needed) {
+            return Outcome.Skipped(
+                "可用空间 ${DataBackup.formatBytes(free)} 不足回滚与导入所需 " +
+                    "${DataBackup.formatBytes(needed)}；本次导入失败将无法自动回滚",
+            )
+        }
+
+        val target = pointFile(ctx)
+        val tmp = File(pointDir(ctx), "$FILE_NAME.tmp")
+        return try {
+            pointDir(ctx).mkdirs()
+            runCatching { tmp.delete() }
+            tmp.outputStream().use { out ->
+                DataBackup.writeRollbackPackage(ctx, out, willRestore, totals, onProgress)
+            }
+            // 先删旧元信息再换包：两者分两次 rename，进程可能死在中间。
+            // 死在「包已换新、元信息还是旧的」那一刻，旧元信息写的是上一次导入的分类，
+            // isUsable 会放行并拿错的分类去恢复——比不恢复更糟。先删掉元信息，
+            // 中间态的 isUsable 必然为 false，只会被当成残局处理。
+            runCatching { metaFile(ctx).delete() }
+            // 与体积闸同款 fail-closed：旧 meta 删不掉时不能继续换包。否则 rename
+            // 到 target 之后、新 meta 就位之前进程若被杀，「新包 + 旧 meta」共存，
+            // isUsable 会拿旧分类去恢复新包——比不恢复更糟。旧 meta 还在就跳过建点。
+            if (metaFile(ctx).isFile) {
+                runCatching { tmp.delete() }
+                return Outcome.Skipped("旧回滚点元信息无法清除；本次导入失败将无法自动回滚")
+            }
+            // 先写临时文件再改名：写到一半失败时不能留下一个看起来可用的回滚点，
+            // 否则失败路径会拿一个截断的包去恢复，把半截状态变成更糟的状态。
+            if (!tmp.renameTo(target)) {
+                runCatching { tmp.delete() }
+                // 旧 meta 已经在上面删掉了：target 现在若是旧包，就没有 meta 可用，
+                // isUsable 为 false → recoverPending 当残局保留 → 没有清理路径 → 泄漏。
+                // 既然 meta 已不在，这份 target 也救不回来；删掉，让状态回到「没有回滚点」。
+                if (!metaFile(ctx).isFile) runCatching { target.delete() }
+                return Outcome.Skipped("回滚点写入失败（无法落盘）；本次导入失败将无法自动回滚")
+            }
+            val bytes = target.length()
+            // 元信息先写临时文件再改名：writeText 原地截断，进程死在写一半时
+            // 会留下一个半截 JSON，而 [recoverPending] 正要靠它判断回滚点是否完整。
+            val metaTmp = File(pointDir(ctx), "$META_NAME.tmp")
+            // 上一轮若在 writeText 之后、renameTo 之前被杀，会留下孤儿 metaTmp；
+            // 残局状态下 recoverPending 只保留文件不清理，它会反复累积。
+            // 与开头对 FILE_NAME.tmp 的预清理保持一致。
+            runCatching { metaTmp.delete() }
+            metaTmp.writeText(
+                JSONObject()
+                    .put("createdAt", System.currentTimeMillis())
+                    .put("bytes", bytes)
+                    .put("categories", BackupCategory.toJson(willRestore))
+                    .toString(),
+            )
+            if (!metaTmp.renameTo(metaFile(ctx))) {
+                runCatching { metaTmp.delete() }
+                // 包已经 rename 到 target（可能高达 2GB），元信息却写失败：这份点
+                // 已注定不可用。顶部守卫已确认没有 pending 点，删掉不会破坏任何
+                // 可恢复快照；不删就是导入场景下白白占最多 2GB。
+                runCatching { target.delete() }
+                // 包已经是新的、元信息还是旧的：旧元信息写的是上一次导入的分类，
+                // 拿它去恢复会导错分类。[recoverPending] 靠 isUsable 能拦住
+                // （分类读不出就不自动恢复）。这里再把过期元信息删掉，
+                // 让这份残局连 isUsable 都过不了：宁可当没有回滚点，
+                // 也不要用错分类去恢复。
+                runCatching { metaFile(ctx).delete() }
+                return Outcome.Skipped("回滚点元信息写入失败；本次导入失败将无法自动回滚")
+            }
+            // 新点已就位：上一次导入周期的完成标记就此作废。
+            //
+            // 标记平时由 discard 删除，而 discard 里每个 delete 都被 runCatching 吞掉；
+            // 残留的旧标记会让 [recoverPending] 把「本次失败的导入」误判成「已完成的
+            // 导入」，于是只丢掉新点、不回滚——半截的 shared_prefs/databases/rootfs 就
+            // 再也回不去了，恰好是这个特性要防的场景。所以建点成功即清标记，
+            // 不依赖清理路径是否成功。
+            runCatching { commitFile(ctx).delete() }
+            Outcome.Created(willRestore, bytes)
+        } catch (t: Throwable) {
+            // 只清临时文件，**不动 target**。
+            //
+            // 写到一半失败（磁盘满、IO 错——正是这个特性要防的场景）时，本次什么都没建成；
+            // 而 target 可能还是上一次导入留下的、唯一一份可恢复的快照。删掉它等于在
+            // 旧快照已被销毁、新快照还不存在的位置留下一段无法回滚的窗口，
+            // 恰好把「导入失败就半截状态」这个原始问题重新造出来。
+            // 成功路径靠 renameTo 原子替换 target，本来就不需要失败路径参与清理。
+            runCatching { tmp.delete() }
+            // metaTmp 也要清：writeText 本身抛错（ENOSPC 正是要防的场景）时
+            // 会留下一个半截的 rollback-point.json.tmp，之后没有别的路径会删它。
+            runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
+            // 例外：renameTo(target) 已经做完、偏偏 meta 写失败（比如 ENOSPC）。
+            // 这时 target 是新包、meta 却不存在：isUsable 为 false，recoverPending 走
+            // 残局分支保留文件，之后没有任何路径会删它——最多 2GB 永久泄漏，而且
+            // 「导入前状态」的回滚点也没了（新包本来就不是它）。既然没有可用的 meta，
+            // 这份 target 无论新旧都救不回来：删掉，让状态回到「没有回滚点」。
+            // 注意必须在 meta 删除之后才判：这里 metaFile 已不存在，恰好说明
+            // 旧 meta 已被清、新 meta 没写成——正是要清理的情形。
+            if (!metaFile(ctx).isFile) runCatching { target.delete() }
+            // VM 级错误（OOM 等）要在清理之后继续上抛：把它说成「回滚点创建失败」
+            // 会误导用户以为是磁盘问题，且进程本身可能即将退出。
+            if (t is Error) throw t
+            AppLog.w(TAG, "回滚点创建失败：${t.message}")
+            Outcome.Skipped("回滚点创建失败（${t.message ?: "未知错误"}）；本次导入失败将无法自动回滚")
+        }
+    }
+
+    /**
+     * 包文件是否存在。
+     *
+     * 只说「有个文件」，**不代表这份回滚点可用**：它可能属于更早的一次导入，
+     * 也可能元信息没写全。要判断能不能拿来回滚请用 [create] 的返回值（本次刚建成的）
+     * 或 [isUsable]（启动时接手残留的）。故意不对外暴露，避免又有人拿它当
+     * 「可以回滚」用。
+     */
+    private fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
+
+    /**
+     * 回滚点覆盖的分类；读不出时返回空集。
+     *
+     * 注意「读不出」与「确实没有回滚点」在这里都返回空集：这是面向展示的
+     * 宽松查询（界面要能用空集表示「没得选」）。要判断「有没有一份可重试的
+     * 未消费回滚点」不能用它，得用 [isPendingRetryable]。
+     */
+    fun categories(ctx: Context): Set<BackupCategory> =
+        runCatching {
+            val text = metaFile(ctx).takeIf { it.isFile }?.readText() ?: return@runCatching emptySet()
+            val arr = JSONObject(text).optJSONArray("categories") ?: return@runCatching emptySet()
+            (0 until arr.length())
+                .mapNotNull { i ->
+                    BackupCategory.entries.firstOrNull { it.key == arr.optString(i) }
+                }.toSet()
+        }.getOrDefault(emptySet())
+
+    /**
+     * 回滚点是否完整到可以拿来恢复。
+     *
+     * 两道判据缺一不可：包文件本身非空，且元信息能读出分类。少了第二道，
+     * 一个「包还在、元信息半截」的残局会被当成可用回滚点，恢复时才发现
+     * 它覆盖的是哪几类都不知道——那比不恢复更糟。
+     */
+    private fun isUsable(ctx: Context): Boolean = hasPoint(ctx) && categories(ctx).isNotEmpty()
+
+    /**
+     * 是否有一份**可重试**的未消费回滚点：包与元信息完整、且尚未打完成标记。
+     *
+     * 只有这种状态 [recoverPending] 会真正尝试恢复；它失败（或抛错）后重启
+     * 重试才有意义。残局（包在、元信息读不出）不属于此列——recoverPending 设计上
+     * 永不重试它，若也拦住启动，应用将永远起不来且「请重启重试」永远无效。
+     */
+    @Synchronized
+    fun isPendingRetryable(ctx: Context): Boolean =
+        runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrElse {
+            AppLog.w(TAG, "判断可重试回滚点时读不出状态：${it.message}")
+            false
+        }
+
+    /**
+     * 把回滚点导回去。
+     *
+     * 回滚点本身就是一个合法备份包，直接走 [DataBackup.importLocal]——
+     * 不另写一条恢复路径，校验与路径防护完全一致。失败时**不删**回滚点：
+     * 那是唯一一份能恢复的数据，删掉等于放弃。
+     */
+    @Synchronized
+    fun restore(
+        ctx: Context,
+        onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
+    ): Result<Int> =
+        runCatching {
+            // 只查 isFile 不够：包在而元信息读不出的「残局」也能通过，那样会拿
+            // 一份分类未知的包去覆盖用户数据。recoverPending 目前挡在前面，
+            // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
+            if (!isUsable(ctx)) throw IllegalStateException("回滚点不可用（包缺失或元信息不完整）")
+            val file = pointFile(ctx)
+            DataBackup.importLocal(ctx, file, onProgress)
+        }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }
+
+    /** 删除回滚点（导入成功、或回滚完成后调用）。 */
+    @Synchronized
+    fun discard(ctx: Context) {
+        runCatching { pointFile(ctx).delete() }
+        runCatching { metaFile(ctx).delete() }
+        runCatching { commitFile(ctx).delete() }
+        runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
+        // 包临时文件也要清：进程死在写一半时 create 的 catch 路径不会执行，
+        // recoverPending 也不看它，孤儿 tmp（可达 GB 级）会一直占着 noBackupFilesDir。
+        runCatching { File(pointDir(ctx), "$FILE_NAME.tmp").delete() }
+    }
+
+    /**
+     * 标记「这次导入已经写完了」。
+     *
+     * 必须在 importPackage 返回成功后**立刻**写，早于任何清理动作：清理
+     * （[discard]）会失败，进程也可能在「导入写完」与「删回滚点」之间被强杀。
+     * 没有这个标记，下次启动的 [recoverPending] 会把一次**成功**的导入当成
+     * 「没做完」整体回滚掉，还告诉用户导入失败了——那比不恢复更糟。
+     *
+     * 写完标记之后才动回滚点本身：标记不落盘时宁可留着点让下次重新判断。
+     */
+    @Synchronized
+    fun commit(ctx: Context): Boolean =
+        runCatching {
+            pointDir(ctx).mkdirs()
+            commitFile(ctx).writeText("1")
+            true
+        }.getOrElse {
+            AppLog.w(TAG, "写导入完成标记失败：${it.message}")
+            false
+        }
+
+    private fun commitFile(ctx: Context): File = File(pointDir(ctx), COMMIT_NAME)
+
+    /**
+     * 启动时恢复未完成的导入（#1107）。
+     *
+     * 导入过程中应用被强杀，数据就停在「写了一半」的状态：回滚点还在，
+     * 但没有任何进程会去用它。这里在核心启动**之前**跑一次恢复，
+     * 让重启后的数据回到导入前。
+     *
+     * 必须在核心读到用户数据之前调用：`CoreRuntime.start` 的后台线程开头，
+     * 它本来就排在拉起内核之前，是唯一不需要新增同步机制的位置。
+     *
+     * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
+     */
+    @Synchronized
+    fun recoverPending(ctx: Context): Boolean {
+        // 上次导入其实已经写完了，只是没来得及删回滚点：不能再回滚，
+        // 否则等于把一次成功的导入静默撤销。只清掉这份完好的点。
+        if (isUsable(ctx) && commitFile(ctx).isFile) {
+            AppLog.i(TAG, "回滚点对应一次已完成的导入，丢弃而不是回滚")
+            discard(ctx)
+            return false
+        }
+        // 包在、元信息读不出：这不是「没有回滚点」，而是一个残局。不能恢复
+        // （不知道覆盖了哪几类），也不能悄悄丢掉——留下并如实告知。
+        if (hasPoint(ctx) && !isUsable(ctx)) {
+            // 残局若是「上一次导入已完成、只是 discard 没跑成」留下的（元信息先删、
+            // 包后换的窗口，或元信息写失败后的清理），commit 标记还在：这时数据其实
+            // 完好，提示「无法自动恢复」会让用户以为数据丢了。按已完成处理，丢掉而已。
+            if (commitFile(ctx).isFile) {
+                AppLog.i(TAG, "残局对应一次已完成的导入，丢弃而不是告警")
+                discard(ctx)
+                return false
+            }
+            AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
+            rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
+            return false
+        }
+        if (!isUsable(ctx)) return false
+        val restoredCategories = categories(ctx)
+        AppLog.i(TAG, "检测到未完成的导入（覆盖 ${restoredCategories.size} 类），开始回滚")
+        val result = restore(ctx)
+        return if (result.isSuccess) {
+            discard(ctx)
+            rememberNotice(
+                ctx,
+                "上次导入未完成，已自动恢复到导入前的状态（回滚 ${result.getOrDefault(0)} 个条目）",
+            )
+            AppLog.i(TAG, "启动回滚完成：${result.getOrDefault(0)} 个条目")
+            true
+        } else {
+            AppLog.w(TAG, "启动回滚失败，保留回滚点：${result.exceptionOrNull()?.message}")
+            rememberNotice(ctx, "上次导入未完成，自动回滚失败，已保留回滚点")
+            false
+        }
+    }
+
+    /**
+     * 启动回滚的结论，供界面提示一次。
+     *
+     * 同时落盘：核心启动失败（解包失败、进程崩溃）正是「上次导入被中断」最容易
+     * 发生的场景，而那时界面可能根本没机会读它。落盘后下次启动还能提示，
+     * 不会因为一次启动失败就永久丢掉这条信息。
+     */
+    @Volatile
+    private var lastNotice: String? = null
+
+    /**
+     * 取结论（不删磁盘副本）：先看内存，再读磁盘上留的那份。
+     *
+     * 磁盘副本要等界面**确认展示**后再由 [ackNotice] 删除：若这里就把文件删掉，
+     * 进程在「已读未展示」之间被杀，这条一次性提示就永久丢了——而磁盘副本的
+     * 存在意义正是撑过这种瞬间。
+     */
+    @Synchronized
+    fun takeNotice(ctx: Context): String? {
+        val fromMemory = lastNotice
+        lastNotice = null
+        if (fromMemory != null) return fromMemory
+        val file = noticeFile(ctx)
+        val text = runCatching { file.takeIf { it.isFile }?.readText() }.getOrNull()
+        return text?.takeIf { it.isNotBlank() }
+    }
+
+    /** 界面确认展示后调用：删除磁盘副本，避免下次启动重复弹同一条结论。 */
+    @Synchronized
+    fun ackNotice(ctx: Context) {
+        runCatching { noticeFile(ctx).delete() }
+        runCatching { File(pointDir(ctx), "$NOTICE_NAME.tmp").delete() }
+    }
+
+    private fun noticeFile(ctx: Context): File = File(pointDir(ctx), NOTICE_NAME)
+
+    /** 记结论：内存 + 磁盘各一份，磁盘那份是启动失败时的唯一线索。 */
+    @Synchronized
+    internal fun rememberNotice(
+        ctx: Context,
+        text: String,
+    ) {
+        lastNotice = text
+        runCatching { pointDir(ctx).mkdirs() }
+        // 与其他持久化状态一样先写 tmp 再 rename：writeText 原地截断，进程被杀
+        // 或 ENOSPC 时会在盘上留下半截 notice，下次启动原样显示给用户。
+        runCatching {
+            val tmp = File(pointDir(ctx), "$NOTICE_NAME.tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(noticeFile(ctx))) {
+                runCatching { tmp.delete() }
+                // 旧 notice 若还在且是完整文本，不动它；本次没能更新。
+                AppLog.w(TAG, "回滚通知落盘失败：rename 未成功")
+            }
+        }.onFailure { AppLog.w(TAG, "回滚通知落盘失败：${it.message}") }
+    }
+
+    private const val NOTICE_NAME = "rollback-notice.txt"
+
+    /** 导入完成标记：存在即表示上一次导入已写完，启动时不得回滚。 */
+    private const val COMMIT_NAME = "rollback-committed"
+
+    private const val TAG = "BackupRollback"
+}

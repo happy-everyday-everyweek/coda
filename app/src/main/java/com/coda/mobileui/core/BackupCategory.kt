@@ -90,7 +90,7 @@ enum class BackupCategory(
         val DEFAULT: Set<BackupCategory> = entries.toSet()
 
         /** 必须始终写入的元数据条目，不受勾选影响。 */
-        private val ALWAYS = setOf(ENTRY_MANIFEST, ENTRY_SYMLINKS, ENTRY_FILE_MODES)
+        internal val ALWAYS = setOf(ENTRY_MANIFEST, ENTRY_SYMLINKS, ENTRY_FILE_MODES)
 
         /**
          * 条目属于哪个分类；元数据与未知条目返回 null。

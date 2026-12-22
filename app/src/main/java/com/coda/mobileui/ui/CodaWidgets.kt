@@ -1706,6 +1706,16 @@ class ProgressLogState {
     var running: Boolean by mutableStateOf(true)
         private set
 
+    /**
+     * 确定态进度（0f..1f）；null 表示不确定态（来回游走的进度条）。
+     *
+     * 备份导出/导入的条目数在开始前就能数出来（#1107）：用不确定态只能表达「在动」，
+     * 表达不了「还剩多少」——几百 MB 的导出用户仍会觉得卡死。总量未知（比如包内
+     * 没声明大小）时调用方应保持 null / 用 [indeterminate]。
+     */
+    var fraction: Float? by mutableStateOf(null)
+        private set
+
     private var nextId = 0L
 
     /** 追加一行；空串/全空白忽略。超出 [MAX_LINES] 时从头部删。 */
@@ -1723,6 +1733,22 @@ class ProgressLogState {
         running = false
     }
 
+    /**
+     * 切成确定进度并更新（#1107）。总量未知时用 [indeterminate]。
+     *
+     * 旧 View 实现（ProgressLogView.progress）用 0..1000 的整数刻度绕开 Material
+     * Int 进度在 1% 以下全是 0 的问题；Compose 的 LinearProgressIndicator 直接吃
+     * Float，不存在这个问题，这里只做范围钳制。
+     */
+    fun progress(fraction: Float) {
+        this.fraction = fraction.coerceIn(0f, 1f)
+    }
+
+    /** 退回不确定态：总量未知时用，不能拿一个不动的 0% 冒充「有进度」。 */
+    fun indeterminate() {
+        fraction = null
+    }
+
     /** 原地更新最后一行；没有行时自动追加一行（保留该行的 emphasis）。 */
     fun updateLastLine(text: String) {
         if (text.isBlank()) return
@@ -1737,6 +1763,7 @@ class ProgressLogState {
     /** 清除全部日志并恢复进度条（复用同一个 state 开始新一轮时用）。 */
     fun reset() {
         backing.clear()
+        fraction = null
         running = true
     }
 
@@ -1769,17 +1796,34 @@ fun ProgressLog(
     }
     Column(modifier.fillMaxWidth()) {
         if (state.running) {
-            LinearProgressIndicator(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp)
-                        .progressSemantics(),
-                color = scheme.primary,
-                trackColor = scheme.surfaceVariant,
-                strokeCap = StrokeCap.Butt,
-                gapSize = 0.dp,
-            )
+            val fraction = state.fraction
+            if (fraction != null) {
+                // 确定态（#1107）：备份/导入能数出总量时显示真实进度。
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .progressSemantics(fraction),
+                    color = scheme.primary,
+                    trackColor = scheme.surfaceVariant,
+                    strokeCap = StrokeCap.Butt,
+                    gapSize = 0.dp,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .progressSemantics(),
+                    color = scheme.primary,
+                    trackColor = scheme.surfaceVariant,
+                    strokeCap = StrokeCap.Butt,
+                    gapSize = 0.dp,
+                )
+            }
         }
         Column(
             Modifier

@@ -355,10 +355,37 @@ class CoreRuntime(
                         },
                 )
                 initDirs()
+                // 未完成导入的回滚（#1107）必须排在内核启动之前：导入是边解压边覆盖，
+                // 被强杀时数据停在半截状态，内核一旦读到就再没有机会纠正。
+                // 这里已经是后台线程，且是拉起内核前的唯一必经点。
+                //
+                // 回滚本身是一次完整的导入（解包、校验、写回），耗时以分钟计，
+                // 所以放在 openLogFile 之后——否则这段时间磁盘上没有任何日志痕迹，
+                // 正好和下面「解包排在日志后面」那条理由相冲突。
+                // 必须记下异常：这里吞掉的话，「回滚根本没跑」在最需要它的时候
+                // （数据半截、内核即将读到）不会有任何痕迹，只能事后靠猜。
                 // 日志文件在解包之前就建好：解包要释放并校验两百多 MB，耗时以分钟计，
                 // 排在它后面的话这段时间在磁盘上没有任何痕迹，出事只能靠猜。
                 openLogFile()
-                if (!ensureExtracted()) {
+                val recovered =
+                    runCatching { BackupRollback.recoverPending(ctx) }
+                        .onFailure {
+                            AppLog.w("Kernel", "启动回滚异常：${it.javaClass.simpleName}: ${it.message}")
+                        }.getOrDefault(false)
+                // 回滚失败（返回 false 或抛错）且回滚点仍是「可重试」的一份
+                // （包与元信息完整、尚未打完成标记）：数据处于半截状态。这里必须
+                // 让启动停下——内核一旦读到就会继续写（往半恢复的数据库里建会话
+                // 等），把保留下来的那份回滚点也一起作废，下次再想恢复就回不到
+                // 一致状态了。宁可这次起不来，等下次启动在数据未被内核触碰前
+                // 重试回滚。
+                //
+                // 也不用「磁盘上有没有包」这种宽泛判断：残局（包在、元信息读不出）
+                // 不是可重试点，recoverPending 设计上永不对它重试——拿它拦启动
+                // 应用就会永远起不来，「请重启应用重试」也永远无效。残局走到
+                // 这里时按正常启动，用户会在界面上看到 rememberNotice 的告知。
+                if (!recovered && BackupRollback.isPendingRetryable(ctx)) {
+                    msg = "上次导入未完成，自动回滚失败；请重启应用重试"
+                } else if (!ensureExtracted()) {
                     msg = "载荷解包失败"
                 } else {
                     val declaredZcode = payloadManifest["zcode"]
