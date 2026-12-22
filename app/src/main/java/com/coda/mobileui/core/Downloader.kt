@@ -28,7 +28,8 @@ internal object Downloader {
     /**
      * 进度回调。
      *
-     * [total] 保证大于 0：总长度未知时不回调，调用方可直接做 `done * 100 / total`。
+     * [total] 可能为 0（总长度未知，例如响应没有 Content-Length 且清单没给大小）——
+     * 这时仍会回调，调用方不能直接 `done * 100 / total`，要自己判断总量是否已知。
      * [bytesPerSec] 是最近一个上报窗口的瞬时速度，算不出来时为 0。
      */
     fun interface Progress {
@@ -990,14 +991,20 @@ if (req.resume) {
         lastMs: Long,
     ): Boolean = done - lastBytes >= REPORT_BYTES || nowMs - lastMs >= REPORT_INTERVAL_MS
 
-    /** 总长未知（0）时不回调，避免调用方除零。 */
+    /**
+     * 上报一次进度。
+     *
+     * 总长未知（total <= 0）时**照常回调**：之前这里 `if (total > 0)` 直接把未知
+     * 总量的进度丢掉，真实下载链路上 UI 收不到任何已下载字节（#1096）。调用方
+     * 必须对 `total <= 0` 做兼容（不要除零）；已知总量的百分比口径由调用方负责。
+     */
     private fun report(
         p: Progress?,
         done: Long,
         total: Long,
         speed: Long,
     ) {
-        if (total > 0) p?.onBytes(done, total, speed)
+        p?.onBytes(done, total, speed)
     }
 
     /**

@@ -149,18 +149,24 @@ class DownloaderPumpTest {
     }
 
     @Test
-    fun `总长未知时不回调进度，避免调用方除零`() {
-        var calls = 0
+    fun `总长未知时照常回调已下载字节（#1096）`() {
+        // 未知总量（total=0）也要把 done 交给 UI，否则下载过程中看不到任何进度；
+        // 回调方自己判断 total <= 0 时不写百分比，避免除零或谎报 0%。
+        val seen = mutableListOf<Long>()
         Downloader.pump(
             input = ByteArrayInputStream(ByteArray(2_000_000)),
             out = ByteArrayOutputStream(),
             total = 0,
-            progress = Downloader.Progress { _, _, _ -> calls++ },
+            progress = { done, total, _ ->
+                assertTrue(total <= 0L)
+                seen.add(done)
+            },
             cancel = null,
             hash = false,
             now = { 0L },
         )
-        assertEquals(0, calls)
+        assertTrue("expected progress callbacks with unknown total", seen.isNotEmpty())
+        assertEquals(2_000_000L, seen.last())
     }
 
     @Test
@@ -317,5 +323,37 @@ class DownloaderPumpTest {
         // 一行里单调不减：没有任何一帧让文本的百分比回退。
         val pcts = labels.map { Regex("""(\d+\.\d)%""").find(it)!!.groupValues[1].toDouble() }
         for (i in 1 until pcts.size) assertTrue("percent went backwards at $i", pcts[i] >= pcts[i - 1])
+    }
+
+    @Test
+    fun `unknown total pumps real progress bytes into the log line without percent`() {
+        // 真实回调链：pump → report → onBytes，total=0 也必须把已下载字节送达 UI。
+        // 100KB 的包、20KB/s 弱网、4KB 读块：进度行文本只显示字节，不写百分比，
+        // 也不出现「0%」。
+        val totalBytes = 100 * 1024
+        val clock = longArrayOf(0L)
+        val labels = mutableListOf<String>()
+        val line = DownloadProgress.ProgressLine()
+        val progress =
+            Downloader.Progress { done, t, _ ->
+                line.render(done, t)?.let { label ->
+                    if (labels.lastOrNull() != label) labels.add(label)
+                }
+            }
+        Downloader.pump(
+            input = ThrottledStream(totalBytes, chunk = 4096, perReadMs = 50, clock = clock),
+            out = ByteArrayOutputStream(),
+            total = 0,
+            progress = progress,
+            cancel = null,
+            hash = false,
+            now = { clock[0] },
+        )
+        assertTrue("expected progress labels for unknown total", labels.isNotEmpty())
+        assertTrue(labels.none { it.contains("%") })
+        assertTrue(labels.none { it.contains("0%") })
+        assertTrue(labels.any { it.contains("到") || it.contains("未知") || it.contains("MB") })
+        // 字节在动：至少产生多个不同文本。
+        assertTrue("expected > 1 distinct labels, got ${labels.size}", labels.size > 1)
     }
 }
