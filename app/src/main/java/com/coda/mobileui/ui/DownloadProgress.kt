@@ -10,14 +10,17 @@ import java.util.Locale
  * 不再每次追加——分块下载每 250ms 回调一次聚合值，逐条追加会把前面所有步骤
  * 挤出可视区，这正是 #1096 里「分块下载之后几乎不可用」的根源之一。
  *
- * 两个口径对着分块下载后的现象：
+ * 同时解决两处让数字停住/说谎的问题：
  *
- *  1. **不再显示百分比**：回调是各工作线程聚合后的快照，总量又可能未知；
- *     整数百分比在慢链路上长时间停在同一个数，还会在总量未知时把「0%」
- *     谎报给用户（原来的 `else 0`）。这里只写「已下载 X.X MB / 总量」——
- *     字节数每 250ms 都在动，永远不会停在同一个值，总量未知时写「总大小未知」。
- *  2. **同一行只增不减**：并发上报的帧投递顺序可能与计算顺序相反，回退的
- *     一帧整帧丢弃。
+ *  1. **百分比改到 0.1% 精度**：回调是各工作线程聚合后每 250ms 一次的快照，
+ *     整数百分比（原来的 `done * 100 / total`）在慢链路上会长时间停在同一
+ *     个数。一位小数让几 KB 的增量也能让数字动起来。保留原日志行的
+ *     「下载中 X.X%（已下载/总量 MB）」形式。
+ *  2. **总量未知不写百分比**：total <= 0 时原代码 `else 0` 会一直显示
+ *     「0%」——既停住又谎报。此时写成「已下载 X.X MB，总大小未知」。
+ *     已知总量时百分比继续显示（按原需求）。
+ *
+ * 乱序：并发上报的帧投递顺序可能与计算顺序相反，回退的一帧整帧丢弃。
  *
  * 纯算术，不引用 Android 类型，可在 JVM 单测里直接驱动。
  */
@@ -28,19 +31,35 @@ object DownloadProgress {
     fun mb(bytes: Long): String = String.format(Locale.US, "%.1f", bytes.coerceAtLeast(0L) / MB)
 
     /**
-     * 进度行文本。
+     * 百分比（保留一位小数）；总量未知（total <= 0）返回 null。
      *
-     * 总量未知（total <= 0）时不写总量，只写已下载多少；已知时写
-     * 「已下载 X.X MB / Y.Y MB」。任何情况下都不出现百分比，杜绝 0% 的谎报。
+     * 向下取整到 0.1%：999/1000 的进度文本是 99.9%，不能因为四舍五入显示成
+     * 100.0%——「进度条说谎」正是 #1096 要消灭的。只有 done 真正到 total 才是 100.0%。
+     */
+    fun percentOf(
+        done: Long,
+        total: Long,
+    ): Double? {
+        if (total <= 0L) return null
+        val tenths = (done.coerceIn(0L, total) * 1000L / total).toInt()
+        return tenths / 10.0
+    }
+
+    /**
+     * 进度行文本，保留原日志行的「百分比 + 字节」形式。
+     *
+     * 百分比到 0.1% 精度（慢链路上几 KB 的增量也能让数字变化）；总量未知时
+     * 不写百分比，写成「已下载 X.X MB，总大小未知」——绝不出现 0%。
      */
     fun labelOf(
         done: Long,
         total: Long,
     ): String {
         val bytes = done.coerceAtLeast(0L)
-        if (total <= 0L) return "下载中（已下载 ${mb(bytes)} MB，总大小未知）"
+        val pct = percentOf(bytes, total)
+        if (pct == null) return "下载中（已下载 ${mb(bytes)} MB，总大小未知）"
         val totalBytes = total.coerceAtLeast(bytes)
-        return "下载中（已下载 ${mb(bytes)} / ${mb(totalBytes)} MB）"
+        return String.format(Locale.US, "下载中 %.1f%%（%.1f/%.1f MB）", pct, bytes / MB, totalBytes / MB)
     }
 
     /**
@@ -64,6 +83,12 @@ object DownloadProgress {
             total: Long,
         ): String? {
             val bytes = done.coerceAtLeast(0L)
+            // 显式重启帧（Downloader 换单连接重下时发出的 done=0）：
+            // 同一 URL 重下不会有 onLog 换行信号，这里要当新的一轮重置基线。
+            if (peakBytes > 0L && bytes == 0L) {
+                peakBytes = 0L
+                return labelOf(bytes, total)
+            }
             if (peakBytes >= 0L && bytes < peakBytes) return null
             peakBytes = bytes
             return labelOf(bytes, total)

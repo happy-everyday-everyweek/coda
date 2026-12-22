@@ -659,6 +659,9 @@ if (req.resume) {
                 // 分块的 part 是稀疏文件，必须整份作废后从零全量重下。
                 AppLog.i(TAG, "源不支持 Range，退回单连接：${req.url}")
                 ResumeState.discard(tmp, sidecar)
+                // 同一 URL 从头重下：先发一个 0 帧让 UI 重置该进度行的乱序基线（#1096），
+                // 否则重下的每一帧都会被当成旧帧丢弃，进度行停在上一轮的峰值。
+                reportRestart(onProgress, total)
                 return fetchSingle(req, target, tmp, sidecar, total, onProgress, cancel)
             }
             // 其余失败保留各块断点：下次只补未完成的块。
@@ -995,6 +998,20 @@ if (req.resume) {
         speed: Long,
     ) {
         if (total > 0) p?.onBytes(done, total, speed)
+    }
+
+    /**
+     * 显式通知 UI「这一轮从头开始了」（#1096）。
+     *
+     * 分块源答不出 206 时 Downloader 会退回单连接从 0 重下同一 URL，这条路径
+     * 没有 onLog 信号；不发一个 0 帧的话，进度行里的乱序判定会把重下的每一帧
+     * 都当旧帧丢掉，行就冻在上一轮的峰值（OCR medium）。
+     */
+    private fun reportRestart(
+        p: Progress?,
+        total: Long,
+    ) {
+        if (total > 0) p?.onBytes(0, total, 0)
     }
 
     /**

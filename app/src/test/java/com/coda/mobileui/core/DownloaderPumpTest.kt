@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import com.coda.mobileui.ui.DownloadProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -245,5 +246,76 @@ class DownloaderPumpTest {
         assertFalse(c.isCancelled)
         c.cancel()
         assertTrue(c.isCancelled)
+    }
+
+    /** 按时间节流的弱网输入流：每次 read 返回固定小块，同时推进假时钟。 */
+    private class ThrottledStream(
+        private val totalBytes: Int,
+        private val chunk: Int,
+        private val perReadMs: Long,
+        private val clock: LongArray,
+    ) : InputStream() {
+        private var pos = 0
+
+        override fun read(): Int = if (pos < totalBytes) 7 else -1
+
+        override fun read(
+            b: ByteArray,
+            off: Int,
+            len: Int,
+        ): Int {
+            if (pos >= totalBytes) return -1
+            val n = minOf(chunk, len, totalBytes - pos)
+            java.util.Arrays.fill(b, off, off + n, 7)
+            pos += n
+            clock[0] += perReadMs * n / chunk
+            return n
+        }
+    }
+
+    @Test
+    fun `weak link progress line keeps changing over the real downloader callback chain`() {
+        // 100MB 的包、40KB/s 弱网：真实 pump 回调按 Downloader.shouldReport 的
+        // 250ms/1MB 节流发帧；把它直接喂给 DownloadProgress.ProgressLine（Activity
+        // 里 onProgress 用的同一个类），验证显示的文本不会长时间停在同一个值。
+        val total = 100L * 1024 * 1024
+        val clock = longArrayOf(0L)
+        val labels = mutableListOf<String>()
+        val line = DownloadProgress.ProgressLine()
+        val doneText = mutableSetOf<String>()
+        val progress =
+            Downloader.Progress { done, t, _ ->
+                line.render(done, t)?.let {
+                    if (labels.lastOrNull() != it) labels.add(it)
+                    doneText.add(it)
+                }
+            }
+        val out =
+            object : java.io.OutputStream() {
+                override fun write(
+                    b: ByteArray,
+                    off: Int,
+                    len: Int,
+                ) {}
+
+                override fun write(b: Int) {}
+            }
+        Downloader.pump(
+            input = ThrottledStream(total.toInt(), chunk = 4096, perReadMs = 100, clock = clock),
+            out = out,
+            total = total,
+            progress = progress,
+            cancel = null,
+            hash = false,
+            now = { clock[0] },
+        )
+        // 旧整数百分比下，100MB 的包整段只有 101 个不同文本；弱网下的一位小数
+        // 百分比让不同文本远多于 101。
+        assertTrue("expected > 101 distinct labels, got ${labels.size}", labels.size > 101)
+        assertTrue(labels.first().contains("0.0%"))
+        assertTrue(labels.last().contains("100.0%"))
+        // 一行里单调不减：没有任何一帧让文本的百分比回退。
+        val pcts = labels.map { Regex("""(\d+\.\d)%""").find(it)!!.groupValues[1].toDouble() }
+        for (i in 1 until pcts.size) assertTrue("percent went backwards at $i", pcts[i] >= pcts[i - 1])
     }
 }
