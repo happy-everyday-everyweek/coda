@@ -10,7 +10,6 @@ import android.util.AttributeSet
 import androidx.appcompat.widget.AppCompatImageView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.PetSkin
-import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.PaletteColors
 import com.coda.mobileui.core.SkinRequest
 
