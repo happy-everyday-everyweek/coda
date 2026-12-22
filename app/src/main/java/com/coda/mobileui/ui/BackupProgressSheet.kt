@@ -2,12 +2,18 @@ package com.coda.mobileui.ui
 
 import android.app.Activity
 import android.os.SystemClock
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.coda.mobileui.core.AppLog
@@ -105,14 +111,7 @@ internal class BackupProgressSheet(
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
                 }
-                ProgressLog(state = log, modifier = Modifier.fillMaxWidth())
-                entry?.let {
-                    SettingsSheetText(
-                        text = it,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
+                BackupProgressBody(log, entry)
             }
             // 没有按钮：这一页是过程态，结束后由调用方关掉并给出结果。
             // 但必须能返回键关闭——卡住时用户至少要能退出这张卡片。
@@ -229,5 +228,70 @@ internal class BackupProgressSheet(
     private companion object {
         /** 节流时间窗口（与核心侧的节流同量级）。 */
         const val THROTTLE_MS = 120L
+    }
+}
+
+/**
+ * 进度卡片的正文：确定/不确定进度条 + 日志行 + 当前条目行。
+ *
+ * 不用 [ProgressLog]：它自带 `verticalScroll`，而 `ComposeCodaSheet` 的内容区
+ * 已经在一个 `verticalScroll` 的 Column 里——同轴嵌套滚动会因父级给子级无限
+ * 最大高度而崩（Compose 的 infinity maximum height 检查）。卡片自身的滚动
+ * 由 `ComposeCodaSheet` 提供，这里只负责内容。
+ */
+@Suppress("FunctionName")
+@Composable
+private fun BackupProgressBody(
+    state: ProgressLogState,
+    entry: String?,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth()) {
+        if (state.running) {
+            val fraction = state.fraction
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    color = scheme.primary,
+                    trackColor = scheme.surfaceVariant,
+                    strokeCap = StrokeCap.Butt,
+                    gapSize = 0.dp,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    color = scheme.primary,
+                    trackColor = scheme.surfaceVariant,
+                    strokeCap = StrokeCap.Butt,
+                    gapSize = 0.dp,
+                )
+            }
+        }
+        state.lines.forEach { line ->
+            Text(
+                text = line.text,
+                color = if (line.emphasis) scheme.primary else scheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                lineHeight = 13.8.sp,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+            )
+        }
+        entry?.let {
+            SettingsSheetText(
+                text = it,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
     }
 }
