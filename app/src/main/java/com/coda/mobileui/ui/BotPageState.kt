@@ -320,8 +320,11 @@ internal class BotPageState(
                 host.runOnUiThread { toast("消息未能保存到本地历史") }
             }
         }
+        val generation = runtimeGeneration
         runtime?.send(text, message.replyToId, message.id) { error ->
             host.runOnUiThread {
+                // 页面关闭/重开或运行时重建后，迟到的错误回调不能打到新一代页面（OCR medium）。
+                if (generation != runtimeGeneration) return@runOnUiThread
                 pet.showError(error)
                 toast(error)
             }

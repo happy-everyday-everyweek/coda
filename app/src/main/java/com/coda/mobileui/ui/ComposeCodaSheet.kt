@@ -486,6 +486,8 @@ class ComposeCodaSheet(
         if (view == null) {
             // 没有浮层可关也要派发回调：权限/输入对话框靠 onDismiss 复位 responded/pending，
             // 静默丢链会让调用方永久以为卡片还开着。
+            // 返回键回调也必须先摘掉：否则它留在 Activity 上一直吞返回键（OCR medium）。
+            detachBackCallback()
             val block = pendingDismissBlock
             pendingDismissBlock = null
             if (block != null && onDismissBlock === block) onDismissBlock = null

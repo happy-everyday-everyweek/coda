@@ -2388,7 +2388,7 @@ class MainActivity : BaseActivity() {
     internal fun closeCurrentPage() {
         when (ui.page) {
             MainPage.SEARCH -> hideSearchPage()
-            MainPage.BOT -> hideSettingsPage()
+            MainPage.BOT -> hideBotPage()
             MainPage.SETTINGS -> hideSettingsPage()
             MainPage.CHAT -> Unit
         }

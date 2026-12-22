@@ -48,15 +48,15 @@ import com.coda.mobileui.core.ActorSnapshot
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.GlyphDraw
 import com.coda.mobileui.core.PetActor
-import com.coda.mobileui.core.PetInteractions
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.PixelGrid
+import com.coda.mobileui.core.SkinRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /*
@@ -102,14 +102,20 @@ class PetBarState(
     /**
      * 当前皮肤（默认取设置里选的形象，资产缺失时回落默认）。
      *
-     * 初始值是个不碰磁盘的占位皮肤（空字形），真实皮肤在后台线程解析后换上——
-     * [resolveSkinSafely] 会读 assets / 自定义目录（阻塞 IO），不能在构造期（主线程）做。
+     * 初始值是 [PetSkins.placeholder]（空调色板，不读盘）；真实皮肤由 [SkinRequest]
+     * 经 [PetSkins.resolveCooperatively] 解析后换上（#922 线程契约）。
      */
-    var skin: PetSkin by mutableStateOf(PENDING_SKIN)
+    var skin: PetSkin by mutableStateOf(PetSkins.placeholder)
         private set
 
     /** 减少动态效果（[PetBar] 组合时从 SettingsStore.petReduceMotionEffective 同步）。 */
     var reduceMotion: Boolean by mutableStateOf(false)
+
+    /**
+     * 宠物动画器。皮肤变化时重建（旧 PetView.skin setter 同口径：清缓存、补回按住状态）。
+     * 不是线程安全的，只在主线程（组合）上使用。
+     */
+    internal var actor: PetActor = PetActor(skin).also { it.reduceMotion = reduceMotion }
 
     /** 当前情绪（宠物的表情）。 */
     val mood: PetMood
@@ -131,26 +137,24 @@ class PetBarState(
         private set
 
     /**
-     * 最近一次皮肤请求的轮次号：皮肤解析是阻塞 IO，放到后台线程做，回来时只有
-     * 仍然是最后一轮请求才生效（比对轮次号而不是 resolved.id：自定义皮肤缺失时
-     * resolveSkinSafely 会回落成默认皮肤，id 与请求 id 不同但仍是这次的结果）。
+     * 皮肤请求令牌（#1025 的 [SkinRequest]）：只有最新一次请求、且通过
+     * [PetSkinsThreadPolicy.shouldApply]（占位不覆盖已渲染的真实皮肤）的结果才落地。
      */
-    private val skinRequestGen = AtomicInteger(0)
-
-    init {
-        applySkin(context, SettingsStore.get(context).petSkinId)
-    }
+    private val skinRequest = SkinRequest()
 
     /**
-     * 宠物动画器。皮肤变化时重建（旧 PetView.skin setter 同口径：清缓存、补回按住状态）。
-     * 不是线程安全的，只在主线程（组合）上使用。
+     * 清字任务用的主线程 Handler。必须声明在 init 之前：init 里会发起皮肤请求，
+     * 后台线程解析完成后通过它回主线程（OCR high：构造期初始化顺序竞态）。
      */
-    internal var actor: PetActor = PetActor(skin).also { it.reduceMotion = reduceMotion }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 未到点的清字任务；[PetBar] 离开组合时调用它取消。 */
     internal var cancelPendingDismiss: (() -> Unit)? = null
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    init {
+        // 构造期不读盘：命中内存缓存时才同步交付，否则交给后台线程解析。
+        applySkin(context, SettingsStore.get(context).petSkinId)
+    }
 
     /**
      * 注入皮肤。
@@ -167,17 +171,7 @@ class PetBarState(
         accentSoft: Int = 0,
     ) {
         // 三个主题色参数保留签名（旧调用点会传），这里不使用：皮肤颜色全在 manifest 里。
-        val gen = skinRequestGen.incrementAndGet()
-        val app = ctx.applicationContext
-        Thread {
-            val resolved = resolveSkinSafely(app, skinId)
-            mainHandler.post {
-                if (gen == skinRequestGen.get() && actor.skin !== resolved) setSkin(resolved)
-            }
-        }.apply {
-            name = "coda-pet-skin"
-            isDaemon = true
-        }.start()
+        skinRequest.request(ctx, skinId, current = { actor.skin }) { setSkin(it) }
     }
 
     /**
@@ -303,24 +297,6 @@ class PetBarState(
     }
 }
 
-/** 安全解析皮肤：解析失败（内置资产缺失等）时退回默认皮肤，不把异常抛到 UI 层。 */
-internal fun resolveSkinSafely(
-    ctx: Context,
-    id: String,
-): PetSkin {
-    val app = ctx.applicationContext
-    val first = runCatching { PetSkins.resolve(app, id) }
-    first.getOrNull()?.let { return it }
-    if (first.exceptionOrNull() != null) {
-        AppLog.w("CodaPet", "皮肤 $id 解析失败，回落到默认形象：${first.exceptionOrNull()?.message}")
-    }
-    val second = runCatching { PetSkins.resolve(app, PetSkins.defaultId) }
-    return second.getOrElse { e ->
-        // 默认皮肤都拿不到说明打包坏了：与旧 PetSkins.resolve 一致，抛出带上下文的信息。
-        throw IllegalStateException("内置皮肤资源缺失：${PetSkins.defaultId}", e)
-    }
-}
-
 /**
  * 输入框上方的宠物提示条（常驻）：左侧像素宠物 + 右侧气泡。
  *
@@ -432,7 +408,7 @@ fun PetStage(
     val context = LocalContext.current
     val store = remember(context) { SettingsStore.get(context) }
     if (!store.petSettingsVisible(pageKey)) return
-    val skin = rememberPetSkin(store.petSkinId) ?: return
+    val skin = rememberPetSkin(store.petSkinId)
     val reduceMotion = store.petReduceMotionEffective(context)
     val state =
         remember(skin, reduceMotion) {
@@ -650,63 +626,22 @@ private fun DrawScope.drawPetGlyph(
 // ---------------------------------------------------------------------------------------------
 
 /**
- * 组合里按设置里的皮肤 id 取皮肤：后台线程解析（PetSkins.resolve 含阻塞 IO）。
- * 解析完成前返回 null（调用方先不渲染像素形象），不阻塞主线程。
+ * 组合里按设置里的皮肤 id 取皮肤（#922 线程契约）。
+ *
+ * 初值只读 [PetSkins] 的内存结果（主线程不读盘：命中缓存就用命中项，未就绪时是
+ * [PetSkins.placeholder]）；后台线程解析后经 [PetSkinsThreadPolicy.shouldApply]
+ * 过滤再换——占位（空调色板）不能盖掉已渲染的真实皮肤。
  */
 @Composable
-fun rememberPetSkin(skinId: String): PetSkin? {
+fun rememberPetSkin(skinId: String): PetSkin {
     val context = LocalContext.current
-    var skin by remember(skinId) { mutableStateOf<PetSkin?>(null) }
+    val app = context.applicationContext
+    var skin by remember(skinId) { mutableStateOf(PetSkins.resolve(app, skinId)) }
     LaunchedEffect(skinId) {
-        val resolved = withContext(Dispatchers.IO) { resolveSkinSafely(context, skinId) }
-        skin = resolved
+        val resolved =
+            runCatching { withContext(Dispatchers.IO) { PetSkins.resolve(app, skinId) } }
+                .getOrNull() ?: return@LaunchedEffect
+        if (PetSkinsThreadPolicy.shouldApply(skin, resolved)) skin = resolved
     }
     return skin
 }
-
-/** [PetBarState.skin] 的初始占位：空字形/空调色板，不读盘；真实皮肤在后台解析后换上。 */
-private val PENDING_SKIN =
-    PetSkin(
-        schema = 0,
-        id = "pending",
-        title = "",
-        tickMs = 500,
-        cols = 18,
-        rows = 16,
-        palette = emptyMap(),
-        parts = emptyMap(),
-        poses = emptyMap(),
-        glyphs = emptyMap(),
-        clips = emptyMap(),
-        effects = emptyMap(),
-        accessories = emptyMap(),
-        states = emptyMap(),
-        interactions =
-            PetInteractions(
-                notice = "",
-                pet = "",
-                petEnd = "",
-                press = "",
-                boopEnd = "",
-                held = "",
-                heldStill = "",
-                drop = "",
-                blink = "",
-                join = "",
-                leave = "",
-                appear = "",
-                vanish = "",
-                hop = "",
-                land = "",
-                blinkPose = "",
-                landDust = "",
-                walkLeft = emptyList(),
-                walkRight = emptyList(),
-                lookLeft = "",
-                lookRight = "",
-                lookUp = "",
-                lookDown = "",
-                lookCenter = "",
-            ),
-        props = emptyMap(),
-    )

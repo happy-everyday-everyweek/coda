@@ -56,8 +56,13 @@ class OAuthAccountsSheet(
 ) {
     private val sheet = ComposeCodaSheet(host)
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
+
+    /** 后台单线程池：关闭时 shutdown；同一实例再次 show() 复用时需要重建。 */
+    private var io = Executors.newSingleThreadExecutor()
     private var busy = false
+
+    /** 当前展示流程的代际：旧一代的关闭回调不能关掉新一代的线程池或把 closed 置回 true。 */
+    private var flowGen = 0
 
     @Volatile
     private var closed = false
@@ -88,10 +93,25 @@ class OAuthAccountsSheet(
     private fun scopedPlatforms(): List<OAuthProviders.Provider> =
         onlyProviderId?.let { id -> OAuthProviders.all.filter { it.id == id } } ?: OAuthProviders.all
 
+    /**
+     * 每轮展示开始时复位：同一实例关闭（closed=true、io 已 shutdown）后再次 show() 复用时
+     * 不能沿用旧状态，否则 loadList() 会被 closed 静默丢弃，界面永远停在「正在读取账号…」。
+     */
+    private fun resetFlow() {
+        flowGen++
+        closed = false
+        takenOver = false
+        loading = true
+        error = null
+        platforms = emptyList()
+        busy = false
+        if (io.isShutdown) io = Executors.newSingleThreadExecutor()
+    }
+
     fun show() {
         val one = onlyProviderId?.let { OAuthProviders.byId(it) }
-        // 列表页重新显示：解除子页接管标记（OCR #820）。
-        takenOver = false
+        resetFlow()
+        val gen = flowGen
         sheet
             .title(one?.let { "${it.name} 账号" } ?: "OAuth 账号")
             .subtitle("点账号查看健康与签到")
@@ -99,13 +119,16 @@ class OAuthAccountsSheet(
             .content(listContent)
             .primaryAction("全部签到", primaryCheckinAll)
             .secondaryAction("关闭", primaryClose)
-            .onDismiss(onDismissBlock)
-            .show()
+            .onDismiss {
+                // 旧一代的关闭回调（退出过渡期间再次 show() 复用同一实例时）不能关掉新一代。
+                closeFlow(gen)
+            }.show()
         loadList()
     }
 
     /** 卡片关闭：作废线程池，之后不再接收任务，也不把结果写回已分离的界面。 */
-    private val onDismissBlock: () -> Unit = {
+    private fun closeFlow(gen: Int) {
+        if (gen != flowGen) return
         closed = true
         io.shutdownNow()
     }

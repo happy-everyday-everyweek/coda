@@ -1885,7 +1885,7 @@ fun CodaBotAvatar(
             .onSizeChanged { targetPx.intValue = it.width.coerceAtLeast(1) },
     ) {
         drawRect(color = scheme.primaryContainer)
-        val ready = skin ?: return@Canvas
+        val ready = skin
         val grid = avatarGrid(ready)
         if (grid == null || grid.width <= 0 || grid.height <= 0) return@Canvas
         val cell = minOf(size.width / grid.width, size.height / grid.height)
