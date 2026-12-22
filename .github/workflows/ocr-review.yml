@@ -313,3 +313,5 @@ jobs:
           echo "无 critical/high 问题，门禁通过。"
 
 # auto-flash verification run 2
+
+# auto-flash verification run 3
