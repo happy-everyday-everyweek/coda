@@ -813,6 +813,10 @@ class MainActivity : BaseActivity() {
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         var panel: ProgressLogView? = null
+        // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
+        var progressLine: android.widget.TextView? = null
+        // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
+        var progress: com.coda.mobileui.ui.DownloadProgress.ProgressLine? = null
 
         sheet.refreshContent { col ->
             panel = ProgressLogView(activity)
@@ -826,12 +830,30 @@ class MainActivity : BaseActivity() {
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        // 进度直接交给面板：它自己算百分比、处理乱序与换源，
-                        // 总大小未知时切成不确定态（不再有「0%」这种谎报，#1096）。
-                        runOnUiThread { panel?.setProgress(done, total) }
+                        runOnUiThread {
+                            val p = panel ?: return@runOnUiThread
+                            val line = progressLine
+                            val tracker = progress
+                            if (line != null && line.parent != null && tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
+                                line.text = text
+                            } else {
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，
+                                // 天然是新的一轮，不用靠阈值猜重启。
+                                val fresh = com.coda.mobileui.ui.DownloadProgress.ProgressLine()
+                                progress = fresh
+                                val text = fresh.render(done, total) ?: return@runOnUiThread
+                                p.append(text)
+                                progressLine = p.lastLine()
+                            }
+                        }
                     },
                     onLog = { msg ->
-                        runOnUiThread { panel?.append(msg) }
+                        runOnUiThread {
+                            progressLine = null
+                            panel?.append(msg)
+                        }
                     },
                 )
             runOnUiThread {
