@@ -30,6 +30,8 @@ internal object Downloader {
      *
      * [total] 可能为 0（总长度未知，例如响应没有 Content-Length 且清单没给大小）——
      * 这时仍会回调，调用方不能直接 `done * 100 / total`，要自己判断总量是否已知。
+     * 注：分块路径（[ChunkedFetch.reportAggregated]）目前只在 total > 0 时上报
+     * （分块入口本身要求大小已知）；未知总量的回调只来自单连接路径。
      * [bytesPerSec] 是最近一个上报窗口的瞬时速度，算不出来时为 0。
      */
     fun interface Progress {

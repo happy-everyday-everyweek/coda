@@ -117,10 +117,12 @@ class DownloadProgressTest {
     }
 
     @Test
-    fun `total smaller than done is clamped for display`() {
+    fun `total smaller than done keeps real total in label`() {
+        // 过冲帧（服务端 Content-Length 比实际字节小）：百分比夹到 100.0%，
+        // 但显示的 total 必须是真实的 10.0，不能伪造成 12.0（OCR medium）。
         val label = DownloadProgress.labelOf(done = 12 * mb, total = 10 * mb)
         assertTrue(label.contains("100.0%"))
-        assertTrue(label.contains("12.0/12.0 MB"))
+        assertTrue(label.contains("12.0/10.0 MB"))
     }
 
     @Test

@@ -58,8 +58,9 @@ object DownloadProgress {
         val bytes = done.coerceAtLeast(0L)
         val pct = percentOf(bytes, total)
         if (pct == null) return "下载中（已下载 ${mb(bytes)} MB，总大小未知）"
-        val totalBytes = total.coerceAtLeast(bytes)
-        return String.format(Locale.US, "下载中 %.1f%%（%.1f/%.1f MB）", pct, bytes / MB, totalBytes / MB)
+        // 显示真实 total，不要用 coerceAtLeast 把总量改写成 done——过冲帧时那会
+        // 伪造成一个「恰好」的总量，与百分比口径各说各话（OCR medium）。
+        return String.format(Locale.US, "下载中 %.1f%%（%.1f/%.1f MB）", pct, bytes / MB, total / MB)
     }
 
     /**

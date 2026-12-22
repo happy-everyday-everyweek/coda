@@ -52,6 +52,7 @@ import com.coda.mobileui.core.ZWorkflowActor
 import com.coda.mobileui.core.ZWorkflowKit
 import com.coda.mobileui.core.ZWorkflowLive
 import com.coda.mobileui.core.ZWorkflowPhase
+import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
 import com.coda.mobileui.workspace.WorkspaceGestureAction
@@ -818,7 +819,7 @@ class MainActivity : BaseActivity() {
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
         // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
-        var progress: com.coda.mobileui.ui.DownloadProgress.ProgressLine? = null
+        var progress: DownloadProgress.ProgressLine? = null
 
         sheet.refreshContent { col ->
             panel = ProgressLogView(activity)
@@ -844,7 +845,7 @@ class MainActivity : BaseActivity() {
                                 // 新的一行（换源/重试/新阶段）：新阶段=新行，
                                 // 天然是新的一轮，不用靠阈值猜重启。
                                 val fresh =
-                                    com.coda.mobileui.ui.DownloadProgress
+                                    DownloadProgress
                                         .ProgressLine()
                                 progress = fresh
                                 val text = fresh.render(done, total) ?: return@runOnUiThread
@@ -855,7 +856,9 @@ class MainActivity : BaseActivity() {
                     },
                     onLog = { msg ->
                         runOnUiThread {
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
+                            progress = null
                             panel?.append(msg)
                         }
                     },
