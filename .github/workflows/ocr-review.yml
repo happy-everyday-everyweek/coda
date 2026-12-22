@@ -262,7 +262,7 @@ jobs:
         with:
           llm_url: ${{ secrets.OCR_LLM_URL }}
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ vars.OCR_LLM_MODEL }}
+          llm_model: auto-flash
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
           # 单次 LLM 调用给 15 分钟（默认 300s，端点偏慢时不够），
           # 单个审查任务给 60 分钟（默认 15）。
