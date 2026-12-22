@@ -1011,7 +1011,8 @@ if (req.resume) {
         p: Progress?,
         total: Long,
     ) {
-        if (total > 0) p?.onBytes(0, total, 0)
+        // total 未知也要发：UI 侧乱序判定靠 0 帧重置基线，否则重下行会冻在上一轮峰值。
+        p?.onBytes(0, total, 0)
     }
 
     /**

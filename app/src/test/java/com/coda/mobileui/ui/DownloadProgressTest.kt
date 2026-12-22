@@ -100,6 +100,16 @@ class DownloadProgressTest {
     }
 
     @Test
+    fun `zero frame restarts a line even when total is unknown`() {
+        // 分块→单连接重下、total 未知：Downloader 的 0 帧不带总量，
+        // 也要把基线重置，否则重下的帧会冻在上一轮峰值。
+        val line = DownloadProgress.ProgressLine()
+        assertEquals("下载中（已下载 9.0 MB，总大小未知）", line.render(done = 9 * mb, total = 0))
+        assertEquals("下载中（已下载 0.0 MB，总大小未知）", line.render(done = 0, total = 0))
+        assertEquals("下载中（已下载 1.0 MB，总大小未知）", line.render(done = 1 * mb, total = 0))
+    }
+
+    @Test
     fun `negative done is clamped to zero`() {
         val line = DownloadProgress.ProgressLine()
         assertEquals("下载中（已下载 0.0 MB，总大小未知）", line.render(done = -5, total = 0))
