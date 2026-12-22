@@ -157,6 +157,23 @@ class CodaWidgetsTest {
     }
 
     @Test
+    fun heatmapFallbackFromDailyKeepsTurnCount() {
+        // OCR #1136 attempt 4 medium：回退路径把 turns 硬编码为 0，与 heatmap 路径口径不一致。
+        val daily =
+            JSONObject(
+                """
+                {"dailyModelUsage":[
+                  {"date":"2026-01-04","turnCount":3,"models":[{"totalTokens":10}]},
+                  {"date":"2026-01-05","models":[{"totalTokens":900,"turnCount":4}]}
+                ]}
+                """.trimIndent(),
+            )
+        val cells = usageHeatmapWeeks(daily).flatten().filterNotNull()
+        assertEquals("日级 turnCount 应累计", 3, cells.first { it.date == "2026-01-04" }.turns)
+        assertEquals("日级缺失时用模型 turnCount 之和", 4, cells.first { it.date == "2026-01-05" }.turns)
+    }
+
+    @Test
     fun heatmapDescribeMatchesLegacyText() {
         assertEquals(null, usageHeatmapDescribe(null))
         assertEquals(

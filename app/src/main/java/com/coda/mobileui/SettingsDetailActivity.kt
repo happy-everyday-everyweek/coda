@@ -68,6 +68,7 @@ import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.ui.ComposeCodaSheet
+import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.ui.PaletteSwatch
 import com.coda.mobileui.ui.ProgressLog
 import com.coda.mobileui.ui.ProgressLogState
@@ -2943,36 +2944,37 @@ class SettingsDetailActivity :
         updateDownloadCancel = cancel
         sheet.onDismiss { cancel.cancel() }
         val log = ProgressLogState()
-        // 进度那一行要原地更新，不能每次追加——下载回调几百次，
-        // 每来一次加一行会把前面所有步骤全挤出可视区。
-        var hasProgressLine = false
-
+        // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         sheet.refreshContent { ProgressLog(log, Modifier.fillMaxWidth()) }
         log.append("开始下载：版本 ${r.versionCode}（${r.versionName}）", emphasis = true)
         Bg.run {
+            // 一个进度行一个 tracker：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃（#1096）。
+            var progress: DownloadProgress.ProgressLine? = null
             val file =
                 com.coda.mobileui.core.UpdateInstaller.download(
                     activity,
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
                         runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
-                            if (hasProgressLine) {
+                            val tracker = progress
+                            if (tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退；总量未知不写百分比（#1096）。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
                                 log.updateLastLine(text)
                             } else {
-                                // 第一次进度回调时插入，并且只插一次。
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，天然是新的一轮。
+                                val fresh = DownloadProgress.ProgressLine()
+                                progress = fresh
+                                val text = fresh.render(done, total) ?: return@runOnUiThread
                                 log.append(text)
-                                hasProgressLine = true
                             }
                         }
                     },
                     onLog = { msg ->
                         runOnUiThread {
-                            // 下载进度行之后的新步骤，说明进度阶段已过去，下一轮进度另起一行。
-                            hasProgressLine = false
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
+                            progress = null
                             log.append(msg)
                         }
                     },

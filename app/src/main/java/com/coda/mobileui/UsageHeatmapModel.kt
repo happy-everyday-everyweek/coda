@@ -26,12 +26,13 @@ internal fun heatCellFor(
     first: String,
     last: String,
     tokens: Long,
+    turns: Int = 0,
     levelOf: (Long) -> Int,
 ): UsageHeatmapView.Cell? =
     if (key < first || key > last) {
         null
     } else {
-        UsageHeatmapView.Cell(levelOf(tokens), tokens, 0, key)
+        UsageHeatmapView.Cell(levelOf(tokens), tokens, turns, key)
     }
 
 /**

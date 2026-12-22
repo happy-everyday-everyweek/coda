@@ -1047,20 +1047,30 @@ fun StrengthSlider(
     }
 }
 
-/** 强度滑杆的手势：横向拖动改值、点按定位、取消回滚（[metrics] = [滑块半径 px, 控件宽 px]）。 */
+/**
+ * 强度滑杆的手势：横向拖动改值、点按定位、取消回滚（[metrics] = [滑块半径 px, 控件宽 px]）。
+ *
+ * 回调与当前档位经 rememberUpdatedState 读取：pointerInput(Unit) 的协程只在首次组合启动，
+ * 直接捕获值参数会一直用第一次组合时的旧闭包/旧档位。
+ */
+@Composable
 private fun Modifier.strengthSliderGestures(
     metrics: FloatArray,
     currentLevel: Int,
     onLevel: (Int) -> Unit,
     onFraction: (Float?) -> Unit,
     onRelease: () -> Unit,
-): Modifier =
-    pointerInput(Unit) {
+): Modifier {
+    val levelState = rememberUpdatedState(currentLevel)
+    val onLevelState = rememberUpdatedState(onLevel)
+    val onFractionState = rememberUpdatedState(onFraction)
+    val onReleaseState = rememberUpdatedState(onRelease)
+    return pointerInput(Unit) {
         val slop = viewConfiguration.touchSlop
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             var locked = false
-            var lastLevel = currentLevel
+            var lastLevel = levelState.value
             while (true) {
                 val event = awaitPointerEvent()
                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -1068,13 +1078,13 @@ private fun Modifier.strengthSliderGestures(
                     // 抬起：它是唯一指针时才算（多指不参与该手势）。
                     if (event.changes.none { it.pressed && it.id != down.id }) {
                         if (!locked) {
-                            applyStrengthDrag(change.position.x, metrics, lastLevel, onFraction) { l ->
+                            applyStrengthDrag(change.position.x, metrics, lastLevel, onFractionState.value) { l ->
                                 lastLevel = l
-                                onLevel(l)
+                                onLevelState.value(l)
                             }
                         }
                         // 松手：把跟手比例交回给动画（滑块弹到目标刻度，与 View 版 setLevel 相同）。
-                        onRelease()
+                        onReleaseState.value()
                     }
                     break
                 }
@@ -1083,15 +1093,17 @@ private fun Modifier.strengthSliderGestures(
                 // 横向过 slop 且压过纵向才锁定手势（从滑杆起步的纵向滚动照常交给父容器）。
                 if (!locked && dx > slop && dx > dy) locked = true
                 if (locked) {
-                    applyStrengthDrag(change.position.x, metrics, lastLevel, onFraction) { l ->
+                    applyStrengthDrag(change.position.x, metrics, lastLevel, onFractionState.value) { l ->
                         lastLevel = l
-                        onLevel(l)
+                        onLevelState.value(l)
                     }
+                    // 只在锁定手势后消费事件：未过 slop 的纵向拖动要留给父容器滚动。
+                    change.consume()
                 }
-                change.consume()
             }
         }
     }
+}
 
 /**
  * 拖动中：比例跟手，档位吸附后才回调（未变化不回调）。
@@ -1576,21 +1588,29 @@ private fun parseUsageHeatmap(heat: JSONObject): List<List<UsageHeatmapView.Cell
 private fun usageHeatmapFromDaily(root: JSONObject?): List<List<UsageHeatmapView.Cell?>> {
     val daily = root?.optJSONArray("dailyModelUsage") ?: return emptyList()
     val byDate = linkedMapOf<String, Long>()
+    val byDateTurns = linkedMapOf<String, Int>()
     for (i in 0 until daily.length()) {
         val day = daily.optJSONObject(i) ?: continue
         val date = day.optString("date")
         if (date.isEmpty()) continue
         var sum = 0L
+        var modelTurns = 0
         day.optJSONArray("models")?.let { ms ->
             for (j in 0 until ms.length()) {
-                sum += ms.optJSONObject(j)?.optLong("totalTokens", 0) ?: 0L
+                val m = ms.optJSONObject(j) ?: continue
+                sum += m.optLong("totalTokens", 0)
+                modelTurns += m.optInt("turnCount", 0)
             }
         }
+        // 回合数口径与 heatmap 路径一致（parseHeatmapWeeks 读 turnCount）：优先日级 turnCount，
+        // 缺失时用各模型之和。
+        val turns = if (day.has("turnCount")) day.optInt("turnCount", 0) else modelTurns
         // 日期键归一化（OCR low #827）：数据里可能出现 2026-1-5 这种不补零写法，
         // 统一过一遍 parse/format；解析失败的行必须丢弃（OCR #R1-4）。
         val parsedDay = parseHeatmapDate(date, Calendar.getInstance()) ?: continue
         val key = formatHeatmapDate(parsedDay)
         byDate[key] = (byDate[key] ?: 0L) + sum
+        byDateTurns[key] = (byDateTurns[key] ?: 0) + turns
     }
     if (byDate.isEmpty()) return emptyList()
 
@@ -1623,7 +1643,7 @@ private fun usageHeatmapFromDaily(root: JSONObject?): List<List<UsageHeatmapView
         val v = byDate[key] ?: 0L
         // 首周从周日开始、末周补齐到周六：这两段里有日期根本不在统计范围内。
         // 发 null 而不是 level=0 的格子，否则点上去会显示「无活动」。
-        col += heatCellFor(key, first, last, v, levelOf)
+        col += heatCellFor(key, first, last, v, byDateTurns[key] ?: 0, levelOf)
         if (col.size == 7) {
             out += col
             col = mutableListOf()
@@ -1865,7 +1885,8 @@ fun CodaBotAvatar(
             .onSizeChanged { targetPx.intValue = it.width.coerceAtLeast(1) },
     ) {
         drawRect(color = scheme.primaryContainer)
-        val grid = avatarGrid(skin)
+        val ready = skin ?: return@Canvas
+        val grid = avatarGrid(ready)
         if (grid == null || grid.width <= 0 || grid.height <= 0) return@Canvas
         val cell = minOf(size.width / grid.width, size.height / grid.height)
         val left = (size.width - grid.width * cell) / 2f
@@ -1873,9 +1894,9 @@ fun CodaBotAvatar(
         for (y in 0 until grid.height) {
             for (x in 0 until grid.width) {
                 val ch = grid.charAt(grid.minX + x, grid.minY + y) ?: continue
-                val hex = skin.palette[ch.toString()] ?: continue
+                val hex = ready.palette[ch.toString()] ?: continue
                 drawRect(
-                    color = Color(skin.resolveColor(hex, dim = false)),
+                    color = Color(ready.resolveColor(hex, dim = false)),
                     topLeft = Offset(left + x * cell, top + y * cell),
                     size = Size(cell, cell),
                 )

@@ -363,7 +363,9 @@ private fun MainSessionRow(
             if (cached != null && !GitWorkspace.cachedStale(path)) {
                 cached
             } else {
-                withContext(Dispatchers.IO) { GitWorkspace.inspect(path) }
+                // inspect 可能因磁盘/仓库损坏抛错：未捕获会取消组合的协程作用域并崩溃，
+                // 这里按「拿不到信息」处理，保留缓存/占位摘要。
+                withContext(Dispatchers.IO) { runCatching { GitWorkspace.inspect(path) }.getOrNull() }
             }
         info?.branch?.let { summary = it }
         val owner = info?.owner

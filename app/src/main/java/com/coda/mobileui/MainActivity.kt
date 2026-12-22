@@ -41,6 +41,7 @@ import com.coda.mobileui.core.ZWorkflowLive
 import com.coda.mobileui.core.ZWorkflowPhase
 import com.coda.mobileui.core.ZWorkflowRun
 import com.coda.mobileui.ui.ComposeCodaSheet
+import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.ui.MainAttachment
 import com.coda.mobileui.ui.MainCodeBlock
 import com.coda.mobileui.ui.MainPage
@@ -644,28 +645,33 @@ class MainActivity : BaseActivity() {
         }
         log.append("开始下载 ${r.versionName}", emphasis = true)
         Bg.run {
-            var progressOpen = false
+            // 一个进度行一个 tracker：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃（#1096）。
+            var progress: DownloadProgress.ProgressLine? = null
             val file =
                 UpdateInstaller.download(
                     activity,
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
                         runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
-                            if (progressOpen) {
+                            val tracker = progress
+                            if (tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退；总量未知不写百分比（#1096）。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
                                 log.updateLastLine(text)
                             } else {
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，天然是新的一轮。
+                                val fresh = DownloadProgress.ProgressLine()
+                                progress = fresh
+                                val text = fresh.render(done, total) ?: return@runOnUiThread
                                 log.append(text)
-                                progressOpen = true
                             }
                         }
                     },
                     onLog = { msg ->
                         runOnUiThread {
-                            progressOpen = false
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
+                            progress = null
                             log.append(msg)
                         }
                     },

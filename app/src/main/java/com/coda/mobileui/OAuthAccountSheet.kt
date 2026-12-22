@@ -78,7 +78,9 @@ class OAuthAccountSheet(
      */
     private lateinit var hostSheet: ComposeCodaSheet
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newSingleThreadExecutor()
+
+    /** 后台单线程池：关闭时 shutdown；同一实例再次 show/attachTo 复用时需要重建。 */
+    private var io = Executors.newSingleThreadExecutor()
 
     /** null 表示能力尚未加载完成，与「确实不支持」必须分开（#582）。 */
     private var caps by mutableStateOf<OAuthAccounts.Capabilities?>(null)
@@ -116,7 +118,11 @@ class OAuthAccountSheet(
         content(accountContent)
         primaryAction("签到", primaryCheckin)
         secondaryAction("关闭", primaryClose)
+        val gen = flowGen
         onDismiss {
+            // 旧一代的关闭回调（卡片退出过渡期间再次 show/attachTo 复用同一实例时，
+            // 旧链会被补发）不能把新一代流程的 closed 置回 true 或关掉新线程池。
+            if (gen != flowGen) return@onDismiss
             // shutdown() 只拒绝新任务，已在排队/执行的请求仍会把回调投回主线程。
             // 关闭后统一作废：丢弃还没跑的回调，并让新投回来的回调看到 closed。
             closed = true
@@ -126,9 +132,24 @@ class OAuthAccountSheet(
         reload()
     }
 
+    /** 当前展示流程的代际：关闭回调只在仍是同一代时生效。 */
+    private var flowGen = 0
+
+    /** 每轮展示开始时复位：同一实例关闭（closed=true、io 已 shutdown）后再次 show/attachTo 复用。 */
+    private fun resetFlow() {
+        flowGen++
+        closed = false
+        loading = true
+        caps = null
+        loadError = null
+        working = false
+        if (io.isShutdown) io = Executors.newSingleThreadExecutor()
+    }
+
     fun show() {
         val own = ComposeCodaSheet(host)
         hostSheet = own
+        resetFlow()
         primaryText = "签到"
         primaryBlock = primaryCheckin
         own.bindAccountPage()
@@ -144,16 +165,21 @@ class OAuthAccountSheet(
     fun attachTo(target: ComposeCodaSheet) {
         // 复用列表那张卡：本页的关闭动作必须作用在它上面，而不是自己 new 的那张
         hostSheet = target
+        resetFlow()
         primaryText = "签到"
         primaryBlock = primaryCheckin
         target.navigate { bindAccountPage() }
     }
+
+    /** 最近一轮 reload 的代际：动作后与「重试」可能并发排队，旧一轮的结果不能覆盖新一轮。 */
+    private var loadGen = 0
 
     /** 拉一次最新状态：能力与账号数据一起更新，然后重画。 */
     private fun reload() {
         // 后台线程要按索引查账号：在主线程先把快照取下来（#586）。
         val target = account.authIndex
         val current = account
+        val gen = ++loadGen
         submit {
             // 读接口在后台线程，异常不接住会直接杀死进程；接住后要在界面上给出结果，
             // 不能把界面留在“正在读取账号状态…”。
@@ -170,15 +196,15 @@ class OAuthAccountSheet(
                     Triple(c, found ?: current, found == null)
                 } catch (e: Exception) {
                     main.post {
-                        // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，不再碰状态与回调。
-                        if (closed || !hostSheet.isShowing) return@post
+                        // 卡片已关闭（或正在播放退出动画）/已被更新一轮取代：结果直接丢弃。
+                        if (gen != loadGen || closed || !hostSheet.isShowing) return@post
                         renderLoadFailure(e)
                     }
                     return@submit
                 }
             main.post {
-                // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，不再碰状态与回调。
-                if (closed || !hostSheet.isShowing) return@post
+                // 卡片已关闭（或正在播放退出动画）/已被更新一轮取代：结果直接丢弃。
+                if (gen != loadGen || closed || !hostSheet.isShowing) return@post
                 val (c, fresh, removed) = loaded
                 caps = c
                 account = fresh

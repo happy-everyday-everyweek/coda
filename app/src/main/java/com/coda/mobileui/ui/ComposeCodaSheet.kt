@@ -203,6 +203,8 @@ class ComposeCodaSheet(
 
     /** 当前页的描述（builder 字段打包）。 */
     internal data class PageSpec(
+        /** 换页计数：navigate 时自增，AnimatedContent 只按它换页（标题/按钮等字段更新不触发过渡）。 */
+        val navKey: Int = 0,
         val title: String? = null,
         val subtitle: String? = null,
         val headerActionText: String? = null,
@@ -221,7 +223,8 @@ class ComposeCodaSheet(
          */
         fun isDefined(): Boolean =
             title != null || subtitle != null || headerActionText != null ||
-                contentBlock != null || primaryText != null || secondaryText != null
+                headerActionBlock != null || contentBlock != null || primaryText != null ||
+                primaryBlock != null || secondaryText != null || secondaryBlock != null
     }
 
     // ---- builder 字段（只在主线程改；commitPage 把快照写进组合读取的 State） ----
@@ -256,6 +259,7 @@ class ComposeCodaSheet(
     private fun commitPage() {
         pageState.value =
             PageSpec(
+                navKey = navKeyState.value,
                 title = titleText,
                 subtitle = subtitleText,
                 headerActionText = headerActionText,
@@ -365,6 +369,9 @@ class ComposeCodaSheet(
         detachBackCallback()
         val block = pendingDismissBlock
         pendingDismissBlock = null
+        // 被补发的旧链已消费；若它就是当前登记的链（同一实例关闭后再 show 的复用场景），
+        // 一并清掉，避免下次 dismiss 重复触发上一轮的清理回调。
+        if (block != null && onDismissBlock === block) onDismissBlock = null
         block?.invoke()
         generationState.value += 1
     }
@@ -381,8 +388,8 @@ class ComposeCodaSheet(
         val decor = activity.window?.decorView as? ViewGroup ?: return
         generationState.value += 1
         pendingDismissBlock = null
-        commitPage()
         navKeyState.value += 1
+        commitPage()
         val view =
             ComposeView(activity).apply {
                 // 浮层随 Activity 销毁一起丢弃，不需要跨配置保存状态：与旧 CodaSheet 一样，
@@ -444,9 +451,12 @@ class ComposeCodaSheet(
                 title = titleText,
                 subtitle = subtitleText,
                 headerActionText = headerActionText,
+                headerActionBlock = headerActionBlock,
                 contentBlock = contentBlock,
                 primaryText = primaryText,
+                primaryBlock = primaryBlock,
                 secondaryText = secondaryText,
+                secondaryBlock = secondaryBlock,
             )
         if (!fresh.isDefined()) {
             // 新页什么都没定义：把旧页原样填回去，卡片保持可用而不是空白。
@@ -460,8 +470,8 @@ class ComposeCodaSheet(
             secondaryBlock = old.secondaryBlock
             contentBlock = old.contentBlock
         }
-        commitPage()
         navKeyState.value += 1
+        commitPage()
     }
 
     /** 关闭半屏卡片（播放退出过渡后移除浮层，再派发 onDismiss 链）。 */
@@ -478,6 +488,7 @@ class ComposeCodaSheet(
             // 静默丢链会让调用方永久以为卡片还开着。
             val block = pendingDismissBlock
             pendingDismissBlock = null
+            if (block != null && onDismissBlock === block) onDismissBlock = null
             block?.invoke()
             return
         }
@@ -491,6 +502,7 @@ class ComposeCodaSheet(
                     if (overlay === view) overlay = null
                     val block = pendingDismissBlock
                     pendingDismissBlock = null
+                    if (block != null && onDismissBlock === block) onDismissBlock = null
                     block?.invoke()
                 }
             },
@@ -844,6 +856,9 @@ class ComposeCodaSheet(
                             .fillMaxWidth()
                     AnimatedContent(
                         targetState = spec,
+                        // 只有 navigate 换页（navKey 变）才播淡出淡入；refreshContent/title()
+                        // 等原地更新字段时直接更新内容，不闪一次换页过渡。
+                        contentKey = { it.navKey },
                         transitionSpec = {
                             (
                                 fadeIn(tween(Motion.QUICK.toInt(), easing = FastOutSlowInEasing)) +

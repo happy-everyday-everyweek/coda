@@ -185,8 +185,40 @@ class OAuthSheet(
     private val needsRealm: Boolean
         get() = OAuthProviders.usesWorkBuddyGateway(provider.id)
 
+    /** 当前登录流程的代际：关闭回调只在仍是同一代时生效，旧一代的 teardown 不会作废新一轮流程。 */
+    private var flowGen = 0
+
+    /** 每轮登录开始时复位会话级状态：同一个实例关闭（closed=true）后再 show/attachTo 复用时不能沿用旧状态。 */
+    private fun resetFlow() {
+        flowGen++
+        closed = false
+        step = 0
+        phase = AuthorizePhase.PROGRESS
+        prepareFailed = false
+        progress = null
+        session = null
+        authorized = false
+        statusText = ""
+        models = emptyList()
+        webUrl = null
+        webTimedOut = false
+        realm = "cn"
+        polling = false
+        committing = false
+        cookiesCleared = false
+        authorizeEpoch++
+        webViewEpoch++
+        pollTick?.let { main.removeCallbacks(it) }
+        pollTick = null
+        cookieFallback?.let { main.removeCallbacks(it) }
+        cookieFallback = null
+        workers.clear()
+    }
+
     fun show() {
         hostSheet = sheet
+        resetFlow()
+        val gen = flowGen
         primaryText = "继续"
         primaryBlock = primaryContinue
         sheet
@@ -195,7 +227,7 @@ class OAuthSheet(
             .content(stepContent)
             .primaryAction("继续", primaryContinue)
             .secondaryAction("取消", primaryCancel)
-            .onDismiss { teardown() }
+            .onDismiss { if (gen == flowGen) teardown() }
             .show()
     }
 
@@ -206,6 +238,8 @@ class OAuthSheet(
      */
     fun attachTo(target: ComposeCodaSheet) {
         hostSheet = target
+        resetFlow()
+        val gen = flowGen
         primaryText = "继续"
         primaryBlock = primaryContinue
         target.navigate {
@@ -214,7 +248,7 @@ class OAuthSheet(
             content(stepContent)
             primaryAction("继续", primaryContinue)
             secondaryAction("取消", primaryCancel)
-            onDismiss { teardown() }
+            onDismiss { if (gen == flowGen) teardown() }
         }
     }
 

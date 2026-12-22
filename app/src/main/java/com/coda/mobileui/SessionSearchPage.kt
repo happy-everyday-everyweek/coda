@@ -387,141 +387,164 @@ fun SessionSearchPage(
             .fillMaxSize()
             .background(scheme.surface),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_arrow_back),
-                    contentDescription = stringResource(R.string.settings_back),
-                    tint = scheme.onSurface,
+        // 输入条与结果列表拆成独立作用域：逐字输入只让输入条重组，结果列表的整表重建
+        // （highlight/subtitleOf 等）只在 rows/paintedQuery 变化时才发生（OCR medium #60）。
+        SearchInputBar(state, focus, onClose, scheme)
+        SearchResults(state, onPick, scheme)
+    }
+}
+
+@Suppress("FunctionName")
+@Composable
+private fun SearchInputBar(
+    state: SessionSearchState,
+    focus: FocusRequester,
+    onClose: () -> Unit,
+    scheme: androidx.compose.material3.ColorScheme,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onClose) {
+            Icon(
+                painter = painterResource(R.drawable.ic_arrow_back),
+                contentDescription = stringResource(R.string.settings_back),
+                tint = scheme.onSurface,
+            )
+        }
+        Box(Modifier.weight(1f)) {
+            if (state.query.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.drawer_search_hint),
+                    fontSize = 16.sp,
+                    color = scheme.onSurfaceVariant,
                 )
             }
-            Box(Modifier.weight(1f)) {
-                if (state.query.isEmpty()) {
+            BasicTextField(
+                value = state.query,
+                onValueChange = { state.onQueryChanged(it) },
+                singleLine = true,
+                textStyle = TextStyle(color = scheme.onSurface, fontSize = 16.sp),
+                cursorBrush = SolidColor(scheme.primary),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        }
+    }
+}
+
+@Suppress("FunctionName")
+@Composable
+private fun SearchResults(
+    state: SessionSearchState,
+    onPick: (ZSessionInfo) -> Unit,
+    scheme: androidx.compose.material3.ColorScheme,
+) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
+    ) {
+        // 高亮/路径上下文跟当前 rows 对应的查询走，不用输入框里尚未生效的实时文本。
+        val q = state.paintedQuery
+        state.rows.forEach { row ->
+            when (row) {
+                is SessionSearchRow.Session -> {
+                    val session = row.session
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onPick(session) }
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = state.highlight(session.title.ifEmpty { "未命名会话" }, q),
+                            fontSize = 15.sp,
+                            color = scheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = state.subtitleOf(session),
+                            fontSize = 12.sp,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 3.dp),
+                        )
+                        state.pathContextOf(session, q)?.let { ctx ->
+                            Text(
+                                text = state.highlight(ctx, q),
+                                fontSize = 11.sp,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.StartEllipsis,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                    }
+                }
+
+                is SessionSearchRow.Section -> {
                     Text(
-                        text = stringResource(R.string.drawer_search_hint),
-                        fontSize = 16.sp,
+                        text = row.title,
+                        fontSize = 12.sp,
                         color = scheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
                     )
                 }
-                BasicTextField(
-                    value = state.query,
-                    onValueChange = { state.onQueryChanged(it) },
-                    singleLine = true,
-                    textStyle = TextStyle(color = scheme.onSurface, fontSize = 16.sp),
-                    cursorBrush = SolidColor(scheme.primary),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                )
-            }
-        }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
-        ) {
-            // 高亮/路径上下文跟当前 rows 对应的查询走，不用输入框里尚未生效的实时文本。
-            val q = state.paintedQuery
-            state.rows.forEach { row ->
-                when (row) {
-                    is SessionSearchRow.Session -> {
-                        val session = row.session
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { onPick(session) }
-                                .padding(12.dp),
-                        ) {
+
+                is SessionSearchRow.Extra -> {
+                    val extra = row.extra
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { extra.run() }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            text = state.highlight(extra.title, q),
+                            fontSize = 15.sp,
+                            color = scheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (extra.subtitle.isNotEmpty()) {
                             Text(
-                                text = state.highlight(session.title.ifEmpty { "未命名会话" }, q),
-                                fontSize = 15.sp,
-                                color = scheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = state.subtitleOf(session),
+                                text = extra.subtitle,
                                 fontSize = 12.sp,
                                 color = scheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 3.dp),
                             )
-                            state.pathContextOf(session, q)?.let { ctx ->
-                                Text(
-                                    text = state.highlight(ctx, q),
-                                    fontSize = 11.sp,
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.StartEllipsis,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
                         }
-                    }
-
-                    is SessionSearchRow.Section -> {
-                        Text(
-                            text = row.title,
-                            fontSize = 12.sp,
-                            color = scheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
-                        )
-                    }
-
-                    is SessionSearchRow.Extra -> {
-                        val extra = row.extra
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { extra.run() }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Text(
-                                text = state.highlight(extra.title, q),
-                                fontSize = 15.sp,
-                                color = scheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (extra.subtitle.isNotEmpty()) {
-                                Text(
-                                    text = extra.subtitle,
-                                    fontSize = 12.sp,
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 3.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    is SessionSearchRow.More -> {
-                        Text(
-                            text = "显示更多（还有 ${row.remaining} 条）",
-                            fontSize = 13.sp,
-                            color = scheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { state.showMore() }
-                                    .padding(horizontal = 12.dp, vertical = 14.dp),
-                        )
                     }
                 }
+
+                is SessionSearchRow.More -> {
+                    Text(
+                        text = "显示更多（还有 ${row.remaining} 条）",
+                        fontSize = 13.sp,
+                        color = scheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { state.showMore() }
+                                .padding(horizontal = 12.dp, vertical = 14.dp),
+                    )
+                }
             }
-            if (state.hintVisible) {
-                Text(
-                    text = "没有匹配的会话",
-                    fontSize = 13.sp,
-                    color = scheme.onSurfaceVariant,
-                    modifier = Modifier.padding(16.dp),
-                )
-            }
+        }
+        if (state.hintVisible) {
+            Text(
+                text = "没有匹配的会话",
+                fontSize = 13.sp,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(16.dp),
+            )
         }
     }
 }

@@ -35,13 +35,20 @@ object MirrorScoreboard {
     private const val TAG = "MirrorScore"
     private const val FILE_NAME = "mirror_scores.json"
 
+    /** 评分时间衰减的半衰期（天）。与 [decay] 中的注释口径保持一致。 */
+    private const val HALF_LIFE_DAYS = 7.0
+
     /** 账本文件的读改写互斥锁，见 [record]。 */
     private val lock = Any()
 
     /** 网络分桶。键写进 JSON，改名等于清空历史，别随意改。 */
     enum class Net { WIFI, CELLULAR, OTHER }
 
-    /** 一条镜像在某类网络下的累计成绩。 */
+    /**
+     * 一条镜像在某类网络下的累计成绩。次数（[verified] 等）用于展示，也是旧账本
+     * 无权重字段时的评分回退值；评分看 [verifiedWeight] 等按事件年龄加权的等效次数：
+     * 记账时先按半衰期折算到当前时刻再加 1，每个事件保留自己的年龄（#858）。
+     */
     data class Stat(
         val id: String,
         /** 成功且哈希（或大小）校验通过的次数。 */
@@ -58,6 +65,10 @@ object MirrorScoreboard {
         val lastFailMs: Long = 0,
         /** 最近一次哈希失败的时间戳。与 [lastFailMs] 分开记：两类失败的衰减年龄往往不同步。 */
         val lastHashFailMs: Long = 0,
+        /** 按事件年龄加权的等效次数（折算到最近一次事件时刻）。0 表示旧账本无此字段，回退原始计数。 */
+        val verifiedWeight: Double = 0.0,
+        val hashFailedWeight: Double = 0.0,
+        val failedWeight: Double = 0.0,
     ) {
         /** 平均速度（字节/秒）。样本不足或没成功过时为 0。 */
         val avgBps: Double
@@ -145,21 +156,7 @@ object MirrorScoreboard {
                         while (keys.hasNext()) {
                             val id = keys.next()
                             val o = bucket.optJSONObject(id) ?: continue
-                            out[id] =
-                                Stat(
-                                    id = id,
-                                    verified = o.optInt("verified", 0),
-                                    hashFailed = o.optInt("hashFailed", 0),
-                                    failed = o.optInt("failed", 0),
-                                    okBytes = o.optLong("okBytes", 0),
-                                    okMs = o.optLong("okMs", 0),
-                                    lastOkMs = o.optLong("lastOkMs", 0),
-                                    lastFailMs = o.optLong("lastFailMs", 0),
-                                    // 旧账本把哈希失败的时间也记在 lastFailMs 里（本键为新增），
-                                    // 缺失时回退过去：旧条目的哈希惩罚按原时间戳继续衰减，
-                                    // 否则 0 时间戳会让它变成永不衰减的固定惩罚。
-                                    lastHashFailMs = o.optLong("lastHashFailMs", o.optLong("lastFailMs", 0)),
-                                )
+                            out[id] = statOf(id, o)
                         }
                         out
                     }
@@ -180,6 +177,52 @@ object MirrorScoreboard {
                 emptyMap()
             }
         }
+
+    /**
+     * 从账本 JSON 还原一条成绩。旧账本没有权重字段（[Stat.verifiedWeight] 等）时留 0，
+     * 评分回退到原始次数；也兼容把哈希失败时间记在 lastFailMs 的更旧版本。
+     */
+    private fun statOf(
+        id: String,
+        o: JSONObject,
+    ): Stat =
+        Stat(
+            id = id,
+            verified = o.optInt("verified", 0),
+            hashFailed = o.optInt("hashFailed", 0),
+            failed = o.optInt("failed", 0),
+            okBytes = o.optLong("okBytes", 0),
+            okMs = o.optLong("okMs", 0),
+            lastOkMs = o.optLong("lastOkMs", 0),
+            lastFailMs = o.optLong("lastFailMs", 0),
+            // 旧账本把哈希失败的时间也记在 lastFailMs 里（本键为新增），
+            // 缺失时回退过去：旧条目的哈希惩罚按原时间戳继续衰减，
+            // 否则 0 时间戳会让它变成永不衰减的固定惩罚。
+            lastHashFailMs = o.optLong("lastHashFailMs", o.optLong("lastFailMs", 0)),
+            verifiedWeight = weightOf(o, "verifiedWeight"),
+            hashFailedWeight = weightOf(o, "hashFailedWeight"),
+            failedWeight = weightOf(o, "failedWeight"),
+        )
+
+    /** 读权重字段；坏值（NaN/负数）按缺失处理，让评分回退到原始次数。 */
+    private fun weightOf(
+        o: JSONObject,
+        key: String,
+    ): Double = o.optDouble(key, 0.0).takeIf { it.isFinite() && it > 0 } ?: 0.0
+
+    private fun jsonOf(stat: Stat): JSONObject =
+        JSONObject()
+            .put("verified", stat.verified)
+            .put("hashFailed", stat.hashFailed)
+            .put("failed", stat.failed)
+            .put("okBytes", stat.okBytes)
+            .put("okMs", stat.okMs)
+            .put("lastOkMs", stat.lastOkMs)
+            .put("lastFailMs", stat.lastFailMs)
+            .put("lastHashFailMs", stat.lastHashFailMs)
+            .put("verifiedWeight", stat.verifiedWeight)
+            .put("hashFailedWeight", stat.hashFailedWeight)
+            .put("failedWeight", stat.failedWeight)
 
     /** 把一条结果合并进账本并落盘。写失败只记日志，不影响下载结果。 */
     fun record(
@@ -221,66 +264,25 @@ object MirrorScoreboard {
                     }
                 val key = bucketKey(net)
                 val bucket = root.optJSONObject(key) ?: JSONObject().also { root.put(key, it) }
-                val old = bucket.optJSONObject(id)
-                val now = System.currentTimeMillis()
-                // OCR low #296：先在局部变量上算增量，再一次性写入——旧写法先整体
-                // 复制旧值、在 when 里覆盖同名字段，同一份 JSON 被重复解析，
-                // 「哪个计数器 +1」也被淹没在反复出现的 optInt 里。
-                val verifiedOld = old?.optInt("verified", 0) ?: 0
-                val hashFailedOld = old?.optInt("hashFailed", 0) ?: 0
-                val failedOld = old?.optInt("failed", 0) ?: 0
-                var okBytes = old?.optLong("okBytes", 0) ?: 0L
-                var okMs = old?.optLong("okMs", 0) ?: 0L
-                var lastOkMs = old?.optLong("lastOkMs", 0) ?: 0L
-                var lastFailMs = old?.optLong("lastFailMs", 0) ?: 0L
-                // 与 load 同样的迁移回退：旧账本的哈希失败时间记在 lastFailMs。
-                // 不回退的话，升级后第一次 record 就会把 lastHashFailMs=0 显式
-                // 写进盘，此后 load 读到已存在的 0 键不再回退，惩罚变成永不
-                // 衰减的固定值。
-                var lastHashFailMs =
-                    old?.optLong("lastHashFailMs", old.optLong("lastFailMs", 0)) ?: 0L
-                val verified = if (outcome == Outcome.VERIFIED) verifiedOld + 1 else verifiedOld
-                val hashFailed = if (outcome == Outcome.HASH_FAILED) hashFailedOld + 1 else hashFailedOld
-                val failed = if (outcome == Outcome.FAILED) failedOld + 1 else failedOld
-                when (outcome) {
-                    Outcome.VERIFIED -> {
-                        lastOkMs = now
-                        // 只有成功样本才计入速度，失败的耗时不代表带宽。
-                        if (bytes > 0 && elapsedMs > 0) {
-                            okBytes += bytes
-                            okMs += elapsedMs
-                        }
-                    }
-
-                    // 哈希失败与硬失败分开更新时间戳，两类计数器各自衰减，
-                    // 互不刷新对方的年龄。
-                    Outcome.HASH_FAILED -> {
-                        lastHashFailMs = now
-                    }
-
-                    Outcome.FAILED -> {
-                        lastFailMs = now
-                    }
-                }
-                val next =
-                    JSONObject()
-                        .put("verified", verified)
-                        .put("hashFailed", hashFailed)
-                        .put("failed", failed)
-                        .put("okBytes", okBytes)
-                        .put("okMs", okMs)
-                        .put("lastOkMs", lastOkMs)
-                        .put("lastFailMs", lastFailMs)
-                        .put("lastHashFailMs", lastHashFailMs)
-                bucket.put(id, next)
+                val old = bucket.optJSONObject(id)?.let { statOf(id, it) } ?: Stat(id)
+                val next = advance(old, outcome, System.currentTimeMillis(), bytes, elapsedMs)
+                bucket.put(id, jsonOf(next))
                 if (!writeAtomic(f, root.toString())) {
                     AppLog.w(TAG, "写镜像账本失败：替换未完成")
                 }
+                val weights =
+                    String.format(
+                        java.util.Locale.ROOT,
+                        "%.2f/%.2f/%.2f",
+                        next.verifiedWeight,
+                        next.hashFailedWeight,
+                        next.failedWeight,
+                    )
                 AppLog.i(
                     TAG,
                     "记账 $key/$id $outcome bytes=$bytes ms=$elapsedMs " +
-                        "→ 校验通过=${next.optInt("verified")} 哈希失败=${next.optInt("hashFailed")} " +
-                        "硬失败=${next.optInt("failed")}",
+                        "→ 校验通过=${next.verified} 哈希失败=${next.hashFailed} " +
+                        "硬失败=${next.failed} 有效权重=$weights",
                 )
             }
         }.onFailure {
@@ -288,7 +290,77 @@ object MirrorScoreboard {
         }
     }
 
-    /** 备份一份解析失败的账本；已有备份时保留最早那份。 */
+    /**
+     * 把一次下载结果并入 [stat]，不落盘，便于单测。
+     * 只把「本次同类事件」的权重按半衰期折算到 [nowMs] 再加 1，其余计数器不动，
+     * 打分时各自再按年龄衰减；旧实现把所有历史当成刚发生，一次新事件会复活整段旧账（#858）。
+     */
+    internal fun advance(
+        stat: Stat,
+        outcome: Outcome,
+        nowMs: Long,
+        bytes: Long = 0,
+        elapsedMs: Long = 0,
+    ): Stat =
+        // 各分支只 copy 自己动到的字段，避免整体镜像再回写时漏列新增字段（OCR #858）。
+        when (outcome) {
+            // 旧权重折算到本次事件时刻后再加本次事件，各自按年龄计权。
+            Outcome.VERIFIED -> {
+                stat.copy(
+                    verified = stat.verified + 1,
+                    verifiedWeight = promoteWeight(stat.verifiedWeight, stat.verified, stat.lastOkMs, nowMs) + 1.0,
+                    lastOkMs = nowMs,
+                    // 只有成功样本才计入速度，失败的耗时不代表带宽。
+                    okBytes = stat.okBytes + if (bytes > 0 && elapsedMs > 0) bytes else 0L,
+                    okMs = stat.okMs + if (bytes > 0 && elapsedMs > 0) elapsedMs else 0L,
+                )
+            }
+
+            // 哈希与硬失败分开记账，两类计数器各自衰减、互不刷新年龄。
+            Outcome.HASH_FAILED -> {
+                stat.copy(
+                    hashFailed = stat.hashFailed + 1,
+                    hashFailedWeight =
+                        promoteWeight(stat.hashFailedWeight, stat.hashFailed, stat.lastHashFailMs, nowMs) + 1.0,
+                    lastHashFailMs = nowMs,
+                )
+            }
+
+            Outcome.FAILED -> {
+                stat.copy(
+                    failed = stat.failed + 1,
+                    failedWeight = promoteWeight(stat.failedWeight, stat.failed, stat.lastFailMs, nowMs) + 1.0,
+                    lastFailMs = nowMs,
+                )
+            }
+        }
+
+    /**
+     * 把上次记账存下的权重折算到本次事件时刻的等效次数。带权重条目直接按半衰期衰减；
+     * 旧账本无权重字段时评分口径是 ln(1+count)，先反解 exp(x)-1 再只衰减一次——
+     * 把压缩值当次数会放大成 e^100（OCR #858）。
+     */
+    private fun promoteWeight(
+        weight: Double,
+        count: Int,
+        lastEventMs: Long,
+        nowMs: Long,
+    ): Double {
+        if (count <= 0) return 0.0
+        val rate = decay(lastEventMs, nowMs)
+        return if (weight > 0) weight * rate else Math.expm1(Math.log1p(count.toDouble()) * rate)
+    }
+
+    /** 7 天半衰期；时间戳缺失（旧账本）时不衰减。 */
+    private fun decay(
+        lastEventMs: Long,
+        nowMs: Long,
+    ): Double {
+        if (lastEventMs <= 0) return 1.0
+        val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)) / (24.0 * 3600 * 1000)
+        return Math.pow(0.5, ageDays / HALF_LIFE_DAYS)
+    }
+
     /** 备份损坏原件；返回是否已有可用副本（新拷成功或副本已存在）。 */
     private fun backupCorrupt(f: File): Boolean =
         runCatching {
@@ -354,12 +426,12 @@ object MirrorScoreboard {
     ): Double {
         if (stat == null || stat.samples == 0) return 0.0
         var s = 0.0
-        // 时间衰减（半衰期 7 天）：失败会随时间淡出，坏源有机会恢复；
-        // 成功信用做对数压缩并同样衰减，避免早期镜像靠累计计数永久霸榜。
-        // 旧账本没有时间戳（=0）时不衰减，但仍做对数压缩，与有时间的账本同量纲。
-        s += credit(stat.verified, stat.lastOkMs, nowMs) * 1000.0
-        s -= credit(stat.hashFailed, stat.lastHashFailMs, nowMs) * 1500.0
-        s -= credit(stat.failed, stat.lastFailMs, nowMs) * 200.0
+        // 每个事件在记账时就按自己的年龄折算成权重（见 advance），这里只把
+        // 权重从「最后一次同类事件」再衰到 now。一次新事件只会加上它自己的 1，
+        // 不会把历史惩罚/信用整体刷新到当前时刻（#858）。
+        s += credit(stat.verified, stat.verifiedWeight, stat.lastOkMs, nowMs) * 1000.0
+        s -= credit(stat.hashFailed, stat.hashFailedWeight, stat.lastHashFailMs, nowMs) * 1500.0
+        s -= credit(stat.failed, stat.failedWeight, stat.lastFailMs, nowMs) * 200.0
         val bps = stat.avgBps
         if (bps > 0) {
             // log2 压缩：1MB/s → 0，8MB/s → +180，64KB/s → −240。
@@ -373,24 +445,19 @@ object MirrorScoreboard {
     }
 
     /**
-     * 把累计次数折算成「当前有效信用」：
-     *  · 对数压缩 ln(1+n)：3 次 ≈ 1.39，3000 次 ≈ 8.0，历史不再无限膨胀；
-     *  · 距最近事件的年龄按 7 天半衰期指数衰减；
-     *  · 时间戳缺失（旧账本）时只跳过衰减，仍做对数压缩，新旧账本同量纲。
+     * 把计数器的加权次数折算成当前有效信用：权重按年龄再衰到 now，使每个事件只按自己的
+     * 年龄计权；对数压缩 ln(1+w) 限制历史膨胀。旧账本无权重时按原公式 ln(1+count)×decay，
+     * 升级瞬间分数不跳变；时间戳缺失不衰减。
      */
     private fun credit(
         count: Int,
+        weight: Double,
         lastEventMs: Long,
         nowMs: Long,
     ): Double {
         if (count <= 0) return 0.0
-        // 旧账本没有时间戳时只跳过衰减，仍做对数压缩：退回线性计数会让
-        // verified=50 的旧条目拿 50000 分永久霸榜（恰好违背上面的设计目标），
-        // 且它一旦成功一次写入时间戳，得分骤降到 ~3900——奖励非单调，
-        // 还会触发不必要的换源。
-        if (lastEventMs <= 0) return Math.log1p(count.toDouble())
-        val ageDays = ((nowMs - lastEventMs).coerceAtLeast(0L)) / (24.0 * 3600 * 1000)
-        val decay = Math.pow(0.5, ageDays / 7.0)
-        return Math.log1p(count.toDouble()) * decay
+        // 旧账本沿用原公式 ln(1+count)×decay，升级瞬间分数不跳变（OCR #858）。
+        if (weight <= 0) return Math.log1p(count.toDouble()) * decay(lastEventMs, nowMs)
+        return Math.log1p(weight * decay(lastEventMs, nowMs))
     }
 }
