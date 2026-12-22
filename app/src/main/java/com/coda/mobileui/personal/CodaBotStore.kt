@@ -8,6 +8,13 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+/** 上下文条数允许范围（#1102 B1）：UI 文案与两处夹紧共用。 */
+object CodaBotContextSize {
+    const val MIN = 1
+    const val MAX = 500
+    const val DEFAULT = 60
+}
+
 /** Personal Agent 独立配置，不读取或修改 Coding Agent 的会话与宠物设置。 */
 data class CodaBotProfile(
     var name: String = "麦麦",
@@ -23,6 +30,25 @@ data class CodaBotProfile(
     var replyModel: String = "",
     var bubbleStyle: Int = 0,
     var petAnimation: Boolean = true,
+    /** 私聊上下文条数（#1102 B1）：回复时参考的最近消息数量，内核默认 60。 */
+    var privateContextSize: Int = CodaBotContextSize.DEFAULT,
+    /** 回复口吻（#1102 B3）：空串表示沿用内核默认风格。 */
+    var replyStyle: String = "",
+    /**
+     * 暂停私聊回复（#1102 B2）：开启后私聊整体静音。
+     *
+     * 不是「只停主动开口」——内核 `private_reply_paused` 的语义是「只接收消息并
+     * 维护历史，不进入思考」（`official_configs.py:590`），用户主动发消息也不回
+     * （`runtime.py:1092` 把基础频率归零 → 静默轮次只消费消息）。
+     */
+    var privateReplyPaused: Boolean = false,
+    /**
+     * 内核调试日志（#1102 B4）：开 = 内核日志级别 DEBUG，关 = INFO。
+     *
+     * 排障开关：内核日志落在实例目录 logs/ 下，默认 INFO 会漏掉细节。
+     * 它只在建桥时写进内核，改完要重建 bridge 才生效（同其他内核偏好）。
+     */
+    var kernelDebugLog: Boolean = false,
 )
 
 data class CodaBotMessage(
@@ -88,6 +114,14 @@ object CodaBotStore {
             replyModel = p.getString("reply_model", "") ?: "",
             bubbleStyle = p.getInt("bubble_style", 0),
             petAnimation = p.getBoolean("pet_animation", true),
+            privateContextSize =
+                p.getInt("private_context_size", CodaBotContextSize.DEFAULT).coerceIn(
+                    CodaBotContextSize.MIN,
+                    CodaBotContextSize.MAX,
+                ),
+            replyStyle = p.getString("reply_style", "") ?: "",
+            privateReplyPaused = p.getBoolean("private_reply_paused", false),
+            kernelDebugLog = p.getBoolean("kernel_debug_log", false),
         )
     }
 
@@ -96,6 +130,14 @@ object CodaBotStore {
         // 保存动作悄悄改它的字段会让 UI 与调用方状态意外跳变（#146）。
         val name = profile.name.trim().ifEmpty { "麦麦" }
         val userName = profile.userName.trim().ifEmpty { "你" }
+        val contextSize =
+            profile.privateContextSize.coerceIn(
+                CodaBotContextSize.MIN,
+                CodaBotContextSize.MAX,
+            )
+        // 夹紧结果写回入参：只改磁盘会让内存值与磁盘值不一致，调用方随后
+        // 拿 profile 显示就会看到自己没写过的越界值（OCR 2 轮）。
+        profile.privateContextSize = contextSize
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("name", name)
             .putString("avatar_skin", profile.avatarSkinId)
@@ -110,6 +152,10 @@ object CodaBotStore {
             .putString("reply_model", profile.replyModel)
             .putInt("bubble_style", profile.bubbleStyle)
             .putBoolean("pet_animation", profile.petAnimation)
+            .putInt("private_context_size", contextSize)
+            .putString("reply_style", profile.replyStyle)
+            .putBoolean("private_reply_paused", profile.privateReplyPaused)
+            .putBoolean("kernel_debug_log", profile.kernelDebugLog)
             .apply()
     }
 

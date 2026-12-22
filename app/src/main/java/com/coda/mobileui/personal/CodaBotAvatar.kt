@@ -11,6 +11,7 @@ import androidx.appcompat.widget.AppCompatImageView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.PaletteColors
 import com.coda.mobileui.core.SkinRequest
 import com.google.android.material.color.MaterialColors
 
@@ -43,11 +44,11 @@ class CodaBotAvatar @JvmOverloads constructor(
     /** 主题色只查一次；缺该属性时 MaterialColors 会抛，兜底不崩。 */
     private val background: Int by lazy {
         runCatching {
-            MaterialColors.getColor(this, com.google.android.material.R.attr.colorPrimaryContainer)
+            PaletteColors.getColor(this, com.google.android.material.R.attr.colorPrimaryContainer)
         }.getOrElse {
             // 不能退回硬编码浅灰（OCR low #832）：暗色主题下会闪一块亮底。
             // 退回窗口底色，两种主题下都与周围一致；再取不到就透明。
-            runCatching { MaterialColors.getColor(this, android.R.attr.colorBackground) }.getOrDefault(0)
+            runCatching { PaletteColors.getColor(this, android.R.attr.colorBackground) }.getOrDefault(0)
         }
     }
 

@@ -73,9 +73,9 @@ object Bg {
                 AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n）")
             }
             // 拒绝后必须抛出，否则 execute() 正常返回，调用方无法区分「已排队」与「被丢弃」。
+            // PaletteState（据此清认领）与皮肤解析（tryRun 的 false 走重试）都依赖这条信号。
             throw RejectedExecutionException("后台任务被拒绝")
         }
-
     // 核心线程也要能被回收（OCR low #827）：corePoolSize == maximumPoolSize 时
     // 不打开这个开关，30s 的 keepAlive 对核心线程完全不生效，16 条线程会活到进程结束。
     init {
@@ -91,47 +91,40 @@ object Bg {
      * 池不提供超时与取消，也拿不到 Future：block 必须自身有界（网络读写设超时、
      * 不无限等待）。一个永久阻塞的任务会一直占住 16 条线程之一，叠加「队列满即丢弃」
      * 的策略，后续任务会被静默饿死，且外部无法把它取消掉。
-     *
-     * 用块体而不是表达式体：块体明确表示「忽略 tryRun 的返回值」，
-     * `= tryRun(block)` 虽然也合法（Kotlin 允许表达式体向 Unit 协变），
-     * 但会让人以为这个函数的返回值有意义，也不需要 `.let { }` 那种无谓包装。
      */
     fun run(block: () -> Unit) {
         tryRun(block)
     }
 
     /**
-     * 同 [run]，但把「任务是否真的进了队列」告诉调用方（OCR #922 high）。
+     * 同 [run]，但把「任务是否被接受」以返回值告诉调用方。
      *
-     * [run] 在队列满时按 #738 策略丢弃任务，调用方无从得知；需要「回调一定会到达」
-     * 的调用点（如皮肤解析）必须能区分「已排队」与「被丢弃」，否则只能永远等一个
-     * 不会来的回调。返回 false 表示未接受，调用方应自行兜底。
+     * 队列满或池已关闭时任务会被拒绝（见上面的拒绝策略），此前调用方无从得知；需要
+     * 「没提交成功就回滚自己状态」的调用方（如 PaletteState 的 inFlight 认领）用这个。
+     *
+     * @return true 表示任务已提交到线程池；false 表示被拒绝（已记日志，block 不会执行）。
      */
-    fun tryRun(block: () -> Unit): Boolean {
+    fun tryRun(block: () -> Unit): Boolean =
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
-                // 连 Error（OOM、StackOverflowError）一起兜住，否则仍会走那条杀进程的路径。
+                // 只兜 Exception：Error（OOM、StackOverflowError）如实在工作线程抛出，
+                // 不吞——这类状态继续排队重试只会更糟（OCR #922 medium）。
                 try {
                     block()
-                } catch (t: Throwable) {
-                    AppLog.e(TAG, "后台任务失败", t)
+                } catch (e: Exception) {
+                    AppLog.e(TAG, "后台任务失败", e)
                 }
             }
-            return true
-        } catch (_: RejectedExecutionException) {
-            // 队列满或池已关闭：拒绝策略已把「哪次提交被拒」（含溢出计数）记在日志里，
-            // 这里只把结果告诉调用方，不再重复打一条同信息的告警——队列饱和时正是
-            // 日志量最敏感的时刻（OCR #922 low）。
-            // 用 _ 忽略异常（拒绝策略抛出的是固定消息，没有额外线索），detekt 会把它
-            // 当作 swallowed；这里显式抑制，因为日志已由拒绝策略给出。
-            @Suppress("SwallowedException")
-            return false
+            true
+        } catch (e: RejectedExecutionException) {
+            // 拒绝策略已按「队列满 / 池已关闭」记过日志，这里只回报「未接受」；
+            // 带上异常信息便于排查（detekt 也不把该 catch 视为吞异常）。
+            AppLog.d(TAG, "后台任务被拒绝：${e.message ?: e.javaClass.simpleName}")
+            false
         } catch (e: Exception) {
-            // 兜底：execute 内部抛出的运行时异常。Error（OOM 等）如实抛出，
-            // 不吞——这类状态继续排队重试只会更糟（OCR #922 medium）。
+            // 兜底（例如 execute 内部抛出运行时异常），记录后放弃，不把异常抛给调用方。
             AppLog.w(TAG, "后台任务未被接受：${e.message ?: e.javaClass.simpleName}")
-            return false
+            false
         }
-    }
 }

@@ -10,7 +10,6 @@ import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.View
 import android.view.animation.PathInterpolator
-import com.google.android.material.color.MaterialColors
 import kotlin.math.roundToInt
 
 /**
@@ -78,19 +77,19 @@ class SendModeView
             ) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
         private val accentColor =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 androidx.appcompat.R.attr.colorPrimary,
                 if (isNight) Color.WHITE else Color.BLACK,
             )
         private val onAccentColor =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnPrimary,
                 if (isNight) Color.BLACK else Color.WHITE,
             )
         private val textColor =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 if (isNight) Color.WHITE else Color.BLACK,

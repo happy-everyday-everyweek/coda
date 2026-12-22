@@ -701,6 +701,11 @@ object WebUiHost {
                     }
                 }
 
+                // 以下 4 个多会话路由（/api/session/new、/api/session/open/{id}、
+                // /api/sessions、/api/messages）目前**没有任何前端调用方**：随包的
+                // webui/index.html 只用 /api/state、/api/send、/api/stop。
+                // 它们是已实现、未接线的预留能力（#1102 A6）——接会话切换 UI 时直接用，
+                // 删之前先确认没有别处在用；要动就一起改 webui/index.html。
                 method == "POST" && path == "/api/session/new" -> {
                     // newSession/openSession 都是异步回调（回调在主线程），原先直接回
                     // ok:true 会把内核侧的失败伪装成成功；改走 DeferredResponder 回传结果。
