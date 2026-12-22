@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,6 +103,7 @@ fun MarkdownEditor(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     renderEnabled: Boolean = true,
+    selectionEndTick: Int = 0,
 ) {
     val scheme = MaterialTheme.colorScheme
     val textStyle =
@@ -130,6 +132,15 @@ fun MarkdownEditor(
         val start = fieldValue.selection.start.coerceIn(0, value.length)
         val end = fieldValue.selection.end.coerceIn(0, value.length)
         fieldValue = fieldValue.copy(text = value, selection = TextRange(start, end))
+    }
+    // 程序化回填（如首次载入磁盘正文）后把光标放到末尾，与旧 EditText 的
+    // setSelection(text.length) 一致；普通输入只同步文本、不重置光标。
+    // 用单调递增的 tick 触发，而不是 value 变化，避免外部同步文本时抢走用户光标。
+    if (selectionEndTick != 0) {
+        val target = selectionEndTick
+        LaunchedEffect(target) {
+            fieldValue = fieldValue.copy(selection = TextRange(fieldValue.text.length))
+        }
     }
     BasicTextField(
         value = fieldValue,

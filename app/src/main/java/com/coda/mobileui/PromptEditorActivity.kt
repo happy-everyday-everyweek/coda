@@ -15,6 +15,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +74,9 @@ class PromptEditorActivity : BaseActivity() {
 
     /** 正在用代码回填正文：这段时间的文本变化不算用户编辑。 */
     private var applyingText = false
+
+    /** 回填磁盘正文后递增，让编辑框把光标移到末尾（旧 EditText 的 setSelection 口径）。 */
+    private val selectionEndTick = mutableIntStateOf(0)
 
     /** 未保存草稿的持久化（OCR high）：Compose 状态不会进 Activity 的视图状态存档，
      * 旋转/进程重建会把未保存输入静默丢掉。
@@ -216,6 +220,7 @@ class PromptEditorActivity : BaseActivity() {
                         },
                         modifier = Modifier.fillMaxSize(),
                         renderEnabled = false,
+                        selectionEndTick = selectionEndTick.value,
                     )
                 }
                 Text(
@@ -255,6 +260,7 @@ class PromptEditorActivity : BaseActivity() {
                     applyingText = false
                 }
                 userEdited = false
+                selectionEndTick.intValue++
             }
             // 两种问题合成一条提示：两条 LENGTH_LONG 会互相顶掉，
             // 真正的失败原因反而看不见。

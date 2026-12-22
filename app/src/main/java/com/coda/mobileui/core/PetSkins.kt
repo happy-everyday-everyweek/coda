@@ -522,7 +522,9 @@ object PetSkins {
         app: Context,
         id: String,
     ): PetSkin? =
-        runCatching { resolve(app, id) }.getOrElse { e ->
+        try {
+            resolve(app, id)
+        } catch (e: Exception) {
             AppLog.e(TAG, "解析皮肤 $id 失败", e)
             null
         }

@@ -1004,7 +1004,8 @@ class SettingsDetailActivity :
                                 // CancellationException 不是失败：用户离页时 asrScope.cancel() 会
                                 // 让 withContext 在恢复点抛它，吞掉就等于假装成功继续往下跑，
                                 // 随后在已销毁的 Activity 上弹 snack/sheet。原样抛出保持协作式取消。
-                                if (e is CancellationException) throw e
+                                // Error（OOM 等）同样不吞：与 PetSkins.submitPrime 的异常策略一致。
+                                if (e is CancellationException || e is Error) throw e
                                 AppLog.w("Settings", "读取皮肤列表失败：${e.message ?: e.javaClass.simpleName}")
                                 fail("皮肤资源读取失败，请重试")
                                 return@launch

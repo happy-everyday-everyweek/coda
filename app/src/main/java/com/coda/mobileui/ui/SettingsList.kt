@@ -217,8 +217,9 @@ fun SettingsList(
                     }
                 }
 
-                is SettingRow.Header -> {
-                    // Header 在上面的分支里提前处理，不会走到这里。
+                // Header 已在上面的分支提前处理；其余类型（含自定义 kind）不渲染内容。
+                else -> {
+                    Unit
                 }
             }
         }

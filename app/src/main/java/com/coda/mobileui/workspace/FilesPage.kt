@@ -2493,7 +2493,7 @@ open class FilesPage(
         if (close != null) {
             // 右边已经是同一个右括号：不补新的，光标直接跳过。
             if (start < text.length && text[start] == close) {
-                editorText = value.copy(selection = TextRange(start + 1))
+                applyEditorValue(value.copy(selection = TextRange(start + 1)))
                 return true
             }
             applyEditorValue(
@@ -2509,7 +2509,7 @@ open class FilesPage(
         if (start > 0 && start < text.length &&
             text[start] == typed && isMatchingPair(text[start - 1], typed)
         ) {
-            editorText = value.copy(selection = TextRange(start + 1))
+            applyEditorValue(value.copy(selection = TextRange(start + 1)))
             return true
         }
         return false
