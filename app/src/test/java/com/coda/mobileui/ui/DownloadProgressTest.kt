@@ -183,4 +183,17 @@ class DownloadProgressTest {
         assertTrue(second.contains("2.0 MB"))
         assertTrue(second.contains("总大小未知"))
     }
+
+    @Test
+    fun `fresh line start returns non-null label and sets baseline`() {
+        // 新实例首帧不可能被丢弃：start 直接返回文本，并把基线记为 done。
+        val line = DownloadProgress.ProgressLine()
+        assertEquals("下载中 50.0%（5.0/10.0 MB）", line.start(done = 5 * mb, total = 10 * mb))
+        // 基线已设置：随后的更小帧按旧帧丢弃，更大的帧正常显示。
+        assertNull(line.render(done = 4 * mb, total = 10 * mb))
+        assertEquals("下载中 60.0%（6.0/10.0 MB）", line.render(done = 6 * mb, total = 10 * mb))
+        // 总量未知时 start 同样不写百分比。
+        val unknown = DownloadProgress.ProgressLine()
+        assertEquals("下载中（已下载 3.0 MB，总大小未知）", unknown.start(done = 3 * mb, total = 0))
+    }
 }

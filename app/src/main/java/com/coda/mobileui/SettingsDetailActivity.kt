@@ -3003,8 +3003,8 @@ class SettingsDetailActivity :
                                     DownloadProgress
                                         .ProgressLine()
                                 progress = fresh
-                                val text = fresh.render(done, total) ?: return@runOnUiThread
-                                p.append(text)
+                                // 新实例首帧必可渲染，不需要丢弃判定。
+                                p.append(fresh.start(done, total))
                                 progressLine = p.lastLine()
                             }
                         }
