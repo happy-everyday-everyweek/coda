@@ -1,10 +1,15 @@
 package com.coda.mobileui
 
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.SystemClock
 import android.view.Gravity
@@ -15,11 +20,16 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.Bg
+import com.coda.mobileui.ui.BitmapBlur
+import com.google.android.material.color.MaterialColors
 
 /**
  * 标准半屏卡片容器：
@@ -73,6 +83,25 @@ class CodaSheet(
 
     private var root: FrameLayout? = null
     private var scrim: View? = null
+
+    /**
+     * 遮罩背后的模糊快照（#1105）。
+     *
+     * 遮罩是同一窗口内的子 View，平台级「模糊窗口背后」的 API
+     * （`FLAG_BLUR_BEHIND` / `setBackgroundBlurRadius`）只作用于窗口，
+     * 对同窗口子 View 没有任何效果，所以这里走位图路线：
+     * 打开时对内容区截一次图、降采样、后台模糊、放大绘制。
+     */
+    private var scrimImage: ImageView? = null
+
+    /**
+     * 本次展示是否还需要这张模糊图。
+     *
+     * 后台模糊跑完时卡片可能已经关了（甚至又开了一次新的），
+     * 只有代际仍然匹配且本标志为真才允许把结果贴上去，否则直接回收，
+     * 避免把上一次的快照贴到新卡片上。
+     */
+    private var blurWanted = false
     private var panel: LinearLayout? = null
     private var grabberRow: FrameLayout? = null
     private var footerRow: LinearLayout? = null
@@ -161,7 +190,7 @@ class CodaSheet(
                 try {
                     block()
                 } catch (e: Exception) {
-                    com.coda.mobileui.core.AppLog
+                    AppLog
                         .w("CodaSheet", "dismiss 回调失败：${e.message}")
                 }
             }
@@ -203,6 +232,7 @@ class CodaSheet(
         (oldRoot.parent as? ViewGroup)?.removeView(oldRoot)
         root = null
         scrim = null
+        releaseScrimBlur()
         panel = null
         grabberRow = null
         footerRow = null
@@ -256,14 +286,28 @@ class CodaSheet(
 
         val rootView = FrameLayout(activity)
 
-        // 遮罩：点击关闭
+        // 遮罩：点击关闭。
+        //
+        // 用 ImageView 而不是纯色 View：底图是「打开瞬间的背景快照」（模糊后贴上来），
+        // 底色始终保留半透明黑——模糊还没算好、算失败、或根本截不到图时，
+        // 看到的就是改造前的 0x88000000 压黑，不会白屏也不会跳变。
         val scrimView =
-            View(activity).apply {
-                setBackgroundColor(0x88000000.toInt())
+            ImageView(activity).apply {
+                scaleType = ImageView.ScaleType.FIT_XY
+                setBackgroundColor(BitmapBlur.FALLBACK_DIM)
                 alpha = 0f
                 setOnClickListener { dismiss() }
             }
         rootView.addView(scrimView, matchParams())
+        // 先登记引用再截图：后台模糊可能很快回来，贴图时要用到它。
+        scrimImage = scrimView
+        // 背景模糊默认关闭（#1105）：只有用户在「外观」里打开才截快照。
+        // 关着时不截一张图、不占后台线程，遮罩就是原来的 0x88000000 纯色。
+        blurWanted = SettingsStore.get(activity).blurSheetScrim
+        if (blurWanted) {
+            // 快照必须在 rootView 挂上 decor 之前拍：否则拍到的就是卡片自己。
+            captureScrimBlur(decor)
+        }
 
         // 面板（卡片态：四周留距 + 四角圆角；全屏态：无距、无圆角、贴满屏幕）
         cornerPx = activity.resources.getDimension(CARD_CORNER_RES)
@@ -1172,6 +1216,9 @@ class CodaSheet(
             (rootView.parent as? ViewGroup)?.removeView(rootView)
             root = null
             scrim = null
+            // 关闭即释放快照：位图留在内存里既占几百 KB，又会让实例被复用后
+            // 短暂贴出上一次的背景。
+            releaseScrimBlur()
             panel = null
             grabberRow = null
             footerRow = null
@@ -1269,6 +1316,129 @@ class CodaSheet(
         } catch (_: Throwable) {
             0
         }
+
+    /**
+     * 给遮罩拍一张背景快照并模糊（#1105）。
+     *
+     * 只在卡片打开时跑一次：把内容区画进一张位图 → 降采样到 1/8 → 后台三次盒式模糊 →
+     * 回主线程贴到遮罩上。刻意**不做**持续截屏：每帧截图是性能和耗电灾难，
+     * 而遮罩底下的内容在卡片打开期间本来就该是静止的。
+     *
+     * 任何一步失败（截不到、OOM、后台队列满、卡片已关）都保持遮罩的纯色底，
+     * 即回落到 `0x88000000`，观感与改造前完全一致。
+     */
+    private fun captureScrimBlur(decor: ViewGroup) {
+        val w = decor.width
+        val h = decor.height
+        if (w <= 0 || h <= 0) {
+            // 尺寸还没量出来（极早期的 show）：保留纯色遮罩，不冒险截一张空图。
+            blurWanted = false
+            return
+        }
+        val size =
+            BitmapBlur.downsampleSize(w, h) ?: run {
+                blurWanted = false
+                return
+            }
+        val gen = generation
+        // 强度档位在主线程先读出来：后台线程不再碰 SettingsStore（SharedPreferences 快照）。
+        val blurRadius = BitmapBlur.radiusFor(SettingsStore.get(activity).blurStrengthIndex)
+        // 截图本身必须在主线程：View.draw 不是线程安全的。
+        // 只画一次、且画在降采样尺寸的画布上，省掉全分辨率位图那 1/64 之外的开销。
+        // 截图位图要自己管生命周期：draw 抛异常（例如 OOM）时也要回收，不能泄漏。
+        var shot: Bitmap? = null
+        val small =
+            try {
+                val bitmap = Bitmap.createBitmap(size.first, size.second, Bitmap.Config.ARGB_8888)
+                shot = bitmap
+                val canvas = Canvas(bitmap)
+                canvas.scale(
+                    size.first / w.toFloat(),
+                    size.second / h.toFloat(),
+                )
+                decor.draw(canvas)
+                bitmap
+            } catch (t: Throwable) {
+                AppLog
+                    .e("CodaSheet", "遮罩模糊截图失败", t)
+                shot?.recycle()
+                shot = null
+                null
+            }
+        if (small == null) {
+            blurWanted = false
+            return
+        }
+        Bg.run {
+            val pixels =
+                runCatching {
+                    IntArray(small.width * small.height).also {
+                        small.getPixels(it, 0, small.width, 0, 0, small.width, small.height)
+                    }
+                }.getOrNull()
+            small.recycle()
+            if (pixels == null) return@run
+            val blurredPixels =
+                runCatching {
+                    BitmapBlur.boxBlur(pixels, size.first, size.second, blurRadius)
+                }.getOrNull() ?: return@run
+            val result =
+                runCatching {
+                    Bitmap.createBitmap(
+                        blurredPixels,
+                        size.first,
+                        size.second,
+                        Bitmap.Config.ARGB_8888,
+                    )
+                }.getOrNull() ?: return@run
+            activity.runOnUiThread {
+                // 卡片可能在模糊期间关掉或又开了一次：代际不符或已不需要就丢弃，
+                // 绝不把旧快照贴到新卡片上。
+                if (!blurWanted || gen != generation) {
+                    result.recycle()
+                    return@runOnUiThread
+                }
+                val image = scrimImage
+                if (image == null) {
+                    result.recycle()
+                    return@runOnUiThread
+                }
+                clearScrimBitmap(image)
+                // 快照本身不透明，压暗只能画在它**上面**：background 会被位图整个盖住，
+                // 所以用 foreground 叠一层很淡的黑，保住卡片边缘与浅色背景的对比。
+                image.foreground = ColorDrawable(BitmapBlur.BLUR_DIM)
+                // 从纯色压黑淡入到模糊图：模糊是异步算出来的，直接替换会看到
+                // 「先黑一下、再突然变亮变糊」的跳变。
+                image.setImageAlpha(0)
+                image.setImageBitmap(result)
+                ObjectAnimator
+                    .ofInt(image, "imageAlpha", 0, 255)
+                    .setDuration(Motion.STANDARD)
+                    .start()
+            }
+        }
+    }
+
+    /** 释放遮罩上的位图；不清会让整张快照跟着实例一直留在内存里。 */
+    private fun clearScrimBitmap(image: ImageView) {
+        // 只摘掉 drawable，不立刻 recycle：ImageView 可能正处于淡入动画 / 上一帧仍在
+        // RenderThread 上采样，同步回收会偶发 "trying to use a recycled bitmap"。
+        // 背景图是降采样小图，交给 GC 即可。
+        image.setImageDrawable(null)
+        image.foreground = null
+    }
+
+    /**
+     * 丢弃模糊状态（关闭/复用实例时调用）。
+     *
+     * 先置 `blurWanted = false`：还在后台跑的模糊回来时会看到这个标志并自行回收，
+     * 不会往已摘掉的视图上贴图。
+     */
+    private fun releaseScrimBlur() {
+        blurWanted = false
+        scrimImage?.let { clearScrimBitmap(it) }
+        scrimImage = null
+    }
 
     private fun matchParams(): ViewGroup.LayoutParams =
         ViewGroup.LayoutParams(

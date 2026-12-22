@@ -41,6 +41,7 @@ import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.UpdateChecker
+import com.coda.mobileui.ui.GlassBackdrop
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.Workspaces
@@ -602,11 +603,22 @@ class MainActivity : BaseActivity() {
             insets
         }
         // 顶栏避让顶部状态栏与挖孔：沉浸式下 WindowInsets 会返回 0，所以固定留出状态栏高度。
-        findViewById<View>(R.id.top_bar).apply {
-            val bar = topSafeInset()
-            layoutParams = layoutParams.apply { height = dp(56) + bar }
-            setPadding(paddingStart, bar, paddingEnd, 0)
+        val barHeight =
+            findViewById<View>(R.id.top_bar).run {
+                val bar = topSafeInset()
+                val topH = dp(56) + bar
+                layoutParams = layoutParams.apply { height = topH }
+                setPadding(paddingStart, bar, paddingEnd, 0)
+                topH
+            }
+        // 内容区现在铺满全屏（顶栏叠在上面），模型面板的遮罩原来是「从顶栏下方展开」，
+        // 所以要给遮罩补出顶栏高度的 paddingTop，卡片才不会被顶栏盖住。
+        // 注意从 Activity 查（遮罩是 top_bar 的兄弟节点，不是子视图）。
+        findViewById<View>(R.id.model_panel_scrim)?.let { scrim ->
+            scrim.setPadding(scrim.paddingLeft, barHeight, scrim.paddingRight, scrim.paddingBottom)
         }
+
+        setupGlassChrome()
 
         // 抽屉被直接收起（返回键、点空白、手势）时把全屏状态复位，保证下次打开仍是半屏
         drawerLayout.addDrawerListener(
@@ -1830,6 +1842,9 @@ class MainActivity : BaseActivity() {
         // 模糊覆盖层持有的位图要显式释放，否则 Activity 销毁后仍占着整屏像素。
         blurRequested = false
         clearBlurOverlay()
+        // 顶栏/底部栏的玻璃底图同样要释放。
+        glassRelease?.invoke()
+        glassRelease = null
         botPage?.close()
         botPage = null
         // 搜索页的后台取数线程与去抖回调同样不能比 Activity 活得久（#658）。
@@ -5141,6 +5156,9 @@ class MainActivity : BaseActivity() {
         BrowserControl.attachActivity(this)
         // 从设置页回来时，宠物形象与三项开关可能已经改过，这里重新套一遍。
         applyPetSettings()
+        // 模糊/玻璃开关也可能在设置页改过：重新套用一遍。
+        topGlass?.refresh()
+        bottomGlass?.refresh()
         // 实验性 Web UI：开关开着且资产就位时自动恢复服务（App 重启后端口会换新，
         // 由设置页与通知里的地址兜底展示）。启动失败只落日志，不打扰界面。
         if (SettingsStore.get(this).webUiEnabled && !WebUiHost.isRunning() && WebUiHost.isDownloaded(this)) {
@@ -6597,6 +6615,156 @@ class MainActivity : BaseActivity() {
             ta.recycle()
         }
     }
+
+    /** 顶栏 / 底部工具栏的玻璃拟态（#1105 第 4 条）：内容区铺满全屏，顶栏和输入区叠在上面。 */
+    private var topGlass: com.coda.mobileui.ui.GlassBackdrop? = null
+    private var bottomGlass: com.coda.mobileui.ui.GlassBackdrop? = null
+    private var glassRefreshPosted = false
+    private var glassLastRefreshAt = 0L
+
+    /**
+     * 把顶栏与底部区变成玻璃：给它们各挂一个模糊底图层，并在滚动时刷新。
+     *
+     * 内容区（content_area）在布局里已经铺满全屏，顶栏与底部区叠在其上，
+     * 所以滚动时内容会从它们后面经过，玻璃层截的正是那一块。
+     *
+     * 首次挂载要等布局完成（此时宽高才非 0），所以安排在 post 里；
+     * 滚动刷新做了节流（每帧最多一次），避免滚动时频繁截图。
+     */
+    private fun setupGlassChrome() {
+        val content = findViewById<View>(R.id.content_area) ?: return
+        val topBar = findViewById<View>(R.id.top_bar) ?: return
+        val bottomBar = findViewById<View>(R.id.bottom_bar) ?: return
+        val tint = GlassBackdrop.tintOf(content)
+        // 兜底色取主题的表面色（不透明）：底图还没算出来 / 失败时它顶上，
+        // 文字仍然可读，不会漏出后面的内容。
+        val surface =
+            com.google.android.material.color.MaterialColors.getColor(
+                content,
+                com.google.android.material.R.attr.colorSurface,
+                android.graphics.Color.WHITE,
+            )
+        val topGlassRef =
+            GlassBackdrop(
+                topBar,
+                content,
+                blurEnabled = { it.blurTopBar },
+                glassEnabled = { it.glassTopBar },
+                tint = tint,
+                fallback = surface,
+            ).also {
+                it.attach()
+                topGlass = it
+            }
+        val bottomGlassRef =
+            GlassBackdrop(
+                bottomBar,
+                content,
+                blurEnabled = { it.blurBottomBar },
+                glassEnabled = { it.glassBottomBar },
+                tint = tint,
+                fallback = surface,
+            ).also {
+                it.attach()
+                bottomGlass = it
+            }
+
+        // 内容区里的滚动容器（空态与对话视图都是 ScrollView）滚动时刷新玻璃。
+        fun refreshGlass() {
+            if (glassRefreshPosted) return
+            glassRefreshPosted = true
+            // 每帧最多刷新一次，再加一个最小间隔（~60ms）：每次刷新都要在主线程
+            // 软件绘制整棵内容树，按帧刷太贵；玻璃底图是糊的，60ms 的步进看不出差别。
+            // 被间隔挡住时重新排一次，保证滚动停下后底图最终跟上（不会一直停在旧帧）。
+
+            fun maybeRefresh() {
+                // Activity 已销毁并释放过玻璃层：不再刷新，避免碰已回收的位图。
+                if (glassRelease == null) {
+                    glassRefreshPosted = false
+                    return
+                }
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - glassLastRefreshAt < 60L) {
+                    content.postOnAnimation { maybeRefresh() }
+                    return
+                }
+                glassRefreshPosted = false
+                glassLastRefreshAt = now
+                topGlassRef.refresh()
+                bottomGlassRef.refresh()
+            }
+            content.postOnAnimation { maybeRefresh() }
+        }
+        (emptyState as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
+        (chatView as? android.widget.ScrollView)?.setOnScrollChangeListener { _, _, _, _, _ -> refreshGlass() }
+        // 新消息追加会改变滚动容器子布局的高度，但 ScrollView 自己是 match_parent、
+        // 尺寸不变，content_area 不会因此重新布局——用 ViewTreeObserver 的全局布局回调
+        // 补一次刷新，否则底图会停在旧帧。挂在 viewTreeObserver 上而不是子视图上：
+        // chatHost() 会把 chat_view 的子容器整个换掉，挂在旧子视图上的监听器会失联。
+        (emptyState as? View)?.viewTreeObserver?.addOnGlobalLayoutListener { refreshGlass() }
+        (chatView as? View)?.viewTreeObserver?.addOnGlobalLayoutListener { refreshGlass() }
+        // content 被摘掉时挂起的 postOnAnimation 回调可能被丢弃：复位标志，
+        // 否则恢复后 refreshGlass() 会被 glassRefreshPosted 永远挡住。
+        content.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewDetachedFromWindow(v: View) {
+                    glassRefreshPosted = false
+                }
+
+                override fun onViewAttachedToWindow(v: View) = Unit
+            },
+        )
+
+        // 内容首屏可能直接被顶栏挡住：给两个滚动容器加顶部/底部内边距，
+        // 让内容从顶栏下方开始、到底部区上方结束（滚到边缘时能穿过它们后面）。
+        // 顶栏/底部区高度不是常数（IME 弹出会撑高底部区），所以每次 layout 变化
+        // 都按「原始 padding + 当前栏高」的绝对值重设（幂等，不会因瞬时高度累积漂移）。
+        val baseEmptyTop = (emptyState as? View)?.paddingTop ?: 0
+        val baseEmptyBottom = (emptyState as? View)?.paddingBottom ?: 0
+        val baseChatTop = (chatView as? View)?.paddingTop ?: 0
+        val baseChatBottom = (chatView as? View)?.paddingBottom ?: 0
+        var lastTopH = 0
+        var lastBottomH = 0
+
+        fun padScrollToBars() {
+            val topH = topBar.height
+            val bottomH = bottomBar.height
+            if (topH <= 0 || bottomH <= 0) return
+            if (topH == lastTopH && bottomH == lastBottomH) return
+            lastTopH = topH
+            lastBottomH = bottomH
+
+            fun padScroll(
+                view: View,
+                baseTop: Int,
+                baseBottom: Int,
+            ) {
+                val sv = view as? android.widget.ScrollView ?: return
+                sv.clipToPadding = false
+                sv.setPadding(sv.paddingLeft, baseTop + topH, sv.paddingRight, baseBottom + bottomH)
+            }
+            padScroll(emptyState, baseEmptyTop, baseEmptyBottom)
+            padScroll(chatView, baseChatTop, baseChatBottom)
+        }
+        // 布局完成、尺寸确定后再截第一张；顶栏高度、底部区高度都在此时才能读到。
+        content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            padScrollToBars()
+            refreshGlass()
+        }
+        content.post {
+            padScrollToBars()
+            refreshGlass()
+        }
+
+        // Activity 销毁时释放玻璃层持有的位图，避免泄漏。
+        glassRelease = {
+            topGlassRef.release()
+            bottomGlassRef.release()
+        }
+    }
+
+    /** 销毁时要释放的玻璃底图（见 setupGlassChrome）。 */
+    private var glassRelease: (() -> Unit)? = null
 
     /**
      * 种子色色板生效时，把 XML 里 5 处有色角色引用换成色板色值（路线 A）。

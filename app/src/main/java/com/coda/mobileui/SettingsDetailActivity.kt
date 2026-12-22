@@ -650,6 +650,11 @@ class SettingsDetailActivity :
                 store.fontScaleIndex = value
                 recreate()
             }
+
+            key.startsWith("${SettingsStore.KEY_BLUR_STRENGTH}=") -> {
+                store.blurStrengthIndex = value
+                renderPage()
+            }
         }
     }
 
@@ -762,6 +767,31 @@ class SettingsDetailActivity :
 
                 KEY_CODE_WRAP -> {
                     store.wrapLongLines = checked
+                    false
+                }
+
+                SettingsStore.KEY_BLUR_SHEET_SCRIM -> {
+                    store.blurSheetScrim = checked
+                    false
+                }
+
+                SettingsStore.KEY_BLUR_TOP_BAR -> {
+                    store.blurTopBar = checked
+                    false
+                }
+
+                SettingsStore.KEY_BLUR_BOTTOM_BAR -> {
+                    store.blurBottomBar = checked
+                    false
+                }
+
+                SettingsStore.KEY_GLASS_TOP_BAR -> {
+                    store.glassTopBar = checked
+                    false
+                }
+
+                SettingsStore.KEY_GLASS_BOTTOM_BAR -> {
+                    store.glassBottomBar = checked
                     false
                 }
 
