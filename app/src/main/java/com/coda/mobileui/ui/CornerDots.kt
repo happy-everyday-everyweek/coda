@@ -140,6 +140,7 @@ object CornerDotsModel {
                 val e = easeInOutCubic(t)
                 evaluateState(state, seamPhase).map { lerpSample(it, HUB, e) }
             }
+
             CornerDotsHubDirection.IN -> {
                 val e = easeOutCubic(t)
                 evaluateState(state, 0.0).map { lerpSample(HUB, it, e) }
@@ -170,10 +171,17 @@ object CornerDotsModel {
     private fun floorInt(x: Double): Int = floor(x).toInt()
 
     /** 欧几里得取模：结果落在 [0, b)，用于负数安全地把相位折进一圈。 */
-    private fun euclideanMod(a: Double, b: Double): Double = ((a % b) + b) % b
+    private fun euclideanMod(
+        a: Double,
+        b: Double,
+    ): Double = ((a % b) + b) % b
 
     /** 这形式在 t = 0 时精确返回 a、t = 1 时精确返回 b（与参考实现相同的 lerp）。 */
-    private fun lerp(a: Double, b: Double, t: Double): Double = (1.0 - t) * a + t * b
+    private fun lerp(
+        a: Double,
+        b: Double,
+        t: Double,
+    ): Double = (1.0 - t) * a + t * b
 
     private fun dot(
         cx: Double,
@@ -183,7 +191,11 @@ object CornerDotsModel {
         opacity: Double = 1.0,
     ): CornerDotSample = CornerDotSample(cx = cx, cy = cy, rx = rx, ry = ry, opacity = opacity)
 
-    private fun lerpSample(a: CornerDotSample, b: CornerDotSample, t: Double): CornerDotSample =
+    private fun lerpSample(
+        a: CornerDotSample,
+        b: CornerDotSample,
+        t: Double,
+    ): CornerDotSample =
         CornerDotSample(
             cx = lerp(a.cx, b.cx, t),
             cy = lerp(a.cy, b.cy, t),
@@ -192,8 +204,7 @@ object CornerDotsModel {
             opacity = lerp(a.opacity, b.opacity, t),
         )
 
-    private fun easeInOutCubic(t: Double): Double =
-        if (t < 0.5) 4.0 * t * t * t else 1.0 - (-2.0 * t + 2.0).pow(3) / 2.0
+    private fun easeInOutCubic(t: Double): Double = if (t < 0.5) 4.0 * t * t * t else 1.0 - (-2.0 * t + 2.0).pow(3) / 2.0
 
     private fun easeOutCubic(t: Double): Double = 1.0 - (1.0 - t).pow(3)
 
@@ -247,6 +258,7 @@ object CornerDotsModel {
                     val ry = r0 + 1.29 * s - 1.09 * sq * sq
                     dot(x, floor - 15.48 * s.pow(1.35), r0, ry)
                 }
+
                 t < t2 -> {
                     val q = (t - t1) / (t2 - t1)
                     val s = sin(PI * q)
@@ -254,7 +266,10 @@ object CornerDotsModel {
                     val ry = r0 + 1.24 * s - 1.09 * sq * sq
                     dot(x, floor - 13.5 * s.pow(1.35), r0, ry)
                 }
-                else -> dot(x, floor, r0, r0)
+
+                else -> {
+                    dot(x, floor, r0, r0)
+                }
             }
         }
     }
@@ -586,10 +601,13 @@ fun cornerDotsStateForTool(tool: String?): CornerDotsState {
     return when {
         READ_TOOL_NAMES.contains(name) ||
             READ_TOOL_SUBSTRINGS.any { name.contains(it) } -> CornerDotsState.READ
+
         WRITE_TOOL_NAMES.contains(name) ||
             WRITE_TOOL_SUBSTRINGS.any { name.contains(it) } -> CornerDotsState.WRITE
+
         SEARCH_TOOL_NAMES.contains(name) ||
             name.contains("search") -> CornerDotsState.SEARCH
+
         else -> CornerDotsState.CODE
     }
 }

@@ -1,14 +1,14 @@
 package com.coda.mobileui.ui
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
-import org.junit.Test
 
 /**
  * 数学模型测试（对应 corner-dots 参考实现的数学测试，#1137）。
@@ -521,7 +521,7 @@ class CornerDotsModelTest {
                 val first = orbit.first()
                 val last = orbit.last()
                 assertTrue(
-                    "$state orbit $k is closed (start ${first} vs end $last)",
+                    "$state orbit $k is closed (start $first vs end $last)",
                     hypot(first.first - last.first, first.second - last.second) < 1e-6,
                 )
             }
@@ -545,8 +545,7 @@ class CornerDotsModelTest {
     }
 
     // 帮助函数：所有字段有限且为正半径。
-    private fun CornerDotSample.isFinite(): Boolean =
-        cx.isFinite() && cy.isFinite() && rx.isFinite() && ry.isFinite() && opacity.isFinite()
+    private fun CornerDotSample.isFinite(): Boolean = cx.isFinite() && cy.isFinite() && rx.isFinite() && ry.isFinite() && opacity.isFinite()
 
     @Test
     fun evaluateStateIsPeriodicWithFloatNoiseOnly() {

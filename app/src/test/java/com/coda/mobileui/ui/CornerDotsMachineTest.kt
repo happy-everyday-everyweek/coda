@@ -1,12 +1,13 @@
 package com.coda.mobileui.ui
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.hypot
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Test
 
 /**
  * 状态机测试（对应 corner-dots 参考实现的 `CornerDots` 类测试，#1137）。
@@ -55,11 +56,9 @@ class CornerDotsMachineTest {
     }
 
     // 当前渲染出来的点：opacity > 0 的样本（对应参考测试里可见的 SVG ellipse）。
-    private fun visible(dots: CornerDotsMachine): List<CornerDotSample> =
-        dots.currentPose().filter { it.opacity > 0.0 }
+    private fun visible(dots: CornerDotsMachine): List<CornerDotSample> = dots.currentPose().filter { it.opacity > 0.0 }
 
-    private fun normalizedPhase(dots: CornerDotsMachine): Double =
-        dots.phase - floor(dots.phase)
+    private fun normalizedPhase(dots: CornerDotsMachine): Double = dots.phase - floor(dots.phase)
 
     // ------------------------------------------------------------------
     // 构造与参数校验
@@ -322,13 +321,9 @@ class CornerDotsMachineTest {
     fun invalidStateThrowsWithoutChangingTheMachine() {
         val dots = machine()
         listOf("nope", "toString", "").forEach { bad ->
-            var threw = false
-            try {
+            assertThrows("normalize($bad) should throw", IllegalArgumentException::class.java) {
                 dots.setState(CornerDotsModel.normalize(bad), immediate = true)
-            } catch (e: IllegalArgumentException) {
-                threw = true
             }
-            assertTrue("normalize($bad) should throw", threw)
         }
         assertEquals(CornerDotsState.DEFAULT, dots.state)
         assertNull(dots.queuedState)

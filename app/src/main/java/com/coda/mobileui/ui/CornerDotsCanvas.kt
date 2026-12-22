@@ -69,6 +69,7 @@ private const val CORNER_DOTS_MAX_FRAME_SECONDS = 0.1
  * - [speed]：播放倍率（循环与过渡都乘它）；非正数 / 非有限值按 1 处理。
  * - 不可见 / 离窗时（生命周期低于 STARTED 或窗口不可见）自动暂停帧循环，恢复后继续。
  */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 fun CornerDots(
     state: CornerDotsState,

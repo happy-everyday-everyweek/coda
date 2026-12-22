@@ -196,7 +196,12 @@ class CornerDotsCanvasTest {
         assertFalse("$message：两帧逐像素相同", pixels(a).contentEquals(pixels(b)))
     }
 
-    private data class Bounds(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    private data class Bounds(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+    ) {
         val width: Int get() = right - left + 1
         val height: Int get() = bottom - top + 1
         val centerX: Float get() = (left + right) / 2f
@@ -249,7 +254,11 @@ class CornerDotsCanvasTest {
             frames.getValue(CornerDotsState.THINK).contentEquals(frames.getValue(CornerDotsState.CODE)),
         )
         // 每个状态都应当与其它状态至少有一个像素的差别（否则说明状态没被绘制区分开）。
-        val distinct = frames.values.map { it.toList() }.distinct().size
+        val distinct =
+            frames.values
+                .map { it.toList() }
+                .distinct()
+                .size
         assertEquals("六个状态应有六个不同的静态帧", CornerDotsState.values().size, distinct)
     }
 
