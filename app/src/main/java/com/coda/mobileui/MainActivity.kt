@@ -843,7 +843,9 @@ class MainActivity : BaseActivity() {
                             } else {
                                 // 新的一行（换源/重试/新阶段）：新阶段=新行，
                                 // 天然是新的一轮，不用靠阈值猜重启。
-                                val fresh = com.coda.mobileui.ui.DownloadProgress.ProgressLine()
+                                val fresh =
+                                    com.coda.mobileui.ui.DownloadProgress
+                                        .ProgressLine()
                                 progress = fresh
                                 val text = fresh.render(done, total) ?: return@runOnUiThread
                                 p.append(text)

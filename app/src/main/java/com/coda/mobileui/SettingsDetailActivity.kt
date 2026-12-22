@@ -2952,7 +2952,6 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
-    /** 下载更新包并拉起系统安装器。下载走 AssetFetcher，带镜像测速与哈希校验。 */
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
 
@@ -2999,7 +2998,9 @@ class SettingsDetailActivity :
                             } else {
                                 // 新的一行（换源/重试/新阶段）：新阶段=新行，
                                 // 天然是新的一轮，不用靠阈值猜重启。
-                                val fresh = com.coda.mobileui.ui.DownloadProgress.ProgressLine()
+                                val fresh =
+                                    com.coda.mobileui.ui.DownloadProgress
+                                        .ProgressLine()
                                 progress = fresh
                                 val text = fresh.render(done, total) ?: return@runOnUiThread
                                 p.append(text)
