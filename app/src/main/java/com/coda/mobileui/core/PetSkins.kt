@@ -33,6 +33,14 @@ object PetSkins {
     /** 空库时自动重载的最小间隔：避免每帧都压队列。 */
     private const val EMPTY_RELOAD_INTERVAL_MS = 5_000L
 
+    /**
+     * 空库重载等待的轮询预算：覆盖整个限频窗口（ceil(window/step)），OCR #922 high。
+     *
+     * 多留 1 次余量：postDelayed 偶尔会比预期早一毫秒触发，恰好卡在窗口边界时
+     * 不至于把本来该触发重载的那次轮询判成超预算。
+     */
+    private val EMPTY_RELOAD_POLL_BUDGET = ((EMPTY_RELOAD_INTERVAL_MS + RETRY_DELAY_MS - 1) / RETRY_DELAY_MS).toInt() + 1
+
     /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
     private const val MAX_MANIFEST_BYTES = 1 shl 20
 
@@ -53,6 +61,15 @@ object PetSkins {
      */
     @Volatile
     private var builtinLoaded = false
+
+    /**
+     * 上次「全部内置资产加载失败」的时间（elapsedRealtime）；0 表示没有失败记录。
+     *
+     * 只在 [load] 的 loadLock 下读写。内置全失败但自定义皮肤解析成功时 published
+     * 非空，若不限频，每次后台 load() 都会把 7 份内置资产重新打开一遍再合并
+     * （OCR #922 medium）。与 [EMPTY_RELOAD_INTERVAL_MS] 同一窗口限频。
+     */
+    private var builtinFailedAt = 0L
 
     /** 最近一次后台加载完成的结果：主线程 [all]/[resolve] 只读这一份（#922）。 */
     @Volatile
@@ -135,7 +152,11 @@ object PetSkins {
      */
     private fun submitPrime(app: Context): Boolean =
         Bg.tryRun {
-            runCatching { load(app) }.onFailure { e ->
+            // 只兜 Exception：与 Bg 的线程池策略一致，Error（OOM 等）不吞，
+            // 否则 runCatching 会把 Error 一起吞掉并当作普通失败记日志（OCR #922 low）。
+            try {
+                load(app)
+            } catch (e: Exception) {
                 AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
             }
         }
@@ -152,12 +173,9 @@ object PetSkins {
         AppLog.w(TAG, "皮肤预热任务未能排队，稍后重试（第 ${attempt + 1} 次）")
         mainHandler.postDelayed(
             {
-                val queued =
-                    Bg.tryRun {
-                        runCatching { load(app) }.onFailure { e ->
-                            AppLog.w(TAG, "皮肤预热失败：${e.message ?: e.javaClass.simpleName}")
-                        }
-                    }
+                // 复用 submitPrime：prime 与 primeRetry 共用同一段任务体与失败日志，
+                // 不再各写一份（OCR #922 low）。
+                val queued = submitPrime(app)
                 if (!queued) primeRetry(app, attempt + 1)
             },
             RETRY_DELAY_MS,
@@ -182,25 +200,34 @@ object PetSkins {
             val builtin =
                 cache?.takeIf { builtinLoaded } ?: run {
                     val loaded = ArrayList<PetSkin>(BUILTIN.size)
-                    for (name in BUILTIN) {
-                        // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
-                        // 没有这里的日志就查不到是哪一个 manifest 坏的。
-                        val skin =
-                            try {
-                                loadAsset(ctx, name)
-                            } catch (e: Exception) {
-                                AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
-                                continue
-                            }
-                        loaded.add(skin)
-                    }
-                    if (loaded.isNotEmpty()) {
-                        cache = loaded
-                        builtinLoaded = true
+                    val now = SystemClock.elapsedRealtime()
+                    // 全部内置资产刚失败过：窗口内不再重复打开 7 份资产（OCR #922 medium），
+                    // 否则「内置全失败 + 自定义成功」时每次后台 load() 都会做一遍失败 IO。
+                    if (builtinFailedAt != 0L && now - builtinFailedAt < EMPTY_RELOAD_INTERVAL_MS) {
+                        loaded
                     } else {
-                        AppLog.w(TAG, "内置皮肤全部加载失败，暂不缓存空结果以便重试")
+                        for (name in BUILTIN) {
+                            // 不能静默跳过：资产缺失时后面 resolve 会回落到默认皮肤并抛异常，
+                            // 没有这里的日志就查不到是哪一个 manifest 坏的。
+                            val skin =
+                                try {
+                                    loadAsset(ctx, name)
+                                } catch (e: Exception) {
+                                    AppLog.w(TAG, "内置皮肤 $name 加载失败：${e.message ?: e.javaClass.simpleName}")
+                                    continue
+                                }
+                            loaded.add(skin)
+                        }
+                        if (loaded.isNotEmpty()) {
+                            cache = loaded
+                            builtinLoaded = true
+                            builtinFailedAt = 0L
+                        } else {
+                            AppLog.w(TAG, "内置皮肤全部加载失败，暂不缓存空结果以便稍后重试")
+                            builtinFailedAt = now
+                        }
+                        loaded
                     }
-                    loaded
                 }
             // 合并结果也要发布（#922）：主线程 all()/resolve() 读的是这一份，
             // 只发布内置部分的话自定义皮肤在主线程上永远看不见。
@@ -518,6 +545,7 @@ object PetSkins {
     private fun maybeReloadEmpty(
         app: Context,
         attempt: Int,
+        poll: Int = 0,
         onReloaded: () -> Unit,
     ) {
         // 别的调用方可能已经重载成功：纯内存检查，先于限频判断（OCR #922 medium）。
@@ -530,19 +558,35 @@ object PetSkins {
         if (wait > 0 && lastEmptyReloadAt != 0L) {
             // 限频窗口还没过：轮询间隔封顶在 RETRY_DELAY_MS，别让等待方干等整个窗口
             // （OCR #922 medium：限频静默返回会让这次请求永远停在占位）。
-            // 轮询同样受重试预算约束：否则空库期间会留下一条永不结束的 postDelayed 链，
+            // 轮询预算必须按整个限频窗口计算（ceil(window/step)）：复用 MAX_RETRIES=3
+            // 时 3×500ms=1.5s 在 5s 的窗口内就耗尽，重载永远不会为本次请求触发，
+            // 宠物一直停在空白占位（OCR #922 high）。
+            // 轮询受预算约束，否则空库期间会留下一条永不结束的 postDelayed 链，
             // 一直扣住 onReloaded 与调用方闭包（OCR #922 medium）。
-            if (attempt >= MAX_RETRIES) {
-                AppLog.w(TAG, "空库重载等待超出重试预算，放弃本次轮询")
+            if (poll >= EMPTY_RELOAD_POLL_BUDGET) {
+                AppLog.w(TAG, "空库重载等待超出轮询预算，放弃本次轮询")
                 return
             }
-            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt + 1, onReloaded) }, minOf(wait, RETRY_DELAY_MS))
+            mainHandler.postDelayed(
+                { maybeReloadEmpty(app, attempt, poll + 1, onReloaded) },
+                minOf(wait, RETRY_DELAY_MS),
+            )
             return
         }
         val queued =
             Bg.tryRun {
-                runCatching { load(app) }.onSuccess { merged ->
-                    if (merged.isNotEmpty()) mainHandler.post { onReloaded() }
+                // 只兜 Exception：与 Bg 的线程池策略一致，Error 不吞（OCR #922 low）。
+                // 重载完成仍为空时记一条日志（节流由限频窗口保证），
+                // 否则这次请求会静默停在占位、没有任何说明（OCR #922 low）。
+                try {
+                    val merged = load(app)
+                    if (merged.isNotEmpty()) {
+                        mainHandler.post { onReloaded() }
+                    } else {
+                        AppLog.w(TAG, "空库重载完成但结果仍为空，本次请求保持占位")
+                    }
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "空库重载失败：${e.message ?: e.javaClass.simpleName}")
                 }
             }
         if (queued) {
@@ -550,7 +594,7 @@ object PetSkins {
         } else if (attempt < MAX_RETRIES) {
             // 队列饱和：不消耗限频窗口，按重试预算稍后重试（OCR #922 high）。
             AppLog.w(TAG, "空库重载任务未能排队，稍后重试（第 ${attempt + 1} 次）")
-            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt + 1, onReloaded) }, RETRY_DELAY_MS)
+            mainHandler.postDelayed({ maybeReloadEmpty(app, attempt + 1, onReloaded = onReloaded) }, RETRY_DELAY_MS)
         } else {
             AppLog.w(TAG, "空库重载任务仍未能排队，放弃重试")
         }
@@ -689,9 +733,20 @@ internal object PetSkinsThreadPolicy {
      * 不能只比引用（`next !== PetSkins.placeholder`）：PetSkin 是 data class，
      * 值相等的副本（反序列化重建、或合法解析出的空调色板）会绕过过滤，
      * 把已渲染的真实形象清空——正是 shouldApply 要防的场景（OCR #922 medium）。
-     * 空骨架的判据是没有调色板、没有部件、也没有姿态。
+     * 空骨架的判据是所有影响可见输出的集合都为空：调色板、部件、姿态、字形、
+     * 片段、特效、挂件、状态与道具（OCR #922 low：只看前三项会把只有字形/特效/
+     * 挂件的合法皮肤误判成空骨架而永不采纳）。
      */
-    internal fun isBlank(skin: PetSkin): Boolean = skin.palette.isEmpty() && skin.parts.isEmpty() && skin.poses.isEmpty()
+    internal fun isBlank(skin: PetSkin): Boolean =
+        skin.palette.isEmpty() &&
+            skin.parts.isEmpty() &&
+            skin.poses.isEmpty() &&
+            skin.glyphs.isEmpty() &&
+            skin.clips.isEmpty() &&
+            skin.effects.isEmpty() &&
+            skin.accessories.isEmpty() &&
+            skin.states.isEmpty() &&
+            skin.props.isEmpty()
 }
 
 /**
@@ -706,9 +761,10 @@ internal class SkinRequest {
     /**
      * 代际令牌。
      *
-     * 约定：request()/invalidate() 在主线程调用；但 [isCancelled] 会在
-     * resolveCooperatively 的后台线程/重试链里求值，故加 @Volatile，
-     * 让误用时的行为至少是「读到新值」而不会是永久的脏读（OCR #922 medium）。
+     * 约定：request()/invalidate() 只在主线程调用；`++token` 是非原子的读改写，
+     * 其正确性完全依赖这条主线程独占约定，没有断言兜底（OCR #922 low）。
+     * [isCancelled] 会在 resolveCooperatively 的后台线程/重试链里求值，故加
+     * @Volatile 只保证后台线程读到最新值（可见性），不提供原子性（OCR #922 medium）。
      */
     @Volatile
     private var token = 0

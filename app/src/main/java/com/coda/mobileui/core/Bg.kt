@@ -108,12 +108,15 @@ object Bg {
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
-                // 只兜 Exception：Error（OOM、StackOverflowError）如实在工作线程抛出，
-                // 不吞——这类状态继续排队重试只会更糟（OCR #922 medium）。
+                // Exception 与 Error 分开兜：Error（OOM、StackOverflowError 等）不重试、
+                // 不吞栈，如实记 e 级日志后让线程继续存活，而不是让未捕获异常直接杀进程
+                // （OCR #922 medium）。
                 try {
                     block()
                 } catch (e: Exception) {
                     AppLog.e(TAG, "后台任务失败", e)
+                } catch (e: Error) {
+                    AppLog.e(TAG, "后台任务发生 Error", e)
                 }
             }
             true
