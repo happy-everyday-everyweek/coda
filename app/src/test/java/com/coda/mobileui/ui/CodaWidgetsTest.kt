@@ -30,32 +30,16 @@ import org.robolectric.annotation.GraphicsMode
  * 自定义控件 Compose 迁移（#1136）的冒烟测试。
  *
  * 两层：
- * - 纯逻辑（JVM 可直接跑）：点阵脉冲的相位/缓动、发送模式拖动映射、强度滑杆的 x→档位、
+ * - 纯逻辑（JVM 可直接跑）：发送模式拖动映射、强度滑杆的 x→档位、
  *   热力图解析与描述、Markdown 样式片段、进度日志 append/updateLastLine/finish 语义；
- * - Robolectric 渲染（NATIVE 图形）：把组件真的画成位图，确认没有崩、且确有像素落下。
+ * - Robolectric 渲染（NATIVE 图形）：把组件真的画成位图，确认没有崩、且确有像素落下
+ *   （加载指示器已换成 corner-dots 的 [CornerDots]，静止态冒烟见 smallWidgetsRenderToBitmap）。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h873dp-notnight-440dpi")
 class CodaWidgetsTest {
     // ------------------------------------------------------------ 纯逻辑
-
-    @Test
-    fun latticeTimingMatchesLegacyCurve() {
-        // 关键帧：0/100% IDLE、18/42% peak、62% 回到 IDLE（与旧 LatticeLoaderView 一致）。
-        assertEquals(LatticeTiming.IDLE, latticePulse(0f), 0.001f)
-        assertEquals(1f, latticePulse(0.18f), 0.001f)
-        assertEquals(1f, latticePulse(0.42f), 0.001f)
-        assertEquals(LatticeTiming.IDLE, latticePulse(0.62f), 0.001f)
-        assertEquals(LatticeTiming.IDLE, latticePulse(0.99f), 0.001f)
-        // 单格错相 108ms、全程 864ms：第 0 格在 0ms 是 IDLE，108ms 之后第 1 格开始动。
-        assertEquals(LatticeTiming.IDLE, latticeCellAlpha(0L, 0), 0.001f)
-        assertEquals(LatticeTiming.IDLE, latticeCellAlpha(107L, 1), 0.001f)
-        assertTrue("错相后应进入脉冲", latticeCellAlpha(300L, 0) > LatticeTiming.IDLE)
-        // 洞（-1）不参与动画：调用方按 IDLE*0.47 画。
-        assertEquals(0f, latticeEase(0f), 0.01f)
-        assertEquals(1f, latticeEase(1f), 0.01f)
-    }
 
     @Test
     fun sendModeDragMapsToModes() {
@@ -291,7 +275,7 @@ class CodaWidgetsTest {
      * 渲染冒烟：只能放「静止态」的组件。
      *
      * Robolectric（PAUSED Looper）下 `shadowOf(looper).idle()` 会把 Compose 的帧回调一直跑下去，
-     * 任何无限动画（LatticeLoader 的时钟、StatusMark 的旋转弧、ProgressLog 的
+     * 任何无限动画（corner-dots 的帧循环、StatusMark 的旋转弧、ProgressLog 的
      * LinearProgressIndicator 不确定条、StrengthSlider 的 Max 档星点）都会让 IDLE() 永不返回。
      * 所以这里用 animating=false、status=done、finish() 后的日志等静止形态验证绘制不崩、有像素。
      */
@@ -311,7 +295,7 @@ class CodaWidgetsTest {
             }
         val ink =
             renderBlock {
-                LatticeLoader(animating = false)
+                CornerDots(state = CornerDotsState.THINK, animating = false)
                 StatusMark(status = "done")
                 SendModeStrip(SendModeState())
                 StrengthSlider(level = 0, onLevelChanged = {})

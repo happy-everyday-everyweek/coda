@@ -121,9 +121,10 @@ import kotlin.random.Random
 /*
  * 自定义控件迁移到 Jetpack Compose（#1136）。
  *
- * 这里放一组 Canvas 组件：点阵加载指示器（[LatticeLoader]）、任务状态标记（[StatusMark]）、
- * 发送模式条（[SendModeStrip]）、模型强度滑杆（[StrengthSlider]）、三段弧色块（[PaletteSwatch]）、
- * 活跃度热力图（[UsageHeatmap]）与进度日志（[ProgressLog]）。宠物相关拆到 CodaPetWidgets.kt，
+ * 这里放一组 Canvas 组件：任务状态标记（[StatusMark]）、发送模式条（[SendModeStrip]）、
+ * 模型强度滑杆（[StrengthSlider]）、三段弧色块（[PaletteSwatch]）、活跃度热力图
+ * （[UsageHeatmap]）与进度日志（[ProgressLog]）。加载指示器（六态 corner-dots）在
+ * CornerDots.kt / CornerDotsCanvas.kt；宠物相关拆到 CodaPetWidgets.kt，
  * Markdown 输入框拆到 CodaMarkdownEditor.kt，避免单个文件过长。
  *
  * 约定：
@@ -136,147 +137,7 @@ import kotlin.random.Random
 /** Material3 standard 曲线 cubic-bezier(.2, 0, 0, 1)，与 View 版 PathInterpolator 同曲线。 */
 internal val MotionM3: CubicBezierEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
-// ---------------------------------------------------------------------------------------------
-// LatticeLoader：3x3 点阵脉冲
-// ---------------------------------------------------------------------------------------------
-
-/**
- * 点阵脉冲的几何与节奏常量（与旧 LatticeLoaderView 一致，纯值便于测试/复用）。
- *
- * 与旧 View 一样，[D_MS] / [CYCLE_MS] 是 Float 毫秒量级参与相位回卷：单格错相 108ms、
- * 全程 864ms。
- */
-internal object LatticeTiming {
-    /** orbit 图案：按行主序的每格序号，-1 为洞（不参与动画）。 */
-    val cells: IntArray = intArrayOf(0, 1, 2, 7, -1, 3, 6, 5, 4)
-
-    /**
-     * 时钟一圈的时长（毫秒）：infiniteRepeatable 的 tween 要 Int，取 864ms 的整数倍（1000 圈），
-     * 回卷点与脉冲周期对齐（相位不跳），同时 Float 精度仍足够（ULP < 0.1ms）。
-     */
-    const val CLOCK_MS: Int = 864_000
-
-    /** 3 格 + 2 隙的总边长（dp）：3×6 + 2×2 = 22dp，与 View 版 onMeasure 一致。 */
-    const val BOX_DP: Float = 22f
-
-    /** 单格边长与格间距（dp）。 */
-    const val CELL_DP: Float = 6f
-    const val GAP_DP: Float = 2f
-
-    /** 单格错相时长与整圈时长（毫秒）。 */
-    const val D_MS: Float = 108f
-    const val CYCLE_MS: Float = 864f
-
-    /** 静止帧透明度（非峰值档）。 */
-    const val IDLE: Float = 0.15f
-}
-
-/**
- * Lattice 点阵脉冲指示器：3x3 网格按 orbit 图案（外圈顺时针、中心为洞）级联点亮。
- *
- * 动画参数复刻 react-bits 的 LatticeLoader：关键帧 0/100% 为 IDLE、18/42% 为峰值、
- * 62% 回到 IDLE，缓动 cubic-bezier(0.77, 0, 0.175, 1)。
- * [animating] 为 false 时停在静止帧（不跑时钟）。尺寸由外部 modifier 决定，默认 22dp。
- */
-@Composable
-@Suppress("FunctionName")
-fun LatticeLoader(
-    modifier: Modifier = Modifier,
-    color: Color = LocalContentColor.current,
-    animating: Boolean = true,
-) {
-    val timeMs: Long
-    if (animating) {
-        val transition = rememberInfiniteTransition(label = "lattice")
-        val tick by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec =
-                infiniteRepeatable(
-                    animation = tween(durationMillis = LatticeTiming.CLOCK_MS, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-            label = "lattice-clock",
-        )
-        timeMs = (tick * LatticeTiming.CLOCK_MS).toLong()
-    } else {
-        timeMs = 0L
-    }
-    Canvas(modifier.defaultSize(LatticeTiming.BOX_DP.dp)) {
-        val side = minOf(size.width, size.height)
-        if (side <= 0f) return@Canvas
-        // 按 22dp 的盒子等比缩放：View 版 3 格 + 2 隙 = 22dp，这里让格子铺满可用空间。
-        val design = LatticeTiming.BOX_DP.dp.toPx()
-        val scale = side / design
-        val cell = LatticeTiming.CELL_DP.dp.toPx() * scale
-        val gap = LatticeTiming.GAP_DP.dp.toPx() * scale
-        val radius = (cell * 0.25f).coerceAtLeast(1f)
-        var idx = 0
-        for (row in 0 until 3) {
-            for (col in 0 until 3) {
-                val unit = LatticeTiming.cells[idx]
-                idx++
-                val alpha = if (unit < 0) LatticeTiming.IDLE * 0.47f else latticeCellAlpha(timeMs, unit)
-                if (alpha <= 0.004f) continue
-                drawRoundRect(
-                    color = color,
-                    topLeft = Offset(col * (cell + gap), row * (cell + gap)),
-                    size = Size(cell, cell),
-                    cornerRadius = CornerRadius(radius, radius),
-                    alpha = alpha.coerceIn(0f, 1f),
-                )
-            }
-        }
-    }
-}
-
-/**
- * 单格在时刻 t（毫秒）的透明度。
- *
- * 相位全程留在 Long 域：Float 只有 24 位尾数，运行超过 ~4.6h 后 ms 级量化会占掉
- * 864ms 周期的一大截，长时常驻的脉冲会肉眼可见地抖动。回卷后再转 Float。
- */
-internal fun latticeCellAlpha(
-    t: Long,
-    unit: Int,
-): Float {
-    val ti = t - (unit * LatticeTiming.D_MS).toLong()
-    if (ti < 0L) return LatticeTiming.IDLE
-    return latticePulse((ti % LatticeTiming.CYCLE_MS.toLong()).toFloat() / LatticeTiming.CYCLE_MS)
-}
-
-/** 关键帧 0/100% IDLE、18/42% peak、62% IDLE。 */
-internal fun latticePulse(p: Float): Float =
-    when {
-        p < 0.18f -> LatticeTiming.IDLE + (1f - LatticeTiming.IDLE) * latticeEase(p / 0.18f)
-        p < 0.42f -> 1f
-        p < 0.62f -> 1f - (1f - LatticeTiming.IDLE) * latticeEase((p - 0.42f) / 0.2f)
-        else -> LatticeTiming.IDLE
-    }
-
-/** cubic-bezier(0.77, 0, 0.175, 1)：给定进度 x 返回对应插值（二分求解，与 View 版同算法）。 */
-internal fun latticeEase(x: Float): Float {
-    var lo = 0f
-    var hi = 1f
-    var t = x
-    repeat(16) {
-        t = (lo + hi) / 2f
-        if (latticeBezX(t) < x) lo = t else hi = t
-    }
-    return latticeBezY(t)
-}
-
-private fun latticeBezX(t: Float): Float {
-    val u = 1f - t
-    return 3f * u * u * t * 0.77f + 3f * u * t * t * 0.175f + t * t * t
-}
-
-private fun latticeBezY(t: Float): Float {
-    val u = 1f - t
-    return 3f * u * t * t + t * t * t
-}
-
-/** 没有外部尺寸约束时给组件一个默认尺寸（与旧 View 的 wrap_content 测量结果一致）。 */
+/** 没有外部尺寸约束时给组件一个默认尺寸（与旧 View 的 wrap_content 测量结果一致；StatusMark 等仍在用）。 */
 internal fun Modifier.defaultSize(size: androidx.compose.ui.unit.Dp): Modifier =
     this.then(Modifier.widthIn(min = size)).then(Modifier.heightIn(min = size))
 

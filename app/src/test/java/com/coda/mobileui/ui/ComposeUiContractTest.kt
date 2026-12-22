@@ -142,8 +142,17 @@ class ComposeUiContractTest {
         }
         // 纯逻辑被保留在新位置：这些是测试与调用方仍在用的 API，删了会编译失败，这里提前钉住。
         val widgets = main("java/com/coda/mobileui/ui/CodaWidgets.kt").readText()
-        listOf("fun LatticeLoader(", "fun StatusMark(", "object SendModeView", "object StrengthSliderView", "fun UsageHeatmap(")
+        listOf("fun StatusMark(", "object SendModeView", "object StrengthSliderView", "fun UsageHeatmap(")
             .forEach { api -> assertTrue("ui/CodaWidgets.kt 缺少迁移后的 $api", widgets.contains(api)) }
+        // 加载指示器已换成六态 corner-dots（#1137）：Compose 组件在 ui/CornerDotsCanvas.kt、
+        // 数学模型与状态机在 ui/CornerDots.kt；旧的 3x3 点阵加载器不应再留在 CodaWidgets.kt。
+        val dotsCanvas = main("java/com/coda/mobileui/ui/CornerDotsCanvas.kt").readText()
+        assertTrue("ui/CornerDotsCanvas.kt 缺少加载指示器组件 fun CornerDots(", dotsCanvas.contains("fun CornerDots("))
+        val dots = main("java/com/coda/mobileui/ui/CornerDots.kt").readText()
+        assertTrue("ui/CornerDots.kt 缺少状态枚举 CornerDotsState", dots.contains("enum class CornerDotsState"))
+        assertTrue("ui/CornerDots.kt 缺少状态机 CornerDotsMachine", dots.contains("class CornerDotsMachine"))
+        assertTrue("ui/CornerDots.kt 缺少工具 → 状态映射 cornerDotsStateForTool", dots.contains("fun cornerDotsStateForTool("))
+        assertFalse("旧 LatticeLoader 已删除，不应再留在 CodaWidgets.kt", widgets.contains("fun LatticeLoader("))
         val model = main("java/com/coda/mobileui/UsageHeatmapModel.kt").readText()
         assertTrue("热力图纯逻辑应留在 UsageHeatmapModel.kt", model.contains("object UsageHeatmapView"))
         val swatch = main("java/com/coda/mobileui/PaletteSwatchGeometry.kt").readText()

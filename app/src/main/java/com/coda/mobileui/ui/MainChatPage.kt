@@ -489,6 +489,13 @@ private fun MainReasoningBlock(
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
     val collapsed = state.reasoningCollapsed[messageId] ?: true
+    // 加载指示器的语义状态（corner-dots 六态）：流式期间跟着当前回合正在跑的工具走，
+    // 没有在跑的工具时显示「思考中」（THINK）；不流式时不画指示器。revision / streamRevision
+    // 是控制器数据的版本号，键上它们才能在工具状态变化时重新推导。
+    val dotsState =
+        remember(state.revision, state.streamRevision, streaming) {
+            cornerDotsStateForTurn(host.zc.messages.toList(), streaming)
+        }
     val start =
         remember(messageId) {
             host.reasoningStart.getOrPut(messageId) { host.reasoningStartFallback() }
@@ -518,7 +525,8 @@ private fun MainReasoningBlock(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (streaming) {
-                LatticeLoader(
+                CornerDots(
+                    state = dotsState,
                     modifier = Modifier.padding(end = 10.dp),
                     color = neutral,
                     animating = true,
@@ -565,7 +573,7 @@ private fun MainReasoningBlock(
     }
 }
 
-/** 「正在生成…」指示行：点阵脉冲 + 文字。 */
+/** 「正在生成…」指示行：corner-dots 六态指示器 + 文字。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 private fun MainRunningIndicator(
@@ -574,6 +582,11 @@ private fun MainRunningIndicator(
     neutral: Color,
 ) {
     val since = remember(state.runningSince) { state.runningSince ?: host.reasoningStartFallback() }
+    // 同一套推导：当前回合有在跑的工具就显示对应语义状态，否则 THINK。
+    val dotsState =
+        remember(state.revision, state.streamRevision) {
+            cornerDotsStateForTurn(host.zc.messages.toList(), host.zc.running)
+        }
     val elapsed by
         produceState(initialValue = System.currentTimeMillis() - since, since) {
             while (true) {
@@ -585,7 +598,12 @@ private fun MainRunningIndicator(
         modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LatticeLoader(modifier = Modifier.padding(end = 8.dp), color = neutral, animating = true)
+        CornerDots(
+            state = dotsState,
+            modifier = Modifier.padding(end = 8.dp),
+            color = neutral,
+            animating = true,
+        )
         Text(
             text = "正在生成… (${host.fmtDur(elapsed)})",
             fontSize = 12.sp,
@@ -593,6 +611,35 @@ private fun MainRunningIndicator(
         )
     }
 }
+
+/**
+ * 当前回合的 corner-dots 语义状态（纯函数，#1137）。
+ *
+ * - 控制器没在跑（[running] 为 false）→ [CornerDotsState.THINK]；
+ * - 否则只看「当前回合」：最后一个用户消息之后的消息（消息列表里没有用户消息时看全部）；
+ *   按顺序扫描其中的工具部件，取最后一个仍在进行（status 为 "running" 或 "scheduled"）
+ *   的工具，用 [cornerDotsStateForTool] 把工具名映射成语义状态（读文件 → READ、
+ *   写文件 → WRITE、搜索 → SEARCH、终端/其它 → CODE）；
+ * - 当前回合没有在跑的工具（只有已完成 / 失败的工具，或根本没有工具）→ THINK（思考中）。
+ */
+internal fun cornerDotsStateForTurn(
+    messages: List<ZMessage>,
+    running: Boolean,
+): CornerDotsState {
+    if (!running) return CornerDotsState.THINK
+    val lastUser = messages.indexOfLast { it.role == "user" }
+    val turn = if (lastUser >= 0) messages.subList(lastUser + 1, messages.size) else messages
+    var activeTool: String? = null
+    for (message in turn) {
+        for (part in message.parts) {
+            if (part is ZPart.ToolPart && part.status in ACTIVE_TOOL_STATUSES) activeTool = part.tool
+        }
+    }
+    return cornerDotsStateForTool(activeTool)
+}
+
+/** 工具部件「仍在进行」的状态值（与 [MainToolRow] 的显示口径一致）。 */
+private val ACTIVE_TOOL_STATUSES = setOf("running", "scheduled")
 
 /** 工具调用行：图标 + 名称 + 摘要 + 状态，点击打开详情或子代理。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
