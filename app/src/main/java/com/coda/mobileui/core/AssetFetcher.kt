@@ -217,6 +217,7 @@ internal object AssetFetcher {
                     ),
                     onProgress = onProgress?.let { p -> Downloader.Progress { d, t, _ -> p.onBytes(d, t) } },
                     cancel = cancel,
+                    onLog = onLog,
                 )
             val cost = System.currentTimeMillis() - t0
             when (res.kind) {

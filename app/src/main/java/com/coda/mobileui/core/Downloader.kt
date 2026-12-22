@@ -123,6 +123,7 @@ internal object Downloader {
         req: Request,
         onProgress: Progress? = null,
         cancel: Cancel? = null,
+        onLog: (String) -> Unit = {},
     ): Result {
         val target = req.out ?: return Result(DownloadOutcome.Kind.IO, detail = "未指定目标文件")
         if (cancel?.isCancelled == true) return Result(DownloadOutcome.Kind.CANCELLED)
@@ -298,7 +299,7 @@ internal object Downloader {
                     runCatching { sidecar.delete() }
                     runCatching { tmp.delete() }
                 }
-                return fetchChunked(req, target, tmp, sidecar, total, conn, onProgress, cancel)
+                return fetchChunked(req, target, tmp, sidecar, total, conn, onProgress, cancel, onLog)
             }
             // 续传时 hash 必须覆盖整个文件（已有字节 + 新字节），不能只算这一段。
             val pumped =
@@ -582,6 +583,7 @@ if (req.resume) {
         probeConn: HttpURLConnection,
         onProgress: Progress?,
         cancel: Cancel?,
+        onLog: (String) -> Unit = {},
     ): Result {
         val etag = probeConn.getHeaderField("ETag")
         val lastModified = probeConn.getHeaderField("Last-Modified")
@@ -662,6 +664,9 @@ if (req.resume) {
                 // 分块的 part 是稀疏文件，必须整份作废后从零全量重下。
                 AppLog.i(TAG, "源不支持 Range，退回单连接：${req.url}")
                 ResumeState.discard(tmp, sidecar)
+                // 同 URL 重下没有「换源」的 onLog 信号，用户只会看到百分比突然归零；
+                // 用原有日志行说明重下/降级状态（#1096：重试/降级不能无提示归零）。
+                onLog("源不支持分块续传，改为单连接重新下载…")
                 // 同一 URL 从头重下：先发一个 0 帧让 UI 重置该进度行的乱序基线（#1096），
                 // 否则重下的每一帧都会被当成旧帧丢弃，进度行停在上一轮的峰值。
                 reportRestart(onProgress, total)
@@ -887,6 +892,12 @@ if (req.resume) {
         }
     }
 
+    /**
+     * 测试注入的连接工厂：非 null 时 [open] 用它替代真实网络。
+     * 仅 JVM 单测用来驱动分块→单连接回退等真机难复现的路径（#1096）。
+     */
+    internal var openForTest: ((Request, Long) -> HttpURLConnection)? = null
+
     private fun open(
         req: Request,
         resumeFrom: Long = 0,
@@ -894,7 +905,7 @@ if (req.resume) {
         followRedirects: Boolean = true,
     ): HttpURLConnection {
         val c =
-            if (req.proxy != null) {
+            openForTest?.invoke(req, resumeFrom) ?: if (req.proxy != null) {
                 URL(req.url).openConnection(req.proxy)
             } else {
                 URL(req.url).openConnection()
