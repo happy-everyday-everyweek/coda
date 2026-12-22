@@ -116,6 +116,26 @@ object BrowserControl {
         if (enabled) ensureEngine() else destroyEngine()
     }
 
+    /**
+     * 引擎当前是否有实例（#1115）。
+     *
+     * 名字刻意不叫 Ready：引擎是懒启动的，false 是正常状态而不是错误，
+     * 下一条命令会自己建。名字若读作「能不能用」，后来的调用方容易把
+     * false 当成故障处理。
+     *
+     * 设置页的「引擎标识 · coda-webview」删掉之后，「开关开着、引擎却不在」
+     * 这个状态就没有任何出口了：那种情况下每条命令都回 backend_unavailable。
+     * 这里只暴露一个布尔，供开关副标题表达状态，不把实现细节（WebView）
+     * 写回界面。
+     *
+     * 注意这是**当前**存活状态，不是「曾经起来过」：`detachActivity()` 与
+     * `setEnabled(false)` 都会经 `destroyEngine()` 把 web 置空——旋转屏幕也是。
+     * 而引擎是**懒启动**的：进设置页不会重建它（只有 `attachActivity()` 与
+     * 运行中的命令会），所以副标题在「当前没有实例」时可能一直停在那里，
+     * 而下一条命令照样能起来。因此调用方不该把 false 说成故障。
+     */
+    fun hasEngineInstance(): Boolean = web != null
+
     /** 统计页面数据（缓存、Cookie 等）。 */
     fun pageTitle(): String = cachedTitle
 
