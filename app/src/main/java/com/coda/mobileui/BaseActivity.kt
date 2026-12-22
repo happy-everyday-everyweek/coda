@@ -37,6 +37,34 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
         if (!dynamicColor) {
             setTheme(SettingsStore.ACCENT_THEMES[store.accentIndex.coerceIn(SettingsStore.ACCENT_THEMES.indices)])
         }
+        // 任意种子色（路线 A）：自定义种子色生效时，有色角色由 PaletteColors 从生成的
+        // 色板里取，不再吸附到 8 档预设。色板在后台线程算（见 PaletteState），主线程只做
+        // 一次 volatile 读：没算好就先用回落色板渲染，算完再重建一次页面。
+        val seed =
+            if (dynamicColor) {
+                null
+            } else {
+                SettingsStore.accentArgb(store.customAccentHex)
+            }
+        if (seed != null) {
+            val key = PaletteState.Key(seed, store.paletteStyle, isDarkConfiguration())
+            val ready = PaletteState.paletteFor(key)
+            if (ready != null) {
+                PaletteState.activate(key, ready)
+            } else {
+                PaletteState.request(key) { palette ->
+                    PaletteState.activate(key, palette)
+                    runOnUiThread {
+                        // 页面可能已经销毁（用户返回了），只在还活着时重建；
+                        // 重建后 onCreate 会命中已算好的色板，不会再次 request。
+                        if (!isFinishing && !isDestroyed) recreate()
+                    }
+                }
+            }
+        } else {
+            // 预设色板 / 系统动态取色：清掉上一份种子色色板，取色回落主题属性。
+            PaletteState.clearActive()
+        }
         super.onCreate(savedInstanceState)
         if (dynamicColor) {
             DynamicColors.applyToActivityIfAvailable(this)
@@ -62,4 +90,9 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
         // 图标颜色跟随主色，每次进入页面同步一次，保证与设置一致。
         AppIconManager.apply(this, store.iconSlot)
     }
+
+    /** 当前配置是否深色（色板按明暗两套生成，必须用同一口径判定）。 */
+    private fun isDarkConfiguration(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
 }

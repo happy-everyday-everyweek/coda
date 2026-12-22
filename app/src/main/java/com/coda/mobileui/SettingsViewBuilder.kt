@@ -7,7 +7,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.shape.ShapeAppearanceModel
@@ -25,6 +24,29 @@ interface SettingsActionListener {
 }
 
 /**
+ * 设置行的最小高度（MD3 ListItem 规范，issue #1103）。
+ *
+ * 无副标题 56dp、带副标题 72dp；系统字号放大时按 fontScale 同步放大，
+ * 下限 48dp（最小触控目标，见 dimens.xml 的 touch_min）。
+ * 这里是"最小高"，标题自身换行或长副标题仍会把行撑得更高，不会被裁切。
+ * 抽成纯函数，便于在 JVM 单元测试里钉住这三个数字。
+ */
+internal object SettingsRowHeight {
+    // 规范数字用于纯 JVM 用例和 dimens 一致性校验；运行时统一读
+    // values/dimens.xml 的 settings_row_min_height_*，避免 XML 与代码手工同步。
+    const val SINGLE_LINE_DP = 56f
+    const val TWO_LINE_DP = 72f
+    const val FLOOR_DP = 48f
+
+    /** 基础像素高按 fontScale 放大，并以最小触控目标为下限。 */
+    fun scaledMinHeightPx(
+        basePx: Int,
+        fontScale: Float,
+        floorPx: Int,
+    ): Int = maxOf(floorPx, (basePx * fontScale + 0.5f).toInt())
+}
+
+/**
  * 设置行渲染。
  *
  * 形状对齐 Lawnchair 16 的 MD3 分组实现（PreferenceGroupItem）：
@@ -38,15 +60,13 @@ object SettingsViewBuilder {
         rows: List<SettingRow>,
         listener: SettingsActionListener? = null,
         /**
-         * 行内文字的水平内边距（像素）。
+         * 卡片自身的左右外边距（像素）。
          *
-         * 行本身不再自带左右 padding（见 view_settings_row.xml 的注释），
-         * 改由这里统一设置。这样「行内文字的左右缘」只由这一个数决定，
-         * 不再随宿主多套一层而叠加——之前卡片里是 24(卡片)+16(行) = 40dp，
-         * 而同一张卡片的标题在 24dp，视觉上内容偏右、标题相对偏左。
-         *
-         * 宿主在把自己的 content_padding_h 传进来时，行内文字与同容器的标题
-         * 天然落在同一条竖线上。
+         * 未传（-1）时取 settings_card_margin（16dp），用于没有外层留白的
+         * 页面容器（SettingsActivity / SettingsDetailActivity）。宿主在
+         * CodaSheet 里传 0：sheet 内容区已有 content_padding_h（16dp）留白，
+         * 卡片贴齐后，卡片内文字 = 内容区 16dp + 卡片内距 settings_card_text_inset
+         * (16dp) = 32dp；CodaSheet 会把标题/副标题同步缩进到同一竖线。
          *
          * 【位置必须在 onCategoryClick 之前】Kotlin 的尾随 lambda 只绑定最后一个
          * 参数。这个参数放在末尾时，`render(a, b, c) { ... }` 里的花括号会被当成
@@ -66,19 +86,27 @@ object SettingsViewBuilder {
         // 卡片内文字离卡片边缘的距离。这是卡片内部排版，与宿主留白无关，
         // 所以固定取值，不跟着 horizontalInsetPx 走（否则传 0 时文字贴边）。
         val cardTextInset = context.resources.getDimensionPixelSize(R.dimen.settings_card_text_inset)
-        // 行内水平内边距：
-        //
-        // 未显式指定时对齐**卡片外距**，而不是 content_padding_h：
-        // 设置主页面（page_container 自身没有左右 padding）里卡片靠 settings_card_margin
-        // 定位，若这里取 content_padding_h(20dp) 而卡片是 16dp，
-        // 分组标题就会比卡片多缩 4dp，两者对不齐。
-        // 在 CodaSheet 里调用方显式传 0，两侧一起归零，同样保持一致。
-        val insetH =
+        // 卡片自身的左右外距：未显式指定时取 settings_card_margin（16dp），
+        // 宿主在 CodaSheet 里调用时传 0，卡片贴齐 sheet 的 content_padding_h 留白。
+        val cardInset =
             if (horizontalInsetPx >= 0) {
                 horizontalInsetPx
             } else {
                 cardMargin
             }
+        // 分组标题的水平内边距对齐**行文字**而不是卡片边缘：
+        // = 卡片外距 + 卡片内距；带图标的 Category 组再加上图标和间隔（见下方
+        // 分组首行判断）。默认无图标 16 + 16 = 32dp；CodaSheet 里 0 + 16 = 16dp，
+        // 加上 sheet 内容区自身的 content_padding_h(16dp) 后同样是 32dp，
+        // 与 sheet 标题（CodaSheet.alignSheetTitleWithSettingsList）同一竖线。
+        val categoryIconInset =
+            context.resources.getDimensionPixelSize(R.dimen.settings_category_icon) +
+                context.resources.getDimensionPixelSize(R.dimen.settings_category_icon_gap)
+        // 记录卡片文字相对容器左缘的缩进（cardInset + cardTextInset），供 CodaSheet
+        // 把标题/副标题对齐到同一条竖线；重复 render 复用同一容器时覆盖为最新值，
+        // 不会残留旧值。CodaSheet 内嵌设置列表请传 horizontalInsetPx = 0，
+        // 否则缩进量会包含 cardInset，标题会按实际卡片文字位置对齐。
+        container.setTag(R.id.coda_settings_list, cardInset + cardTextInset)
 
         // 未知 kind 的 Custom 行 buildRow 只会返回 null，但在这之前它已经推进了
         // radioGroup、并把相邻行当成分组边界——不可见的行会悄悄切断单选互斥与卡片分组，
@@ -98,9 +126,19 @@ object SettingsViewBuilder {
                 radioGroup++
                 val header = inflater.inflate(R.layout.view_settings_header, container, false)
                 header.findViewById<TextView>(R.id.header_title).text = row.title
-                // 分组标题的水平位置也归 insetH 管。layout 里已经不再写死 32dp，
-                // 这里补上；否则它会贴到容器最左边，比卡片还靠外。
-                header.setPadding(insetH, header.paddingTop, insetH, header.paddingBottom)
+                // 分组首行决定标题缩进：Category 行带 24dp 图标 + 16dp 间隔，
+                // 标题按卡片外距 + 卡片内距 + 图标位对齐到分类文字左缘；
+                // 其余行（Value/Toggle/Radio，以及可见的 Custom 行：热力图、宠物舞台）
+                // 没有图标，按卡片外距 + 卡片内距。
+                // visibleRows 已过滤掉不可渲染的 Custom 行，直接取分组首行即可。
+                val firstContent =
+                    visibleRows
+                        .drop(index + 1)
+                        .takeWhile { it !is SettingRow.Header }
+                        .firstOrNull()
+                val headerInset =
+                    cardInset + cardTextInset + (if (firstContent is SettingRow.Category) categoryIconInset else 0)
+                header.setPadding(headerInset, header.paddingTop, headerInset, header.paddingBottom)
                 container.addView(header)
                 return@forEachIndexed
             }
@@ -127,35 +165,26 @@ object SettingsViewBuilder {
                 // 断开缝要跟卡片同宽：卡片此时可能有 0 或 16dp 的左右外距，
                 // 让缝也带上同样的外距，否则缝会比卡片宽出一截，
                 // 分组之间看起来就是「一条线横穿整屏」。
-                // insetH 已覆盖两种情况：显式传入时用它，未传（-1）时回落到卡片外距，
-                // 所以这里不能再按 horizontalInsetPx >= 0 判断，否则默认路径的缝会比卡片宽。
                 (gap.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
-                    lp.marginStart = insetH
-                    lp.marginEnd = insetH
+                    lp.marginStart = cardInset
+                    lp.marginEnd = cardInset
                     gap.layoutParams = lp
                 }
                 container.addView(gap)
             }
             val view =
-                buildRow(inflater, container, row, radioRows, listener, onCategoryClick, insetH, horizontalInsetPx, cardTextInset, radioGroup)
+                buildRow(inflater, container, row, radioRows, listener, onCategoryClick, cardTextInset, radioGroup)
                     ?: return@forEachIndexed
             if (!isCustom) applyGroupShape(view, corner, isFirstInGroup, isLastInGroup)
-            // 【两层缩进必须分开，这是本文件最容易搞错的地方】
-            //
-            //   第 1 层：卡片自身的左右外距 —— 决定卡片边缘与页面标题是否对齐。
-            //            由 horizontalInsetPx 管：传 0 表示「宿主已有留白，卡片贴齐」。
-            //   第 2 层：卡片内文字的内距 —— 决定文字离卡片边缘多远。
-            //            这是卡片内部排版，与宿主留白无关，必须是固定的独立值。
-            //
-            // 之前把第 2 层也绑到了 insetH，于是传 0 时文字直接贴住卡片边缘，
-            // 看上去像「没有左间距」。原始实现则把 16dp 写死在 XML 里，
-            // 于是传 0 时卡片外距仍多缩 16dp、与标题对不齐——两头都不对。
-            // 现在各管一层：内距恒为 cardTextInset，外距随参数归零。
+            // 两层缩进各管一层：卡片外距（cardInset）随宿主归零，
+            // 卡片内文字内距恒为 cardTextInset。分组标题按卡片外距 + 卡片内距
+            // （Category 组再加图标位）计算，因此无论默认路径还是 CodaSheet 路径，
+            // 标题左缘都与行文字一致。
             view.findViewById<View?>(R.id.row_inner)?.let { inner ->
                 inner.setPadding(cardTextInset, inner.paddingTop, cardTextInset, inner.paddingBottom)
             }
             // 卡片外距：显式传入的 inset（含 0 与任意非负值）都生效，
-            // 与分组标题的 insetH 对齐；未显式传入时保持布局默认。
+            // 与分组标题的 cardInset 对齐；未显式传入时保持布局默认。
             if (horizontalInsetPx >= 0) {
                 (view.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
                     lp.marginStart = horizontalInsetPx
@@ -189,19 +218,20 @@ object SettingsViewBuilder {
         radioRows: MutableList<Triple<View, MaterialRadioButton, Int>>,
         listener: SettingsActionListener?,
         onCategoryClick: ((String) -> Unit)?,
-        // 行内水平内边距与「是否需要清零卡片外距」由 render 算好后传进来。
+        // 卡片内文字内距由 render 算好后传进来；卡片外距由 render 统一设置，
+        // buildRow 不再接收 horizontalInsetPx。
         // 不能在这里直接引用 render 的局部量——buildRow 是独立函数，
-        // 看不到那边的 insetH / horizontalInsetPx（CI 报过 Unresolved reference）。
-        insetH: Int = -1,
-        horizontalInsetPx: Int = -1,
-        /** 卡片内文字内距。独立于 horizontalInsetPx，见 render 里的说明。 */
+        // 看不到那边的局部量（CI 报过 Unresolved reference）。
+        // cardTextInset：卡片内文字内距，独立于卡片外距，见 render 里的说明。
         cardTextInset: Int = 0,
-        /** 当前单选分组号，由 render 维护。 */
+        // 当前单选分组号，由 render 维护。
         radioGroup: Int = 0,
     ): View? =
         // Header 在 render 里提前处理，不会进到这里；不再保留不可达的 null 分支。
         when (row) {
-            is SettingRow.Header -> error("Header 由 render 直接处理，不应进入 buildRow")
+            is SettingRow.Header -> {
+                error("Header 由 render 直接处理，不应进入 buildRow")
+            }
 
             is SettingRow.Category -> {
                 inflater
@@ -211,11 +241,12 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.category_summary).text = row.summary
                         findViewById<ImageView>(R.id.category_icon).setImageResource(row.iconRes)
                         setOnClickListener { onCategoryClick?.invoke(row.page) }
-                        // 卡片内文字内距用固定值（不是 insetH），与 Value/Toggle 行完全同一套。
-                        // insetH 只管卡片外距与分组标题的水平位置。
+                        // 卡片内文字内距用固定值 cardTextInset，与 Value/Toggle 行完全同一套。
                         findViewById<View?>(R.id.category_inner)?.let { inner ->
                             inner.setPadding(cardTextInset, inner.paddingTop, cardTextInset, inner.paddingBottom)
                         }
+                        // 分类入口也是「标题 + 摘要」两行，与 Value/Toggle 用同一套最小高。
+                        applyRowMinHeight(findViewById(R.id.category_inner), hasSecondaryText = row.summary.isNotEmpty())
                         // 卡片外距由 render 统一按 horizontalInsetPx 设置，这里不再重复。
                     }
             }
@@ -231,6 +262,7 @@ object SettingsViewBuilder {
                             // 空白高度，行看起来像多了一段莫名间隙。
                             visibility = if (row.value.isEmpty()) View.GONE else View.VISIBLE
                         }
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.value.isNotEmpty())
                         if (row.key.isNotEmpty() && listener != null) {
                             setOnClickListener { listener.onValueClick(row.key) }
                         } else {
@@ -247,8 +279,12 @@ object SettingsViewBuilder {
                         findViewById<TextView>(R.id.row_title).text = row.title
                         findViewById<TextView>(R.id.row_subtitle).apply {
                             text = row.subtitle
-                            visibility = View.VISIBLE
+                            // 空副标题不占位：与 Value 行同口径（OCR #1127）。
+                            // 空 TextView 会带上 2dp marginTop 又多占一行，同组里凭空
+                            // 多出一段间隙，56dp 单行最小高也就失去意义。
+                            visibility = if (row.subtitle.isEmpty()) View.GONE else View.VISIBLE
                         }
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = row.subtitle.isNotEmpty())
                         val switch = findViewById<MaterialSwitch>(R.id.row_switch)
                         switch.visibility = View.VISIBLE
                         switch.isChecked = row.checked
@@ -281,6 +317,7 @@ object SettingsViewBuilder {
                         radio.isFocusable = false
                         setTag(R.id.tag_setting_key, row.key)
                         radioRows += Triple(this, radio, radioGroup)
+                        applyRowMinHeight(findViewById(R.id.row_inner), hasSecondaryText = false)
                     }
             }
 
@@ -300,7 +337,7 @@ object SettingsViewBuilder {
                             TextView(container.context).apply {
                                 text = "点方格查看当天用量"
                                 setTextColor(
-                                    MaterialColors.getColor(
+                                    PaletteColors.getColor(
                                         this,
                                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                                         android.graphics.Color.GRAY,
@@ -345,6 +382,30 @@ object SettingsViewBuilder {
     /** 该 Custom 行是否会真正渲染出视图；未知 kind 在 buildRow 里返回 null。 */
     private fun SettingRow.Custom.isRenderable(): Boolean =
         kind == SettingRow.Custom.KIND_HEATMAP || kind == SettingRow.Custom.KIND_PET_STAGE
+
+    /**
+     * 按 MD3 ListItem 规范设置行内容区的最小高度：无副标题 56dp、带副标题 72dp，
+     * 随系统 fontScale 放大，下限 touch_min（48dp）。基础值与 XML 共用
+     * dimens.xml 的 settings_row_min_height_*，见 [SettingsRowHeight]。
+     *
+     * [inner] 由调用方按 id 从布局取出（非空），布局里 id 缺失会直接抛出而不是静默失效。
+     */
+    private fun applyRowMinHeight(
+        inner: View,
+        hasSecondaryText: Boolean,
+    ) {
+        val res = inner.resources
+        val basePx =
+            res.getDimensionPixelSize(
+                if (hasSecondaryText) {
+                    R.dimen.settings_row_min_height_two_line
+                } else {
+                    R.dimen.settings_row_min_height_single
+                },
+            )
+        val floorPx = res.getDimensionPixelSize(R.dimen.touch_min)
+        inner.minimumHeight = SettingsRowHeight.scaledMinHeightPx(basePx, res.configuration.fontScale, floorPx)
+    }
 
     /** 组首只给上圆角、组末只给下圆角，组内其余行是直角。 */
     private fun applyGroupShape(

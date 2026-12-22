@@ -21,6 +21,14 @@
     <dimen name="touch_min">48dp</dimen>
 
     <!--
+        设置行最小高（MD3 ListItem）：无副标题 56dp、带副标题 72dp。
+        运行时 SettingsViewBuilder.applyRowMinHeight 读取这两个值，按系统
+        fontScale 放大，并以 touch_min（48dp）为下限。XML 与代码共用这一来源。
+    -->
+    <dimen name="settings_row_min_height_single">56dp</dimen>
+    <dimen name="settings_row_min_height_two_line">72dp</dimen>
+
+    <!--
         消息区左缘（#53）。
 
         之前 AI 正文 12dp、工具行与气泡 16dp，长对话里正文与紧跟其后的工具行
@@ -40,12 +48,13 @@
     <!-- 分组内相邻行之间的断开缝（与页面背景同色的细线）。 -->
     <dimen name="settings_card_gap">3dp</dimen>
     <!--
-        卡片左右外边距。
+        卡片左右外边距（= MD3 gutter 16dp）。
 
-        行为要与「标题文字」对齐，所以这里只负责卡片自身的左右间距；
-        卡片内文字的左缘 = 这个值 + 卡片内距（settings_card_text_inset）。
-        标题（detail_title / 卡片标题）的水平边距取的是
-        settings_card_margin + content_padding_h，见下面的 content_inset_total。
+        它只负责卡片自身的左右间距；卡片内文字的左缘 =
+        这个值 + 卡片内距（settings_card_text_inset）= 32dp。
+        顶部标题与无图标行的分组标题取同一个 content_inset_total（32dp），
+        与行文字严格对齐，而不是与卡片边缘（16dp）对齐；带 24dp 图标的
+        Category 行参见下方 settings_category_icon 的说明。
     -->
     <dimen name="settings_card_margin">16dp</dimen>
 
@@ -59,43 +68,47 @@
 
         这是设置卡片专用的内距，不要和 content_padding_h 混用：
         content_padding_h 管的是「一层容器」的留白（CodaSheet 内容区等），
-        这里管的是「卡片内部」的留白，两者职责不同、值也不同（16 vs 20）。
+        这里管的是「卡片内部」的留白，两者职责不同、值同为 16dp。
         使用处固定在 SettingsViewBuilder（row_inner / category_inner 的
         setPadding），改动这个值会直接影响所有设置卡片内文字的位置。
+
+        宿主为 CodaSheet 时卡片外距传 0（sheet 内容区已有 content_padding_h 的
+        16dp），卡片内距仍取本值，于是行文字落在 16+16=32dp；CodaSheet 会把
+        自己的标题/副标题同步缩进到 32dp，行文字与 sheet 标题左缘同一条竖线。
     -->
     <dimen name="settings_card_text_inset">16dp</dimen>
 
     <!--
-        行/段落的水平内边距。
-
-        这是「一层容器」的留白。之前这个值在四处各写了一遍：
-        CodaSheet 内容区 24dp、页脚 20dp、设置行自带 16dp、二级页标题 16dp。
-        结果是每个页面看起来的左右留白都不一样，而且行放进卡片后会叠加
-        （24+16 = 40dp），文字比同一容器的标题明显偏右。
-
-        现在统一成 20dp：比原来的 24dp 略窄（用户反馈「大部分页面都过于窄」），
-        又比 16dp 宽松，是两端折中。所有容器都引用它，行本身不再自带水平
-        padding（由 SettingsViewBuilder 统一设置），因此不会再叠加。
+        分类入口（SettingRow.Category）行首图标与文字间隔。
+        带图标的分类行，组内文字左缘 = 卡片外距 + 卡片内距 + 图标 + 间隔
+        （默认页面 16 + 16 + 24 + 16 = 72dp）；分组标题按同一竖线对齐
+        （见 SettingsViewBuilder.render 的 headerStart 计算）。
     -->
-    <dimen name="content_padding_h">20dp</dimen>
+    <dimen name="settings_category_icon">24dp</dimen>
+    <dimen name="settings_category_icon_gap">16dp</dimen>
 
     <!--
-        顶层标题的水平边距 = 卡片外距 + 行内边距。
+        行/段落的水平内边距，也是全局唯一 gutter 基准（MD3 标准 16dp）。
 
-        标题在最外层，它要让文字与卡片内的文字对齐，就必须把这两层都算进来。
-        写成一个具名 dimen 而不是让各处自己相加：以后调任何一个数，
-        标题都会自动跟着对齐，不会出现「改了行距忘了改标题」。
-
-        【⚠ 硬编码，必须手动同步】XML 不支持算术，本值不会自动跟随上两个量。
-        当前 36dp = settings_card_margin(16dp) + content_padding_h(20dp)。
-        改动上面任一值时，这里必须按新和值同步修改，否则标题与卡片文字错位。
-
-        【已知偏差】设置卡片内文字的左缘是
-        settings_card_margin + settings_card_text_inset = 32dp，比标题的
-        36dp 少 4dp（settings_card_text_inset 16dp ≠ content_padding_h 20dp）。
-        这是把「卡片内距」从 content_padding_h 拆出去后遗留的（commit 45339bce），
-        如需完全对齐，取一个方向统一两个内距值，而不是只改本值硬凑。
+        这是「一层容器」的留白：CodaSheet 内容区/标题/页脚、设置页卡片外距、
+        二级页标题右边距都引用它。之前 24dp 与 20dp 两套折中过，现在统一为
+        规范值 16dp；行本身不再自带水平 padding（由 SettingsViewBuilder
+        统一设置），因此不会与容器叠加成双倍缩进。
     -->
-    <dimen name="content_inset_total">36dp</dimen>
+    <dimen name="content_padding_h">16dp</dimen>
+
+    <!--
+        标题（分组标题 / 顶层标题 / 卡片内行文字）统一的左边距。
+
+        = settings_card_margin(16dp) + settings_card_text_inset(16dp) = 32dp。
+        分组标题（无图标行）、二级页 detail_title、设置主页标题、以及卡片内
+        行文字都用这个值，三者严格落在同一竖线；卡片自身左缘在 16dp（gutter），
+        不在 32dp。带 24dp 图标 + 16dp 间隔的 Category 行，其文字在卡片外距 +
+        卡片内距 + 图标 + 间隔（16dp + 16dp + 24dp + 16dp = 72dp），对应分组标题也按
+        SettingsViewBuilder 的分组首行判断同步加图标位，与分类文字同一竖线。
+        XML 不支持算术，本值需与上面两个 16dp 同步；改动任一个时按新和值
+        修改此处，且不要在注释里留旧偏差说明。
+    -->
+    <dimen name="content_inset_total">32dp</dimen>
 
 </resources>

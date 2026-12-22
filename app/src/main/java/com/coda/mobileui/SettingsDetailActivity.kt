@@ -43,7 +43,6 @@ import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -550,7 +549,7 @@ class SettingsDetailActivity :
             else -> {
                 // 日志页每次打开都重新统计，不读启动时的缓存快照。
                 // 静态页表现已为空（OCR low #829）：直接按 key 分派，不再查表。
-                if (pageKey == "logs") SettingsData.logsPage() else SettingsData.system(this)
+                if (pageKey == "logs") SettingsData.logsPage(this) else SettingsData.system(this)
             }
         }
     }
@@ -669,11 +668,20 @@ class SettingsDetailActivity :
             if (checked) enableWebUi() else disableWebUi()
             return
         }
-        if (key == "coda_bot_pet_animation") {
+        // key → 字段写入器：单一事实来源。加开关只改这张表，不会出现
+        // if 条件与 when 分支失配（编译通过、存了个没变的 profile、开关静默失效）。
+        val writeCodaBotToggle: ((com.coda.mobileui.personal.CodaBotProfile, Boolean) -> Unit)? =
+            when (key) {
+                "coda_bot_reply_paused" -> { p, v -> p.privateReplyPaused = v }
+                "coda_bot_pet_animation" -> { p, v -> p.petAnimation = v }
+                "kernel_debug_log" -> { p, v -> p.kernelDebugLog = v }
+                else -> null
+            }
+        if (writeCodaBotToggle != null) {
             val profile =
                 com.coda.mobileui.personal.CodaBotStore
                     .profile(this)
-            profile.petAnimation = checked
+            writeCodaBotToggle(profile, checked)
             com.coda.mobileui.personal.CodaBotStore
                 .saveProfile(this, profile)
             renderPage()
@@ -716,6 +724,12 @@ class SettingsDetailActivity :
             return
         }
         if (key == "phone_control_enable") {
+            // 第一次开启先讲一次安全边界（#1115）：原来这段常驻在设置页，
+            // 占掉半屏；关掉开关时不需要它，开关本身就是提示。
+            if (checked && !store.phoneControlNoticeDismissed) {
+                showPhoneControlNotice()
+                return
+            }
             applyPhoneControl(checked)
             return
         }
@@ -844,6 +858,10 @@ class SettingsDetailActivity :
 
             key == KEY_ACCENT -> {
                 pickAccent()
+            }
+
+            key == KEY_PALETTE_STYLE -> {
+                pickPaletteStyle()
             }
 
             key == KEY_FONT_SCALE -> {
@@ -1074,13 +1092,13 @@ class SettingsDetailActivity :
         val sheet = CodaSheet(this).title(title)
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
                 )
             val primary =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     androidx.appcompat.R.attr.colorPrimary,
                     neutral,
@@ -1313,7 +1331,7 @@ class SettingsDetailActivity :
                     text = it
                     textSize = 12f
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             com.google.android.material.R.attr.colorOnSurfaceVariant,
                             android.graphics.Color.GRAY,
@@ -1509,7 +1527,7 @@ class SettingsDetailActivity :
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 11f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurface,
                     android.graphics.Color.BLACK,
@@ -1598,7 +1616,7 @@ class SettingsDetailActivity :
                     return@runOnUiThread
                 }
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -1655,7 +1673,7 @@ class SettingsDetailActivity :
      */
     private fun showChatImportSources() {
         val neutral =
-            MaterialColors.getColor(
+            PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 android.graphics.Color.GRAY,
@@ -1728,7 +1746,7 @@ class SettingsDetailActivity :
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -1944,7 +1962,7 @@ class SettingsDetailActivity :
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 val chosen = pendingBackupCategories.toMutableSet()
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -2105,7 +2123,7 @@ class SettingsDetailActivity :
             this.text = text
             textSize = 13f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -2121,7 +2139,7 @@ class SettingsDetailActivity :
             this.text = text
             textSize = 13f
             setTextColor(
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -2141,7 +2159,7 @@ class SettingsDetailActivity :
             isAllCaps = false
             if (danger) {
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         androidx.appcompat.R.attr.colorError,
                         android.graphics.Color.RED,
@@ -2442,7 +2460,7 @@ class SettingsDetailActivity :
                 text = "等待浏览器中完成授权…"
                 textSize = 13f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -2463,7 +2481,7 @@ class SettingsDetailActivity :
                     text = dc.userCode
                     textSize = 28f
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             androidx.appcompat.R.attr.colorPrimary,
                             android.graphics.Color.WHITE,
@@ -2619,7 +2637,7 @@ class SettingsDetailActivity :
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     setTextColor(
-                        MaterialColors.getColor(
+                        PaletteColors.getColor(
                             this@SettingsDetailActivity,
                             com.google.android.material.R.attr.colorOnSurfaceVariant,
                             android.graphics.Color.GRAY,
@@ -3177,15 +3195,54 @@ class SettingsDetailActivity :
                 cell.background = accentSwatch(color, index == store.accentIndex && !store.autoColor)
                 cell.contentDescription = SettingsStore.ACCENT_NAMES[index]
                 cell.setOnClickListener {
+                    // 手动选色即关闭自动取色：并明确告诉用户，否则会以为选了却没生效
+                    // （自动取色开着时壁纸取色会盖过手动选择）。
+                    val wasAuto = store.autoColor
                     store.accentIndex = index
                     store.customAccentHex = ""
                     store.autoColor = false
                     sheet.dismiss()
+                    // 用 Toast 而不是 snack：紧跟着 recreate()，Snackbar 挂在旧视图树上
+                    // 会随 Activity 销毁立刻消失。
+                    if (wasAuto) {
+                        Toast.makeText(this@SettingsDetailActivity, "已关闭自动取色，改用所选主色", Toast.LENGTH_SHORT).show()
+                    }
                     recreate()
                 }
                 grid.addView(cell)
             }
             col.addView(grid)
+            // 当前自定义种子色的三段弧预览：让用户直接看到这套色板长什么样
+            // （纯色圆点看不出容器色与整体观感）。
+            SettingsStore.accentArgb(store.customAccentHex)?.let { seed ->
+                val row =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(16), dp(8), 0)
+                    }
+                row.addView(
+                    PaletteSwatchView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                        setSeed(seed, store.paletteStyle)
+                    },
+                )
+                row.addView(
+                    TextView(this).apply {
+                        text = "当前种子色预览 · ${PaletteStyleLabels.name(store.paletteStyle)}"
+                        textSize = 13f
+                        setPadding(dp(14), 0, 0, 0)
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+                col.addView(row)
+            }
             col.addView(
                 Button(this).apply {
                     text = getString(R.string.appearance_accent_custom)
@@ -3205,6 +3262,118 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
+    /**
+     * 配色风格选择：每种风格用三段弧预览**当前种子色**在该风格下的真实色板。
+     *
+     * 预览用的种子色：有自定义种子色就用它，否则用当前选中的预设色（让用户在没选
+     * 自定义色时也能看出风格差异）。色板在后台线程算，色块算完自动重绘。
+     */
+    private fun pickPaletteStyle() {
+        val seed = previewSeed()
+        val sheet = CodaSheet(this).title("配色风格")
+        sheet.content { col ->
+            if (store.autoColor) {
+                // 自动取色开着时系统壁纸取色会盖过种子色色板（BaseActivity 的 dynamicColor），
+                // 风格暂时不起作用——在页面上说明，别让用户以为点了没反应。
+                col.addView(
+                    TextView(this).apply {
+                        text = "自动取色已开启：配色风格只作用于手动选的主色，关闭自动取色后生效。"
+                        textSize = 12f
+                        setPadding(0, 0, 0, dp(8))
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+            }
+            com.coda.palette.PaletteStyle.entries.forEach { style ->
+                val selected = style == store.paletteStyle
+                val row =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(10), dp(4), dp(10))
+                        isClickable = true
+                    }
+                val swatch =
+                    PaletteSwatchView(this).apply {
+                        layoutParams =
+                            LinearLayout.LayoutParams(dp(44), dp(44))
+                        setSeed(seed, style)
+                    }
+                row.addView(swatch)
+                val texts =
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(14), 0, 0, 0)
+                    }
+                texts.addView(
+                    TextView(this).apply {
+                        text = PaletteStyleLabels.name(style)
+                        textSize = 16f
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurface,
+                                0xFF1B1B1B.toInt(),
+                            ),
+                        )
+                    },
+                )
+                texts.addView(
+                    TextView(this).apply {
+                        text = PaletteStyleLabels.description(style)
+                        textSize = 12f
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                                0xFF4A4A4A.toInt(),
+                            ),
+                        )
+                    },
+                )
+                row.addView(texts)
+                row.addView(
+                    TextView(this).apply {
+                        text = if (selected) "✓" else ""
+                        textSize = 18f
+                        setPadding(dp(14), 0, 0, 0)
+                        setTextColor(
+                            PaletteColors.getColor(
+                                this@SettingsDetailActivity,
+                                androidx.appcompat.R.attr.colorPrimary,
+                                0xFF6750A4.toInt(),
+                            ),
+                        )
+                    },
+                )
+                row.setOnClickListener {
+                    if (style == store.paletteStyle) {
+                        sheet.dismiss()
+                        return@setOnClickListener
+                    }
+                    store.paletteStyle = style
+                    sheet.dismiss()
+                    recreate()
+                }
+                col.addView(row)
+            }
+        }
+        sheet.show()
+    }
+
+    /** 三段弧预览用的种子色：自定义种子色优先，否则用当前预设色。 */
+    private fun previewSeed(): Int =
+        SettingsStore.accentArgb(store.customAccentHex)
+            ?: SettingsStore.ACCENT_COLORS[
+                store.accentIndex.coerceIn(SettingsStore.ACCENT_COLORS.indices),
+            ]
+
     /** 色板色块：圆形填充，选中时描边。 */
     private fun accentSwatch(
         color: Int,
@@ -3216,7 +3385,7 @@ class SettingsDetailActivity :
             if (selected) {
                 setStroke(
                     dp(3),
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurface,
                         color,
@@ -3260,10 +3429,16 @@ class SettingsDetailActivity :
                 return
             }
             val color = parsed.toInt() or 0xFF000000.toInt()
+            // 手动选色即关闭自动取色，并明确提示（自动取色开着时会盖过手动选择的颜色）。
+            val wasAuto = store.autoColor
             store.customAccentHex = "#" + expanded.uppercase()
             store.accentIndex = SettingsStore.nearestAccentIndex(color)
             store.autoColor = false
             s.dismiss()
+            // 同主色选择：紧跟着 recreate()，snack 会随旧视图树消失，改用 Toast。
+            if (wasAuto) {
+                Toast.makeText(this@SettingsDetailActivity, "已关闭自动取色，改用自定义种子色", Toast.LENGTH_SHORT).show()
+            }
             recreate()
         }
         if (into != null) {
@@ -3376,10 +3551,9 @@ class SettingsDetailActivity :
                 group,
                 rows,
                 // 这张列表已经在 CodaSheet 的 content 里，而 CodaSheet 本身
-                // 已经用 content_padding_h 做过左右留白。这里再套一层 20dp，
-                // 卡片文字就会比上面的标题多缩进 20dp——截图里「OpenAI 兼容」
-                // 与「添加供应商」标题没对齐就是这个原因。传 0 让卡片边缘
-                // 与标题落在同一条竖线。
+                // 已经用 content_padding_h（16dp）做过左右留白。这里传 0 让卡片
+                // 贴齐 sheet 留白：卡片内文字 = 内容区 16dp + settings_card_text_inset(16dp)
+                // = 32dp，CodaSheet 会把标题同步缩进到 32dp，落在同一条竖线。
                 horizontalInsetPx = 0,
                 listener =
                     object : SettingsActionListener {
@@ -3456,8 +3630,8 @@ class SettingsDetailActivity :
                                 OAuthSheet(this@SettingsDetailActivity, p).attachTo(sheet)
                             }
                         },
-                    // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h 留白；
-                    // 再传 20dp 会叠加成双倍缩进，卡片左缘与标题对不齐。
+                    // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h（16dp）留白；
+                    // 这里传 0 让卡片内文字（+16dp 卡片内距 = 32dp）与缩进后的 sheet 标题对齐。
                     horizontalInsetPx = 0,
                 )
             }
@@ -3688,8 +3862,8 @@ class SettingsDetailActivity :
                             }
                         }
                     },
-                // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h 留白；
-                // 再传 20dp 会叠加成双倍缩进，卡片左缘与标题对不齐。
+                // 本列表已在 CodaSheet 的内容区里，那层已有 content_padding_h（16dp）留白；
+                // 这里传 0 让卡片内文字（+16dp 卡片内距 = 32dp）与缩进后的 sheet 标题对齐。
                 horizontalInsetPx = 0,
             )
         }
@@ -4306,14 +4480,14 @@ class SettingsDetailActivity :
     }
 
     private fun onSurfaceColor(): Int =
-        MaterialColors.getColor(
+        PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurface,
             android.graphics.Color.BLACK,
         )
 
     private fun onSurfaceVariantColor(): Int =
-        MaterialColors.getColor(
+        PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurfaceVariant,
             android.graphics.Color.GRAY,
@@ -4333,7 +4507,7 @@ class SettingsDetailActivity :
             TextView(this).apply {
                 textSize = 14f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurface,
                         android.graphics.Color.BLACK,
@@ -4346,7 +4520,7 @@ class SettingsDetailActivity :
             TextView(this).apply {
                 textSize = 12f
                 setTextColor(
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this@SettingsDetailActivity,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -4539,7 +4713,7 @@ class SettingsDetailActivity :
                 )
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -4615,6 +4789,56 @@ class SettingsDetailActivity :
 
     // ------------------------------------------------------------ 手机控制
 
+    /**
+     * 手机控制首次开启前的一次性说明（#1115）。
+     *
+     * 原来「读取屏幕、点击、输入、滑动」这串能力说明常驻在开关副标题里，
+     * 与开关说的是同一件事。删掉之后真正需要用户知道的只剩一句：
+     * 开启后 Agent 能读屏并操作界面。其余（回环访问、令牌、默认关闭）
+     * 属实现细节，审查时判定没必要在卡片上再讲一遍。
+     * 勾「不再提示」后不再出现——启用成功时记住；取消/点外部时也记住（那是
+     * 对卡片的明确选择）。但启用**失败**时不留标记：开关没达成，安全说明还没
+     * 真正生效过，下次再点还应看到它。取消本身不会静默改开关状态。
+     */
+    private fun showPhoneControlNotice() {
+        var dontAskAgain = false
+        var applied = false
+        CodaSheet(this)
+            .compact()
+            .title("启用手机控制之前")
+            .content { col ->
+                col.addView(
+                    sheetBodyText("开启后，Agent 可以在对话中读取屏幕内容并执行点击、输入、滑动、截图。"),
+                )
+                col.addView(
+                    CheckBox(this).apply {
+                        text = "不再提示"
+                        minHeight = dp(48)
+                        setOnCheckedChangeListener { _, on -> dontAskAgain = on }
+                    },
+                )
+            }.secondaryAction("取消") { sheet -> sheet.dismiss() }
+            .primaryAction("启用") { sheet ->
+                // 退出动画期间按钮仍可点（视图要到 finishExit 才移除）：
+                // 双击会跑两遍 applyPhoneControl，重复 snack 与两次重启内核。
+                if (applied) return@primaryAction
+                applied = true
+                sheet.dismiss()
+                applyPhoneControl(true)
+                // 只有真的启用成功才算「说过并采纳了」：applyPhoneControl 失败时
+                // 开关没达成，用户会再点一次，那时卡片还得在（OCR #1127）。
+                if (dontAskAgain && PhoneControl.isEnabled(this)) {
+                    store.phoneControlNoticeDismissed = true
+                }
+            }.onDismiss {
+                // 勾了「不再提示」却没有选择启用（取消 / 点外部 / 返回）：那是用户
+                // 对这张卡片的明确选择，与「是否现在启用」是两件事，照样记住。
+                if (dontAskAgain && !applied) store.phoneControlNoticeDismissed = true
+                // 没有真的开启：开关已经被拨开，把它拉回真实状态。
+                if (!applied) renderPage()
+            }.show()
+    }
+
     /** 手机控制开关：启停本地 MCP 服务器、同步内核配置，并重启核心使配置生效。 */
     private fun applyPhoneControl(enable: Boolean) {
         val err = PhoneControl.applyEnabled(this, enable)
@@ -4678,7 +4902,7 @@ class SettingsDetailActivity :
                 .title(entry.event)
         sheet.content { col ->
             val neutral =
-                MaterialColors.getColor(
+                PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -4848,7 +5072,7 @@ class SettingsDetailActivity :
             .title("开源许可")
             .content { col ->
                 val neutral =
-                    MaterialColors.getColor(
+                    PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         android.graphics.Color.GRAY,
@@ -4928,6 +5152,40 @@ class SettingsDetailActivity :
             "coda_bot_persona_edit" -> {
                 codaBotTextSheet("人设", "描述它是谁、性格如何、如何和你说话", profile.persona, multiline = true) {
                     profile.persona = it
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
+            "coda_bot_reply_style" -> {
+                codaBotTextSheet(
+                    "回复口吻",
+                    "Bot 平时说话的风格；留空沿用内核默认",
+                    profile.replyStyle,
+                    multiline = true,
+                ) {
+                    profile.replyStyle = it
+                    com.coda.mobileui.personal.CodaBotStore
+                        .saveProfile(this, profile)
+                    renderPage()
+                }
+            }
+
+            "coda_bot_context_size" -> {
+                // 条数范围写成常量再拼进文案，避免以后改范围时UI文案和夹紧逻辑对不上。
+                val sizingMin = com.coda.mobileui.personal.CodaBotContextSize.MIN
+                val sizingMax = com.coda.mobileui.personal.CodaBotContextSize.MAX
+                codaBotNumberSheet(
+                    "上下文条数",
+                    "回复时参考的最近消息数量（$sizingMin–$sizingMax）",
+                    profile.privateContextSize,
+                    min = sizingMin,
+                    max = sizingMax,
+                ) { value ->
+                    // 范围已在卡片保存回调里校验过，这里直接赋值；
+                    // 落盘的兜底夹紧在 saveProfile 里，不在 UI 再夹一遍。
+                    profile.privateContextSize = value
                     com.coda.mobileui.personal.CodaBotStore
                         .saveProfile(this, profile)
                     renderPage()
@@ -5041,6 +5299,89 @@ class SettingsDetailActivity :
             .primaryAction("保存") { sheet ->
                 sheet.dismiss()
                 onSave(input.text.toString().trim())
+            }.show()
+    }
+
+    /** 数字类设置卡：与文字卡同一套半屏样式，只收整数。 */
+    private fun codaBotNumberSheet(
+        title: String,
+        subtitle: String,
+        initial: Int,
+        min: Int,
+        max: Int,
+        onSave: (Int) -> Unit,
+    ) {
+        val input =
+            EditText(this).apply {
+                setText(initial.toString())
+                setSelection(text.length)
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        // 校验文案必须画在卡片里：snack 挂在 android.R.id.content 上，而卡片是
+        // 追加到 decor 的独立一层，底部 snack 会被不透明面板整个压住（OCR 2 轮）。
+        val errorView =
+            TextView(this).apply {
+                // 跟随主题错误色（夜间是 #F2B8B5），与 sheetWideButton 的 danger 同一写法；
+                // 写死红色在深色模式下会与界面格格不入。
+                setTextColor(
+                    PaletteColors.getColor(
+                        this@SettingsDetailActivity,
+                        androidx.appcompat.R.attr.colorError,
+                        0xFFFF5252.toInt(),
+                    ),
+                )
+                visibility = View.GONE
+            }
+        CodaSheet(this)
+            .compact()
+            .title(title)
+            .subtitle(subtitle)
+            .content { col ->
+                col.addView(
+                    input,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(10) },
+                )
+                col.addView(
+                    errorView,
+                    LinearLayout
+                        .LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = dp(6) },
+                )
+            }.secondaryAction("取消") { it.dismiss() }
+            .primaryAction("保存") { sheet ->
+                // 空输入和纯数字但越界分开报，否则用户不知道是没填还是填错了；
+                // 越界在卡片内挡住并保留卡片，不关掉后悄悄夹紧——那样用户看不出值被改过。
+                fun fail(message: String) {
+                    errorView.text = message
+                    errorView.visibility = View.VISIBLE
+                }
+                val raw =
+                    input.text
+                        .toString()
+                        .trim()
+                if (raw.isEmpty()) {
+                    fail("请输入数字")
+                    return@primaryAction
+                }
+                // 用 Long 解析：超出 Int 范围的纯数字串（如 99999999999）也是数字，
+                // 应该落到范围提示，而不是笼统的「无效数字」。
+                val parsed = raw.toLongOrNull()
+                if (parsed == null) {
+                    fail("请输入有效数字")
+                    return@primaryAction
+                }
+                if (parsed !in min.toLong()..max.toLong()) {
+                    fail("请输入 $min–$max 之间的数字")
+                    return@primaryAction
+                }
+                sheet.dismiss()
+                onSave(parsed.toInt())
             }.show()
     }
 
@@ -5195,6 +5536,7 @@ class SettingsDetailActivity :
         /** 接入真实交互的设置键。 */
         const val KEY_AUTO_COLOR = "auto_color"
         const val KEY_ACCENT = "accent"
+        const val KEY_PALETTE_STYLE = "palette_style"
         const val KEY_FONT_SCALE = "font_scale"
         const val KEY_CODE_FONT_SIZE = "code_font_size"
         const val KEY_CODE_THEME_LIGHT = "code_theme_light"
