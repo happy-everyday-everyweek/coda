@@ -48,6 +48,11 @@ object Bg {
      * 现在改成：记录一条可见的溢出日志，然后**丢弃**这个任务。
      * 不用 queue.put 阻塞提交者——那会把主线程挂住，比丢任务更糟；
      * 也不用 caller-runs——那正是本条 Issue。丢弃有日志、有计数，可观测。
+     *
+     * 拒绝后必须抛出（同 AbortPolicy）：`ThreadPoolExecutor.execute()` 只有在处理器
+     * 抛异常时才会把「被拒」告诉调用方，否则它正常返回，[tryRun] 就永远分不清
+     * 「已排队」与「被丢弃」（OCR #922 high）。[run] 经 [tryRun] 的 catch 兜住，
+     * 对调用方可见的行为不变：任务照旧被丢弃，只是多了一条可判别的信号。
      */
     private val overflow = AtomicInteger(0)
 
@@ -67,8 +72,8 @@ object Bg {
                 val n = overflow.incrementAndGet()
                 AppLog.w(TAG, "后台队列已满，丢弃任务（累计 $n）")
             }
-            // 抛出被拒绝异常：tryRun 才能把「没提交成功」告诉调用方（比如 PaletteState
-            // 要据此清掉认领，否则该键永远卡在 inFlight 里等不到结果）。
+            // 拒绝后必须抛出，否则 execute() 正常返回，调用方无法区分「已排队」与「被丢弃」。
+            // PaletteState（据此清认领）与皮肤解析（tryRun 的 false 走重试）都依赖这条信号。
             throw RejectedExecutionException("后台任务被拒绝")
         }
     // 核心线程也要能被回收（OCR low #827）：corePoolSize == maximumPoolSize 时
@@ -103,11 +108,15 @@ object Bg {
         try {
             pool.execute {
                 // 单个任务抛异常不能带走进程：之前异常会从工作线程逃到默认处理器，直接杀进程。
-                // 连 Error（OOM、StackOverflowError）一起兜住，否则仍会走那条杀进程的路径。
+                // Exception 与 Error 分开兜：Error（OOM、StackOverflowError 等）不重试、
+                // 不吞栈，如实记 e 级日志后让线程继续存活，而不是让未捕获异常直接杀进程
+                // （OCR #922 medium）。
                 try {
                     block()
-                } catch (t: Throwable) {
-                    AppLog.e(TAG, "后台任务失败", t)
+                } catch (e: Exception) {
+                    AppLog.e(TAG, "后台任务失败", e)
+                } catch (e: Error) {
+                    AppLog.e(TAG, "后台任务发生 Error", e)
                 }
             }
             true

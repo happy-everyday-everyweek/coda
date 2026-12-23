@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,6 +103,7 @@ fun MarkdownEditor(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     renderEnabled: Boolean = true,
+    selectionEndTick: Int = 0,
 ) {
     val scheme = MaterialTheme.colorScheme
     val textStyle =
@@ -110,13 +112,18 @@ fun MarkdownEditor(
             fontSize = 16.sp,
             lineHeight = 22.sp,
         )
-    val styled =
-        remember(value, renderEnabled, scheme.onSurface, textStyle) {
-            markdownAnnotated(
-                text = value,
-                renderEnabled = renderEnabled,
-                baseStyle = textStyle,
-            )
+    // 视觉转换必须按 BasicTextField 传进来的当前文本渲染：不能在组合里先按外部 value
+    // 算好再塞进去（按键当帧 fieldValue.text 已变而外部 value 还没重组，文本与
+    // OffsetMapping 会对不上）。
+    val transform =
+        remember(renderEnabled, scheme.onSurface) {
+            MarkdownVisualTransformation { text ->
+                markdownAnnotated(
+                    text = text,
+                    renderEnabled = renderEnabled,
+                    baseStyle = textStyle,
+                )
+            }
         }
     // 输入状态自己持有 TextFieldValue：外部 value 变化时只同步文本并夹住选区，
     // 不重置光标（否则每敲一个字光标都会跳回开头/末尾，输入法组词也会被打断）。
@@ -125,6 +132,15 @@ fun MarkdownEditor(
         val start = fieldValue.selection.start.coerceIn(0, value.length)
         val end = fieldValue.selection.end.coerceIn(0, value.length)
         fieldValue = fieldValue.copy(text = value, selection = TextRange(start, end))
+    }
+    // 程序化回填（如首次载入磁盘正文）后把光标放到末尾，与旧 EditText 的
+    // setSelection(text.length) 一致；普通输入只同步文本、不重置光标。
+    // 用单调递增的 tick 触发，而不是 value 变化，避免外部同步文本时抢走用户光标。
+    if (selectionEndTick != 0) {
+        val target = selectionEndTick
+        LaunchedEffect(target) {
+            fieldValue = fieldValue.copy(selection = TextRange(fieldValue.text.length))
+        }
     }
     BasicTextField(
         value = fieldValue,
@@ -137,7 +153,7 @@ fun MarkdownEditor(
         },
         modifier = modifier.fillMaxWidth(),
         textStyle = textStyle,
-        visualTransformation = MarkdownVisualTransformation(styled),
+        visualTransformation = transform,
         cursorBrush = SolidColor(scheme.primary),
         decorationBox = { innerTextField -> innerTextField() },
     )
@@ -516,10 +532,24 @@ private fun mergeRanges(ranges: List<IntRange>): List<IntRange> {
  * 视觉转换：把纯文本渲染成 [MarkdownEditor] 算好的带样式文本（内容不变）。
  * 注：视觉转换是「显示层」的变换，内容与输入文本逐字相同，因此光标与组词不受影响。
  */
-private class MarkdownVisualTransformation(
-    private val styled: AnnotatedString,
+internal class MarkdownVisualTransformation(
+    private val render: (String) -> AnnotatedString,
 ) : androidx.compose.ui.text.input.VisualTransformation {
-    override fun filter(text: AnnotatedString): androidx.compose.ui.text.input.TransformedText =
-        androidx.compose.ui.text.input
+    private var lastText: String? = null
+    private var lastStyled: AnnotatedString? = null
+
+    override fun filter(text: AnnotatedString): androidx.compose.ui.text.input.TransformedText {
+        val raw = text.text
+        val styled =
+            if (raw == lastText) {
+                lastStyled!!
+            } else {
+                render(raw).also {
+                    lastText = raw
+                    lastStyled = it
+                }
+            }
+        return androidx.compose.ui.text.input
             .TransformedText(styled, androidx.compose.ui.text.input.OffsetMapping.Identity)
+    }
 }

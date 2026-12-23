@@ -280,6 +280,10 @@ fun MainWorkflowSheetContent(
     host: MainActivity,
     tool: ZPart.ToolPart,
     revision: MainSheetRevision,
+    // 从工作流卡片里点「查看输出」时：输出页在同一张卡里换页（#1097）。
+    // [backToWorkflow] 用来把那张卡换回工作流页。
+    sheet: ComposeCodaSheet,
+    backToWorkflow: (ComposeCodaSheet) -> Unit,
 ) {
     revision.value
     val scheme = MaterialTheme.colorScheme
@@ -333,12 +337,16 @@ fun MainWorkflowSheetContent(
                 if (onStep.isEmpty()) {
                     Text(text = "本步骤暂无子智能体记录", fontSize = 12.sp, color = neutral)
                 } else {
-                    onStep.forEach { a -> MainActorRow(host, a, run?.runId) }
+                    onStep.forEach { a ->
+                        MainActorRow(host, a, run?.runId, sheet, backToWorkflow)
+                    }
                 }
                 val others = actorsNow.filter { it.isActive && it.phaseName != currentNow?.name }
                 if (others.isNotEmpty()) {
                     MainSectionLabel("其它步骤仍在跑（${others.size}）")
-                    others.forEach { a -> MainActorRow(host, a, run?.runId) }
+                    others.forEach { a ->
+                        MainActorRow(host, a, run?.runId, sheet, backToWorkflow)
+                    }
                 }
                 val out = tool.output?.trim()
                 if (!out.isNullOrEmpty()) {
@@ -460,6 +468,10 @@ private fun MainActorRow(
     host: MainActivity,
     actor: com.coda.mobileui.core.ZWorkflowActor,
     runId: String?,
+    // 从工作流卡片里点「查看输出」时传那张卡：输出页在同一张卡里换页，
+    // 不再叠一张新卡（#1097）。[back] 用来把那张卡换回工作流页。
+    into: ComposeCodaSheet? = null,
+    back: ((ComposeCodaSheet) -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val primary = scheme.primary
@@ -479,7 +491,7 @@ private fun MainActorRow(
                     if (sessionId != null) {
                         Modifier
                             .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
-                            .clickable { host.showWorkflowActorOutput(actor, sessionId) }
+                            .clickable { host.showWorkflowActorOutput(actor, sessionId, into, back) }
                     } else {
                         Modifier
                     },

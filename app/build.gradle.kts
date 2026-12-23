@@ -238,8 +238,12 @@ dependencies {
 // 但 isIncludeAndroidResources=true 后单测需要打包 debug 资源，会触发
 // generateDebugPythonRequirementsAssets。该任务要求 build/python/pip/<variant> 目录存在
 // （平时由 installDebugPythonRequirements 创建），这里在执行前补建空目录，避免 CI 失败。
-tasks.matching { it.name.matches(Regex("generate\\w+PythonRequirementsAssets")) }.configureEach {
-    val variant = Regex("generate(\\w+)PythonRequirementsAssets").find(name)!!.groupValues[1]
+val pythonRequirementsAssets = Regex("generate(\\w+)PythonRequirementsAssets")
+tasks.matching { pythonRequirementsAssets.matches(it.name) }.configureEach {
+    val variant =
+        requireNotNull(pythonRequirementsAssets.find(name)) {
+            "任务名不符合 generate<Variant>PythonRequirementsAssets：$name"
+        }.groupValues[1]
     val pipDir = layout.buildDirectory.dir("python/pip/${variant.replaceFirstChar { it.lowercase() }}")
     doFirst { pipDir.get().asFile.mkdirs() }
 }

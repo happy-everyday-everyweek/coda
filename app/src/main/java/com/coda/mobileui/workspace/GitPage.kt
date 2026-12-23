@@ -155,6 +155,9 @@ class GitPage(
             canvas.selected = null
             rebuildControl()
         }
+        // 旧 build() 建好就刷一次控制卡：首次快照异步回来前也显示「正在读取仓库」，
+        // 而不是空着底部区域。
+        rebuildControl()
     }
 
     override fun onShown() {

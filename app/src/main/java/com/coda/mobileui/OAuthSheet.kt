@@ -79,6 +79,13 @@ class OAuthSheet(
     private var hostSheet: ComposeCodaSheet = sheet
     private val main = Handler(Looper.getMainLooper())
 
+    /**
+     * 已经挂过关闭清理的那张卡：navigate 换页不会清 onDismiss 链，来回换页会重复挂。
+     * 记的是卡片而不是布尔旗标：一旦将来对第二张卡再走 bindStepPage，布尔旗标会跳过注册，
+     * 那张卡关闭时 teardown 不执行（与旧 CodaSheet 的 OAuthSheet 同口径）。
+     */
+    private var teardownOn: ComposeCodaSheet? = null
+
     /** 授权步的子状态。 */
     private enum class AuthorizePhase {
         /** 正在装网关 / 发起登录：显示进度日志。 */
@@ -185,18 +192,44 @@ class OAuthSheet(
     private val needsRealm: Boolean
         get() = OAuthProviders.usesWorkBuddyGateway(provider.id)
 
+    /** 当前登录流程的代际：关闭回调只在仍是同一代时生效，旧一代的 teardown 不会作废新一轮流程。 */
+    private var flowGen = 0
+
+    /** 每轮登录开始时复位会话级状态：同一个实例关闭（closed=true）后再 show/attachTo 复用时不能沿用旧状态。 */
+    private fun resetFlow() {
+        flowGen++
+        closed = false
+        step = 0
+        phase = AuthorizePhase.PROGRESS
+        prepareFailed = false
+        progress = null
+        session = null
+        authorized = false
+        statusText = ""
+        models = emptyList()
+        webUrl = null
+        webTimedOut = false
+        realm = "cn"
+        polling = false
+        committing = false
+        cookiesCleared = false
+        authorizeEpoch++
+        webViewEpoch++
+        pollTick?.let { main.removeCallbacks(it) }
+        pollTick = null
+        cookieFallback?.let { main.removeCallbacks(it) }
+        cookieFallback = null
+        workers.clear()
+        teardownOn = null
+    }
+
     fun show() {
         hostSheet = sheet
+        resetFlow()
         primaryText = "继续"
         primaryBlock = primaryContinue
-        sheet
-            .title("添加 ${provider.name}")
-            .subtitle(provider.vendor)
-            .content(stepContent)
-            .primaryAction("继续", primaryContinue)
-            .secondaryAction("取消", primaryCancel)
-            .onDismiss { teardown() }
-            .show()
+        sheet.bindStepPage()
+        sheet.show()
     }
 
     /**
@@ -206,15 +239,30 @@ class OAuthSheet(
      */
     fun attachTo(target: ComposeCodaSheet) {
         hostSheet = target
+        resetFlow()
         primaryText = "继续"
         primaryBlock = primaryContinue
-        target.navigate {
-            title("添加 ${provider.name}")
-            subtitle(provider.vendor)
-            content(stepContent)
-            primaryAction("继续", primaryContinue)
-            secondaryAction("取消", primaryCancel)
-            onDismiss { teardown() }
+        target.navigate { bindStepPage() }
+    }
+
+    /**
+     * 当前这一步在卡片上长什么样（#1097）。
+     *
+     * show 与 attachTo 共用同一份描述：站点选择这类子页换回主流程时也用它复原，
+     * 三处各写一遍必然会有一步漏掉按钮或关闭回调。
+     */
+    private fun ComposeCodaSheet.bindStepPage() {
+        title("添加 ${provider.name}")
+        subtitle(provider.vendor)
+        content(stepContent)
+        primaryAction(primaryText, primaryBlock)
+        secondaryAction("取消", primaryCancel)
+        // onDismiss 是叠加链、navigate 也不清空它：站点选择来回换页会每次再挂一条。
+        // 同一张卡只注册一次（teardownOn 标识；换一轮流程时 resetFlow 清空）。
+        if (teardownOn !== this) {
+            teardownOn = this
+            val gen = flowGen
+            onDismiss { if (gen == flowGen) teardown() }
         }
     }
 
@@ -858,13 +906,7 @@ class OAuthSheet(
         val text = if (step == 2) "完成" else "继续"
         primaryText = text
         primaryBlock = primaryContinue
-        hostSheet.navigate {
-            title("添加 ${provider.name}")
-            subtitle(provider.vendor)
-            content(stepContent)
-            primaryAction(text, primaryContinue)
-            secondaryAction("取消", primaryCancel)
-        }
+        hostSheet.navigate { bindStepPage() }
     }
 
     /** 进入确认步：向网关要可用模型。 */
@@ -976,13 +1018,7 @@ class OAuthSheet(
         phase = AuthorizePhase.IDLE
         primaryText = "重新发起登录"
         primaryBlock = primaryRestartLogin
-        hostSheet.navigate {
-            title("添加 ${provider.name}")
-            subtitle(provider.vendor)
-            content(stepContent)
-            primaryAction("重新发起登录", primaryRestartLogin)
-            secondaryAction("取消", primaryCancel)
-        }
+        hostSheet.navigate { bindStepPage() }
     }
 
     /**
@@ -1102,36 +1138,49 @@ class OAuthSheet(
             }
         }
 
-    /** 打开站点选择卡：国内版 / 国际版二选一，选完回到免责声明页（状态驱动自动刷新）。 */
+    /**
+     * 打开站点选择页：国内版 / 国际版二选一，在同一张卡片里换页（#1097）。
+     *
+     * 原来另开一张选择卡，选完关掉再回免责声明页：卡片先收下去再撑回来，看着像重建。
+     * 点遮罩 / 按返回不该把整条登录流程收掉，用 onCloseRequest 退回主流程那一页。
+     */
     private fun openRealmPicker() {
-        val picker = ComposeCodaSheet(host)
-        picker
-            .title("登录站点")
-            .content {
-                SettingsList(
-                    rows =
-                        listOf(
-                            SettingRow.Value(REALM_CN, if (realm == "cn") "当前" else "", "realm_cn"),
-                            SettingRow.Value(REALM_GLOBAL, if (realm == "global") "当前" else "", "realm_global"),
-                        ),
-                    modifier = Modifier.fillMaxWidth(),
-                    listener =
-                        object : SettingsActionListener {
-                            override fun onRadioSelect(key: String) = Unit
+        hostSheet.navigate {
+            title("登录站点")
+            secondaryAction("返回") { it.navigate { bindStepPage() } }
+            onCloseRequest { hostSheet.navigate { bindStepPage() } }
+            content { RealmPickerContent() }
+        }
+    }
 
-                            override fun onToggleChange(
-                                key: String,
-                                checked: Boolean,
-                            ) = Unit
+    /** 站点选择页的内容（#1097）。 */
+    @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+    @Composable
+    private fun RealmPickerContent() {
+        SettingsList(
+            rows =
+                listOf(
+                    SettingRow.Value(REALM_CN, if (realm == "cn") "当前" else "", "realm_cn"),
+                    SettingRow.Value(REALM_GLOBAL, if (realm == "global") "当前" else "", "realm_global"),
+                ),
+            modifier = Modifier.fillMaxWidth(),
+            listener =
+                object : SettingsActionListener {
+                    override fun onRadioSelect(key: String) = Unit
 
-                            override fun onValueClick(key: String) {
-                                realm = if (key == "realm_global") "global" else "cn"
-                                picker.dismiss()
-                            }
-                        },
-                    horizontalInset = 0.dp,
-                )
-            }.show()
+                    override fun onToggleChange(
+                        key: String,
+                        checked: Boolean,
+                    ) = Unit
+
+                    override fun onValueClick(key: String) {
+                        realm = if (key == "realm_global") "global" else "cn"
+                        // 选完站点就回主流程那一页，同一张卡片换页（#1097）。
+                        hostSheet.navigate { bindStepPage() }
+                    }
+                },
+            horizontalInset = 0.dp,
+        )
     }
 
     /** 起一个登记在案的 daemon 后台线程；跑完（含被中断）后自行出列。 */

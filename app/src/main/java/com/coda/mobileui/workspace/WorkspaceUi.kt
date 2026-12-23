@@ -133,7 +133,7 @@ internal fun WsCardGroup(
                     Modifier
                         .fillMaxWidth()
                         .height(3.dp)
-                        .background(MaterialTheme.colorScheme.background),
+                        .background(MaterialTheme.colorScheme.surface),
                 )
             }
         }

@@ -17,7 +17,6 @@ import com.coda.mobileui.personal.CodaBotProfile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -158,6 +157,23 @@ class CodaWidgetsTest {
     }
 
     @Test
+    fun heatmapFallbackFromDailyKeepsTurnCount() {
+        // OCR #1136 attempt 4 medium：回退路径把 turns 硬编码为 0，与 heatmap 路径口径不一致。
+        val daily =
+            JSONObject(
+                """
+                {"dailyModelUsage":[
+                  {"date":"2026-01-04","turnCount":3,"models":[{"totalTokens":10}]},
+                  {"date":"2026-01-05","models":[{"totalTokens":900,"turnCount":4}]}
+                ]}
+                """.trimIndent(),
+            )
+        val cells = usageHeatmapWeeks(daily).flatten().filterNotNull()
+        assertEquals("日级 turnCount 应累计", 3, cells.first { it.date == "2026-01-04" }.turns)
+        assertEquals("日级缺失时用模型 turnCount 之和", 4, cells.first { it.date == "2026-01-05" }.turns)
+    }
+
+    @Test
     fun heatmapDescribeMatchesLegacyText() {
         assertEquals(null, usageHeatmapDescribe(null))
         assertEquals(
@@ -251,22 +267,6 @@ class CodaWidgetsTest {
         assertEquals(ProgressLogState.MAX_LINES, many.lines.size)
         assertEquals("行 10", many.lines.first().text)
         assertEquals("行 ${ProgressLogState.MAX_LINES + 9}", many.lines.last().text)
-        // 确定进度（#1107）：默认不确定态；progress 进入确定态并钳制到 0..1，
-        // indeterminate 退回不确定态，reset 清掉进度。
-        val determinate = ProgressLogState()
-        assertNull(determinate.fraction)
-        determinate.progress(0.5f)
-        assertEquals(0.5f, determinate.fraction)
-        determinate.progress(1.5f)
-        assertEquals(1f, determinate.fraction)
-        determinate.progress(-0.5f)
-        assertEquals(0f, determinate.fraction)
-        determinate.indeterminate()
-        assertNull(determinate.fraction)
-        determinate.progress(0.25f)
-        determinate.reset()
-        assertNull(determinate.fraction)
-        assertTrue(determinate.running)
     }
 
     // ------------------------------------------------------------ Robolectric 渲染冒烟

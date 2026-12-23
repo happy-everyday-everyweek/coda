@@ -286,7 +286,12 @@ internal class BotPageState(
         val incoming = !message.fromUser
         if (incoming && persist) {
             pet.showDone(profile.name + "：我在这儿")
-            if (!CodaBotStore.appendMessage(host, message)) toast("回复未能保存到本地历史")
+            // 落盘放后台线程：与 sendMessage 同口径，不在主线程写磁盘；失败提示回主线程弹。
+            Bg.run {
+                if (!CodaBotStore.appendMessage(host, message)) {
+                    host.runOnUiThread { toast("回复未能保存到本地历史") }
+                }
+            }
         }
     }
 
@@ -315,8 +320,11 @@ internal class BotPageState(
                 host.runOnUiThread { toast("消息未能保存到本地历史") }
             }
         }
+        val generation = runtimeGeneration
         runtime?.send(text, message.replyToId, message.id) { error ->
             host.runOnUiThread {
+                // 页面关闭/重开或运行时重建后，迟到的错误回调不能打到新一代页面（OCR medium）。
+                if (generation != runtimeGeneration) return@runOnUiThread
                 pet.showError(error)
                 toast(error)
             }

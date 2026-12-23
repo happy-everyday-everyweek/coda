@@ -51,7 +51,9 @@ import com.coda.mobileui.core.PetActor
 import com.coda.mobileui.core.PetMood
 import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.PixelGrid
+import com.coda.mobileui.core.SkinRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -97,11 +99,23 @@ private const val BUBBLE_CORNER_DP = 14f
 class PetBarState(
     context: Context,
 ) {
-    /** 当前皮肤（默认取设置里选的形象，资产缺失时回落默认）。 */
-    var skin: PetSkin by mutableStateOf(resolveSkinSafely(context, SettingsStore.get(context).petSkinId))
+    /**
+     * 当前皮肤（默认取设置里选的形象，资产缺失时回落默认）。
+     *
+     * 初始值是 [PetSkins.placeholder]（空调色板，不读盘）；真实皮肤由 [SkinRequest]
+     * 经 [PetSkins.resolveCooperatively] 解析后换上（#922 线程契约）。
+     */
+    var skin: PetSkin by mutableStateOf(PetSkins.placeholder)
+        private set
 
     /** 减少动态效果（[PetBar] 组合时从 SettingsStore.petReduceMotionEffective 同步）。 */
     var reduceMotion: Boolean by mutableStateOf(false)
+
+    /**
+     * 宠物动画器。皮肤变化时重建（旧 PetView.skin setter 同口径：清缓存、补回按住状态）。
+     * 不是线程安全的，只在主线程（组合）上使用。
+     */
+    internal var actor: PetActor = PetActor(skin).also { it.reduceMotion = reduceMotion }
 
     /** 当前情绪（宠物的表情）。 */
     val mood: PetMood
@@ -122,20 +136,25 @@ class PetBarState(
     internal var holding: Boolean by mutableStateOf(false)
         private set
 
-    /** 最近一次请求的皮肤 id：皮肤解析是阻塞 IO，放到后台线程做，回来时比对。 */
-    @Volatile
-    private var requestedSkinId: String = skin.id
+    /**
+     * 皮肤请求令牌（#1025 的 [SkinRequest]）：只有最新一次请求、且通过
+     * [PetSkinsThreadPolicy.shouldApply]（占位不覆盖已渲染的真实皮肤）的结果才落地。
+     */
+    private val skinRequest = SkinRequest()
 
     /**
-     * 宠物动画器。皮肤变化时重建（旧 PetView.skin setter 同口径：清缓存、补回按住状态）。
-     * 不是线程安全的，只在主线程（组合）上使用。
+     * 清字任务用的主线程 Handler。必须声明在 init 之前：init 里会发起皮肤请求，
+     * 后台线程解析完成后通过它回主线程（OCR high：构造期初始化顺序竞态）。
      */
-    internal var actor: PetActor = PetActor(skin).also { it.reduceMotion = reduceMotion }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 未到点的清字任务；[PetBar] 离开组合时调用它取消。 */
     internal var cancelPendingDismiss: (() -> Unit)? = null
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    init {
+        // 构造期不读盘：命中内存缓存时才同步交付，否则交给后台线程解析。
+        applySkin(context, SettingsStore.get(context).petSkinId)
+    }
 
     /**
      * 注入皮肤。
@@ -152,17 +171,7 @@ class PetBarState(
         accentSoft: Int = 0,
     ) {
         // 三个主题色参数保留签名（旧调用点会传），这里不使用：皮肤颜色全在 manifest 里。
-        requestedSkinId = skinId
-        val app = ctx.applicationContext
-        Thread {
-            val resolved = resolveSkinSafely(app, skinId)
-            mainHandler.post {
-                if (resolved.id == requestedSkinId && actor.skin !== resolved) setSkin(resolved)
-            }
-        }.apply {
-            name = "coda-pet-skin"
-            isDaemon = true
-        }.start()
+        skinRequest.request(ctx, skinId, current = { actor.skin }) { setSkin(it) }
     }
 
     /**
@@ -285,24 +294,6 @@ class PetBarState(
                 .takeIf { it.isNotEmpty() }
                 ?.let { actor.play(it) }
         }
-    }
-}
-
-/** 安全解析皮肤：解析失败（内置资产缺失等）时退回默认皮肤，不把异常抛到 UI 层。 */
-internal fun resolveSkinSafely(
-    ctx: Context,
-    id: String,
-): PetSkin {
-    val app = ctx.applicationContext
-    val first = runCatching { PetSkins.resolve(app, id) }
-    first.getOrNull()?.let { return it }
-    if (first.exceptionOrNull() != null) {
-        AppLog.w("CodaPet", "皮肤 $id 解析失败，回落到默认形象：${first.exceptionOrNull()?.message}")
-    }
-    val second = runCatching { PetSkins.resolve(app, PetSkins.defaultId) }
-    return second.getOrElse { e ->
-        // 默认皮肤都拿不到说明打包坏了：与旧 PetSkins.resolve 一致，抛出带上下文的信息。
-        throw IllegalStateException("内置皮肤资源缺失：${PetSkins.defaultId}", e)
     }
 }
 
@@ -634,15 +625,23 @@ private fun DrawScope.drawPetGlyph(
 // 供调用方使用的小助手
 // ---------------------------------------------------------------------------------------------
 
-/** 组合里按设置里的皮肤 id 取皮肤：后台线程解析（PetSkins.resolve 含阻塞 IO）。 */
+/**
+ * 组合里按设置里的皮肤 id 取皮肤（#922 线程契约）。
+ *
+ * 初值只读 [PetSkins] 的内存结果（主线程不读盘：命中缓存就用命中项，未就绪时是
+ * [PetSkins.placeholder]）；后台线程解析后经 [PetSkinsThreadPolicy.shouldApply]
+ * 过滤再换——占位（空调色板）不能盖掉已渲染的真实皮肤。
+ */
 @Composable
 fun rememberPetSkin(skinId: String): PetSkin {
     val context = LocalContext.current
-    val fallback = remember(skinId) { resolveSkinSafely(context, skinId) }
-    var skin by remember(skinId) { mutableStateOf(fallback) }
+    val app = context.applicationContext
+    var skin by remember(skinId) { mutableStateOf(PetSkins.resolve(app, skinId)) }
     LaunchedEffect(skinId) {
-        val resolved = withContext(Dispatchers.IO) { resolveSkinSafely(context, skinId) }
-        skin = resolved
+        val resolved =
+            runCatching { withContext(Dispatchers.IO) { PetSkins.resolve(app, skinId) } }
+                .getOrNull() ?: return@LaunchedEffect
+        if (PetSkinsThreadPolicy.shouldApply(skin, resolved)) skin = resolved
     }
     return skin
 }

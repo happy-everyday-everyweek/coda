@@ -15,6 +15,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -45,10 +46,17 @@ internal class GitCanvasState {
         const val INERTIA_MS = 520L
     }
 
-    /** 提交列表，顺序是 git log 给的拓扑序（新的在前）。 */
-    var commits: List<Git.Commit> = emptyList()
+    /**
+     * 提交列表，顺序是 git log 给的拓扑序（新的在前）。
+     *
+     * 必须是 Compose 状态：背景刷新写入后要触发画布重绘（视口不动时 clampOffsets
+     * 可能不改变 offset/scale，不能只靠那些状态触发失效）。
+     */
+    private var commitsState by mutableStateOf(emptyList<Git.Commit>())
+    var commits: List<Git.Commit>
+        get() = commitsState
         set(value) {
-            field = value
+            commitsState = value
             rebuildLanes()
             // 提交集变了，worldWidth/worldHeight 跟着变；不重新夹一次偏移，
             // 视口可能落在新图外面，刷新后只看到空白直到用户拖动。
@@ -68,13 +76,15 @@ internal class GitCanvasState {
         private set
 
     /** 需要突出显示的提交（合并目标的候选分支尖端）。 */
-    var candidates: Set<String> = emptySet()
+    var candidates: Set<String> by mutableStateOf(emptySet())
 
     /** 压暗非候选的行：进入"现在只该选这些"的步骤时用。渐变到目标值，不要瞬变。 */
-    var dimOthers: Boolean = false
+    private var dimOthersState by mutableStateOf(false)
+    var dimOthers: Boolean
+        get() = dimOthersState
         set(value) {
-            if (field == value) return
-            field = value
+            if (dimOthersState == value) return
+            dimOthersState = value
             dimTick++
         }
 
@@ -97,7 +107,7 @@ internal class GitCanvasState {
         }
 
     /** 合并完成之类的成功动作：在某个提交上放一次扩散环，给结果一个落点。 */
-    var pulseHash: String? = null
+    var pulseHash: String? by mutableStateOf(null)
         private set
     var pulseTick by mutableIntStateOf(0)
         private set

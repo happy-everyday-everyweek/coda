@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -47,7 +48,7 @@ internal class BackupProgressSheet(
     // 必须是 val：show() 是成员函数，普通构造参数在那里不可见。
     private val subtitle: String? = null,
 ) {
-    private val log = ProgressLogState()
+    private val log = BackupProgressState()
     private val sheet = ComposeCodaSheet(activity).title(title).compact()
 
     /** 「当前条目」那一行：原地更新，不追加。 */
@@ -242,7 +243,7 @@ internal class BackupProgressSheet(
 @Suppress("FunctionName")
 @Composable
 private fun BackupProgressBody(
-    state: ProgressLogState,
+    state: BackupProgressState,
     entry: String?,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -293,5 +294,69 @@ private fun BackupProgressBody(
                 modifier = Modifier.padding(top = 6.dp),
             )
         }
+    }
+}
+
+/** 进度日志的一行（本卡片私有，不依赖 `ui/CodaWidgets.kt` 的 `ProgressLogLine`）。 */
+private data class BackupProgressLine(
+    val text: String,
+    val emphasis: Boolean,
+)
+
+/**
+ * 进度卡片自己的状态（#1107）。
+ *
+ * 不放进 `ui/CodaWidgets.kt` 的 `ProgressLogState`：那个类型归 #1138（Compose 迁移）
+ * 唯一所有，两边同时改同一个类会在后续同步时互相覆盖。这里只需要「行 + 确定/不确定
+ * 进度」，独立一份即可，也顺带避免对 `ProgressLog` 的滚动行为产生耦合。
+ */
+private class BackupProgressState {
+    private val backing = mutableStateListOf<BackupProgressLine>()
+
+    val lines: List<BackupProgressLine> get() = backing
+
+    /** 是否还在展示进度条；[finish] 后为 false。 */
+    var running: Boolean by mutableStateOf(true)
+        private set
+
+    /** 确定态进度（0f..1f）；null 表示不确定态。 */
+    var fraction: Float? by mutableStateOf(null)
+        private set
+
+    /** 追加一行；空串/全空白忽略。超出 [MAX_LINES] 时从头部删。 */
+    fun append(
+        text: String,
+        emphasis: Boolean = false,
+    ) {
+        if (text.isBlank()) return
+        backing.add(BackupProgressLine(text, emphasis))
+        while (backing.size > MAX_LINES) backing.removeAt(0)
+    }
+
+    /** 过程结束：停掉进度条并移除它，只留日志。 */
+    fun finish() {
+        running = false
+    }
+
+    /** 切成确定进度并更新（钳制到 0..1）。总量未知时用 [indeterminate]。 */
+    fun progress(fraction: Float) {
+        this.fraction = fraction.coerceIn(0f, 1f)
+    }
+
+    /** 退回不确定态：总量未知时用，不能拿一个不动的 0% 冒充「有进度」。 */
+    fun indeterminate() {
+        fraction = null
+    }
+
+    /** 清除全部日志并恢复进度条（复用同一个 state 开始新一轮时用）。 */
+    fun reset() {
+        backing.clear()
+        fraction = null
+        running = true
+    }
+
+    companion object {
+        /** 保留的最大行数。再多也不会让视图无限长。 */
+        const val MAX_LINES: Int = 80
     }
 }

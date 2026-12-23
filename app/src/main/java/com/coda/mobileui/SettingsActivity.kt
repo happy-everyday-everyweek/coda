@@ -21,7 +21,10 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -45,6 +48,9 @@ class SettingsActivity : BaseActivity() {
 
     /** 底部提示（「更多」占位）。 */
     private val snackbarHostState = SnackbarHostState()
+
+    /** 刷新计数：从二级页返回（onResume）时自增，让首页分类的副标题/状态重新取数（OCR medium）。 */
+    private var homeRefreshTick by mutableIntStateOf(0)
     private val pageScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,11 +68,18 @@ class SettingsActivity : BaseActivity() {
         setCodaContent { _ -> SettingsHomeScreen() }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 二级页改过的设置在返回后要反映到首页副标题（配色风格、Coda Bot 形象名等）；
+        // 之前 rows 只 remember 一次，整场 Activity 生命周期都是旧快照（OCR medium）。
+        homeRefreshTick++
+    }
+
     /** 整页内容：顶栏（菜单 / 更多）+ 标题 + 设置分类列表。 */
     @Composable
     @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
     private fun SettingsHomeScreen() {
-        val rows = remember { SettingsData.home(this@SettingsActivity) }
+        val rows = remember(homeRefreshTick) { SettingsData.home(this@SettingsActivity) }
         Box(modifier = Modifier.fillMaxSize().codaSystemBarsInset()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
