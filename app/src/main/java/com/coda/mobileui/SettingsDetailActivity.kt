@@ -1083,43 +1083,64 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 半屏单选列表：点击项后自动关闭。 */
+    /**
+     * 半屏单选列表：点击项后自动关闭。
+     *
+     * 给了 [afterPick] 就把「选中之后去哪」交给它——多步流程（选事件 → 填命令、
+     * 选平台 → 授权）用它在同一张卡片里换页，不再关掉列表另开一张（#1097）。
+     */
     private fun sheetPickList(
-        title: String,
+        heading: String,
         options: List<String>,
         current: Int,
-        onPick: (Int) -> Unit,
+        afterPick: ((CodaSheet, Int) -> Unit)? = null,
+        onPick: (Int) -> Unit = {},
     ) {
-        val sheet = CodaSheet(this).title(title)
-        sheet.content { col ->
+        val sheet = CodaSheet(this)
+        sheet.bindPickListPage(heading, options, current, afterPick, onPick)
+        sheet.show()
+    }
+
+    /** [sheetPickList] 那一页的描述，单独拎出来给「换页回来」复用。 */
+    private fun CodaSheet.bindPickListPage(
+        heading: String,
+        options: List<String>,
+        current: Int,
+        afterPick: ((CodaSheet, Int) -> Unit)?,
+        onPick: (Int) -> Unit = {},
+    ) {
+        val sheet = this
+        title(heading)
+        content { col ->
+            col.removeAllViews()
             val neutral =
                 PaletteColors.getColor(
-                    this,
+                    this@SettingsDetailActivity,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
                 )
             val primary =
                 PaletteColors.getColor(
-                    this,
+                    this@SettingsDetailActivity,
                     androidx.appcompat.R.attr.colorPrimary,
                     neutral,
                 )
             options.forEachIndexed { index, label ->
                 col.addView(
-                    TextView(this).apply {
+                    TextView(this@SettingsDetailActivity).apply {
                         text = label
                         textSize = 16f
                         setTextColor(if (index == current) primary else neutral)
                         setPadding(dp(2), dp(14), dp(2), dp(14))
                         setOnClickListener {
                             onPick(index)
-                            sheet.dismiss()
+                            val next = afterPick
+                            if (next != null) next(sheet, index) else sheet.dismiss()
                         }
                     },
                 )
             }
         }
-        sheet.show()
     }
 
     /** 半屏确认卡片：紧凑模式 + 取消/确认双按钮。 */
@@ -1821,8 +1842,8 @@ class SettingsDetailActivity :
                     }.primaryAction("开始导入") { sheet ->
                         // 所有权移交导入线程后 dismiss 不得删包（OCR #820）。
                         handedOff = true
-                        sheet.dismiss()
-                        runChatImport(prepared)
+                        // 确认页 → 进度页是同一张卡片换页，不再关一张开一张（#1097）。
+                        runChatImport(prepared, sheet)
                     }.secondaryAction("取消") { it.dismiss() }
                     .onDismiss { if (!handedOff) prepared?.delete() }
                     .show()
@@ -1830,17 +1851,28 @@ class SettingsDetailActivity :
         }.start()
     }
 
-    /** 执行导入：逐会话建会话，进度与结果都落到界面上。包由确认页物化并移交。 */
-    private fun runChatImport(prepared: File?) {
+    /**
+     * 执行导入：逐会话建会话，进度与结果都落到界面上。包由确认页物化并移交。
+     *
+     * [into] 是确认页那张已经打开的卡片：给了就地换页（确认 → 进度 → 结果全程一张卡），
+     * 为空则新开一张（目前没有这种入口，保留给以后直接调用的场景）。
+     */
+    private fun runChatImport(
+        prepared: File?,
+        into: CodaSheet? = null,
+    ) {
         // 进行中不得再开一批（#813）：两个线程交错 createImportedSession
         // 会产出重复会话，第二批还会重置共享的取消标志。
         if (chatImportRunning) {
             snack("导入正在进行，请等它结束")
             prepared?.delete()
+            // 确认页已经交出去了（handedOff 不再删包），这里不能让它停在「开始导入」上。
+            into?.dismiss()
             return
         }
         if (prepared == null) {
             snack("导入包已失效，请重新选择文件")
+            into?.dismiss()
             return
         }
         chatImportRunning = true
@@ -1849,15 +1881,24 @@ class SettingsDetailActivity :
         // 进度用一张可反复 refresh 的卡片（OCR #820）：每会话一条 Toast 会把
         // 系统队列灌满，导入结束几分钟后还在弹「正在导入 x/y」。卡片同时提供
         // 取消入口——chatImportCancelled 原先没有任何置 true 的路径，纯死代码。
-        val progressSheet =
-            CodaSheet(this)
-                .title("导入聊天记录")
-                .content { col -> col.addView(sheetBodyText("正在导入…")) }
-                .secondaryAction("取消导入") {
-                    chatImportCancelled = true
-                    it.dismiss()
-                }
-        progressSheet.show()
+        val progressSheet = into ?: CodaSheet(this)
+        // 进度写成一行可原地改字的文本，不再每 500ms refreshContent 整块重建：
+        // 重建会把内容列清空重排，卡片高度跟着抖一下（#1097 要求 2）。
+        val progressText = sheetBodyText("正在导入…")
+        val progressPage: CodaSheet.() -> Unit = {
+            title("导入聊天记录")
+            content { col -> col.addView(progressText) }
+            secondaryAction("取消导入") {
+                chatImportCancelled = true
+                it.dismiss()
+            }
+        }
+        if (into != null) {
+            into.navigate(progressPage)
+        } else {
+            progressSheet.progressPage()
+            progressSheet.show()
+        }
         var lastProgressAt = 0L
         Thread {
             val report =
@@ -1869,11 +1910,9 @@ class SettingsDetailActivity :
                         if (done == total || now - lastProgressAt >= 500L) {
                             lastProgressAt = now
                             runOnUiThread {
+                                // 只改这一行的字，不重建内容列：进度条不会跳。
                                 if (!isFinishing && !isDestroyed && !chatImportCancelled) {
-                                    progressSheet.subtitle("$done/$total")
-                                    progressSheet.refreshContent { col ->
-                                        col.addView(sheetBodyText("正在导入 $done/$total"))
-                                    }
+                                    progressText.text = "正在导入 $done/$total"
                                 }
                             }
                         }
@@ -1883,24 +1922,23 @@ class SettingsDetailActivity :
                 )
             // 包用完即删（所有权在本线程）。
             runCatching { prepared.delete() }
-            runOnUiThread { progressSheet.dismiss() }
             // 无论成败都要清进行中标志；Activity 已销毁时也要清（字段随实例走，
             // 但标志置位与清除必须配对，否则同一实例上再也开不了导入）。
             chatImportRunning = false
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 controller.refreshSessions(null)
-                CodaSheet(this)
-                    .title("导入结果")
-                    .content { col ->
-                        col.addView(
-                            TextView(this).apply {
-                                text = report.summary()
-                                textSize = 14f
-                            },
-                        )
-                    }.primaryAction("知道了") { it.dismiss() }
-                    .show()
+                val summary = report.summary()
+                // 进度页 → 结果页：同一张卡片换页，不关掉再开一张（#1097）。
+                // 用户中途取消过的话卡片已经收了，那就照旧新开一张把结果交代清楚。
+                val resultPage: CodaSheet.() -> Unit = { bindImportResultPage(summary) }
+                if (progressSheet.isShowing) {
+                    progressSheet.navigate(resultPage)
+                } else {
+                    val fresh = CodaSheet(this@SettingsDetailActivity)
+                    fresh.resultPage()
+                    fresh.show()
+                }
             }
         }.start()
     }
@@ -2688,10 +2726,14 @@ class SettingsDetailActivity :
             sheet.content { col -> col.addView(sheetBodyText("正在加载分支与 PR…")) }
             sheet.show()
         }
+        // 换到克隆进度页之后，晚到的分支/PR 刷新不得再把进度页盖掉（OCR medium）：
+        // 原流程是关掉详情卡再开一张卡，refreshContent 落在已关的卡上是空操作。
+        var leftDetailPage = false
         // 克隆到工作区：仓库浏览的最后一公里。私有仓库凭容器内已同步的 hosts.yml 认证。
         sheet.primaryAction("克隆到工作区") { s ->
-            s.dismiss()
-            cloneRepoToWorkspace(repo)
+            // 详情页 → 克隆进度页是同一张卡片换页，不再关一张开一张（#1097）。
+            leftDetailPage = true
+            cloneRepoToWorkspace(repo, s)
         }
         var branches: List<com.coda.mobileui.core.GitHub.Branch>? = null
         var pulls: List<com.coda.mobileui.core.GitHub.Pull>? = null
@@ -2699,7 +2741,7 @@ class SettingsDetailActivity :
         var done = 0
 
         fun tryRender() {
-            if (done < 2) return
+            if (done < 2 || leftDetailPage) return
             val bs = branches
             val ps = pulls
             val fm = failMsg
@@ -2786,14 +2828,15 @@ class SettingsDetailActivity :
     /** 下载 Web UI 前端资产：半屏卡片展示进度，后台拉 GitHub Release。 */
     private fun downloadWebUiAssets() {
         val sheet = CodaSheet(this).title("下载 Web UI").subtitle("从 GitHub Release 拉取")
-        sheet.content { col -> col.addView(sheetBodyText("正在查询最新版本…")) }
+        // 进度行原地改字：下载回调很多次，每次 refreshContent 会清空内容列重排，
+        // 卡片高度跟着抖（#1097 要求 2）。
+        val progressText = sheetBodyText("正在查询最新版本…")
+        sheet.content { col -> col.addView(progressText) }
         sheet.show()
         Bg.run {
             val err =
                 WebUiHost.download(this) { text ->
-                    runOnUiThread {
-                        sheet.refreshContent { col -> col.addView(sheetBodyText(text)) }
-                    }
+                    runOnUiThread { progressText.text = text }
                 }
             // 版本号从 WebUiHost 读回，不依赖进度回调的临时变量跨线程传递。
             val version = WebUiHost.downloadedVersion(this)
@@ -2886,9 +2929,19 @@ class SettingsDetailActivity :
                         panel?.append("渠道：${checker.channelLabel}")
                     }
 
-                    // 有新版本就换成「发现新版本」那张卡，日志留着也没意义。
+                    // 有新版本：把「检查更新」这张卡就地换成「发现新版本」，不关卡片再开一张。
+                    // 原来这里是叠第二张卡（下面那张进度卡留在原地），关掉新卡会露出旧卡，
+                    // 看起来像卡片重建了一次（#1097）。
                     else -> {
-                        showUpdateSheet(r)
+                        // silent 已在上面的 if (silent) 分支里返回，走到这里 sheet 必然非空。
+                        val target = sheet ?: return@runOnUiThread
+                        if (target.isShowing) {
+                            target.navigate { bindUpdatePage(r) }
+                        } else {
+                            // 卡片在检查期间被用户关掉了：navigate 对已关的卡是空操作，
+                            // 别把「有新版本」这个结果吞掉，照旧弹一张新的（OCR medium）。
+                            showUpdateSheet(r)
+                        }
                     }
                 }
             }
@@ -2902,39 +2955,70 @@ class SettingsDetailActivity :
      * 不说清楚的话，dev 用户看到「正式发行版」会以为是降级。
      */
     private fun showUpdateSheet(r: com.coda.mobileui.core.UpdateChecker.Result) {
+        val sheet = CodaSheet(this)
+        sheet.bindUpdatePage(r)
+        sheet.show()
+    }
+
+    /** 导入结果页：确认页与（卡片被关后）新开页共用同一份描述。 */
+    private fun CodaSheet.bindImportResultPage(summary: String) {
+        title("导入结果")
+        primaryAction("知道了") { it.dismiss() }
+        content { col ->
+            col.addView(
+                TextView(this@SettingsDetailActivity).apply {
+                    text = summary
+                    textSize = 14f
+                },
+            )
+        }
+    }
+
+    /**
+     * 「发现新版本」这一页的描述。
+     *
+     * 抽成独立函数，是因为它有两个承载方式：静默检查时新开一张卡片（[showUpdateSheet]），
+     * 用户点「检查更新」时则在原来那张卡里换页（[checkUpdate]）——两种入口共用同一份
+     * 标题、内容与按钮，避免改一处漏一处（#1097）。
+     */
+    private fun CodaSheet.bindUpdatePage(r: com.coda.mobileui.core.UpdateChecker.Result) {
         val checker = com.coda.mobileui.core.UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
 
-        val sheet =
-            CodaSheet(this)
-                .title(if (SilentUpdater.takeReady() != null) "新版本已就绪" else "发现新版本")
-                .subtitle("${r.versionName} · $sizeMb")
-
         // 启动时很可能已经后台下好了，那就只差一次点击，不必再下一次。
+        // 只取一次：takeReady() 每次都要 stat 一遍包，标题和按钮各取一次会重复两次。
         val ready = SilentUpdater.takeReady()
+        title(if (ready != null) "新版本已就绪" else "发现新版本")
+        subtitle("${r.versionName} · $sizeMb")
+
         if (ready != null) {
-            // 必须先设按钮再 refresh：refreshContent 才会按当前字段重建底栏。
-            // 反过来写按钮永远不会出现（CodaSheet 的页脚只在 show/refresh 时构建）。
-            sheet.primaryAction("立即安装") { s ->
+            // 必须先设按钮再刷内容：CodaSheet 的页脚只在 show/refresh/navigate 时构建。
+            // 反过来写按钮永远不会出现。
+            primaryAction("立即安装") { s ->
                 val ok =
                     com.coda.mobileui.core.UpdateInstaller
-                        .install(this, ready.second)
-                s.refreshContent { col ->
-                    col.addView(
-                        sheetBodyText(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        ),
-                    )
+                        .install(this@SettingsDetailActivity, ready.second)
+                // 整页换掉（标题也要变），走 navigate 而不是 refreshContent（#1097）。
+                s.navigate {
+                    title(if (ok) "已交给系统安装" else "无法拉起安装器")
+                    content { col ->
+                        col.addView(
+                            sheetBodyText(
+                                if (ok) {
+                                    "已交给系统安装器，按提示完成安装。"
+                                } else {
+                                    "无法拉起安装器：请允许本应用「安装未知应用」。"
+                                },
+                            ),
+                        )
+                    }
+                    secondaryAction("知道了") { it.dismiss() }
                 }
             }
         } else {
-            sheet.primaryAction("下载并安装") { startUpdateDownload(it, r) }
+            primaryAction("下载并安装") { startUpdateDownload(it, r) }
         }
-        sheet.content { col ->
+        content { col ->
             if (r.crossesChannel) {
                 col.addView(
                     sheetBodyText(
@@ -2950,7 +3034,6 @@ class SettingsDetailActivity :
                 if (r.notes.length > 600) col.addView(sheetBodyText("…（说明过长已截断）"))
             }
         }
-        sheet.show()
     }
 
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
@@ -2965,21 +3048,34 @@ class SettingsDetailActivity :
     ) {
         val activity = this
         // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。
-        // 二次点击先取消上一轮（OCR r9 medium）：字段覆盖后旧循环无人能停。
-        updateDownloadCancel?.cancel()
+        // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
+        // 否则第二次会取消第一次下载再开一轮，用户看到的进度页会错乱（OCR medium）。
+        // 与 MainActivity.startUpdate 同一道守卫。
+        if (updateDownloadCancel != null) {
+            snack("已有下载在进行")
+            return
+        }
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
-        sheet.onDismiss { cancel.cancel() }
-        var panel: ProgressLogView? = null
+        sheet.onDismiss {
+            cancel.cancel()
+            if (updateDownloadCancel === cancel) updateDownloadCancel = null
+        }
+        // 面板先建好再换页：navigate 要等旧内容淡出（Motion.STANDARD）才跑新的内容块，
+        // 这期间下载已经开始。先建视图、写好第一行，换页只是把它挂上去。
+        val panel = ProgressLogView(activity)
+        panel.append("开始下载：版本 ${r.versionCode}（${r.versionName}）", emphasis = true)
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
         // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
         var progress: DownloadProgress.ProgressLine? = null
 
-        sheet.refreshContent { col ->
-            panel = ProgressLogView(activity)
-            col.addView(panel.view)
-            panel.append("开始下载：版本 ${r.versionCode}（${r.versionName}）", emphasis = true)
+        // 「发现新版本」→「正在下载」换的是整页（标题、按钮都要变），走 navigate 才有过渡。
+        sheet.navigate {
+            title("正在下载更新")
+            subtitle(r.versionName)
+            secondaryAction("取消") { it.dismiss() }
+            content { col -> col.addView(panel.view) }
         }
         Bg.run {
             val file =
@@ -2989,7 +3085,7 @@ class SettingsDetailActivity :
                     cancel = cancel,
                     onProgress = { done, total ->
                         runOnUiThread {
-                            val p = panel ?: return@runOnUiThread
+                            val p = panel
                             val line = progressLine
                             val tracker = progress
                             if (line != null && line.parent != null && tracker != null) {
@@ -3014,27 +3110,28 @@ class SettingsDetailActivity :
                             // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
                             progress = null
-                            panel?.append(msg)
+                            panel.append(msg)
                         }
                     },
                 )
             runOnUiThread {
+                if (updateDownloadCancel === cancel) updateDownloadCancel = null
                 if (file == null) {
-                    panel?.finish()
-                    panel?.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
+                    panel.finish()
+                    panel.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                     return@runOnUiThread
                 }
-                panel?.append("已下载并通过校验：${file.name}", emphasis = true)
-                panel?.finish()
+                panel.append("已下载并通过校验：${file.name}", emphasis = true)
+                panel.finish()
                 val ok =
                     com.coda.mobileui.core.UpdateInstaller
                         .install(activity, file)
                 if (ok) {
-                    panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
-                    panel?.append("安装完成后旧版本的下载包会自动清理。")
+                    panel.append("已交给系统安装器，按提示完成安装。", emphasis = true)
+                    panel.append("安装完成后旧版本的下载包会自动清理。")
                 } else {
-                    panel?.append("无法拉起安装器：请确认已允许本应用「安装未知应用」。", emphasis = true)
-                    panel?.append("文件位置：${file.absolutePath}")
+                    panel.append("无法拉起安装器：请确认已允许本应用「安装未知应用」。", emphasis = true)
+                    panel.append("文件位置：${file.absolutePath}")
                 }
             }
         }
@@ -3121,10 +3218,26 @@ class SettingsDetailActivity :
      * 克隆是网络操作（Git 层给了 10 分钟超时），整个过程在后台跑，卡片里给进度与
      * 结果。目标目录撞名时直接失败——仓库已存在时用户要的是提示，不是静默覆盖。
      */
-    private fun cloneRepoToWorkspace(repo: com.coda.mobileui.core.GitHub.Repo) {
-        val sheet = CodaSheet(this).title("克隆 ${repo.name}").subtitle(repo.fullName)
-        sheet.content { col -> col.addView(sheetBodyText("正在克隆到工作区…")) }
-        sheet.show()
+    private fun cloneRepoToWorkspace(
+        repo: com.coda.mobileui.core.GitHub.Repo,
+        into: CodaSheet? = null,
+    ) {
+        val sheet = into ?: CodaSheet(this)
+        // 状态行先建好：navigate 的过渡窗口内 refreshContent 会被 applyNextPage 整页
+        // 重建盖掉（快失败分支——目录已存在 / 环境不可用——几毫秒内就会撞上这个窗口，
+        // 用户会停在「正在克隆到工作区…」）。先建视图，失败时只改它的文本。
+        val statusText = sheetBodyText("正在克隆到工作区…")
+        val startPage: CodaSheet.() -> Unit = {
+            title("克隆 ${repo.name}")
+            subtitle(repo.fullName)
+            content { col -> col.addView(statusText) }
+        }
+        if (into != null) {
+            into.navigate(startPage)
+        } else {
+            sheet.startPage()
+            sheet.show()
+        }
         Bg.run {
             val target =
                 java.io.File(
@@ -3134,7 +3247,7 @@ class SettingsDetailActivity :
                 )
             if (target.exists()) {
                 runOnUiThread {
-                    sheet.refreshContent { col -> col.addView(sheetBodyText("目录已存在：${target.name}")) }
+                    statusText.text = "目录已存在：${target.name}"
                 }
                 return@run
             }
@@ -3143,7 +3256,7 @@ class SettingsDetailActivity :
                     .LinuxEnv(this)
             if (!env.isReady() && !env.ensureReady {}) {
                 runOnUiThread {
-                    sheet.refreshContent { col -> col.addView(sheetBodyText("Linux 环境不可用，无法克隆")) }
+                    statusText.text = "Linux 环境不可用，无法克隆"
                 }
                 return@run
             }
@@ -3516,12 +3629,22 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 选一个 OAuth 供应商，然后进授权面板。 */
+    /** 选一个 OAuth 供应商，然后进授权面板。选完在同一张卡片里换页（#1097）。 */
     private fun pickOAuthProvider() {
         val providers = OAuthProviders.all
-        sheetPickList("选择 OAuth 供应商", providers.map { it.name }, -1) { which ->
-            providers.getOrNull(which)?.let { OAuthSheet(this, it).show() }
-        }
+        sheetPickList(
+            "选择 OAuth 供应商",
+            providers.map { it.name },
+            -1,
+            afterPick = { sheet, which ->
+                val p = providers.getOrNull(which)
+                if (p == null) {
+                    sheet.dismiss()
+                } else {
+                    OAuthSheet(this, p).attachTo(sheet)
+                }
+            },
+        )
     }
 
     /**
@@ -3727,9 +3850,17 @@ class SettingsDetailActivity :
                 isChecked = existing?.supportsToolCall ?: true
             }
 
-        val typeSelector = apiTypeSelector(typeOfRecord) { typeOfRecord = it }
+        // 表单这一页的描述单独拎出来：接口类型选择器要从这一页换页出去、再换回来（#1097）。
+        // 变量先声明后赋值，是因为选择器要能反过来重建这一页。
+        var formPage: (CodaSheet.() -> Unit)? = null
+        val typeSelector =
+            apiTypeSelector(
+                typeOfRecord,
+                into = sheet,
+                back = { self -> formPage?.let { page -> self.navigate(page) } },
+            ) { typeOfRecord = it }
 
-        sheet.navigate {
+        formPage = {
             title(
                 when {
                     existing != null -> "编辑供应商"
@@ -3740,6 +3871,7 @@ class SettingsDetailActivity :
             subtitle("接口类型：$typeOfRecord")
             secondaryAction("取消") { it.dismiss() }
             content { col ->
+                col.removeAllViews()
                 col.addView(typeSelector)
                 col.addView(idInput)
                 col.addView(nameInput)
@@ -3809,6 +3941,14 @@ class SettingsDetailActivity :
                 }
             }
         }
+        if (sheet.isShowing) {
+            // 从「选类型」那张卡进来：同一张卡换页，不关卡片再开一张（#1097）。
+            sheet.navigate { formPage?.invoke(this) }
+        } else {
+            // 兜底：navigate 只对已显示的卡片有效，没显示就直接渲染再 show。
+            formPage?.invoke(sheet)
+            sheet.show()
+        }
     }
 
     /**
@@ -3875,9 +4015,14 @@ class SettingsDetailActivity :
 
     /**
      * 接口类型选择器。允许创建后再切换，避免选错一次就只能删掉重建。
+     *
+     * [into] 是承载编辑表单的那张卡片：给了就在同一张卡里换页选类型、选完换回来，
+     * 不再叠一张选择卡（#1097）。[back] 用来把表单那一页重建回去。
      */
     private fun apiTypeSelector(
         initial: String,
+        into: CodaSheet? = null,
+        back: ((CodaSheet) -> Unit)? = null,
         onChanged: (String) -> Unit,
     ): TextView {
         var current = initial
@@ -3892,25 +4037,42 @@ class SettingsDetailActivity :
                         "anthropic-messages" to "Anthropic 兼容（messages）",
                         "openai-responses" to "OpenAI Responses（responses）",
                     )
-                val sheet = CodaSheet(this@SettingsDetailActivity).title("接口类型")
-                sheet.content { col ->
-                    options.forEach { (value, label) ->
-                        col.addView(
-                            TextView(this@SettingsDetailActivity).apply {
-                                text = if (value == current) "$label · 当前" else label
-                                textSize = 15f
-                                setPadding(0, dp(12), 0, dp(12))
-                                setOnClickListener {
-                                    current = value
-                                    onChanged(value)
-                                    this@apply.text = "接口类型：$value（点击切换）"
-                                    sheet.dismiss()
-                                }
-                            },
-                        )
+                val sheet = into ?: CodaSheet(this@SettingsDetailActivity)
+                val pickPage: CodaSheet.() -> Unit = {
+                    title("接口类型")
+                    // 用户手势（遮罩/返回）退回表单那一页，而不是把整张编辑卡关掉：
+                    // 表单里已填的 ID/端点/密钥还在，误触一次不必全部重打。
+                    // 只有真的有上一页可退时才接管关闭手势：独立模式下若把 dismiss
+                    // 重定向给自己（dismiss → onCloseRequest → dismiss）会无限递归。
+                    if (back != null) onCloseRequest { back(sheet) }
+                    content { col ->
+                        col.removeAllViews()
+                        options.forEach { (value, label) ->
+                            col.addView(
+                                TextView(this@SettingsDetailActivity).apply row@{
+                                    text = if (value == current) "$label · 当前" else label
+                                    textSize = 15f
+                                    setPadding(0, dp(12), 0, dp(12))
+                                    setOnClickListener {
+                                        current = value
+                                        onChanged(value)
+                                        // 显式标到这一行上：外层还有一层 apply（选择器本身），
+                                        // 裸 this@apply 会有歧义（编译告警，语义也容易改错）。
+                                        this@row.text = "接口类型：$value（点击切换）"
+                                        // 选完回到表单那一页，同一张卡片换页（#1097）。
+                                        if (back != null) back(sheet) else sheet.dismiss()
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
-                sheet.show()
+                if (into != null) {
+                    into.navigate(pickPage)
+                } else {
+                    sheet.pickPage()
+                    sheet.show()
+                }
             }
         }
     }
@@ -4052,77 +4214,141 @@ class SettingsDetailActivity :
             }
 
         // 接口类型不再让用户手填：路由已经按类型决定了，多一个输入框只会被填错。
-        // 仍然留一行只读展示，方便排查。
-        val apiTypeLabel = apiTypeSelector(typeOfRecord) { typeOfRecord = it }
+        // 仍然留一行可点切换，方便排查（点开在同一张卡里换页，见 apiTypeSelector）。
+        var formPage: (CodaSheet.() -> Unit)? = null
+        val sheet = CodaSheet(this)
+        val apiTypeLabel =
+            apiTypeSelector(
+                typeOfRecord,
+                into = sheet,
+                back = { self -> formPage?.let { page -> self.navigate(page) } },
+            ) { typeOfRecord = it }
 
-        val sheet =
-            CodaSheet(this)
-                .title(
-                    when {
-                        existing != null -> "编辑供应商"
-                        kindOfRecord == ProviderStore.ProviderKind.ASR -> "添加 ASR 供应商"
-                        else -> "添加 LLM 供应商"
-                    },
-                ).secondaryAction("取消") { it.dismiss() }
-        if (existing != null) {
-            sheet.headerAction("删除") { s ->
-                // 就地换页到确认页，复用标准卡片切换动画。
-                confirmDeleteProvider(existing, into = s)
+        formPage = {
+            title(
+                when {
+                    existing != null -> "编辑供应商"
+                    kindOfRecord == ProviderStore.ProviderKind.ASR -> "添加 ASR 供应商"
+                    else -> "添加 LLM 供应商"
+                },
+            )
+            secondaryAction("取消") { it.dismiss() }
+            if (existing != null) {
+                headerAction("删除") { s ->
+                    // 就地换页到确认页，复用标准卡片切换动画。
+                    confirmDeleteProvider(existing, into = s)
+                }
             }
-        }
-        sheet.content { col ->
-            col.addView(apiTypeLabel)
-            col.addView(idInput)
-            col.addView(nameInput)
-            col.addView(urlInput)
-            col.addView(keyInput)
-            col.addView(modelsInput)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(contextInput)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(imageBox)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(videoBox)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(audioBox)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(pdfBox)
-            if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(toolBox)
-            // ASR 供应商多一个测试入口：录一段音直接打这个端点，
-            // 把识别结果或失败原因就地显示。聊天框不接这条通路，
-            // 所以这是唯一能验证配置是否可用的地方。
-            if (kindOfRecord == ProviderStore.ProviderKind.ASR) {
-                col.addView(
-                    TextView(this).apply {
-                        text = "填完保存后可用下方测试验证端点与密钥是否可用。"
-                        textSize = 12f
-                        setTextColor(onSurfaceVariantColor())
-                        setPadding(0, dp(8), 0, 0)
-                    },
-                )
-                val testBtn =
-                    com.google.android.material.button
-                        .MaterialButton(
-                            this,
-                            null,
-                            com.google.android.material.R.attr.materialButtonOutlinedStyle,
-                        ).apply {
-                            text = "保存并测试"
-                            setPadding(0, dp(4), 0, dp(4))
+            content { col ->
+                col.removeAllViews()
+                col.addView(apiTypeLabel)
+                col.addView(idInput)
+                col.addView(nameInput)
+                col.addView(urlInput)
+                col.addView(keyInput)
+                col.addView(modelsInput)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(contextInput)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(imageBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(videoBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(audioBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(pdfBox)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM) col.addView(toolBox)
+                // ASR 供应商多一个测试入口：录一段音直接打这个端点，
+                // 把识别结果或失败原因就地显示。聊天框不接这条通路，
+                // 所以这是唯一能验证配置是否可用的地方。
+                if (kindOfRecord == ProviderStore.ProviderKind.ASR) {
+                    col.addView(
+                        TextView(this@SettingsDetailActivity).apply {
+                            text = "填完保存后可用下方测试验证端点与密钥是否可用。"
+                            textSize = 12f
+                            setTextColor(onSurfaceVariantColor())
+                            setPadding(0, dp(8), 0, 0)
+                        },
+                    )
+                    val testBtn =
+                        com.google.android.material.button
+                            .MaterialButton(
+                                this@SettingsDetailActivity,
+                                null,
+                                com.google.android.material.R.attr.materialButtonOutlinedStyle,
+                            ).apply {
+                                text = "保存并测试"
+                                setPadding(0, dp(4), 0, dp(4))
+                            }
+                    testBtn.setOnClickListener {
+                        // 先落库再测：用户在表单里改过的端点/密钥应该立即生效，
+                        // 否则测的还是旧配置，结论没有意义。
+                        val id = idInput.text.toString().trim()
+                        val models =
+                            modelsInput.text
+                                .toString()
+                                .split(',', '，')
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .toMutableList()
+                        if (id.isEmpty() || models.isEmpty()) {
+                            snack("供应商 ID 与至少一个模型名不能为空")
+                            return@setOnClickListener
                         }
-                testBtn.setOnClickListener {
-                    // 先落库再测：用户在表单里改过的端点/密钥应该立即生效，
-                    // 否则测的还是旧配置，结论没有意义。
-                    val id = idInput.text.toString().trim()
-                    val models =
-                        modelsInput.text
-                            .toString()
-                            .split(',', '，')
-                            .map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                            .toMutableList()
-                    if (id.isEmpty() || models.isEmpty()) {
-                        snack("供应商 ID 与至少一个模型名不能为空")
-                        return@setOnClickListener
+                        val list = ProviderStore.load(this@SettingsDetailActivity)
+                        list.removeAll { it.id == id }
+                        val record =
+                            ProviderStore.Provider(
+                                id = id,
+                                name =
+                                    nameInput.text
+                                        .toString()
+                                        .trim()
+                                        .ifEmpty { id },
+                                apiType = typeOfRecord.ifEmpty { "openai-chat-completions" },
+                                baseUrl = ProviderStore.normalizeBaseUrl(urlInput.text.toString(), typeOfRecord),
+                                // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
+                                // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
+                                apiKey =
+                                    keyInput.text
+                                        .toString()
+                                        .trim()
+                                        .ifEmpty { "coda-no-key" },
+                                models = models,
+                                contextWindow =
+                                    contextInput.text
+                                        .toString()
+                                        .trim()
+                                        .toIntOrNull()
+                                        ?.coerceAtLeast(1)
+                                        ?: 200000,
+                                supportsImage = imageBox.isChecked,
+                                supportsVideo = videoBox.isChecked,
+                                supportsAudio = audioBox.isChecked,
+                                supportsPdf = pdfBox.isChecked,
+                                supportsToolCall = toolBox.isChecked,
+                                kind = kindOfRecord,
+                                origin = existing?.origin ?: ProviderStore.ProviderOrigin.MANUAL,
+                            )
+                        list.add(record)
+                        ProviderStore.save(this@SettingsDetailActivity, list)
+                        // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+                        SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
+                        startAsrTest(record)
                     }
-                    val list = ProviderStore.load(this)
+                    col.addView(testBtn)
+                }
+            }
+            primaryAction("保存") { s ->
+                val id = idInput.text.toString().trim()
+                val models =
+                    modelsInput.text
+                        .toString()
+                        .split(',', '，')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toMutableList()
+                if (id.isEmpty() || models.isEmpty()) {
+                    snack("供应商 ID 与至少一个模型名不能为空")
+                } else {
+                    val list = ProviderStore.load(this@SettingsDetailActivity)
                     list.removeAll { it.id == id }
-                    val record =
+                    list.add(
                         ProviderStore.Provider(
                             id = id,
                             name =
@@ -4153,74 +4379,22 @@ class SettingsDetailActivity :
                             supportsPdf = pdfBox.isChecked,
                             supportsToolCall = toolBox.isChecked,
                             kind = kindOfRecord,
+                            // 手填的一律是 MANUAL；OAuth 的那条由 OAuthLogin 落库时自己标 OAUTH，
+                            // 这里覆盖掉会把它降级成普通供应商，所以保留原值。
                             origin = existing?.origin ?: ProviderStore.ProviderOrigin.MANUAL,
-                        )
-                    list.add(record)
-                    ProviderStore.save(this, list)
+                        ),
+                    )
+                    ProviderStore.save(this@SettingsDetailActivity, list)
                     // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
                     SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
-                    startAsrTest(record)
+                    s.dismiss()
+                    applyProviderChange()
                 }
-                col.addView(testBtn)
             }
         }
-        sheet.primaryAction("保存") { s ->
-            val id = idInput.text.toString().trim()
-            val models =
-                modelsInput.text
-                    .toString()
-                    .split(',', '，')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .toMutableList()
-            if (id.isEmpty() || models.isEmpty()) {
-                snack("供应商 ID 与至少一个模型名不能为空")
-            } else {
-                val list = ProviderStore.load(this)
-                list.removeAll { it.id == id }
-                list.add(
-                    ProviderStore.Provider(
-                        id = id,
-                        name =
-                            nameInput.text
-                                .toString()
-                                .trim()
-                                .ifEmpty { id },
-                        apiType = typeOfRecord.ifEmpty { "openai-chat-completions" },
-                        baseUrl = ProviderStore.normalizeBaseUrl(urlInput.text.toString(), typeOfRecord),
-                        // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
-                        // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
-                        apiKey =
-                            keyInput.text
-                                .toString()
-                                .trim()
-                                .ifEmpty { "coda-no-key" },
-                        models = models,
-                        contextWindow =
-                            contextInput.text
-                                .toString()
-                                .trim()
-                                .toIntOrNull()
-                                ?.coerceAtLeast(1)
-                                ?: 200000,
-                        supportsImage = imageBox.isChecked,
-                        supportsVideo = videoBox.isChecked,
-                        supportsAudio = audioBox.isChecked,
-                        supportsPdf = pdfBox.isChecked,
-                        supportsToolCall = toolBox.isChecked,
-                        kind = kindOfRecord,
-                        // 手填的一律是 MANUAL；OAuth 的那条由 OAuthLogin 落库时自己标 OAUTH，
-                        // 这里覆盖掉会把它降级成普通供应商，所以保留原值。
-                        origin = existing?.origin ?: ProviderStore.ProviderOrigin.MANUAL,
-                    ),
-                )
-                ProviderStore.save(this, list)
-                // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-                SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
-                s.dismiss()
-                applyProviderChange()
-            }
-        }
+        // 这张卡还没显示过：直接按字段渲染再 show。navigate 只对已显示的卡片有效
+        // （它要靠现有的内容列做淡出），这里用它会静默什么都不做、卡片永远不出现。
+        formPage?.invoke(sheet)
         sheet.show()
     }
 
@@ -4267,15 +4441,10 @@ class SettingsDetailActivity :
 
                         override fun onValueClick(key: String) {
                             when (key) {
-                                "asr_live" -> {
-                                    sheet.dismiss()
-                                    startAsrTest(provider, live = true)
-                                }
+                                // 菜单 → 录音页是同一张卡片换页，不再关一张开一张（#1097）。
+                                "asr_live" -> startAsrTest(provider, live = true, into = sheet)
 
-                                "asr_once" -> {
-                                    sheet.dismiss()
-                                    startAsrTest(provider, live = false)
-                                }
+                                "asr_once" -> startAsrTest(provider, live = false, into = sheet)
                             }
                         }
                     },
@@ -4307,11 +4476,28 @@ class SettingsDetailActivity :
     /** 本页正在跑的识别任务；换页或取消时一起取消。 */
     private var asrJob: kotlinx.coroutines.Job? = null
 
+    /**
+     * 当前这一轮一次性识别的身份标记。
+     *
+     * 卡片被复用后 onDismiss 链会叠加（CodaSheet 的 onDismiss 是累加不是覆盖）：
+     * 上一轮的关闭回调还拿着 keepIdentifying=false，却读共享的 asrJob 字段，
+     * 会把新一轮正在跑的识别任务取消掉（OCR high）。只让属于当前这一轮的回调动手。
+     */
+    private var asrRunToken: Any? = null
+
     /** 权限申请返回后要接着测的供应商。 */
     private var pendingAsrTest: ProviderStore.Provider? = null
 
     /** 权限申请返回后要接着测的模式（实时 / 一次性）。 */
     private var pendingAsrLive: Boolean = false
+
+    /**
+     * 权限申请返回后要接着用的卡片。
+     *
+     * 菜单那张卡在等权限期间仍然开着（没有关掉），结果必须换到它里面，
+     * 否则会在菜单卡之上再叠一张录音卡——正是本 Issue 要消掉的「闪断 + 叠卡」。
+     */
+    private var pendingAsrSheet: CodaSheet? = null
 
     /**
      * ASR 测试主流程：要权限 → 交给 AsrClient。
@@ -4323,6 +4509,7 @@ class SettingsDetailActivity :
     private fun startAsrTest(
         provider: ProviderStore.Provider,
         live: Boolean = false,
+        into: CodaSheet? = null,
     ) {
         if (asrJob?.isActive == true) {
             snack("已有一个录音正在进行")
@@ -4333,6 +4520,9 @@ class SettingsDetailActivity :
         ) {
             pendingAsrTest = provider
             pendingAsrLive = live
+            // 卡片在等权限期间一直开着，回来时接着用同一张；已经关掉了就传 null，
+            // 让录音页自己新开一张（不能对已关闭的卡片 navigate，它会直接返回）。
+            pendingAsrSheet = into?.takeIf { it.isShowing }
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_ASR_AUDIO)
             return
         }
@@ -4342,18 +4532,19 @@ class SettingsDetailActivity :
             return
         }
         AppLog.i("AsrUi", "启动测试：provider=${provider.id} live=$live model=$model")
-        if (live) startLiveAsr(provider) else startOnceAsr(provider, model)
+        if (live) startLiveAsr(provider, into) else startOnceAsr(provider, model, into)
     }
 
     /** 一次性模式：录成 wav，停止后上传或推流。 */
     private fun startOnceAsr(
         provider: ProviderStore.Provider,
         model: String,
+        into: CodaSheet? = null,
     ) {
-        val sheet =
-            CodaSheet(this)
-                .title("录完再识别")
-                .subtitle(asrClient.describe(provider))
+        // 传进来的卡可能已被用户关掉：对已关的卡 navigate 是空操作，录音却在后台
+        // 开始了（没有界面也没有取消入口）。已关时改新开一张（OCR medium）。
+        val showIn = into?.takeIf { it.isShowing }
+        val sheet = showIn ?: CodaSheet(this)
         val statusText =
             TextView(this).apply {
                 text = "正在录音…说一句话后点「停止并识别」"
@@ -4361,35 +4552,68 @@ class SettingsDetailActivity :
                 setTextColor(onSurfaceColor())
                 setPadding(0, dp(8), 0, dp(8))
             }
-        sheet.content { col -> col.addView(statusText) }
         // 用信号控制「什么时候停」，而不是让 UI 直接碰录音器。
         val stop = kotlinx.coroutines.CompletableDeferred<Unit>()
+        // 这一轮的身份标记：卡片复用后 onDismiss 链会叠加，旧闭包不能拿共享 asrJob 去取消新一轮（OCR high）。
+        val runToken = Any()
+        asrRunToken = runToken
         // 任意关闭路径都要收尾：返回键 / 点卡片外区域不会走这两个按钮回调，
         // 之前那种情况下 stop 永不 complete，录音会一直跑到 MAX_RECORD_MS（#607）。
         // 用意图标记区分「停止并识别」与「其它关闭」：前者要留着任务去上传，
         // 只看 isActive 会把它一起取消掉。
         var keepIdentifying = false
-        sheet.secondaryAction("取消") { s ->
-            s.dismiss()
-            stop.complete(Unit)
-            asrJob?.cancel()
-            asrJob = null
-        }
-        sheet.primaryAction("停止并识别") { s ->
-            keepIdentifying = true
-            s.dismiss()
-            // 停止录音但不取消任务：让 transcribe 拿着已录到的音频去识别。
-            stop.complete(Unit)
-        }
-        sheet.onDismiss {
-            // 幂等：complete 对已完成的 Deferred 返回 false，cancel 对已结束的 Job 是空操作。
-            if (!keepIdentifying && asrJob?.isActive == true) {
+        val recordPage: CodaSheet.() -> Unit = {
+            title("录完再识别")
+            subtitle(asrClient.describe(provider))
+            content { col -> col.addView(statusText) }
+            secondaryAction("取消") { s ->
+                s.dismiss()
                 stop.complete(Unit)
                 asrJob?.cancel()
                 asrJob = null
             }
+            primaryAction("停止并识别") { s ->
+                keepIdentifying = true
+                // 停止录音但不取消任务：让 transcribe 拿着已录到的音频去识别。
+                stop.complete(Unit)
+                // 录音页 → 识别中：同一张卡片换页，不再关掉等结果页重新升上来（#1097）。
+                s.navigate {
+                    title("正在识别")
+                    subtitle(asrClient.describe(provider))
+                    content { col ->
+                        col.addView(
+                            TextView(this@SettingsDetailActivity).apply {
+                                text = "已录完，正在上传并识别…"
+                                textSize = 14f
+                                setTextColor(onSurfaceVariantColor())
+                                setPadding(0, dp(8), 0, dp(8))
+                            },
+                        )
+                    }
+                    secondaryAction("取消") {
+                        it.dismiss()
+                        asrJob?.cancel()
+                        asrJob = null
+                    }
+                }
+            }
+            onDismiss {
+                // 幂等：complete 对已完成的 Deferred 返回 false，cancel 对已结束的 Job 是空操作。
+                // 只对属于自己这一轮的回调生效：卡片被复用后 onDismiss 链叠加，
+                // 旧闭包不能拿共享 asrJob 字段取消新一轮的识别任务（OCR high）。
+                if (!keepIdentifying && asrRunToken === runToken && asrJob?.isActive == true) {
+                    stop.complete(Unit)
+                    asrJob?.cancel()
+                    asrJob = null
+                }
+            }
         }
-        sheet.show()
+        if (showIn != null) {
+            showIn.navigate(recordPage)
+        } else {
+            sheet.recordPage()
+            sheet.show()
+        }
         asrJob =
             asrScope.launch {
                 // 先记住自己这个 Job（OCR low #829）：无条件置 null 会把用户刚发起的
@@ -4404,17 +4628,20 @@ class SettingsDetailActivity :
                 // 任务结束就清掉引用，否则 isActive 残留会拦住下一次录音（#607）。
                 if (asrJob === self) asrJob = null
                 if (isFinishing || isDestroyed) return@launch
-                showAsrResult(provider, model, result)
+                // 结果页复用同一张卡片（「识别中」→「识别成功」），卡片全程不关。
+                showAsrResult(provider, model, result, into = sheet)
             }
     }
 
     /** 实时模式：边说边出字。collect 这个 Flow 就是「开始」，取消就是「停止」。 */
-    private fun startLiveAsr(provider: ProviderStore.Provider) {
+    private fun startLiveAsr(
+        provider: ProviderStore.Provider,
+        into: CodaSheet? = null,
+    ) {
         val model = provider.models.firstOrNull().orEmpty()
-        val sheet =
-            CodaSheet(this)
-                .title("实时识别")
-                .subtitle(asrClient.describe(provider))
+        // 同 startOnceAsr：传进来的卡已被关掉时不能依赖 navigate（空操作），改新开一张。
+        val showIn = into?.takeIf { it.isShowing }
+        val sheet = showIn ?: CodaSheet(this)
         val liveText =
             TextView(this).apply {
                 text = ""
@@ -4428,29 +4655,38 @@ class SettingsDetailActivity :
                 textSize = 12f
                 setTextColor(onSurfaceVariantColor())
             }
-        sheet.content { col ->
-            col.addView(liveText)
-            col.addView(statusText)
-        }
-        sheet.secondaryAction("取消") { s ->
-            s.dismiss()
-            asrJob?.cancel()
-            asrJob = null
-        }
-        sheet.primaryAction("结束") { s ->
-            s.dismiss()
-            // 取消 collect 即让 Flow 走 awaitClose，那里会收录音、关会话。
-            asrJob?.cancel()
-            asrJob = null
-        }
-        // 返回键 / 点卡片外区域同样要停：否则实时会话与麦克风会一直挂着（#607）。
-        sheet.onDismiss {
-            if (asrJob?.isActive == true) {
+        val livePage: CodaSheet.() -> Unit = {
+            title("实时识别")
+            subtitle(asrClient.describe(provider))
+            content { col ->
+                col.addView(liveText)
+                col.addView(statusText)
+            }
+            secondaryAction("取消") { s ->
+                s.dismiss()
                 asrJob?.cancel()
                 asrJob = null
             }
+            primaryAction("结束") { s ->
+                s.dismiss()
+                // 取消 collect 即让 Flow 走 awaitClose，那里会收录音、关会话。
+                asrJob?.cancel()
+                asrJob = null
+            }
+            // 返回键 / 点卡片外区域同样要停：否则实时会话与麦克风会一直挂着（#607）。
+            onDismiss {
+                if (asrJob?.isActive == true) {
+                    asrJob?.cancel()
+                    asrJob = null
+                }
+            }
         }
-        sheet.show()
+        if (showIn != null) {
+            showIn.navigate(livePage)
+        } else {
+            sheet.livePage()
+            sheet.show()
+        }
         asrJob =
             asrScope.launch {
                 // 已定稿的文本。中间结果每次都覆盖「最后一句」，不追加。
@@ -4477,6 +4713,7 @@ class SettingsDetailActivity :
                             provider,
                             model,
                             AsrTester.Result.Fail(e.message ?: e.javaClass.simpleName),
+                            into = sheet,
                         )
                     }
                 }
@@ -4502,11 +4739,8 @@ class SettingsDetailActivity :
         provider: ProviderStore.Provider,
         model: String,
         result: AsrTester.Result,
+        into: CodaSheet? = null,
     ) {
-        val sheet =
-            CodaSheet(this)
-                .title(if (result is AsrTester.Result.Ok) "识别成功" else "测试失败")
-                .subtitle("${provider.name} · ${model.ifEmpty { "未填模型" }}")
         val body =
             TextView(this).apply {
                 textSize = 14f
@@ -4542,18 +4776,30 @@ class SettingsDetailActivity :
                 meta.text = "端点 ${AsrTester.endpoint(provider.baseUrl)}"
             }
         }
-        sheet.content { col ->
-            col.addView(body)
-            col.addView(meta)
-        }
-        sheet.primaryAction("知道了") { it.dismiss() }
-        if (result is AsrTester.Result.Ok) {
-            sheet.secondaryAction("重测") { s ->
-                s.dismiss()
-                startAsrTest(provider)
+        val resultPage: CodaSheet.() -> Unit = {
+            title(if (result is AsrTester.Result.Ok) "识别成功" else "测试失败")
+            subtitle("${provider.name} · ${model.ifEmpty { "未填模型" }}")
+            content { col ->
+                col.addView(body)
+                col.addView(meta)
+            }
+            primaryAction("知道了") { it.dismiss() }
+            if (result is AsrTester.Result.Ok) {
+                secondaryAction("重测") { s ->
+                    // 结果页 → 录音页还是同一张卡片（#1097）。
+                    startAsrTest(provider, into = s)
+                }
             }
         }
-        sheet.show()
+        // 卡片在「正在识别」期间被用户关掉了的话（navigate 对已关的卡是空操作），
+        // 照 runChatImport 的兜底新开一张把结果交代清楚，别把识别结果丢了。
+        if (into != null && into.isShowing) {
+            into.navigate(resultPage)
+        } else {
+            val fresh = CodaSheet(this@SettingsDetailActivity)
+            fresh.resultPage()
+            fresh.show()
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -4569,8 +4815,10 @@ class SettingsDetailActivity :
         val granted =
             grantResults.isNotEmpty() &&
                 grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val into = pendingAsrSheet
+        pendingAsrSheet = null
         if (granted) {
-            startAsrTest(target, pendingAsrLive)
+            startAsrTest(target, pendingAsrLive, into?.takeIf { it.isShowing })
         } else {
             showAsrResult(
                 target,
@@ -4578,6 +4826,7 @@ class SettingsDetailActivity :
                 AsrTester.Result.Fail(
                     "没有录音权限。测试必须现场录音，请在系统设置里允许本应用录音后重试。",
                 ),
+                into = into?.takeIf { it.isShowing },
             )
         }
     }
@@ -4969,16 +5218,22 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 新建钩子：先选事件，再填命令。 */
+    /** 新建钩子：先选事件，再填命令。两步在同一张卡片里换页（#1097）。 */
     private fun addHookDialog() {
         val eventNames = HooksCore.EVENT_NAMES.toTypedArray()
         val labels = eventNames.map { "${HooksCore.EVENT_LABELS[it] ?: it}（$it）" }
-        sheetPickList("选择事件", labels, -1) { which ->
-            addHookInputDialog(eventNames[which])
-        }
+        sheetPickList(
+            "选择事件",
+            labels,
+            -1,
+            afterPick = { sheet, which -> addHookInputDialog(eventNames[which], into = sheet) },
+        )
     }
 
-    private fun addHookInputDialog(event: String) {
+    private fun addHookInputDialog(
+        event: String,
+        into: CodaSheet? = null,
+    ) {
         val matcherInput = EditText(this).apply { hint = "匹配条件，可选，如工具名前缀" }
         val commandInput =
             EditText(this).apply {
@@ -4992,41 +5247,51 @@ class SettingsDetailActivity :
                 inputType = InputType.TYPE_CLASS_NUMBER
             }
 
-        val sheet =
-            CodaSheet(this)
-                .title("添加钩子 · $event")
-                .secondaryAction("取消") { it.dismiss() }
-        sheet.content { col ->
-            col.addView(matcherInput)
-            col.addView(commandInput)
-            col.addView(timeoutInput)
+        val sheet = into ?: CodaSheet(this)
+        val formPage: CodaSheet.() -> Unit = {
+            title("添加钩子 · $event")
+            secondaryAction("取消") { it.dismiss() }
+            content { col ->
+                col.removeAllViews()
+                col.addView(matcherInput)
+                col.addView(commandInput)
+                col.addView(timeoutInput)
+            }
+            // 主按钮必须写在这一页的描述里：navigate 会把上一页的按钮字段清空再跑
+            // 这段 block，放在 navigate 之后设会被随后的重建抹掉。
+            primaryAction("保存") { s ->
+                val matcher =
+                    matcherInput.text
+                        .toString()
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                val command = commandInput.text.toString().trim()
+                val timeout =
+                    timeoutInput.text
+                        .toString()
+                        .trim()
+                        .toLongOrNull()
+                val err =
+                    HooksCore.addHook(
+                        ZController.get(this@SettingsDetailActivity).workspacePath(),
+                        event,
+                        matcher,
+                        command,
+                        timeout,
+                    )
+                snack(err ?: "已保存；未信任的钩子需要在本页授予信任后才会执行")
+                s.dismiss()
+                if (err == null) SettingsData.invalidateSnapshots(SnapshotKeys.HOOKS)
+                renderPage()
+            }
         }
-        sheet.primaryAction("保存") { s ->
-            val matcher =
-                matcherInput.text
-                    .toString()
-                    .trim()
-                    .takeIf { it.isNotEmpty() }
-            val command = commandInput.text.toString().trim()
-            val timeout =
-                timeoutInput.text
-                    .toString()
-                    .trim()
-                    .toLongOrNull()
-            val err =
-                HooksCore.addHook(
-                    ZController.get(this).workspacePath(),
-                    event,
-                    matcher,
-                    command,
-                    timeout,
-                )
-            snack(err ?: "已保存；未信任的钩子需要在本页授予信任后才会执行")
-            s.dismiss()
-            if (err == null) SettingsData.invalidateSnapshots(SnapshotKeys.HOOKS)
-            renderPage()
+        if (into != null) {
+            // 事件选择页 → 填命令页：同一张卡片换页，不关卡片再开一张（#1097）。
+            into.navigate(formPage)
+        } else {
+            sheet.formPage()
+            sheet.show()
         }
-        sheet.show()
     }
 
     // ------------------------------------------------------------ 系统页操作

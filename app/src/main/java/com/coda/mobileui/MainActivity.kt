@@ -741,16 +741,21 @@ class MainActivity : BaseActivity() {
             sheet.primaryAction("立即安装") { s ->
                 // 已经下好了，直接交给安装器，不必再走一遍下载与校验。
                 val ok = UpdateInstaller.install(this, ready)
-                s.refreshContent { col ->
-                    col.addView(
-                        updateBodyText(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        ),
-                    )
+                // 换页而不是 refreshContent：整块内容换掉要有过渡，否则看起来像重建了一次卡片（#1097）。
+                s.navigate {
+                    title(if (ok) "已交给系统安装" else "无法拉起安装器")
+                    content { col ->
+                        col.addView(
+                            updateBodyText(
+                                if (ok) {
+                                    "已交给系统安装器，按提示完成安装。"
+                                } else {
+                                    "无法拉起安装器：请允许本应用「安装未知应用」。"
+                                },
+                            ),
+                        )
+                    }
+                    secondaryAction("知道了") { it.dismiss() }
                 }
             }
         } else {
@@ -784,6 +789,21 @@ class MainActivity : BaseActivity() {
 
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
+
+    /**
+     * 每张输出卡当前这一页的 3 秒轮询 ticker（key 是输出页所在的那张卡）。
+     *
+     * 按卡记而不是一个共享字段：两张输出卡可能同时开着（独立卡 + 工作流宿主卡），
+     * 一个共享字段会被前者的换页停掉后者的轮询，关一张卡还会把另一张的 ticker 清掉（OCR high）。
+     * 每张卡只挂一条 onDismiss（navigate 不清 onDismiss 链，别重复挂）。
+     */
+    private class WorkflowOutputTicker {
+        var ticker: Runnable? = null
+
+        var dismissRegistered: Boolean = false
+    }
+
+    private val workflowOutputTickers = java.util.WeakHashMap<CodaSheet, WorkflowOutputTicker>()
     private fun updateBodyText(text: String): TextView =
         TextView(this).apply {
             this.text = text
@@ -811,20 +831,37 @@ class MainActivity : BaseActivity() {
         // 二次点击先把上一轮取消（OCR r9 medium）：字段被覆盖后旧循环
         // 就再也没人能停。onDismiss 是叠加链，闭包只认自己那轮的 cancel，
         // 且幂等——旧链残留触发时不会误伤新一轮。
-        updateDownloadCancel?.cancel()
+        // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——
+        // 否则第二次会取消第一次下载、建一张新面板，而它的 navigate 又被
+        // CodaSheet 的 navigating 守卫丢掉，用户看到卡住的旧页面（OCR medium）。
+        if (updateDownloadCancel != null) {
+            snack("已有下载在进行")
+            return
+        }
         val cancel = com.coda.mobileui.core.Downloader.Cancel()
         updateDownloadCancel = cancel
-        sheet.onDismiss { cancel.cancel() }
-        var panel: ProgressLogView? = null
+        sheet.onDismiss {
+            cancel.cancel()
+            if (updateDownloadCancel === cancel) updateDownloadCancel = null
+        }
+        // 面板先建好再换页：navigate 要等旧内容淡出（Motion.STANDARD）才会跑新的
+        // 内容块，这期间下载已经开始了。先建视图、把「开始下载」写进去，
+        // 换页只是把这块已经写好一行的面板挂上去，早期回调不会丢。
+        val panel = ProgressLogView(activity)
+        panel.append("开始下载 ${r.versionName}", emphasis = true)
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
         // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
         var progress: DownloadProgress.ProgressLine? = null
 
-        sheet.refreshContent { col ->
-            panel = ProgressLogView(activity)
-            col.addView(panel.view)
-            panel.append("开始下载 ${r.versionName}", emphasis = true)
+        // 提示页 → 进度页换的是整页（标题、按钮都要变），走 navigate 才有过渡；
+        // 原来用 refreshContent 原地重建，观感上像卡片重建了一次（#1097）。
+        sheet.navigate {
+            title("正在下载更新")
+            subtitle(r.versionName)
+            // 取消入口：点它就走 dismiss，onDismiss 里已接好 cancel。
+            secondaryAction("取消") { it.dismiss() }
+            content { col -> col.addView(panel.view) }
         }
         Bg.run {
             val file =
@@ -834,7 +871,7 @@ class MainActivity : BaseActivity() {
                     cancel = cancel,
                     onProgress = { done, total ->
                         runOnUiThread {
-                            val p = panel ?: return@runOnUiThread
+                            val p = panel
                             val line = progressLine
                             val tracker = progress
                             if (line != null && line.parent != null && tracker != null) {
@@ -859,18 +896,19 @@ class MainActivity : BaseActivity() {
                             // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
                             progress = null
-                            panel?.append(msg)
+                            panel.append(msg)
                         }
                     },
                 )
             runOnUiThread {
-                panel?.finish()
+                panel.finish()
+                if (updateDownloadCancel === cancel) updateDownloadCancel = null
                 if (file == null) {
-                    panel?.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
+                    panel.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                 } else if (UpdateInstaller.install(activity, file)) {
-                    panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
+                    panel.append("已交给系统安装器，按提示完成安装。", emphasis = true)
                 } else {
-                    panel?.append("无法拉起安装器：请允许本应用「安装未知应用」。", emphasis = true)
+                    panel.append("无法拉起安装器：请允许本应用「安装未知应用」。", emphasis = true)
                 }
             }
         }
@@ -3124,14 +3162,21 @@ class MainActivity : BaseActivity() {
         run?.let { if (it.spentTokens > 0) bits += "${formatCharCount(it.spentTokens.toInt())} tokens" }
         // 内容区随进度重画，用可变容器持有；控制条只建一次，避免按钮在刷新时被替换掉。
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val sheet =
-            CodaSheet(this)
-                .title(run?.name ?: tool.title?.takeIf { it.isNotEmpty() } ?: "工作流")
-                .subtitle(bits.joinToString(" · "))
-                .content { col ->
-                    col.addView(buildWorkflowControls(run, zc.liveOfWorkflow(run?.runId), body))
-                    col.addView(body)
-                }
+        val sheet = CodaSheet(this)
+        // 这一页的描述单独拎出来：子智能体输出页的「返回」要靠它复原整页
+        // （标题、阶段轨、控制条、子智能体列表都在这里，漏一项就少一块）。
+        val workflowPage: CodaSheet.() -> Unit = {
+            title(run?.name ?: tool.title?.takeIf { it.isNotEmpty() } ?: "工作流")
+            subtitle(bits.joinToString(" · "))
+            content { col ->
+                col.removeAllViews()
+                col.addView(buildWorkflowControls(run, zc.liveOfWorkflow(run?.runId), body))
+                col.addView(body)
+            }
+        }
+        sheet.workflowPage()
+        // 子智能体输出页的「返回工作流」：把同一张卡换回这一页，卡片不关（#1097）。
+        val backToWorkflow: (CodaSheet) -> Unit = { self -> self.navigate { workflowPage() } }
 
         fun fill() {
             // 每次都重新取：进度事件到来时阶段与子智能体都可能在变，
@@ -3161,12 +3206,12 @@ class MainActivity : BaseActivity() {
             if (onStep.isEmpty()) {
                 body.addView(codaLine("本步骤暂无子智能体记录", 12f, codaNeutral()))
             } else {
-                onStep.forEach { a -> body.addView(buildActorRow(a, run?.runId)) }
+                onStep.forEach { a -> body.addView(buildActorRow(a, run?.runId, sheet, backToWorkflow)) }
             }
             val others = actorsNow.filter { it.isActive && it.phaseName != currentNow?.name }
             if (others.isNotEmpty()) {
                 body.addView(sheetSectionLabel("其它步骤仍在跑（${others.size}）"))
-                others.forEach { a -> body.addView(buildActorRow(a, run?.runId)) }
+                others.forEach { a -> body.addView(buildActorRow(a, run?.runId, sheet, backToWorkflow)) }
             }
             val out = tool.output?.trim()
             if (!out.isNullOrEmpty()) {
@@ -3359,6 +3404,10 @@ class MainActivity : BaseActivity() {
     private fun buildActorRow(
         actor: ZWorkflowActor,
         runId: String?,
+        // 从工作流卡片里点「查看输出」时传那张卡：输出页在同一张卡里换页，
+        // 不再叠一张新卡（#1097）。[back] 用来把那张卡换回工作流页。
+        into: CodaSheet? = null,
+        back: ((CodaSheet) -> Unit)? = null,
     ): View {
         val wrap =
             LinearLayout(this).apply {
@@ -3405,7 +3454,7 @@ class MainActivity : BaseActivity() {
             wrap.addView(codaLine("查看输出 ›", 11f, codaPrimary(), 2))
             wrap.isClickable = true
             wrap.setPadding(0, dp(6), 0, dp(6))
-            wrap.setOnClickListener { showWorkflowActorOutput(actor, runId, sessionId) }
+            wrap.setOnClickListener { showWorkflowActorOutput(actor, runId, sessionId, into, back) }
             wrap.setBackgroundResource(R.drawable.bg_tool_card)
             // 可点行给一次按下反馈：这里没有现成的 ripple，用透明度最直接。
             wrap.setOnTouchListener { v, ev ->
@@ -3444,6 +3493,8 @@ class MainActivity : BaseActivity() {
         actor: ZWorkflowActor,
         runId: String?,
         childSessionId: String,
+        into: CodaSheet? = null,
+        back: ((CodaSheet) -> Unit)? = null,
     ) {
         val title = actor.name.ifEmpty { actor.address.ifEmpty { "子智能体" } }
         val bits = mutableListOf<String>()
@@ -3452,11 +3503,7 @@ class MainActivity : BaseActivity() {
         bits += ZWorkflowKit.actorStateLabel(actor.state)
         if (actor.tokens.isNotEmpty()) bits += actor.tokens
         val host = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val sheet =
-            CodaSheet(this)
-                .title(title)
-                .subtitle(bits.joinToString(" · "))
-                .content { col -> col.addView(host) }
+        val sheet = into ?: CodaSheet(this)
         var ticker: Runnable? = null
 
         fun render() {
@@ -3466,19 +3513,55 @@ class MainActivity : BaseActivity() {
         // 仍在跑的 actor 跟一轮：3 秒刷新一次输出，关闭面板立刻停。
         // 这里只重渲染、不主动发请求：fillSubagentConversation 在自己判断"缓存为空且未失败"
         // 时才去 loadChildMessages，避免两条请求同时打同一个子会话。
-        if (actor.isActive) {
-            ticker =
-                object : Runnable {
-                    override fun run() {
-                        render()
-                        ui.postDelayed(this, 3000)
-                    }
-                }
-            ui.postDelayed(ticker, 3000)
+        // 关闭回调必须每张卡都挂（含复用宿主卡）：用户可能用遮罩/返回直接关掉整张卡，
+        // 不挂的话 3 秒轮询会一直打到 actor 结束（OCR medium）。
+        // 每张卡一条、只停自己那张卡的 ticker：两张输出卡同时开着时互不干扰（OCR high）。
+        val state = workflowOutputTickers.getOrPut(sheet) { WorkflowOutputTicker() }
+        if (!state.dismissRegistered) {
+            state.dismissRegistered = true
+            sheet.onDismiss {
+                state.ticker?.let { ui.removeCallbacks(it) }
+                state.ticker = null
+            }
         }
-        val stop = ticker
-        sheet.onDismiss { stop?.let { ui.removeCallbacks(it) } }
-        sheet.show()
+        val outputPage: CodaSheet.() -> Unit = {
+            // 只有这一页真的被挂上去才起轮询：navigate 可能因过渡中 or 卡片已关被
+            // 静默丢弃，那样 ticker 会一直画在挂不上的视图树上（OCR low）。
+            state.ticker?.let { ui.removeCallbacks(it) }
+            ticker =
+                if (actor.isActive) {
+                    object : Runnable {
+                        override fun run() {
+                            render()
+                            ui.postDelayed(this, 3000)
+                        }
+                    }.also { ui.postDelayed(it, 3000) }
+                } else {
+                    null
+                }
+            state.ticker = ticker
+            title(title)
+            subtitle(bits.joinToString(" · "))
+            content { col ->
+                col.removeAllViews()
+                col.addView(host)
+            }
+            if (back != null) {
+                // 从工作流卡进来：给一条回到工作流页的退路，否则换页之后就只剩这张输出页。
+                secondaryAction("返回工作流") { self ->
+                    // 输出页要走了，停止 3 秒轮询，别对着已经脱离视图树的内容继续画。
+                    ticker?.let { ui.removeCallbacks(it) }
+                    state.ticker = null
+                    back(self)
+                }
+            }
+        }
+        if (into != null) {
+            into.navigate(outputPage)
+        } else {
+            sheet.outputPage()
+            sheet.show()
+        }
     }
 
     private fun sheetSectionLabel(text: String): TextView {
@@ -5547,6 +5630,10 @@ class MainActivity : BaseActivity() {
      * 首次进入 Coda Bot 的引导：先选形象，再写人设（按形象预填），最后才进聊天页。
      *
      * 不再替用户决定形象；没走完引导就不打开 Bot 页。
+     *
+     * 三步共用**同一张卡片**（#1097）：每一步都用 [CodaSheet.navigate] 把卡片内容换成
+     * 下一页，卡片外壳全程不动。原来的写法是 `sheet.dismiss()` 之后紧接着 new 一张卡片，
+     * 观感上是「先整张沉下去、再重新升上来」，中间那段空白就是闪断。
      */
     private fun ensureBotOnboarding(then: () -> Unit) {
         if (com.coda.mobileui.personal.CodaBotStore
@@ -5555,17 +5642,27 @@ class MainActivity : BaseActivity() {
             then()
             return
         }
-        val sheet = CodaSheet(this).title("先选一个形象").subtitle("之后可以在 设置 → Coda Bot 里改")
-        var chosen =
+        val sheet = CodaSheet(this)
+        sheet.bindBotSkinPage(then)
+        sheet.show()
+    }
+
+    /** 引导第一步：选形象。点一行就换到人设页，卡片不关闭。 */
+    private fun CodaSheet.bindBotSkinPage(then: () -> Unit) {
+        val sheet = this
+        val chosen =
             com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
+                .profile(this@MainActivity)
                 .avatarSkinId
-        sheet.content { column ->
+        title("先选一个形象")
+        subtitle("之后可以在 设置 → Coda Bot 里改")
+        secondaryAction("取消") { it.dismiss() }
+        content { column ->
             column.removeAllViews()
             // PetSkins.all 要 listFiles + 逐文件 stat/readText/JSON 解析，不能挂在
             // 渲染路径上（OCR #922）：先画一行占位，后台读完再补行。
             val loading =
-                TextView(this).apply {
+                TextView(this@MainActivity).apply {
                     text = "正在加载形象…"
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
                     setPadding(dp(8), dp(14), dp(8), dp(14))
@@ -5576,7 +5673,7 @@ class MainActivity : BaseActivity() {
                     com.coda.mobileui.core.PetSkins
                         .all(this@MainActivity)
                 runOnUiThread {
-                    // 卡片可能已被关掉：占位行还在才继续填。
+                    // 卡片可能已被关掉、或已经换到下一页：占位行还在才继续填。
                     if (loading.parent == null) return@runOnUiThread
                     column.removeView(loading)
                     skins.forEach { skin ->
@@ -5594,9 +5691,9 @@ class MainActivity : BaseActivity() {
                                 setPadding(dp(8), dp(14), dp(8), dp(14))
                                 isClickable = true
                                 setOnClickListener {
-                                    chosen = skin.id
-                                    sheet.dismiss()
-                                    askPersonaThenStart(chosen, then)
+                                    // 用这一行自己的 id，不再读共享变量：navigate 要等
+                                    // 淡出结束才跑，期间点到别的行也不会换错页。
+                                    sheet.navigate { bindBotPersonaPage(skin.id, then) }
                                 }
                             },
                         )
@@ -5604,20 +5701,16 @@ class MainActivity : BaseActivity() {
                 }
             }
         }
-        sheet.secondaryAction("取消") { sheet.dismiss() }
-        sheet.show()
     }
 
     /** 引导第二步：人设输入框按所选形象预填默认值。 */
-    private fun askPersonaThenStart(
+    private fun CodaSheet.bindBotPersonaPage(
         skinId: String,
         then: () -> Unit,
     ) {
-        val profile =
-            com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
+        val sheet = this
         val field =
-            EditText(this).apply {
+            EditText(this@MainActivity).apply {
                 setText(
                     com.coda.mobileui.personal.CodaBotStore
                         .defaultPersona(skinId),
@@ -5627,12 +5720,17 @@ class MainActivity : BaseActivity() {
                 gravity = Gravity.TOP or Gravity.START
                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
             }
-        val sheet = CodaSheet(this).title("写一下人设").subtitle("已按形象预填，可以改")
-        sheet.content { column ->
+        title("写一下人设")
+        subtitle("已按形象预填，可以改")
+        content { column ->
             column.removeAllViews()
             column.addView(field, LinearLayout.LayoutParams(-1, -2))
         }
-        sheet.primaryAction("开始聊天") {
+        primaryAction("开始聊天") {
+            // 现取一份：卡片可能已经开了一会儿，别拿进场时的快照覆盖别的设置。
+            val profile =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this@MainActivity)
             profile.avatarSkinId = skinId
             profile.persona =
                 field.text?.toString()?.trim().orEmpty().ifEmpty {
@@ -5640,18 +5738,15 @@ class MainActivity : BaseActivity() {
                         .defaultPersona(skinId)
                 }
             com.coda.mobileui.personal.CodaBotStore
-                .saveProfile(this, profile)
+                .saveProfile(this@MainActivity, profile)
             com.coda.mobileui.personal.CodaBotStore
-                .markOnboarded(this)
-            sheet.dismiss()
+                .markOnboarded(this@MainActivity)
             // 第三步：模型。聊天入口要求两个模型都已配置，引导里不给选就必然首条报错。
-            ensureBotModelsThenStart(then)
+            sheet.openBotModelsPage(then)
         }
-        sheet.secondaryAction("返回") {
-            sheet.dismiss()
-            ensureBotOnboarding(then)
+        secondaryAction("返回") {
+            sheet.navigate { bindBotSkinPage(then) }
         }
-        sheet.show()
     }
 
     /**
@@ -5659,51 +5754,65 @@ class MainActivity : BaseActivity() {
      *
      * 聊天入口强制要求规划模型与回复模型都已配置，而引导此前只收形象和人设，
      * 新用户的第一条消息必然收到「请先选择模型」。
+     *
+     * 已经配好就直接收卡片进 Bot 页——没有需要用户选的东西，不必再翻一页。
      */
-    private fun ensureBotModelsThenStart(then: () -> Unit) {
+    private fun CodaSheet.openBotModelsPage(then: () -> Unit) {
         val profile =
             com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
+                .profile(this@MainActivity)
         if (profile.plannerModel.isNotBlank() && profile.replyModel.isNotBlank()) {
+            dismiss()
             then()
             return
         }
+        navigate { bindBotModelsPage(then) }
+    }
+
+    /** 引导第三步那一页：没有模型时给出口，有模型时列出来选。 */
+    private fun CodaSheet.bindBotModelsPage(then: () -> Unit) {
+        val sheet = this
         val options =
             com.coda.mobileui.core.ProviderStore
-                .load(this)
+                .load(this@MainActivity)
                 .filter { it.kind == com.coda.mobileui.core.ProviderStore.ProviderKind.LLM }
                 .flatMap { p -> p.models.map { m -> Triple(p.id, p.name, m) } }
         if (options.isEmpty()) {
-            val sheet = CodaSheet(this).title("还没有可用模型").subtitle("先去 设置 → 模型设置 添加供应商与模型")
-            sheet.content { column ->
+            title("还没有可用模型")
+            subtitle("先去 设置 → 模型设置 添加供应商与模型")
+            content { column ->
                 column.removeAllViews()
                 column.addView(
-                    TextView(this).apply {
+                    TextView(this@MainActivity).apply {
                         text = "添加好之后再回到 Bot 页就能开始聊天。"
                         setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
                         setPadding(dp(8), dp(12), dp(8), dp(12))
                     },
                 )
             }
-            sheet.primaryAction("去添加模型") {
+            // 换页会清掉上一页的按钮：这一页要自己给出退路，否则用户只剩点遮罩关闭。
+            secondaryAction("取消") { it.dismiss() }
+            primaryAction("去添加模型") {
                 sheet.dismiss()
                 // 没有模型时不能 then()：Bot 页首条消息必然失败。送用户去模型设置子页。
                 startActivity(
                     android.content
-                        .Intent(this, SettingsDetailActivity::class.java)
-                        .putExtra(SettingsDetailActivity.EXTRA_PAGE, SettingsDetailActivity.PAGE_PROVIDERS),
+                        .Intent(this@MainActivity, SettingsDetailActivity::class.java)
+                        .putExtra(
+                            SettingsDetailActivity.EXTRA_PAGE,
+                            SettingsDetailActivity.PAGE_PROVIDERS,
+                        ),
                 )
             }
-            sheet.show()
             return
         }
-        val sheet =
-            CodaSheet(this).title("选一个模型").subtitle("规划与回复都用它，之后可在 设置 → Coda Bot 里分开设置")
-        sheet.content { column ->
+        title("选一个模型")
+        subtitle("规划与回复都用它，之后可在 设置 → Coda Bot 里分开设置")
+        content { column ->
             column.removeAllViews()
             options.forEach { option ->
                 column.addView(
-                    TextView(this).apply {
+                    TextView(this@MainActivity).apply {
                         text = "${option.second} · ${option.third}"
                         setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
                         setTextColor(
@@ -5732,11 +5841,10 @@ class MainActivity : BaseActivity() {
                 )
             }
         }
-        sheet.secondaryAction("稍后再说") {
+        secondaryAction("稍后再说") {
             sheet.dismiss()
             then()
         }
-        sheet.show()
     }
 
     /** 进入 Bot 页：与设置页一样在内容区换页，不新开页面。 */
@@ -6062,12 +6170,7 @@ class MainActivity : BaseActivity() {
         imm?.hideSoftInputFromWindow(inputMessage.windowToken, 0)
     }
 
-    /**
-     * 发送按钮的可用状态。
-     *
-     * 只有只读态（核心未就绪、看的是本地缓存）才置灰：未选工作区不再拦发送
-     * （#1098），首次发送会自动落到临时工作区，用户不必先想「代码放哪」。
-     */
+    /** 发送按钮的可用状态。 */
     private fun updateSendAvailability() {
         val ready = !zc.cacheOnly
         findViewById<View>(R.id.btn_send)?.apply {
