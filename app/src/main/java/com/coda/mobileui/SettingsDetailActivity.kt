@@ -43,6 +43,7 @@ import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
+import com.coda.mobileui.ui.DownloadProgress
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -3035,7 +3036,6 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 下载更新包并拉起系统安装器。下载走 AssetFetcher，带镜像测速与哈希校验。 */
     /** 在途更新下载的取消句柄（#776）：onDestroy 与卡片 dismiss 都会触发。 */
     private var updateDownloadCancel: com.coda.mobileui.core.Downloader.Cancel? = null
 
@@ -3065,9 +3065,10 @@ class SettingsDetailActivity :
         // 这期间下载已经开始。先建视图、写好第一行，换页只是把它挂上去。
         val panel = ProgressLogView(activity)
         panel.append("开始下载：版本 ${r.versionCode}（${r.versionName}）", emphasis = true)
-        // 进度那一行要原地更新，不能每次追加——下载回调几百次，
-        // 每来一次加一行会把前面所有步骤全挤出可视区。
+        // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
+        // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
+        var progress: DownloadProgress.ProgressLine? = null
 
         // 「发现新版本」→「正在下载」换的是整页（标题、按钮都要变），走 navigate 才有过渡。
         sheet.navigate {
@@ -3083,24 +3084,32 @@ class SettingsDetailActivity :
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
                         runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
+                            val p = panel
                             val line = progressLine
-                            if (line != null && line.parent != null) {
+                            val tracker = progress
+                            if (line != null && line.parent != null && tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
                                 line.text = text
                             } else {
-                                // 第一次进度回调时插入，并且只插一次。
-                                panel.append(text)
-                                progressLine = panel.lastLine()
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，
+                                // 天然是新的一轮，不用靠阈值猜重启。
+                                val fresh =
+                                    DownloadProgress
+                                        .ProgressLine()
+                                progress = fresh
+                                // 新实例首帧必可渲染，不需要丢弃判定。
+                                p.append(fresh.start(done, total))
+                                progressLine = p.lastLine()
                             }
                         }
                     },
                     onLog = { msg ->
                         runOnUiThread {
-                            // 下载进度行之后的新步骤，说明进度阶段已过去，断开引用。
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
+                            progress = null
                             panel.append(msg)
                         }
                     },

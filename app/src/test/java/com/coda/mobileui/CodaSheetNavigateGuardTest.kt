@@ -256,10 +256,10 @@ class CodaSheetNavigateGuardTest {
         val updateBody = functionBody(main!!, "private fun startUpdate(")
         assertTrue("#1097：找不到 MainActivity.startUpdate()", updateBody != null)
         // 进度行通过 progressLine 定位、直接改它的 text；只有首次（行还不存在时）
-        // 才 append 一行并把 progressLine 指过去。
+        // 才 append 一行并把 progressLine 指过去（#1113 之后首次走 DownloadProgress.ProgressLine）。
         assertTrue(
             "#1097：下载进度行要原地改 text（line.text =），不要整页重建",
-            updateBody!!.contains("line.text = text") && updateBody.contains("progressLine = panel.lastLine()"),
+            updateBody!!.contains("line.text = text") && updateBody.contains("progressLine = p.lastLine()"),
         )
     }
 

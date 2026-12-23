@@ -52,6 +52,7 @@ import com.coda.mobileui.core.ZWorkflowActor
 import com.coda.mobileui.core.ZWorkflowKit
 import com.coda.mobileui.core.ZWorkflowLive
 import com.coda.mobileui.core.ZWorkflowPhase
+import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
 import com.coda.mobileui.workspace.WorkspaceGestureAction
@@ -850,6 +851,8 @@ class MainActivity : BaseActivity() {
         panel.append("开始下载 ${r.versionName}", emphasis = true)
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
+        // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
+        var progress: DownloadProgress.ProgressLine? = null
 
         // 提示页 → 进度页换的是整页（标题、按钮都要变），走 navigate 才有过渡；
         // 原来用 refreshContent 原地重建，观感上像卡片重建了一次（#1097）。
@@ -867,22 +870,32 @@ class MainActivity : BaseActivity() {
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
                         runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
+                            val p = panel
                             val line = progressLine
-                            if (line != null && line.parent != null) {
+                            val tracker = progress
+                            if (line != null && line.parent != null && tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
                                 line.text = text
                             } else {
-                                panel.append(text)
-                                progressLine = panel.lastLine()
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，
+                                // 天然是新的一轮，不用靠阈值猜重启。
+                                val fresh =
+                                    DownloadProgress
+                                        .ProgressLine()
+                                progress = fresh
+                                // 新实例首帧必可渲染，不需要丢弃判定。
+                                p.append(fresh.start(done, total))
+                                progressLine = p.lastLine()
                             }
                         }
                     },
                     onLog = { msg ->
                         runOnUiThread {
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
+                            progress = null
                             panel.append(msg)
                         }
                     },
