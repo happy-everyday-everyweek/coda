@@ -59,9 +59,10 @@ Robolectric 4.18.1 的 `GraphicsMode.NATIVE`，分别跑真的 `MainActivity`（
 4. **没有系统「移除动画」的视觉对比**：减少动画时停在静止帧（THINK/READ/… 各自的静止
    姿态，切换状态直接生效）由 `CornerDotsCanvasTest.systemReducedMotionKeepsStaticFrameAndAppliesStateImmediately`
    与 `CornerDotsMachineTest` 的 reducedMotion 项覆盖，未单独出图。
-5. **离窗/暂停**：由 `CornerDotsCanvasTest.lifecycleStopPausesAndStartResumes` 与
-   `animating=False` 用例覆盖（帧循环在 `!resumed` / window 不可见 / `!animating` 时退出），
-   离屏截图不体现。
+5. **离窗/暂停**：由 `CornerDotsCanvasTest.lifecycleStopPausesAndStartResumes`、
+   `windowInvisiblePausesFrameLoopAndResumesWithoutStackingClock`（模拟窗口不可见 → 冻结、
+   恢复可见 → 继续、且不叠加暂停时间）与 `animating=False` 用例覆盖（帧循环在 `!resumed` /
+   window 不可见 / `!animating` 时退出），离屏截图不体现。
 6. **「正在生成」行**的 CornerDots 与推理块共用同一组件，截图场景只覆盖推理块 header。
 7. 工具映射只验证了 Read/Write/Grep/Bash 四个名字到 READ/WRITE/SEARCH/CODE 的截图，其余
    别名（edit/run/read_file/...）与未知工具→CODE、空/非运行→THINK 由
@@ -72,17 +73,18 @@ Robolectric 4.18.1 的 `GraphicsMode.NATIVE`，分别跑真的 `MainActivity`（
 - 编译：`./gradlew :app:compileDebugKotlin -x installDebugPythonRequirements --offline`
   通过（JDK 17，CI 同款）。
 - 全量单测：`./gradlew :app:testDebugUnitTest -x installDebugPythonRequirements --offline`
-  通过：126 个测试类 / 1264 个测试 / 0 失败 / 0 错误 / 11 跳过（11 个跳过与 #1136 记录的
+  通过：126 个测试类 / 1265 个测试 / 0 失败 / 0 错误 / 11 跳过（11 个跳过与 #1136 记录的
   既有跳过一致：backdrop 渲染在 JDK 17 下 `Assume` 跳过 + 网络门控测试）。
 - 新增/改动的测试：
   - `CornerDotsModelTest`（20 项）：`evaluateState` / `evaluateHubTransition` / `STATE_CONFIGS`
     / `HUB` 采样与参考实现 `tests/corner-dots.test.mjs` 的公式一致；
   - `CornerDotsMachineTest`（24 项）：`seam → out(0.18s) → hub → in(0.22s) → loop` 状态机、
     hub/cut 模式、排队状态、速度、reducedMotion 立即切态；
-  - `CornerDotsCanvasTest`（9 项）：六态非空像素且互不相同、24–48dp 缩放并居中、`animating=false`
+  - `CornerDotsCanvasTest`（10 项）：六态非空像素且互不相同、24–48dp 缩放并居中、`animating=false`
     静态且不跑时钟、系统减少动画静止帧 + 立即切态 + 关闭后恢复循环、`respectReducedMotion=false`
     、`readAnimatorDurationScale`/`isReducedMotionFromScale`、帧推进后位图变化、生命周期 STOP
-    暂停 START 恢复、源码守卫（Canvas-only、手动帧循环、无新 View、许可注释）；
+    暂停 START 恢复、窗口不可见暂停 / 恢复继续且不叠加时钟、源码守卫（Canvas-only、手动帧循环、
+    无新 View、许可注释）；
   - `CornerDotsActivityTest`（14 项）：`cornerDotsStateForTool` 六态映射与 `cornerDotsStateForTurn`
     （只在最后一条用户消息之后看运行中工具，非运行→THINK，工具名映射）；
   - `CodaWidgetsTest` / `ComposeUiContractTest` 更新为要求 corner-dots 并断言

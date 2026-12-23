@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -194,6 +195,44 @@ class CornerDotsCanvasTest {
         b: Bitmap,
     ) {
         assertFalse("$message：两帧逐像素相同", pixels(a).contentEquals(pixels(b)))
+    }
+
+    /** 两帧之间不同的像素数（衡量位移幅度；0 表示逐像素相同）。 */
+    private fun changedPixels(
+        a: Bitmap,
+        b: Bitmap,
+    ): Int {
+        val pa = pixels(a)
+        val pb = pixels(b)
+        var n = 0
+        for (i in pa.indices) {
+            if (pa[i] != pb[i]) n++
+        }
+        return n
+    }
+
+    /**
+     * 模拟窗口可见性变化（`ViewRootImpl.performTraversals` 的做法）：
+     * 更新共享的 `View.AttachInfo.mWindowVisibility`（[View.getWindowVisibility] 读它），
+     * 再向窗口共享的 [ViewTreeObserver] 派发 `dispatchOnWindowVisibilityChange`。
+     * 直接调 `view.dispatchWindowVisibilityChanged` 不会更新 AttachInfo，也不派发 VTO 监听。
+     */
+    private fun setWindowVisibility(visibility: Int) {
+        val decor = rule.activity.window.decorView
+        val attachInfoField = View::class.java.getDeclaredField("mAttachInfo")
+        attachInfoField.isAccessible = true
+        val attachInfo = attachInfoField.get(decor) ?: error("decorView 尚未 attach 到窗口")
+        val windowVisibilityField = attachInfo.javaClass.getDeclaredField("mWindowVisibility")
+        windowVisibilityField.isAccessible = true
+        windowVisibilityField.setInt(attachInfo, visibility)
+        val observer = decor.viewTreeObserver
+        val dispatch =
+            ViewTreeObserver::class.java.getDeclaredMethod(
+                "dispatchOnWindowVisibilityChange",
+                Int::class.javaPrimitiveType,
+            )
+        dispatch.isAccessible = true
+        dispatch.invoke(observer, visibility)
     }
 
     private data class Bounds(
@@ -452,6 +491,52 @@ class CornerDotsCanvasTest {
         val resumedLater = draw()
         assertDifferentPixels("onStart/onResume 后帧循环应重新跑起来", resumedFirst, resumedLater)
         assertDifferentPixels("恢复后应继续推进（相对暂停时的冻结帧）", pausedFirst, resumedLater)
+    }
+
+    @Test
+    fun windowInvisiblePausesFrameLoopAndResumesWithoutStackingClock() {
+        composeCornerDots {
+            CornerDots(state = CornerDotsState.THINK, animating = true, color = Color.Black)
+        }
+        // 让循环先跑起来，并记下一帧（16ms 测试时钟步进）的正常位移量，作为「没有叠加时钟」的基准。
+        advance(200)
+        val visibleFirst = draw()
+        advance(FRAME_STEP_MS)
+        val visibleNext = draw()
+        assertDifferentPixels("窗口可见时帧循环应在跑", visibleFirst, visibleNext)
+        val oneStepPixels = changedPixels(visibleFirst, visibleNext)
+        assertTrue("正常一帧应有像素变化", oneStepPixels > 0)
+
+        // 窗口不可见（离窗 / 被遮挡）：帧循环必须停止，画面冻结在当前帧。
+        setWindowVisibility(View.INVISIBLE)
+        advance(CHANGE_SETTLE_MS)
+        val hiddenFirst = draw()
+        advance(1000)
+        val hiddenLater = draw()
+        assertSamePixels("窗口不可见后应停在当前帧（帧循环停止）", hiddenFirst, hiddenLater)
+
+        // 窗口恢复可见：帧循环重新启动、继续推进；并且不把暂停的 1s 累计进动画时钟
+        // （恢复后的第一帧位移应与正常一帧同量级，而不是一次大跳；也不会出现两份循环叠加）。
+        setWindowVisibility(View.VISIBLE)
+        advance(FRAME_STEP_MS)
+        val resumedFirst = draw()
+        assertDifferentPixels("窗口恢复可见后帧循环应重新跑起来", hiddenFirst, resumedFirst)
+        val resumePixels = changedPixels(hiddenFirst, resumedFirst)
+        assertTrue(
+            "恢复后第一帧的位移应与正常一帧同量级（resume=$resumePixels, oneStep=$oneStepPixels），" +
+                "不应把不可见期间的时间叠加进时钟",
+            resumePixels <= oneStepPixels * 4 + 8,
+        )
+
+        // 继续推进：循环只有一份（不会越跑越快 / 叠加时钟），画面持续变化。
+        advance(200)
+        val later = draw()
+        assertDifferentPixels("恢复后应持续推进", resumedFirst, later)
+        val laterStep = changedPixels(resumedFirst, later)
+        assertTrue(
+            "恢复后持续运动的位移不应异常放大（laterStep=$laterStep）",
+            laterStep <= (oneStepPixels + 1) * 16,
+        )
     }
 
     // ------------------------------------------------------------ 源码守卫
