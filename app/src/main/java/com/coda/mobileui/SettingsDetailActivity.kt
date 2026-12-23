@@ -3881,9 +3881,9 @@ class SettingsDetailActivity :
                     onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
                     onTypeClick = {
                         // 表单 ↔ 接口类型选择器同卡换页（#1097）。
+                        // 选完退回表单页时由 formPage 现读 state 里的类型，不需要先改字幕。
                         showProviderTypePicker(
                             state = state,
-                            onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
                             into = sheet,
                             back = { self -> self.navigate { formPage() } },
                         )
@@ -4011,7 +4011,6 @@ class SettingsDetailActivity :
                     else -> "添加 LLM 供应商"
                 },
             )
-            subtitle("接口类型：${state.typeOfRecord.value}")
             secondaryAction("取消") { it.dismiss() }
             if (existing != null) {
                 headerAction("删除") { s ->
@@ -4033,12 +4032,11 @@ class SettingsDetailActivity :
                             startAsrTest(record)
                         }
                     },
-                    onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
                     onTypeClick = {
                         // 表单 ↔ 接口类型选择器同卡换页（#1097）。
+                        // 选完退回表单页时由 formPage 现读 state 里的类型，不需要先改字幕。
                         showProviderTypePicker(
                             state = state,
-                            onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
                             into = sheet,
                             back = { s -> s.navigate { formPage() } },
                         )
