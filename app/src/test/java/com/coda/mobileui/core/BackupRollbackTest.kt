@@ -112,4 +112,37 @@ class BackupRollbackTest {
     fun `没有回滚点时 restore 失败而不是静默`() {
         assertTrue(BackupRollback.restore(ctx).isFailure)
     }
+
+    @Test
+    fun `建回滚点的进度回调单调递增并收尾到 100`() {
+        setPref(key = "k", value = "v1")
+        val progress = mutableListOf<DataBackup.Progress>()
+        val outcome = BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) { p -> progress.add(p) }
+        assertTrue("应建成回滚点，实际：$outcome", outcome is BackupRollback.Outcome.Created)
+        assertTrue("应收到进度回调", progress.isNotEmpty())
+        // 总量已知：否则界面只能显示不确定态，用户看不到「还剩多少」。
+        assertTrue("每次回调都应带总量", progress.all { it.hasTotal })
+        val fractions = progress.map { it.fraction }
+        assertEquals("进度不应倒退", fractions.sorted(), fractions)
+        val last = progress.last()
+        assertEquals("收尾时条目数应到分母", last.entriesTotal, last.entriesDone)
+        assertEquals("收尾应到 100%", 1f, last.fraction, 0f)
+    }
+
+    @Test
+    fun `回滚（导入路径）的进度回调收尾到 100`() {
+        setPref(key = "k", value = "v1")
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
+        setPref(key = "k", value = "v2")
+        val progress = mutableListOf<DataBackup.Progress>()
+        val result = BackupRollback.restore(ctx) { p -> progress.add(p) }
+        assertTrue("回滚应成功：${result.exceptionOrNull()?.message}", result.isSuccess)
+        assertTrue("应收到进度回调", progress.isNotEmpty())
+        assertTrue("每次回调都应带总量", progress.all { it.hasTotal })
+        val fractions = progress.map { it.fraction }
+        assertEquals("进度不应倒退", fractions.sorted(), fractions)
+        val last = progress.last()
+        assertEquals("收尾时条目数应到分母", last.entriesTotal, last.entriesDone)
+        assertEquals("收尾应到 100%", 1f, last.fraction, 0f)
+    }
 }
