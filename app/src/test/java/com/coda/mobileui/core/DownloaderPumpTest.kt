@@ -283,15 +283,21 @@ class DownloaderPumpTest {
     fun `weak link progress line keeps changing over the real downloader callback chain`() {
         // 100MB 的包、40KB/s 弱网：真实 pump 回调按 Downloader.shouldReport 的
         // 250ms/1MB 节流发帧；把它直接喂给 DownloadProgress.ProgressLine（Activity
-        // 里 onProgress 用的同一个类），验证显示的文本不会长时间停在同一个值。
+        // 里 onProgress 用的同一个类）。
+        // 断言分两层：每帧渲染出的文本（frames）与去重后的不同文本数（labels）。
+        // 逐帧变化凭 0.1% 量化做不到（40KB/s 每 250ms 约 10KB，100MB 的
+        // 0.1% 是 100KB，约十帧才跳一位），所以这里**不断言每帧不同**；
+        // 证明的是「精度改善」：旧整数百分比整段只有 101 个文本，新格式远超。
         val total = 100L * 1024 * 1024
         val clock = longArrayOf(0L)
         val labels = mutableListOf<String>()
+        val frames = mutableListOf<String>()
         val line = DownloadProgress.ProgressLine()
         val doneText = mutableSetOf<String>()
         val progress =
             Downloader.Progress { done, t, _ ->
                 line.render(done, t)?.let {
+                    frames.add(it)
                     if (labels.lastOrNull() != it) labels.add(it)
                     doneText.add(it)
                 }
@@ -315,9 +321,10 @@ class DownloaderPumpTest {
             hash = false,
             now = { clock[0] },
         )
-        // 旧整数百分比下，100MB 的包整段只有 101 个不同文本；弱网下的一位小数
-        // 百分比让不同文本远多于 101。
+        // 旧整数百分比下，100MB 的包整段只有 101 个不同文本；一位小数的百分比
+        // 让不同文本数远超 101（精度改善）。相邻帧可以相同（量化步长决定）。
         assertTrue("expected > 101 distinct labels, got ${labels.size}", labels.size > 101)
+        assertTrue("frames should outnumber deduped labels", frames.size >= labels.size)
         assertTrue(labels.first().contains("0.0%"))
         assertTrue(labels.last().contains("100.0%"))
         // 一行里单调不减：没有任何一帧让文本的百分比回退。

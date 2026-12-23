@@ -216,8 +216,8 @@ internal object AssetFetcher {
                         concurrency = ChunkPlan.DEFAULT_CONCURRENCY,
                     ),
                     onProgress = onProgress?.let { p -> Downloader.Progress { d, t, _ -> p.onBytes(d, t) } },
-                    onLog = onLog,
                     cancel = cancel,
+                    onLog = onLog,
                 )
             val cost = System.currentTimeMillis() - t0
             when (res.kind) {

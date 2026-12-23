@@ -2996,8 +2996,8 @@ class SettingsDetailActivity :
                                 // 新的一行（换源/重试/新阶段）：新阶段=新行，天然是新的一轮。
                                 val fresh = DownloadProgress.ProgressLine()
                                 progress = fresh
-                                val text = fresh.render(done, total) ?: return@runOnUiThread
-                                log.append(text)
+                                // 新实例首帧必可渲染（#1096）：start 直接返回文本并记下基线。
+                                log.append(fresh.start(done, total))
                             }
                         }
                     },

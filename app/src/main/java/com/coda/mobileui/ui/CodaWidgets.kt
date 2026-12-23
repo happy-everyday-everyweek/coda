@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1801,24 +1802,27 @@ fun ProgressLog(
                 gapSize = 0.dp,
             )
         }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .verticalScroll(listState),
-        ) {
-            state.lines.forEach { line ->
-                // 每行有稳定 key：原地更新最后一行（updateLastLine）时不重建整列。
-                key(line.id) {
-                    Text(
-                        text = line.text,
-                        color = if (line.emphasis) scheme.primary else scheme.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        lineHeight = 13.8.sp,
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 2.dp),
-                    )
+        // 这里通常在 ComposeCodaSheet 的内容区（外层已是 verticalScroll）：竖直可滚动组件
+        // 被无限高度约束测量会直接抛 IllegalStateException（#1114）。只有高度有界（独立的
+        // 固定高度面板）时才启用内层滚动；无界时交给外层滚动，不再套第二层。
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val innerScroll =
+                if (constraints.hasBoundedHeight) Modifier.fillMaxWidth().verticalScroll(listState) else Modifier.fillMaxWidth()
+            Column(innerScroll) {
+                state.lines.forEach { line ->
+                    // 每行有稳定 key：原地更新最后一行（updateLastLine）时不重建整列。
+                    key(line.id) {
+                        Text(
+                            text = line.text,
+                            color = if (line.emphasis) scheme.primary else scheme.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            lineHeight = 13.8.sp,
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }

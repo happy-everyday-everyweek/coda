@@ -94,5 +94,20 @@ object DownloadProgress {
             peakBytes = bytes
             return labelOf(bytes, total)
         }
+
+        /**
+         * 新进度行的第一帧：返回非 null 文本并记下基线。
+         *
+         * 新实例没有历史峰值，首帧不可能被当成旧帧丢弃；调用方不需要再判空
+         * （OCR low：`fresh.render(...) ?: return` 是永远走不到的分支）。
+         */
+        fun start(
+            done: Long,
+            total: Long,
+        ): String {
+            val bytes = done.coerceAtLeast(0L)
+            peakBytes = bytes
+            return labelOf(bytes, total)
+        }
     }
 }
