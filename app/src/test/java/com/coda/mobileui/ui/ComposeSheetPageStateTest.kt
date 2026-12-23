@@ -26,6 +26,12 @@ class ComposeSheetPageStateTest {
         f.setBoolean(this, true)
     }
 
+    private fun ComposeCodaSheet.isShowingNow(): Boolean {
+        val f = ComposeCodaSheet::class.java.getDeclaredField("isShowing")
+        f.isAccessible = true
+        return f.getBoolean(this)
+    }
+
     private fun ComposeCodaSheet.pageSpec(): ComposeCodaSheet.PageSpec {
         val f = ComposeCodaSheet::class.java.getDeclaredField("pageState")
         f.isAccessible = true
@@ -76,5 +82,56 @@ class ComposeSheetPageStateTest {
         assertTrue("旧页标题应被换掉", spec.title == null)
         spec.primaryBlock?.invoke(sheet)
         assertEquals(1, clicks)
+    }
+
+    @Test
+    fun closeRequestInterceptsDismissUnlessForced() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val sheet = ComposeCodaSheet(activity)
+        var intercepted = 0
+        sheet
+            .title("第一页")
+            .content { }
+            .onCloseRequest { intercepted++ }
+            .also { it.markShowing() }
+        // 用户手势（遮罩/返回/下拉）先问当前页：接管时卡片不关。
+        sheet.dismiss()
+        assertEquals(1, intercepted)
+        assertTrue("被当前页接管时卡片必须还开着", sheet.isShowingNow())
+        // 程序性关闭（force = true）绕过接管，真的收起。
+        sheet.dismiss(force = true)
+        assertEquals(1, intercepted)
+        assertTrue("force 关闭必须真的收起卡片", !sheet.isShowingNow())
+    }
+
+    @Test
+    fun navigateResetsCloseRequestAndRollbackRestoresIt() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val sheet = ComposeCodaSheet(activity)
+        var intercepted = 0
+        sheet
+            .title("第一页")
+            .content { }
+            .onCloseRequest { intercepted++ }
+            .also { it.markShowing() }
+        // 空页 navigate 回滚：视觉上回到旧页，旧页的关闭接管也必须带回来。
+        sheet.navigate { }
+        assertEquals("第一页", sheet.pageSpec().title)
+        sheet.dismiss()
+        assertEquals("回滚后旧页仍应接管关闭手势", 1, intercepted)
+        assertTrue(sheet.isShowingNow())
+        // 正常换页：接管不带到下一页；没接管时 dismiss 直接关卡片。
+        sheet.navigate { title("第二页") }
+        assertEquals("第二页", sheet.pageSpec().title)
+        assertTrue("换页后 onCloseRequest 必须复位", sheet.dockCloseRequestOrNull() == null)
+        sheet.dismiss()
+        assertEquals("换页后关闭手势不应再落到旧页", 1, intercepted)
+        assertTrue(!sheet.isShowingNow())
+    }
+
+    private fun ComposeCodaSheet.dockCloseRequestOrNull(): (() -> Unit)? {
+        val f = ComposeCodaSheet::class.java.getDeclaredField("onCloseRequestBlock")
+        f.isAccessible = true
+        return f.get(this) as (() -> Unit)?
     }
 }

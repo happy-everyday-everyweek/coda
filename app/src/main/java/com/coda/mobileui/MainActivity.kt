@@ -579,14 +579,19 @@ class MainActivity : BaseActivity() {
             sheet.primaryAction("立即安装") { s ->
                 // 已经下好了，直接交给安装器，不必再走一遍下载与校验。
                 val ok = UpdateInstaller.install(this, ready)
-                s.refreshContent {
-                    MainSheetText(
-                        if (ok) {
-                            "已交给系统安装器，按提示完成安装。"
-                        } else {
-                            "无法拉起安装器：请允许本应用「安装未知应用」。"
-                        },
-                    )
+                // 换页而不是 refreshContent：整块内容换掉要有过渡，否则看起来像重建了一次卡片（#1097）。
+                s.navigate {
+                    title(if (ok) "已交给系统安装" else "无法拉起安装器")
+                    content {
+                        MainSheetText(
+                            if (ok) {
+                                "已交给系统安装器，按提示完成安装。"
+                            } else {
+                                "无法拉起安装器：请允许本应用「安装未知应用」。"
+                            },
+                        )
+                    }
+                    secondaryAction("知道了") { it.dismiss() }
                 }
             }
         } else {
@@ -625,25 +630,39 @@ class MainActivity : BaseActivity() {
         val activity = this
         // 取消接线（#776）：关掉卡片或销毁 Activity 都要停掉镜像循环，
         // 否则用户退出后几十 MB 的下载还在后台继续跑。
-        // 二次点击先把上一轮取消（OCR r9 medium）：字段被覆盖后旧循环
-        // 就再也没人能停。onDismiss 是叠加链，闭包只认自己那轮的 cancel，
-        // 且幂等——旧链残留触发时不会误伤新一轮。
-        updateDownloadCancel?.cancel()
+        // 防连点：上一轮下载还在（或卡片还在换页过渡中）时不重入——否则第二次
+        // 会取消第一次下载再开一轮，用户看到的进度页会错乱（#1097，OCR medium）。
+        if (updateDownloadCancel != null) {
+            snack("已有下载在进行")
+            return
+        }
         val cancel =
             com.coda.mobileui.core.Downloader
                 .Cancel()
         updateDownloadCancel = cancel
-        sheet.onDismiss { cancel.cancel() }
+        sheet.onDismiss {
+            cancel.cancel()
+            if (updateDownloadCancel === cancel) updateDownloadCancel = null
+        }
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         val log = ProgressLogState()
-        sheet.refreshContent {
-            ProgressLog(
-                log,
-                androidx.compose.ui.Modifier
-                    .fillMaxWidth(),
-            )
-        }
+        // 面板先建好再换页：先把「开始下载」写进去，换页只是把这块已经写好一行的
+        // 面板挂上去，早期回调不会丢（#1097）。
         log.append("开始下载 ${r.versionName}", emphasis = true)
+        // 提示页 → 进度页换的是整页（标题、按钮都要变），走 navigate 才有过渡（#1097）。
+        sheet.navigate {
+            title("正在下载更新")
+            subtitle(r.versionName)
+            // 取消入口：点它就走 dismiss，onDismiss 里已接好 cancel。
+            secondaryAction("取消") { it.dismiss() }
+            content {
+                ProgressLog(
+                    log,
+                    androidx.compose.ui.Modifier
+                        .fillMaxWidth(),
+                )
+            }
+        }
         Bg.run {
             // 一个进度行一个 tracker：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃（#1096）。
             var progress: DownloadProgress.ProgressLine? = null
@@ -677,6 +696,7 @@ class MainActivity : BaseActivity() {
                     },
                 )
             runOnUiThread {
+                if (updateDownloadCancel === cancel) updateDownloadCancel = null
                 log.finish()
                 if (file == null) {
                     log.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
@@ -1442,17 +1462,24 @@ class MainActivity : BaseActivity() {
         run?.let { bits += ZWorkflowKit.runStatusLabel(it.status) }
         run?.let { if (it.spentTokens > 0) bits += "${formatCharCount(it.spentTokens.toInt())} tokens" }
         val revision = MainSheetRevision()
-        val sheet =
-            ComposeCodaSheet(this)
-                .title(run?.name ?: tool.title?.takeIf { it.isNotEmpty() } ?: "工作流")
-                .subtitle(bits.joinToString(" · "))
-                .content {
-                    MainWorkflowSheetContent(
-                        host = this@MainActivity,
-                        tool = tool,
-                        revision = revision,
-                    )
-                }
+        val sheet = ComposeCodaSheet(this)
+        // 这一页的描述单独拎出来：子智能体输出页的「返回工作流」要靠它复原整页
+        // （标题、阶段轨、控制条、子智能体列表都在这里，漏一项就少一块，#1097）。
+        lateinit var workflowPage: ComposeCodaSheet.() -> Unit
+        workflowPage = {
+            title(run?.name ?: tool.title?.takeIf { it.isNotEmpty() } ?: "工作流")
+            subtitle(bits.joinToString(" · "))
+            content {
+                MainWorkflowSheetContent(
+                    host = this@MainActivity,
+                    tool = tool,
+                    revision = revision,
+                    sheet = sheet,
+                    backToWorkflow = { self -> self.navigate { workflowPage() } },
+                )
+            }
+        }
+        sheet.workflowPage()
         sheet.show()
         // 面板开着时跟着进度刷新：只重画正文这一块，不重建整张卡、不打断滚动。
         // 结算事件之后 run 已经不会再变，但仍然留着监听（很轻），关面板即摘除。
@@ -1490,6 +1517,10 @@ class MainActivity : BaseActivity() {
     internal fun showWorkflowActorOutput(
         actor: com.coda.mobileui.core.ZWorkflowActor,
         childSessionId: String,
+        // 从工作流卡片里点「查看输出」时传那张卡：输出页在同一张卡里换页，
+        // 不再叠一张新卡（#1097）。[back] 用来把那张卡换回工作流页。
+        into: ComposeCodaSheet? = null,
+        back: ((ComposeCodaSheet) -> Unit)? = null,
     ) {
         val title = actor.name.ifEmpty { actor.address.ifEmpty { "子智能体" } }
         val bits = mutableListOf<String>()
@@ -1498,10 +1529,13 @@ class MainActivity : BaseActivity() {
         bits += ZWorkflowKit.actorStateLabel(actor.state)
         if (actor.tokens.isNotEmpty()) bits += actor.tokens
         val revision = MainSheetRevision()
-        ComposeCodaSheet(this)
-            .title(title)
-            .subtitle(bits.joinToString(" · "))
-            .content {
+        val sheet = into ?: ComposeCodaSheet(this)
+        // 输出页的内容按组合持有：3 秒轮询是 MainSubagentConversation 里的 LaunchedEffect，
+        // 离开这一页（换回工作流页/关卡片）随组合销毁自动停止，每张卡各自一条互不干扰（#1097）。
+        val outputPage: ComposeCodaSheet.() -> Unit = {
+            title(title)
+            subtitle(bits.joinToString(" · "))
+            content {
                 MainSubagentConversation(
                     host = this@MainActivity,
                     prompt = actor.task,
@@ -1509,7 +1543,18 @@ class MainActivity : BaseActivity() {
                     active = actor.isActive,
                     revision = revision,
                 )
-            }.show()
+            }
+            if (back != null) {
+                // 从工作流卡进来：给一条回到工作流页的退路，否则换页之后就只剩这张输出页。
+                secondaryAction("返回工作流") { self -> back(self) }
+            }
+        }
+        if (into != null) {
+            into.navigate(outputPage)
+        } else {
+            sheet.outputPage()
+            sheet.show()
+        }
     }
 
     /** 子会话里首条用户消息是否就是父代理下发的任务（避免同一条任务展示两次）。 */
@@ -2638,6 +2683,9 @@ class MainActivity : BaseActivity() {
      * 首次进入 Coda Bot 的引导：先选形象，再写人设（按形象预填），最后才进聊天页。
      *
      * 不再替用户决定形象；没走完引导就不打开 Bot 页。
+     *
+     * 三步共用**同一张卡片**（#1097）：每一步都用 navigate 把卡片内容换成下一页，
+     * 卡片外壳全程不动。原来的写法是 dismiss 后紧接着 new 一张卡片，观感上像闪断。
      */
     private fun ensureBotOnboarding(then: () -> Unit) {
         if (com.coda.mobileui.personal.CodaBotStore
@@ -2646,16 +2694,23 @@ class MainActivity : BaseActivity() {
             then()
             return
         }
-        val sheet =
-            ComposeCodaSheet(this)
-                .title("先选一个形象")
-                .subtitle("之后可以在 设置 → Coda Bot 里改")
-        var chosen =
+        val sheet = ComposeCodaSheet(this)
+        sheet.bindBotSkinPage(then)
+        sheet.show()
+    }
+
+    /** 引导第一步：选形象。点一行就换到人设页，卡片不关闭。 */
+    private fun ComposeCodaSheet.bindBotSkinPage(then: () -> Unit) {
+        val sheet = this
+        val chosen =
             com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
+                .profile(this@MainActivity)
                 .avatarSkinId
-        val skinsState = mutableStateOf<List<com.coda.mobileui.core.PetSkin>?>(null)
-        sheet.content {
+        title("先选一个形象")
+        subtitle("之后可以在 设置 → Coda Bot 里改")
+        secondaryAction("取消") { it.dismiss() }
+        content {
+            val skinsState = androidx.compose.runtime.remember { mutableStateOf<List<com.coda.mobileui.core.PetSkin>?>(null) }
             val skins = skinsState.value
             if (skins == null) {
                 // PetSkins.all 要 listFiles + 逐文件 stat/readText/JSON 解析，不能挂在
@@ -2671,64 +2726,59 @@ class MainActivity : BaseActivity() {
                 }
             } else {
                 skins.forEach { skin ->
-                    MainSheetAction((if (skin.id == chosen) "✓ " else "") + skin.title) {
-                        chosen = skin.id
-                        sheet.dismiss()
-                        askPersonaThenStart(chosen, then)
+                    androidx.compose.runtime.key(skin.id) {
+                        MainSheetAction((if (skin.id == chosen) "✓ " else "") + skin.title) {
+                            // 用这一行自己的 id：navigate 之后点别的行也不会换错页。
+                            sheet.navigate { bindBotPersonaPage(skin.id, then) }
+                        }
                     }
                 }
             }
         }
-        sheet.secondaryAction("取消") { it.dismiss() }
-        sheet.show()
     }
 
     /** 引导第二步：人设输入框按所选形象预填默认值。 */
-    private fun askPersonaThenStart(
+    private fun ComposeCodaSheet.bindBotPersonaPage(
         skinId: String,
         then: () -> Unit,
     ) {
-        val profile =
-            com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
-        var text by mutableStateOf(
-            com.coda.mobileui.personal.CodaBotStore
-                .defaultPersona(skinId),
-        )
-        val sheet =
-            ComposeCodaSheet(this)
-                .title("写一下人设")
-                .subtitle("已按形象预填，可以改")
-        sheet.content {
+        val sheet = this
+        val text =
+            mutableStateOf(
+                com.coda.mobileui.personal.CodaBotStore
+                    .defaultPersona(skinId),
+            )
+        title("写一下人设")
+        subtitle("已按形象预填，可以改")
+        content {
             MainSheetTextField(
-                value = text,
-                onValueChange = { text = it },
+                value = text.value,
+                onValueChange = { text.value = it },
                 minLines = 4,
                 modifier =
                     androidx.compose.ui.Modifier
                         .fillMaxWidth(),
             )
         }
-        sheet.primaryAction("开始聊天") { s ->
+        primaryAction("开始聊天") {
+            // 现取一份：卡片可能已经开了一会儿，别拿进场时的快照覆盖别的设置。
+            val profile =
+                com.coda.mobileui.personal.CodaBotStore
+                    .profile(this@MainActivity)
             profile.avatarSkinId = skinId
             profile.persona =
-                text.trim().ifEmpty {
+                text.value.trim().ifEmpty {
                     com.coda.mobileui.personal.CodaBotStore
                         .defaultPersona(skinId)
                 }
             com.coda.mobileui.personal.CodaBotStore
-                .saveProfile(this, profile)
+                .saveProfile(this@MainActivity, profile)
             com.coda.mobileui.personal.CodaBotStore
-                .markOnboarded(this)
-            s.dismiss()
+                .markOnboarded(this@MainActivity)
             // 第三步：模型。聊天入口要求两个模型都已配置，引导里不给选就必然首条报错。
-            ensureBotModelsThenStart(then)
+            openBotModelsPage(then)
         }
-        sheet.secondaryAction("返回") { s ->
-            s.dismiss()
-            ensureBotOnboarding(then)
-        }
-        sheet.show()
+        secondaryAction("返回") { it.navigate { bindBotSkinPage(then) } }
     }
 
     /**
@@ -2736,44 +2786,50 @@ class MainActivity : BaseActivity() {
      *
      * 聊天入口强制要求规划模型与回复模型都已配置，而引导此前只收形象和人设，
      * 新用户的第一条消息必然收到「请先选择模型」。
+     *
+     * 已经配好就直接收卡片进 Bot 页——没有需要用户选的东西，不必再翻一页。
      */
-    private fun ensureBotModelsThenStart(then: () -> Unit) {
+    private fun ComposeCodaSheet.openBotModelsPage(then: () -> Unit) {
         val profile =
             com.coda.mobileui.personal.CodaBotStore
-                .profile(this)
+                .profile(this@MainActivity)
         if (profile.plannerModel.isNotBlank() && profile.replyModel.isNotBlank()) {
+            dismiss()
             then()
             return
         }
+        navigate { bindBotModelsPage(then) }
+    }
+
+    /** 引导第三步那一页：没有模型时给出口，有模型时列出来选。 */
+    private fun ComposeCodaSheet.bindBotModelsPage(then: () -> Unit) {
+        val sheet = this
         val options =
             com.coda.mobileui.core.ProviderStore
-                .load(this)
+                .load(this@MainActivity)
                 .filter { it.kind == com.coda.mobileui.core.ProviderStore.ProviderKind.LLM }
                 .flatMap { p -> p.models.map { m -> Triple(p.id, p.name, m) } }
         if (options.isEmpty()) {
-            val sheet =
-                ComposeCodaSheet(this)
-                    .title("还没有可用模型")
-                    .subtitle("先去 设置 → 模型设置 添加供应商与模型")
-            sheet.content {
+            title("还没有可用模型")
+            subtitle("先去 设置 → 模型设置 添加供应商与模型")
+            content {
                 MainSheetText("添加好之后再回到 Bot 页就能开始聊天。")
             }
-            sheet.primaryAction("去添加模型") { s ->
-                s.dismiss()
+            // 换页会清掉上一页的按钮：这一页要自己给出退路，否则用户只剩点遮罩关闭。
+            secondaryAction("取消") { it.dismiss() }
+            primaryAction("去添加模型") {
+                sheet.dismiss()
                 // 没有模型时不能 then()：Bot 页首条消息必然失败。送用户去模型设置子页。
                 startActivity(
-                    Intent(this, SettingsDetailActivity::class.java)
+                    Intent(this@MainActivity, SettingsDetailActivity::class.java)
                         .putExtra(SettingsDetailActivity.EXTRA_PAGE, SettingsDetailActivity.PAGE_PROVIDERS),
                 )
             }
-            sheet.show()
             return
         }
-        val sheet =
-            ComposeCodaSheet(this)
-                .title("选一个模型")
-                .subtitle("规划与回复都用它，之后可在 设置 → Coda Bot 里分开设置")
-        sheet.content {
+        title("选一个模型")
+        subtitle("规划与回复都用它，之后可在 设置 → Coda Bot 里分开设置")
+        content {
             options.forEach { option ->
                 MainSheetAction("${option.second} · ${option.third}") {
                     val fresh =
@@ -2790,11 +2846,10 @@ class MainActivity : BaseActivity() {
                 }
             }
         }
-        sheet.secondaryAction("稍后再说") { s ->
-            s.dismiss()
+        secondaryAction("稍后再说") {
+            sheet.dismiss()
             then()
         }
-        sheet.show()
     }
 
     /** 进入 Bot 页：与设置页一样在内容区换页，不新开页面。 */

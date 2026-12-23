@@ -240,6 +240,18 @@ class ComposeCodaSheet(
     private var onDismissBlock: (() -> Unit)? = null
     private var compactMode = false
 
+    /**
+     * 当前这一页对「点遮罩 / 按返回 / 下拉关闭」的处理（#1097）。
+     *
+     * 子页（如「登录站点」选择器、接口类型选择器）关掉不该等于把整条流程收掉：
+     * 给了这个块，用户手势就走它而不 dismiss 卡片。换页（navigate）时复位，
+     * 空页回滚时恢复旧页的块（与旧 CodaSheet 的 onCloseRequestBlock 口径一致）。
+     */
+    private var onCloseRequestBlock: (() -> Unit)? = null
+
+    /** 组合层的停靠状态引用：dismiss 被当前页接管时用它把拖拽位移/高度复位。 */
+    private var dockState: DockState? = null
+
     // ---- 组合层状态（Compose 观察这些 State 驱动重组） ----
     private val visibleState = mutableStateOf(false)
     private val generationState = mutableStateOf(0L)
@@ -356,6 +368,17 @@ class ComposeCodaSheet(
         }
 
     /**
+     * 由当前这一页接管「点遮罩 / 按返回 / 下拉关闭」（#1097）。
+     *
+     * 子页（如选站点这种可以退回上一页的选择器）用它在同一张卡片里退回，
+     * 而不是把整条流程连同卡片一起关掉。换页时自动复位，不会带到下一页。
+     */
+    fun onCloseRequest(block: () -> Unit): ComposeCodaSheet =
+        apply {
+            onCloseRequestBlock = block
+        }
+
+    /**
      * 摘掉正在收尾的上一代浮层并派发它的 onDismiss 链。
      *
      * 退出过渡结束前又 show 一次时，旧浮层还在窗口上；先把它拿掉、补一次关闭回调，
@@ -445,6 +468,8 @@ class ComposeCodaSheet(
         secondaryText = null
         secondaryBlock = null
         contentBlock = null
+        val oldCloseRequest = onCloseRequestBlock
+        onCloseRequestBlock = null
         block()
         val fresh =
             PageSpec(
@@ -469,14 +494,36 @@ class ComposeCodaSheet(
             secondaryText = old.secondaryText
             secondaryBlock = old.secondaryBlock
             contentBlock = old.contentBlock
+            // 空页回滚也要把关闭拦截带回来：否则视觉上回到了旧页，遮罩/返回
+            // 却不再被旧页接管，会把整条流程关掉（与旧 CodaSheet 同口径）。
+            onCloseRequestBlock = oldCloseRequest
         }
         navKeyState.value += 1
         commitPage()
     }
 
-    /** 关闭半屏卡片（播放退出过渡后移除浮层，再派发 onDismiss 链）。 */
-    fun dismiss() {
+    /**
+     * 关闭半屏卡片（播放退出过渡后移除浮层，再派发 onDismiss 链）。
+     *
+     * [force] 用于程序性关闭（流程结束、超时、收尾）：跳过当前页的关闭拦截，
+     * 真的把卡片关掉。用户手势（遮罩 / 返回 / 下拉）走 [dismiss]，会被当前页接管。
+     */
+    fun dismiss(force: Boolean = false) {
         if (!isShowing) return
+        // 当前页自己接管了关闭手势：让它决定是退回上一页还是真的关掉（#1097）。
+        if (!force) {
+            val onCloseRequest = onCloseRequestBlock
+            if (onCloseRequest != null) {
+                // 拖拽关/下滑手势造成的位移/高度先复位：否则卡片会停在被拖的位置/
+                // 缩小的形态里，只换内容（与旧 CodaSheet 同口径，OCR medium）。
+                dockState?.let {
+                    it.dockProgress = 0f
+                    it.compactOffset = 0f
+                }
+                onCloseRequest()
+                return
+            }
+        }
         isShowing = false
         // 记下这次关闭的代际与回调：退出收尾前可能又 show 一次，
         // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责。
@@ -560,6 +607,7 @@ class ComposeCodaSheet(
 
         // 停靠状态挂在这里而不是换页的 key 里：navigate 只重置面板内部，停靠进度保留。
         val dock = remember { DockState() }
+        dockState = dock
         Box(Modifier.fillMaxSize()) {
             // 遮罩：点击关闭。模糊生效时用 backdrop 模糊背后的页面再叠浅压暗，否则纯色。
             Scrim(
