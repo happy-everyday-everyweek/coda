@@ -45,7 +45,6 @@ import androidx.compose.ui.unit.sp
 import com.coda.mobileui.Motion
 import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.core.ActorSnapshot
-import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.GlyphDraw
 import com.coda.mobileui.core.PetActor
 import com.coda.mobileui.core.PetMood
@@ -422,14 +421,14 @@ fun PetStage(
         modifier.padding(top = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        // 点一下逗它由 PetSprite 自己的手势处理；这里只补无障碍语义。
+        // 再叠一层 detectTapGestures { state.pet() } 会让一次点击触发两次（OCR medium）。
         PetSprite(
             state = state,
             modifier =
                 Modifier
                     .width(PET_STAGE_PET_DP.dp)
-                    .pointerInput(state) {
-                        detectTapGestures { state.pet() }
-                    }.semantics {
+                    .semantics {
                         contentDescription = hint
                         role = Role.Button
                     },
@@ -462,11 +461,16 @@ fun PetSprite(
     val actor = state.actor
     val reduceMotion = state.reduceMotion
     // 每个皮肤一份绘制缓存：姿态网格与字形颜色（旧 PetView 的 gridCache/colorCache 同口径）。
-    val cache = remember(skinKey) { PetDrawCache(skin) }
+    // 缓存键不能用 skin.id：占位皮肤与真实内置 Clawd 皮肤同 id（"clawd"），占位换成真实皮肤时
+    // id 不变，会一直留着空调色板的缓存，宠物永远画不出来（OCR high）。按实例区分，
+    // 皮肤换实例（占位→真实、重新加载）就重建。
+    val cacheKey = System.identityHashCode(skin)
+    val cache = remember(cacheKey) { PetDrawCache(skin) }
     var snapshot by remember(skinKey) { mutableStateOf(actor.snapshot()) }
     // 每 tick 推进一次：快照不变就不触发重组（旧 PetView 的「快照相同跳过重绘」同口径）。
     val tickMs = skin.tickMs.coerceAtLeast(16).toLong()
-    LaunchedEffect(actor, reduceMotion, skinKey) {
+    // tickMs 也作键：占位皮肤与真实皮肤同 id 时 skinKey 不变，但步进间隔可能不同。
+    LaunchedEffect(actor, reduceMotion, skinKey, tickMs) {
         actor.reduceMotion = reduceMotion
         // 逻辑状态刚变（情绪/活动/皮肤）时先刷新一帧，不必等下一个 tick。
         snapshot = actor.snapshot()

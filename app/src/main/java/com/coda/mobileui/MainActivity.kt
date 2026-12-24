@@ -1195,13 +1195,18 @@ class MainActivity : BaseActivity() {
                     assistantMessageId: String,
                     text: String,
                 ) {
-                    val buf = liveReasoning.getOrPut(assistantMessageId) { StringBuilder() }
+                    val existing = liveReasoning[assistantMessageId]
+                    val firstDelta = existing == null
+                    val buf = existing ?: StringBuilder().also { liveReasoning[assistantMessageId] = it }
                     buf.append(text)
                     reasoningStart.getOrPut(assistantMessageId) { reasoningStartFallback() }
                     // 消息已在列表中：让聊天流重组把思考块画出来，并安排增量刷新；
                     // 消息还没进列表时等常规刷新即可（liveReasoning 已记下文本）。
+                    // 只有第一笔增量才 bump revision 让非懒加载的聊天列整列重组（对应旧版
+                    // reasoningViews 还没有时的 renderChat，OCR medium）；后续增量由 120ms 的
+                    // streamFlush（streamRevision++）驱动，不再每个 token 重建整个列表。
                     if (zc.messages.any { it.id == assistantMessageId }) {
-                        ui.revision++
+                        if (firstDelta) ui.revision++
                         uiHandler.removeCallbacks(streamFlush)
                         uiHandler.postDelayed(streamFlush, 120)
                     }

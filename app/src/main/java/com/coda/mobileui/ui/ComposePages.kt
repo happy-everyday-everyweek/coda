@@ -283,7 +283,9 @@ private fun MessageBubble(
                     val who = if (message.replyToFromUser) profile.userName else profile.name
                     Text(
                         text = "$who：${message.replyToText}",
-                        color = scheme.onSurfaceVariant,
+                        // 用户气泡底是 primary：引用预览不能再用 surface 系次要色，否则对比度很低
+                        // （正文本身已切 onPrimary；OCR low）。
+                        color = if (user) scheme.onPrimary.copy(alpha = 0.8f) else scheme.onSurfaceVariant,
                         fontSize = 12.sp,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -455,7 +457,9 @@ private fun BotComposer(state: BotPageState) {
                 verticalAlignment = Alignment.Bottom,
             ) {
                 Box(modifier = Modifier.weight(1f)) {
-                    if (state.input.isEmpty()) {
+                    // 与发送/麦克风切换同一判据（isNotBlank）：只敲空格时显示提示与麦克风，
+                    // 不会出现「无提示 + 麦克风点了没反应」的死角（OCR low）。
+                    if (state.input.isBlank()) {
                         Text(
                             text = "和${state.profile.name}说点什么",
                             color = scheme.onSurfaceVariant,

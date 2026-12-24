@@ -6,13 +6,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -167,6 +168,12 @@ class SessionSearchState(
         lastQuery = null
         renderLimitQuery = null
         query = ""
+        // 重进页面：上一次查询留下的结果、提示与高亮基准一起清掉，
+        // 否则去抖 + 后台搜索这两百多毫秒里还挂着旧查询的结果/「没有匹配」提示（OCR medium）。
+        rows = emptyList()
+        paintedQuery = ""
+        hintVisible = false
+        appliedSeq = searchSeq
         scheduleSearch("")
     }
 
@@ -440,15 +447,14 @@ private fun SearchResults(
     onPick: (ZSessionInfo) -> Unit,
     scheme: androidx.compose.material3.ColorScheme,
 ) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
+    // 结果行可能「显示更多」到几百条：用 LazyColumn 只组合可见行（OCR medium），
+    // 否则每次 rows/paintedQuery 变化都会把所有行的 highlight()/subtitleOf() 重算一遍。
+    val q = state.paintedQuery
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
     ) {
-        // 高亮/路径上下文跟当前 rows 对应的查询走，不用输入框里尚未生效的实时文本。
-        val q = state.paintedQuery
-        state.rows.forEach { row ->
+        items(state.rows) { row ->
             when (row) {
                 is SessionSearchRow.Session -> {
                     val session = row.session
@@ -539,12 +545,14 @@ private fun SearchResults(
             }
         }
         if (state.hintVisible) {
-            Text(
-                text = "没有匹配的会话",
-                fontSize = 13.sp,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.padding(16.dp),
-            )
+            item(key = "hint") {
+                Text(
+                    text = "没有匹配的会话",
+                    fontSize = 13.sp,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
         }
     }
 }

@@ -493,17 +493,25 @@ private fun MainReasoningBlock(
         remember(messageId) {
             host.reasoningStart.getOrPut(messageId) { host.reasoningStartFallback() }
         }
+    // 完成时间只在思考结束后记（与旧版「完成态首次渲染时 getOrPut」同口径，OCR medium）：
+    // 流式期间就写会把开始时间当成完成时间，最终「思考完成 X.Xs」显示成 ~0s。
     val doneAt =
-        remember(messageId, streaming) {
-            host.reasoningDone.getOrPut(messageId) { System.currentTimeMillis() }
+        if (streaming) {
+            null
+        } else {
+            remember(messageId) { host.reasoningDone.getOrPut(messageId) { System.currentTimeMillis() } }
         }
     val elapsed by
-        produceState(initialValue = (if (streaming) System.currentTimeMillis() else doneAt) - start, streaming, messageId) {
+        produceState(
+            initialValue = ((doneAt ?: System.currentTimeMillis()) - start).coerceAtLeast(0L),
+            streaming,
+            messageId,
+        ) {
             while (streaming) {
                 value = (System.currentTimeMillis() - start).coerceAtLeast(0L)
                 delay(100)
             }
-            value = (doneAt - start).coerceAtLeast(0L)
+            if (doneAt != null) value = (doneAt - start).coerceAtLeast(0L)
         }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).padding(bottom = 4.dp)) {
         Row(
@@ -931,7 +939,7 @@ private fun MainTodoText(
     onSurface: Color,
     modifier: Modifier = Modifier,
 ) {
-    var struck by remember(todo.content, st) { mutableStateOf(st == "done" && false) }
+    var struck by remember(todo.content, st) { mutableStateOf(false) }
     LaunchedEffect(todo.content, st) {
         if (st == "done") {
             delay(180)
@@ -1438,19 +1446,26 @@ private fun Modifier.pointerInputSend(
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 onDown(down.position.y)
-                var handled = false
+                var cancelled = false
+                var completed = false
                 try {
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id }
-                        if (change == null || !change.pressed) break
+                        // Compose 没有 PointerEventType.Cancel：取消手势表现为指针从事件里
+                        // 消失（系统 ACTION_CANCEL / 被父级接管）或已被别人消费（OCR medium）。
+                        // 这两种都与旧 View 的 ACTION_CANCEL 同口径只收起模式条，不能当抬手发送。
+                        if (change == null || change.isConsumed) {
+                            cancelled = true
+                            break
+                        }
+                        if (!change.pressed) break
                         onMove(change.position.y)
                         event.changes.forEach { it.consume() }
                     }
-                    handled = true
-                    onUp()
+                    completed = true
                 } finally {
-                    if (!handled) onCancel()
+                    if (completed && !cancelled) onUp() else onCancel()
                 }
             }
         },

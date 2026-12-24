@@ -156,6 +156,9 @@ class OAuthAccountsSheet(
     private fun loadList() {
         loading = true
         error = null
+        // 流程代际：卡片关了又重新 show 时 resetFlow 把 closed 复位，上一轮迟到结果
+        // 只查 closed 会覆盖新一轮的列表（OCR medium）。
+        val gen = flowGen
         submit {
             try {
                 val store = ProviderStore.load(host)
@@ -167,15 +170,15 @@ class OAuthAccountsSheet(
                     }
                 main.post {
                     // 子页 attachTo 复用同一个内容：接管期间到达的渲染结果一律作废，
-                    // 否则会把账号详情页刷成列表（OCR #820）。
-                    if (closed || takenOver) return@post
+                    // 否则会把账号详情页刷成列表（OCR #820）。换代的结果同样作废。
+                    if (closed || takenOver || gen != flowGen) return@post
                     platforms = rows
                     loading = false
                     error = null
                 }
             } catch (e: Exception) {
                 main.post {
-                    if (closed || takenOver) return@post
+                    if (closed || takenOver || gen != flowGen) return@post
                     loading = false
                     error = e.message ?: "网络或网关异常"
                 }
@@ -382,6 +385,7 @@ class OAuthAccountsSheet(
     private fun checkinAll() {
         if (busy || closed) return
         busy = true
+        val gen = flowGen
         Toast.makeText(host, "正在签到…", Toast.LENGTH_SHORT).show()
         submit {
             try {
@@ -398,7 +402,7 @@ class OAuthAccountsSheet(
                     if (!r.ok) anyFail = true
                 }
                 main.post {
-                    if (closed) return@post
+                    if (closed || gen != flowGen) return@post
                     val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
                     Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
                     // 走 refreshList 的 takenOver 守卫：批量签到跑完时
@@ -407,11 +411,14 @@ class OAuthAccountsSheet(
                 }
             } catch (e: Exception) {
                 main.post {
-                    if (!closed) Toast.makeText(host, "签到失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                    if (!closed && gen == flowGen) {
+                        Toast.makeText(host, "签到失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                    }
                 }
             } finally {
                 // 无论成功、失败还是异常，都要复位；否则批量签到会永久失效。
-                main.post { busy = false }
+                // 只复位自己这一轮：换代时 resetFlow 已把 busy 复位，不能把新一轮置的 busy 清掉。
+                main.post { if (gen == flowGen) busy = false }
             }
         }
     }

@@ -245,7 +245,9 @@ tasks.matching { pythonRequirementsAssets.matches(it.name) }.configureEach {
             "任务名不符合 generate<Variant>PythonRequirementsAssets：$name"
         }.groupValues[1]
     val pipDir = layout.buildDirectory.dir("python/pip/${variant.replaceFirstChar { it.lowercase() }}")
-    doFirst { pipDir.get().asFile.mkdirs() }
+    // 在配置期就建好目录：Gradle 在任务 action（含 doFirst）之前就会校验输入目录是否存在，
+    // 放到 doFirst 里对声明为 @InputDirectory 的任务无效（OCR low）。
+    pipDir.get().asFile.mkdirs()
 }
 
 tasks.withType<Test>().configureEach {

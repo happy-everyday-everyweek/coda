@@ -1242,10 +1242,11 @@ class WorkspaceActivity : BaseActivity() {
         )
 
         // 读一下底栏版本号：历史/前进/标签数变化时让底栏与总览重组。
+        // barTick 只增不减（从 0 起），读它本身就会订阅，不必再和 0 比较（OCR low）。
         val bar = barTick
         val active = tabs.firstOrNull { it.data.id == activeId }
-        val canBack = bar >= 0 && history.isNotEmpty()
-        val canAhead = bar >= 0 && ahead.isNotEmpty()
+        val canBack = history.isNotEmpty()
+        val canAhead = ahead.isNotEmpty()
 
         Box(
             modifier =
@@ -1420,17 +1421,21 @@ class WorkspaceActivity : BaseActivity() {
                             .padding(horizontal = 12.dp),
                 ) {
                     // 读一下版本号：预览标签转常驻、切换选中后卡片要跟着刷新。
-                    if (barTick >= 0) {
-                        tabs.toList().chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                pair.forEach { entry ->
-                                    TabCard(entry, Modifier.weight(1f))
-                                }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    // barTick 只增不减（从 0 起），直接以它为 remember 键即可订阅，
+                    // 不必再写恒真的 if (barTick >= 0)（OCR low）。
+                    val tabList =
+                        remember(barTick) {
+                            tabs.toList()
+                        }
+                    tabList.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEach { entry ->
+                                TabCard(entry, Modifier.weight(1f))
                             }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                     Spacer(Modifier.height(16.dp))

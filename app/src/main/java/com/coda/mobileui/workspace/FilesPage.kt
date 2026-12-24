@@ -80,6 +80,7 @@ import com.coda.mobileui.core.ArchiveKit
 import com.coda.mobileui.core.TarLinkSafety
 import com.coda.mobileui.core.TarListing
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -248,7 +249,12 @@ open class FilesPage(
 
     // ------------------------------------------------------------ 生命周期
 
-    /** 首次展示前把状态恢复好（构造期不碰 open 属性 editorOnly）。 */
+    /**
+     * 首次展示前把状态恢复好（构造期不碰 open 属性 editorOnly）。
+     *
+     * 有意只在实例生命周期内跑一次：`resolveInitial()` 只读 `saved` 里的路径、不依赖屏幕配置，
+     * `dualPane` 也来自持久化状态，所以配置变化重建 Activity 时沿用同一份页面状态即可（OCR medium）。
+     */
     private fun ensurePrepared() {
         if (prepared) return
         prepared = true
@@ -673,12 +679,21 @@ open class FilesPage(
         val text = editorText.text
         val rules = editorRules
         val palette = rememberCodePalette()
+        // 与旧 View 同口径（HIGHLIGHT_DEBOUNCE_MS=120ms）：敲字时不逐键在主线程做整篇词法扫描，
+        // 停 120ms 后再着色（OCR medium）。文件载入/刷新（editorResetTick 变）时立即着色。
+        var highlightSource by remember(editorResetTick) { mutableStateOf(text) }
+        LaunchedEffect(text, editorResetTick) {
+            if (highlightSource != text) {
+                delay(HIGHLIGHT_DEBOUNCE_MS)
+                highlightSource = text
+            }
+        }
         val highlighted: AnnotatedString? =
-            remember(text, rules, palette) {
-                if (rules == null || text.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) {
+            remember(highlightSource, rules, palette) {
+                if (rules == null || highlightSource.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) {
                     null
                 } else {
-                    highlightText(text, rules, palette)
+                    highlightText(highlightSource, rules, palette)
                 }
             }
         LaunchedEffect(editorResetTick) {
@@ -792,19 +807,24 @@ open class FilesPage(
                 )
             }
         val layoutState = remember { mutableStateOf<TextLayoutResult?>(null) }
+        val caretStart = editorText.selection.start
+        val caretEnd = editorText.selection.end
         val caretLine =
-            remember(text, editorText.selection.start, layoutState.value) {
+            remember(text, caretStart, caretEnd, layoutState.value) {
                 val lr = layoutState.value
-                if (lr == null) 0 else lr.getLineForOffset(editorText.selection.start.coerceIn(0, text.length))
+                if (lr == null) 0 else lr.getLineForOffset(caretStart.coerceIn(0, text.length))
             }
         val gutter =
             remember(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant, codeSizeSp) {
                 buildGutter(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant)
             }
+        // 去抖窗口里正文已变、高亮还是上一版文本：长度/内容对不上时退回无高亮纯文本，
+        // 不能把旧文本的 AnnotatedString 套到新正文上。
         val visual =
             remember(text, highlighted) {
+                val safe = highlighted?.takeIf { it.text == text }
                 VisualTransformation { offsetMapping ->
-                    TransformedText(highlighted ?: AnnotatedString(text), OffsetMapping.Identity)
+                    TransformedText(safe ?: AnnotatedString(text), OffsetMapping.Identity)
                 }
             }
         val guideLevels =
@@ -822,18 +842,24 @@ open class FilesPage(
         val currentLineTint = scheme.primary.copy(alpha = 0.10f)
         val padLeftPx = with(density) { 6.dp.toPx() }
         val padTopPx = with(density) { 6.dp.toPx() }
+        // 行号位数与槽宽按文本/字号缓存：EditorBody 会因光标移动重组，不能每次都全文数
+        // 换行再量一次（OCR low）。
         val digits =
-            text
-                .count { it == '\n' }
-                .plus(1)
-                .toString()
-                .length
+            remember(text) {
+                text
+                    .count { it == '\n' }
+                    .plus(1)
+                    .toString()
+                    .length
+            }
         val gutterWidth =
-            with(density) {
-                textMeasurer
-                    .measure("8".repeat(digits.coerceAtLeast(1)), codeStyle)
-                    .size.width
-                    .toDp() + 22.dp
+            remember(digits, codeStyle, density, textMeasurer) {
+                with(density) {
+                    textMeasurer
+                        .measure("8".repeat(digits.coerceAtLeast(1)), codeStyle)
+                        .size.width
+                        .toDp() + 22.dp
+                }
             }
         Row(modifier.fillMaxWidth()) {
             if (showLineNumbers) {
@@ -1605,7 +1631,7 @@ open class FilesPage(
                 archiveEntries = entries
             },
             onError = onError@{
-                if (token != archiveGeneration) return@onError
+                if (token != archiveGeneration || archivePath != pathSnapshot) return@onError
                 archiveLoading = false
                 archiveEntries = null
             },
@@ -3408,5 +3434,8 @@ open class FilesPage(
         const val MAX_EXTRACT_BYTES = 2L * 1024 * 1024 * 1024
 
         const val TAG = "WorkspaceFiles"
+
+        /** 编辑时重新做整篇词法着色的去抖（与旧 View 的 HIGHLIGHT_DEBOUNCE_MS 同值）。 */
+        const val HIGHLIGHT_DEBOUNCE_MS = 120L
     }
 }

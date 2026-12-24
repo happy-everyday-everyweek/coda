@@ -593,6 +593,9 @@ class OAuthAccountSheet(
     ) {
         if (working) return
         working = true
+        // 流程代际：卡片关了又复用同一实例时 resetFlow 会把 closed 复位、flowGen 前进，
+        // 上一轮动作的迟到结果只查 closed 会弹旧提示、关掉新一轮卡片（OCR high）。
+        val gen = flowGen
         // 线程池已关闭时提交会失败：复位 working，否则之后每次动作都成了静默空操作。
         val submitted =
             submit {
@@ -604,6 +607,8 @@ class OAuthAccountSheet(
                         OAuthAccounts.Outcome(false, e.message ?: "操作失败")
                     }
                 main.post {
+                    // 旧一代的迟到结果：不碰新一代的 working、不弹提示、不回调。
+                    if (gen != flowGen) return@post
                     working = false
                     // 卡片已关闭（或正在播放退出动画）：结果直接丢弃，别再弹提示、
                     // 回调上一级或刷新界面。

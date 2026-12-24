@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -194,9 +196,15 @@ class TerminalPage(
                 transcriptVersion++
             }
         }
+        // 输入框是否真正拿到焦点：LocalSoftwareKeyboardController.show() 在节点还没有
+        // 输入法焦点时是空操作（OCR medium），旧版 onShown 是直接 showSoftInput。
+        var inputFocused by remember { mutableStateOf(false) }
         LaunchedEffect(focusTick) {
             if (focusTick > 0) {
                 requestFocus()
+                // 等焦点落到输入框（onFocusChanged 回调）再弹键盘，打开/切回终端就能直接打字。
+                snapshotFlow { inputFocused }.first { it }
+                withFrameNanos { }
                 keyboardController?.show()
             }
         }
@@ -241,9 +249,12 @@ class TerminalPage(
                                 }
                             },
                 ) {
+                    // 只在版本变化时重算整段转录（最多 12 万字）：别让其它状态变化（光标闪烁、
+                    // 跟随、键盘可见性）在组合里反复拼接整串，也避免在组合期做 lines 裁剪副作用（OCR medium）。
+                    val transcript = remember(transcriptVersion) { transcriptText() }
                     SelectionContainer {
                         Text(
-                            text = transcriptText(),
+                            text = transcript,
                             color = Color(terminalForeground),
                             fontSize = 12.5.sp,
                             fontFamily = FontFamily.Monospace,
@@ -281,12 +292,7 @@ class TerminalPage(
                             typeText(BACKSPACE)
                             return@BasicTextField
                         }
-                        val inserted =
-                            if (text.startsWith(IME_SENTINEL)) {
-                                text.substring(IME_SENTINEL.length)
-                            } else {
-                                text.replaceFirst(old, "")
-                            }
+                        val inserted = imeInserted(old, text)
                         if (inserted.isNotEmpty()) {
                             // 输入法提交（含粘贴多字符）：typeText 内部按字符分流。
                             typeText(inserted)
@@ -297,6 +303,7 @@ class TerminalPage(
                             .size(1.dp)
                             .align(Alignment.TopStart)
                             .focusRequester(focusRequester)
+                            .onFocusChanged { inputFocused = it.isFocused }
                             .onPreviewKeyEvent { event ->
                                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                                 handleHardwareKey(event.nativeKeyEvent)
@@ -934,9 +941,6 @@ class TerminalPage(
         /** 退格：终端里就是发送删除字符。 */
         const val BACKSPACE = "\u007f"
 
-        /** 隐藏输入框里的哨兵空格：输入法插入与删除都从文本变化里分辨。 */
-        const val IME_SENTINEL = " "
-
         val firstRow =
             listOf(
                 KeySpec("ESC", "\u001b"),
@@ -959,4 +963,23 @@ class TerminalPage(
                 KeySpec("PGDN", "\u001b[6~"),
             )
     }
+}
+
+/** IME 隐藏输入框里的哨兵空格（完全不可见节点拿不到输入法焦点，靠它感知插入/删除）。 */
+private const val IME_SENTINEL = " "
+
+/**
+ * IME 提交后文本里「真正插入的部分」：哨兵空格还在头部就取其后；否则把旧串从新文本里
+ * 字面量移除（实测删除/替换中间字符的输入法会这样回报）。
+ *
+ * 不能用 `String.replaceFirst(old, "")`：那会把 IME 控制的 `old` 当正则，含 `(` 等
+ * 元字符会抛 PatternSyntaxException 崩溃，或误删别处的正则匹配（OCR critical）。
+ */
+internal fun imeInserted(
+    old: String,
+    text: String,
+): String {
+    if (text.startsWith(IME_SENTINEL)) return text.substring(IME_SENTINEL.length)
+    val at = if (old.isEmpty()) -1 else text.indexOf(old)
+    return if (at >= 0) text.removeRange(at, at + old.length) else text
 }

@@ -913,6 +913,9 @@ class OAuthSheet(
     private fun startConfirm() {
         statusText = "读取模型清单…"
         models = emptyList()
+        // 轮次令牌：卡片关闭后同一实例再次 show/attachTo 会复用（resetFlow 把 closed 复位、flowGen 前进），
+        // 上一轮还在路上的结果只查 closed 会写进新一轮（OCR high），按代际丢弃。
+        val gen = flowGen
         spawnWorker {
             // 后台线程异常兜底（OCR high）：不接住的话线程死在 main.post 之前，
             // 界面永远停在「读取模型清单…」，没有任何收口。
@@ -921,8 +924,8 @@ class OAuthSheet(
                     .onFailure { AppLog.e("OAuthSheet", "读取模型清单失败：${it.message}", it) }
                     .getOrDefault(emptyList())
             main.post {
-                // 卡片已关闭/拆除：迟到的结果不能再写 models（会污染之后的 commit）。
-                if (closed) return@post
+                // 卡片已关闭/拆除或已开始新一轮：迟到的结果不能再写 models（会污染之后的 commit）。
+                if (closed || gen != flowGen) return@post
                 models = list
                 statusText =
                     if (list.isEmpty()) {
@@ -939,10 +942,12 @@ class OAuthSheet(
         if (polling) return
         polling = true
         val startedAt = System.currentTimeMillis()
+        // 轮询代际：与 startConfirm 同口径，旧一轮的迟到 poll 结果不能写进新一轮流程（OCR high）。
+        val gen = flowGen
         val tick =
             object : Runnable {
                 override fun run() {
-                    if (closed || !polling) return
+                    if (closed || !polling || gen != flowGen) return
                     val current = session ?: return
                     // 插件的登录会话默认 5 分钟过期，过期后 poll 会一直回 wait。
                     // 客户端必须自己收口，否则界面会永远停在"等待授权"。
@@ -965,7 +970,7 @@ class OAuthSheet(
                             }
                         main.post {
                             // 卡片已关闭或已开始新一轮：旧请求的结果直接丢弃。
-                            if (closed || !polling) return@post
+                            if (closed || !polling || gen != flowGen) return@post
                             when (result) {
                                 is OAuthLogin.Result.Ready -> {
                                     polling = false
@@ -1038,6 +1043,9 @@ class OAuthSheet(
         // 线程里的 modelsFor 有 HTTP 异常兜底（OCR high）：抛出去会让
         // finishCommit 不跑，用户明明授权成功了却既不落库也不报失败。
         if (models.isEmpty()) {
+            // 与 startConfirm 同口径：补取期间卡片可能关了又重新 show（closed 复位），
+            // 按代际丢弃上一轮的结果，避免把旧清单写进新流程（OCR high）。
+            val gen = flowGen
             spawnWorker {
                 val live =
                     runCatching { OAuthLogin.modelsFor(host, provider) }
@@ -1045,8 +1053,10 @@ class OAuthSheet(
                         .getOrDefault(emptyList())
                 // 用户在补取期间自己关了卡片：按取消处理，不再落库，也不再回调关闭。
                 main.post {
-                    if (closed) {
-                        committing = false
+                    if (closed || gen != flowGen) {
+                        // 同一代内被关闭才复位 committing；换代时 resetFlow 已复位过，
+                        // 这里不能碰新一轮的 committing（可能正被新一轮的「完成」占用）。
+                        if (gen == flowGen) committing = false
                         return@post
                     }
                     finishCommit(live)

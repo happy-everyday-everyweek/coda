@@ -161,7 +161,7 @@ class SettingsStore private constructor(
     fun isBlurEffective(
         key: String,
         systemEnabled: Boolean = isSystemBlurEnabled(),
-    ): Boolean = if (snapshot.contains(key)) readBoolean(key, false) else systemEnabled
+    ): Boolean = if (hasExplicitOverride(key)) readBoolean(key, false) else systemEnabled
 
     /** 模糊/玻璃设置被修改时递增，Compose 读它触发重组（用户手动覆盖后立即生效）。 */
     private val blurRevisionState = androidx.compose.runtime.mutableStateOf(0)
