@@ -132,7 +132,7 @@ open class FilesPage(
     private var leftLoading by mutableStateOf(false)
 
     /** 右栏目录内容；null 表示还在读或读失败。 */
-    private var rightChildren by mutableStateOf<List<Pair<File, Boolean>>?>(null)
+    private var rightChildren by mutableStateOf<List<EntryInfo>?>(null)
     private var rightLoading by mutableStateOf(false)
 
     /** 当前选中的文件（用于复制/移动到另一栏）。 */
@@ -545,16 +545,16 @@ open class FilesPage(
         if (rightLoading) WsHint("正在读取目录…")
         WsSectionHeader("目录")
         val items = rightChildren
-        val dirs = items?.filter { it.second }?.map { it.first }.orEmpty()
-        WsCardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it, true) })
+        val dirs = items?.filter { it.isDir }.orEmpty()
+        WsCardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it) })
         if (items == null && !rightLoading) WsHint("无法读取此目录")
         WsSectionHeader("文件")
         if (items != null) {
-            val docs = items.filterNot { it.second }.map { it.first }
+            val docs = items.filterNot { it.isDir }
             if (docs.isEmpty()) {
                 WsHint("此目录下没有文件")
             } else {
-                WsCardGroup(docs.map { rightEntryRow(it, false) })
+                WsCardGroup(docs.map { rightEntryRow(it) })
             }
         }
     }
@@ -649,18 +649,17 @@ open class FilesPage(
         )
     }
 
-    private fun rightEntryRow(
-        file: File,
-        isDir: Boolean,
-    ): WsRow =
-        cardRow(
-            if (isDir) R.drawable.ic_folder else fileIcon(file.name),
+    private fun rightEntryRow(info: EntryInfo): WsRow {
+        val file = info.file
+        return cardRow(
+            if (info.isDir) R.drawable.ic_folder else fileIcon(file.name),
             file.name,
-            if (isDir) "目录" else readableSize(file.length()),
+            // 大小在后台列举时已算好，不在组合期逐行 stat（OCR medium）。
+            if (info.isDir) "目录" else readableSize(info.length),
             null,
             minHeightDp = 48,
             click = {
-                if (isDir) {
+                if (info.isDir) {
                     rightDir = file
                     renderRightPane()
                 } else {
@@ -669,6 +668,7 @@ open class FilesPage(
             },
             longClick = { showActions(file, Side.RIGHT) },
         )
+    }
 
     // ------------------------------------------------------------ 编辑器界面
 
@@ -1321,8 +1321,18 @@ open class FilesPage(
                 runCatching {
                     dir
                         .listFiles()
-                        ?.map { it to it.isDirectory }
-                        ?.sortedWith(compareBy({ !it.second }, { it.first.name.lowercase() }))
+                        ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                        ?.map { f ->
+                            val isDir = runCatching { f.isDirectory }.getOrDefault(false)
+                            EntryInfo(
+                                file = f,
+                                isDir = isDir,
+                                isArchive = !isDir && ArchiveKit.isArchive(f),
+                                childCount = if (isDir) runCatching { f.list()?.size ?: 0 }.getOrDefault(0) else 0,
+                                length = runCatching { f.length() }.getOrDefault(0L),
+                                modifiedAt = runCatching { f.lastModified() }.getOrDefault(0L),
+                            )
+                        }
                 }.getOrNull()
             },
             then = then@{ items ->

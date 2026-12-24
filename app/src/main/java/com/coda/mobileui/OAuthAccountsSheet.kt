@@ -133,16 +133,18 @@ class OAuthAccountsSheet(
         io.shutdownNow()
     }
 
-    /** 关闭后不再接收任务，也不把结果写回已分离的界面。 */
-    private fun submit(work: () -> Unit) {
-        if (closed) return
-        try {
+    /** 关闭后不再接收任务，也不把结果写回已分离的界面。返回是否真的提交成功。 */
+    private fun submit(work: () -> Unit): Boolean {
+        if (closed) return false
+        return try {
             io.execute {
                 if (closed) return@execute
                 work()
             }
+            true
         } catch (_: RejectedExecutionException) {
             // 已关闭，忽略。
+            false
         }
     }
 
@@ -387,39 +389,42 @@ class OAuthAccountsSheet(
         busy = true
         val gen = flowGen
         Toast.makeText(host, "正在签到…", Toast.LENGTH_SHORT).show()
-        submit {
-            try {
-                val store = ProviderStore.load(host)
-                val lines = mutableListOf<String>()
-                var anyFail = false
-                // 与界面同一份作用域：单平台模式下不能打到其它平台（#591）。
-                scopedPlatforms().forEach { p ->
-                    if (store.none { it.id == p.id }) return@forEach
-                    val caps = OAuthAccounts.capabilities(host, p)
-                    if (!caps.checkin) return@forEach
-                    val r = OAuthAccounts.checkin(host, p, "")
-                    lines += "${p.name}：${r.message}"
-                    if (!r.ok) anyFail = true
-                }
-                main.post {
-                    if (closed || gen != flowGen) return@post
-                    val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
-                    Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
-                    // 走 refreshList 的 takenOver 守卫：批量签到跑完时
-                    // 用户可能已经在账号详情页里，不能直接重画列表把他顶回去（OCR medium）。
-                    refreshList()
-                }
-            } catch (e: Exception) {
-                main.post {
-                    if (!closed && gen == flowGen) {
-                        Toast.makeText(host, "签到失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+        val submitted =
+            submit {
+                try {
+                    val store = ProviderStore.load(host)
+                    val lines = mutableListOf<String>()
+                    var anyFail = false
+                    // 与界面同一份作用域：单平台模式下不能打到其它平台（#591）。
+                    scopedPlatforms().forEach { p ->
+                        if (store.none { it.id == p.id }) return@forEach
+                        val caps = OAuthAccounts.capabilities(host, p)
+                        if (!caps.checkin) return@forEach
+                        val r = OAuthAccounts.checkin(host, p, "")
+                        lines += "${p.name}：${r.message}"
+                        if (!r.ok) anyFail = true
                     }
+                    main.post {
+                        if (closed || gen != flowGen) return@post
+                        val text = if (lines.isEmpty()) "没有可签到的账号" else lines.joinToString("\n")
+                        Toast.makeText(host, text + if (anyFail) "\n部分失败" else "", Toast.LENGTH_LONG).show()
+                        // 走 refreshList 的 takenOver 守卫：批量签到跑完时
+                        // 用户可能已经在账号详情页里，不能直接重画列表把他顶回去（OCR medium）。
+                        refreshList()
+                    }
+                } catch (e: Exception) {
+                    main.post {
+                        if (!closed && gen == flowGen) {
+                            Toast.makeText(host, "签到失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } finally {
+                    // 无论成功、失败还是异常，都要复位；否则批量签到会永久失效。
+                    // 只复位自己这一轮：换代时 resetFlow 已把 busy 复位，不能把新一轮置的 busy 清掉。
+                    main.post { if (gen == flowGen) busy = false }
                 }
-            } finally {
-                // 无论成功、失败还是异常，都要复位；否则批量签到会永久失效。
-                // 只复位自己这一轮：换代时 resetFlow 已把 busy 复位，不能把新一轮置的 busy 清掉。
-                main.post { if (gen == flowGen) busy = false }
             }
-        }
+        // 线程池已关闭时提交会失败：复位 busy，否则之后每次「全部签到」都成了静默空操作（OCR low）。
+        if (!submitted) busy = false
     }
 }

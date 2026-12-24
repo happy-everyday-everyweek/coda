@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -99,6 +100,7 @@ import com.coda.mobileui.formatCharCount
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
@@ -310,7 +312,7 @@ private fun MainChatList(
             MainDemoConversation(demo)
         } else {
             messagesOrDemo.forEach { message ->
-                MainRealMessage(host, state, message, streamTick, contentColor = scheme.onSurface)
+                MainRealMessage(host, state, message, contentColor = scheme.onSurface)
             }
             host.effectiveTodos().takeIf { it.isNotEmpty() }?.let { todos ->
                 MainTodoCard(todos)
@@ -370,7 +372,6 @@ private fun MainRealMessage(
     host: MainActivity,
     state: MainUiState,
     message: ZMessage,
-    streamTick: Int,
     contentColor: Color,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -970,6 +971,7 @@ private fun MainAttachmentRow(
     val neutral = scheme.onSurfaceVariant
     val isImage = f.mime.startsWith("image/")
     var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(f.url) {
         val url = f.url
         if (url.isEmpty()) return@LaunchedEffect
@@ -981,8 +983,11 @@ private fun MainAttachmentRow(
         }
         host.zc.readAttachment(url) { ok, bytes ->
             if (ok && bytes != null) {
-                val bmp = host.decodeSampledBytes(bytes, 128)
-                if (bmp != null) bitmap = bmp
+                // 解码采样是 CPU/内存密集操作，别在回调所在的主线程做（OCR medium）。
+                scope.launch {
+                    val bmp = withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) }
+                    if (bmp != null) bitmap = bmp
+                }
             }
         }
     }
@@ -1617,22 +1622,26 @@ private fun MainImagePreview(
 ) {
     var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
     var message by remember(f.url) { mutableStateOf("正在加载图片…") }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(f.url) {
-        fun decode(bytes: ByteArray?): Bitmap? {
+        suspend fun decode(bytes: ByteArray?): Bitmap? {
             if (bytes == null) {
                 message = "图片不可用，可能已过期或未妥善保存"
                 return null
             }
             val target = maxOf(host.resources.displayMetrics.widthPixels, host.resources.displayMetrics.heightPixels)
-            val bmp = runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull()
+            // 大图采样解码放 IO 线程，避免主线程卡顿（OCR medium）。
+            val bmp = withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull() }
             if (bmp == null) message = "图片解码失败"
             return bmp
         }
         val url = f.url
         if (url.startsWith("zcode-artifact://")) {
             host.zc.readAttachment(url) { ok, bytes ->
-                val bmp = decode(if (ok) bytes else null)
-                if (bmp != null) bitmap = bmp
+                scope.launch {
+                    val bmp = decode(if (ok) bytes else null)
+                    if (bmp != null) bitmap = bmp
+                }
             }
         } else if (java.io.File(url).exists()) {
             val bytes = withContext(Dispatchers.IO) { runCatching { java.io.File(url).readBytes() }.getOrNull() }

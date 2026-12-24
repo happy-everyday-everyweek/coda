@@ -21,6 +21,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -411,6 +412,8 @@ class ComposeCodaSheet(
         val decor = activity.window?.decorView as? ViewGroup ?: return
         generationState.value += 1
         pendingDismissBlock = null
+        // 新一轮展示从干净状态开始：上一轮页面注册的关闭拦截不能带到新卡片上（OCR medium）。
+        onCloseRequestBlock = null
         navKeyState.value += 1
         commitPage()
         val view =
@@ -524,6 +527,8 @@ class ComposeCodaSheet(
                 return
             }
         }
+        // 真正关闭（含 force）：当前页的关闭拦截随之作废，别留给下一次 show() 复用（OCR medium）。
+        onCloseRequestBlock = null
         isShowing = false
         // 记下这次关闭的代际与回调：退出收尾前可能又 show 一次，
         // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责。
@@ -655,7 +660,8 @@ class ComposeCodaSheet(
                 animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
                 label = "sheetScrimAlpha",
             )
-        val canBlur = blurEnabled && backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val blurBackdrop = backdrop
+        val canBlur = blurEnabled && blurBackdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val click =
             Modifier.clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -669,7 +675,7 @@ class ComposeCodaSheet(
                     .fillMaxSize()
                     .graphicsLayer { this.alpha = alpha }
                     .drawBackdrop(
-                        backdrop = backdrop!!,
+                        backdrop = blurBackdrop,
                         shape = { RectangleShape },
                         effects = { blur(blurRadiusPx) },
                     ).background(BlurScrimDim)
@@ -832,6 +838,9 @@ class ComposeCodaSheet(
                         .fillMaxWidth()
                         .padding(horizontal = gapDp)
                         .padding(bottom = gapDp)
+                        // 面板空白处也要吃掉点击：Compose 命中测试会把落在非交互区域的点击
+                        // 透传给下层同级 Scrim 的 clickable，点卡片正文就把整张卡片关了（OCR high）。
+                        .pointerInput(Unit) { detectTapGestures { } }
                         .then(
                             if (compact) {
                                 Modifier.heightIn(max = with(density) { (fullDp * COMPACT_MAX_RATIO).toDp() })

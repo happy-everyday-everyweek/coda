@@ -1,7 +1,6 @@
 package com.coda.mobileui.ui
 
 import android.content.Context
-import android.content.res.Configuration
 import android.util.TypedValue
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -178,9 +177,7 @@ internal fun attrColor(
 }
 
 /** 当前配置是否深色（与 `PaletteColors.isDark` 同口径）。 */
-internal fun isDarkConfiguration(context: Context): Boolean =
-    (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-        Configuration.UI_MODE_NIGHT_YES
+internal fun isDarkConfiguration(context: Context): Boolean = PaletteColors.isDark(context)
 
 /** 主题属性解析失败时的兜底（与 values/colors.xml 的静态色板一致）。 */
 private val LightFallbacks: Map<String, Int> =

@@ -189,11 +189,11 @@ class TerminalPage(
             keyboardShown = imeVisible
         }
         // 光标闪烁：只重拼尾部，不重建整段转录。
+        // 不再自增 transcriptVersion：正文只在 render() 里变，闪烁只切 cursorOn（尾部那一个字符）。
         LaunchedEffect(Unit) {
             while (true) {
                 delay(BLINK_MS)
                 cursorOn = !cursorOn
-                transcriptVersion++
             }
         }
         // 输入框是否真正拿到焦点：LocalSoftwareKeyboardController.show() 在节点还没有
@@ -249,21 +249,31 @@ class TerminalPage(
                                 }
                             },
                 ) {
-                    // 只在版本变化时重算整段转录（最多 12 万字）：别让其它状态变化（光标闪烁、
-                    // 跟随、键盘可见性）在组合里反复拼接整串，也避免在组合期做 lines 裁剪副作用（OCR medium）。
-                    val transcript = remember(transcriptVersion) { transcriptText() }
+                    // 正文与尾部分开缓存（OCR medium）：正文最多 12 万字，只在 transcriptVersion
+                    // 变化（render）时重建；光标闪烁只改尾部那一行，不再每 530ms 拼一次整串。
+                    val body = remember(transcriptVersion) { bodyText() }
+                    val tail = remember(transcriptVersion, cursorOn) { tailText() }
                     SelectionContainer {
-                        Text(
-                            text = transcript,
-                            color = Color(terminalForeground),
-                            fontSize = 12.5.sp,
-                            fontFamily = FontFamily.Monospace,
+                        Column(
                             modifier =
                                 Modifier
                                     .fillMaxSize()
                                     .verticalScroll(scroll)
                                     .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
-                        )
+                        ) {
+                            Text(
+                                text = body,
+                                color = Color(terminalForeground),
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                text = tail,
+                                color = Color(terminalForeground),
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                     }
                 }
                 // 1×1 的可见输入框：完全不可见的节点拿不到输入法焦点。
@@ -904,10 +914,10 @@ class TerminalPage(
         }
     }
 
-    /** 界面要显示的整段转录：已定稿正文 + 未换行的待显示内容 + 提示行与光标。 */
-    private fun transcriptText(): String {
+    /** 已定稿正文（不含尾部提示行）；按 transcriptVersion 缓存，光标闪烁不重建。 */
+    private fun bodyText(): String {
         refreshBodyCache()
-        return bodyCache + tailText()
+        return bodyCache
     }
 
     private fun tailText(): String =

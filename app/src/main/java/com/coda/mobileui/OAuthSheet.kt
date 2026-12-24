@@ -219,6 +219,8 @@ class OAuthSheet(
         pollTick = null
         cookieFallback?.let { main.removeCallbacks(it) }
         cookieFallback = null
+        // 上一轮的阻塞请求线程还在等网络：先打断再清，别让它们挂着（OCR low）。
+        for (thread in workers) thread.interrupt()
         workers.clear()
         teardownOn = null
     }

@@ -462,10 +462,9 @@ fun PetSprite(
     val reduceMotion = state.reduceMotion
     // 每个皮肤一份绘制缓存：姿态网格与字形颜色（旧 PetView 的 gridCache/colorCache 同口径）。
     // 缓存键不能用 skin.id：占位皮肤与真实内置 Clawd 皮肤同 id（"clawd"），占位换成真实皮肤时
-    // id 不变，会一直留着空调色板的缓存，宠物永远画不出来（OCR high）。按实例区分，
-    // 皮肤换实例（占位→真实、重新加载）就重建。
-    val cacheKey = System.identityHashCode(skin)
-    val cache = remember(cacheKey) { PetDrawCache(skin) }
+    // id 不变，会一直留着空调色板的缓存，宠物永远画不出来（OCR high）。直接用 skin 作键：
+    // 数据类 equals 先比引用（同一实例 O(1)），内容不同的新皮肤自然重建。
+    val cache = remember(skin) { PetDrawCache(skin) }
     var snapshot by remember(skinKey) { mutableStateOf(actor.snapshot()) }
     // 每 tick 推进一次：快照不变就不触发重组（旧 PetView 的「快照相同跳过重绘」同口径）。
     val tickMs = skin.tickMs.coerceAtLeast(16).toLong()
@@ -486,6 +485,13 @@ fun PetSprite(
         }
     }
     // 长按＝拎起来：进入 held 模式循环，松手播 drop 回到原状态；点一下逗它。
+    // 皮肤/actor 变化会重启下面的 pointerInput：旧手势检测器的 onPress 协程被取消时
+    // tryAwaitRelease 之后那句 hold(false) 不会执行，长按拎起状态会卡在 held（OCR medium）。
+    DisposableEffect(actor, skinKey) {
+        onDispose {
+            if (state.holding) state.hold(false)
+        }
+    }
     val interaction =
         Modifier.pointerInput(actor, skinKey) {
             detectTapGestures(

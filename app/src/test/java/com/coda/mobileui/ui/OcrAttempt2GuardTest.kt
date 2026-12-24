@@ -69,10 +69,10 @@ class OcrAttempt2GuardTest {
     }
 
     @Test
-    fun petDrawCacheKeyedBySkinInstanceNotJustId() {
+    fun petDrawCacheKeyedBySkinContentNotJustId() {
         val code = require("app/src/main/java/com/coda/mobileui/ui/CodaPetWidgets.kt")
-        assertTrue("缓存键要带实例身份", code.contains("val cacheKey = System.identityHashCode(skin)"))
-        assertTrue(code.contains("remember(cacheKey) { PetDrawCache(skin) }"))
+        // 按 skin 实例/内容作键（data class equals 先比引用，同一实例 O(1)）；不能只按 skin.id。
+        assertTrue(code.contains("remember(skin) { PetDrawCache(skin) }"))
         assertFalse("不能再只按 id 记缓存", code.contains("remember(skinKey) { PetDrawCache(skin) }"))
     }
 

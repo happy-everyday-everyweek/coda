@@ -256,11 +256,14 @@ private fun MessageBubble(
     val textColor = if (user) scheme.onPrimary else scheme.onSurface
     val baseStyle = TextStyle(color = textColor, fontSize = 15.5.sp, lineHeight = 21.sp)
     // Bot 的回复同样按 Markdown 渲染；用户自己输入的内容保持原样。
+    // 按消息文本/颜色缓存：markdownAnnotated 要跑十几个正则，不能每次重组都重算（OCR medium）。
     val body =
         if (user) {
             AnnotatedString(message.text)
         } else {
-            markdownAnnotated(text = message.text, renderEnabled = true, baseStyle = baseStyle)
+            remember(message.text, textColor) {
+                markdownAnnotated(text = message.text, renderEnabled = true, baseStyle = baseStyle)
+            }
         }
     // 0.78 屏宽上限：长消息不能顶到对侧去（与旧版同口径）。
     val cap = (LocalConfiguration.current.screenWidthDp * 0.78f).dp

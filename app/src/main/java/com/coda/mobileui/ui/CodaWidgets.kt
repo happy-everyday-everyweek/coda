@@ -1071,6 +1071,10 @@ private fun Modifier.strengthSliderGestures(
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             var locked = false
+            // 整段手势是否动过 slop：Main 阶段子节点先于父容器收到事件，父容器（滚动列表）
+            // 的消费在本节点这一轮之后才发生，读不到；改成按位移判定——纵向滚动必然超过
+            // slop，抬手时就不该再当作点按定位去改档位（OCR medium）。
+            var moved = false
             var lastLevel = levelState.value
             while (true) {
                 val event = awaitPointerEvent()
@@ -1078,7 +1082,7 @@ private fun Modifier.strengthSliderGestures(
                 if (!change.pressed) {
                     // 抬起：它是唯一指针时才算（多指不参与该手势）。
                     if (event.changes.none { it.pressed && it.id != down.id }) {
-                        if (!locked) {
+                        if (!locked && !moved) {
                             applyStrengthDrag(change.position.x, metrics, lastLevel, onFractionState.value) { l ->
                                 lastLevel = l
                                 onLevelState.value(l)
@@ -1091,6 +1095,7 @@ private fun Modifier.strengthSliderGestures(
                 }
                 val dx = abs(change.position.x - down.position.x)
                 val dy = abs(change.position.y - down.position.y)
+                if (dx > slop || dy > slop) moved = true
                 // 横向过 slop 且压过纵向才锁定手势（从滑杆起步的纵向滚动照常交给父容器）。
                 if (!locked && dx > slop && dx > dy) locked = true
                 if (locked) {
