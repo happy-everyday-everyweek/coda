@@ -295,17 +295,20 @@ class TerminalPage(
                         if (text.isEmpty()) {
                             // 哨兵被删掉：对应一次退格（结束后哨兵复位）。
                             typeText(BACKSPACE)
+                            consumeModifiers()
                             return@BasicTextField
                         }
                         if (text.length < old.length && !text.startsWith(IME_SENTINEL)) {
                             // 删除局部字符：文本变短，对应一次退格。
                             typeText(BACKSPACE)
+                            consumeModifiers()
                             return@BasicTextField
                         }
                         val inserted = imeInserted(old, text)
                         if (inserted.isNotEmpty()) {
-                            // 输入法提交（含粘贴多字符）：typeText 内部按字符分流。
-                            typeText(inserted)
+                            // 输入法提交（含粘贴多字符）：按旧 InputConnection.commitText 的
+                            // 修饰键语义处理，不能把 Ctrl/Alt 组合当普通字符输入。
+                            commitImeText(inserted)
                         }
                     },
                     modifier =
@@ -518,6 +521,30 @@ class TerminalPage(
             }
         }
         return true
+    }
+
+    /**
+     * IME commitText 路径的修饰键语义（与旧 TerminalInput.commitText 一致）。
+     *
+     * 单字符在 Ctrl/Alt 武装时转换控制码或前置 ESC 直发；多字符只消费状态后按普通
+     * 文本输入，不能把整串当一次组合键。未映射的 Ctrl 组合仍按普通字符走 typeText，
+     * 保持本地回显与 shell 的 DEL 数量一致。
+     */
+    private fun commitImeText(body: String) {
+        if (body.isEmpty()) return
+        val hadCtrl = ctrlArmed
+        val hadAlt = altArmed
+        if (hadCtrl || hadAlt) {
+            setModifiers(false, false)
+            if (body.length == 1) {
+                val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
+                if (hadAlt || mapped != body[0]) {
+                    writeRaw(if (hadAlt) "\u001b$mapped" else mapped.toString())
+                    return
+                }
+            }
+        }
+        typeText(body)
     }
 
     /**

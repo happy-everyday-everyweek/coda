@@ -131,7 +131,9 @@ fun MarkdownEditor(
     if (fieldValue.text != value) {
         val start = fieldValue.selection.start.coerceIn(0, value.length)
         val end = fieldValue.selection.end.coerceIn(0, value.length)
-        fieldValue = fieldValue.copy(text = value, selection = TextRange(start, end))
+        // 外部替换（草稿恢复/重新载入/清空）时旧 composition 区间可能落在新文本之外，
+        // 必须一并清掉，否则输入法组词状态会越界（OCR medium）。
+        fieldValue = fieldValue.copy(text = value, selection = TextRange(start, end), composition = null)
     }
     // 程序化回填（如首次载入磁盘正文）后把光标放到末尾，与旧 EditText 的
     // setSelection(text.length) 一致；普通输入只同步文本、不重置光标。

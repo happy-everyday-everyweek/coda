@@ -139,7 +139,11 @@ fun CodaBotPage(
     }
     LaunchedEffect(documentRequest) {
         if (documentRequest <= 0) return@LaunchedEffect
-        runCatching { documentLauncher.launch(arrayOf("*/*")) }
+        try {
+            documentLauncher.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            // 没有文档选择器：旧行为是静默忽略，不打断输入。
+        }
     }
     // 页面进出组合即开/关：每次进入都按最新配置重建界面与运行时；宿主切后台时收掉录音。
     DisposableEffect(state) {
