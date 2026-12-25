@@ -1,6 +1,7 @@
 package com.coda.mobileui.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,6 +44,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -128,8 +130,12 @@ fun CodaBotPage(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "说吧，我在听")
             }
-        // 没有识别器时 launch 会直接抛 ActivityNotFoundException。
-        runCatching { voiceLauncher.launch(intent) }
+        // 没有识别器时 launch 会直接抛 ActivityNotFoundException；其他异常不应被吞掉。
+        try {
+            voiceLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            // 没有语音识别器：旧行为是静默忽略，不打断输入。
+        }
     }
     LaunchedEffect(documentRequest) {
         if (documentRequest <= 0) return@LaunchedEffect
@@ -375,6 +381,7 @@ private fun ReplyBar(
 @Composable
 private fun BotPetBar(state: BotPageState) {
     val offset = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val dragBase = remember { mutableStateOf(Offset.Zero) }
     val scope = rememberCoroutineScope()
     var barWidth by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
@@ -391,18 +398,22 @@ private fun BotPetBar(state: BotPageState) {
                     .offset { IntOffset(offset.value.x.roundToInt(), offset.value.y.roundToInt()) }
                     .pointerInput(maxXPx, minYPx, groundPx) {
                         detectDragGestures(
-                            onDragStart = { scope.launch { offset.stop() } },
+                            onDragStart = {
+                                dragBase.value = offset.value
+                                scope.launch { offset.stop() }
+                            },
                             onDrag = { change, dragAmount ->
                                 change.consume()
-                                scope.launch {
-                                    val next = offset.value + dragAmount
-                                    offset.snapTo(
-                                        Offset(
-                                            next.x.coerceIn(0f, maxXPx),
-                                            next.y.coerceIn(minYPx, 0f),
-                                        ),
+                                val next = dragBase.value + dragAmount
+                                val target =
+                                    Offset(
+                                        next.x.coerceIn(0f, maxXPx),
+                                        next.y.coerceIn(minYPx, 0f),
                                     )
-                                }
+                                // 同步推进基准值，避免多个 snapTo 协程都读到同一个旧 offset
+                                // 而把拖动量重复应用或丢掉（OCR medium）。
+                                dragBase.value = target
+                                scope.launch { offset.snapTo(target) }
                             },
                             onDragEnd = {
                                 if (offset.value.y > groundPx) {

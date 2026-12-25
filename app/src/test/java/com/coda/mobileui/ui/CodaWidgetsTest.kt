@@ -174,6 +174,11 @@ class CodaWidgetsTest {
     }
 
     @Test
+    fun heatmapGridHeightIncludesTopPadding() {
+        assertEquals("与旧 UsageHeatmapView.onMeasure 同口径", 126, HeatmapLayout.gridHeightDp())
+    }
+
+    @Test
     fun heatmapDescribeMatchesLegacyText() {
         assertEquals(null, usageHeatmapDescribe(null))
         assertEquals(

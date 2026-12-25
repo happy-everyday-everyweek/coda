@@ -416,6 +416,10 @@ fun PetStage(
                 this.reduceMotion = reduceMotion
             }
         }
+    // 与 PetBar 一致：离开组合时取消可能挂着的延迟清字任务。
+    DisposableEffect(state) {
+        onDispose { state.cancelPendingDismiss?.invoke() }
+    }
     val hint = "点一下，它会动一动"
     Column(
         modifier.padding(top = 6.dp),

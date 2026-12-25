@@ -33,6 +33,8 @@ import com.google.android.material.R as MaterialR
 fun CodaTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
+    // 种子色/配色风格变化由 BaseActivity 在 onCreate 中 activate 后 recreate() 触发新组合，
+    // 因此这里以 (context, dark) 为键即可；若未来有非重建路径修改 PaletteState，需补修订号键。
     val scheme = remember(context, dark) { codaColorScheme(context, dark) }
     MaterialTheme(
         colorScheme = scheme,

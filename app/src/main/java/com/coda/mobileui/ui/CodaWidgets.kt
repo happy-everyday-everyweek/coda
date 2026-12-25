@@ -344,9 +344,11 @@ fun StatusMark(
     val errorColor = Color(0xFFEF4444)
     val ink = inkColor ?: LocalContentColor.current
 
-    if (status !in StatusMark.KNOWN) {
-        // 未知值（如误写 "canceled"）原本会静默落入虚线环分支，这里显式提示便于排查
-        Log.w("StatusMark", "未知状态 \"$status\"，将按虚线环（pending）绘制")
+    LaunchedEffect(status) {
+        if (status !in StatusMark.KNOWN) {
+            // 未知值（如误写 "canceled"）原本会静默落入虚线环分支，这里显式提示便于排查
+            Log.w("StatusMark", "未知状态 \"$status\"，将按虚线环（pending）绘制")
+        }
     }
     val solid = status == "running" || status == "done" || status == "failed"
     val targetArc = if (status == "running") StatusMark.ARC else 1f
@@ -1360,6 +1362,9 @@ internal object HeatmapLayout {
     const val RADIUS_DP: Float = 2f
     const val LABEL_SP: Float = 9f
     const val TEXT_SP: Float = 11f
+
+    /** 网格总高：上方留白 + 7 行 + 底部留白，与旧 UsageHeatmapView.onMeasure 同口径。 */
+    fun gridHeightDp(): Int = TOP_PAD_DP + 7 * (CELL_DP + ROW_GAP_DP) + BOTTOM_PAD_DP
 }
 
 /** 热力图的配色（一次取好，避免逐格查主题）。 */
@@ -1412,8 +1417,7 @@ fun UsageHeatmap(
     Column(modifier) {
         Box(
             Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(top = HeatmapLayout.TOP_PAD_DP.dp),
+                .horizontalScroll(rememberScrollState()),
         ) {
             UsageHeatmapGrid(
                 weeks = weeks,
@@ -1451,7 +1455,7 @@ private fun UsageHeatmapGrid(
         Box(
             Modifier
                 .width((HeatmapLayout.LEFT_PAD_DP + 120).dp)
-                .height((7 * (HeatmapLayout.CELL_DP + HeatmapLayout.ROW_GAP_DP) + HeatmapLayout.BOTTOM_PAD_DP).dp),
+                .height(HeatmapLayout.gridHeightDp().dp),
         ) {
             Text(
                 text = "暂无活跃数据",
@@ -1465,7 +1469,7 @@ private fun UsageHeatmapGrid(
     Canvas(
         Modifier
             .width((HeatmapLayout.LEFT_PAD_DP + weeks.size * (HeatmapLayout.CELL_DP + HeatmapLayout.GAP_DP) + 4).dp)
-            .height((7 * (HeatmapLayout.CELL_DP + HeatmapLayout.ROW_GAP_DP) + HeatmapLayout.BOTTOM_PAD_DP).dp)
+            .height(HeatmapLayout.gridHeightDp().dp)
             .pointerInput(weeks) {
                 // 每次点击换算成 px 后交给旧 hitCell（floor + 格间隙不命中，见 #662）。
                 detectTapGestures { pos ->
@@ -1525,7 +1529,7 @@ private fun UsageHeatmapGrid(
                         drawText(
                             measurer,
                             "${month}月",
-                            topLeft = Offset(x, topPad - 4.dp.toPx() - labelHeight),
+                            topLeft = Offset(x, (topPad - 4.dp.toPx() - labelHeight).coerceAtLeast(0f)),
                             style = labelStyle,
                         )
                     }
@@ -1855,6 +1859,9 @@ fun CodaBotAvatar(
     val scheme = MaterialTheme.colorScheme
     // 像素形象的皮肤：按 profile.avatarSkinId 解析（资产缺失时回落默认皮肤）。
     val skin = rememberPetSkin(profile.avatarSkinId)
+    // 网格随皮肤实例缓存：占位皮肤与真实内置 Clawd 同 id，按 id 缓存会把占位时的 null
+    // 留给真实皮肤（OCR high），头像的像素兜底就永远画不出来。
+    val avatarGrid = remember(skin) { skin.gridOf("base") }
     // 解码目标尺寸（px）：由布局尺寸决定；未布局前按 36dp 兜底（与旧实现一致）。
     val fallbackPx = with(LocalDensity.current) { 36.dp.roundToPx() }
     val targetPx = remember { mutableIntStateOf(fallbackPx) }
@@ -1895,7 +1902,7 @@ fun CodaBotAvatar(
     ) {
         drawRect(color = scheme.primaryContainer)
         val ready = skin
-        val grid = avatarGrid(ready)
+        val grid = avatarGrid
         if (grid == null || grid.width <= 0 || grid.height <= 0) return@Canvas
         val cell = minOf(size.width / grid.width, size.height / grid.height)
         val left = (size.width - grid.width * cell) / 2f
@@ -1913,11 +1920,6 @@ fun CodaBotAvatar(
         }
     }
 }
-
-/** 头像的像素网格缓存（按皮肤 id 缓存，避免每次重组重新合成姿态）。 */
-private val avatarGridCache = HashMap<String, PixelGrid?>()
-
-private fun avatarGrid(skin: PetSkin): PixelGrid? = avatarGridCache.getOrPut(skin.id) { skin.gridOf("base") }
 
 /** 解析头像 uri：显式校验 scheme，拒绝畸形输入（本地头像只有 content/file 两类来源）。 */
 private fun parseAvatarUri(value: String): android.net.Uri? {
