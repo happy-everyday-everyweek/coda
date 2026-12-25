@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -151,11 +153,20 @@ internal fun WsRowView(
     val base = modifier.fillMaxWidth().defaultMinSize(minHeight = row.minHeightDp.dp)
     val interactive =
         when {
-            row.longClick != null -> {
+            row.longClick != null && row.click != null -> {
                 base.combinedClickable(
-                    onClick = { row.click?.invoke() },
+                    onClick = { row.click.invoke() },
                     onLongClick = row.longClick,
                 )
+            }
+
+            // 只有长按的行不能挂 combinedClickable：空 onClick 会让读屏把它念成「可点按」，
+            // 点下去却没反应（旧 buildRow 对这类行明确 isClickable=false，OCR low）。
+            row.longClick != null -> {
+                val onLong = row.longClick
+                base.pointerInput(onLong) {
+                    detectTapGestures(onLongPress = { onLong.invoke() })
+                }
             }
 
             row.click != null -> {

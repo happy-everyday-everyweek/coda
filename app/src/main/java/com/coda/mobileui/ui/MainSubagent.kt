@@ -15,6 +15,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -51,6 +55,8 @@ fun MainSubagentConversation(
     revision.value
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
+    // 100ms 轮询到上限仍未拿到结果：界面要给出超时提示，不能永远停在「加载中」（OCR medium）。
+    var timedOut by remember(childSessionId) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         if (childSessionId.isNullOrEmpty()) {
             if (!prompt.isNullOrBlank()) MainUserBubble(prompt)
@@ -67,7 +73,12 @@ fun MainSubagentConversation(
             if (!prompt.isNullOrBlank()) MainUserBubble(prompt)
             val failed = host.zc.childMessagesFailed(childSessionId)
             Text(
-                text = if (failed) "子会话消息读取失败" else "加载子代理会话…",
+                text =
+                    when {
+                        failed -> "子会话消息读取失败"
+                        timedOut -> "子会话消息读取超时"
+                        else -> "加载子代理会话…"
+                    },
                 fontSize = 12.sp,
                 color = neutral,
                 modifier = Modifier.padding(top = 6.dp),
@@ -95,6 +106,10 @@ fun MainSubagentConversation(
             awaitChildLoad(host, id)
             revision.bump()
             delay(100)
+        }
+        if (host.zc.cachedChildMessages(id) == null && !host.zc.childMessagesFailed(id)) {
+            timedOut = true
+            revision.bump()
         }
     }
     // 仍在运行的子代理：每 3 秒跟随刷新一轮，关闭半屏时随组合取消

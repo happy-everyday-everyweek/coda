@@ -1082,7 +1082,10 @@ class WorkspaceActivity : BaseActivity() {
 
     /** 刷新当前标签：先压暗再回亮，给一次看得见的确认。 */
     private fun refreshActivePage() {
-        if (activePage() == null) return
+        val page = activePage() ?: return
+        // 刷新动作直接调页面，不放在 LaunchedEffect 里等 refreshTick：屏幕未组合或
+        // 后台时 tick 可能丢，刷新就成了静默空操作（OCR medium）；tick 只管压暗回亮。
+        page.onMenuItem("刷新")
         // 刷新大多很快，内容原样重画时用户看不出发生过什么。
         // 先轻微压暗再回亮，给一次"确实刷新了"的确认感。
         refreshTick++
@@ -1231,7 +1234,6 @@ class WorkspaceActivity : BaseActivity() {
             if (refreshTick > 0) {
                 flash = true
                 delay(Motion.TAP_MS)
-                activePage()?.onMenuItem("刷新")
                 flash = false
             }
         }

@@ -372,7 +372,8 @@ fun MainSnackbarBar(
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            if (snack.actionLabel != null) {
+            // 只有文案没有动作时按「关闭」渲染：否则按钮点下去什么都不做（OCR medium）。
+            if (snack.actionLabel != null && snack.action != null) {
                 TextButton(onClick = onAction) {
                     Text(snack.actionLabel, color = MaterialTheme.colorScheme.inversePrimary)
                 }

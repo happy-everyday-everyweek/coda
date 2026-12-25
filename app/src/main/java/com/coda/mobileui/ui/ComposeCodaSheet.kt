@@ -9,8 +9,8 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -49,6 +49,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -612,10 +613,21 @@ class ComposeCodaSheet(
         // 停靠状态挂在这里而不是换页的 key 里：navigate 只重置面板内部，停靠进度保留。
         val dock = remember { DockState() }
         dockState = dock
+        // 入场/退场进度：用 Animatable 从 0 起播。show() 在 ComposeView 首次组合前就把
+        // visibleState 置 true，animateFloatAsState 会直接以 1f 为初值，入场动画永不播放
+        // （OCR medium）；从 0 起播才能让面板从下方升起、遮罩淡入。
+        val visibilityAnim = remember { Animatable(0f) }
+        LaunchedEffect(visible) {
+            visibilityAnim.animateTo(
+                targetValue = if (visible) 1f else 0f,
+                animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
+            )
+        }
+        val visibility = { visibilityAnim.value }
         Box(Modifier.fillMaxSize()) {
             // 遮罩：点击关闭。模糊生效时用 backdrop 模糊背后的页面再叠浅压暗，否则纯色。
             Scrim(
-                visible = visible,
+                visibility = visibility,
                 appearance = scrimModifier,
                 onDismissRequest = { dismiss() },
             )
@@ -628,7 +640,7 @@ class ComposeCodaSheet(
             ) {
                 // 面板本身不随换页重建；只让 AnimatedContent 按 navKey 切换内容与过渡。
                 SheetPanel(
-                    visible = visible,
+                    visibility = visibility,
                     spec = spec,
                     compact = compact,
                     dock = dock,
@@ -644,20 +656,14 @@ class ComposeCodaSheet(
     @Composable
     @Suppress("FunctionName")
     private fun Scrim(
-        visible: Boolean,
+        visibility: () -> Float,
         appearance: Modifier,
         onDismissRequest: () -> Unit,
     ) {
-        val alpha by
-            animateFloatAsState(
-                targetValue = if (visible) 1f else 0f,
-                animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
-                label = "sheetScrimAlpha",
-            )
         Box(
             Modifier
                 .fillMaxSize()
-                .graphicsLayer { this.alpha = alpha }
+                .graphicsLayer { this.alpha = visibility() }
                 .then(appearance)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -682,7 +688,7 @@ class ComposeCodaSheet(
     @Composable
     @Suppress("FunctionName")
     private fun SheetPanel(
-        visible: Boolean,
+        visibility: () -> Float,
         spec: PageSpec,
         compact: Boolean,
         dock: DockState,
@@ -698,12 +704,6 @@ class ComposeCodaSheet(
         fun dp(v: Float): Float = v * dpScale
         val cornerBaseDp = dimensionResource(R.dimen.corner_panel).value
         val insetH = dimensionResource(R.dimen.content_padding_h)
-        val visibility by
-            animateFloatAsState(
-                targetValue = if (visible) 1f else 0f,
-                animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
-                label = "sheetVisibility",
-            )
         // 停靠进度是「状态」：拖拽中写、松手后吸附写、动画由它插值；
         // 不用 Animatable 是因为拖拽中每帧都在改它，动画与手势不能抢同一份值。
         val flingThreshold =
@@ -828,7 +828,7 @@ class ComposeCodaSheet(
                         ).graphicsLayer {
                             translationY =
                                 (if (compact) dock.compactOffset else 0f) +
-                                (1f - visibility) * enterShiftPx
+                                (1f - visibility()) * enterShiftPx
                             transformOrigin = TransformOrigin(0.5f, 1f)
                         }.shadow(
                             elevation = Dp(24f * (if (compact) 1f else (1f - dockProgress))),

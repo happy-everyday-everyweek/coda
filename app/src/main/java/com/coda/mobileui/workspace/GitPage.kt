@@ -1296,7 +1296,8 @@ class GitPage(
                             ControlCard(
                                 state = state,
                                 enabled = state === control,
-                                onHeight = { controlHeight = it },
+                                // 过渡期间旧卡也在淡出并回调高度：只认当前状态，别被旧卡覆盖（OCR medium）。
+                                onHeight = { if (state === control) controlHeight = it },
                             )
                         }
                     }

@@ -85,19 +85,25 @@ class OverviewPage(
             }
         }
 
+    /** 销毁兜底观察者是否已注册：onShown 每次切到前台都会跑，不能重复加（OCR medium）。 */
+    private var destroyObserverAdded = false
+
     override fun onShown() {
         controller.addListener(stateListener)
         refresh()
         // 兜底：WorkspaceActivity.onDestroy 不会调 onClosed()，而 ZController 是应用级
         // 单例，不注销会让本页与 Activity 在退出后仍被控制器持有（泄漏 + 离屏重渲染）。
-        host.lifecycle.addObserver(
-            object : DefaultLifecycleObserver {
-                override fun onDestroy(owner: LifecycleOwner) {
-                    controller.removeListener(stateListener)
-                    owner.lifecycle.removeObserver(this)
-                }
-            },
-        )
+        if (!destroyObserverAdded) {
+            destroyObserverAdded = true
+            host.lifecycle.addObserver(
+                object : DefaultLifecycleObserver {
+                    override fun onDestroy(owner: LifecycleOwner) {
+                        controller.removeListener(stateListener)
+                        owner.lifecycle.removeObserver(this)
+                    }
+                },
+            )
+        }
     }
 
     override fun onHidden() {

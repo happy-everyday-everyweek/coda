@@ -97,7 +97,9 @@ fun MainScreen(
                 MainSnackbarBar(
                     snack = snack,
                     onAction = {
-                        state.snack = null
+                        // 走宿主带 token 守卫的关闭：动作回调可能晚于新 snack 到达，
+                        // 直接置 null 会把后来的新提示清掉（OCR medium）。
+                        host.dismissSnack()
                         snack.action?.invoke()
                     },
                     onDismiss = { host.dismissSnack() },
