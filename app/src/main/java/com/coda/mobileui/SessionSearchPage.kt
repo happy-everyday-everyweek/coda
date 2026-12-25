@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -46,7 +47,6 @@ import androidx.compose.ui.unit.sp
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.SearchLogic
-import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -381,8 +381,8 @@ fun SessionSearchPage(
         state.open()
         runCatching { focus.requestFocus() }
         // requestFocus 是异步的（下一次焦点轮次才真正落到输入框），立刻 show() 可能让
-        // 软键盘绑到尚未获得焦点的窗口；稍等一帧再唤起（旧实现用 input.post 推迟，同口径）。
-        delay(250)
+        // 软键盘绑到尚未获得焦点的窗口；等一帧再唤起（旧实现用 input.post 推迟，同口径）。
+        withFrameNanos { }
         keyboard?.show()
     }
     // 离开页面时收起键盘

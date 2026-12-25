@@ -141,8 +141,10 @@ private fun paletteColorScheme(
         outline = Color(palette.outline),
         outlineVariant = Color(palette.outlineVariant),
         scrim = Color.Black,
-        surfaceBright = Color(palette.surface),
-        surfaceDim = Color(palette.surfaceContainer),
+        // SeedPalette 没有这两个角色，近似映射：深色下 surfaceBright 应比 surface 更亮、
+        // surfaceDim 应最暗（与 DarkFallbacks 的口径一致），浅色下反之（OCR medium）。
+        surfaceBright = Color(if (dark) palette.surfaceContainerHigh else palette.surface),
+        surfaceDim = Color(if (dark) palette.surface else palette.surfaceContainer),
         surfaceContainer = Color(palette.surfaceContainer),
         surfaceContainerHigh = Color(palette.surfaceContainerHigh),
         surfaceContainerHighest = Color(palette.surfaceContainerHighest),

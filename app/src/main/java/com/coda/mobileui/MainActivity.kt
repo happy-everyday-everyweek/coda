@@ -1901,7 +1901,8 @@ class MainActivity : BaseActivity() {
     /** 顶栏胶囊点击：有暂缓请求时先当「继续处理」入口（#745），否则走模型选择。 */
     internal fun headerPillClick() {
         if (deferredRequests.isNotEmpty()) {
-            syncDeferredUi()
+            // 有暂缓请求时胶囊就是「继续处理」入口（#745）：重新弹出队首请求，而不是只刷新计数。
+            continueDeferred()
         } else {
             // 运行位置固定是本机，胶囊只负责模型选择。
             toggleModelPanel()

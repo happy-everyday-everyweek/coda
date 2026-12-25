@@ -4291,6 +4291,10 @@ class SettingsDetailActivity :
         // 同 startOnceAsr：传进来的卡已被关掉时改新开一张。
         val showIn = into?.takeIf { it.isShowing }
         val sheet = showIn ?: ComposeCodaSheet(this)
+        // 与一次性模式同一套身份标记：卡片复用后 onDismiss 链会叠加，旧闭包不能拿共享
+        // asrJob 字段去取消新一轮的识别任务（OCR high）。
+        val runToken = Any()
+        asrRunToken = runToken
         val liveText = mutableStateOf("")
         val statusText = mutableStateOf("正在连接…")
         val livePage: ComposeCodaSheet.() -> Unit = {
@@ -4318,7 +4322,8 @@ class SettingsDetailActivity :
             }
             // 返回键 / 点卡片外区域同样要停：否则实时会话与麦克风会一直挂着（#607）。
             onDismiss {
-                if (asrJob?.isActive == true) {
+                // 只对属于自己这一轮的任务生效（OCR high）：旧页面的 onDismiss 闭包不能取消新一轮。
+                if (asrRunToken === runToken && asrJob?.isActive == true) {
                     asrJob?.cancel()
                     asrJob = null
                 }

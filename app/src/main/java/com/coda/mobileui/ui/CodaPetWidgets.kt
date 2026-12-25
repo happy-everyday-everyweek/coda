@@ -114,7 +114,8 @@ class PetBarState(
      * 宠物动画器。皮肤变化时重建（旧 PetView.skin setter 同口径：清缓存、补回按住状态）。
      * 不是线程安全的，只在主线程（组合）上使用。
      */
-    internal var actor: PetActor = PetActor(skin).also { it.reduceMotion = reduceMotion }
+    internal var actor: PetActor by
+        mutableStateOf(PetActor(skin).also { it.reduceMotion = reduceMotion })
 
     /** 当前情绪（宠物的表情）。 */
     val mood: PetMood

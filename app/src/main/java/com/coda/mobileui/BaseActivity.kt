@@ -10,6 +10,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.coda.mobileui.ui.CodaTheme
 import com.coda.mobileui.ui.SheetScrimHost
@@ -32,7 +35,7 @@ open class BaseActivity :
      * Compose 根节点把整页内容录进这个 LayerBackdrop，CodaSheet 遮罩与顶栏/底部栏的
      * 玻璃/模糊（backdrop 库）都从它采样；在 setCodaContent 第一次组合时赋值。
      */
-    internal var codaBackdrop: LayerBackdrop? = null
+    internal var codaBackdrop: LayerBackdrop? by mutableStateOf(null)
         private set
 
     @Composable

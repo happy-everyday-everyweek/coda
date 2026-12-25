@@ -251,7 +251,9 @@ internal class BotPageState(
      */
     private fun renderHistory(history: List<CodaBotMessage>) {
         if (history.isEmpty()) {
-            systemHint = "这里只有你和${profile.name}，消息保存在本机。"
+            // 读取期间可能已经有运行时回复进来（rendered 非空）：有内容就不显示空会话提示，
+            // 否则刚渲染的回复上方会一直挂着「这里只有你…」（OCR medium）。
+            if (rendered.isEmpty()) systemHint = "这里只有你和${profile.name}，消息保存在本机。"
             return
         }
         val live = rendered.toList()
@@ -281,6 +283,8 @@ internal class BotPageState(
         scrollToBottom: Boolean = true,
     ) {
         rendered.add(message)
+        // 有消息后不再是空会话：撤掉空会话提示。
+        systemHint = null
         // 渲染历史时不要每条都排队滚到底：上百条就是上百次滚动。
         if (scrollToBottom) scrollTick++
         val incoming = !message.fromUser

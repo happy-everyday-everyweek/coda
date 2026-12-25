@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,6 +82,7 @@ import com.coda.mobileui.core.TarLinkSafety
 import com.coda.mobileui.core.TarListing
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -972,6 +974,17 @@ open class FilesPage(
         val scheme = MaterialTheme.colorScheme
         val markwon = remember(context) { MarkdownRender.create(context) }
         val scroll = rememberScrollState()
+        // 打字时预览与编辑区可能同屏：Markwon 解析整篇文档不能每个字符都跑一遍（OCR medium），
+        // 用 150ms 防抖合并连续输入，只渲染最后一次文本。
+        val renderedText = remember { mutableStateOf(editorText.text) }
+        LaunchedEffect(Unit) {
+            snapshotFlow { editorText.text }.collectLatest { latest ->
+                delay(150)
+                renderedText.value = latest
+            }
+        }
+        // 上次真正交给 Markwon 的文本：无变化的重组（配色/尺寸变化）不重复解析。
+        val lastRendered = remember { arrayOfNulls<String>(1) }
         Box(modifier.verticalScroll(scroll)) {
             AndroidView(
                 modifier = Modifier.fillMaxWidth(),
@@ -989,7 +1002,11 @@ open class FilesPage(
                 },
                 update = { view ->
                     view.setTextColor(scheme.onSurface.toArgb())
-                    markwon.setMarkdown(view, editorText.text)
+                    val latest = renderedText.value
+                    if (lastRendered[0] != latest) {
+                        lastRendered[0] = latest
+                        markwon.setMarkdown(view, latest)
+                    }
                 },
             )
         }

@@ -105,7 +105,9 @@ import kotlinx.coroutines.withContext
 
 /** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
-private const val SEND_STRIP_BOTTOM_DOT_Y_DP = 145f
+
+/** 最下方点中心相对条目顶部 = SendModeStrip 自己的 BOTTOM_DOT_CENTER_DP（旧版 16 + 58×2.5）。 */
+private const val SEND_STRIP_BOTTOM_DOT_Y_DP = SendModeView.BOTTOM_DOT_CENTER_DP
 
 /**
  * 主界面会话页（#1136）：顶栏 / 聊天流（或空态）/ 输入区 / 模型面板 / 发送模式条。

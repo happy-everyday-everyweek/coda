@@ -605,7 +605,8 @@ class ComposeCodaSheet(
         val insetsDensity = LocalDensity.current
         val imeBottom = WindowInsets.ime.getBottom(insetsDensity)
         val navBottom = WindowInsets.navigationBars.getBottom(insetsDensity)
-        val safeTop = WindowInsets.statusBars.getBottom(insetsDensity)
+        // statusBars 类型的 inset 只有 top 分量（getBottom 恒为 0）：取 getTop 才能正确避让状态栏。
+        val safeTop = WindowInsets.statusBars.getTop(insetsDensity)
         val density = insetsDensity
 
         if (!visible && overlay == null) return
