@@ -206,6 +206,7 @@ class TerminalPage(
                 snapshotFlow { inputFocused }.first { it }
                 withFrameNanos { }
                 keyboardController?.show()
+                keyboardShown = true
             }
         }
         // 新输出到来且处于跟随状态时滚到底部；先等一帧让新正文完成布局。
@@ -458,10 +459,10 @@ class TerminalPage(
             keyboardShown = false
         } else {
             // 输入法节点还没拿到焦点时 show() 是空操作（与本页 onShown 的 OCR medium 同因）：
-            // 走 focusTick 流程，等 onFocusChanged 确认焦点落到输入框后再弹键盘。
+            // 走 focusTick 流程，等 onFocusChanged 确认焦点落到输入框后再弹键盘；
+            // keyboardShown 也等真正 show() 之后再由 LaunchedEffect 置位（OCR low）。
             refocusInput()
             focusTick++
-            keyboardShown = true
         }
         cursorOn = true
         render()

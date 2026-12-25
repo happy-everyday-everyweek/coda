@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -173,7 +173,10 @@ class SessionSearchState(
         rows = emptyList()
         paintedQuery = ""
         hintVisible = false
-        appliedSeq = searchSeq
+        // 让在途旧任务（mine == searchSeq）也失效：只看 appliedSeq = searchSeq 时它仍满足
+        // mine >= appliedSeq，会在新查询结果回来前把旧结果画出来（OCR medium）；+1 后只有
+        // scheduleSearch 新分配的 mine 能通过。
+        appliedSeq = searchSeq + 1
         scheduleSearch("")
     }
 
@@ -454,7 +457,19 @@ private fun SearchResults(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 24.dp),
     ) {
-        items(state.rows) { row ->
+        // 稳定的行 key：每次 paint/显示更多都会重建整张 rows，没有 key 时所有可见行
+        // 都会被当作新条目重建并丢滚动锚点（OCR medium）。
+        itemsIndexed(
+            state.rows,
+            key = { index, row ->
+                when (row) {
+                    is SessionSearchRow.Session -> "s:${row.session.id}"
+                    is SessionSearchRow.Section -> "sec:${row.title}"
+                    is SessionSearchRow.Extra -> "e:$index:${row.extra.section}:${row.extra.title}"
+                    is SessionSearchRow.More -> "more"
+                }
+            },
+        ) { _, row ->
             when (row) {
                 is SessionSearchRow.Session -> {
                     val session = row.session
