@@ -5,10 +5,13 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -18,9 +21,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -34,9 +37,8 @@ import java.time.Duration
  * navigate 换页不关闭、refreshContent 更新内容与页脚、紧凑模式、头部操作行，以及停靠/
  * 关闭阈值等纯函数口径（与旧 CodaSheet 保持一致）。
  *
- * 同步方式：Robolectric（PAUSED Looper）下 Compose 的重组由
- * `shadowOf(Looper.getMainLooper()).idle()` 驱动；文本从浮层 ComposeView 的
- * 语义树（SemanticsOwner）读取，不依赖内部视图树。
+ * 同步方式：由 ComposeTestRule 的 `waitForIdle()` 驱动组合与布局，再按需手动测量
+ * decorView；文本从浮层 ComposeView 的语义树（SemanticsOwner）读取，不依赖内部视图树。
  *
  * 浮层本身不直接链接 backdrop：只有 BaseActivity 实现 SheetScrimHost 才加载模糊库，
  * 因此这些交互用例在 CI 的 JDK 17 上也会真实执行，不再按 Java 版本跳过。
@@ -45,18 +47,31 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h873dp-notnight-440dpi")
 class ComposeSheetTest {
-    private fun launch(): SheetHostActivity =
-        Robolectric.buildActivity(SheetHostActivity::class.java).setup().get()
+    @get:Rule
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    private fun launch(): ComponentActivity {
+        composeRule.setContent {
+            CodaTheme {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    modifier = Modifier.fillMaxSize(),
+                ) {}
+            }
+        }
+        return composeRule.activity
+    }
 
     private fun settle() {
-        shadowOf(Looper.getMainLooper()).idle()
+        composeRule.waitForIdle()
     }
 
     /**
      * Robolectric 默认不跑真实布局，decorView 尺寸可能还是 0：按屏幕像素手动
      * measure/layout 一次（与 ComposeSmokeTest 同法），浮层与语义树才拿得到尺寸。
      */
-    private fun layout(activity: SheetHostActivity) {
+    private fun layout(activity: ComponentActivity) {
+        settle()
         val root = activity.window.decorView
         val dm = activity.resources.displayMetrics
         root.measure(
@@ -73,7 +88,7 @@ class ComposeSheetTest {
     }
 
     /** 浮层 ComposeView：decorView 最后一个 ComposeView 子 View（show 时追加到顶端）。 */
-    private fun overlayView(activity: SheetHostActivity): View? {
+    private fun overlayView(activity: ComponentActivity): View? {
         val decor = activity.window.decorView as ViewGroup
         var last: View? = null
         for (i in 0 until decor.childCount) {
@@ -84,7 +99,7 @@ class ComposeSheetTest {
     }
 
     /** 浮层语义文本：读浮层 ComposeView 下 AndroidComposeView 的 SemanticsOwner。 */
-    private fun overlayTexts(activity: SheetHostActivity): List<String> {
+    private fun overlayTexts(activity: ComponentActivity): List<String> {
         val overlay = overlayView(activity) ?: return emptyList()
         val compose = findAndroidComposeView(overlay) ?: return emptyList()
         val owner = compose.semanticsOwner
@@ -110,7 +125,7 @@ class ComposeSheetTest {
 
     /** 在浮层上点一个点：派发 ACTION_DOWN + ACTION_UP（浮层根是全屏遮罩）。 */
     private fun tapOverlay(
-        activity: SheetHostActivity,
+        activity: ComponentActivity,
         x: Float,
         y: Float,
     ) {
@@ -475,26 +490,5 @@ class ComposeSheetTest {
     @Test
     fun blurKeyIsSheetScrim() {
         assertEquals("blur_sheet_scrim", SettingsStore.KEY_BLUR_SHEET_SCRIM)
-    }
-}
-
-/**
- * 测试宿主：普通 ComponentActivity（Robolectric 直接构造，不需要清单声明）。
- *
- * setContent 先建立 ViewTreeLifecycleOwner，浮层 ComposeView 才能找到重组器。
- */
-class SheetHostActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: android.os.Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            CodaTheme {
-                androidx.compose.material3.Surface(
-                    color = androidx.compose.material3.MaterialTheme.colorScheme.background,
-                    modifier =
-                        androidx.compose.ui.Modifier
-                            .fillMaxSize(),
-                ) {}
-            }
-        }
     }
 }
