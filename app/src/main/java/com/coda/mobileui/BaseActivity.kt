@@ -23,7 +23,9 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
  * 全部页面的公共基类，负责把用户设置真正作用到界面上：
  * 界面字号、自定义主色、自动取色、深浅主题。
  */
-open class BaseActivity : androidx.appcompat.app.AppCompatActivity(), SheetScrimHost {
+open class BaseActivity :
+    androidx.appcompat.app.AppCompatActivity(),
+    SheetScrimHost {
     /**
      * 当前页面的 backdrop 图层（#1136）。
      *

@@ -11,11 +11,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.coda.mobileui.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -466,6 +466,7 @@ class ComposeSheetTest {
     fun navigateIncrementsNavKeyOnceWhileRefreshKeepsIt() {
         val activity = launch()
         val sheet = ComposeCodaSheet(activity)
+
         fun navKey(): Int {
             val f = ComposeCodaSheet::class.java.getDeclaredField("pageState")
             f.isAccessible = true
