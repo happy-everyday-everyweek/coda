@@ -1713,18 +1713,26 @@ object SettingsData {
     /**
      * 数据备份页。
      *
-     * 覆盖设置、模型供应商、两份提示词文件的整体导出与导入；会话记录与日志不在范围内。
+     * 覆盖设置、模型供应商、提示词、Coda 会话记录、Coding Agent 数据与 Linux
+     * 根文件系统的整体导出与导入。
      */
     fun backup(): SettingsPage {
         val rows = mutableListOf<SettingRow>()
         rows += SettingRow.Header("备份")
-        rows += SettingRow.Value("导出数据", "按分类勾选，默认全选", "backup_export")
-        rows += SettingRow.Value("导入数据", "从 Coda 备份恢复", "backup_import")
+        rows += SettingRow.Value("导出数据", "按分类勾选，默认全选；文件名标注全量/部分", "backup_export")
+        rows += SettingRow.Value("导入数据", "从 Coda 备份恢复；导入前自动尝试建回滚点", "backup_import")
         rows += SettingRow.Header("从其他应用导入")
-        rows += SettingRow.Value("DeepSeek 聊天记录", "官网导出的 deepseek_data-*.zip", "chat_import_deepseek")
+        rows +=
+            SettingRow.Value(
+                "导入聊天记录",
+                "DeepSeek、ChatGPT、Codex、Claude Code、Interchange",
+                "chat_import",
+            )
         rows += SettingRow.Value("支持的来源与能力", "各来源能带过来什么、缺什么", "chat_import_sources")
         // 「可备份内容」与「不包含」删掉（#1106）：前者与勾选界面里的分类重复，
         // 后者改成导出前在勾选卡片里讲一次（pickBackupCategories）。
+        // #1107 核实：那句「不含 Coda 会话记录、日志」与实际行为相反，
+        // 修正落在勾选卡片的 intro 上（SettingsDetailActivity.pickBackupCategories）。
         return SettingsPage("数据备份", rows)
     }
 

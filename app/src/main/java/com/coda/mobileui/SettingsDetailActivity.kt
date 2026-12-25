@@ -53,6 +53,7 @@ import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
 import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
@@ -68,6 +69,7 @@ import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
+import com.coda.mobileui.ui.BackupProgressSheet
 import com.coda.mobileui.ui.ComposeCodaSheet
 import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.ui.PaletteSwatch
@@ -165,7 +167,7 @@ class SettingsDetailActivity :
                 .OpenDocument(),
         ) { uri: Uri? -> if (uri != null) confirmImportCategories(uri) }
 
-    /** 从 DeepSeek 导出包导入聊天记录（#733）。 */
+    /** 从已注册平台的导出包导入聊天记录（#733 / #1107，入口对各来源通用）。 */
     private val chatImportLauncher =
         registerForActivityResult(
             androidx.activity.result.contract.ActivityResultContracts
@@ -953,7 +955,9 @@ class SettingsDetailActivity :
                 confirmImportBackup()
             }
 
-            key == "chat_import_deepseek" -> {
+            key == "chat_import" -> {
+                // 通用入口（#1107）：选完文件后由注册表判断是哪个来源，
+                // 不再要求用户先知道自己的导出属于哪个平台。
                 chatImportLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             }
 
@@ -1765,6 +1769,33 @@ class SettingsDetailActivity :
         }
     }
 
+    /**
+     * 把一次 [DataBackup.Progress] 映射到进度卡片（#1107）。
+     *
+     * 导出、导入、建回滚点、回滚四处都要做同一件事：有总量走确定态并带上
+     * 「第几条/共几条」，没总量退回不确定态。原先这段 if/else 抄了四遍，
+     * 将来给 Progress 加字段时四处都得改，漏一处就有一处不显示。
+     */
+    private fun reportProgress(
+        sheet: BackupProgressSheet,
+        p: DataBackup.Progress,
+        verb: String,
+    ) {
+        if (p.hasTotal) {
+            // hasTotal 只要求「任一总量已知」：entriesTotal==0 而 bytesTotal>0 时
+            // 仍走确定态，但那时拼「（0/0）」是误导的计数文案，只显示条目名。
+            val detail =
+                if (p.entriesTotal > 0) {
+                    "$verb ${p.entry}（${p.entriesDone}/${p.entriesTotal}）"
+                } else {
+                    "$verb ${p.entry}"
+                }
+            sheet.progress(p.fraction, detail)
+        } else {
+            sheet.indeterminate("$verb ${p.entry}")
+        }
+    }
+
     private fun confirmImportBackup() {
         sheetConfirm(
             "导入数据",
@@ -1837,7 +1868,7 @@ class SettingsDetailActivity :
             .title("支持的导入来源")
             .content {
                 SettingsSheetText(
-                    text = "当前只有 DeepSeek 接了完整入口，其余来源的解析器已就绪但还没有独立入口。",
+                    text = "选好文件后会自动识别来源；下面每个源能带过来什么、缺什么都是固定的。",
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
                 com.coda.mobileui.core.ChatImportRegistry.all().forEach { a ->
@@ -1862,20 +1893,23 @@ class SettingsDetailActivity :
     }
 
     /**
-     * DeepSeek 导入前确认（#733）：展示识别出的来源、会话数与写入目标。
+     * 聊天记录导入前确认（#733 / #1107）：展示识别出的来源、会话数与写入目标。
      *
-     * 来源不对就直说，不进导入流程；识别与计数都要落盘读包，放后台。
+     * 入口对所有已注册来源通用：识别交给 [com.coda.mobileui.core.ChatImportRegistry]，
+     * 不再只认 DeepSeek。来源不对就直说，不进导入流程；识别与计数都要落盘读包，放后台。
      */
     private fun confirmChatImport(uri: Uri) {
         snack("正在识别导出包…")
         Thread {
             // 一次物化（OCR #820）：detect/count/import 原先各拷一遍整包。
-            // 包文件保留给导入用；非 DeepSeek 或用户取消时删除。
+            // 包文件保留给导入用；不可导入或用户取消时删除。
             val prepared = ChatImportRunner.materialize(applicationContext, uri)
             val probe =
                 if (prepared != null) {
                     ChatImportRunner.probePrepared(prepared)
                 } else {
+                    // materialize 失败是「文件读不了或太大」，不是格式问题。
+                    // 合成 UNKNOWN 会让下面的提示列出全部来源的判定条件，误导排查。
                     ChatImportRunner.Probe(
                         ChatImportRunner.Source.UNKNOWN,
                         0,
@@ -1884,14 +1918,26 @@ class SettingsDetailActivity :
                 }
             val source = probe.source
             val count = probe.count
+            val unreadable = prepared == null
             val wp = ZController.get(this).workspacePath()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (source != ChatImportRunner.Source.DEEPSEEK || count == 0) {
+                // 来源不认识、是 Coda 备份（该走「导入数据」），或识别出 0 条会话：
+                // 三种都走「不能导入」分支。拆成具名变量，比一行串三个条件好读。
+                val notImportable =
+                    source == ChatImportRunner.Source.UNKNOWN ||
+                        source == ChatImportRunner.Source.CODA_BACKUP ||
+                        count == 0
+                if (notImportable) {
                     // 不可导入的包不留临时文件（OCR #820）。
                     prepared?.delete()
                     val hint =
                         when {
+                            // 读不了/太大的文件单独说一句：格式判定条件列表帮不上忙。
+                            unreadable -> {
+                                "无法读取所选文件，或文件过大。"
+                            }
+
                             source == ChatImportRunner.Source.CODA_BACKUP -> {
                                 "这是 Coda 自己的备份包，请用上面的「导入数据」。"
                             }
@@ -1899,11 +1945,26 @@ class SettingsDetailActivity :
                             source == ChatImportRunner.Source.DEEPSEEK -> {
                                 // count==0 是错误态而不是可导入包（OCR #820）：
                                 // 索引读不出/没有会话，点开始只会报 MISSING_INDEX。
+                                // 条目数超限在 probePrepared 里归为 UNKNOWN，不会落到这个分支。
                                 "包里没有可导入的会话（索引缺失、为空或无法读取）。"
                             }
 
+                            source == ChatImportRunner.Source.UNKNOWN -> {
+                                // 全部未命中时逐个说明为什么放弃，比一句「不支持」有用（#734）。
+                                // 条目数超过 DeepSeekImport.MAX_ENTRIES 的包在 probePrepared
+                                // 里也会归到 UNKNOWN，而 rejectReasons() 不含这条——补一句，
+                                // 否则一个本来认得的格式会被说成「不认识」。
+                                "没能识别出支持的格式。各来源的判定条件：\n" +
+                                    com.coda.mobileui.core.ChatImportRegistry
+                                        .rejectReasons()
+                                        .joinToString("\n") +
+                                    "\n（也可能是条目数超过导入上限）"
+                            }
+
                             else -> {
-                                "没能识别为 DeepSeek v3 导出包（需要 manifest.json 与 chat_session_index.json）。"
+                                // 非 DeepSeek 来源的 0 条：会话文件为空、超过堆预算
+                                // （ChatGPT 的 conversations.json 有 64MB 上限）或读不出来。
+                                "包里没有可导入的会话（会话文件为空、过大、条目数超限或无法读取）。"
                             }
                         }
                     ComposeCodaSheet(this)
@@ -1919,15 +1980,16 @@ class SettingsDetailActivity :
                     return@runOnUiThread
                 }
                 var handedOff = false
+                val title = probe.adapterTitle ?: "聊天记录"
                 ComposeCodaSheet(this)
-                    .title("导入 DeepSeek 聊天记录")
+                    .title("导入 $title")
                     .content {
                         SettingsSheetText(
                             text =
                                 if (probe.totalInIndex > count) {
-                                    "识别到 DeepSeek 导出包，共 ${probe.totalInIndex} 个会话；仅导入最近更新的 $count 个。"
+                                    "检测到 $title，共 ${probe.totalInIndex} 个会话；仅导入最近更新的 $count 个。"
                                 } else {
-                                    "识别到 DeepSeek 导出包，共 $count 个会话可导入。"
+                                    "检测到 $title，将导入 $count 个会话。"
                                 },
                             color = MaterialTheme.colorScheme.onSurface,
                             fontSize = 14.sp,
@@ -1938,14 +2000,18 @@ class SettingsDetailActivity :
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                         SettingsSheetBody(
-                            "思考内容会并入正文，联网搜索与网页抓取降级为文本行；" +
-                                "图片与附件暂不导入。重复导入同一份导出会产生重复会话。",
+                            // 能力矩阵随来源变化：缺什么是源固有的，不是导入器坏了。
+                            buildString {
+                                probe.capability?.takeIf { it.isNotBlank() }?.let { append("$it。\n") }
+                                append("重复导入同一份导出会产生重复会话。")
+                            },
                         )
                     }.primaryAction("开始导入") { sheet ->
                         // 所有权移交导入线程后 dismiss 不得删包（OCR #820）。
                         handedOff = true
                         // 确认页 → 进度页是同一张卡片换页，不再关一张开一张（#1097）。
-                        runChatImport(prepared, sheet)
+                        // adapterId 沿用确认页的识别结果（#1107），避免导入时重读大包再识别。
+                        runChatImport(prepared, sheet, probe.adapterId)
                     }.secondaryAction("取消") { it.dismiss() }
                     .onDismiss { if (!handedOff) prepared?.delete() }
                     .show()
@@ -1958,10 +2024,13 @@ class SettingsDetailActivity :
      *
      * [into] 是确认页那张已经打开的卡片：给了就地换页（确认 → 进度 → 结果全程一张卡），
      * 为空则新开一张（目前没有这种入口，保留给以后直接调用的场景）。
+     * [adapterId] 是确认页识别出的来源适配器 id（#1107）：传给 [ChatImportRunner] 后
+     * 不再重新识别，避免把几十 MB 的聚合 JSON 再解析一遍。
      */
     private fun runChatImport(
         prepared: File?,
         into: ComposeCodaSheet? = null,
+        adapterId: String? = null,
     ) {
         // 进行中不得再开一批（#813）：两个线程交错 createImportedSession
         // 会产出重复会话，第二批还会重置共享的取消标志。
@@ -2019,6 +2088,7 @@ class SettingsDetailActivity :
                         }
                     },
                     isCancelled = { chatImportCancelled },
+                    adapterId = adapterId,
                     createSession = { history -> controller.createImportedSession(history) },
                 )
             // 包用完即删（所有权在本线程）。
@@ -2077,18 +2147,58 @@ class SettingsDetailActivity :
         val controller = ZController.get(this)
         runCatching { controller.runtime.stopCore() }
         val selected = pendingBackupCategories
+        // 进度卡片（#1107）：几百 MB 的导出要跑几分钟，原先只有一句「导出」，
+        // 用户以为卡死就强杀应用——正好杀掉一个写到一半的包。
+        // 副标题按是否部分导出区分：只勾了设置与提示词时也写「全量导出含
+        // Linux 环境、可能要几分钟」，与结尾「已导出所选分类」自相矛盾。
+        val subtitle =
+            if (BackupCategory.isPartial(selected)) {
+                "导出所选分类，可能需要几分钟，请勿离开。"
+            } else {
+                "全量导出含 Linux 环境，可能需要几分钟，请勿离开。"
+            }
+        val progress = BackupProgressSheet(this, "导出数据", subtitle).show()
+        progress.indeterminate("正在统计条目…")
         Thread {
-            val result = runCatching { DataBackup.export(this, uri, selected) }
+            val result =
+                runCatching {
+                    DataBackup.export(this, uri, selected) { p -> reportProgress(progress, p, "正在打包") }
+                }
             runOnUiThread {
+                // 备份结束恢复运行环境；用户不需要为此手动重启。
+                // 必须先于 UI 存活判：导出开始时已停掉网关与核心（WorkBuddyGateway、
+                // ProxyHost、stopCore），用户若中途按返回（Activity finishing），
+                // 这里再直接 return 就会让核心一直停着，直到整个应用重启。
+                // 重启核心与视图无关，先恢复。
+                val uiAlive = !isFinishing && !isDestroyed
+                controller.restartCore { ok, msg ->
+                    if (!ok) {
+                        // 回调在 600ms 延时 + 核心启动耗时之后才触发，此刻界面可能已销毁：
+                        // 必须在回调时刻重新判，不能复用上面的 uiAlive 快照（否则
+                        // snack() 会落空）。
+                        if (!isFinishing && !isDestroyed) {
+                            snack("核心重启失败：$msg")
+                        } else {
+                            AppLog.w("SettingsDetail", "导出后重启核心失败：$msg")
+                        }
+                    }
+                }
+                // 导出可能跑几分钟，回到主线程时 Activity 可能已经 finishing/销毁：
+                // 与同文件其他后台→UI 路径一致先守卫。
+                if (!uiAlive) {
+                    // 结果没有 snack 可落，至少留一行日志，否则导出失败在这里完全无声。
+                    AppLog.w(
+                        "SettingsDetail",
+                        "导出结束但界面已销毁：${result.exceptionOrNull()?.message ?: "成功，count=${result.getOrNull()}"}",
+                    )
+                    return@runOnUiThread
+                }
+                progress.dismiss()
                 val count = result.getOrNull()
                 if (count != null && count > 0) {
                     snack(if (BackupCategory.isPartial(selected)) "已导出所选分类" else "已导出")
                 } else {
                     snack("导出失败：${result.exceptionOrNull()?.message ?: "空文件"}")
-                }
-                // 备份结束恢复运行环境；用户不需要为此手动重启。
-                controller.restartCore { ok, msg ->
-                    if (!ok) snack("核心重启失败：$msg")
                 }
                 renderPage()
             }
@@ -2118,8 +2228,14 @@ class SettingsDetailActivity :
                     .title("选择要备份的内容")
                     .content {
                         // 「不包含」原来常驻备份页一行，改成导出前在这里讲一次（#1106）。
+                        //
+                        // 文案按 #1107 的实际行为核实后改写：原句说「不含 Coda 会话记录、
+                        // 日志」，但 filesDir/coda-bot/messages.jsonl 与 filesDir/logs 都
+                        // 落在 USER_FILES 分类里、也不在跳过名单里，全量备份确实会带走。
+                        // 那句与实际相反，改文案而不是改行为——这些正是换机时想保住的数据。
                         val intro =
-                            "本备份不含 Coda 会话记录、日志与应用本身。" +
+                            "本备份含设置、供应商、提示词、Coda 会话记录、Coding Agent 数据、" +
+                                "Linux 环境与日志；不含内核载荷与应用本身。" +
                                 "取消勾选可减小包体积；分享给别人前建议剔除含凭据的分类。"
                         SettingsSheetText(
                             text = intro,
@@ -2153,7 +2269,9 @@ class SettingsDetailActivity :
                             // 用户刚亲手选过：重建恢复标志复位（#805）。
                             backupSelectionRestored = true
                             sheet.dismiss()
-                            backupExportLauncher.launch(DataBackup.defaultFileName())
+                            // 文件名带全量/部分标记（#1107）：导出目录里一堆
+                            // coda-backup-*.zip 时，能一眼看出哪个是全量。
+                            backupExportLauncher.launch(DataBackup.defaultFileName(chosen.value))
                         }
                     }.secondaryAction("取消") { it.dismiss() }
                     .show()
@@ -2173,13 +2291,26 @@ class SettingsDetailActivity :
                     com.coda.mobileui.core.DataBackup
                         .stage(this, uri)
                 }.getOrElse {
-                    runOnUiThread { snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）") }
+                    runOnUiThread {
+                        // stage 可能拷贝几 GB：回到主线程时界面可能已销毁，snack() 会落空。
+                        if (!isFinishing && !isDestroyed) {
+                            snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）")
+                        } else {
+                            AppLog.w("SettingsDetail", "导入暂存失败（界面已销毁）：${it.message}")
+                        }
+                    }
                     return@Thread
                 }
             val precheckFailure =
                 com.coda.mobileui.core.DataBackup
                     .validateStaged(this, staged)
             runOnUiThread {
+                // 后台物化/预检可能耗时很久，回来时 Activity 可能已结束（用户退出了）。
+                // 不守卫的话这里会往已销毁的窗口 show 卡片，或泄漏 staged。
+                if (isFinishing || isDestroyed) {
+                    runCatching { staged.close() }
+                    return@runOnUiThread
+                }
                 val precheck =
                     com.coda.mobileui.core.BackupImportFlow
                         .precheck(precheckFailure)
@@ -2199,36 +2330,189 @@ class SettingsDetailActivity :
                         .stop()
                 }
                 runCatching { ZController.get(this).runtime.stopCore() }
+                // 进度卡片（#1107）：导入是边解压边覆盖，几百 MB 的包要跑几分钟。
+                // 副标题必须先说清回滚点的代价——它占等量存储，用户有权在开始前知道。
+                val progress =
+                    BackupProgressSheet(
+                        this,
+                        "导入数据",
+                        "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
+                    ).show()
                 Thread {
+                    // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
+                    // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
+                    //
+                    // 读分类失败与「包里确实没有分类」必须分开：包已通过预检，
+                    // 这里再读一次只是取分类清单，失败说明是 IO/临时文件问题。
+                    // 混成空集会让用户看到「包里没有可恢复的分类」这种误导理由。
+                    val presentResult = runCatching { DataBackup.categoriesInStaged(staged) }
+                    val rollback =
+                        presentResult.fold(
+                            onSuccess = { present ->
+                                runCatching {
+                                    BackupRollback.create(
+                                        this,
+                                        present,
+                                        importBytes = DataBackup.declaredUncompressedBytes(staged) ?: 0L,
+                                        onProgress = { p ->
+                                            reportProgress(progress, p, "正在建回滚点")
+                                        },
+                                    )
+                                }.getOrElse {
+                                    BackupRollback.Outcome
+                                        .Skipped("回滚点创建异常：${it.message}")
+                                }
+                            },
+                            onFailure = {
+                                BackupRollback.Outcome
+                                    .Skipped("读取包内分类失败（${it.message}），无法建回滚点")
+                            },
+                        )
+                    when (rollback) {
+                        is BackupRollback.Outcome.Created -> {
+                            progress.log("已建回滚点（${DataBackup.formatBytes(rollback.bytes)}）")
+                        }
+
+                        is BackupRollback.Outcome.Skipped -> {
+                            // 存在上次未消费的回滚点时不能继续：那种情况下本次导入若失败，
+                            // 下次启动 recoverPending 拿到的是「上一次」的旧快照，会把数据
+                            // 退到更早的状态，而本次已写入的部分也被一起覆盖。文案已经
+                            // 要求先重启，这里就真的中止，而不是继续导入又说一遍。
+                            //
+                            // 用类型化的 cause 判，不匹配文案：文案改一个字，这里就会
+                            // 从「中止」悄悄退化成「照常继续」。
+                            if (rollback.cause == BackupRollback.SkipCause.PENDING_POINT) {
+                                // staged 是物化出来的整包副本（可能几个 GB），
+                                // 正常路径靠下面 import 的 finally 关掉；这条早退必须自己关。
+                                runCatching { staged.close() }
+                                progress.log("已中止：${rollback.reason}", emphasis = true)
+                                progress.dismiss()
+                                runOnUiThread {
+                                    // 这里 stopCore() 已经跑过了：即使界面已销毁也必须
+                                    // 重启，否则核心会一直停着直到用户手动杀应用。
+                                    // 所以只在有界面时才弹 snack，relaunch 无条件安排；
+                                    // 用主线程 Handler 而不是 decorView.postDelayed：
+                                    // 销毁后 decorView 可能已无消息队列可用。
+                                    if (!isFinishing && !isDestroyed) {
+                                        snack("存在未完成的自动恢复，请先重启应用再导入")
+                                    }
+                                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                                    mainHandler.postDelayed({ relaunchApp() }, 900)
+                                }
+                                return@Thread
+                            }
+                            // 没有回滚点也允许继续，但必须在开始前说清后果。
+                            progress.log("未建回滚点：${rollback.reason}", emphasis = true)
+                        }
+                    }
+                    // 不在这里预先切不确定态：importStaged 起步的第一个回调就带 hasTotal，
+                    // 会让进度的形态「确定 → 不确定 → 确定」白切一次。
+                    // 真正的无总量情况下，reportProgress 的 else 分支会自行切到不确定态。
                     val result =
                         try {
-                            runCatching { DataBackup.importStaged(this, staged) }
+                            runCatching {
+                                DataBackup.importStaged(this, staged) { p -> reportProgress(progress, p, "正在恢复") }
+                            }
                         } finally {
                             staged.close()
                         }
                     val count = result.getOrNull()
                     val err = result.exceptionOrNull()?.message
+                    val succeeded = count != null && count > 0
+                    // 成功返回但 count==0：预检通过（包可读、条目齐）而包里只有 manifest/
+                    // 清单这类 ALWAYS 元数据条目，导入循环没写过任何东西、本机数据原封未动。
+                    // 这时绝不能走回滚（restore 会把整个回滚点重写一遍，数 GB/数分钟），
+                    // 也不该留着回滚点——否则下次启动 recoverPending 会把这次「什么都没写」
+                    // 的导入当成未完成再回滚一次。走 commit + discard 直接收掉。
+                    val wroteNothing = count != null && count == 0
+                    // 失败就回滚，前提是这次导入**确实建成了**回滚点。
+                    //
+                    // 判据必须是「建成的那个 Outcome」，不是磁盘上有没有文件：目录里可能
+                    // 躺着上一次导入遗留的旧快照，它对应的是更早的状态，拿它回滚会把数据
+                    // 退到不止一步之前。而本次 create 失败时我们已经什么都不删了（旧快照
+                    // 要留着给下次启动的 recoverPending 用），所以只查 hasPoint 会把
+                    // 两种情况混在一起。
+                    val rollbackAvailable = rollback is BackupRollback.Outcome.Created
+                    val rolledBack =
+                        if (!succeeded && !wroteNothing && rollbackAvailable) {
+                            progress.log("导入失败，正在回滚…", emphasis = true)
+                            BackupRollback.restore(this) { p -> reportProgress(progress, p, "正在回滚") }.isSuccess
+                        } else {
+                            false
+                        }
+                    // 导入写完就立刻落「已完成」标记（#1107），早于任何清理：
+                    // 清理会失败，进程也可能在「写完」与「删点」之间被强杀。
+                    // 没有这个标记，下次启动的 recoverPending 会把一次成功的导入
+                    // 当成没做完整体回滚掉。
+                    if (succeeded || wroteNothing) {
+                        val committed = BackupRollback.commit(this)
+                        if (!committed) {
+                            // 标记没落盘时仍会 discard（下面）：若进程在重启前被杀，
+                            // 下次启动 recoverPending 会把这个点当成未完成导入而回滚，
+                            // 把刚导好的数据退回去。这比「留下旧点」的代价更小——
+                            // 至少留日志。
+                            AppLog.w(
+                                "SettingsDetail",
+                                "导入完成标记写入失败；若进程在重启前被杀，下次启动可能回滚本次导入",
+                            )
+                        }
+                    }
+                    // 删回滚点的条件不对称，别合并：
+                    //
+                    // - 成功：无条件删。此时目录里留着的任何快照（本次建的、或上一次
+                    //   遗留的）对应的都是导入前的状态，留着只会让下次启动把刚导好的
+                    //   数据整体退回去。
+                    // - 回滚完成：只在本次确实建了点时删——本次没建成而目录里有旧快照，
+                    //   那份是更早状态的唯一副本，该留给用户，不该由我们销毁。
+                    // - 失败且没回滚成：什么都不删，留着给下次启动的 recoverPending。
+                    //
+                    // 必须包 runCatching：删文件抛错时若让线程直接死掉，
+                    // 下面的收尾（关卡片、重启应用）就再也执行不到，
+                    // 用户会停在一个核心已停止、进度卡片不动的界面上。
+                    // rolledBack 只可能在 rollbackAvailable 为真时成立（restore
+                    // 只在该分支被调用），所以这里不必再判一次 rollbackAvailable。
+                    if (succeeded || rolledBack || wroteNothing) {
+                        runCatching { BackupRollback.discard(this) }
+                    }
                     runOnUiThread {
+                        // 必须先把「用户自己关掉了卡片」快照下来：紧接着的 progress.dismiss()
+                        // 在主线程上同步执行，而 dismiss() 会把 dismissedByUser 显式清回
+                        // false（调用方主动关闭不算用户退出）。放在 dismiss 之后读，
+                        // 这里永远是 false。
+                        val userClosedCard = progress.dismissedByUser
+                        progress.dismiss()
                         // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
                         // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
                         // 走到这里说明预检已通过、运行环境已经被停过。
                         val finish =
                             com.coda.mobileui.core.BackupImportFlow.finish(
                                 runtimeStopped = true,
-                                importError = if (count != null && count > 0) null else err,
+                                importError = if (succeeded) null else err,
                             )
                         val message =
-                            if (count != null && count > 0) {
-                                "已导入，应用将重启以完全生效"
-                            } else {
-                                "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
+                            when {
+                                succeeded -> "已导入，应用将重启以完全生效"
+                                wroteNothing -> "包里没有需要恢复的数据，本机数据未改动"
+                                rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已恢复导入前已存在的文件（导入新建的文件会保留），应用将重启"
+                                else -> "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
                             }
-                        Toast
-                            .makeText(this, message, Toast.LENGTH_LONG)
-                            .show()
+                        // 用户中途关掉进度卡片，就是不想再盯着了；结果仍要下结论，
+                        // 所以重启照做、异常写日志，只是不再弹 Toast 打断他正在做的事。
+                        // 失败必须例外：那种情况用户需要知道数据没有导进来。
+                        if (succeeded && userClosedCard) {
+                            AppLog.i("SettingsDetail", "导入完成（用户已关闭进度卡片）：$message")
+                        } else {
+                            Toast
+                                .makeText(this, message, Toast.LENGTH_LONG)
+                                .show()
+                        }
                         if (finish is com.coda.mobileui.core.BackupImportFlow.Finish.Relaunch) {
                             AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
-                            window.decorView.postDelayed({ relaunchApp() }, 900)
+                            // 用主线程 Handler 而不是 decorView.postDelayed：导入可能跑几分钟，
+                            // 回到这里时 Activity 可能已销毁/分离，decorView 的 postDelayed
+                            // 会排进 HandlerActionQueue 等下次 attach——永不执行，核心一直停着。
+                            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                            mainHandler.postDelayed({ relaunchApp() }, 900)
                         }
                     }
                 }.start()
