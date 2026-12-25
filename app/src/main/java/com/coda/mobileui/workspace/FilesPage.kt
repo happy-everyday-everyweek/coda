@@ -1,33 +1,99 @@
 package com.coda.mobileui.workspace
 
-import android.graphics.Typeface
-import android.text.InputType
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.EditText
-import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
 import android.widget.TextView
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.coda.mobileui.MarkdownRender
 import com.coda.mobileui.R
 import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ArchiveKit
 import com.coda.mobileui.core.TarLinkSafety
 import com.coda.mobileui.core.TarListing
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONObject
 import java.io.File
-import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
  * 文件页：逐级浏览、查看与编辑文本、重命名、移动、删除与新建。
+ *
+ * 界面是 Compose（#1136）；浏览/编辑/压缩包/文件操作这些逻辑仍是本类的方法，它们改
+ * Compose 状态，界面自动重组。
  */
 open class FilesPage(
     host: WorkspaceActivity,
@@ -44,30 +110,15 @@ open class FilesPage(
      */
     protected open val editorOnly: Boolean = false
 
-    private lateinit var shell: FrameLayout
+    // ------------------------------------------------------------ 浏览状态
 
-    /** 双栏容器：左右两栏各是一套完整目录列表，彼此独立。 */
-    private lateinit var split: LinearLayout
-    private lateinit var rightScroll: ScrollView
+    private var current by mutableStateOf(host.root)
 
-    /** 目录列举的代际（#64）：切目录后旧结果不再写入列表。 */
-    private var listGeneration = 0
-
-    /** 压缩包列举的代际（#91）：包内切目录或退包后旧结果作废。 */
-    private var archiveGeneration = 0
-    private lateinit var rightColumn: LinearLayout
-    private lateinit var editorBody: View
-    private lateinit var markdownPreview: ScrollView
-    private lateinit var markdownPreviewText: TextView
-    private var markdownMode = false
+    /** 右栏当前路径。双栏开启后，另一栏的位置独立维护，切换目录不动它。 */
+    private var rightDir by mutableStateOf<File?>(null)
 
     /** 当前在活动的那一栏。文件操作作用在这一栏，另一栏作为移动/复制的目标。 */
-    private var activeSide = Side.LEFT
-
-    /** 两栏容器与分隔线：单栏时要连容器一起隐藏，只藏分隔线会留下半屏空白。 */
-    private var leftSlot: View? = null
-    private var rightSlot: View? = null
-    private var dividerView: View? = null
+    private var activeSide by mutableStateOf(Side.LEFT)
 
     /**
      * 是否启用双栏。
@@ -76,47 +127,68 @@ open class FilesPage(
      * 落到单栏，用户看到的「双栏不见了」就是这个默认值。手机上切到单栏的选择会随
      * 标签状态保存，下次回来仍是他自己选的布局，不会被默认值覆盖。
      */
-    private var dualPane = true
+    private var dualPane by mutableStateOf(true)
+
+    /** 左栏目录内容；null 表示还在读或读失败。 */
+    private var children by mutableStateOf<List<EntryInfo>?>(null)
+    private var leftLoading by mutableStateOf(false)
+
+    /** 右栏目录内容；null 表示还在读或读失败。 */
+    private var rightChildren by mutableStateOf<List<EntryInfo>?>(null)
+    private var rightLoading by mutableStateOf(false)
+
+    /** 当前选中的文件（用于复制/移动到另一栏）。 */
+    private var selectedFile by mutableStateOf<File?>(null)
+
+    /** 正在浏览的压缩包（null 表示在普通目录里）。 */
+    private var archive by mutableStateOf<File?>(null)
+
+    /** 包内当前路径，空串表示压缩包根。 */
+    private var archivePath by mutableStateOf("")
+
+    /**
+     * 这个包是怎么被认出来的。
+     *
+     * 后缀明确是压缩包时为对应类型；后缀不认识但内容像 zip 时记 [ArchiveKit.Kind.ZIP]，
+     * 后续列目录/读文件都按它走，不会再因为后缀回落到"不认识"。
+     */
+    private var archiveKind: ArchiveKit.Kind = ArchiveKit.Kind.UNKNOWN
+    private var archiveEntries by mutableStateOf<List<ArchiveKit.Entry>?>(null)
+    private var archiveLoading by mutableStateOf(false)
+
+    private val leftScroll = ScrollState(0)
+    private val rightScroll = ScrollState(0)
+    private val editorVScroll = ScrollState(0)
+    private val editorHScroll = ScrollState(0)
 
     private enum class Side { LEFT, RIGHT }
 
-    private lateinit var listScroll: ScrollView
-    private lateinit var listColumn: LinearLayout
-    private lateinit var editor: LinearLayout
-    private lateinit var editorInput: EditText
-    private lateinit var editorTitle: TextView
-    private lateinit var editorStatus: TextView
-    private lateinit var editorGutter: android.widget.HorizontalScrollView
-    private lateinit var editorGutterText: TextView
-    private lateinit var editorGuide: IndentGuideView
+    // ------------------------------------------------------------ 编辑器状态
 
-    /** 当前编辑文件的词法规则；纯文本时为 null。 */
-    private var editorRules: LanguageRules? = null
+    private var editorVisible by mutableStateOf(false)
+    private var editorText by mutableStateOf(TextFieldValue(""))
+    private var editorTitle by mutableStateOf("")
+    private var editorStatus by mutableStateOf("")
+    private var dirty by mutableStateOf(false)
+    private var markdownEditing by mutableStateOf(false)
+    private var previewVisible by mutableStateOf(false)
+    private var editorRules by mutableStateOf<LanguageRules?>(null)
+    private var wrapEnabled by mutableStateOf(false)
+    private var showLineNumbers by mutableStateOf(true)
+    private var codeSizeSp by mutableStateOf(13f)
+    private var editorResetTick by mutableIntStateOf(0)
+    private var prepared = false
+    private var initialLoaded = false
 
-    /** 高亮重扫的节流令牌：改动后延迟合并，避免每敲一个字都整篇重扫。 */
-    private val highlightTick = Runnable { runHighlight() }
+    /** 目录列举的代际（#64）：切目录后旧结果不再写入列表。 */
+    private var listGeneration = 0
 
-    /** 单调编辑计数：TextWatcher 每次改动递增，供高亮缓存判「变过又变回来」。 */
-    private var editorEditRevision = 0L
+    /** 压缩包列举的代际（#91）：包内切目录或退包后旧结果作废。 */
+    private var archiveGeneration = 0
 
-    /** 逻辑总行数缓存（OCR #821）：文本变化时增量维护，光标移动不再全文扫。 */
-    private var editorTotalLines = 1
+    /** 右栏目录列举的代际（OCR）：右栏切目录后旧结果作废，不能覆盖新目录。 */
+    private var rightListGeneration = 0
 
-    /** beforeTextChanged 记下的被删段换行数，供增量计数。 */
-    private var pendingRemovedNewlines = 0
-
-    private var wrapEnabled = false
-
-    /** 有未保存修改。用于标题上的圆点，对应 VS Code 的脏标记。 */
-    private var dirty = false
-
-    /** 这一份文件实际用的缩进单位（制表符或若干空格），供参考线与回车缩进使用。 */
-    private var indentUnit = "    "
-
-    /** 加载文件期间关掉输入辅助，否则 setText 也会被自动配对改写。 */
-    private var suppressEdits = false
-
-    private var current: File = host.root
     private var editing: File? = null
     private var originalText: String = ""
 
@@ -136,69 +208,928 @@ open class FilesPage(
      */
     private var editorLossyDecode = false
 
-    /** 行号槽与缩进参考线的合并刷新：按键后不必立刻整篇重建。 */
-    private val chromeTick = Runnable { refreshChromeHeavy() }
+    /** 逻辑总行数（OCR #821）：文本变化时增量维护，光标移动不再全文扫。 */
+    private var editorTotalLines = 1
+
+    /** 这一份文件实际用的缩进单位（制表符或若干空格），供参考线与回车缩进使用。 */
+    private var indentUnit = "    "
 
     /** 长度没变时的脏比较：合并到一次，避免每个字符都整篇比较。 */
     private val dirtyTick = Runnable { compareDirty() }
+    private val main = Handler(Looper.getMainLooper())
+
+    /** 压缩包内预览：不可写，保存与关闭都不该走正常文件流程。 */
+    private var readOnlyPreview = false
+
+    private var loadedMtime = 0L
+
+    /** 异步重载代际：回调落地前复核，防止迟到的读覆盖新编辑或新文件。 */
+    private var reloadGeneration = 0
+
+    /** 磁盘内容在编辑器脏状态下变过：保存前必须再次确认，不能静默覆盖。 */
+    private var externalConflict = false
 
     /**
-     * 正在浏览的压缩包（null 表示在普通目录里）。
+     * 目标文件已被删除，但正文留在编辑框里（#793）。
      *
-     * 打开压缩包后沿用同一套列表界面：`current` 仍指向压缩包所在的真实目录，
-     * 包内位置另记在 [archivePath]。这样"上一级"在包根时会自然回到压缩包所在目录，
-     * 不需要为压缩包单独做一套返回栈。
+     * 不复用 [readOnlyPreview]：那条分支会强清 dirty，关标签时把未保存编辑
+     * 当成干净直接丢弃，保存提示还会说「压缩包内文件只读」。
      */
-    private var archive: File? = null
+    private var detachedFile = false
 
-    /** 包内当前路径，空串表示压缩包根。 */
-    private var archivePath: String = ""
+    /** detach 时的文件名：持久化与标签栏都靠它，见 [detachDeletedFile]。 */
+    private var detachedName = ""
 
-    /**
-     * 这个包是怎么被认出来的。
-     *
-     * 后缀明确是压缩包时为对应类型；后缀不认识但内容像 zip 时记 [ArchiveKit.Kind.ZIP]，
-     * 后续列目录/读文件都按它走，不会再因为后缀回落到"不认识"。
-     */
-    private var archiveKind: ArchiveKit.Kind = ArchiveKit.Kind.UNKNOWN
+    /** 文件大小按路径缓存：每次按键都 file.length() 是一次无谓的磁盘 stat。 */
+    private var sizeCachePath: String? = null
+    private var sizeCacheValue = 0L
+
+    /** 只读预览的字节数：载入时算一次，避免每次刷新状态栏都重新编码整篇正文。 */
+    private var previewBytes = 0L
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
-    override fun build(): View {
-        shell = FrameLayout(host)
-        // 编辑器页：只装编辑区，目录列表根本不存在。
+    // ------------------------------------------------------------ 生命周期
+
+    /**
+     * 首次展示前把状态恢复好（构造期不碰 open 属性 editorOnly）。
+     *
+     * 有意只在实例生命周期内跑一次：`resolveInitial()` 只读 `saved` 里的路径、不依赖屏幕配置，
+     * `dualPane` 也来自持久化状态，所以配置变化重建 Activity 时沿用同一份页面状态即可（OCR medium）。
+     */
+    private fun ensurePrepared() {
+        if (prepared) return
+        prepared = true
         if (editorOnly) {
-            shell.addView(buildEditor(), FrameLayout.LayoutParams(MATCH, MATCH))
-            editor.visibility = View.VISIBLE
-            editor.post { loadFileFromState() }
-            return shell
+            editorVisible = true
+            applyCodeDisplaySettings()
+            return
         }
         // 默认双栏（#1005）；用户在菜单里切过单栏就把那个选择记在状态里，
         // 切回来时沿用，不再被默认值顶回去。
         if (saved.has("dualPane")) dualPane = saved.optBoolean("dualPane", true)
-        split =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-            }
-        listScroll = scrolling()
-        listColumn = scrollColumn(listScroll)
-        split.addView(paneSlot(listScroll, true).also { leftSlot = it })
-        dividerView =
-            View(host).apply {
-                setBackgroundColor(outline)
-                layoutParams = LinearLayout.LayoutParams(dp(0.7f), MATCH)
-            }
-        split.addView(dividerView)
-        rightScroll = scrolling()
-        rightColumn = scrollColumn(rightScroll)
-        split.addView(paneSlot(rightScroll, false).also { rightSlot = it })
-        shell.addView(split, FrameLayout.LayoutParams(MATCH, MATCH))
-        shell.addView(buildEditor(), FrameLayout.LayoutParams(MATCH, MATCH))
         current = resolveInitial()
-        applyDualPane()
+    }
+
+    override fun onShown() {
+        ensurePrepared()
+        if (editorOnly) {
+            // 从设置页返回时同步代码字号、行号、换行与代码主题。
+            applyCodeDisplaySettings()
+            if (!initialLoaded) {
+                initialLoaded = true
+                loadFileFromState()
+            } else {
+                refreshEditorIfChangedOnDisk()
+            }
+            return
+        }
         renderList()
-        return shell
+        renderRightPane()
+    }
+
+    override fun onBack(): Boolean {
+        if (editorVisible) {
+            closeEditor()
+            return true
+        }
+        // 压缩包内按返回：先回包根，再退出到所在目录，与文件夹逐级返回的手感一致。
+        if (archive != null) {
+            if (archivePath.isEmpty()) {
+                exitArchive()
+            } else {
+                archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
+                if (archivePath.isNotEmpty()) archivePath += "/"
+                renderList()
+            }
+            return true
+        }
+        return false
+    }
+
+    override fun subtitle(): String? {
+        val pack = archive
+        return if (pack == null) {
+            current.absolutePath
+        } else {
+            pack.absolutePath + (if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/'))
+        }
+    }
+
+    override fun saveState(): JSONObject {
+        val state =
+            JSONObject()
+                .put("path", current.absolutePath)
+                .put("rightPath", rightDir?.absolutePath ?: "")
+                // 布局选择要记住（#1005）：默认值改成双栏后，用户手动切到单栏
+                // 如果不持久化，切标签回来又会变回双栏。
+                .put("dualPane", dualPane)
+        // 编辑器页持久化的必须是被编辑文件，不是工作区根：否则重启后标签被当成
+        // 「文件已不存在」，用户的标签直接消失。
+        val file = editing
+        if (detachedFile) {
+            // 文件已被删除但正文还在（#787）：必须把 detached 一起持久化。
+            // 否则下一次 persist 会把 path 写成工作区根目录，重启后
+            // loadFileFromState 发现「不是文件」就提示文件不存在并关掉标签，
+            // 「保留正文并说明删除」的意图完全落空。
+            // JSONObject.remove 返回 void，不能接在链式 put 前面。
+            state.remove("path")
+            state
+                .put("detached", true)
+                // 优先用 detach 时记下的文件名；saved 里的 name 只在恢复出来的
+                // detached 标签上有，普通编辑器标签构造时没有这个键。
+                .put("name", detachedName.ifEmpty { saved.optString("name") })
+                .put("markdown", markdownEditing)
+        } else if (file != null && (editorOnly || editorVisible)) {
+            state.put("path", file.absolutePath).put("markdown", markdownEditing)
+        } else if (editorOnly && saved.optBoolean("readonly")) {
+            // 只读预览没有磁盘路径，沿用原来的 bufferKey，别把状态覆盖成根目录。
+            state
+                .put("readonly", true)
+                .put("name", saved.optString("name"))
+                .put("bufferKey", saved.optString("bufferKey"))
+        }
+        return state
+    }
+
+    override fun menuItems(): List<String> =
+        if (editorVisible) {
+            // 编辑器页不该出现「新建文件」这类与当前内容无关的动作。
+            listOf("保存", "关闭编辑器", "刷新")
+        } else if (archive != null) {
+            // 包内浏览：目录类动作（新建/回到工作区目录）会把内容写到包外的父目录，
+            // 必须只给包内动作（OCR）。
+            listOf("退出压缩包", "上一级", "刷新")
+        } else {
+            listOf("回到工作区目录", "上一级", "刷新", "新建文件", "新建文件夹", if (dualPane) "切换为单栏" else "双栏显示")
+        }
+
+    override fun onMenuItem(label: String) {
+        when (label) {
+            "保存" -> {
+                saveEditor()
+            }
+
+            "退出压缩包" -> {
+                // 包内菜单专用：回到压缩包所在的真实目录。
+                exitArchive()
+            }
+
+            "关闭编辑器" -> {
+                closeEditor()
+            }
+
+            "回到工作区目录" -> {
+                open(host.root)
+            }
+
+            "上一级" -> {
+                val pack = archive
+                if (pack != null) {
+                    // 包内「上一级」按包内路径返回：改 current 再重渲染会被包内分支
+                    // 直接短路掉，看起来像没反应（OCR）。
+                    if (archivePath.isEmpty()) {
+                        exitArchive()
+                    } else {
+                        archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
+                        if (archivePath.isNotEmpty()) archivePath += "/"
+                        renderList()
+                    }
+                } else {
+                    current.parentFile?.let { open(it) }
+                }
+            }
+
+            "刷新" -> {
+                // 编辑器页的「刷新当前标签」不能是空动作：重新读一次磁盘内容。
+                if (editorVisible) {
+                    refreshEditorIfChangedOnDisk(force = true)
+                } else {
+                    renderList()
+                    renderRightPane()
+                }
+            }
+
+            "新建文件" -> {
+                newFile()
+            }
+
+            "新建文件夹" -> {
+                newFolder()
+            }
+
+            "双栏显示" -> {
+                dualPane = true
+                if (rightDir == null) rightDir = current
+                renderRightPane()
+                renderList()
+            }
+
+            "切换为单栏" -> {
+                dualPane = false
+                activeSide = Side.LEFT
+                renderList()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 界面（Compose）
+
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) {
+        ensurePrepared()
+        val scheme = MaterialTheme.colorScheme
+        if (editorOnly) {
+            Box(Modifier.fillMaxSize().background(scheme.surface)) {
+                EditorPane()
+            }
+            return
+        }
+        Box(Modifier.fillMaxSize().background(scheme.surface)) {
+            Row(Modifier.fillMaxSize()) {
+                Pane(Side.LEFT, Modifier.weight(1f).fillMaxHeight())
+                if (dualPane) {
+                    Box(Modifier.width(0.7.dp).fillMaxHeight().background(scheme.outlineVariant))
+                    Pane(Side.RIGHT, Modifier.weight(1f).fillMaxHeight())
+                }
+            }
+            if (editorVisible) {
+                EditorPane()
+            }
+        }
+    }
+
+    /** 一栏：点击空白处把活动栏切过来，内容滚动位置保存在页面里（切标签不丢）。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun Pane(
+        side: Side,
+        modifier: Modifier = Modifier,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val active = dualPane && activeSide == side
+        val bg = if (active) scheme.primary.copy(alpha = 0.08f) else Color.Transparent
+        val scroll = if (side == Side.LEFT) leftScroll else rightScroll
+        val interaction = remember { MutableInteractionSource() }
+        Box(
+            modifier =
+                modifier
+                    .background(bg)
+                    .clickable(interactionSource = interaction, indication = null) { switchSide(side) },
+        ) {
+            Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                if (side == Side.LEFT) LeftPaneContent() else RightPaneContent()
+                Spacer(Modifier.height(28.dp))
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun LeftPaneContent() {
+        val pack = archive
+        if (pack != null) {
+            ArchivePane(pack)
+            return
+        }
+        // 双栏时给左栏一个标题，与右栏的「右栏」对称；单栏不需要。
+        if (dualPane) WsSectionHeader("左栏")
+        WsInfoCard(
+            iconRes = R.drawable.ic_folder,
+            title = current.name.ifEmpty { current.absolutePath },
+            lines = listOf(current.absolutePath),
+            onClick = { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } },
+        )
+        // 新建文件 / 新建文件夹独立成操作区（#1005）：它们原本是卡片行，与目录条目
+        // 连成一片，看不出是「对当前目录的动作」而不是「目录里的内容」。
+        WsActionArea(
+            listOf(
+                WsAction(R.drawable.ic_file_add, "新建文件") { newFile() },
+                WsAction(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
+            ),
+        )
+        if (leftLoading) WsHint("正在读取目录…")
+        // 「上一级」作为列表首项（#1005）：它本质上是「回到上一层目录」，与列表里的
+        // 目录条目同一类动作，单独占一张卡片反而成了页面上最抢眼的东西。
+        WsSectionHeader("目录")
+        val list = children
+        val dirs = list?.filter { it.isDir }.orEmpty()
+        WsCardGroup(listOf(parentRow()) + dirs.map { entryRow(it) })
+        if (list == null && !leftLoading) WsHint("无法读取此目录")
+        WsSectionHeader("文件")
+        if (list != null) {
+            val files = list.filterNot { it.isDir }
+            if (files.isEmpty()) {
+                WsHint("此目录下没有文件")
+            } else {
+                WsCardGroup(files.map { entryRow(it) })
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun RightPaneContent() {
+        val dir = rightDir ?: current
+        WsSectionHeader("右栏")
+        // 与左栏同一套骨架（#1005）：新建动作独立成操作区，「上一级」并入列表首项。
+        WsActionArea(
+            listOf(
+                WsAction(R.drawable.ic_file_add, "新建文件") {
+                    // newFile 作用在当前目录；双栏时先在右栏选中，再让用户切过去确认。
+                    rightDir = dir
+                    switchSide(Side.RIGHT)
+                    newFile()
+                },
+                WsAction(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
+            ),
+        )
+        if (rightLoading) WsHint("正在读取目录…")
+        WsSectionHeader("目录")
+        val items = rightChildren
+        val dirs = items?.filter { it.isDir }.orEmpty()
+        WsCardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it) })
+        if (items == null && !rightLoading) WsHint("无法读取此目录")
+        WsSectionHeader("文件")
+        if (items != null) {
+            val docs = items.filterNot { it.isDir }
+            if (docs.isEmpty()) {
+                WsHint("此目录下没有文件")
+            } else {
+                WsCardGroup(docs.map { rightEntryRow(it) })
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun ArchivePane(pack: File) {
+        if (archiveLoading) {
+            WsHint("正在读取压缩包…")
+            return
+        }
+        val entries = archiveEntries
+        if (entries == null) {
+            WsHint("读取压缩包失败，可能已损坏或格式不支持")
+            return
+        }
+        val kind = archiveKind.takeIf { it != ArchiveKit.Kind.UNKNOWN } ?: ArchiveKit.kindOf(pack)
+        WsInfoCard(
+            iconRes = R.drawable.ic_file,
+            title = pack.name + if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/'),
+            lines = listOf("${kind.label} 压缩包 · ${entries.size} 项 · ${readableSize(pack.length())}"),
+        )
+        // 与目录页同一套骨架（#1005）：动作独立成操作区，「上一级」并入列表首项。
+        WsActionArea(listOf(WsAction(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) }))
+        if (entries.isEmpty()) {
+            // 「读不了」与「确实是空的」必须分开说：容器没就绪时 tar 分支只能返回空列表，
+            // 复用「没有条目」会让用户以为文件损坏或内容丢了。
+            val unavailable = ArchiveKit.unavailableReason(pack, host.env, kind)
+            val message =
+                unavailable
+                    ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
+            // 空包/读不了时也要留「上一级」：否则列表里没有出口，只能靠菜单退出。
+            WsSectionHeader("目录")
+            WsCardGroup(listOf(archiveParentRow()))
+            WsHint(message)
+            return
+        }
+        val dirs = entries.filter { it.isDir }
+        val files = entries.filterNot { it.isDir }
+        WsSectionHeader("目录")
+        WsCardGroup(listOf(archiveParentRow()) + dirs.map { archiveEntryRow(pack, it) })
+        WsSectionHeader("文件")
+        if (files.isEmpty()) {
+            WsHint("此目录下没有文件")
+        } else {
+            WsCardGroup(files.map { archiveEntryRow(pack, it) })
+        }
+    }
+
+    /** 卡片里的一行：与旧 cardRow 同一套内边距与字号。 */
+    private fun cardRow(
+        iconRes: Int?,
+        titleText: String,
+        subtitleText: String? = null,
+        trailing: String? = null,
+        minHeightDp: Int = 48,
+        longClick: (() -> Unit)? = null,
+        click: (() -> Unit)? = null,
+    ): WsRow =
+        WsRow(
+            iconRes = iconRes,
+            title = titleText,
+            subtitle = subtitleText,
+            trailing = trailing,
+            minHeightDp = minHeightDp,
+            verticalPadDp = 12f,
+            titleSp = 16f,
+            subtitleSp = 14f,
+            trailingSp = 13f,
+            longClick = longClick,
+            click = click,
+        )
+
+    /** 右栏的「上一级」：并入「目录」组首项，行为只改右栏位置。 */
+    private fun rightParentRow(): WsRow {
+        val dir = rightDir ?: current
+        val parent = dir.parentFile
+        return cardRow(
+            R.drawable.ic_arrow_up,
+            "..",
+            parent?.absolutePath ?: "已是设备根目录",
+            null,
+            minHeightDp = 48,
+            click = {
+                if (parent == null) {
+                    toast("已是设备根目录")
+                } else {
+                    rightDir = parent
+                    renderRightPane()
+                }
+            },
+        )
+    }
+
+    private fun rightEntryRow(info: EntryInfo): WsRow {
+        val file = info.file
+        return cardRow(
+            if (info.isDir) R.drawable.ic_folder else fileIcon(file.name),
+            file.name,
+            // 大小在后台列举时已算好，不在组合期逐行 stat（OCR medium）。
+            if (info.isDir) "目录" else readableSize(info.length),
+            null,
+            minHeightDp = 48,
+            click = {
+                if (info.isDir) {
+                    rightDir = file
+                    renderRightPane()
+                } else {
+                    openFileSmart(file)
+                }
+            },
+            longClick = { showActions(file, Side.RIGHT) },
+        )
+    }
+
+    // ------------------------------------------------------------ 编辑器界面
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun EditorPane() {
+        val scheme = MaterialTheme.colorScheme
+        val text = editorText.text
+        val rules = editorRules
+        val palette = rememberCodePalette()
+        // 与旧 View 同口径（HIGHLIGHT_DEBOUNCE_MS=120ms）：敲字时不逐键在主线程做整篇词法扫描，
+        // 停 120ms 后再着色（OCR medium）。文件载入/刷新（editorResetTick 变）时立即着色。
+        var highlightSource by remember(editorResetTick) { mutableStateOf(text) }
+        LaunchedEffect(text, editorResetTick) {
+            if (highlightSource != text) {
+                delay(HIGHLIGHT_DEBOUNCE_MS)
+                highlightSource = text
+            }
+        }
+        val highlighted: AnnotatedString? =
+            remember(highlightSource, rules, palette) {
+                if (rules == null || highlightSource.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) {
+                    null
+                } else {
+                    highlightText(highlightSource, rules, palette)
+                }
+            }
+        LaunchedEffect(editorResetTick) {
+            editorVScroll.scrollTo(0)
+            editorHScroll.scrollTo(0)
+        }
+        Column(Modifier.fillMaxSize().background(scheme.surface)) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, top = 12.dp, end = 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier =
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(scheme.surfaceContainerHigh)
+                            .clickable { closeEditor() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_arrow_back),
+                        contentDescription = "关闭编辑器",
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = editorTitle,
+                    color = scheme.onSurface,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                EditorChip("预览") { toggleMarkdownPreview() }
+                EditorChip("转到行") { gotoLine() }
+                EditorChip("换行") { toggleWrap() }
+                Box(
+                    modifier =
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { saveEditor() }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(text = "保存", color = scheme.primary, fontSize = 14.sp)
+                }
+            }
+            if (previewVisible) {
+                MarkdownPreview(Modifier.weight(1f).fillMaxWidth())
+            } else {
+                EditorBody(highlighted, Modifier.weight(1f))
+            }
+            Text(
+                text = editorStatus,
+                color = scheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(start = 16.dp, top = 6.dp, end = 16.dp, bottom = 12.dp),
+            )
+        }
+    }
+
+    /** 编辑器头部的文字按钮。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun EditorChip(
+        text: String,
+        click: () -> Unit,
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .padding(end = 6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { click() }
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            Text(text = text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+        }
+    }
+
+    /**
+     * 编辑区：行号槽 + 文本。
+     *
+     * 行号槽是独立的一列，按文本布局的视觉行生成编号（自动换行的续行留空号），
+     * 滚动时跟着正文整体上移；正文用 BasicTextField，颜色由词法扫描结果以
+     * visualTransformation 的形式叠上去（文本本身不变，输入法组词不受影响）。
+     */
+    @Composable
+    @Suppress("FunctionName")
+    private fun EditorBody(
+        highlighted: AnnotatedString?,
+        modifier: Modifier = Modifier,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val density = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val text = editorText.text
+        val rules = editorRules
+        val codeStyle =
+            remember(codeSizeSp, scheme.onSurface) {
+                TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = codeSizeSp.sp,
+                    lineHeight = (codeSizeSp * 1.4f).sp,
+                    color = scheme.onSurface,
+                )
+            }
+        val layoutState = remember { mutableStateOf<TextLayoutResult?>(null) }
+        val caretStart = editorText.selection.start
+        val caretEnd = editorText.selection.end
+        val caretLine =
+            remember(text, caretStart, caretEnd, layoutState.value) {
+                val lr = layoutState.value
+                if (lr == null) 0 else lr.getLineForOffset(caretStart.coerceIn(0, text.length))
+            }
+        val gutter =
+            remember(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant, codeSizeSp) {
+                buildGutter(text, layoutState.value, caretLine, scheme.primary, scheme.onSurfaceVariant)
+            }
+        // 去抖窗口里正文已变、高亮还是上一版文本：长度/内容对不上时退回无高亮纯文本，
+        // 不能把旧文本的 AnnotatedString 套到新正文上。
+        val visual =
+            remember(text, highlighted) {
+                val safe = highlighted?.takeIf { it.text == text }
+                VisualTransformation { offsetMapping ->
+                    TransformedText(safe ?: AnnotatedString(text), OffsetMapping.Identity)
+                }
+            }
+        val guideLevels =
+            remember(text, rules, indentUnit) {
+                if (rules == null) 0 else maxIndentLevels(text, indentUnit)
+            }
+        val guideStepPx =
+            remember(codeSizeSp, indentUnit) {
+                textMeasurer
+                    .measure(indentUnit, codeStyle)
+                    .size.width
+                    .toFloat()
+            }
+        val guideColor = scheme.onSurfaceVariant.copy(alpha = 0.18f)
+        val currentLineTint = scheme.primary.copy(alpha = 0.10f)
+        val padLeftPx = with(density) { 6.dp.toPx() }
+        val padTopPx = with(density) { 6.dp.toPx() }
+        // 行号位数与槽宽按文本/字号缓存：EditorBody 会因光标移动重组，不能每次都全文数
+        // 换行再量一次（OCR low）。
+        val digits =
+            remember(text) {
+                text
+                    .count { it == '\n' }
+                    .plus(1)
+                    .toString()
+                    .length
+            }
+        val gutterWidth =
+            remember(digits, codeStyle, density, textMeasurer) {
+                with(density) {
+                    textMeasurer
+                        .measure("8".repeat(digits.coerceAtLeast(1)), codeStyle)
+                        .size.width
+                        .toDp() + 22.dp
+                }
+            }
+        Row(modifier.fillMaxWidth()) {
+            if (showLineNumbers) {
+                Box(
+                    modifier =
+                        Modifier
+                            .width(gutterWidth)
+                            .fillMaxHeight()
+                            .clipToBounds(),
+                ) {
+                    Text(
+                        text = gutter,
+                        style = codeStyle,
+                        softWrap = false,
+                        modifier =
+                            Modifier
+                                .offset { IntOffset(0, -editorVScroll.value) }
+                                .padding(start = 12.dp, top = 6.dp, end = 10.dp, bottom = 14.dp),
+                    )
+                }
+            }
+            Box(
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(editorVScroll),
+            ) {
+                val fieldModifier =
+                    Modifier
+                        .drawBehind {
+                            // 当前行底色：铺满插入点所在那一整个显示行。
+                            val lr = layoutState.value
+                            if (lr != null) {
+                                val line = lr.getLineForOffset(editorText.selection.start.coerceIn(0, text.length))
+                                val top = padTopPx + lr.getLineTop(line)
+                                val bottom = padTopPx + lr.getLineBottom(line)
+                                drawRect(
+                                    color = currentLineTint,
+                                    topLeft = Offset(0f, top),
+                                    size = Size(size.width, bottom - top),
+                                )
+                            }
+                            // 缩进参考线：按制表宽度画竖线，只画到内容的最大缩进级别。
+                            if (guideLevels > 0 && guideStepPx > 0f) {
+                                for (level in 0 until guideLevels) {
+                                    val x = padLeftPx + guideStepPx * (level + 1)
+                                    if (x < size.width) {
+                                        drawLine(
+                                            color = guideColor,
+                                            start = Offset(x, padTopPx),
+                                            end = Offset(x, size.height),
+                                            strokeWidth = 1f,
+                                        )
+                                    }
+                                }
+                            }
+                        }.onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            handleEditorKey(event.nativeKeyEvent)
+                        }
+                if (wrapEnabled) {
+                    BasicTextField(
+                        value = editorText,
+                        onValueChange = { onEditorValueChange(it) },
+                        modifier = fieldModifier.fillMaxWidth(),
+                        textStyle = codeStyle,
+                        cursorBrush = SolidColor(scheme.primary),
+                        visualTransformation = visual,
+                        onTextLayout = { layoutState.value = it },
+                        decorationBox = { inner ->
+                            Box(Modifier.padding(start = 6.dp, top = 6.dp, end = 14.dp, bottom = 14.dp)) {
+                                inner()
+                            }
+                        },
+                    )
+                } else {
+                    Box(Modifier.horizontalScroll(editorHScroll)) {
+                        BasicTextField(
+                            value = editorText,
+                            onValueChange = { onEditorValueChange(it) },
+                            modifier = fieldModifier,
+                            textStyle = codeStyle,
+                            cursorBrush = SolidColor(scheme.primary),
+                            visualTransformation = visual,
+                            onTextLayout = { layoutState.value = it },
+                            decorationBox = { inner ->
+                                Box(Modifier.padding(start = 6.dp, top = 6.dp, end = 14.dp, bottom = 14.dp)) {
+                                    inner()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Markdown 预览。
+     *
+     * 共享渲染器 [MarkdownRender] 只提供 View 侧的 Markwon 接口（表格/任务列表插件也都在
+     * View 渲染路径里），这里用 AndroidView 承载一个 TextView 做渲染宿主，页面其余部分
+     * 仍是 Compose。换掉它需要改 MarkdownRender（不在本次工作区迁移范围内）。
+     */
+    @Composable
+    @Suppress("FunctionName")
+    private fun MarkdownPreview(modifier: Modifier = Modifier) {
+        val context = LocalContext.current
+        val scheme = MaterialTheme.colorScheme
+        val markwon = remember(context) { MarkdownRender.create(context) }
+        val scroll = rememberScrollState()
+        // 打字时预览与编辑区可能同屏：Markwon 解析整篇文档不能每个字符都跑一遍（OCR medium），
+        // 用 150ms 防抖合并连续输入，只渲染最后一次文本。
+        val renderedText = remember { mutableStateOf(editorText.text) }
+        LaunchedEffect(Unit) {
+            snapshotFlow { editorText.text }.collectLatest { latest ->
+                delay(150)
+                renderedText.value = latest
+            }
+        }
+        // 上次真正交给 Markwon 的文本：无变化的重组（配色/尺寸变化）不重复解析。
+        val lastRendered = remember { arrayOfNulls<String>(1) }
+        Box(modifier.verticalScroll(scroll)) {
+            AndroidView(
+                modifier = Modifier.fillMaxWidth(),
+                factory = { ctx ->
+                    TextView(ctx).apply {
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setTextIsSelectable(true)
+                        setPadding(
+                            (16 * ctx.resources.displayMetrics.density).toInt(),
+                            (16 * ctx.resources.displayMetrics.density).toInt(),
+                            (16 * ctx.resources.displayMetrics.density).toInt(),
+                            (24 * ctx.resources.displayMetrics.density).toInt(),
+                        )
+                    }
+                },
+                update = { view ->
+                    view.setTextColor(scheme.onSurface.toArgb())
+                    val latest = renderedText.value
+                    if (lastRendered[0] != latest) {
+                        lastRendered[0] = latest
+                        markwon.setMarkdown(view, latest)
+                    }
+                },
+            )
+        }
+    }
+
+    /** 词法高亮：文本本身不变，只按 token 叠颜色。 */
+    private fun highlightText(
+        text: String,
+        rules: LanguageRules,
+        palette: CodePalette,
+    ): AnnotatedString =
+        buildAnnotatedString {
+            append(text)
+            for (token in CodeLexer.scan(text, rules)) {
+                val color =
+                    when (token.kind) {
+                        TokenKind.COMMENT -> palette.comment
+                        TokenKind.STRING -> palette.string
+                        TokenKind.NUMBER -> palette.number
+                        TokenKind.KEYWORD -> palette.keyword
+                        TokenKind.TYPE -> palette.type
+                        TokenKind.FUNCTION -> palette.function
+                        TokenKind.IDENT -> null
+                    } ?: continue
+                addStyle(
+                    SpanStyle(
+                        color = Color(color),
+                        fontWeight =
+                            if (token.kind == TokenKind.KEYWORD || token.kind == TokenKind.TYPE) {
+                                FontWeight.Bold
+                            } else {
+                                null
+                            },
+                        fontStyle = if (token.kind == TokenKind.COMMENT) FontStyle.Italic else null,
+                    ),
+                    token.start.coerceIn(0, text.length),
+                    token.end.coerceIn(0, text.length),
+                )
+            }
+        }
+
+    /** 行号槽：当前行用主题色加粗，其余弱化色；自动换行的续行留空号。 */
+    private fun buildGutter(
+        text: String,
+        layout: TextLayoutResult?,
+        caretLine: Int,
+        active: Color,
+        variant: Color,
+    ): AnnotatedString =
+        buildAnnotatedString {
+            val visualCount = layout?.lineCount ?: 1
+            var logical = 0
+            for (i in 0 until visualCount) {
+                val start =
+                    if (layout != null) {
+                        runCatching { layout.getLineStart(i) }.getOrDefault(0)
+                    } else {
+                        0
+                    }
+                val startsLogical = i == 0 || (start > 0 && start <= text.length && text[start - 1] == '\n')
+                if (startsLogical) logical++
+                val label = if (startsLogical) logical.toString() else " "
+                withStyle(
+                    SpanStyle(
+                        color = if (i == caretLine) active else variant,
+                        fontWeight = if (i == caretLine) FontWeight.Bold else null,
+                    ),
+                ) {
+                    append(label)
+                }
+                if (i != visualCount - 1) append('\n')
+            }
+        }
+
+    /** 文本内最深一层的缩进级数；缩进单位长度非法时恒为 0。 */
+    private fun maxIndentLevels(
+        text: String,
+        unit: String,
+    ): Int {
+        if (unit.isEmpty()) return 0
+        var max = 0
+        for (line in text.lineSequence()) {
+            var spaces = 0
+            for (ch in line) {
+                when {
+                    ch == ' ' -> spaces++
+                    ch == '\t' -> spaces += 4
+                    else -> break
+                }
+            }
+            if (line.isBlank()) continue
+            val level = spaces / unit.length
+            if (level > max) max = level
+        }
+        return max
+    }
+
+    // ------------------------------------------------------------ 编辑器逻辑
+
+    /** 程序化设置正文（不当作一次用户编辑）。 */
+    private fun setEditorText(
+        content: String,
+        caret: Int = 0,
+    ) {
+        editorText = TextFieldValue(content, TextRange(caret.coerceIn(0, content.length)))
+        editorTotalLines = logicalLineCount(content)
+    }
+
+    /** 用户（输入法/按键）改动正文：走与旧 TextWatcher 同一套副作用。 */
+    private fun onEditorValueChange(new: TextFieldValue) {
+        val oldText = editorText.text
+        val newText = new.text
+        editorText = new
+        if (newText != oldText) {
+            editorTotalLines = logicalLineCount(newText)
+            refreshDirty()
+            refreshEditorChrome()
+            // 程序化载入不走这里，只有用户真的敲了字才转预览为常驻。
+            onEditorContentChanged()
+        } else {
+            // 只动了光标/选区：状态栏的行列号要跟着更新。
+            refreshCursorStatus()
+        }
     }
 
     /** 编辑器页用：按状态里记录的路径载入文件；文件没了就关掉这个标签。 */
@@ -269,12 +1200,9 @@ open class FilesPage(
      * 否则界面毫无变化，看起来像功能失效。
      */
     fun setMarkdownMode(on: Boolean) {
-        if (markdownMode == on) return
-        markdownMode = on
-        if (!on && ::markdownPreview.isInitialized && markdownPreview.visibility == View.VISIBLE) {
-            markdownPreview.visibility = View.GONE
-            editorBody.visibility = View.VISIBLE
-        }
+        if (markdownEditing == on) return
+        markdownEditing = on
+        if (!on && previewVisible) previewVisible = false
         refreshEditorTitle()
     }
 
@@ -310,11 +1238,11 @@ open class FilesPage(
         // 后者会强清 dirty 并让 hasUnsavedEditor 失效，未保存编辑被静默丢弃。
         detachedFile = true
         // 解除绑定后状态栏改走只读分支：字节数按当前正文算，并清掉旧路径的大小缓存。
-        previewBytes = editorInput.text
-            ?.toString()
-            ?.toByteArray(editorCharset)
-            ?.size
-            ?.toLong() ?: 0L
+        previewBytes =
+            editorText.text
+                .toByteArray(editorCharset)
+                .size
+                .toLong()
         sizeCachePath = null
         refreshEditorTitle()
         refreshCursorStatus()
@@ -324,76 +1252,18 @@ open class FilesPage(
     /** 编辑器页用：顶部菜单里的关闭（会先问未保存的修改）。 */
     protected fun closeCurrentEditor() = closeEditor()
 
-    /** 一栏的容器：占据半屏，点击空白处会把活动栏切过来。 */
-    private fun paneSlot(
-        scroll: ScrollView,
-        isLeft: Boolean,
-    ): View =
-        FrameLayout(host).apply {
-            layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
-            setOnClickListener { switchSide(if (isLeft) Side.LEFT else Side.RIGHT) }
-            addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
-        }
-
     private fun switchSide(side: Side) {
         // 单栏时右栏不可见，不能把操作目标切到一个看不见的栏上。
         if (!dualPane) return
         if (side == activeSide) return
         activeSide = side
-        applyPaneIndicator()
-    }
-
-    /**
-     * 活动栏用浅色主题色底标出来：新建、复制、移动的落点由它决定，不能是隐藏状态。
-     *
-     * 不能用 surfaceContainerLow：卡片本身就是这一档颜色，栏底同色会让活动栏里的
-     * 卡片整块消失（双栏成为默认布局后手机上到处可见）。改成压低透明度的主色，
-     * 与编辑器当前行底同一套取色。
-     */
-    private fun applyPaneIndicator() {
-        val activeColor = tintAlpha(primary, 0.08f)
-        leftSlot?.setBackgroundColor(
-            if (dualPane && activeSide == Side.LEFT) activeColor else android.graphics.Color.TRANSPARENT,
-        )
-        rightSlot?.setBackgroundColor(
-            if (dualPane && activeSide == Side.RIGHT) activeColor else android.graphics.Color.TRANSPARENT,
-        )
-    }
-
-    private fun applyDualPane() {
-        if (!::split.isInitialized) return
-        // 单栏时把右栏容器与分隔线一起隐藏；只藏分隔线会让右栏继续占半屏。
-        val visible = if (dualPane) View.VISIBLE else View.GONE
-        rightSlot?.visibility = visible
-        dividerView?.visibility = visible
-        rightScroll.visibility = visible
-        if (!dualPane) activeSide = Side.LEFT
-        applyPaneIndicator()
     }
 
     private fun operationDir(): File = if (dualPane && activeSide == Side.RIGHT) rightDir ?: current else current
 
-    /** 右栏当前路径。双栏开启后，另一栏的位置独立维护，切换目录不动它。 */
-    private var rightDir: File? = null
-
     private fun rightPath(): String = rightDir?.absolutePath ?: current.absolutePath
 
-    /** 右栏目录列举的代际（OCR）：右栏切目录后旧结果作废，不能覆盖新目录。 */
-    private var rightListGeneration = 0
-
-    override fun onShown() {
-        // 编辑器页没有 listColumn：先判编辑器，否则这个短路会让切回编辑标签永远
-        // 不检查磁盘变化。
-        if (::editor.isInitialized && editor.visibility == View.VISIBLE) {
-            // 从设置页返回时同步代码字号、行号、换行与代码主题。
-            applyCodeDisplaySettings()
-            refreshEditorIfChangedOnDisk()
-            return
-        }
-        if (!::listColumn.isInitialized) return
-        renderList()
-        renderRightPane()
-    }
+    // ------------------------------------------------------------ 编辑器逻辑（续）
 
     /** 磁盘上的文件比载入时新：干净就静默重载，脏则保留当前内容并提示。 */
     private fun refreshEditorIfChangedOnDisk(force: Boolean = false) {
@@ -444,311 +1314,57 @@ open class FilesPage(
                 editorCharset = charset
                 editorLossyDecode = lossy
                 loadedMtime = mtime
-                suppressEdits = true
-                editorInput.setText(text)
-                suppressEdits = false
-                runHighlight()
+                setEditorText(text, 0)
+                editorResetTick++
                 refreshEditorTitle()
-                editorInput.post { refreshEditorChrome() }
+                refreshCursorStatus()
                 toast(if (lossy) "已重新载入磁盘内容（编码无法识别，保存已禁用）" else "已重新载入磁盘内容")
             },
         )
     }
 
-    override fun onBack(): Boolean {
-        if (editor.visibility == View.VISIBLE) {
-            closeEditor()
-            return true
-        }
-        // 压缩包内按返回：先回包根，再退出到所在目录，与文件夹逐级返回的手感一致。
-        if (archive != null) {
-            if (archivePath.isEmpty()) {
-                exitArchive()
-            } else {
-                archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
-                if (archivePath.isNotEmpty()) archivePath += "/"
-                renderList()
-            }
-            return true
-        }
-        return false
-    }
-
-    override fun subtitle(): String? {
-        val pack = archive
-        return if (pack == null) {
-            current.absolutePath
-        } else {
-            pack.absolutePath + (if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/'))
-        }
-    }
-
-    override fun saveState(): JSONObject {
-        val state =
-            JSONObject()
-                .put("path", current.absolutePath)
-                .put("rightPath", rightDir?.absolutePath ?: "")
-                // 布局选择要记住（#1005）：默认值改成双栏后，用户手动切到单栏
-                // 如果不持久化，切标签回来又会变回双栏。
-                .put("dualPane", dualPane)
-        // 编辑器页持久化的必须是被编辑文件，不是工作区根：否则重启后标签被当成
-        // 「文件已不存在」，用户的标签直接消失。
-        val editorVisible = ::editor.isInitialized && editor.visibility == View.VISIBLE
-        val file = editing
-        if (detachedFile) {
-            // 文件已被删除但正文还在（#787）：必须把 detached 一起持久化。
-            // 否则下一次 persist 会把 path 写成工作区根目录，重启后
-            // loadFileFromState 发现「不是文件」就提示文件不存在并关掉标签，
-            // 「保留正文并说明删除」的意图完全落空。
-            // JSONObject.remove 返回 void，不能接在链式 put 前面。
-            state.remove("path")
-            state
-                .put("detached", true)
-                // 优先用 detach 时记下的文件名；saved 里的 name 只在恢复出来的
-                // detached 标签上有，普通编辑器标签构造时没有这个键。
-                .put("name", detachedName.ifEmpty { saved.optString("name") })
-                .put("markdown", markdownMode)
-        } else if (file != null && (editorOnly || editorVisible)) {
-            state.put("path", file.absolutePath).put("markdown", markdownMode)
-        } else if (editorOnly && saved.optBoolean("readonly")) {
-            // 只读预览没有磁盘路径，沿用原来的 bufferKey，别把状态覆盖成根目录。
-            state
-                .put("readonly", true)
-                .put("name", saved.optString("name"))
-                .put("bufferKey", saved.optString("bufferKey"))
-        }
-        return state
-    }
-
-    override fun menuItems(): List<String> =
-        if (::editor.isInitialized && editor.visibility == View.VISIBLE) {
-            // 编辑器页不该出现「新建文件」这类与当前内容无关的动作。
-            listOf("保存", "关闭编辑器", "刷新")
-        } else if (archive != null) {
-            // 包内浏览：目录类动作（新建/回到工作区目录）会把内容写到包外的父目录，
-            // 必须只给包内动作（OCR）。
-            listOf("退出压缩包", "上一级", "刷新")
-        } else {
-            listOf("回到工作区目录", "上一级", "刷新", "新建文件", "新建文件夹", if (dualPane) "切换为单栏" else "双栏显示")
-        }
-
-    override fun onMenuItem(label: String) {
-        when (label) {
-            "保存" -> {
-                saveEditor()
-            }
-
-            "退出压缩包" -> {
-                // 包内菜单专用：回到压缩包所在的真实目录。
-                exitArchive()
-            }
-
-            "关闭编辑器" -> {
-                closeEditor()
-            }
-
-            "回到工作区目录" -> {
-                open(host.root)
-            }
-
-            "上一级" -> {
-                val pack = archive
-                if (pack != null) {
-                    // 包内「上一级」按包内路径返回：改 current 再重渲染会被包内分支
-                    // 直接短路掉，看起来像没反应（OCR）。
-                    if (archivePath.isEmpty()) {
-                        exitArchive()
-                    } else {
-                        archivePath = archivePath.trimEnd('/').substringBeforeLast('/', "")
-                        if (archivePath.isNotEmpty()) archivePath += "/"
-                        renderList()
-                    }
-                } else {
-                    current.parentFile?.let { open(it) }
-                }
-            }
-
-            "刷新" -> {
-                // 编辑器页的「刷新当前标签」不能是空动作：重新读一次磁盘内容。
-                if (editor.visibility == View.VISIBLE) {
-                    refreshEditorIfChangedOnDisk(force = true)
-                } else {
-                    renderList()
-                    renderRightPane()
-                }
-            }
-
-            "新建文件" -> {
-                newFile()
-            }
-
-            "新建文件夹" -> {
-                newFolder()
-            }
-
-            "双栏显示" -> {
-                dualPane = true
-                if (rightDir == null) rightDir = current
-                applyDualPane()
-                renderRightPane()
-                renderList()
-            }
-
-            "切换为单栏" -> {
-                dualPane = false
-                activeSide = Side.LEFT
-                applyDualPane()
-                renderList()
-            }
-        }
-    }
-
     // -------------------------------------------------------------- 右栏
 
     private fun renderRightPane() {
-        if (!dualPane || !::rightColumn.isInitialized) return
+        if (!dualPane) return
         val dir = rightDir ?: current
-        rightColumn.removeAllViews()
-        // 与左栏一致：骨架（标题、操作）先立住，列举只替换下方的条目区，
-        // 大目录也不会让右栏整块空白。
-        rightColumn.addView(groupHeader("右栏"))
-        // 与左栏同一套骨架（#1005）：新建动作独立成操作区，「上一级」并入列表首项。
-        rightColumn.addView(
-            actionArea(
-                listOf(
-                    Action(R.drawable.ic_file_add, "新建文件") {
-                        // newFile 作用在当前目录；双栏时先在右栏选中，再让用户切过去确认。
-                        rightDir = dir
-                        switchSide(Side.RIGHT)
-                        newFile()
-                    },
-                    Action(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
-                ),
-            ),
-        )
+        rightLoading = true
+        rightChildren = null
         // 目录列举放后台（OCR）：大目录 listFiles + 排序在主线程会明显卡顿。
         // `rightDir` 可能在列举途中被切换，用独立代际丢弃旧结果。
         val token = ++rightListGeneration
-        val loading = hint("正在读取目录…")
-        rightColumn.addView(loading)
         host.background(
             work = {
                 runCatching {
                     dir
                         .listFiles()
-                        ?.map { it to it.isDirectory }
-                        ?.sortedWith(compareBy({ !it.second }, { it.first.name.lowercase() }))
+                        ?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                        ?.map { f ->
+                            val isDir = runCatching { f.isDirectory }.getOrDefault(false)
+                            EntryInfo(
+                                file = f,
+                                isDir = isDir,
+                                isArchive = !isDir && ArchiveKit.isArchive(f),
+                                childCount = if (isDir) runCatching { f.list()?.size ?: 0 }.getOrDefault(0) else 0,
+                                length = runCatching { f.length() }.getOrDefault(0L),
+                                modifiedAt = runCatching { f.lastModified() }.getOrDefault(0L),
+                            )
+                        }
                 }.getOrNull()
             },
             then = then@{ items ->
                 if (token != rightListGeneration || (rightDir ?: current) != dir) return@then
-                rightColumn.removeView(loading)
-                renderRightEntries(items)
+                rightLoading = false
+                rightChildren = items
             },
             onError = onError@{
                 if (token != rightListGeneration) return@onError
-                rightColumn.removeView(loading)
+                rightLoading = false
                 // 与左栏同理：读取失败也要保留「上一级」，右栏才退得出去。
-                renderRightEntries(null)
+                rightChildren = null
             },
         )
     }
-
-    /** 右栏条目渲染：只在主线程调用，数据已由后台读好。 */
-    private fun renderRightEntries(items: List<Pair<File, Boolean>>?) {
-        // 与左栏一致：「上一级」并入「目录」组首项，不再单独占一张卡片（#1005）。
-        rightColumn.addView(groupHeader("目录"))
-        if (items == null) {
-            rightColumn.addViews(cardGroup(listOf(rightParentRow())))
-            rightColumn.addView(hint("无法读取此目录"))
-            rightColumn.addView(tail())
-            return
-        }
-        val dirs = items.filter { it.second }.map { it.first }
-        val docs = items.filterNot { it.second }.map { it.first }
-        rightColumn.addViews(cardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it, true) }))
-        // 标题自带留白：不再叠 groupSpacing（#1002）。
-        rightColumn.addView(groupHeader("文件"))
-        if (docs.isEmpty()) {
-            rightColumn.addView(hint("此目录下没有文件"))
-        } else {
-            rightColumn.addViews(cardGroup(docs.map { rightEntryRow(it, false) }))
-        }
-        rightColumn.addView(tail())
-    }
-
-    /** 右栏的「上一级」：并入「目录」组首项，行为只改右栏位置。 */
-    private fun rightParentRow(): View {
-        val dir = rightDir ?: current
-        val parent = dir.parentFile
-        return cardRow(
-            R.drawable.ic_arrow_up,
-            "..",
-            parent?.absolutePath ?: "已是设备根目录",
-            null,
-            minHeightDp = 48,
-            click = {
-                if (parent == null) {
-                    toast("已是设备根目录")
-                } else {
-                    rightDir = parent
-                    renderRightPane()
-                }
-            },
-        )
-    }
-
-    private fun rightEntryRow(
-        file: File,
-        isDir: Boolean,
-    ): View =
-        cardRow(
-            if (isDir) R.drawable.ic_folder else fileIcon(file.name),
-            file.name,
-            if (isDir) "目录" else readableSize(file.length()),
-            null,
-            minHeightDp = 48,
-            click = {
-                if (isDir) {
-                    rightDir = file
-                    renderRightPane()
-                } else {
-                    openFileSmart(file)
-                }
-            },
-            longClick = { showActions(file, Side.RIGHT) },
-        )
-
-    /** 与聊天页同一套 Markdown 插件：表格/删除线/任务列表在预览里也要生效。 */
-    private val markwon by lazy {
-        com.coda.mobileui.MarkdownRender
-            .create(host)
-    }
-
-    /** 压缩包内预览：不可写，保存与关闭都不该走正常文件流程。 */
-    private var readOnlyPreview = false
-
-    private var loadedMtime = 0L
-
-    /** 异步重载代际：回调落地前复核，防止迟到的读覆盖新编辑或新文件。 */
-    private var reloadGeneration = 0
-
-    /** 磁盘内容在编辑器脏状态下变过：保存前必须再次确认，不能静默覆盖。 */
-    private var externalConflict = false
-
-    /**
-     * 目标文件已被删除，但正文留在编辑框里（#793）。
-     *
-     * 不复用 [readOnlyPreview]：那条分支会强清 dirty，关标签时把未保存编辑
-     * 当成干净直接丢弃，保存提示还会说「压缩包内文件只读」。
-     */
-    private var detachedFile = false
-
-    /** detach 时的文件名：持久化与标签栏都靠它，见 [detachDeletedFile]。 */
-    private var detachedName = ""
-
-/** 当前选中的文件（用于复制/移动到另一栏）。 */
-    private var selectedFile: File? = null
 
     private fun pickFile(file: File) {
         selectedFile = file
@@ -972,29 +1588,19 @@ open class FilesPage(
     }
 
     private fun renderList() {
-        if (!::listColumn.isInitialized) return
-        listColumn.removeAllViews()
         val pack = archive
         if (pack != null) {
             renderArchiveList(pack)
             return
         }
-        // 双栏时给左栏一个标题，与右栏的「右栏」对称；单栏不需要。
-        if (dualPane) listColumn.addView(groupHeader("左栏"))
-        listColumn.addView(pathCard())
-        // 新建文件 / 新建文件夹独立成操作区（#1005）：它们原本是卡片行，与目录条目
-        // 连成一片，看不出是「对当前目录的动作」而不是「目录里的内容」。
-        listColumn.addView(actionArea(newActions()))
-        // 「上一级」不再单独占一张醒目的卡片，改成列表首项（见 renderChildren），
-        // 与 MT 管理器的「..」同一套做法：要返回时往上翻到第一项。
         // 目录列举放后台（#64）：大目录 listFiles + 排序在主线程会明显卡顿。
         // 捕获本次目录与代际，回来时目录已换就丢弃，避免旧结果覆盖新目录。
         // 逐条的子目录项数、大小、修改时间也在这里一次算好（OCR）：渲染行时
         // 再 stat / 读子目录，会让整屏条目变成成百上千次主线程 IO。
         val dirSnapshot = current
         val token = ++listGeneration
-        val loading = hint("正在读取目录…")
-        listColumn.addView(loading)
+        leftLoading = true
+        children = null
         host.background(
             work = {
                 runCatching {
@@ -1014,59 +1620,19 @@ open class FilesPage(
                         }
                 }.getOrNull()
             },
-            then = then@{ children ->
+            then = then@{ items ->
                 if (token != listGeneration || current != dirSnapshot) return@then
-                // 只摘掉占位提示，骨架（路径卡、新建入口）保持不动。
-                listColumn.removeView(loading)
-                renderChildren(children)
+                leftLoading = false
+                children = items
             },
             onError = onError@{
                 if (token != listGeneration) return@onError
-                listColumn.removeView(loading)
+                leftLoading = false
                 // 读取抛异常时也走同一套渲染：至少保留「上一级」，用户退得出去。
-                renderChildren(null)
+                children = null
             },
         )
     }
-
-    /** 目录内容渲染：只在主线程调用，数据已由后台读好。 */
-    private fun renderChildren(children: List<EntryInfo>?) {
-        // 「上一级」作为列表首项（#1005）：它本质上是「回到上一层目录」，与列表里的
-        // 目录条目同一类动作，单独占一张卡片反而成了页面上最抢眼的东西。
-        // 收进「目录」组首项后，要返回时往上翻一屏即可，与 MT 管理器的「..」一致。
-        // 读不了目录时同样要给这一项：否则用户只能靠菜单才退得出去。
-        listColumn.addView(groupHeader("目录"))
-        if (children == null) {
-            listColumn.addViews(cardGroup(listOf(parentRow())))
-            listColumn.addView(hint("无法读取此目录"))
-            listColumn.addView(tail())
-            return
-        }
-        val dirs = children.filter { it.isDir }
-        val files = children.filterNot { it.isDir }
-        listColumn.addViews(cardGroup(listOf(parentRow()) + dirs.map { entryRow(it) }))
-        // 标题自带留白：这里不再叠 groupSpacing，避免分组标题上下间距不一致（#1002）。
-        listColumn.addView(groupHeader("文件"))
-        if (files.isEmpty()) {
-            listColumn.addView(hint("此目录下没有文件"))
-        } else {
-            listColumn.addViews(cardGroup(files.map { entryRow(it) }))
-        }
-        listColumn.addView(tail())
-        // 目录切换是整块内容替换，屏幕上没有任何过渡会像是没响应。
-        // 这里让列表落定后轻微淡入：从旧目录到新目录能看出"翻页"了。
-        listColumn.alpha = 0f
-        listColumn.translationY = dp(8f).toFloat()
-        listColumn
-            .animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-    }
-
-    private fun tail(): View = View(host).apply { minimumHeight = dp(28f) }
 
     // ------------------------------------------------------------ 压缩包浏览
 
@@ -1082,77 +1648,25 @@ open class FilesPage(
         // 几万条目的包在主线程足够 ANR，包内按返回也会卡。
         val pathSnapshot = archivePath
         val token = ++archiveGeneration
-        val loading = hint("正在读取压缩包…")
-        listColumn.addView(loading)
+        archiveLoading = true
+        archiveEntries = null
         host.background(
             work = { ArchiveKit.list(pack, pathSnapshot, host.env, kind) },
             then = then@{ entries ->
                 if (token != archiveGeneration || archivePath != pathSnapshot) return@then
-                listColumn.removeView(loading)
-                renderArchiveEntries(pack, kind, entries)
+                archiveLoading = false
+                archiveEntries = entries
             },
             onError = onError@{
-                if (token != archiveGeneration) return@onError
-                listColumn.removeView(loading)
-                listColumn.addView(hint("读取压缩包失败，可能已损坏或格式不支持"))
-                listColumn.addView(tail())
+                if (token != archiveGeneration || archivePath != pathSnapshot) return@onError
+                archiveLoading = false
+                archiveEntries = null
             },
         )
-    }
-
-    /** 压缩包内容渲染：只在主线程调用，条目已由后台列好。 */
-    private fun renderArchiveEntries(
-        pack: File,
-        kind: ArchiveKit.Kind,
-        entries: List<ArchiveKit.Entry>,
-    ) {
-        listColumn.addView(
-            infoCard(
-                R.drawable.ic_file,
-                pack.name + if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/'),
-                listOf("${kind.label} 压缩包 · ${entries.size} 项 · ${readableSize(pack.length())}"),
-            ),
-        )
-        // 与目录页同一套骨架（#1005）：动作独立成操作区，「上一级」并入列表首项。
-        listColumn.addView(actionArea(listOf(Action(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) })))
-        if (entries.isEmpty()) {
-            // 「读不了」与「确实是空的」必须分开说：容器没就绪时 tar 分支只能返回空列表，
-            // 复用「没有条目」会让用户以为文件损坏或内容丢了。
-            val unavailable = ArchiveKit.unavailableReason(pack, host.env, kind)
-            val message =
-                unavailable
-                    ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
-            // 空包/读不了时也要留「上一级」：否则列表里没有出口，只能靠菜单退出。
-            listColumn.addView(groupHeader("目录"))
-            listColumn.addViews(cardGroup(listOf(archiveParentRow())))
-            listColumn.addView(hint(message))
-            listColumn.addView(tail())
-            return
-        }
-        val dirs = entries.filter { it.isDir }
-        val files = entries.filterNot { it.isDir }
-        listColumn.addView(groupHeader("目录"))
-        listColumn.addViews(cardGroup(listOf(archiveParentRow()) + dirs.map { archiveEntryRow(pack, it) }))
-        listColumn.addView(groupHeader("文件"))
-        if (files.isEmpty()) {
-            listColumn.addView(hint("此目录下没有文件"))
-        } else {
-            listColumn.addViews(cardGroup(files.map { archiveEntryRow(pack, it) }))
-        }
-        listColumn.addView(tail())
-        listColumn.alpha = 0f
-        listColumn.translationY = dp(8f).toFloat()
-        listColumn
-            .animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
     }
 
     /** 压缩包内的「上一级」：并入「目录」组首项，包根再往上就退出压缩包。 */
-    private fun archiveParentRow(): View {
+    private fun archiveParentRow(): WsRow {
         val atRoot = archivePath.isEmpty()
         val parentLabel =
             if (atRoot) {
@@ -1183,7 +1697,7 @@ open class FilesPage(
     private fun archiveEntryRow(
         pack: File,
         entry: ArchiveKit.Entry,
-    ): View {
+    ): WsRow {
         val detail =
             if (entry.isDir) {
                 "目录 · ${timeFormat.format(Date(entry.modifiedAt))}"
@@ -1279,7 +1793,7 @@ open class FilesPage(
         // 先把编辑目标清空：编辑器只用于阅读，保存动作没有可写目标，不会误改原包。
         editing = null
         readOnlyPreview = true
-        markdownMode = false
+        markdownEditing = false
         editorCharset = Charsets.UTF_8
         editorLossyDecode = false
         originalText = content
@@ -1288,13 +1802,11 @@ open class FilesPage(
         editorRules = CodeHighlighter.detect(name)
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
         refreshEditorTitle()
-        suppressEdits = true
-        editorInput.setText(content)
-        editorInput.setSelection(0)
-        suppressEdits = false
-        editor.visibility = View.VISIBLE
-        runHighlight()
-        editorInput.post { refreshEditorChrome() }
+        setEditorText(content, 0)
+        editorResetTick++
+        editorVisible = true
+        previewVisible = false
+        refreshCursorStatus()
     }
 
     /** 把压缩包解到它所在目录下的同名文件夹。 */
@@ -1500,30 +2012,13 @@ open class FilesPage(
             false
         }
 
-    private fun pathCard(): View {
-        // 不在这里同步 list()：目录项数由后台读完后补（#64）。
-        return infoCard(
-            R.drawable.ic_folder,
-            current.name.ifEmpty { current.absolutePath },
-            listOf(current.absolutePath),
-            click = { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } },
-        )
-    }
-
-    /** 新建动作：独立操作区的内容，作用在当前活动栏的目录上。 */
-    private fun newActions(): List<Action> =
-        listOf(
-            Action(R.drawable.ic_file_add, "新建文件") { newFile() },
-            Action(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
-        )
-
     /**
      * 列表首项的「上一级」：与目录条目同形，但用「..」表达层级而不是目录名。
      *
      * 不写「上一级」三个字：它在列表里要和真实目录区分开，`..` 是文件管理器的通用
      * 写法，副标题给出父目录路径，长按/读屏也能知道返回的是哪里。
      */
-    private fun parentRow(): View {
+    private fun parentRow(): WsRow {
         val parent = current.parentFile
         return cardRow(
             R.drawable.ic_arrow_up,
@@ -1535,7 +2030,7 @@ open class FilesPage(
         )
     }
 
-    private fun entryRow(info: EntryInfo): View {
+    private fun entryRow(info: EntryInfo): WsRow {
         val file = info.file
         val isDir = info.isDir
         val icon =
@@ -1595,98 +2090,54 @@ open class FilesPage(
         activeSide = side
         val sheet = sheet().title(file.name).subtitle(file.absolutePath)
         val isDir = file.isDirectory
-        sheet.content { column ->
-            column.removeAllViews()
+        sheet.content {
             if (!isDir && ArchiveKit.isArchive(file)) {
                 // 压缩包：打开（浏览）与解压是两个最常用的动作，放最上面
-                column.addView(
-                    actionRowInSheet("打开压缩包", R.drawable.ic_folder) {
-                        sheet.dismiss()
-                        enterArchive(file)
-                    },
-                )
-                column.addView(
-                    actionRowInSheet("解压到当前目录", R.drawable.ic_file_add) {
-                        sheet.dismiss()
-                        extractHere(file)
-                    },
-                )
+                WsSheetRow(R.drawable.ic_folder, "打开压缩包") {
+                    sheet.dismiss()
+                    enterArchive(file)
+                }
+                WsSheetRow(R.drawable.ic_file_add, "解压到当前目录") {
+                    sheet.dismiss()
+                    extractHere(file)
+                }
             }
             if (!isDir && !ArchiveKit.isArchive(file)) {
-                column.addView(
-                    actionRowInSheet("打开", R.drawable.ic_file) {
-                        sheet.dismiss()
-                        openFile(file)
-                    },
-                )
+                WsSheetRow(R.drawable.ic_file, "打开") {
+                    sheet.dismiss()
+                    openFile(file)
+                }
             }
             if (!isDir) {
-                column.addView(
-                    actionRowInSheet("打开方式", R.drawable.ic_file) {
-                        sheet.dismiss()
-                        showOpenWith(file)
-                    },
-                )
+                WsSheetRow(R.drawable.ic_file, "打开方式") {
+                    sheet.dismiss()
+                    showOpenWith(file)
+                }
             }
             if (dualPane) {
-                column.addView(
-                    actionRowInSheet("复制到另一栏", R.drawable.ic_file_add) {
-                        sheet.dismiss()
-                        copyFileToDir(file, otherPaneDir())
-                    },
-                )
-                column.addView(
-                    actionRowInSheet("移动到另一栏", R.drawable.ic_folder) {
-                        sheet.dismiss()
-                        moveToDir(file, otherPaneDir())
-                    },
-                )
+                WsSheetRow(R.drawable.ic_file_add, "复制到另一栏") {
+                    sheet.dismiss()
+                    copyFileToDir(file, otherPaneDir())
+                }
+                WsSheetRow(R.drawable.ic_folder, "移动到另一栏") {
+                    sheet.dismiss()
+                    moveToDir(file, otherPaneDir())
+                }
             }
-            column.addView(
-                actionRowInSheet("重命名", R.drawable.ic_edit) {
-                    sheet.dismiss()
-                    rename(file)
-                },
-            )
-            column.addView(
-                actionRowInSheet("移动到", R.drawable.ic_folder) {
-                    sheet.dismiss()
-                    move(file)
-                },
-            )
-            column.addView(
-                actionRowInSheet("删除", R.drawable.ic_trash) {
-                    sheet.dismiss()
-                    confirmDelete(file)
-                },
-            )
+            WsSheetRow(R.drawable.ic_edit, "重命名") {
+                sheet.dismiss()
+                rename(file)
+            }
+            WsSheetRow(R.drawable.ic_folder, "移动到") {
+                sheet.dismiss()
+                move(file)
+            }
+            WsSheetRow(R.drawable.ic_trash, "删除") {
+                sheet.dismiss()
+                confirmDelete(file)
+            }
         }
         sheet.show()
-    }
-
-    private fun actionRowInSheet(
-        text: String,
-        iconRes: Int,
-        click: () -> Unit,
-    ): View {
-        val row =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(12f), 0, dp(12f))
-                isClickable = true
-                setOnClickListener { click() }
-            }
-        row.addView(
-            ImageView(host).apply {
-                setImageResource(iconRes)
-                setColorFilter(onSurfaceVariant)
-                layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { rightMargin = dp(14f) }
-            },
-        )
-        row.addView(label(text, 15f, onSurface))
-        row.pressFeedback(pressedAlpha = 0.6f)
-        return row
     }
 
     private fun rename(file: File) {
@@ -1764,14 +2215,19 @@ open class FilesPage(
             return
         }
         val sheet = sheet().title("删除").subtitle(file.name)
-        sheet.content { column ->
-            column.addView(label("删除后无法恢复。", 13f, onSurfaceVariant))
-            column.addView(
-                label(file.absolutePath, 12f, onSurfaceVariant).apply {
-                    setPadding(0, dp(6f), 0, 0)
-                    ellipsize = TextUtils.TruncateAt.MIDDLE
-                    maxLines = 2
-                },
+        sheet.content {
+            Text(
+                text = "删除后无法恢复。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+            )
+            Text(
+                text = file.absolutePath,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp),
             )
         }
         sheet.primaryAction("删除") {
@@ -1927,23 +2383,29 @@ open class FilesPage(
         onDone: (String) -> Unit,
     ) {
         val sheet = sheet().title(caption)
-        val input =
-            EditText(host).apply {
-                setText(initial)
-                setSelection(text.length)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setSingleLine()
-                setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
-                background =
-                    androidx.core.content.ContextCompat
-                        .getDrawable(host, R.drawable.bg_tool_card)
+        val input = mutableStateOf(initial)
+        sheet.content {
+            val scheme = MaterialTheme.colorScheme
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(scheme.surfaceContainerLow)
+                        .padding(12.dp),
+            ) {
+                BasicTextField(
+                    value = input.value,
+                    onValueChange = { input.value = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = scheme.onSurface, fontSize = 15.sp),
+                    cursorBrush = SolidColor(scheme.primary),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
-        sheet.content { column ->
-            column.removeAllViews()
-            column.addView(input)
         }
         sheet.primaryAction("确定") {
-            val name = input.text.toString().trim()
+            val name = input.value.trim()
             val bad = invalidNameReason(name)
             if (bad != null) {
                 toast(bad)
@@ -1956,452 +2418,21 @@ open class FilesPage(
         sheet.show()
     }
 
-    // -------------------------------------------------------------- 文本编辑
-
-    private fun buildEditor(): View {
-        // 外观页的代码显示设置之前只写不读：字号、行号、换行在这里真正生效。
-        val codeStore =
-            com.coda.mobileui.SettingsStore
-                .get(host)
-        wrapEnabled = codeStore.wrapLongLines
-        val codeSizeSp =
-            SettingsStore.CODE_FONT_SIZES[
-                codeStore.codeFontSizeIndex.coerceIn(SettingsStore.CODE_FONT_SIZES.indices),
-            ]
-        editor =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(surface)
-                visibility = View.GONE
-            }
-        val header =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8f), dp(12f), dp(12f), dp(8f))
-            }
-        header.addView(
-            ImageView(host).apply {
-                setImageResource(R.drawable.ic_arrow_back)
-                setColorFilter(onSurface)
-                val size = dp(36f)
-                layoutParams = LinearLayout.LayoutParams(size, size).apply { rightMargin = dp(6f) }
-                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
-                background =
-                    androidx.core.content.ContextCompat
-                        .getDrawable(host, R.drawable.bg_pill)
-                setOnClickListener { closeEditor() }
-            },
-        )
-        editorTitle =
-            label("", 15f, onSurface).apply {
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            }
-        header.addView(editorTitle)
-        header.addView(editorChip("预览") { toggleMarkdownPreview() })
-        header.addView(editorChip("转到行") { gotoLine() })
-        header.addView(editorChip("换行") { toggleWrap() })
-        val save =
-            label("保存", 14f, primary).apply {
-                setTextColor(primary)
-                setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
-                background =
-                    androidx.core.content.ContextCompat
-                        .getDrawable(host, R.drawable.bg_pill)
-                isClickable = true
-                setOnClickListener { saveEditor() }
-            }
-        header.addView(save)
-        editor.addView(header)
-
-        // 编辑区：行号槽 + 文本。行号槽放在一个横向滚动的容器里，不随正文横向滚动，
-        // 这样横向拖正文时行号始终可见。
-        val body =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
-            }
-        editorGutter =
-            android.widget.HorizontalScrollView(host).apply {
-                isHorizontalScrollBarEnabled = false
-                setBackgroundColor(surface)
-                // 行号显示由外观页控制：关掉时整条槽一起隐藏，不留下空白边。
-                visibility = if (codeStore.showLineNumbers) View.VISIBLE else View.GONE
-                layoutParams = LinearLayout.LayoutParams(WRAP, MATCH)
-            }
-        editorGutterText =
-            TextView(host).apply {
-                typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, codeSizeSp)
-                setTextColor(onSurfaceVariant)
-                setPadding(dp(12f), dp(6f), dp(10f), dp(14f))
-            }
-        editorGutter.addView(
-            editorGutterText,
-            android.widget.FrameLayout.LayoutParams(WRAP, MATCH),
-        )
-        body.addView(editorGutter)
-
-        // 输入区与缩进指引用 FrameLayout 叠放：指引是纯视觉浮层（View 默认不消费
-        // 触摸，事件穿透到下层 EditText）。旧结构把指引作为横向 LinearLayout 的
-        // 子 View 且宽 MATCH，把输入框挤成 0 宽——不能点、不能输入、不能滚动，
-        // 指引自己还从左到右画满整屏竖线，空文件里尤为刺眼。
-        editorGuide =
-            IndentGuideView(host).apply {
-                guideColor = tintAlpha(color(com.google.android.material.R.attr.colorOnSurfaceVariant), 0.18f)
-            }
-        val editorCanvas = android.widget.FrameLayout(host)
-        editorInput =
-            EditorInput(host).apply {
-                typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, codeSizeSp)
-                setTextColor(onSurface)
-                setBackgroundColor(0x00000000)
-                gravity = Gravity.TOP or Gravity.START
-                inputType = InputType.TYPE_CLASS_TEXT or
-                    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                setPadding(dp(6f), dp(6f), dp(14f), dp(14f))
-                isVerticalScrollBarEnabled = true
-                // 与 wrapEnabled 的初始值（自动换行关）保持一致：默认长行横向滚动，
-                // 否则界面说「已关闭换行」但实际仍是折行。
-                setHorizontallyScrolling(!wrapEnabled)
-                layoutParams = android.widget.FrameLayout.LayoutParams(MATCH, MATCH)
-                onCaretLine = { refreshEditorChrome() }
-                setOnKeyListener { view, code, event -> handleEditorKey(view, code, event) }
-                addTextChangedListener(
-                    object : android.text.TextWatcher {
-                        override fun beforeTextChanged(
-                            s: CharSequence?,
-                            st: Int,
-                            c: Int,
-                            a: Int,
-                        ) {
-                            // 记下被删段的换行数（OCR r10）：onTextChanged 只数
-                            // 新增段，总行数增量维护，不再每键 O(n) 全文扫。
-                            pendingRemovedNewlines =
-                                if (s != null && c > 0) {
-                                    var n = 0
-                                    val end = (st + c).coerceAtMost(s.length)
-                                    for (k in st until end) if (s[k] == '\n') n++
-                                    n
-                                } else {
-                                    0
-                                }
-                        }
-
-                        override fun onTextChanged(
-                            s: CharSequence?,
-                            st: Int,
-                            b: Int,
-                            c: Int,
-                        ) {
-                            // 改动后立刻重画脏标记、行号与光标位置，高亮交给节流令牌合并。
-                            // 单调编辑计数：节流窗口内 A→B→A 内容指纹不变，
-                            // 但 replace 已丢替换区内的 span，靠计数才能判出要重建。
-                            editorEditRevision++
-                            // 增量维护总行数（OCR r10）：只数新增段，减去
-                            // beforeTextChanged 记下的被删段，按键不再 O(n)。
-                            var added = 0
-                            if (s != null && c > 0) {
-                                val end = (st + c).coerceAtMost(s.length)
-                                for (k in st until end) if (s[k] == '\n') added++
-                            }
-                            editorTotalLines = (editorTotalLines + added - pendingRemovedNewlines).coerceAtLeast(1)
-                            refreshDirty()
-                            refreshEditorChrome()
-                            host.scheduleHighlight(highlightTick)
-                            // 程序化载入（setText）不算改动，只有用户真的敲了字才转预览为常驻。
-                            if (!suppressEdits) onEditorContentChanged()
-                        }
-
-                        override fun afterTextChanged(s: android.text.Editable?) = Unit
-                    },
-                )
-                setOnScrollChangeListener { _, _, _, _, _ ->
-                    editorGutter.scrollTo(0, 0)
-                    // 行号槽是独立 View，不跟正文一起滚：按 scrollY 整体上移，
-                    // 否则长文件滚到中段后行号仍停在第一行。
-                    editorGutterText.translationY = -editorInput.scrollY.toFloat()
-                }
-            }
-        editorCanvas.addView(editorInput)
-        editorCanvas.addView(
-            editorGuide,
-            android.widget.FrameLayout.LayoutParams(MATCH, MATCH),
-        )
-        body.addView(editorCanvas, LinearLayout.LayoutParams(0, MATCH, 1f))
-        editorBody = body
-        editor.addView(editorBody)
-
-        markdownPreviewText =
-            TextView(host).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(onSurface)
-                setPadding(dp(16f), dp(16f), dp(16f), dp(24f))
-                setTextIsSelectable(true)
-            }
-        markdownPreview =
-            ScrollView(host).apply {
-                visibility = View.GONE
-                setBackgroundColor(surface)
-                addView(markdownPreviewText, ViewGroup.LayoutParams(MATCH, WRAP))
-            }
-        editor.addView(markdownPreview, LinearLayout.LayoutParams(MATCH, 0, 1f))
-
-        editorStatus =
-            label("", 12f, onSurfaceVariant).apply {
-                setPadding(dp(16f), dp(6f), dp(16f), dp(12f))
-            }
-        editor.addView(editorStatus)
-        return editor
-    }
+    // -------------------------------------------------------------- 编辑增强
 
     private fun isMarkdownFile(file: File): Boolean = file.extension.lowercase() in setOf("md", "markdown", "mdown", "mkd")
 
     private fun toggleMarkdownPreview() {
-        if (!markdownMode) {
+        if (!markdownEditing) {
             toast("请先用 Markdown 编辑器打开")
             return
         }
-        val preview = markdownPreview.visibility != View.VISIBLE
-        if (preview) {
-            markwon.setMarkdown(markdownPreviewText, editorInput.text.toString())
-        }
-        markdownPreview.visibility = if (preview) View.VISIBLE else View.GONE
-        editorBody.visibility = if (preview) View.GONE else View.VISIBLE
+        previewVisible = !previewVisible
     }
 
-    /**
-     * 编辑器本体：只管当前行的位置。
-     *
-     * 光标移动、点击落点、选区变化最后都会走到 onSelectionChanged，这里记下插入点所在行，
-     * 交给外面重画左侧行号与当前行底，避免每处输入路径各自提示一次。
-     */
-    private class EditorInput(
-        context: android.content.Context,
-    ) : androidx.appcompat.widget.AppCompatEditText(context) {
-        var onCaretLine: (() -> Unit)? = null
-
-        override fun onSelectionChanged(
-            selStart: Int,
-            selEnd: Int,
-        ) {
-            super.onSelectionChanged(selStart, selEnd)
-            onCaretLine?.invoke()
-        }
-    }
-
-/**
-     * 缩进参考线：按制表宽度画竖线，让深层嵌套与 VS Code 一样有"对齐感"。
-     *
-     * 只画到内容的最大缩进级别：旧版 while(x < width) 会把竖线画满整个视图宽，
-     * 空文件也一整屏，越看越像渲染事故。级别由外面按文本统计后塞进来，<=0 不画。
-     */
-    private class IndentGuideView(
-        context: android.content.Context,
-    ) : View(context) {
-        /** 每级的像素宽度；<=0 表示这一帧还没量到字宽，直接不画。 */
-        var stepPx: Float = 0f
-
-        /** 画几级竖线；0 表示内容无缩进，一条也不画。 */
-        var levels: Int = 0
-
-        /** 正文左内边距：竖线要和正文同一个起点，否则整体偏左。 */
-        var offsetPx: Float = 0f
-        var guideColor: Int = android.graphics.Color.GRAY
-
-        override fun onDraw(canvas: android.graphics.Canvas) {
-            super.onDraw(canvas)
-            if (stepPx <= 0f || levels <= 0) return
-            val paint =
-                android.graphics.Paint().apply {
-                    color = guideColor
-                    strokeWidth = 1f
-                }
-            var level = 0
-            var x = offsetPx + stepPx
-            while (level < levels && x < width) {
-                canvas.drawLine(x, 0f, x, height.toFloat(), paint)
-                level++
-                x += stepPx
-            }
-        }
-    }
-
-    /**
-     * 当前行底色：从行首铺到行尾的半透明色块，随主题。
-     *
-     * 用 LineBackgroundSpan 而不是 BackgroundColorSpan：后者对空行、行尾空白都画不出宽度，
-     * 空行时光标所在行没有底色。LineBackgroundSpan 按行绘制整行矩形，颜色由调用方给。
-     */
-    private class CurrentLineSpan(
-        private val color: Int,
-    ) : android.text.style.LineBackgroundSpan {
-        override fun drawBackground(
-            canvas: android.graphics.Canvas,
-            paint: android.graphics.Paint,
-            left: Int,
-            right: Int,
-            top: Int,
-            baseline: Int,
-            bottom: Int,
-            text: CharSequence,
-            start: Int,
-            end: Int,
-            lineNumber: Int,
-        ) {
-            // paint 是接下来画正文用的 TextPaint：改完必须还原，
-            // 否则半透明底色与 FILL 会泄漏进后续文字绘制。
-            val oldColor = paint.color
-            val oldStyle = paint.style
-            paint.color = color
-            paint.style = android.graphics.Paint.Style.FILL
-            canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
-            paint.color = oldColor
-            paint.style = oldStyle
-        }
-    }
-
-    // ---- 行号槽：结构（编号串）与光标高亮分离缓存（OCR #821）----
-    // 原来每次刷新都全文扫描 + 每条视觉行分配 ForegroundColorSpan 重建整串，
-    // 光标移动也要付 O(n)。现在结构只在文本/宽度变化时重建；
-    // 光标移动只换 active span；滚动只平移 translationY，不重建。
-    private var gutterStructureKey = ""
-    private var gutterNumbers = IntArray(0)
-
-    /** 每条视觉行编号在串内的 [start,end)：结构重建时一次算好，光标移动 O(1) 取。 */
-    private var gutterLineOffsets = IntArray(0)
-    private var gutterActiveLine = -1
-    private var gutterActiveSpans = emptyList<Any>()
-
-    /** 行号槽的一行：当前行用主题色加粗，其余用弱化色。 */
-    private fun gutterMarkup(): android.text.SpannableString {
-        val text = editorInput.text ?: android.text.SpannableString("")
-        val layout = editorInput.layout
-        val visualCount = editorInput.lineCount.coerceAtLeast(1)
-        // 结构键：编辑计数 + 视觉行数 + 宽度。换行开关/字号变化会改变
-        // 视觉行数或宽度，同样触发重建；纯光标移动不会。
-        val key = "$editorEditRevision:$visualCount:${editorInput.width}"
-        if (key != gutterStructureKey) {
-            // 自动换行后一条逻辑行会拆成多条视觉行：续行留空号，
-            // 否则同一逻辑行会出现好几个编号，与「转到行」和状态栏的口径对不上。
-            val numbers = IntArray(visualCount)
-            var logical = 0
-            var scanned = 0
-            for (i in 0 until visualCount) {
-                val start =
-                    if (layout != null) {
-                        runCatching { layout.getLineStart(i) }.getOrDefault(scanned)
-                    } else {
-                        scanned
-                    }
-                var startsLogical = i == 0
-                while (scanned < start && scanned < text.length) {
-                    if (text[scanned] == '\n') startsLogical = true
-                    scanned++
-                }
-                if (startsLogical) logical++
-                numbers[i] = if (startsLogical) logical else -1
-            }
-            val builder = StringBuilder()
-            for (i in 0 until visualCount) {
-                val n = numbers[i]
-                if (n > 0) builder.append(n) else builder.append(' ')
-                if (i < visualCount - 1) builder.append('\n')
-            }
-            val markup = android.text.SpannableString(builder.toString())
-            // 非当前行统一一个弱化色 span：不再每行分配一个对象。
-            if (builder.isNotEmpty()) {
-                markup.setSpan(
-                    android.text.style.ForegroundColorSpan(onSurfaceVariant),
-                    0,
-                    builder.length,
-                    android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE,
-                )
-            }
-            // 逐行偏移一次算好（OCR r10）：光标移动不再走到光标行为止的
-            // 全部行、也不再为每行分配 n.toString()。
-            val offsets = IntArray(visualCount * 2)
-            var off = 0
-            for (i in 0 until visualCount) {
-                val n = numbers[i]
-                val len = if (n > 0) n.toString().length else 1
-                offsets[i * 2] = off
-                offsets[i * 2 + 1] = off + len
-                off += len + 1
-            }
-            gutterLineOffsets = offsets
-            gutterNumbers = numbers
-            gutterActiveLine = -1
-            gutterActiveSpans = emptyList()
-            // 必须按 SPANNABLE 缓冲存（OCR r10 critical）：默认 NORMAL 会把
-            // SpannableString 拷成 SpannedString，后面的强转直接 ClassCastException。
-            editorGutterText.setText(markup, android.widget.TextView.BufferType.SPANNABLE)
-            gutterStructureKey = key
-        }
-        updateGutterActive()
-        return editorGutterText.text as android.text.SpannableString
-    }
-
-    /** 光标行变化时只摘旧 active span、贴新的，O(1)。 */
-    private fun updateGutterActive() {
-        val markup = editorGutterText.text as? android.text.SpannableString ?: return
-        val current = caretLine()
-        if (current == gutterActiveLine) return
-        for (s in gutterActiveSpans) markup.removeSpan(s)
-        gutterActiveSpans = emptyList()
-        gutterActiveLine = current
-        val numbers = gutterNumbers
-        val offsets = gutterLineOffsets
-        for (i in numbers.indices) {
-            if (numbers[i] == current) {
-                val offset = offsets[i * 2]
-                val end = offsets[i * 2 + 1]
-                val color = android.text.style.ForegroundColorSpan(primary)
-                val bold = android.text.style.StyleSpan(Typeface.BOLD)
-                markup.setSpan(color, offset, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                markup.setSpan(bold, offset, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                gutterActiveSpans = listOf(color, bold)
-                return
-            }
-        }
-    }
-
-    // 行首偏移索引：只在文本变化时重建（一次 O(n)），光标移动二分 O(log n)。
-    private var caretIndexRevision = -1L
-    private var caretLineStarts = IntArray(0)
-
-    /** 插入点所在的逻辑行（1 起），按换行符数，与「转到行」一致。 */
-    private fun caretLine(): Int {
-        val text = editorInput.text ?: return 1
-        val offset = editorInput.selectionStart.coerceIn(0, text.length)
-        if (caretIndexRevision != editorEditRevision) {
-            // 两趟原始数组（OCR r10）：ArrayList<Int> 会把每个换行位置装箱，
-            // 短行大文件是几十万个 Integer 外加一次数组复制。
-            var count = 1
-            for (i in 0 until text.length) if (text[i] == '\n') count++
-            val starts = IntArray(count)
-            starts[0] = 0
-            var k = 1
-            for (i in 0 until text.length) {
-                if (text[i] == '\n') {
-                    starts[k] = i + 1
-                    k++
-                }
-            }
-            caretLineStarts = starts
-            caretIndexRevision = editorEditRevision
-        }
-        var lo = 0
-        var hi = caretLineStarts.size - 1
-        while (lo < hi) {
-            val mid = (lo + hi + 1) ushr 1
-            if (caretLineStarts[mid] <= offset) lo = mid else hi = mid - 1
-        }
-        return lo + 1
+    /** 当前行底色/行号/光标位置变化后的刷新：状态栏立即更新，行号由布局回调驱动。 */
+    private fun refreshEditorChrome() {
+        refreshCursorStatus()
     }
 
     /** 文本的逻辑行数（按 `\n` 数），与自动换行无关。 */
@@ -2411,119 +2442,10 @@ open class FilesPage(
         return lines
     }
 
-    /** 当前行底色：铺满插入点所在那一整个显示行。 */
-    private fun refreshCurrentLine() {
-        val text = editorInput.text ?: return
-        for (marker in text.getSpans(0, text.length, CurrentLineSpan::class.java)) {
-            text.removeSpan(marker)
-        }
-        // 空文本没有行底可画。这里必须显式短路：setText("") 触发的 selection 回调
-        // 赶在 layout 重建之前到达，此时 layout 还是旧文本的，getLineVisibleEnd 会
-        // 拿旧行界来对新空文本 setSpan(0, 1)——IndexOutOfBoundsException 的根源。
-        if (text.isEmpty()) return
-        val length = text.length
-        // 光标停在末尾的空行上（OCR low #828）：此时 start == length，任何向前扩一格的
-        // span 都会盖住上一行的换行符，把底色画到上一行去。这帧直接跳过。
-        if (length > 0 && text[length - 1] == '\n' && editorInput.selectionStart >= length) return
-        val layout = editorInput.layout ?: return
-        val offset = editorInput.selectionStart.coerceIn(0, length)
-        val line = runCatching { layout.getLineForOffset(offset) }.getOrDefault(0)
-        // 行界来自 layout，而 layout 在文本刚变、重新测量前是旧值：两边都夹紧到
-        // 当前文本长度，宁可这帧画短，也不能越界崩溃。
-        val start = layout.getLineStart(line).coerceIn(0, length)
-        val rawEnd = layout.getLineVisibleEnd(line).coerceAtLeast(start).coerceIn(0, length)
-        // 空行时可见末尾等于行首：扩一个字符，让 LineBackgroundSpan 仍能落在这一行上。
-        val end = if (rawEnd > start) rawEnd else (start + 1).coerceAtMost(length)
-        if (end <= start && length == 0) return
-        text.setSpan(
-            CurrentLineSpan(currentLineTint),
-            if (end > start) start else (start - 1).coerceAtLeast(0),
-            if (end > start) end else start,
-            android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE,
-        )
-    }
-
-    /** 当前行底的取色：主题色压低透明度，深浅模式都成立。 */
-    private val currentLineTint: Int
-        get() = tintAlpha(color(androidx.appcompat.R.attr.colorPrimary), 0.10f)
-
-    private fun tintAlpha(
-        color: Int,
-        alpha: Float,
-    ): Int {
-        val a = (255 * alpha).toInt().coerceIn(0, 255)
-        return (color and 0x00FFFFFF) or (a shl 24)
-    }
-
-    /** 光标随时可能动：当前行底与底部状态立刻更新，行号槽合并到一次刷新。 */
-    private fun refreshEditorChrome() {
-        if (!::editorGutterText.isInitialized) return
-        if (editor.visibility != View.VISIBLE) return
-        refreshCurrentLine()
-        refreshCursorStatus()
-        // 行号槽要按视觉行重建整串 span，缩进参考线要遍历全文：按键时先不重建，
-        // 合并到一次延迟刷新，避免每个字符都做一遍全量扫描。
-        editorInput.removeCallbacks(chromeTick)
-        editorInput.postDelayed(chromeTick, 60L)
-    }
-
-    /** 行号与缩进参考线的重建：延迟合并后执行。 */
-    private fun refreshChromeHeavy() {
-        if (!::editorGutterText.isInitialized) return
-        if (editor.visibility != View.VISIBLE) return
-        // gutterMarkup 内部已按 SPANNABLE 写入并贴好 active span；
-        // 这里不能再赋值一遍（默认 setText 会拷成 SpannedString 丢可变性）。
-        gutterMarkup()
-        editorGutterText.translationY = -editorInput.scrollY.toFloat()
-        refreshIndentGuides()
-    }
-
-    /** 缩进参考线的步长取等宽字宽；纯文本文件不画。 */
-    private fun refreshIndentGuides() {
-        if (!::editorGuide.isInitialized) return
-        if (editorRules == null) {
-            editorGuide.visibility = View.GONE
-            return
-        }
-        editorGuide.visibility = View.VISIBLE
-        val paint = editorInput.paint
-        editorGuide.stepPx = paint.measureText(indentUnit)
-        // 竖线从正文的左内边距起算，否则每条线都比对应缩进偏左一个 padding。
-        editorGuide.offsetPx = editorInput.paddingLeft.toFloat()
-        // 级别 = 文本里最深一层缩进占几个缩进单位，按真实内容来画，
-        // 空文件、顶格写的内容都是 0 条线。
-        editorGuide.levels = maxIndentLevels(editorInput.text?.toString() ?: "", indentUnit)
-        editorGuide.invalidate()
-    }
-
-    /** 文本内最深一层的缩进级数；缩进单位长度非法时恒为 0。 */
-    private fun maxIndentLevels(
-        text: String,
-        unit: String,
-    ): Int {
-        if (unit.isEmpty()) return 0
-        var max = 0
-        for (line in text.lineSequence()) {
-            var spaces = 0
-            for (ch in line) {
-                when {
-                    ch == ' ' -> spaces++
-                    ch == '\t' -> spaces += 4
-                    else -> break
-                }
-            }
-            if (line.isBlank()) continue
-            val level = spaces / unit.length
-            if (level > max) max = level
-        }
-        return max
-    }
-
     // -------------------------------------------------------------- 编辑增强
 
     /** 标题上的脏标记：与 VS Code 的未保存圆点同一语义，未改动则撤下。 */
     private fun refreshDirty() {
-        if (suppressEdits) return
         if (readOnlyPreview) {
             // 压缩包内预览不可写：内容变化不进脏状态，关闭时不提示。
             dirty = false
@@ -2531,7 +2453,7 @@ open class FilesPage(
         }
         // detached（文件被删）仍要跟踪脏标记（#793）：正文还在编辑框里。
         if (editing == null && !detachedFile) return
-        val text = editorInput.text ?: return
+        val text = editorText.text
         // 长度一变就能断定有改动：不必每个字符都把整篇复制出来比较。
         if (text.length != originalText.length) {
             if (!dirty) {
@@ -2541,16 +2463,15 @@ open class FilesPage(
             return
         }
         // 长度相同（替换字符、撤销回原文）才需要逐字比较，合并到一次延迟检查。
-        editorInput.removeCallbacks(dirtyTick)
-        editorInput.postDelayed(dirtyTick, 200L)
+        main.removeCallbacks(dirtyTick)
+        main.postDelayed(dirtyTick, 200L)
     }
 
     /** 长度没变时的完整比较：替换单个字符、撤销回原文都靠它判定。 */
     private fun compareDirty() {
-        if (suppressEdits) return
         if (readOnlyPreview) return
         if (editing == null && !detachedFile) return
-        val changed = editorInput.text.toString() != originalText
+        val changed = editorText.text != originalText
         if (changed == dirty) return
         dirty = changed
         refreshEditorTitle()
@@ -2560,14 +2481,14 @@ open class FilesPage(
     private fun refreshEditorTitle() {
         val name = editing?.name ?: saved.optString("name").ifEmpty { "预览" }
         val parts = mutableListOf(name)
-        if (markdownMode) parts += "Markdown"
+        if (markdownEditing) parts += "Markdown"
         if (readOnlyPreview) parts += "只读"
         // 非 UTF-8 显式标出来：保存会按这个编码写回，用户需要能看见。
         if (editorCharset != Charsets.UTF_8) parts += editorCharset.name()
         // 有损解码：正文含替换字符、保存已被禁用，标题上持续标出来。
         if (editorLossyDecode) parts += "编码不可识别"
         val base = parts.joinToString(" · ")
-        editorTitle.text = if (dirty) "$base •" else base
+        editorTitle = if (dirty) "$base •" else base
     }
 
     /**
@@ -2597,22 +2518,24 @@ open class FilesPage(
      * 输入左括号/引号时补上右边并让光标停在中间；回车时沿用当前行缩进，行尾是
      * 开括号或冒号时再进一级。只在这两种情形返回 true，其余按键交回输入法。
      */
-    private fun handleEditorKey(
-        view: android.view.View,
-        code: Int,
-        event: android.view.KeyEvent,
-    ): Boolean {
-        if (event.action != android.view.KeyEvent.ACTION_DOWN) return false
-        if (suppressEdits || editing == null) return false
-        val text = editorInput.text ?: return false
-        val start = editorInput.selectionStart
-        val end = editorInput.selectionEnd
+    private fun handleEditorKey(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return false
+        if (editing == null) return false
+        val value = editorText
+        val text = value.text
+        val start = value.selection.start
+        val end = value.selection.end
         if (start < 0 || start != end) return false
 
-        if (code == android.view.KeyEvent.KEYCODE_ENTER) {
-            val enterAction = insertSmartNewline(text, start)
-            if (enterAction) {
-                editorInput.setSelection(start + 1 + enterActionExtra)
+        if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+            val indent = smartIndentFor(text, start)
+            if (indent != null) {
+                applyEditorValue(
+                    TextFieldValue(
+                        text.substring(0, start) + "\n" + indent.first + text.substring(start),
+                        TextRange(start + 1 + indent.second),
+                    ),
+                )
                 return true
             }
             return false
@@ -2623,11 +2546,15 @@ open class FilesPage(
         if (close != null) {
             // 右边已经是同一个右括号：不补新的，光标直接跳过。
             if (start < text.length && text[start] == close) {
-                editorInput.setSelection(start + 1)
+                applyEditorValue(value.copy(selection = TextRange(start + 1)))
                 return true
             }
-            text.insert(start, "$typed$close")
-            editorInput.setSelection(start + 1)
+            applyEditorValue(
+                TextFieldValue(
+                    text.substring(0, start) + "$typed$close" + text.substring(start),
+                    TextRange(start + 1),
+                ),
+            )
             return true
         }
         // 手动敲右括号且正好落在对应左括号之后：跳过，避免出现重复的括号对。
@@ -2635,20 +2562,19 @@ open class FilesPage(
         if (start > 0 && start < text.length &&
             text[start] == typed && isMatchingPair(text[start - 1], typed)
         ) {
-            editorInput.setSelection(start + 1)
+            applyEditorValue(value.copy(selection = TextRange(start + 1)))
             return true
         }
         return false
     }
 
-    private var enterActionExtra = 0
-
-    /** 回车：返回是否已自行插入，并把多加的缩进量记在 [enterActionExtra]。 */
-    private fun insertSmartNewline(
-        text: android.text.Editable,
+    /** 回车要插入的缩进与光标偏移量；返回 null 表示交给输入法默认换行。 */
+    private fun smartIndentFor(
+        text: String,
         caret: Int,
-    ): Boolean {
-        val before = text.subSequence(0, caret).toString()
+    ): Pair<String, Int>? {
+        if (caret < 0 || caret > text.length) return null
+        val before = text.substring(0, caret)
         val lineStart = before.lastIndexOf('\n') + 1
         val currentLine = before.substring(lineStart)
         val indent =
@@ -2662,9 +2588,8 @@ open class FilesPage(
             trimmed.endsWith("{") || trimmed.endsWith("(") ||
                 trimmed.endsWith("[") || trimmed.endsWith(":")
         val extra = if (deepens) indentUnit else ""
-        enterActionExtra = indent.length + extra.length
-        text.insert(caret, "\n" + indent + extra)
-        return true
+        val insert = indent + extra
+        return insert to insert.length
     }
 
     private fun closerFor(open: Char): Char? =
@@ -2682,132 +2607,12 @@ open class FilesPage(
         close: Char,
     ): Boolean = closerFor(open) == close
 
-    /** 编辑器头部的文字按钮。 */
-    private fun editorChip(
-        text: String,
-        click: () -> Unit,
-    ): TextView =
-        label(text, 13f, onSurfaceVariant).apply {
-            setTextColor(onSurfaceVariant)
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
-            layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(6f) }
-            isClickable = true
-            setOnClickListener { click() }
-            pressFeedback(pressedScale = 0.94f, pressedAlpha = 0.6f)
-        }
-
-    // -------------------------------------------------------------- 高亮与编辑增强
-
-    /** 按当前文件的扩展名取词法规则。 */
-    private fun rulesFor(file: File): LanguageRules? = CodeHighlighter.detect(file.name)
-
-    /**
-     * 代码配色：外观页选的代码主题在这里生效。
-     *
-     * 0 默认用主题属性（跟随深浅与主色），其余四套是固定色板，按当前深浅模式各取一套。
-     */
-    private fun palette(): CodePalette {
-        val store =
-            com.coda.mobileui.SettingsStore
-                .get(host)
-        val dark =
-            (
-                host.resources.configuration.uiMode and
-                    android.content.res.Configuration.UI_MODE_NIGHT_MASK
-            ) == android.content.res.Configuration.UI_MODE_NIGHT_YES
-        val index = if (dark) store.codeThemeDarkIndex else store.codeThemeLightIndex
-        return when (index) {
-            // GitHub
-            1 -> {
-                if (dark) {
-                    CodePalette(
-                        0xFF8B949E.toInt(),
-                        0xFFFF7B72.toInt(),
-                        0xFFFFA657.toInt(),
-                        0xFFA5D6FF.toInt(),
-                        0xFF79C0FF.toInt(),
-                        0xFFD2A8FF.toInt(),
-                    )
-                } else {
-                    CodePalette(
-                        0xFF6A737D.toInt(),
-                        0xFFD73A49.toInt(),
-                        0xFF6F42C1.toInt(),
-                        0xFF032F62.toInt(),
-                        0xFF005CC5.toInt(),
-                        0xFF6F42C1.toInt(),
-                    )
-                }
-            }
-
-            // Monokai
-            2 -> {
-                CodePalette(
-                    0xFF75715E.toInt(),
-                    0xFFF92672.toInt(),
-                    0xFF66D9EF.toInt(),
-                    0xFFE6DB74.toInt(),
-                    0xFFAE81FF.toInt(),
-                    0xFFA6E22E.toInt(),
-                )
-            }
-
-            // Solarized
-            3 -> {
-                CodePalette(
-                    if (dark) 0xFF586E75.toInt() else 0xFF93A1A1.toInt(),
-                    0xFF859900.toInt(),
-                    0xFFB58900.toInt(),
-                    0xFF2AA198.toInt(),
-                    0xFFD33682.toInt(),
-                    0xFF268BD2.toInt(),
-                )
-            }
-
-            // One Dark
-            4 -> {
-                CodePalette(
-                    0xFF5C6370.toInt(),
-                    0xFFC678DD.toInt(),
-                    0xFFE5C07B.toInt(),
-                    0xFF98C379.toInt(),
-                    0xFFD19A66.toInt(),
-                    0xFF61AFEF.toInt(),
-                )
-            }
-
-            else -> {
-                themePalette()
-            }
-        }
+    /** 按键/输入法改动正文后的统一入口：写状态并跑与 TextWatcher 同一套副作用。 */
+    private fun applyEditorValue(value: TextFieldValue) {
+        onEditorValueChange(value)
     }
 
-    /** 默认配色：全部取自主题属性，深浅与主色变化自动跟随。 */
-    private fun themePalette(): CodePalette =
-        CodePalette(
-            comment = color(com.google.android.material.R.attr.colorOnSurfaceVariant),
-            keyword = color(androidx.appcompat.R.attr.colorPrimary),
-            type = color(com.google.android.material.R.attr.colorTertiary),
-            string = color(com.google.android.material.R.attr.colorSecondary),
-            number = color(com.google.android.material.R.attr.colorOnSurface),
-            function = color(com.google.android.material.R.attr.colorOnSurface),
-        )
-
-    /** 节流后的整篇重扫；文本没到上限时就地更新 span，不重建文本。 */
-    private fun runHighlight() {
-        val rules = editorRules ?: return
-        val text = editorInput.text ?: return
-        if (text.length > CodeHighlighter.MAX_HIGHLIGHT_CHARS) {
-            // 跨过上限后必须把上一次的 span 撤掉：否则旧着色留在原区间，
-            // 后续编辑还会带着它伸缩，看起来像"部分代码颜色错乱"。
-            CodeHighlighter.clear(text)
-            return
-        }
-        val start = editorInput.selectionStart.coerceAtLeast(0)
-        CodeHighlighter.apply(text, rules, palette(), editorEditRevision)
-        // 清 span 不会动文本，但部分输入法会重置选区，这里兜一下光标位置。
-        if (start <= text.length) editorInput.setSelection(start)
-    }
+    // -------------------------------------------------------------- 高亮与状态
 
     /** 底部状态：路径 · 大小 · 行数 · 行列 · 语言。 */
     private fun refreshCursorStatus() {
@@ -2817,11 +2622,11 @@ open class FilesPage(
         // detached（文件被删）同样要刷新：否则解除绑定后状态栏整个冻住，
         // 刚算出的 previewBytes 也永远显示不出来（#793）。
         if (file == null && !readOnlyPreview && !detachedFile) return
-        val text = editorInput.text ?: return
-        val caret = editorInput.selectionStart.coerceAtLeast(0)
+        val text = editorText.text
+        val caret = editorText.selection.start.coerceAtLeast(0)
         val pos = CaretPosition.of(text, caret, editorTotalLines)
         val language = editorRules?.name
-        editorStatus.text =
+        editorStatus =
             buildString {
                 append(file?.absolutePath ?: saved.optString("name").ifEmpty { "只读预览" })
                 append(" · ")
@@ -2847,13 +2652,6 @@ open class FilesPage(
             }
     }
 
-    /** 文件大小按路径缓存：每次按键都 file.length() 是一次无谓的磁盘 stat。 */
-    private var sizeCachePath: String? = null
-    private var sizeCacheValue = 0L
-
-    /** 只读预览的字节数：载入时算一次，避免每次刷新状态栏都重新编码整篇正文。 */
-    private var previewBytes = 0L
-
     private fun cachedFileSize(file: File): Long {
         val path = file.absolutePath
         if (path == sizeCachePath) return sizeCacheValue
@@ -2867,7 +2665,7 @@ open class FilesPage(
         if (editing == null) return
         inputSheet("转到行", "", onDone = { raw ->
             val target = raw.trim().toIntOrNull() ?: return@inputSheet
-            val text = editorInput.text ?: return@inputSheet
+            val text = editorText.text
             val clamped = target.coerceIn(1, logicalLineCount(text))
             var line = 1
             var index = 0
@@ -2875,8 +2673,7 @@ open class FilesPage(
                 if (text[index] == '\n') line++
                 index++
             }
-            editorInput.setSelection(index.coerceIn(0, text.length))
-            editorInput.requestFocus()
+            editorText = editorText.copy(selection = TextRange(index.coerceIn(0, text.length)))
             refreshEditorChrome()
         })
     }
@@ -2893,42 +2690,18 @@ open class FilesPage(
     ) {
         if (wrapEnabled == wrap) return
         wrapEnabled = wrap
-        val flags = editorInput.inputType
-        editorInput.inputType =
-            if (wrap) {
-                flags or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            } else {
-                flags and InputType.TYPE_TEXT_FLAG_MULTI_LINE.inv()
-            }
-        editorInput.setHorizontallyScrolling(!wrap)
-        // setSingleLine(false) 内部会把横向滚动重置为 false，必须放在它之后再设一次。
-        editorInput.setSingleLine(false)
-        editorInput.setHorizontallyScrolling(!wrap)
-        editorInput.requestLayout()
-        // 折行会改变显示行数，行号与当前行底都要跟着重算。
-        editorInput.post { refreshEditorChrome() }
         if (notify) toast(if (wrap) "已启用自动换行" else "已关闭自动换行")
     }
 
     /** 把外观页的代码显示设置应用到当前编辑器；从设置页返回时也会走这里。 */
     private fun applyCodeDisplaySettings() {
-        if (!::editorInput.isInitialized) return
-        val store =
-            com.coda.mobileui.SettingsStore
-                .get(host)
-        val sp =
+        val store = SettingsStore.get(host)
+        codeSizeSp =
             SettingsStore.CODE_FONT_SIZES[
                 store.codeFontSizeIndex.coerceIn(SettingsStore.CODE_FONT_SIZES.indices),
             ]
-        editorInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
-        if (::editorGutterText.isInitialized) editorGutterText.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
-        if (::editorGutter.isInitialized) {
-            editorGutter.visibility = if (store.showLineNumbers) View.VISIBLE else View.GONE
-        }
+        showLineNumbers = store.showLineNumbers
         setWrap(store.wrapLongLines, notify = false)
-        // 代码主题与字号变化后要重新上色，否则 span 还是旧颜色。
-        runHighlight()
-        editorInput.post { refreshEditorChrome() }
     }
 
     private fun openFile(
@@ -2975,41 +2748,34 @@ open class FilesPage(
                 Triple(OPEN_SYSTEM, "系统应用", "调用设备上的其他应用"),
                 Triple(OPEN_ARCHIVE, "压缩包", "浏览包内目录，不解压"),
             )
-        sheet.content { column ->
-            column.removeAllViews()
-            options.forEach { (mode, title, subtitle) ->
-                column.addView(
-                    actionRowInSheet(
-                        if (mode == currentMode) "$title（当前默认）" else title,
-                        if (mode == OPEN_ARCHIVE) R.drawable.ic_archive else R.drawable.ic_file,
-                    ) {
-                        sheet.dismiss()
-                        applyOpenMode(file, mode)
-                    },
-                )
+        sheet.content {
+            options.forEach { (mode, title, _) ->
+                WsSheetRow(
+                    if (mode == OPEN_ARCHIVE) R.drawable.ic_archive else R.drawable.ic_file,
+                    if (mode == currentMode) "$title（当前默认）" else title,
+                ) {
+                    sheet.dismiss()
+                    applyOpenMode(file, mode)
+                }
                 if (mode != currentMode) {
-                    column.addView(
-                        actionRowInSheet("将${title}设为默认", R.drawable.ic_check) {
-                            sheet.dismiss()
-                            if (ext.isEmpty()) {
-                                toast("无后缀文件不能设置默认打开方式")
-                            } else {
-                                openModePrefs().edit().putString("ext.$ext", mode).apply()
-                                toast(".$ext 文件默认使用$title")
-                                applyOpenMode(file, mode)
-                            }
-                        },
-                    )
+                    WsSheetRow(R.drawable.ic_check, "将${title}设为默认") {
+                        sheet.dismiss()
+                        if (ext.isEmpty()) {
+                            toast("无后缀文件不能设置默认打开方式")
+                        } else {
+                            openModePrefs().edit().putString("ext.$ext", mode).apply()
+                            toast(".$ext 文件默认使用$title")
+                            applyOpenMode(file, mode)
+                        }
+                    }
                 }
             }
             if (ext.isNotEmpty() && currentMode != OPEN_AUTO) {
-                column.addView(
-                    actionRowInSheet("恢复自动选择", R.drawable.ic_refresh) {
-                        sheet.dismiss()
-                        openModePrefs().edit().remove("ext.$ext").apply()
-                        toast("已恢复 .$ext 文件的自动打开方式")
-                    },
-                )
+                WsSheetRow(R.drawable.ic_refresh, "恢复自动选择") {
+                    sheet.dismiss()
+                    openModePrefs().edit().remove("ext.$ext").apply()
+                    toast("已恢复 .$ext 文件的自动打开方式")
+                }
             }
         }
         sheet.secondaryAction("取消") { sheet.dismiss() }
@@ -3325,7 +3091,7 @@ open class FilesPage(
         editing = file
         // 重开同一文件也要作废在途重载：editing === file 挡不住这种情况。
         reloadGeneration++
-        markdownMode = markdown
+        markdownEditing = markdown
         readOnlyPreview = false
         detachedFile = false
         detachedName = ""
@@ -3338,23 +3104,18 @@ open class FilesPage(
         dirty = false
         editorRules = rulesFor(file)
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
-        editorTitle.text = file.name
-        // 加载期间关掉输入辅助，否则程序化 setText 也会被自动配对规则碰到。
-        suppressEdits = true
-        editorInput.setText(content)
-        editorInput.setSelection(0)
-        suppressEdits = false
-        editor.visibility = View.VISIBLE
-        editorBody.visibility = View.VISIBLE
-        markdownPreview.visibility = View.GONE
-        editorTitle.text = if (markdown) "${file.name} · Markdown" else file.name
+        setEditorText(content, 0)
+        editorResetTick++
+        editorVisible = true
+        previewVisible = false
         // 统一由标题函数拼装，避免覆盖 Markdown 标识或脏点。
         refreshEditorTitle()
+        refreshCursorStatus()
         if (lossy) toast("文件编码无法识别，已按只读查看；保存会损坏原文，已禁用")
-        runHighlight()
-        // 当前行底、行号与参考线要靠布局里的行位置，等这一帧量完再上一次。
-        editorInput.post { refreshEditorChrome() }
     }
+
+    /** 按当前文件的扩展名取词法规则。 */
+    private fun rulesFor(file: File): LanguageRules? = CodeHighlighter.detect(file.name)
 
     /**
      * 保存编辑器内容。
@@ -3417,7 +3178,7 @@ open class FilesPage(
 
     /** 覆盖外部改动前的确认（#789）。 */
     private fun confirmOverwriteExternal(onChoice: (Boolean) -> Unit) {
-        // CodaSheet.dismiss() 在退出动画结束时也会派发 onDismiss，
+        // ComposeCodaSheet.dismiss() 在退出动画结束时也会派发 onDismiss，
         // 所以三个出口必须共用一次性守卫：否则「覆盖保存」之后还会再来一次 false，
         // 把 requestLeaveEditor 里已答应关闭的流程又取消掉。
         var answered = false
@@ -3452,7 +3213,7 @@ open class FilesPage(
                 onDone?.invoke(false)
                 return
             }
-        val text = editorInput.text.toString()
+        val text = editorText.text
         val charset = editorCharset
         // 编码在主线程做：编辑器上限 MAX_EDIT_BYTES，转字节的开销远小于写盘，
         // 而失败要立刻给出可见提示，不能等到后台回来才说。
@@ -3475,7 +3236,7 @@ open class FilesPage(
                     // 写盘之后刷新基线，避免切回来时把自己刚写的内容当成"磁盘被改过"。
                     loadedMtime = runCatching { file.lastModified() }.getOrDefault(loadedMtime)
                     sizeCachePath = null
-                    dirty = editorInput.text.toString() != text
+                    dirty = editorText.text != text
                     refreshEditorTitle()
                     refreshCursorStatus()
                     toast(if (dirty) "已保存先前内容，当前修改未保存" else "已保存")
@@ -3506,13 +3267,13 @@ open class FilesPage(
 
     /** 立刻结算去抖中的判脏，不等 200ms（#791）。 */
     private fun flushDirty() {
-        if (suppressEdits || readOnlyPreview) return
+        if (readOnlyPreview) return
         if (editing == null && !detachedFile) return
-        editorInput.removeCallbacks(dirtyTick)
+        main.removeCallbacks(dirtyTick)
         val changed =
             EditorSavePolicy.isDirty(
                 original = originalText,
-                current = editorInput.text?.toString() ?: "",
+                current = editorText.text,
                 debouncePending = true,
             )
         if (changed != dirty) {
@@ -3541,13 +3302,11 @@ open class FilesPage(
         }
         // detached（文件被删）也要问（#793）：正文还在，直接关掉就没了。
         val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
-        sheet.content { column ->
-            column.addView(
-                label(
-                    if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
-                    13f,
-                    onSurfaceVariant,
-                ),
+        sheet.content {
+            Text(
+                text = if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
             )
         }
         sheet.primaryAction(if (file == null) "仍然关闭" else "保存并关闭") {
@@ -3578,15 +3337,13 @@ open class FilesPage(
         val file = editing
         // detached（文件被删）也要问（#793）：这是返回键与菜单关闭走的路径，
         // 只判 file != null 会让正文被静默丢弃。
-        if ((file != null || detachedFile) && editorInput.text.toString() != originalText) {
+        if ((file != null || detachedFile) && editorText.text != originalText) {
             val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
-            sheet.content { column ->
-                column.addView(
-                    label(
-                        if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
-                        13f,
-                        onSurfaceVariant,
-                    ),
+            sheet.content {
+                Text(
+                    text = if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp,
                 )
             }
             sheet.primaryAction(if (file == null) "仍然关闭" else "保存并关闭") {
@@ -3620,10 +3377,9 @@ open class FilesPage(
         editorRules = null
         dirty = false
         indentUnit = "    "
-        suppressEdits = true
-        editorInput.setText("")
-        suppressEdits = false
-        editor.visibility = View.GONE
+        setEditorText("", 0)
+        editorVisible = false
+        previewVisible = false
         // 编辑器页：关掉这块内容就是关掉这个标签，没有"退回列表"这一层。
         if (editorOnly) {
             host.closePage(this)
@@ -3637,18 +3393,20 @@ open class FilesPage(
         note: String,
     ) {
         val sheet = sheet().title(file.name).subtitle(file.absolutePath)
-        sheet.content { column ->
-            column.removeAllViews()
-            column.addView(label(note, 13f, onSurfaceVariant))
-            column.addView(
-                label("大小 ${readableSize(file.length())}", 12f, onSurfaceVariant).apply {
-                    setPadding(0, dp(8f), 0, 0)
-                },
+        sheet.content {
+            val variant = MaterialTheme.colorScheme.onSurfaceVariant
+            Text(text = note, color = variant, fontSize = 13.sp)
+            Text(
+                text = "大小 ${readableSize(file.length())}",
+                color = variant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp),
             )
-            column.addView(
-                label("修改时间 ${timeFormat.format(Date(file.lastModified()))}", 12f, onSurfaceVariant).apply {
-                    setPadding(0, dp(2f), 0, 0)
-                },
+            Text(
+                text = "修改时间 ${timeFormat.format(Date(file.lastModified()))}",
+                color = variant,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 2.dp),
             )
         }
         sheet.primaryAction("以文本打开") {
@@ -3668,17 +3426,6 @@ open class FilesPage(
             bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
             else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
         }
-
-    private fun hint(text: String): TextView =
-        label(text, 13f, onSurfaceVariant).apply {
-            setPadding(dp(32f), dp(2f), dp(16f), dp(10f))
-        }
-
-    private fun toast(text: String) {
-        android.widget.Toast
-            .makeText(host, text, android.widget.Toast.LENGTH_SHORT)
-            .show()
-    }
 
     /**
      * 目录列举阶段在后台算好的条目信息（OCR）。
@@ -3714,5 +3461,8 @@ open class FilesPage(
         const val MAX_EXTRACT_BYTES = 2L * 1024 * 1024 * 1024
 
         const val TAG = "WorkspaceFiles"
+
+        /** 编辑时重新做整篇词法着色的去抖（与旧 View 的 HIGHLIGHT_DEBOUNCE_MS 同值）。 */
+        const val HIGHLIGHT_DEBOUNCE_MS = 120L
     }
 }

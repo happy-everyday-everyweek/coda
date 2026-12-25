@@ -1,16 +1,32 @@
 package com.coda.mobileui
 
-import android.app.Activity
 import android.app.Application
 import android.content.Intent
-import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Process
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.coda.mobileui.core.AppLog
 import java.io.File
 import java.io.PrintWriter
@@ -24,7 +40,9 @@ import java.util.Locale
  */
 object CrashGuard {
     /** 检查与置位必须原子：并发 install 时两个线程都过 if 会重复包装处理器链。 */
-    private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val installed =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
     fun install(app: Application) {
         // :crash 进程不安装：崩溃页自身抛异常时（坏主题、渲染超大日志 OOM、OEM Activity
@@ -210,7 +228,7 @@ object CrashGuard {
 }
 
 /** 崩溃展示页（独立进程）。 */
-class CrashActivity : Activity() {
+class CrashActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 没有落盘成功时 Intent 里不带路径：不把「未保存」这种展示文案当路径用。
@@ -218,68 +236,49 @@ class CrashActivity : Activity() {
         // 优先从文件读全文：Intent 只带尾部摘要（Binder 事务上限），
         // 文件读失败（未写入/被清理）才退回摘要。上限防异常大文件撑爆内存。
         val fallback = intent.getStringExtra(EXTRA_LOG) ?: getString(R.string.crash_no_log)
-        val pad = (16 * resources.displayMetrics.density).toInt()
-
-        val root =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(pad, pad, pad, pad)
+        val pathText =
+            if (path == null) {
+                getString(R.string.crash_not_saved)
+            } else {
+                getString(R.string.crash_log_path, path)
             }
-        val title =
-            TextView(this).apply {
-                text = getString(R.string.crash_title)
-                textSize = 20f
+        val dark =
+            (
+                resources.configuration.uiMode and
+                    android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            ) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        setContent {
+            // 崩溃页不依赖 CodaTheme/SettingsStore：只做最基本的 Material3 配色，
+            // 尽量少引入「崩溃之后再次崩」的风险（与旧页直接用系统 TextView 同思路）。
+            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                CrashScreen(
+                    title = getString(R.string.crash_title),
+                    pathText = pathText,
+                    initialLog = fallback,
+                    closeLabel = getString(R.string.crash_close),
+                    onClose = { finish() },
+                )
             }
-        val pathView =
-            TextView(this).apply {
-                text =
-                    if (path == null) {
-                        getString(R.string.crash_not_saved)
-                    } else {
-                        getString(R.string.crash_log_path, path)
-                    }
-                textSize = 12f
-                setPadding(0, pad / 2, 0, pad / 2)
-            }
-        val scroll = ScrollView(this)
-        val content =
-            TextView(this).apply {
-                // 先显示 Intent 摘要：崩溃页必须尽快出首帧，文件全文随后异步补上。
-                text = fallback
-                textSize = 11f
-                typeface = Typeface.MONOSPACE
-                setTextIsSelectable(true)
-            }
-        scroll.addView(
-            content,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-        )
-        val btn =
-            Button(this).apply {
-                text = getString(R.string.crash_close)
-                setOnClickListener { finish() }
-            }
-        root.addView(title)
-        root.addView(pathView)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(btn)
-        setContentView(root)
+        }
+        if (path == null) return
         // 文件全文放到后台线程读：最多 256KB，外部/FUSE 存储可能很慢，同步读会拖住
         // 首帧，甚至在这个「必须出画面」的页面上弹 ANR。读完再替换文本。
         // 连线程都起不来（OOM）时保持摘要显示，不能让崩溃页自己再崩一次。
-        if (path != null) {
-            runCatching {
-                Thread({
-                    val log = readLog(path)
-                    if (log != null) {
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed) content.text = log
-                        }
+        runCatching {
+            Thread({
+                val log = readLog(path)
+                if (log != null) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) logText.value = log
                     }
-                }, "coda-crash-read").apply { isDaemon = true }.start()
-            }
+                }
+            }, "coda-crash-read").apply { isDaemon = true }.start()
         }
     }
+
+    /** 文件读完后异步替换的日志正文；先显示 Intent 摘要保证首帧尽快出来。 */
+    private val logText = mutableStateOf<String?>(null)
 
     /**
      * 读崩溃文件全文；超过单屏上限只读尾部。
@@ -310,6 +309,48 @@ class CrashActivity : Activity() {
                 }
             }
         }.getOrNull()
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun CrashScreen(
+        title: String,
+        pathText: String,
+        initialLog: String,
+        closeLabel: String,
+        onClose: () -> Unit,
+    ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = pathText,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+                SelectionContainer(
+                    modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = logText.value ?: initialLog,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
+                    Text(text = closeLabel)
+                }
+            }
+        }
+    }
 
     companion object {
         const val EXTRA_LOG = "log"

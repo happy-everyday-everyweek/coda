@@ -1,18 +1,43 @@
 package com.coda.mobileui.workspace
 
-import android.graphics.drawable.GradientDrawable
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
-import com.coda.mobileui.R
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
+import com.kyant.backdrop.backdrops.LayerBackdrop
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -20,12 +45,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Git 页：自由画布的提交图 + 底部控制卡。
+ * Git 页：自由画布的提交图 + 底部控制卡（#1136 起全部 Compose）。
  *
  * Git 是工作区的一个标签页，它的下一级内容（分支、提交、改动、diff）都在这**同一页**里
- * 换内容（[GitDetailView]），不新开标签、也不另开界面；顶栏给返回，底栏还是工作区那条。
+ * 换内容（[GitDetailState]），不新开标签、也不另开界面；顶栏给返回，底栏还是工作区那条。
  *
- * 列表一律交给设置页那套 MD3 组件渲染（[GitDetailView] 内部走 SettingsViewBuilder），
+ * 列表一律交给设置页那套 MD3 组件渲染（[GitDetailState] 内部走 [com.coda.mobileui.ui.SettingsList]），
  * 本页只负责画布、控制卡与数据。
  *
  * 控制卡的按钮由「当前选中了什么」决定：没初始化给初始化，选中分支最新提交给切分支，
@@ -61,20 +86,18 @@ class GitPage(
         val readFailed: Boolean = false,
     )
 
-    /** 控制卡要展示的一组文案与按钮。 */
-    private class Control(
+    /** 控制卡要展示的一组文案与按钮（data class：内容相同则 AnimatedContent 不重播过渡）。 */
+    private data class Control(
         val title: String,
         val subtitle: String?,
         val actions: List<Pair<String, () -> Unit>>,
         val filled: Boolean = true,
     )
 
-    private lateinit var stage: FrameLayout
-    private lateinit var base: FrameLayout
-    private lateinit var detail: GitDetailView
-    private lateinit var canvas: GitCanvasView
-    private var control: View? = null
-    private var detailOpen = false
+    private val detail = GitDetailState()
+    private val canvas = GitCanvasState()
+    private var control by mutableStateOf<Control?>(null)
+    private var detailOpen by mutableStateOf(false)
 
     private var snapshot: Snapshot? = null
     private var picked: Git.Commit? = null
@@ -100,21 +123,21 @@ class GitPage(
      * 页面代际：每次隐藏/关闭/切根都自增。
      *
      * 异步 Git 回调只在 Activity destroy 时才被丢弃，页面切走后仍会回来写共享的
-     * detail 视图、甚至给用户已经离开的标签弹 sheet（#534）。发起时记下代际，
+     * detail 状态、甚至给用户已经离开的标签弹 sheet（#534）。发起时记下代际，
      * 回调开头比对，不一致就直接丢弃。
      */
     private var generation = 0
 
-
     /** 提交图一次取多少条（#89）：点「加载更多」时翻倍。 */
     private var graphLimit = GRAPH_PAGE
 
-    /** 当前是否仍是活动页且未离开；迟到回调据此判断要不要落地。 */
-    private fun stale(token: Int): Boolean = token != generation || !detailAttached()
-
-    private fun detailAttached(): Boolean = ::detail.isInitialized && detail.isAttachedToWindow
-
-    // OCR low #536：原 pendingConflicts 声明后从未被读写，已删除。
+    /**
+     * 当前是否仍是活动页且未离开；迟到回调据此判断要不要落地。
+     *
+     * 页内详情的状态对象始终随页面存在（旧实现里视图建好即已附着），
+     * 所以只用代际判断：onHidden/onClosed 都会让它自增（#534）。
+     */
+    private fun stale(token: Int): Boolean = token != generation
 
     /** 画布上的操作步骤。合并是"选源 → 选目标 → 确认"三段，状态就放在这里。 */
     private var pickingTarget = false
@@ -125,41 +148,19 @@ class GitPage(
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
-    override fun build(): View {
-        stage = FrameLayout(host)
-        // 工作区底栏叠在内容上，Git 画布与底部控制卡要给它留出高度，
-        // 否则靠底的内容会落在底栏下面看不见。
-        stage.setPadding(0, 0, 0, host.bottomBarHeight())
-        base =
-            FrameLayout(host).apply {
-                setBackgroundColor(surface)
-            }
-        canvas =
-            GitCanvasView(host).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                onPick = { commit -> pick(commit) }
-                onClearPick = {
-                    picked = null
-                    selected = null
-                    rebuildControl()
-                }
-            }
-        base.addView(canvas)
-        stage.addView(base, FrameLayout.LayoutParams(MATCH, MATCH))
-
-        detail =
-            GitDetailView(host).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                visibility = View.GONE
-                onBack = { backPage() }
-            }
-        stage.addView(detail)
+    init {
+        canvas.onPick = { commit -> pick(commit) }
+        canvas.onClearPick = {
+            picked = null
+            canvas.selected = null
+            rebuildControl()
+        }
+        // 旧 build() 建好就刷一次控制卡：首次快照异步回来前也显示「正在读取仓库」，
+        // 而不是空着底部区域。
         rebuildControl()
-        return stage
     }
 
     override fun onShown() {
-        stage.setPadding(0, 0, 0, host.bottomBarHeight())
         if (detailOpen) return
         refresh()
     }
@@ -227,7 +228,7 @@ class GitPage(
     private fun openDetail(
         title: String,
         subtitle: String? = null,
-    ): GitDetailView {
+    ): GitDetailState {
         pages.clear()
         return pushPage(title, subtitle) { }
     }
@@ -237,22 +238,11 @@ class GitPage(
         title: String,
         subtitle: String? = null,
         render: () -> Unit,
-    ): GitDetailView {
+    ): GitDetailState {
         detailOpen = true
         detail.setPage(title, subtitle)
-        detail.onRowClick = null
+        detail.keys = emptyMap()
         pages.addLast(Page(title, subtitle, render))
-        base.visibility = View.GONE
-        if (detail.visibility != View.VISIBLE) {
-            detail.visibility = View.VISIBLE
-            detail.alpha = 0f
-            detail
-                .animate()
-                .alpha(1f)
-                .setDuration(Motion.PANEL_MS)
-                .setInterpolator(Motion.standard)
-                .start()
-        }
         render()
         detail.playPageEnter(forward = true)
         return detail
@@ -275,8 +265,6 @@ class GitPage(
         if (!detailOpen) return
         detailOpen = false
         pages.clear()
-        detail.visibility = View.GONE
-        base.visibility = View.VISIBLE
     }
 
     private fun bindRows(
@@ -284,7 +272,7 @@ class GitPage(
         keys: Map<String, () -> Unit>,
     ) {
         detail.showRows(rows)
-        detail.onRowClick = { key -> keys[key]?.invoke() }
+        detail.keys = keys
     }
 
     // ---------------------------------------------------------------- 刷新
@@ -392,49 +380,7 @@ class GitPage(
     // ---------------------------------------------------------------- 控制卡
 
     private fun rebuildControl() {
-        val previous = control
-        val card =
-            groupCard().apply {
-                layoutParams =
-                    FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
-                        leftMargin = dp(12f)
-                        rightMargin = dp(12f)
-                        bottomMargin = dp(12f)
-                    }
-                radius = host.resources.getDimension(R.dimen.settings_card_corner)
-            }
-        card.addView(controlBody(controlState()), ViewGroup.LayoutParams(MATCH, WRAP))
-        // 新卡从下方 8dp 淡入，旧卡同时淡出：状态切换不该是一下子换掉内容。
-        card.alpha = 0f
-        card.translationY = dp(8f).toFloat()
-        base.addView(card)
-        card
-            .animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-        if (previous != null) {
-            // 过渡期间旧卡不能再点，否则会点到已经作废的按钮。
-            // 只置 ViewGroup.isEnabled 不够：它不影响子 View 的点击监听，
-            // 淡出中的 pill 按钮照样能触发过期操作、重复弹对话框（#535）。
-            previous.isEnabled = false
-            disableClicks(previous)
-            previous
-                .animate()
-                .alpha(0f)
-                .translationY(dp(6f).toFloat())
-                .setDuration(Motion.SETTLE_MS)
-                .setInterpolator(Motion.standard)
-                .withEndAction { base.removeView(previous) }
-                .start()
-        }
-        control = card
-        // 卡片会挡住画布底部，把遮挡高度告诉画布，它才知道视口下边界在哪。
-        card.addOnLayoutChangeListener { _, _, top, _, _, _, _, _, _ ->
-            canvas.bottomInset = (base.height - top + dp(10f)).toFloat()
-        }
+        control = controlState()
     }
 
     private fun controlState(): Control {
@@ -580,92 +526,6 @@ class GitPage(
             }
         }
     }
-
-    private fun controlBody(state: Control): View {
-        val column =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-            }
-        column.addView(
-            TextView(host).apply {
-                text = state.title
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(onSurface)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            },
-        )
-        if (!state.subtitle.isNullOrEmpty()) {
-            column.addView(
-                TextView(host).apply {
-                    text = state.subtitle
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(3f), 0, 0)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-            )
-        }
-        if (state.actions.isNotEmpty()) {
-            column.addView(
-                actionRow(state),
-                LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12f) },
-            )
-        }
-        return column
-    }
-
-    private fun actionRow(state: Control): View {
-        val row =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-        // 三个按钮时字号收一档，否则中文标签会被截成省略号。
-        val size = if (state.actions.size >= 3) 12.5f else 13.5f
-        state.actions.forEachIndexed { index, action ->
-            if (index > 0) row.addView(View(host), LinearLayout.LayoutParams(dp(8f), 1))
-            row.addView(
-                pillButton(action.first, index == 0 && state.filled, size) { action.second() },
-                LinearLayout.LayoutParams(0, dp(42f), 1f),
-            )
-        }
-        return row
-    }
-
-    private fun pillButton(
-        text: String,
-        filled: Boolean,
-        textSize: Float,
-        click: () -> Unit,
-    ): TextView =
-        TextView(host).apply {
-            this.text = text
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSize)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            val corner = dp(21f).toFloat()
-            if (filled) {
-                setTextColor(color(com.google.android.material.R.attr.colorOnPrimary))
-                background =
-                    GradientDrawable().apply {
-                        this.cornerRadius = corner
-                        setColor(primary)
-                    }
-            } else {
-                setTextColor(onSurface)
-                background =
-                    GradientDrawable().apply {
-                        this.cornerRadius = corner
-                        setStroke(dp(1f), withAlpha(onSurface, 0.25f))
-                    }
-            }
-            setOnClickListener { click() }
-            pressFeedback(pressedScale = 0.97f)
-        }
 
     // ---------------------------------------------------------------- 画布选择流
 
@@ -928,7 +788,7 @@ class GitPage(
                         "add" to { conflictOp("标记已解决") { Git.addFile(host.env, host.root, file) } },
                     )
                 bindRows(rows, keys)
-                detail.showDiff(text, DiffView.Mode.CONFLICT, clear = false)
+                detail.showDiff(text, DiffMode.CONFLICT, clear = false)
             },
             onError = { if (!stale(token)) detail.showLoading("读取冲突内容失败，返回重试") },
         )
@@ -975,10 +835,6 @@ class GitPage(
         commit: Git.Commit,
         current: Snapshot,
     ): List<String> = parseRefs(commit.refs).filter { current.locals.contains(it) }
-
-    private fun checkoutBranch(name: String) {
-        operate("切换到 $name") { Git.checkout(host.env, host.root, name) }
-    }
 
     /**
      * 远端管理（#96）：查看已配置的远端与 URL，添加或改写。
@@ -1325,21 +1181,6 @@ class GitPage(
         if (!writing && !busy) drainWrites()
     }
 
-    /**
-     * 递归禁掉一棵视图里所有可点的东西。
-     *
-     * ViewGroup.isEnabled=false 只影响容器自身，子按钮的 OnClickListener 照常分发，
-     * 淡出动画期间用户仍能点到过期按钮（#535）。
-     */
-    private fun disableClicks(view: View) {
-        view.isEnabled = false
-        view.isClickable = false
-        view.setOnClickListener(null)
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) disableClicks(view.getChildAt(i))
-        }
-    }
-
     private fun drainWrites() {
         val op = writeQueue.removeFirstOrNull()
         if (op == null) {
@@ -1380,7 +1221,7 @@ class GitPage(
     ) {
         val view = openDetail(label, if (result.ok) "完成" else "未能完成")
         view.showRows(emptyList())
-        view.onRowClick = null
+        view.keys = emptyMap()
         view.appendCode(result.output.ifEmpty { if (result.ok) "完成" else "没有输出" })
     }
 
@@ -1391,7 +1232,7 @@ class GitPage(
     ) {
         val view = openDetail(title)
         view.showInput(initial) { value ->
-            // 空值由 GitDetailView.showInput 就地提示（OCR low #831），能到这里的一定非空。
+            // 空值由 GitDetailPane 就地提示（OCR low #831），能到这里的一定非空。
             closeDetail()
             onDone(value)
         }
@@ -1417,19 +1258,112 @@ class GitPage(
         return true
     }
 
-    // ---------------------------------------------------------------- 工具
+    // ---------------------------------------------------------------- 界面（Compose）
 
-    private fun withAlpha(
-        color: Int,
-        factor: Float,
-    ): Int {
-        val alpha = ((color ushr 24 and 0xFF) * factor).toInt().coerceIn(0, 255)
-        return (color and 0x00FFFFFF) or (alpha shl 24)
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) {
+        val scheme = MaterialTheme.colorScheme
+        val density = LocalDensity.current
+        val bottom = with(density) { host.bottomBarHeight().toDp() }
+        var controlHeight by remember { mutableIntStateOf(0) }
+        LaunchedEffect(controlHeight) {
+            // 卡片会挡住画布底部，把遮挡高度告诉画布，它才知道视口下边界在哪。
+            canvas.bottomInset = controlHeight + with(density) { 22.dp.toPx() }
+        }
+        Box(Modifier.fillMaxSize().background(scheme.surface).padding(bottom = bottom)) {
+            if (detailOpen) {
+                GitDetailPane(
+                    state = detail,
+                    onBack = { backPage() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                GitCanvas(canvas, Modifier.fillMaxSize())
+                Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                    AnimatedContent(
+                        targetState = control,
+                        // 文案相同就不重播过渡（按钮 lambda 每次重建都是新实例，不能靠 data class 相等）。
+                        contentKey = { it?.let { c -> Triple(c.title, c.subtitle, c.actions.map { a -> a.first }) } },
+                        transitionSpec = {
+                            // 新卡从下方 8dp 淡入，旧卡同时淡出：状态切换不该是一下子换掉内容。
+                            (fadeIn(tween(Motion.PANEL_MS.toInt())) + slideInVertically { it / 4 }) togetherWith
+                                (fadeOut(tween(Motion.SETTLE_MS.toInt())) + slideOutVertically { -it / 6 })
+                        },
+                        label = "gitControl",
+                    ) { state ->
+                        if (state != null) {
+                            // 过渡期间旧卡还在淡出：禁掉它的按钮，避免点到过期操作（#535）。
+                            ControlCard(
+                                state = state,
+                                enabled = state === control,
+                                // 过渡期间旧卡也在淡出并回调高度：只认当前状态，别被旧卡覆盖（OCR medium）。
+                                onHeight = { if (state === control) controlHeight = it },
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    private fun toast(text: String) {
-        android.widget.Toast
-            .makeText(host, text, android.widget.Toast.LENGTH_SHORT)
-            .show()
+    /** 底部控制卡：标题 + 说明 + 一排胶囊按钮。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun ControlCard(
+        state: Control,
+        enabled: Boolean,
+        onHeight: (Int) -> Unit,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        Surface(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                    .onSizeChanged { onHeight(it.height) },
+            shape = RoundedCornerShape(16.dp),
+            color = scheme.surfaceContainerLow,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 14.dp)) {
+                Text(
+                    text = state.title,
+                    color = scheme.onSurface,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!state.subtitle.isNullOrEmpty()) {
+                    Text(
+                        text = state.subtitle,
+                        color = scheme.onSurfaceVariant,
+                        fontSize = 12.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                }
+                if (state.actions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // 三个按钮时字号收一档，否则中文标签会被截成省略号。
+                        val size = if (state.actions.size >= 3) 12.5f else 13.5f
+                        state.actions.forEachIndexed { index, action ->
+                            WsPillButton(
+                                text = action.first,
+                                filled = index == 0 && state.filled,
+                                fontSize = size,
+                                enabled = enabled,
+                                modifier = Modifier.weight(1f).height(42.dp),
+                            ) {
+                                action.second()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

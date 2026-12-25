@@ -1,0 +1,1763 @@
+package com.coda.mobileui.ui
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.coda.mobileui.ChangeSummary
+import com.coda.mobileui.ChatMessage
+import com.coda.mobileui.DrawerConversation
+import com.coda.mobileui.MainActivity
+import com.coda.mobileui.R
+import com.coda.mobileui.SettingsStore
+import com.coda.mobileui.ToolCall
+import com.coda.mobileui.ToolState
+import com.coda.mobileui.core.ZMessage
+import com.coda.mobileui.core.ZPart
+import com.coda.mobileui.core.ZWorkflowKit
+import com.coda.mobileui.core.ZWorkflowPhase
+import com.coda.mobileui.formatCharCount
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
+private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
+
+/** 最下方点中心相对条目顶部 = SendModeStrip 自己的 BOTTOM_DOT_CENTER_DP（旧版 16 + 58×2.5）。 */
+private const val SEND_STRIP_BOTTOM_DOT_Y_DP = SendModeView.BOTTOM_DOT_CENTER_DP
+
+/**
+ * 主界面会话页（#1136）：顶栏 / 聊天流（或空态）/ 输入区 / 模型面板 / 发送模式条。
+ *
+ * 顶栏与底部输入卡片各自套 [codaGlassSurface]：模糊跟随系统跨窗口模糊开关，
+ * 用户可在设置里按位置覆盖；不可用时退回纯表面色，与旧版纯色底一致。
+ */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainChatPage(
+    host: MainActivity,
+    state: MainUiState,
+    backdrop: LayerBackdrop,
+) {
+    val density = LocalDensity.current
+    val topInsetDp = with(density) { host.topSafeInset().toDp() }
+    val topBarHeight = topInsetDp + 56.dp
+    var composerHeight by remember { mutableStateOf(0.dp) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    SideEffect { state.keyboard = keyboard }
+    // 打开后自动聚焦输入框并唤起键盘（与旧版 250ms / 700ms 双重保险一致）
+    LaunchedEffect(Unit) {
+        if (state.initialFocusDone) return@LaunchedEffect
+        state.initialFocusDone = true
+        delay(250)
+        runCatching { state.inputFocus.requestFocus() }
+        keyboard?.show()
+        delay(450)
+        keyboard?.show()
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                val loc = coords.positionInWindow()
+                state.rootOriginWindow = Offset(loc.x, loc.y)
+            },
+    ) {
+        val contentModifier = Modifier.fillMaxSize().padding(top = topBarHeight, bottom = composerHeight)
+        if (state.chatVisible) {
+            MainChatList(host, state, contentModifier)
+        } else {
+            MainEmptyState(host, state, contentModifier)
+        }
+        // 模型面板：盖在内容区之上，但不遮顶栏（顶栏胶囊仍可点击收起）
+        if (state.modelPanelOpen) {
+            MainModelPanel(
+                host,
+                state,
+                Modifier.fillMaxSize().padding(top = topBarHeight, bottom = composerHeight),
+            )
+        }
+        // 顶栏
+        MainTopBar(host, state, backdrop, Modifier.align(Alignment.TopCenter))
+        // 输入区
+        MainComposer(
+            host = host,
+            state = state,
+            backdrop = backdrop,
+            modifier =
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .onSizeChanged { composerHeight = with(density) { it.height.toDp() } },
+        )
+        // 发送模式条（相对输入区定位，需等尺寸就绪）
+        Box(Modifier.fillMaxSize()) { MainSendModeStrip(state) }
+        // 图片预览
+        state.previewImage?.let { f -> MainImagePreview(host, state, f) }
+    }
+}
+
+/** 顶栏：菜单 / 顶栏胶囊 / 工作区，玻璃或纯表面色。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainTopBar(
+    host: MainActivity,
+    state: MainUiState,
+    backdrop: LayerBackdrop,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val blur = rememberBlurEffective(SettingsStore.KEY_BLUR_TOP_BAR)
+    val glass = rememberBlurEffective(SettingsStore.KEY_GLASS_TOP_BAR)
+    val radius = rememberBlurRadiusPx()
+    val topInsetDp = with(LocalDensity.current) { host.topSafeInset().toDp() }
+    Box(
+        modifier
+            .fillMaxWidth()
+            .codaGlassSurface(backdrop, blur, glass, RectangleShape, scheme.surface, radius)
+            .padding(top = topInsetDp)
+            .height(56.dp)
+            .padding(horizontal = 4.dp),
+    ) {
+        IconButton(
+            onClick = { host.openDrawer() },
+            modifier = Modifier.align(Alignment.CenterStart),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_menu),
+                contentDescription = stringResource(R.string.menu),
+                tint = scheme.onSurfaceVariant,
+            )
+        }
+        MainHeaderPill(
+            host = host,
+            state = state,
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 56.dp),
+        )
+        IconButton(
+            onClick = { host.openWorkspace() },
+            modifier = Modifier.align(Alignment.CenterEnd),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_folder),
+                contentDescription = stringResource(R.string.workspace),
+                tint = scheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** 顶栏胶囊：点击在「继续处理暂缓请求」与「模型面板」之间切换，长按始终开模型面板。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainHeaderPill(
+    host: MainActivity,
+    state: MainUiState,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier =
+            modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .combinedClickable(
+                    onClick = { host.headerPillClick() },
+                    onLongClick = { host.toggleModelPanel() },
+                ).background(scheme.surfaceContainerHigh.copy(alpha = 0.85f))
+                .padding(start = 14.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = state.headerPill,
+            style = MaterialTheme.typography.titleMedium,
+            color = scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 156.dp),
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_expand_more),
+            contentDescription = null,
+            tint = scheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 2.dp).size(20.dp),
+        )
+    }
+}
+
+/** 聊天流：真实消息或演示会话，自动跟随到底部。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainChatList(
+    host: MainActivity,
+    state: MainUiState,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val scrollState = rememberScrollState()
+    val store = remember(host) { SettingsStore.get(host) }
+    val demo = state.demoConversation
+    // 订阅版本号：控制器状态 / 流式增量变化时重组
+    val streamTick = state.streamRevision
+    val revision = state.revision
+    val nearThreshold = with(LocalDensity.current) { 200.dp.roundToPx() }
+    var lastForcedScroll by remember { mutableIntStateOf(0) }
+    // 内容变化后的自动跟随（可在设置里关闭 chatAutoScroll）：发送时强制到底，否则只在近底时跟随
+    LaunchedEffect(revision, streamTick, state.followRevision, state.scrollToBottom) {
+        if (!store.chatAutoScroll) return@LaunchedEffect
+        val force = state.scrollToBottom != lastForcedScroll
+        lastForcedScroll = state.scrollToBottom
+        // 等这一帧布局完，maxValue 才是新内容的高度
+        withFrameNanos { }
+        val nearBottom = scrollState.maxValue - scrollState.value <= nearThreshold
+        if (force || nearBottom) scrollState.animateScrollTo(scrollState.maxValue)
+    }
+    // 主会话消息变化时增量写搜索索引（子代理会话由半屏自己渲染、不写）
+    LaunchedEffect(revision) {
+        if (demo == null || host.zc.currentSessionId != null) host.indexCurrentSession()
+    }
+    val messagesOrDemo =
+        if (demo != null && host.zc.currentSessionId == null) {
+            emptyList()
+        } else {
+            host.zc.messages.toList()
+        }
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(top = 8.dp, bottom = 8.dp),
+    ) {
+        if (demo != null && host.zc.currentSessionId == null) {
+            MainDemoConversation(demo)
+        } else {
+            messagesOrDemo.forEach { message ->
+                MainRealMessage(host, state, message, contentColor = scheme.onSurface)
+            }
+            host.effectiveTodos().takeIf { it.isNotEmpty() }?.let { todos ->
+                MainTodoCard(todos)
+            }
+            if (host.zc.running && !host.turnHasReasoning()) {
+                MainRunningIndicator(host, state, scheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** 演示会话（旧版 onRestoreInstanceState 恢复的本地草稿 id）：气泡 / 回复 / 工具 / 变更卡。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainDemoConversation(conversation: DrawerConversation) {
+    val scheme = MaterialTheme.colorScheme
+    conversation.messages.forEach { message ->
+        if (message.fromUser) {
+            MainUserBubble(message.text)
+        } else {
+            MainAssistantText(message.text)
+        }
+        message.tools.forEach { tool ->
+            MainDemoToolRow(tool)
+        }
+        message.changes?.let { changes -> MainChangeCard(changes) }
+    }
+}
+
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainDemoToolRow(tool: ToolCall) {
+    val scheme = MaterialTheme.colorScheme
+    MainToolRowFrame(
+        iconRes =
+            com.coda.mobileui.ui
+                .toolIconRes(tool.name),
+        name =
+            com.coda.mobileui.ui
+                .toolLabelRes(tool.name),
+        summary = tool.summary,
+        detail =
+            when (tool.state) {
+                ToolState.RUNNING -> stringResource(R.string.tool_state_running)
+                ToolState.FAILED -> stringResource(R.string.tool_state_failed)
+                ToolState.DONE -> ""
+            },
+        tint = scheme.onSurfaceVariant,
+        onClick = null,
+    )
+}
+
+/** 一条真实消息：用户气泡 / AI 思考块 + 正文 + 工具组 + 工作流卡。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainRealMessage(
+    host: MainActivity,
+    state: MainUiState,
+    message: ZMessage,
+    contentColor: Color,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val fullText = message.text()
+    val tools = message.parts.filterIsInstance<ZPart.ToolPart>()
+    val partReasoning = message.parts.filterIsInstance<ZPart.Reasoning>().joinToString("") { it.text }
+    val liveRs = host.liveReasoning[message.id]?.toString()
+    val files = message.parts.filterIsInstance<ZPart.FilePart>()
+    if (fullText.isEmpty() && tools.isEmpty() && partReasoning.isEmpty() && liveRs == null && files.isEmpty()) {
+        return
+    }
+    if (message.role == "user") {
+        MainUserBubble(fullText)
+        files.forEach { f -> MainAttachmentRow(host, f) }
+        return
+    }
+    val displayReasoning = if (liveRs != null && liveRs.length > partReasoning.length) liveRs else partReasoning
+    if (displayReasoning.isNotEmpty()) {
+        val reasoningStreaming = host.zc.running && liveRs != null && liveRs.length > partReasoning.length
+        MainReasoningBlock(host, state, message.id, displayReasoning, reasoningStreaming)
+    }
+    val streaming = host.liveText[message.id]?.toString()
+    val display = if (streaming != null && streaming.length > fullText.length) streaming else fullText
+    MainAssistantText(display, contentColor)
+    // 工作流工具始终单独成卡；普通工具两个以上折叠成一组
+    val workflowTools = tools.filter { ZWorkflowKit.isWorkflowTool(it.tool) }
+    val plainTools = tools.filter { !ZWorkflowKit.isWorkflowTool(it.tool) }
+    val collapseTools = plainTools.size >= 2
+    val expanded = state.expandedTools[message.id] == true
+    if (collapseTools) {
+        Text(
+            text = if (expanded) "收起 ${plainTools.size} 个工具" else "调用 ${plainTools.size} 个工具",
+            fontSize = 13.sp,
+            color = scheme.onSurfaceVariant,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable {
+                        val open = state.expandedTools[message.id] == true
+                        state.expandedTools[message.id] = !open
+                    }.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+    }
+    if (!collapseTools || expanded) {
+        plainTools.forEach { tool ->
+            MainToolRow(host, tool)
+        }
+    }
+    workflowTools.forEach { tool ->
+        MainWorkflowCard(host, tool)
+    }
+}
+
+/** 用户消息气泡（右对齐）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainUserBubble(text: String) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 48.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        if (text.isNotEmpty()) {
+            Text(
+                text = text,
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
+                color = scheme.onSurface,
+                modifier =
+                    Modifier
+                        .widthIn(max = 300.dp)
+                        .background(scheme.surfaceContainerHigh, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
+    }
+}
+
+/** AI 回复正文：Markdown 渲染（加粗、行内代码等由 markdownAnnotated 处理）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainAssistantText(
+    text: String,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    val style =
+        TextStyle(
+            color = color,
+            fontSize = 15.sp,
+            lineHeight = 22.sp,
+        )
+    val annotated =
+        remember(text, color) {
+            markdownAnnotated(text = if (text.isEmpty()) "…" else text, renderEnabled = true, baseStyle = style)
+        }
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 48.dp, top = 4.dp, bottom = 4.dp)) {
+        Text(
+            text = annotated,
+            style = style,
+            modifier = Modifier.widthIn(max = 320.dp).padding(vertical = 6.dp),
+        )
+    }
+}
+
+/** 思考块：一行标题 + 用时 + 折叠箭头，无底色，点开看思考正文。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainReasoningBlock(
+    host: MainActivity,
+    state: MainUiState,
+    messageId: String,
+    text: String,
+    streaming: Boolean,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val neutral = scheme.onSurfaceVariant
+    val collapsed = state.reasoningCollapsed[messageId] ?: true
+    val start =
+        remember(messageId) {
+            host.reasoningStart.getOrPut(messageId) { host.reasoningStartFallback() }
+        }
+    // 完成时间只在思考结束后记（与旧版「完成态首次渲染时 getOrPut」同口径，OCR medium）：
+    // 流式期间就写会把开始时间当成完成时间，最终「思考完成 X.Xs」显示成 ~0s。
+    val doneAt =
+        if (streaming) {
+            null
+        } else {
+            remember(messageId) { host.reasoningDone.getOrPut(messageId) { System.currentTimeMillis() } }
+        }
+    val elapsed by
+        produceState(
+            initialValue = ((doneAt ?: System.currentTimeMillis()) - start).coerceAtLeast(0L),
+            streaming,
+            messageId,
+        ) {
+            while (streaming) {
+                value = (System.currentTimeMillis() - start).coerceAtLeast(0L)
+                delay(100)
+            }
+            if (doneAt != null) value = (doneAt - start).coerceAtLeast(0L)
+        }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp).padding(bottom = 4.dp)) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable {
+                        val nowCollapsed = state.reasoningCollapsed[messageId] ?: true
+                        state.reasoningCollapsed[messageId] = !nowCollapsed
+                    },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (streaming) {
+                LatticeLoader(
+                    modifier = Modifier.padding(end = 10.dp),
+                    color = neutral,
+                    animating = true,
+                )
+            }
+            Text(
+                text = stringResource(if (streaming) R.string.reasoning_running else R.string.reasoning_done),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = neutral,
+            )
+            Text(
+                text = host.fmtDur(elapsed),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = neutral,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+            val rotation by androidx.compose.animation.core.animateFloatAsState(
+                targetValue = if (collapsed) 0f else 180f,
+                animationSpec =
+                    androidx.compose.animation.core
+                        .tween(
+                            com.coda.mobileui.Motion.QUICK
+                                .toInt(),
+                        ),
+                label = "reasoning-chevron",
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_expand_more),
+                contentDescription = null,
+                tint = neutral,
+                modifier = Modifier.padding(start = 2.dp).size(18.dp).rotate(rotation),
+            )
+        }
+        if (!collapsed) {
+            Text(
+                text = text,
+                fontSize = 13.sp,
+                color = neutral,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+/** 「正在生成…」指示行：点阵脉冲 + 文字。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainRunningIndicator(
+    host: MainActivity,
+    state: MainUiState,
+    neutral: Color,
+) {
+    val since = remember(state.runningSince) { state.runningSince ?: host.reasoningStartFallback() }
+    val elapsed by
+        produceState(initialValue = System.currentTimeMillis() - since, since) {
+            while (true) {
+                value = System.currentTimeMillis() - since
+                delay(100)
+            }
+        }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LatticeLoader(modifier = Modifier.padding(end = 8.dp), color = neutral, animating = true)
+        Text(
+            text = "正在生成… (${host.fmtDur(elapsed)})",
+            fontSize = 12.sp,
+            color = neutral,
+        )
+    }
+}
+
+/** 工具调用行：图标 + 名称 + 摘要 + 状态，点击打开详情或子代理。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainToolRow(
+    host: MainActivity,
+    tool: ZPart.ToolPart,
+) {
+    val scheme = MaterialTheme.colorScheme
+    MainToolRowFrame(
+        iconRes = host.toolIcon(tool.tool),
+        name = host.toolLabel(tool.tool),
+        summary = (tool.output ?: tool.input ?: "").take(160),
+        detail =
+            when (tool.status) {
+                "running", "scheduled" -> stringResource(R.string.tool_state_running)
+                "error", "denied" -> stringResource(R.string.tool_state_failed)
+                else -> ""
+            },
+        tint = scheme.onSurfaceVariant,
+        onClick = {
+            if (ZWorkflowKit.isAgentTool(tool.tool)) {
+                host.showSubagentSheet(tool)
+            } else {
+                host.showToolDetail(tool)
+            }
+        },
+    )
+}
+
+/** 工具行的公共骨架（真实工具与演示工具共用）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainToolRowFrame(
+    iconRes: Int,
+    name: String,
+    summary: String,
+    detail: String,
+    tint: Color,
+    onClick: (() -> Unit)?,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = name,
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 8.dp).widthIn(max = 160.dp),
+        )
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.labelMedium,
+            color = scheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.MiddleEllipsis,
+            modifier = Modifier.padding(start = 8.dp).weight(1f),
+        )
+        if (detail.isNotEmpty()) {
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 8.dp).widthIn(max = 160.dp),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 工作流卡
+
+/** 工作流卡：状态点 + 名称 + 状态词 + 阶段时间轴 + 当前步骤 + 实时动态。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainWorkflowCard(
+    host: MainActivity,
+    tool: ZPart.ToolPart,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val run = host.zc.workflowRunForToolCall(tool.callId)
+    val snapshot = host.codaWorkflowText(tool)
+    val phases = ZWorkflowKit.parsePhases(snapshot)
+    val current = ZWorkflowKit.currentPhase(phases)
+    val running =
+        run?.status == "running" || run?.status == "pending" ||
+            tool.status == "running" || tool.status == "scheduled"
+    val neutral = scheme.onSurfaceVariant
+    val primary = scheme.primary
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+                .clickable { host.showWorkflowSheet(tool) }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusMark(
+                status = MainWorkflowStatus.markState(run?.status, tool.status),
+                inkColor = if (running) primary else neutral,
+            )
+            Text(
+                text = ZWorkflowKit.workflowToolLabel(tool.tool),
+                fontSize = 12.sp,
+                color = neutral,
+                modifier = Modifier.padding(start = 8.dp, end = 6.dp),
+            )
+            Text(
+                text = run?.name ?: tool.title?.takeIf { it.isNotEmpty() } ?: "工作流",
+                fontSize = 13.sp,
+                color = scheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = MainWorkflowStatus.statusWord(run?.status, tool.status),
+                fontSize = 12.sp,
+                color = neutral,
+            )
+        }
+        if (phases.isEmpty()) {
+            Text(
+                text = "等待阶段信息，内核上报后出现时间轴",
+                fontSize = 12.sp,
+                color = neutral,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        } else {
+            MainWorkflowTimeline(phases, primary = primary, neutral = neutral, onSurface = scheme.onSurface)
+            Text(
+                text = MainWorkflowStatus.currentStepText(phases, current, snapshot),
+                fontSize = 12.sp,
+                color = primary,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+        host.zc.liveOfWorkflow(run?.runId)?.let { live ->
+            Text(
+                text = live.line,
+                fontSize = 12.sp,
+                color = neutral,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        if (run != null && !running && host.zc.liveOfWorkflow(run.runId)?.resumable == true) {
+            Text(
+                text = "已停止 · 可以继续",
+                fontSize = 12.sp,
+                color = primary,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+/** 工作流时间轴：状态点 + 竖线 + 步骤名 + 状态词，每行 30dp。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainWorkflowTimeline(
+    phases: List<ZWorkflowPhase>,
+    primary: Color,
+    neutral: Color,
+    onSurface: Color,
+) {
+    Column(Modifier.padding(top = 8.dp)) {
+        phases.forEachIndexed { i, ph ->
+            Row(Modifier.fillMaxWidth().height(30.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(22.dp).height(30.dp), contentAlignment = Alignment.Center) {
+                    if (i < phases.size - 1) {
+                        Box(
+                            Modifier
+                                .width(2.dp)
+                                .height(30.dp)
+                                .background(neutral.copy(alpha = 0.35f)),
+                        )
+                    }
+                    StatusMark(
+                        status = ZWorkflowKit.phaseMarkState(ph.state),
+                        inkColor = if (ph.isCurrent) primary else neutral,
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "${ph.index}. ${ph.name}",
+                        fontSize = 13.sp,
+                        color = if (ph.isCurrent) onSurface else neutral,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val bits = mutableListOf(ZWorkflowKit.phaseStateLabel(ph.state))
+                    if (ph.rounds > 1) bits += "第 ${ph.rounds} 轮"
+                    val progress = ZWorkflowKit.stepProgressLabel(ph)
+                    if (progress.isNotEmpty()) bits += progress
+                    if (ph.duration.isNotEmpty()) bits += ph.duration
+                    Text(
+                        text = bits.joinToString(" · "),
+                        fontSize = 11.sp,
+                        color = neutral,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 工作流卡片的纯展示逻辑（工作流半屏与主界面卡共用）。 */
+object MainWorkflowStatus {
+    fun statusWord(
+        runStatus: String?,
+        toolStatus: String,
+    ): String =
+        if (runStatus != null) {
+            ZWorkflowKit.runStatusLabel(runStatus)
+        } else {
+            ZWorkflowKit.toolStatusLabel(toolStatus)
+        }
+
+    fun markState(
+        runStatus: String?,
+        toolStatus: String,
+    ): String =
+        when {
+            runStatus == "running" || runStatus == "pending" -> "running"
+            runStatus == "completed" -> "done"
+            runStatus == "errored" -> "failed"
+            runStatus == "stopped" -> "cancelled"
+            toolStatus == "running" || toolStatus == "scheduled" -> "running"
+            toolStatus == "error" || toolStatus == "denied" -> "failed"
+            else -> "done"
+        }
+
+    fun currentStepText(
+        phases: List<ZWorkflowPhase>,
+        current: ZWorkflowPhase?,
+        text: String?,
+    ): String {
+        if (current == null) return "当前步骤：等待阶段上报"
+        val actors = ZWorkflowKit.parseActors(text)
+        val active = ZWorkflowKit.activeActorCount(actors, current)
+        val bits =
+            mutableListOf(
+                "当前步骤 ${current.index}/${phases.size}",
+                current.name,
+                ZWorkflowKit.phaseStateLabel(current.state),
+            )
+        val progress = ZWorkflowKit.stepProgressLabel(current)
+        if (progress.isNotEmpty()) bits += progress
+        if (active > 0) bits += "$active 个子智能体在跑"
+        return bits.joinToString(" · ")
+    }
+}
+
+// ---------------------------------------------------------------- 待办卡
+
+/** 待办卡片：最多 12 项，每项状态点 + 文本（完成划删除线）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+fun MainTodoCard(todos: List<com.coda.mobileui.core.ZParse.ZTodo>) {
+    val scheme = MaterialTheme.colorScheme
+    val neutral = scheme.onSurfaceVariant
+    val primary = scheme.primary
+    val done = todos.count { it.status == "completed" }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 8.dp)
+            .background(scheme.surfaceContainerLow, RoundedCornerShape(28.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = "待办 · $done/${todos.size} 已完成",
+            fontSize = 12.sp,
+            color = neutral,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
+        todos.take(12).forEach { t ->
+            val st =
+                when (t.status) {
+                    "completed" -> "done"
+                    "in_progress" -> "running"
+                    "cancelled" -> "cancelled"
+                    "failed" -> "failed"
+                    else -> "pending"
+                }
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                StatusMark(
+                    status = st,
+                    inkColor = if (st == "running") primary else neutral,
+                    modifier = Modifier.padding(top = 2.dp, end = 9.dp).size(17.dp),
+                )
+                MainTodoText(t, st, neutral, scheme.onSurface, Modifier.weight(1f))
+            }
+        }
+        if (todos.size > 12) {
+            Text(
+                text = "… 还有 ${todos.size - 12} 项",
+                fontSize = 12.sp,
+                color = neutral,
+            )
+        }
+    }
+}
+
+/** 待办文本：刚完成时 180ms 后再划删除线（对齐原版入场动画）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainTodoText(
+    todo: com.coda.mobileui.core.ZParse.ZTodo,
+    st: String,
+    neutral: Color,
+    onSurface: Color,
+    modifier: Modifier = Modifier,
+) {
+    var struck by remember(todo.content, st) { mutableStateOf(false) }
+    LaunchedEffect(todo.content, st) {
+        if (st == "done") {
+            delay(180)
+            struck = true
+        } else {
+            struck = false
+        }
+    }
+    Text(
+        text = todo.content,
+        fontSize = 13.sp,
+        color = if (st == "done" || st == "cancelled") neutral else onSurface,
+        textDecoration = if (struck) androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
+        modifier = modifier,
+    )
+}
+
+// ---------------------------------------------------------------- 附件 / 变更卡
+
+/** 用户消息里的附件行：缩略图/图标 + 文件名 + 大小；图片点击全屏预览。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainAttachmentRow(
+    host: MainActivity,
+    f: ZPart.FilePart,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val neutral = scheme.onSurfaceVariant
+    val isImage = f.mime.startsWith("image/")
+    var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(f.url) {
+        val url = f.url
+        if (url.isEmpty()) return@LaunchedEffect
+        if (!url.startsWith("zcode-artifact://")) {
+            if (java.io.File(url).exists()) {
+                bitmap = withContext(Dispatchers.IO) { host.decodeSampledFile(url, 128) }
+            }
+            return@LaunchedEffect
+        }
+        host.zc.readAttachment(url) { ok, bytes ->
+            if (ok && bytes != null) {
+                // 解码采样是 CPU/内存密集操作，别在回调所在的主线程做（OCR medium）。
+                scope.launch {
+                    val bmp = withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) }
+                    if (bmp != null) bitmap = bmp
+                }
+            }
+        }
+    }
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Row(
+            modifier =
+                Modifier
+                    .padding(end = 16.dp)
+                    .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+                    .then(
+                        if (isImage) {
+                            Modifier.clickable { host.openImagePreview(f) }
+                        } else {
+                            Modifier
+                        },
+                    ).padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val bmp = bitmap
+            if (isImage && bmp != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(36.dp).clip(RoundedCornerShape(4.dp)),
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_file),
+                    contentDescription = null,
+                    tint = neutral,
+                    modifier = Modifier.size(36.dp).padding(8.dp),
+                )
+            }
+            Column(Modifier.padding(start = 8.dp)) {
+                Text(
+                    text = f.filename,
+                    fontSize = 13.sp,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
+                    modifier = Modifier.widthIn(max = 180.dp),
+                )
+                val dims = if (isImage && f.width > 0) " · ${f.width}×${f.height}" else ""
+                Text(
+                    text = host.fmtSize(f.sizeBytes) + dims,
+                    fontSize = 11.sp,
+                    color = neutral,
+                )
+            }
+        }
+    }
+}
+
+/** 变更摘要卡片：标题 + 每个文件的增减 + 合计。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainChangeCard(changes: ChangeSummary) {
+    val scheme = MaterialTheme.colorScheme
+    val neutral = scheme.onSurfaceVariant
+    val addedColor = colorResource(R.color.change_added)
+    val removedColor = colorResource(R.color.change_removed)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp)
+            .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                painter = painterResource(R.drawable.ic_file),
+                contentDescription = null,
+                tint = neutral,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = changes.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = scheme.onSurface,
+                modifier = Modifier.padding(start = 8.dp).weight(1f),
+            )
+        }
+        Column(Modifier.padding(top = 6.dp)) {
+            changes.files.forEach { file ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = file.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.MiddleEllipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "+" + formatCharCount(file.added),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = addedColor,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                    Text(
+                        text = "-" + formatCharCount(file.removed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = removedColor,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
+            }
+        }
+        val added = changes.files.sumOf { it.added }
+        val removed = changes.files.sumOf { it.removed }
+        Text(
+            text =
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = addedColor)) { append("+${formatCharCount(added)}") }
+                    append(" ")
+                    withStyle(SpanStyle(color = removedColor)) { append("-${formatCharCount(removed)}") }
+                },
+            style = MaterialTheme.typography.labelSmall,
+            color = neutral,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+}
+
+// ---------------------------------------------------------------- 空态 / 工作区选择
+
+/** 空态：中间的工作区选择器（最近工作区 / 创建工作区 / 选择其他目录）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainEmptyState(
+    host: MainActivity,
+    state: MainUiState,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val chosen = state.composerWorkspace
+    val recents =
+        remember(state.revision, chosen) {
+            if (chosen == null) host.recentWorkspaces() else emptyList()
+        }
+    Column(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (chosen != null) {
+            Text(
+                text = java.io.File(chosen).name,
+                style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurfaceVariant,
+            )
+            MainPickerRow(host, state, stringResource(R.string.workspace_pick_title)) { host.selectWorkspace(null) }
+            return@Column
+        }
+        Spacer(Modifier.height(14.dp))
+        if (state.creatingWorkspace) {
+            // 原地换成输入框（「创建工作区」行与输入框），不另开弹层
+            MainCreateWorkspaceEditor(host, state)
+            return@Column
+        }
+        recents.forEach { path ->
+            MainPickerRow(host, state, java.io.File(path).name) { host.selectWorkspace(path) }
+        }
+        MainPickerRow(host, state, stringResource(R.string.workspace_create), accent = true) {
+            host.beginCreateWorkspace()
+        }
+        MainPickerRow(host, state, stringResource(R.string.pick_other_directory)) {
+            host.showWorkspaceBrowseSheet()
+        }
+    }
+}
+
+/** 空态里的一行可选文本。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainPickerRow(
+    host: MainActivity,
+    state: MainUiState,
+    text: String,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = text,
+        fontSize = 15.sp,
+        color = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 10.dp, vertical = 12.dp),
+    )
+}
+
+/** 「创建工作区」原地输入：输入框 + 创建行（与旧版原地变换一致）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainCreateWorkspaceEditor(
+    host: MainActivity,
+    state: MainUiState,
+) {
+    val focus =
+        remember {
+            androidx.compose.ui.focus
+                .FocusRequester()
+        }
+    var name by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        focus.requestFocus()
+        state.keyboard?.show()
+    }
+    MainSheetTextField(
+        value = name,
+        onValueChange = { name = it },
+        hint = stringResource(R.string.workspace_create),
+        singleLine = true,
+        onSubmit = { host.createWorkspace(name) },
+        modifier = Modifier.focusRequester(focus),
+    )
+    MainPickerRow(host, state, stringResource(R.string.workspace_create), accent = true) {
+        host.createWorkspace(name)
+    }
+}
+
+// ---------------------------------------------------------------- 输入区
+
+/** 底部输入区：斜杠命令建议 + 玻璃输入卡片（附件 chips / Markdown 输入框 / 附件与发送按钮）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainComposer(
+    host: MainActivity,
+    state: MainUiState,
+    backdrop: LayerBackdrop,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val blur = rememberBlurEffective(SettingsStore.KEY_BLUR_BOTTOM_BAR)
+    val glass = rememberBlurEffective(SettingsStore.KEY_GLASS_BOTTOM_BAR)
+    val radius = rememberBlurRadiusPx()
+    val topBorder =
+        Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+            .padding(start = 12.dp, top = 4.dp, end = 12.dp, bottom = 12.dp)
+    Column(modifier.then(topBorder)) {
+        val commands = mainSlashSuggestions(host, state)
+        if (commands != null) {
+            MainSlashPanel(host, commands)
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .codaGlassSurface(backdrop, blur, glass, RoundedCornerShape(28.dp), scheme.surfaceContainer, radius),
+        ) {
+            Column(Modifier.padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 6.dp)) {
+                // 待发送附件 chips
+                if (state.attachments.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(start = 6.dp, top = 6.dp, end = 6.dp),
+                    ) {
+                        state.attachments.toList().forEach { att ->
+                            MainAttachChip(host, att)
+                        }
+                    }
+                }
+                // 输入框（Markdown 预览可关）
+                Box(Modifier.fillMaxWidth().padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = 6.dp)) {
+                    if (state.input.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.composer_hint),
+                            fontSize = 16.sp,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    MarkdownEditor(
+                        value = state.input,
+                        onValueChange = { host.onInputChange(it) },
+                        renderEnabled = state.inputRenderEnabled,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp, max = 140.dp)
+                                .focusRequester(state.inputFocus),
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { host.attachFiles() }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = stringResource(R.string.attach),
+                            tint = scheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    MainSendButton(host, state)
+                }
+            }
+        }
+    }
+}
+
+/** 待发送附件 chip：文件图标 + 名称 + 大小 + 移除按钮。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainAttachChip(
+    host: MainActivity,
+    att: MainAttachment,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val neutral = scheme.onSurfaceVariant
+    Row(
+        modifier =
+            Modifier
+                .padding(end = 6.dp)
+                .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
+                .padding(start = 10.dp, top = 6.dp, end = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_file),
+            contentDescription = null,
+            tint = neutral,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = att.name,
+            fontSize = 12.sp,
+            color = scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.MiddleEllipsis,
+            modifier = Modifier.padding(start = 6.dp, end = 4.dp).widthIn(max = 150.dp),
+        )
+        Text(
+            text = host.fmtSize(att.sizeBytes),
+            fontSize = 11.sp,
+            color = neutral,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_close_lucide),
+            contentDescription = null,
+            tint = neutral,
+            modifier =
+                Modifier
+                    .padding(start = 8.dp)
+                    .size(14.dp)
+                    .clickable { host.removeAttachment(att) },
+        )
+    }
+}
+
+/** 发送按钮：轻点发送；长按 360ms 浮出模式条（上下拖选、松手发送或取消）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainSendButton(
+    host: MainActivity,
+    state: MainUiState,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val mode = state.sendMode
+    val rowStepPx = with(LocalDensity.current) { SendModeView.ROW_STEP_DP.dp.toPx() }
+    var pressed by remember { mutableStateOf(false) }
+    var pressY by remember { mutableFloatStateOf(0f) }
+    // 长按 360ms 后露出模式条（按下期间没有触摸事件也会到点触发）
+    LaunchedEffect(pressed, mode.visible) {
+        if (pressed && !mode.visible) {
+            delay(360)
+            if (pressed) {
+                mode.show()
+                state.sendCancelling = mode.isCancelling
+            }
+        }
+    }
+    val cancelling = state.sendCancelling
+    val bg = if (cancelling) Color(0xFFD9453D) else scheme.primary
+    val fg = if (cancelling) Color.White else scheme.onPrimary
+    val iconRes = if (mode.visible) R.drawable.ic_close_lucide else R.drawable.ic_arrow_up
+    // 记录按钮中心（相对会话页根节点）供模式条定位。boundsInRoot 是相对窗口的，
+    // 根节点自身在窗口里的偏移在 MainChatPage 里换算。
+    Box(
+        modifier =
+            Modifier
+                .size(48.dp)
+                .onBoundsInRoot { center -> state.sendButtonCenterWindow = center }
+                .alpha(if (state.sendEnabled) 1f else 0.4f)
+                .background(bg, CircleShape)
+                .then(
+                    Modifier.pointerInputSend(
+                        onDown = {
+                            mode.setSelected(host.defaultSendModeIndex())
+                            mode.beginDrag()
+                            pressed = true
+                            pressY = it
+                        },
+                        onMove = { y ->
+                            if (mode.visible) {
+                                mode.updateDrag(y - pressY, rowStepPx)
+                                state.sendCancelling = mode.isCancelling
+                            }
+                        },
+                        onUp = {
+                            pressed = false
+                            if (mode.visible) {
+                                val abort = state.sendCancelling
+                                mode.hide()
+                                state.sendCancelling = false
+                                val selected = mode.selectedIndex
+                                if (!abort) host.sendMessage(SendModeView.MODES[selected])
+                            } else {
+                                host.sendMessage(SendModeView.MODES[host.defaultSendModeIndex()])
+                            }
+                            mode.endDrag()
+                        },
+                        onCancel = {
+                            pressed = false
+                            mode.hide()
+                            state.sendCancelling = false
+                            mode.endDrag()
+                        },
+                    ),
+                ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = stringResource(R.string.send),
+            tint = fg,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+/** 发送按钮的长按拖动手势（按下 / 移动 / 抬手 / 取消）。 */
+private fun Modifier.pointerInputSend(
+    onDown: (Float) -> Unit,
+    onMove: (Float) -> Unit,
+    onUp: () -> Unit,
+    onCancel: () -> Unit,
+): Modifier =
+    this.then(
+        Modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                onDown(down.position.y)
+                var cancelled = false
+                var completed = false
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        // Compose 没有 PointerEventType.Cancel：取消手势表现为指针从事件里
+                        // 消失（系统 ACTION_CANCEL / 被父级接管）或已被别人消费（OCR medium）。
+                        // 这两种都与旧 View 的 ACTION_CANCEL 同口径只收起模式条，不能当抬手发送。
+                        if (change == null || change.isConsumed) {
+                            cancelled = true
+                            break
+                        }
+                        if (!change.pressed) break
+                        onMove(change.position.y)
+                        event.changes.forEach { it.consume() }
+                    }
+                    completed = true
+                } finally {
+                    if (completed && !cancelled) onUp() else onCancel()
+                }
+            }
+        },
+    )
+
+/** 斜杠命令建议：输入以「/」开头且还没打空格时浮在输入区上方，返回匹配的命令列表（null = 不显示）。 */
+@Composable
+private fun mainSlashSuggestions(
+    host: MainActivity,
+    state: MainUiState,
+): List<com.coda.mobileui.core.ZSlashCommand>? {
+    val text = state.input
+    val query =
+        when {
+            !text.startsWith("/") -> null
+            text.contains(' ') || text.contains('\n') -> null
+            else -> text.substring(1)
+        }
+    if (query == null) return null
+    // revision 变化（控制器状态刷新，比如命令表刚加载完）就重读并重算
+    val revision = state.revision
+    val matched =
+        remember(revision, query) {
+            if (host.zc.slashCommands.isEmpty()) {
+                emptyList()
+            } else {
+                host.zc.slashCommands
+                    .filter { it.name.startsWith(query, true) }
+                    .take(8)
+            }
+        }
+    if (matched.isEmpty()) return null
+    return matched
+}
+
+/** 斜杠命令面板：最近使用 + 命令 + 「输入搜索…」提示。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainSlashPanel(
+    host: MainActivity,
+    commands: List<com.coda.mobileui.core.ZSlashCommand>,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val store = remember(host) { SettingsStore.get(host) }
+    val onSurface = scheme.onSurface
+    val secondary = scheme.onSurfaceVariant
+    val recent =
+        store.slashRecent
+            .mapNotNull { n -> commands.find { it.name == n } }
+            .take(2)
+    val others = commands.filter { c -> recent.none { it.name == c.name } }.take(6)
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = scheme.surfaceContainerHigh,
+        tonalElevation = 8.dp,
+    ) {
+        Column(Modifier.padding(vertical = 4.dp)) {
+            if (recent.isNotEmpty()) {
+                SlashGroupTitle("最近使用", secondary)
+                recent.forEach { SlashCommandRow(host, it, R.drawable.ic_clock, onSurface, secondary) }
+            }
+            if (others.isNotEmpty()) {
+                SlashGroupTitle("命令", secondary)
+                others.forEach { SlashCommandRow(host, it, R.drawable.ic_command, onSurface, secondary) }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(secondary.copy(alpha = 28f / 255f)))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_search),
+                    contentDescription = null,
+                    tint = secondary,
+                    modifier = Modifier.padding(end = 8.dp).size(13.dp),
+                )
+                Text(text = "输入搜索…", fontSize = 12.sp, color = secondary)
+            }
+        }
+    }
+}
+
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun SlashGroupTitle(
+    title: String,
+    color: Color,
+) {
+    Text(
+        text = title,
+        fontSize = 12.sp,
+        color = color,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp, bottom = 2.dp),
+    )
+}
+
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun SlashCommandRow(
+    host: MainActivity,
+    cmd: com.coda.mobileui.core.ZSlashCommand,
+    iconRes: Int,
+    onSurface: Color,
+    secondary: Color,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable { host.insertSlashCommand(cmd.name) }
+                .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = secondary,
+            modifier = Modifier.padding(end = 12.dp).size(17.dp),
+        )
+        Text(
+            text = "/" + cmd.name,
+            fontSize = 15.sp,
+            color = onSurface,
+            maxLines = 1,
+        )
+        if (cmd.description.isNotEmpty()) {
+            Text(
+                text = cmd.description,
+                fontSize = 12.sp,
+                color = secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 10.dp).weight(1f),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 图片预览
+
+/** 图片预览：全屏黑底、点按关闭；按屏幕尺寸采样解码（#676）。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun MainImagePreview(
+    host: MainActivity,
+    state: MainUiState,
+    f: ZPart.FilePart,
+) {
+    var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
+    var message by remember(f.url) { mutableStateOf("正在加载图片…") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(f.url) {
+        suspend fun decode(bytes: ByteArray?): Bitmap? {
+            if (bytes == null) {
+                message = "图片不可用，可能已过期或未妥善保存"
+                return null
+            }
+            val target = maxOf(host.resources.displayMetrics.widthPixels, host.resources.displayMetrics.heightPixels)
+            // 大图采样解码放 IO 线程，避免主线程卡顿（OCR medium）。
+            val bmp = withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull() }
+            if (bmp == null) message = "图片解码失败"
+            return bmp
+        }
+        val url = f.url
+        if (url.startsWith("zcode-artifact://")) {
+            host.zc.readAttachment(url) { ok, bytes ->
+                scope.launch {
+                    val bmp = decode(if (ok) bytes else null)
+                    if (bmp != null) bitmap = bmp
+                }
+            }
+        } else if (java.io.File(url).exists()) {
+            val bytes = withContext(Dispatchers.IO) { runCatching { java.io.File(url).readBytes() }.getOrNull() }
+            val bmp = decode(bytes)
+            if (bmp != null) bitmap = bmp
+        } else {
+            message = "图片不可用，本地文件已清理"
+        }
+    }
+    Dialog(
+        onDismissRequest = { host.closeImagePreview() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .clickable { host.closeImagePreview() },
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = bitmap
+            if (bmp != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(text = message, color = Color.White, textAlign = TextAlign.Center)
+            }
+        }
+    }
+}
+
+/** 工具图标（与旧 MainActivity.toolIcon 一致，供演示会话共用）。 */
+internal fun toolIconRes(name: String): Int =
+    when (name) {
+        "Bash" -> R.drawable.ic_tool_bash
+        "Read" -> R.drawable.ic_tool_read
+        "Write" -> R.drawable.ic_tool_write
+        "Edit" -> R.drawable.ic_tool_edit
+        "Glob" -> R.drawable.ic_tool_glob
+        "Grep" -> R.drawable.ic_tool_grep
+        "Agent" -> R.drawable.ic_tool_agent
+        "TodoWrite" -> R.drawable.ic_tool_todo_write
+        "TodoRead" -> R.drawable.ic_tool_todo_read
+        "WebFetch" -> R.drawable.ic_tool_web_fetch
+        "WebSearch" -> R.drawable.ic_tool_web_search
+        "Skill" -> R.drawable.ic_tool_skill
+        "AskUserQuestion" -> R.drawable.ic_tool_ask
+        "TaskOutput" -> R.drawable.ic_tool_task_output
+        "ApplyPatch" -> R.drawable.ic_tool_patch
+        else -> R.drawable.ic_tool_other
+    }
+
+/** 工具名中文短名（与旧 MainActivity.toolLabel 一致，供演示会话共用）。 */
+internal fun toolLabelRes(name: String): String =
+    when (name) {
+        "Bash" -> "运行命令"
+        "Read" -> "读取文件"
+        "Write" -> "写入文件"
+        "Edit" -> "编辑文件"
+        "Glob" -> "查找文件"
+        "Grep" -> "搜索内容"
+        "Agent" -> "子代理"
+        "TodoWrite" -> "更新任务"
+        "TodoRead" -> "查看任务"
+        "WebFetch" -> "抓取网页"
+        "WebSearch" -> "联网搜索"
+        "Skill" -> "调用技能"
+        "AskUserQuestion" -> "询问"
+        "ApplyPatch" -> "应用补丁"
+        "TaskOutput" -> "任务输出"
+        "TaskStop" -> "停止任务"
+        "SubmitResult" -> "提交结果"
+        "CreateWorkflow" -> "创建工作流"
+        "ReadSessionContext" -> "读取会话"
+        "SendMessage" -> "发送消息"
+        else -> name
+    }
+
+/** 发送模式条：按发送按钮中心定位，点列与按钮中心对齐。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+private fun BoxScope.MainSendModeStrip(state: MainUiState) {
+    val mode = state.sendMode
+    if (!mode.visible) return
+    // 模式条挂在会话页根 Box 上层（TopStart 坐标）：点列中心 = 发送按钮中心 x，
+    // 最下方点中心 = 发送按钮中心上移一行距（与旧版「松手点即按钮上方那个点」一致）。
+    val density = LocalDensity.current
+    val dotX = with(density) { SEND_STRIP_DOT_CENTER_X_DP.dp.toPx() }
+    val bottomDotY = with(density) { SEND_STRIP_BOTTOM_DOT_Y_DP.dp.toPx() }
+    val rowStep = with(density) { SendModeView.ROW_STEP_DP.dp.toPx() }
+    val center =
+        state.sendButtonCenterWindow - state.rootOriginWindow
+    SendModeStrip(
+        state = mode,
+        modifier =
+            Modifier
+                .align(Alignment.TopStart)
+                .offset {
+                    IntOffset(
+                        x = (center.x - dotX).toInt(),
+                        y = (center.y - rowStep - bottomDotY).toInt(),
+                    )
+                },
+    )
+}
+
+/** 记录组件中心（相对窗口坐标）。 */
+private fun Modifier.onBoundsInRoot(cb: (Offset) -> Unit): Modifier =
+    this.onGloballyPositioned { coords ->
+        val b = coords.boundsInWindow()
+        cb(Offset(b.left + b.width / 2f, b.top + b.height / 2f))
+    }

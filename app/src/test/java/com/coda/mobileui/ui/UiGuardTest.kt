@@ -1,6 +1,5 @@
 package com.coda.mobileui.ui
 
-import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.EdgeToEdge
 import com.coda.mobileui.isRightBackSwipe
 import org.junit.Assert.assertEquals
@@ -62,7 +61,7 @@ class UiGuardTest {
 
     @Test
     fun staleDismissActionCannotClearTheNewSheet() {
-        assertTrue(CodaSheet.shouldApplyDismiss(generatedAt = 7L, current = 7L))
-        assertFalse(CodaSheet.shouldApplyDismiss(generatedAt = 6L, current = 7L))
+        assertTrue(ComposeCodaSheet.shouldApplyDismiss(generatedAt = 7L, current = 7L))
+        assertFalse(ComposeCodaSheet.shouldApplyDismiss(generatedAt = 6L, current = 7L))
     }
 }

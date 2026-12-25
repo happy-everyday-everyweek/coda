@@ -1,27 +1,69 @@
 package com.coda.mobileui.workspace
 
-import android.content.Context
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.text.InputType
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -34,6 +76,9 @@ import kotlin.concurrent.thread
  * 容器里没有伪终端，会话是常驻 shell，输入直接写入它的标准输入，输出按行渲染，
  * 并自绘一个闪烁块光标，因为管道没有 tty，系统不会给光标。
  * 多会话沿用容器原有标签页系统，本页不自建标签条。
+ *
+ * #1136 起界面是 Compose：输出区是可选中文本，输入法输入由一个 1×1 的隐藏输入框承接，
+ * 会话、回显、转录这些逻辑仍是本类的方法。
  */
 class TerminalPage(
     host: WorkspaceActivity,
@@ -46,12 +91,6 @@ class TerminalPage(
     override val kind: String = WorkspaceTabs.TERMINAL
     override val title: String = "终端"
 
-    private lateinit var content: LinearLayout
-    private lateinit var transcript: TextView
-    private lateinit var scroll: ScrollView
-    private lateinit var status: TextView
-    private lateinit var input: TerminalInput
-
     private val main = Handler(Looper.getMainLooper())
     private val lines = StringBuilder()
     private val pending = StringBuilder()
@@ -59,9 +98,10 @@ class TerminalPage(
     /** reader 线程先攒到这里，主线程一次取走：避免每个读块都 post 一个任务。 */
     private val incoming = StringBuilder()
     private val incomingLock = Any()
-    private val pumpScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pumpScheduled =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
     private val echo = StringBuilder()
-    private val modifierKeys = mutableListOf<Pair<TextView, String>>()
 
     // OCR r12：reader 线程要按会话身份决定是否追加缓冲，process 在主线程写、
     // reader 线程读，必须 @Volatile 保证可见。
@@ -79,65 +119,38 @@ class TerminalPage(
      */
     private var generation = 0
     private var refreshScheduled = false
-    private var follow = true
-    private var ctrlArmed = false
-    private var altArmed = false
-    private var keyboardShown = false
-    private var cursorOn = true
-    private var keyDownY = 0f
-    private var touchDownX = 0f
-    private var touchDownY = 0f
-    private var touchDownAt = 0L
 
-    private val blink =
-        object : Runnable {
-            override fun run() {
-                cursorOn = !cursorOn
-                // 闪烁只改尾行，不重建 120k 字符的正文（#565）。
-                renderTail()
-                main.postDelayed(this, BLINK_MS)
-            }
-        }
+    /** 是否跟随输出滚动到底部；用户往上翻时关掉。 */
+    private var follow by mutableStateOf(true)
+    private var ctrlArmed by mutableStateOf(false)
+    private var altArmed by mutableStateOf(false)
+    private var keyboardShown by mutableStateOf(false)
+    private var cursorOn by mutableStateOf(true)
 
-    override fun build(): View {
-        content =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(terminalBackground)
-            }
-        content.addView(terminalArea(), LinearLayout.LayoutParams(MATCH, 0, 1f))
-        content.addView(keyArea())
-        content.viewTreeObserver.addOnGlobalLayoutListener { syncBottomInset() }
-        syncBottomInset()
-        return content
-    }
+    /** 转录（正文 + 尾部）的版本号：逻辑改内容后自增，界面据此重组。 */
+    private var transcriptVersion by mutableIntStateOf(0)
 
-    /** 底部操作栏是浮层，这里留出它的高度，附加键区才不会被压住。 */
-    private fun syncBottomInset() {
-        if (!::content.isInitialized) return
-        val padding = host.bottomBarHeight()
-        if (content.paddingBottom != padding) content.setPadding(0, 0, 0, padding)
-    }
+    /** 顶部/居中的状态提示；null 表示不显示。 */
+    private var statusText by mutableStateOf<String?>("正在启动会话")
+
+    /** 每次需要把焦点还给输入框并弹出键盘时自增。 */
+    private var focusTick by mutableIntStateOf(0)
+
+    private val scroll = ScrollState(0)
+
+    /** 由 Composable 注入：请求输入框焦点、控制软键盘。 */
+    private var requestFocus: () -> Unit = {}
+
+    /** 由 Composable 注入的软键盘控制器。 */
+    private var keyboardController: SoftwareKeyboardController? = null
 
     override fun onShown() {
-        syncBottomInset()
         start()
         // 打开终端就直接把焦点与键盘备好，不必先点一下屏幕才开始能打字。
-        input.post {
-            refocusInput()
-            val manager = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            manager?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-        }
-        main.removeCallbacks(blink)
-        main.post(blink)
-    }
-
-    override fun onHidden() {
-        main.removeCallbacks(blink)
+        focusTick++
     }
 
     override fun onClosed() {
-        main.removeCallbacks(blink)
         stop()
     }
 
@@ -157,184 +170,402 @@ class TerminalPage(
         }
     }
 
-    // ---------------------------------------------------------------- 视图
+    // ---------------------------------------------------------------- 界面（Compose）
 
-    private fun terminalArea(): View {
-        transcript =
-            TextView(host).apply {
-                typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(terminalForeground)
-                setBackgroundColor(terminalBackground)
-                setTextIsSelectable(true)
-                // 只保留长按选择，不让它在触摸模式下拿焦点：否则手指一按输出区就把输入法
-                // 拽到自己身上，隐藏的输入视图再也收不到字符。
-                isFocusableInTouchMode = false
-                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-                setOnTouchListener { _, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            touchDownX = event.x
-                            touchDownY = event.y
-                            touchDownAt = SystemClock.uptimeMillis()
-                            false
-                        }
-
-                        MotionEvent.ACTION_UP -> {
-                            val moved = kotlin.math.abs(event.x - touchDownX) + kotlin.math.abs(event.y - touchDownY)
-                            val quick = SystemClock.uptimeMillis() - touchDownAt < 300
-                            val tap = moved < dp(10f).toFloat() && quick
-                            if (tap) toggleKeyboard()
-                            // 轻点必须消费掉：这个输出区是可选中文本，按下时它会把焦点抢过去，
-                            // 若把抬手继续交给它，输入法就会绑在输出区上，键盘输入再也进不了会话。
-                            tap
-                        }
-
-                        else -> {
-                            false
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) {
+        val density = LocalDensity.current
+        val focusRequester = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        val threshold = with(density) { 8.dp.toPx() }
+        SideEffect {
+            requestFocus = {
+                runCatching { focusRequester.requestFocus() }
+            }
+            keyboardController = keyboard
+        }
+        val imeVisible = WindowInsets.isImeVisible
+        LaunchedEffect(imeVisible) {
+            keyboardShown = imeVisible
+        }
+        // 光标闪烁：只重拼尾部，不重建整段转录。
+        // 不再自增 transcriptVersion：正文只在 render() 里变，闪烁只切 cursorOn（尾部那一个字符）。
+        LaunchedEffect(Unit) {
+            while (true) {
+                delay(BLINK_MS)
+                cursorOn = !cursorOn
+            }
+        }
+        // 输入框是否真正拿到焦点：LocalSoftwareKeyboardController.show() 在节点还没有
+        // 输入法焦点时是空操作（OCR medium），旧版 onShown 是直接 showSoftInput。
+        var inputFocused by remember { mutableStateOf(false) }
+        LaunchedEffect(focusTick) {
+            if (focusTick > 0) {
+                requestFocus()
+                // 等焦点落到输入框（onFocusChanged 回调）再弹键盘，打开/切回终端就能直接打字。
+                // 加超时兜底：焦点始终落不下来（窗口未聚焦/被别的节点抢走）时不能永远挂起，
+                // 否则 keyboardController?.show() 永远到不了，键盘再也弹不出来（OCR medium）。
+                withTimeoutOrNull(FOCUS_WAIT_MS) { snapshotFlow { inputFocused }.first { it } }
+                withFrameNanos { }
+                keyboardController?.show()
+                keyboardShown = true
+            }
+        }
+        // 新输出到来且处于跟随状态时滚到底部；先等一帧让新正文完成布局。
+        LaunchedEffect(transcriptVersion) {
+            if (follow) {
+                withFrameNanos { }
+                scroll.scrollTo(Int.MAX_VALUE)
+            }
+        }
+        LaunchedEffect(scroll) {
+            snapshotFlow { scroll.value to scroll.maxValue }.collect { (value, max) ->
+                // 用户往上翻时关掉跟随；回到底部（或内容还不够一屏）时重新打开。
+                follow = max == 0 || value >= max - threshold
+            }
+        }
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(terminalBackground))
+                    .padding(bottom = with(density) { host.bottomBarHeight().toDp() }),
+        ) {
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            // 轻点切换键盘：不消费按下，长按选择与拖动照常工作。
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val up = waitForUpOrCancellation()
+                                    if (up != null) {
+                                        val moved = (up.position - down.position).getDistance()
+                                        val quick = up.uptimeMillis - down.uptimeMillis < 300
+                                        if (moved < 10.dp.toPx() && quick) {
+                                            up.consume()
+                                            toggleKeyboard()
+                                        }
+                                    }
+                                }
+                            },
+                ) {
+                    // 正文与尾部分开缓存（OCR medium）：正文最多 12 万字，只在 transcriptVersion
+                    // 变化（render）时重建；光标闪烁只改尾部那一行，不再每 530ms 拼一次整串。
+                    val body = remember(transcriptVersion) { bodyText() }
+                    val tail = remember(transcriptVersion, cursorOn) { tailText() }
+                    SelectionContainer {
+                        Column(
+                            modifier =
+                                Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(scroll)
+                                    .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
+                        ) {
+                            Text(
+                                text = body,
+                                color = Color(terminalForeground),
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                text = tail,
+                                color = Color(terminalForeground),
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
                         }
                     }
                 }
-            }
-        scroll =
-            ScrollView(host).apply {
-                isFillViewport = true
-                setBackgroundColor(terminalBackground)
-                addView(transcript, ViewGroup.LayoutParams(MATCH, WRAP))
-                setOnScrollChangeListener { _, _, _, _, _ -> follow = atBottom() }
-            }
-        input =
-            TerminalInput(host).apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-                    keyboardShown = insets.isVisible(WindowInsetsCompat.Type.ime())
-                    insets
+                // 1×1 的可见输入框：完全不可见的节点拿不到输入法焦点。
+                // 里面始终留一个哨兵空格，输入法插入/删除都能从文本变化里看出来。
+                var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL)) }
+                BasicTextField(
+                    value = imeValue,
+                    onValueChange = { next ->
+                        if (next.composition != null) {
+                            // 输入法组词中（拼音等）：候选串只是中间态，留在输入框里保留 composing 区，
+                            // 不发给 shell；等 commit（composition 结束）再统一送进会话（旧
+                            // TerminalInput 忽略 setComposingText 的口径）。
+                            imeValue = next
+                            return@BasicTextField
+                        }
+                        val old = imeValue.text
+                        imeValue = TextFieldValue(IME_SENTINEL)
+                        val text = next.text
+                        if (text.isEmpty()) {
+                            // 哨兵被删掉：对应一次退格（结束后哨兵复位）。
+                            typeText(BACKSPACE)
+                            consumeModifiers()
+                            return@BasicTextField
+                        }
+                        if (text.length < old.length && !text.startsWith(IME_SENTINEL)) {
+                            // 删除局部字符：文本变短，对应一次退格。
+                            typeText(BACKSPACE)
+                            consumeModifiers()
+                            return@BasicTextField
+                        }
+                        val inserted = imeInserted(old, text)
+                        if (inserted.isNotEmpty()) {
+                            // 输入法提交（含粘贴多字符）：按旧 InputConnection.commitText 的
+                            // 修饰键语义处理，不能把 Ctrl/Alt 组合当普通字符输入。
+                            commitImeText(inserted)
+                        }
+                    },
+                    modifier =
+                        Modifier
+                            .size(1.dp)
+                            .align(Alignment.TopStart)
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { inputFocused = it.isFocused }
+                            .onPreviewKeyEvent { event ->
+                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                handleHardwareKey(event.nativeKeyEvent)
+                            },
+                    textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                    cursorBrush = SolidColor(Color.Transparent),
+                    keyboardOptions =
+                        KeyboardOptions(
+                            keyboardType = KeyboardType.Text,
+                            imeAction = ImeAction.None,
+                            autoCorrectEnabled = false,
+                        ),
+                )
+                val status = statusText
+                if (status != null) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF141414))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Text(text = status, color = Color(terminalMuted), fontSize = 12.5.sp)
+                    }
                 }
             }
-        status =
-            label("正在启动会话", 12.5f, terminalMuted).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
-                background = pill(0xFF141414.toInt())
-            }
-        val area = FrameLayout(host)
-        area.setBackgroundColor(terminalBackground)
-        area.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
-        area.addView(input, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
-        area.addView(status, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER))
-        return area
-    }
-
-    /** Termux 的默认键位：上一行功能键，下一行修饰键与方向键。 */
-    private fun keyArea(): View {
-        val bar =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(terminalBackground)
-                setPadding(dp(4f), dp(2f), dp(4f), dp(4f))
-            }
-        bar.addView(keyRow(firstRow))
-        bar.addView(keyRow(secondRow))
-        return bar
-    }
-
-    private fun keyRow(keys: List<KeySpec>): View {
-        val row = LinearLayout(host).apply { orientation = LinearLayout.HORIZONTAL }
-        for (spec in keys) {
-            row.addView(keyCell(spec), LinearLayout.LayoutParams(0, dp(34f), 1f))
+            KeyBar()
         }
-        return row
     }
 
-    private fun keyCell(spec: KeySpec): TextView {
-        val cell =
-            TextView(host).apply {
-                text = spec.label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(terminalForeground)
-                gravity = Gravity.CENTER
-                isClickable = true
+    /** 终端区与顶部之间的分隔保持黑底：附加键区两行，与 Termux 默认键位一致。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun KeyBar() {
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .background(Color(terminalBackground))
+                    .padding(start = 4.dp, top = 2.dp, end = 4.dp, bottom = 4.dp),
+        ) {
+            KeyRow(firstRow)
+            KeyRow(secondRow)
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun KeyRow(keys: List<KeySpec>) {
+        Row(Modifier.fillMaxWidth().height(34.dp)) {
+            keys.forEach { spec ->
+                KeyCell(spec, Modifier.weight(1f).fillMaxHeight())
             }
-        when (spec.special) {
-            "ctrl" -> {
-                modifierKeys += cell to "ctrl"
-                cell.setOnClickListener { toggleModifier("ctrl") }
+        }
+    }
+
+    /** 一个附加键：修饰键切换常亮；普通键轻点发送，按住上滑发送第二功能。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun KeyCell(
+        spec: KeySpec,
+        modifier: Modifier = Modifier,
+    ) {
+        val special = spec.special
+        if (special == "ctrl" || special == "alt") {
+            val armed = if (special == "ctrl") ctrlArmed else altArmed
+            // 文字颜色本身无法做属性动画，用轻微缩放表达状态切换：激活时放大一点，取消时回位。
+            val scale by androidx.compose.animation.core.animateFloatAsState(
+                targetValue = if (armed) 1.08f else 1f,
+                animationSpec =
+                    androidx.compose.animation.core
+                        .tween(Motion.TAP_MS.toInt()),
+                label = "modifierScale",
+            )
+            Box(
+                modifier =
+                    modifier
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                        }.clickable { toggleModifier(special) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = spec.label,
+                    color = if (armed) Color(terminalAccent) else Color(terminalForeground),
+                    fontSize = 12.5.sp,
+                )
+            }
+            return
+        }
+        var pressed by remember { mutableStateOf(false) }
+        // 按下即时压暗：功能键区没有背景，只靠颜色变化能立刻确认按到了。
+        val alpha by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = if (pressed) 0.55f else 1f,
+            animationSpec =
+                androidx.compose.animation.core.tween(
+                    if (pressed) Motion.TAP_MS.toInt() else Motion.SETTLE_MS.toInt(),
+                ),
+            label = "keyAlpha",
+        )
+        Box(
+            modifier =
+                modifier
+                    .graphicsLayer { this.alpha = alpha }
+                    .pointerInput(spec) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            pressed = true
+                            val up = waitForUpOrCancellation()
+                            pressed = false
+                            if (up != null) {
+                                val popup = spec.popup
+                                // 按住上滑：'-' 的第二功能是 '|'。
+                                if (popup != null && down.position.y - up.position.y > 18.dp.toPx()) {
+                                    sendKey(popup)
+                                } else {
+                                    sendKey(spec.bytes)
+                                }
+                                up.consume()
+                            }
+                        }
+                    },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(text = spec.label, color = Color(terminalForeground), fontSize = 12.5.sp)
+        }
+    }
+
+    // ---------------------------------------------------------------- 输入
+
+    /**
+     * 点终端区弹出或收起软键盘，按键直接进会话，不再有独立输入框。
+     */
+    private fun toggleKeyboard() {
+        if (keyboardShown) {
+            keyboardController?.hide()
+            keyboardShown = false
+        } else {
+            // 输入法节点还没拿到焦点时 show() 是空操作（与本页 onShown 的 OCR medium 同因）：
+            // 走 focusTick 流程，等 onFocusChanged 确认焦点落到输入框后再弹键盘；
+            // keyboardShown 也等真正 show() 之后再由 LaunchedEffect 置位（OCR low）。
+            refocusInput()
+            focusTick++
+        }
+        cursorOn = true
+        render()
+    }
+
+    /**
+     * 把焦点还给输入框。点过输出区（它可以拖动选择文本）或键盘收起之后，
+     * 焦点可能已经跑掉，下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
+     */
+    private fun refocusInput() {
+        requestFocus()
+    }
+
+    /**
+     * 硬件键盘按键：走与旧 InputConnection.sendKeyEvent 同一套语义。
+     *
+     * 回车提交、退格删除、其余按 unicodeChar 送字符；Ctrl/Alt 只作用一次。
+     */
+    private fun handleHardwareKey(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN) return true
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                submitLine()
+                // 修饰键只作用一次（OCR low #828）：回车也要消费，
+                // 否则键位一直亮着，并且会悄悄改掉下一次输入。
+                consumeModifiers()
             }
 
-            "alt" -> {
-                modifierKeys += cell to "alt"
-                cell.setOnClickListener { toggleModifier("alt") }
+            KeyEvent.KEYCODE_DEL -> {
+                typeText(BACKSPACE)
+                consumeModifiers()
             }
 
             else -> {
-                cell.setOnTouchListener { view, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            keyDownY = event.y
-                            // 按下即时压暗：功能键区没有背景，只靠颜色变化能立刻确认按到了。
-                            view.animate().cancel()
-                            view
-                                .animate()
-                                .alpha(0.55f)
-                                .setDuration(Motion.TAP_MS)
-                                .setInterpolator(Motion.standard)
-                                .start()
-                            false
-                        }
-
-                        MotionEvent.ACTION_UP -> {
-                            view
-                                .animate()
-                                .alpha(1f)
-                                .setDuration(Motion.SETTLE_MS)
-                                .setInterpolator(Motion.settle)
-                                .start()
-                            view.performClick()
-                            val popup = spec.popup
-                            if (popup != null && keyDownY - event.y > dp(18f).toFloat()) sendKey(popup) else sendKey(spec.bytes)
-                            true
-                        }
-
-                        MotionEvent.ACTION_CANCEL -> {
-                            view
-                                .animate()
-                                .alpha(1f)
-                                .setDuration(Motion.SETTLE_MS)
-                                .setInterpolator(Motion.settle)
-                                .start()
-                            false
-                        }
-
-                        else -> {
-                            false
-                        }
+                val code = event.unicodeChar
+                if (code != 0) {
+                    val char = code.toChar()
+                    val ctrl = event.isCtrlPressed || ctrlArmed
+                    val alt = event.isAltPressed || altArmed
+                    val mapped = controlCode(char)
+                    // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
+                    // （OCR r10）：可打印字节进了 shell 却不进回显，
+                    // 退格 DEL 数量错位。按普通字符走 typeText。
+                    val realCtrl = ctrl && mapped != char
+                    var out = if (realCtrl) mapped.toString() else char.toString()
+                    // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
+                    if (alt) out = "\u001b$out"
+                    if (realCtrl || alt) {
+                        // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
+                        // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
+                        // 转录显示原始转义符且退格 DEL 数量错位。
+                        writeRaw(out)
+                    } else {
+                        typeText(out)
                     }
+                    // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
+                    consumeModifiers()
                 }
             }
         }
-        return cell
+        return true
     }
 
-    private fun paintModifiers() {
-        for ((cell, name) in modifierKeys) {
-            val armed = if (name == "ctrl") ctrlArmed else altArmed
-            cell.setTextColor(if (armed) terminalAccent else terminalForeground)
-            // 文字颜色本身无法做属性动画，用轻微缩放表达状态切换：激活时放大一点，取消时回位。
-            cell.animate().cancel()
-            cell
-                .animate()
-                .scaleX(if (armed) 1.08f else 1f)
-                .scaleY(if (armed) 1.08f else 1f)
-                .setDuration(Motion.TAP_MS)
-                .setInterpolator(Motion.standard)
-                .start()
+    /**
+     * IME commitText 路径的修饰键语义（与旧 TerminalInput.commitText 一致）。
+     *
+     * 单字符在 Ctrl/Alt 武装时转换控制码或前置 ESC 直发；多字符只消费状态后按普通
+     * 文本输入，不能把整串当一次组合键。未映射的 Ctrl 组合仍按普通字符走 typeText，
+     * 保持本地回显与 shell 的 DEL 数量一致。
+     */
+    private fun commitImeText(body: String) {
+        if (body.isEmpty()) return
+        val hadCtrl = ctrlArmed
+        val hadAlt = altArmed
+        if (hadCtrl || hadAlt) {
+            setModifiers(false, false)
+            if (body.length == 1) {
+                val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
+                if (hadAlt || mapped != body[0]) {
+                    writeRaw(if (hadAlt) "\u001b$mapped" else mapped.toString())
+                    return
+                }
+            }
         }
+        typeText(body)
+    }
+
+    /**
+     * 消费一次性的修饰键状态。
+     *
+     * 所有「键已经发出去了」的路径都要调它（OCR low #828）：可打印字符、回车、
+     * 退格、输入法提交。漏掉任何一条都会让键位常亮，并悄悄改写下一次输入。
+     */
+    private fun consumeModifiers() {
+        if (!ctrlArmed && !altArmed) return
+        setModifiers(false, false)
     }
 
     private fun toggleModifier(name: String) {
         if (name == "ctrl") ctrlArmed = !ctrlArmed else altArmed = !altArmed
-        paintModifiers()
     }
 
     private fun setModifiers(
@@ -343,7 +574,6 @@ class TerminalPage(
     ) {
         ctrlArmed = ctrl
         altArmed = alt
-        paintModifiers()
     }
 
     /** 附加键发出的内容：单字符在 CTRL 生效时转成控制码，ALT 生效时前置 ESC。 */
@@ -371,172 +601,6 @@ class TerminalPage(
             writeRaw(out)
         }
         if (ctrlArmed || altArmed) setModifiers(false, false)
-    }
-
-    // ---------------------------------------------------------------- 输入
-
-    /**
-     * 点终端区弹出或收起软键盘，按键直接进会话，不再有独立输入框。
-     *
-     * 输入视图留在 1×1 的可见位置（不能是 GONE）：完全不可见的视图拿不到输入法焦点。
-     */
-    private fun toggleKeyboard() {
-        val manager = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        if (keyboardShown) {
-            manager.hideSoftInputFromWindow(input.windowToken, 0)
-            keyboardShown = false
-        } else {
-            refocusInput()
-            manager.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-            keyboardShown = true
-        }
-        cursorOn = true
-        render()
-    }
-
-    /**
-     * 把焦点还给输入视图。点过输出区（它可以拖动选择文本）或键盘收起之后，
-     * 焦点可能已经跑掉，下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
-     */
-    private fun refocusInput() {
-        if (!input.hasFocus()) input.requestFocus()
-    }
-
-    /** 终端区的 IME 目标：把键盘输入按字节送进 shell。 */
-    private inner class TerminalInput(
-        context: Context,
-    ) : View(context) {
-        override fun onCheckIsTextEditor(): Boolean = true
-
-        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-            // 不能声明 TYPE_NULL：那在多数输入法里等于"这里不接收文本"，键盘会切成无输入
-            // 状态并且不再回调 commitText，于是敲什么都不会有反应。这里按普通多行文本声
-            // 明，同时关掉联想，避免候选词与自动更正来抢输入。
-            //
-            // 也绝不能用任何 VARIATION_PASSWORD 变体（包括 VISIBLE_PASSWORD）：输入法看
-            // 到 PASSWORD 就切到密码键盘——空格式键盘、禁用剪贴板、回车键变成"完成"，
-            // 而终端需要的是完整的符号键盘与真正的换行。改用默认变体，隐私需求靠
-            // imeOptions 的 NO_PERSONALIZED_LEARNING 满足。
-            outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
-                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-                EditorInfo.IME_FLAG_NO_ENTER_ACTION or
-                EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            outAttrs.initialCapsMode = 0
-            return object : BaseInputConnection(this@TerminalInput, false) {
-                override fun commitText(
-                    text: CharSequence?,
-                    newCursorPosition: Int,
-                ): Boolean {
-                    val body = text?.toString().orEmpty()
-                    if (body.isEmpty()) return true
-                    // 输入法提交同样要消费修饰键（OCR low #828）：单字符按当前组合键
-                    // 转换后直发，多字符只清状态，不能把整串当一次组合键输入。
-                    val hadCtrl = ctrlArmed
-                    val hadAlt = altArmed
-                    if (hadCtrl || hadAlt) {
-                        setModifiers(false, false)
-                        if (body.length == 1) {
-                            val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
-                            // 未映射的 Ctrl 组合按普通字符走 typeText（OCR r1 high）：
-                            // 直发会绕过本地回显，退格 DEL 与转录对不上。
-                            if (hadAlt || mapped != body[0]) {
-                                val out = if (hadAlt) "\u001b$mapped" else mapped.toString()
-                                writeRaw(out)
-                                return true
-                            }
-                        }
-                    }
-                    typeText(body)
-                    return true
-                }
-
-                override fun setComposingText(
-                    text: CharSequence?,
-                    newCursorPosition: Int,
-                ): Boolean {
-                    // 输入法的候选串只是中间态，这里不做处理，等它 commit 时统一送进会话。
-                    return true
-                }
-
-                override fun finishComposingText(): Boolean = true
-
-                override fun deleteSurroundingText(
-                    beforeLength: Int,
-                    afterLength: Int,
-                ): Boolean {
-                    repeat(beforeLength) { typeText(BACKSPACE) }
-                    consumeModifiers()
-                    return true
-                }
-
-                override fun deleteSurroundingTextInCodePoints(
-                    beforeLength: Int,
-                    afterLength: Int,
-                ): Boolean {
-                    repeat(beforeLength) { typeText(BACKSPACE) }
-                    return true
-                }
-
-                override fun sendKeyEvent(event: KeyEvent): Boolean {
-                    if (event.action != KeyEvent.ACTION_DOWN) return true
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                            submitLine()
-                            // 修饰键只作用一次（OCR low #828）：回车也要消费，
-                            // 否则键位一直亮着，并且会悄悄改掉下一次输入。
-                            consumeModifiers()
-                        }
-
-                        KeyEvent.KEYCODE_DEL -> {
-                            typeText(BACKSPACE)
-                            consumeModifiers()
-                        }
-
-                        else -> {
-                            val code = event.unicodeChar
-                            if (code != 0) {
-                                val char = code.toChar()
-                                val ctrl = event.isCtrlPressed || ctrlArmed
-                                val alt = event.isAltPressed || altArmed
-                                val mapped = controlCode(char)
-                                // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
-                                // （OCR r10）：可打印字节进了 shell 却不进回显，
-                                // 退格 DEL 数量错位。按普通字符走 typeText。
-                                val realCtrl = ctrl && mapped != char
-                                var out = if (realCtrl) mapped.toString() else char.toString()
-                                // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
-                                if (alt) out = "\u001b$out"
-                                if (realCtrl || alt) {
-                                    // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
-                                    // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
-                                    // 转录显示原始转义符且退格 DEL 数量错位。
-                                    writeRaw(out)
-                                } else {
-                                    typeText(out)
-                                }
-                                // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
-                                consumeModifiers()
-                            }
-                        }
-                    }
-                    return true
-                }
-            }
-        }
-    }
-
-    /**
-     * 消费一次性的修饰键状态。
-     *
-     * 所有「键已经发出去了」的路径都要调它（OCR low #828）：可打印字符、回车、
-     * 退格、输入法提交。漏掉任何一条都会让键位常亮，并悄悄改写下一次输入。
-     */
-    private fun consumeModifiers() {
-        if (!ctrlArmed && !altArmed) return
-        setModifiers(false, false)
     }
 
     /** 键入字符：写进会话，同时在本地回显，没有伪终端时才看得到自己打了什么。 */
@@ -596,15 +660,14 @@ class TerminalPage(
     private fun start() {
         if (started) return
         started = true
-        status.text = "正在启动会话"
-        status.visibility = View.VISIBLE
+        statusText = "正在启动会话"
         // 记下本次启动的代次（OCR r1 high）：stop() 自增后，这里迟到的回调
         // 一律作废，不会在页面已关或已重启后仍去 attach 旧会话。
         val token = ++generation
         host.ensureEnv { ready ->
             if (token != generation) return@ensureEnv
             if (!ready) {
-                status.text = "环境未就绪"
+                statusText = "环境未就绪"
                 appendNote("环境未就绪，无法启动会话。")
                 return@ensureEnv
             }
@@ -632,7 +695,7 @@ class TerminalPage(
                 },
                 onError = {
                     if (token != generation) return@background
-                    status.text = "会话启动失败"
+                    statusText = "会话启动失败"
                     appendNote("会话启动失败。")
                 },
             )
@@ -657,7 +720,7 @@ class TerminalPage(
         }
         process = session
         writer = session.outputStream
-        status.visibility = View.GONE
+        statusText = null
         appendNote("会话已启动：" + host.root.absolutePath)
         primeDirectory()
         thread(name = "coda-terminal-reader", isDaemon = true) {
@@ -666,47 +729,48 @@ class TerminalPage(
                 // OCR low #567：reader 随会话结束关闭，避免每个终端会话漏一个
                 // 文件描述符（use 在 EOF/异常/主动关闭时都会释放）。
                 InputStreamReader(session.inputStream, Charsets.UTF_8).use { reader ->
-                while (true) {
-                    val read = reader.read(buffer)
-                    if (read <= 0) break
-                    val chunk = String(buffer, 0, read)
-                    // OCR r12：stop()/attach() 换会话后，旧 reader 已读到的块
-                    // 仍可能迟到——共享缓冲被它污染后，新会话的 pump（守卫通过）
-                    // 会把旧输出渲染进新终端。追加前核对会话身份，不是当前
-                    // 会话就丢弃并退出读循环。
-                    if (process !== session) break
-                    // 背压：只标记一次「待取」，主线程取走之前不再重复排队；
-                    // 否则 cat 大文件或 yes 时会把主线程消息队列堆满。
-                    synchronized(incomingLock) {
+                    while (true) {
+                        val read = reader.read(buffer)
+                        if (read <= 0) break
+                        val chunk = String(buffer, 0, read)
+                        // OCR r12：stop()/attach() 换会话后，旧 reader 已读到的块
+                        // 仍可能迟到——共享缓冲被它污染后，新会话的 pump（守卫通过）
+                        // 会把旧输出渲染进新终端。追加前核对会话身份，不是当前
+                        // 会话就丢弃并退出读循环。
                         if (process !== session) break
-                        incoming.append(chunk)
-                        // 缓冲限长（OCR #821）：主线程忙时 yes/大 cat 会把
-                        // StringBuilder 灌到几 MB。丢最旧内容，保最新输出。
-                        if (incoming.length > MAX_PENDING * 2) {
-                            var cut = incoming.length - MAX_PENDING * 2
-                            // 不切代理对（OCR r10）：截断点落在高代理后会让
-                            // 保留区以孤儿低代理开头，emoji/CJK 扩展渲染损坏。
-                            if (cut > 0 && cut < incoming.length && Character.isHighSurrogate(incoming[cut - 1])) cut++
-                            incoming.delete(0, cut)
-                        }
-                    }
-                    if (pumpScheduled.compareAndSet(false, true)) {
-                        val mySession = session
-                        main.post {
-                            pumpScheduled.set(false)
-                            // 守卫必须在排空之前（OCR r10 high）：旧 reader 的
-                            // 迟到 pump 若先 drain 再判会话，会把新会话刚缓冲的
-                            // 首批输出吞掉。不是自己的会话就一个字节都不动。
-                            if (process !== mySession) return@post
-                            val text = synchronized(incomingLock) {
-                                val buffered = incoming.toString()
-                                incoming.setLength(0)
-                                buffered
+                        // 背压：只标记一次「待取」，主线程取走之前不再重复排队；
+                        // 否则 cat 大文件或 yes 时会把主线程消息队列堆满。
+                        synchronized(incomingLock) {
+                            if (process !== session) break
+                            incoming.append(chunk)
+                            // 缓冲限长（OCR #821）：主线程忙时 yes/大 cat 会把
+                            // StringBuilder 灌到几 MB。丢最旧内容，保最新输出。
+                            if (incoming.length > MAX_PENDING * 2) {
+                                var cut = incoming.length - MAX_PENDING * 2
+                                // 不切代理对（OCR r10）：截断点落在高代理后会让
+                                // 保留区以孤儿低代理开头，emoji/CJK 扩展渲染损坏。
+                                if (cut > 0 && cut < incoming.length && Character.isHighSurrogate(incoming[cut - 1])) cut++
+                                incoming.delete(0, cut)
                             }
-                            if (text.isNotEmpty()) appendChunk(text)
+                        }
+                        if (pumpScheduled.compareAndSet(false, true)) {
+                            val mySession = session
+                            main.post {
+                                pumpScheduled.set(false)
+                                // 守卫必须在排空之前（OCR r10 high）：旧 reader 的
+                                // 迟到 pump 若先 drain 再判会话，会把新会话刚缓冲的
+                                // 首批输出吞掉。不是自己的会话就一个字节都不动。
+                                if (process !== mySession) return@post
+                                val text =
+                                    synchronized(incomingLock) {
+                                        val buffered = incoming.toString()
+                                        incoming.setLength(0)
+                                        buffered
+                                    }
+                                if (text.isNotEmpty()) appendChunk(text)
+                            }
                         }
                     }
-                }
                 }
             } catch (_: Throwable) {
             }
@@ -715,8 +779,7 @@ class TerminalPage(
                 // process/writer，会把刚启动的新会话引用抹掉。只处理自己那一个。
                 if (process !== session) return@post
                 appendNote("会话已结束。")
-                status.text = "会话已结束"
-                status.visibility = View.VISIBLE
+                statusText = "会话已结束"
                 process = null
                 writer = null
             }
@@ -849,32 +912,26 @@ class TerminalPage(
         }, 50)
     }
 
-    private fun atBottom(): Boolean {
-        val child = scroll.getChildAt(0) ?: return true
-        return scroll.scrollY + scroll.height >= child.height - dp(8f)
-    }
-
     /**
      * 已定稿正文的缓存串。
      *
      * render() 原先每次都 lines.toString() 重建最多 120k 字符再 setText，
      * 而 blink 每 530ms 就调一次 render——光标闪烁根本不改正文（#565）。
-     * 现在正文只在 lines 真的变化时重建，blink 走 renderTail 只拼尾部。
+     * 现在正文只在 lines 真的变化时重建，blink 只改尾部。
      */
     private var bodyCache: String = ""
     private var bodyDirty = true
 
+    /** 内容变了：自增版本号让 Compose 重组；跟随滚动由界面侧负责。 */
     private fun render() {
-        if (!::transcript.isInitialized) return
         refreshBodyCache()
-        transcript.text = bodyCache + tailText()
-        if (follow) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        transcriptVersion++
     }
 
     /**
      * 按需重建正文缓存。
      *
-     * blink 走 [renderTail] 时也必须调用它（OCR low #828）：appendChunk 刚定稿的行
+     * blink 也会走到这里（OCR low #828）：appendChunk 刚定稿的行
      * 只置脏不重建，若这 50ms 窗口里正好有一次闪烁，尾部会配上一份过期的正文，
      * 新定稿的行在下一帧前看起来像是丢了，MAX_CHARS 的裁剪也会被跳过。
      */
@@ -890,12 +947,10 @@ class TerminalPage(
         }
     }
 
-    /** 只重拼提示行与光标；blink 用这条路径，不触碰正文。 */
-    private fun renderTail() {
-        if (!::transcript.isInitialized) return
-        // 正文脏时必须先重建，否则尾部配的是过期正文。
+    /** 已定稿正文（不含尾部提示行）；按 transcriptVersion 缓存，光标闪烁不重建。 */
+    private fun bodyText(): String {
         refreshBodyCache()
-        transcript.text = bodyCache + tailText()
+        return bodyCache
     }
 
     private fun tailText(): String =
@@ -903,13 +958,6 @@ class TerminalPage(
             append(pending)
             append(PROMPT).append(echo)
             append(if (cursorOn) CURSOR else ' ')
-        }
-
-    private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
-        android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(8f).toFloat()
-            setColor(fill)
         }
 
     private class KeySpec(
@@ -929,6 +977,9 @@ class TerminalPage(
         const val CURSOR = "\u2588"
         const val BLINK_MS = 530L
         const val MAX_CHARS = 120_000
+
+        /** 等输入框拿到焦点的上限（毫秒）：超时后仍尝试弹键盘，不能永远挂起（OCR medium）。 */
+        const val FOCUS_WAIT_MS = 500L
 
         /** 未换行的待显示内容上限：超出就丢弃较早部分，避免无穷增长。 */
         const val MAX_PENDING = 32_768
@@ -958,4 +1009,23 @@ class TerminalPage(
                 KeySpec("PGDN", "\u001b[6~"),
             )
     }
+}
+
+/** IME 隐藏输入框里的哨兵空格（完全不可见节点拿不到输入法焦点，靠它感知插入/删除）。 */
+private const val IME_SENTINEL = " "
+
+/**
+ * IME 提交后文本里「真正插入的部分」：哨兵空格还在头部就取其后；否则把旧串从新文本里
+ * 字面量移除（实测删除/替换中间字符的输入法会这样回报）。
+ *
+ * 不能用 `String.replaceFirst(old, "")`：那会把 IME 控制的 `old` 当正则，含 `(` 等
+ * 元字符会抛 PatternSyntaxException 崩溃，或误删别处的正则匹配（OCR critical）。
+ */
+internal fun imeInserted(
+    old: String,
+    text: String,
+): String {
+    if (text.startsWith(IME_SENTINEL)) return text.substring(IME_SENTINEL.length)
+    val at = if (old.isEmpty()) -1 else text.indexOf(old)
+    return if (at >= 0) text.removeRange(at, at + old.length) else text
 }

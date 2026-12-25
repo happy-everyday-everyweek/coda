@@ -1,0 +1,7 @@
+text: 手机控制
+text: 手机控制
+text: 启用手机控制已停用
+text: 无障碍授权未授权 · 点击前往系统设置开启「Coda 手机控制」
+text: 可用工具
+text: 工具列表
+text: dump_ui / screenshot / tap / long_press / swipe / tap_element / type_text / press_key / open_app / wait
