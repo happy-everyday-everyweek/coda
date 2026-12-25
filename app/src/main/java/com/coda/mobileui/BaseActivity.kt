@@ -12,6 +12,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import com.coda.mobileui.ui.CodaTheme
+import com.coda.mobileui.ui.SheetScrimHost
+import com.coda.mobileui.ui.codaSheetScrim
 import com.google.android.material.color.DynamicColors
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -21,7 +23,7 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
  * 全部页面的公共基类，负责把用户设置真正作用到界面上：
  * 界面字号、自定义主色、自动取色、深浅主题。
  */
-open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
+open class BaseActivity : androidx.appcompat.app.AppCompatActivity(), SheetScrimHost {
     /**
      * 当前页面的 backdrop 图层（#1136）。
      *
@@ -30,6 +32,9 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
      */
     internal var codaBackdrop: LayerBackdrop? = null
         private set
+
+    @Composable
+    override fun sheetScrimModifier(): Modifier = codaSheetScrim(codaBackdrop)
 
     /**
      * 以 Compose 承载页面内容（#1136）。

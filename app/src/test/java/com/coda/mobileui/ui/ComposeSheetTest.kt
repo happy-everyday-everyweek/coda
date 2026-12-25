@@ -38,36 +38,15 @@ import java.time.Duration
  * `shadowOf(Looper.getMainLooper()).idle()` 驱动；文本从浮层 ComposeView 的
  * 语义树（SemanticsOwner）读取，不依赖内部视图树。
  *
- * 环境限制：单元测试 JVM 是 Java 17，而 backdrop 1.0.2 是 Java 21 字节码（class 65）。
- * 浮层组合会读 BaseActivity.codaBackdrop（类型 LayerBackdrop），所以需要 show() 的
- * 用例在 Java 17 下会被 assumeBackdropLoadable() 跳过（见该函数注释）；停靠/关闭阈值
- * 等纯函数用例不跳过。
+ * 浮层本身不直接链接 backdrop：只有 BaseActivity 实现 SheetScrimHost 才加载模糊库，
+ * 因此这些交互用例在 CI 的 JDK 17 上也会真实执行，不再按 Java 版本跳过。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h873dp-notnight-440dpi")
 class ComposeSheetTest {
-    /**
-     * 单元测试 JVM 能不能加载 backdrop 库。
-     *
-     * ComposeCodaSheet 组合时要读 BaseActivity.codaBackdrop（类型 LayerBackdrop 来自
-     * io.github.kyant0:backdrop 1.0.2，它是 Java 21 字节码 / class 65）。本仓库
-     * jvmToolchain(17) 下 Robolectric 跑在 Java 17 上，加载该类会抛
-     * UnsupportedClassVersionError，整个浮层组合不会产出。这种情况下跳过 UI 用例
-     * （纯函数用例照常执行）；测试 JVM 升到 21 后这些用例会自动生效。
-     */
-    private fun assumeBackdropLoadable() {
-        try {
-            Class.forName("com.kyant.backdrop.Backdrop")
-        } catch (e: Throwable) {
-            org.junit.Assume.assumeNoException("backdrop 库在当前测试 JVM 上不可加载（需要 Java 21）", e)
-        }
-    }
-
-    private fun launch(): SheetHostActivity {
-        assumeBackdropLoadable()
-        return Robolectric.buildActivity(SheetHostActivity::class.java).setup().get()
-    }
+    private fun launch(): SheetHostActivity =
+        Robolectric.buildActivity(SheetHostActivity::class.java).setup().get()
 
     private fun settle() {
         shadowOf(Looper.getMainLooper()).idle()
@@ -417,6 +396,80 @@ class ComposeSheetTest {
             ComposeCodaSheet.panelHeightDp(1000f, 0f, compact = true) ==
                 androidx.compose.ui.unit.Dp.Unspecified,
         )
+    }
+
+    @Test
+    fun compactMaxHeightUsesDpWithoutDoubleConversion() {
+        assertEquals(720f, ComposeCodaSheet.compactMaxHeightDp(1000f).value, 0.5f)
+        assertEquals(141.12f, ComposeCodaSheet.compactMaxHeightDp(196f).value, 0.05f)
+    }
+
+    @Test
+    fun dismissCallbackRegisteredDuringExitOnlyFiresNextLifecycle() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity)
+        val fired = mutableListOf<String>()
+        sheet.title("t").onDismiss { fired += "old" }.show()
+        settle()
+        layout(activity)
+        sheet.dismiss()
+        sheet.onDismiss { fired += "new" }
+        waitForDismiss()
+        assertEquals(listOf("old"), fired)
+        sheet.show()
+        settle()
+        layout(activity)
+        sheet.dismiss()
+        waitForDismiss()
+        assertEquals(listOf("old", "new"), fired)
+    }
+
+    @Test
+    fun showingDuringExitFiresOldDismissOnceAndKeepsNewSheet() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity)
+        var fired = 0
+        sheet.title("旧页").onDismiss { fired++ }.show()
+        settle()
+        layout(activity)
+        sheet.dismiss()
+        sheet.title("新页").show()
+        settle()
+        layout(activity)
+        assertEquals("show 在退出期抢先时旧回调只应补发一次", 1, fired)
+        assertTrue(sheet.isShowing)
+        assertTrue("新浮层应显示新页：${overlayTexts(activity)}", overlayTexts(activity).contains("新页"))
+        sheet.dismiss()
+        waitForDismiss()
+        assertEquals("旧清理不应再次触发", 1, fired)
+    }
+
+    @Test
+    fun navigateIncrementsNavKeyOnceWhileRefreshKeepsIt() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity)
+        fun navKey(): Int {
+            val f = ComposeCodaSheet::class.java.getDeclaredField("pageState")
+            f.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val state = f.get(sheet) as androidx.compose.runtime.MutableState<ComposeCodaSheet.PageSpec>
+            return state.value.navKey
+        }
+        sheet.title("第一页").content { Column { Text("一") } }.show()
+        settle()
+        layout(activity)
+        val before = navKey()
+        sheet.title("第一页更新")
+        settle()
+        assertEquals("原地更新字段不改 navKey，避免整卡换页动画", before, navKey())
+        sheet.navigate { title("第二页") }
+        settle()
+        assertEquals("正常换页 navKey 只加一", before + 1, navKey())
+        val afterNavigate = navKey()
+        sheet.navigate { }
+        settle()
+        assertEquals("空页回滚不触发换页", afterNavigate, navKey())
+        assertTrue(overlayTexts(activity).contains("第二页"))
     }
 
     @Test

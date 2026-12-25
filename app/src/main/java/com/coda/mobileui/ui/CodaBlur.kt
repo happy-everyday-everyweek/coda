@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -40,6 +41,22 @@ val BlurScrimDim: Color = Color(0x33000000)
 
 /** 模糊不可用时的遮罩兜底（与 #1105 之前的纯色一致）。 */
 val FallbackScrimDim: Color = Color(0x88000000)
+
+/** 应用页面的遮罩：把 backdrop 依赖留在提供模糊背景的宿主这一侧。 */
+@Composable
+internal fun codaSheetScrim(backdrop: Backdrop?): Modifier {
+    val blurEnabled = rememberBlurEffective(SettingsStore.KEY_BLUR_SHEET_SCRIM)
+    if (!blurEnabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        return Modifier.background(FallbackScrimDim)
+    }
+    val radius = rememberBlurRadiusPx()
+    return Modifier
+        .drawBackdrop(
+            backdrop = backdrop,
+            shape = { RectangleShape },
+            effects = { blur(radius) },
+        ).background(BlurScrimDim)
+}
 
 /**
  * 实时跟随系统跨窗口模糊开关。

@@ -1,7 +1,6 @@
 package com.coda.mobileui.ui
 
 import android.app.Activity
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -51,9 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -73,15 +69,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.Motion
 import com.coda.mobileui.R
-import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.core.AppLog
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
 import android.view.ViewGroup.LayoutParams as ViewLayoutParams
+
+/** 由宿主提供遮罩外观；普通 Activity 不需要链接模糊库。 */
+interface SheetScrimHost {
+    @Composable
+    fun sheetScrimModifier(): Modifier
+}
 
 /**
  * 标准半屏卡片容器（Compose 实现，#1136）。
@@ -200,6 +197,9 @@ class ComposeCodaSheet(
             dockProgress: Float,
             compact: Boolean,
         ): Dp = Dp(cornerBaseDp * (if (compact) 1f else (1f - dockProgress.coerceIn(0f, 1f))))
+
+        /** 紧凑模式的高度上限（输入与输出都是 dp，不能再经过 Density.toDp 换算）。 */
+        internal fun compactMaxHeightDp(fullDp: Float): Dp = Dp(fullDp * COMPACT_MAX_RATIO)
     }
 
     /** 当前页的描述（builder 字段打包）。 */
@@ -256,7 +256,6 @@ class ComposeCodaSheet(
     // ---- 组合层状态（Compose 观察这些 State 驱动重组） ----
     private val visibleState = mutableStateOf(false)
     private val generationState = mutableStateOf(0L)
-    private val navKeyState = mutableIntStateOf(0)
     private val pageState = mutableStateOf(PageSpec())
 
     private var overlay: ComposeView? = null
@@ -269,10 +268,10 @@ class ComposeCodaSheet(
     var isShowing: Boolean = false
         private set
 
-    private fun commitPage() {
+    private fun commitPage(navKey: Int = pageState.value.navKey) {
         pageState.value =
             PageSpec(
-                navKey = navKeyState.value,
+                navKey = navKey,
                 title = titleText,
                 subtitle = subtitleText,
                 headerActionText = headerActionText,
@@ -393,11 +392,9 @@ class ComposeCodaSheet(
         detachBackCallback()
         val block = pendingDismissBlock
         pendingDismissBlock = null
-        // 被补发的旧链已消费；若它就是当前登记的链（同一实例关闭后再 show 的复用场景），
-        // 一并清掉，避免下次 dismiss 重复触发上一轮的清理回调。
-        if (block != null && onDismissBlock === block) onDismissBlock = null
-        block?.invoke()
+        // 先废弃旧代再派发：回调可以同步 show()，甚至马上关闭新一代。
         generationState.value += 1
+        block?.invoke()
     }
 
     /** 显示半屏卡片（常规模式默认停靠卡片态；紧凑模式自适应内容高度）。 */
@@ -414,8 +411,7 @@ class ComposeCodaSheet(
         pendingDismissBlock = null
         // 新一轮展示从干净状态开始：上一轮页面注册的关闭拦截不能带到新卡片上（OCR medium）。
         onCloseRequestBlock = null
-        navKeyState.value += 1
-        commitPage()
+        commitPage(navKey = pageState.value.navKey + 1)
         val view =
             ComposeView(activity).apply {
                 // 浮层随 Activity 销毁一起丢弃，不需要跨配置保存状态：与旧 CodaSheet 一样，
@@ -500,9 +496,10 @@ class ComposeCodaSheet(
             // 空页回滚也要把关闭拦截带回来：否则视觉上回到了旧页，遮罩/返回
             // 却不再被旧页接管，会把整条流程关掉（与旧 CodaSheet 同口径）。
             onCloseRequestBlock = oldCloseRequest
+            commitPage()
+            return
         }
-        navKeyState.value += 1
-        commitPage()
+        commitPage(navKey = old.navKey + 1)
     }
 
     /**
@@ -534,6 +531,8 @@ class ComposeCodaSheet(
         // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责。
         val myGen = ++generationState.value
         pendingDismissBlock = onDismissBlock
+        // 关闭时转移回调所有权：退出期间注册的回调只属于下一次展示。
+        onDismissBlock = null
         val view = overlay
         if (view == null) {
             // 没有浮层可关也要派发回调：权限/输入对话框靠 onDismiss 复位 responded/pending，
@@ -542,7 +541,6 @@ class ComposeCodaSheet(
             detachBackCallback()
             val block = pendingDismissBlock
             pendingDismissBlock = null
-            if (block != null && onDismissBlock === block) onDismissBlock = null
             block?.invoke()
             return
         }
@@ -556,7 +554,6 @@ class ComposeCodaSheet(
                     if (overlay === view) overlay = null
                     val block = pendingDismissBlock
                     pendingDismissBlock = null
-                    if (block != null && onDismissBlock === block) onDismissBlock = null
                     block?.invoke()
                 }
             },
@@ -593,11 +590,13 @@ class ComposeCodaSheet(
     private fun ComposeCodaSheetLayer() {
         val visible = visibleState.value
         val spec = pageState.value
-        val navKey = navKeyState.value
         val compact = compactMode
-        val backdrop = remember(activity) { (activity as? BaseActivity)?.codaBackdrop }
-        val blurEffective = rememberBlurEffective(SettingsStore.KEY_BLUR_SHEET_SCRIM)
-        val blurRadiusPx = rememberBlurRadiusPx()
+        val scrimModifier =
+            if (activity is SheetScrimHost) {
+                activity.sheetScrimModifier()
+            } else {
+                Modifier.background(FallbackScrimDim)
+            }
         // 浮层是独立的 ComposeView，不走 Activity 的内容区 insets 分发：这里自己读
         // （Compose 的 WindowInsets 是 State 驱动的，键盘弹起会自动重组）。
         // 应用是 edge-to-edge，Android 11 起 adjustResize 不再缩小窗口，键盘弹起时
@@ -617,9 +616,7 @@ class ComposeCodaSheet(
             // 遮罩：点击关闭。模糊生效时用 backdrop 模糊背后的页面再叠浅压暗，否则纯色。
             Scrim(
                 visible = visible,
-                backdrop = backdrop,
-                blurEnabled = blurEffective,
-                blurRadiusPx = blurRadiusPx,
+                appearance = scrimModifier,
                 onDismissRequest = { dismiss() },
             )
             // 面板：底部对齐，底下让出键盘高度。
@@ -629,18 +626,17 @@ class ComposeCodaSheet(
                         .fillMaxSize()
                         .padding(bottom = with(density) { imeBottom.toDp() }),
             ) {
-                key(navKey) {
-                    SheetPanel(
-                        visible = visible,
-                        spec = spec,
-                        compact = compact,
-                        dock = dock,
-                        navBottomPx = navBottom,
-                        safeTopPx = safeTop,
-                        onDismissRequest = { dismiss() },
-                        invoke = { block -> block(this@ComposeCodaSheet) },
-                    )
-                }
+                // 面板本身不随换页重建；只让 AnimatedContent 按 navKey 切换内容与过渡。
+                SheetPanel(
+                    visible = visible,
+                    spec = spec,
+                    compact = compact,
+                    dock = dock,
+                    navBottomPx = navBottom,
+                    safeTopPx = safeTop,
+                    onDismissRequest = { dismiss() },
+                    invoke = { block -> block(this@ComposeCodaSheet) },
+                )
             }
         }
     }
@@ -649,9 +645,7 @@ class ComposeCodaSheet(
     @Suppress("FunctionName")
     private fun Scrim(
         visible: Boolean,
-        backdrop: Backdrop?,
-        blurEnabled: Boolean,
-        blurRadiusPx: Float,
+        appearance: Modifier,
         onDismissRequest: () -> Unit,
     ) {
         val alpha by
@@ -660,34 +654,18 @@ class ComposeCodaSheet(
                 animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
                 label = "sheetScrimAlpha",
             )
-        val blurBackdrop = backdrop
-        val canBlur = blurEnabled && blurBackdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        val click =
-            Modifier.clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClickLabel = "关闭",
-                onClick = onDismissRequest,
-            )
-        val modifier =
-            if (canBlur) {
-                Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { this.alpha = alpha }
-                    .drawBackdrop(
-                        backdrop = blurBackdrop,
-                        shape = { RectangleShape },
-                        effects = { blur(blurRadiusPx) },
-                    ).background(BlurScrimDim)
-                    .then(click)
-            } else {
-                Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { this.alpha = alpha }
-                    .background(FallbackScrimDim)
-                    .then(click)
-            }
-        Box(modifier)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { this.alpha = alpha }
+                .then(appearance)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClickLabel = "关闭",
+                    onClick = onDismissRequest,
+                ),
+        )
     }
 
     /**
@@ -843,7 +821,7 @@ class ComposeCodaSheet(
                         .pointerInput(Unit) { detectTapGestures { } }
                         .then(
                             if (compact) {
-                                Modifier.heightIn(max = with(density) { (fullDp * COMPACT_MAX_RATIO).toDp() })
+                                Modifier.heightIn(max = compactMaxHeightDp(fullDp))
                             } else {
                                 Modifier.height(panelHeightDp(fullDp, dockProgress, compact = false))
                             },
@@ -861,7 +839,7 @@ class ComposeCodaSheet(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 0.dp,
             ) {
-                Column(Modifier.fillMaxSize()) {
+                Column(if (compact) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
                     // 拖拽区：把手行 + 可选头部操作行。
                     Column(
                         modifier =
