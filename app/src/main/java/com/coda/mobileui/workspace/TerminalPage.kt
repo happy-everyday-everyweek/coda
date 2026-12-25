@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -203,7 +204,9 @@ class TerminalPage(
             if (focusTick > 0) {
                 requestFocus()
                 // 等焦点落到输入框（onFocusChanged 回调）再弹键盘，打开/切回终端就能直接打字。
-                snapshotFlow { inputFocused }.first { it }
+                // 加超时兜底：焦点始终落不下来（窗口未聚焦/被别的节点抢走）时不能永远挂起，
+                // 否则 keyboardController?.show() 永远到不了，键盘再也弹不出来（OCR medium）。
+                withTimeoutOrNull(FOCUS_WAIT_MS) { snapshotFlow { inputFocused }.first { it } }
                 withFrameNanos { }
                 keyboardController?.show()
                 keyboardShown = true
@@ -974,6 +977,9 @@ class TerminalPage(
         const val CURSOR = "\u2588"
         const val BLINK_MS = 530L
         const val MAX_CHARS = 120_000
+
+        /** 等输入框拿到焦点的上限（毫秒）：超时后仍尝试弹键盘，不能永远挂起（OCR medium）。 */
+        const val FOCUS_WAIT_MS = 500L
 
         /** 未换行的待显示内容上限：超出就丢弃较早部分，避免无穷增长。 */
         const val MAX_PENDING = 32_768

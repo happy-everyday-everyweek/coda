@@ -466,6 +466,10 @@ class OAuthSheet(
         prepareFailed = false
         phase = AuthorizePhase.PROGRESS
         session = null
+        // 重试/重新准备时旧轮询必须停掉：session 已清空，旧 tick 会因 session==null 直接
+        // return 而 polling 仍为 true，之后 begin 成功时 startPolling() 被 if (polling) 挡住，
+        // 轮询永远不恢复（OCR medium）。
+        polling = false
         // 网关准备过程会连续报很多步（装配环境 → 释放二进制 → 校验 → 启动 → 探活），
         // 改用日志面板：每步追加一行，配一条来回跑的进度线表示还在动。
         val panel = ProgressLogState()
@@ -950,7 +954,11 @@ class OAuthSheet(
             object : Runnable {
                 override fun run() {
                     if (closed || !polling || gen != flowGen) return
-                    val current = session ?: return
+                    val current =
+                        session ?: run {
+                            polling = false
+                            return
+                        }
                     // 插件的登录会话默认 5 分钟过期，过期后 poll 会一直回 wait。
                     // 客户端必须自己收口，否则界面会永远停在"等待授权"。
                     if (System.currentTimeMillis() - startedAt > SESSION_TIMEOUT_MS) {

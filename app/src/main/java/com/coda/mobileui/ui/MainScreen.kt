@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -240,6 +242,9 @@ fun MainModelPanel(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    // 面板空白处也要吃掉点击：否则点到卡片空白处会穿透到下层 scrim，
+                    // 被 scrim 的 clickable 当成「点外面」把面板关掉（OCR medium）。
+                    .pointerInput(Unit) { detectTapGestures { } }
                     .padding(horizontal = 12.dp)
                     .padding(top = 6.dp)
                     .align(Alignment.TopCenter),
