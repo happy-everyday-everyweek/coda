@@ -278,10 +278,13 @@ class ComposeSheetTest {
         assertTrue("refreshContent 替换正文：$texts", texts.contains("完成"))
         assertTrue(!texts.contains("请稍候"))
         assertTrue("后补的 primaryAction 应出现：$texts", texts.contains("打开"))
-        // 没有按钮字段时应移除旧页脚（旧版 rebuildFooter 同口径）。
+        // refreshContent 只换正文并按当前字段重建页脚；已设置的 primaryAction 仍保留
+        // （与旧 CodaSheet 的 rebuildFooter 同口径）。
         sheet.refreshContent { Column { Text("再来一次") } }
         settle()
-        assertTrue(!overlayTexts(activity).contains("打开"))
+        val again = overlayTexts(activity)
+        assertTrue("refreshContent 再换正文：$again", again.contains("再来一次"))
+        assertTrue("当前字段仍有 primaryAction：$again", again.contains("打开"))
     }
 
     @Test
