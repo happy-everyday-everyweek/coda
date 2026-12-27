@@ -10,17 +10,15 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.ZoneId
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
-/**
- * 未选工作区时自动建临时工作区（#1098）。
- *
- * 覆盖三件容易做错的事：目录真的建出来且可写；同一秒重复发送复用同一个目录
- * 而不是报错；清理只删名字是时间戳的目录，且保留最近 20 个。
- */
 class TempWorkspaceTest {
     @get:Rule
     val temp = TemporaryFolder()
 
+    private val workspaces = TempWorkspace()
     private val zone = ZoneId.of("Asia/Shanghai")
 
     /** 2026-01-02 03:04:05 +08:00。 */
@@ -43,13 +41,12 @@ class TempWorkspaceTest {
     @Test
     fun prepareCreatesUsableDirectory() {
         val root = temp.newFolder("Coda")
-        val outcome = TempWorkspace.prepare(root, now)
+        val outcome = workspaces.prepare(root, now)
         assertTrue(outcome.error, outcome.ok)
         val dir = requireNotNull(outcome.dir)
         // 目录名按设备本地时区生成：断言形状与本机时区下的时间戳一致，
         // 不写死具体字符串（CI 跑在 UTC，写死会因时区不同而失败）。
-        assertEquals(TempWorkspace.stamp(now), dir.name)
-        assertTrue(Regex("""\d{8}-\d{6}""").matches(dir.name))
+        assertTrue(dir.name.startsWith(TempWorkspace.stamp(now) + "-"))
         assertTrue(dir.isDirectory)
         assertTrue(dir.canWrite())
         // 父目录也要建出来：Coda/Workspace/tmp 一开始都不存在。
@@ -57,20 +54,37 @@ class TempWorkspaceTest {
     }
 
     @Test
-    fun prepareReusesSameSecondDirectory() {
+    fun concurrentSuccessAndFailureNeverShareOrDiscardFiles() {
         val root = temp.newFolder("Coda")
-        val first = TempWorkspace.prepare(root, now)
-        // 同秒内第二条消息：复用同一个目录，不能因为 mkdirs 返回 false 就失败。
-        val second = TempWorkspace.prepare(root, now)
-        assertTrue(second.error, second.ok)
-        assertEquals(first.dir?.absolutePath, second.dir?.absolutePath)
+        val pool = Executors.newFixedThreadPool(2)
+        val ready = CyclicBarrier(2)
+        try {
+            val tasks =
+                listOf(true, false).map { success ->
+                    pool.submit<File> {
+                        ready.await(5, TimeUnit.SECONDS)
+                        val outcome = workspaces.resolve(null, root, now)
+                        val dir = requireNotNull(outcome.dir)
+                        if (success) File(dir, "notes").writeText("keep")
+                        ready.await(5, TimeUnit.SECONDS)
+                        workspaces.finish(outcome, success, emptyList())
+                        dir
+                    }
+                }
+            val (kept, failed) = tasks.map { it.get(10, TimeUnit.SECONDS) }
+            assertFalse(kept == failed)
+            assertEquals("keep", File(kept, "notes").readText())
+            assertFalse(failed.exists())
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test
     fun explicitWorkspaceWins() {
         val root = temp.newFolder("Coda")
         val chosen = temp.newFolder("chosen")
-        val outcome = TempWorkspace.resolve(chosen.absolutePath, root, now)
+        val outcome = workspaces.resolve(chosen.absolutePath, root, now)
         assertEquals(chosen.absolutePath, outcome.dir?.absolutePath)
         // 显式选择优先，不该顺手建临时目录。
         assertFalse(File(root, "Workspace/tmp").exists())
@@ -80,7 +94,7 @@ class TempWorkspaceTest {
     fun fileAsExplicitWorkspaceSaysNotADirectory() {
         val root = temp.newFolder("Coda")
         val file = temp.newFile("notes.txt")
-        val outcome = TempWorkspace.resolve(file.absolutePath, root, now)
+        val outcome = workspaces.resolve(file.absolutePath, root, now)
         assertFalse(outcome.ok)
         // 「不存在」与「不是目录」是两回事：报错要指得出到底是哪种。
         assertTrue(outcome.error.orEmpty().contains("不是目录"))
@@ -89,7 +103,7 @@ class TempWorkspaceTest {
     @Test
     fun missingExplicitWorkspaceFailsInsteadOfFallingBack() {
         val root = temp.newFolder("Coda")
-        val outcome = TempWorkspace.resolve(File(root, "gone").absolutePath, root, now)
+        val outcome = workspaces.resolve(File(root, "gone").absolutePath, root, now)
         assertFalse(outcome.ok)
         assertNull(outcome.dir)
         assertNotNull(outcome.error)
@@ -98,95 +112,81 @@ class TempWorkspaceTest {
     @Test
     fun blankExplicitFallsBackToTemp() {
         val root = temp.newFolder("Coda")
-        val outcome = TempWorkspace.resolve("  ", root, now)
+        val outcome = workspaces.resolve("  ", root, now)
         assertTrue(outcome.error, outcome.ok)
-        assertEquals(TempWorkspace.stamp(now), outcome.dir?.name)
+        assertTrue(requireNotNull(outcome.dir).name.startsWith(TempWorkspace.stamp(now)))
     }
 
     @Test
-    fun pruneKeepsNewestAndSparesForeignDirectories() {
+    fun pruneAfterRestartKeepsRecentActiveAndUnownedDirectories() {
         val root = temp.newFolder("Coda")
         val base = TempWorkspace.tmpRoot(root)
-        assertTrue(base.mkdirs())
-        // 25 个时间戳目录（按秒递增）+ 1 个用户自己的目录。
-        val names = (0 until 25).map { TempWorkspace.stamp(now + it * 1000L, zone) }
-        names.forEach { assertTrue(File(base, it).mkdirs()) }
-        val mine = File(base, "my-own-notes")
-        assertTrue(mine.mkdirs())
-
-        TempWorkspace.prune(base, keep = 20)
-
-        val left =
-            base
-                .listFiles()!!
-                .filter { it.isDirectory }
-                .map { it.name }
-                .toSet()
-        assertEquals(20 + 1, left.size)
-        // 最新的 20 个还在，最旧的 5 个被删。
-        names.takeLast(20).forEach { assertTrue("应保留 $it", it in left) }
-        names.take(5).forEach { assertFalse("应删除 $it", it in left) }
-        assertTrue("非时间戳目录不能被删", "my-own-notes" in left)
+        val dirs = (0 until 25).map { requireNotNull(workspaces.prepare(root, now + it * 1000L).dir) }
+        val legacy = File(base, TempWorkspace.stamp(now)).apply { mkdir() }
+        val unowned = File(base, legacy.name + "-" + java.util.UUID.randomUUID()).apply { mkdir() }
+        val withFiles = File(dirs[1], "mine").apply { writeText("keep") }
+        // 模拟重启：没有进程内引用，仍要保护内核会话列表里的工作区。
+        TempWorkspace().prune(base, listOf(dirs[0].absolutePath), keep = 20)
+        assertTrue(dirs[0].isDirectory)
+        assertEquals("keep", withFiles.readText())
+        assertTrue(legacy.isDirectory)
+        assertTrue(unowned.isDirectory)
+        dirs.slice(2..4).forEach { assertFalse(it.exists()) }
+        dirs.takeLast(20).forEach { assertTrue(it.isDirectory) }
     }
 
     @Test
-    fun pruneNoOpBelowLimit() {
+    fun pendingAndSuccessfulCreatesSurvivePruneAndLateFailure() {
         val root = temp.newFolder("Coda")
-        val base = TempWorkspace.tmpRoot(root)
-        assertTrue(base.mkdirs())
-        val names = (0 until 3).map { TempWorkspace.stamp(now + it * 1000L, zone) }
-        names.forEach { assertTrue(File(base, it).mkdirs()) }
-
-        TempWorkspace.prune(base, keep = 20)
-
-        assertEquals(3, base.listFiles()!!.count { it.isDirectory })
+        val pending = workspaces.prepare(root, now)
+        val success = workspaces.prepare(root, now)
+        workspaces.finish(success, true, emptyList())
+        workspaces.finish(success, false, emptyList())
+        workspaces.prune(TempWorkspace.tmpRoot(root), emptyList(), keep = 0)
+        assertTrue(requireNotNull(pending.dir).isDirectory)
+        assertTrue(requireNotNull(success.dir).isDirectory)
     }
 
     @Test
-    fun pruneNeverFollowsSymlinks() {
+    fun discardNeverDeletesNonemptyOrExplicitlyReferencedDirectories() {
         val root = temp.newFolder("Coda")
-        val base = TempWorkspace.tmpRoot(root)
-        assertTrue(base.mkdirs())
-        // 外部目录：无论如何都不能被临时工作区清理碰到。
-        val outside = temp.newFolder("outside")
-        val keepMe = File(outside, "important.txt")
-        keepMe.writeText("do not delete")
-        // 25 个时间戳目录让它触发清理，其中最新那个是指向外部目录的链接，
-        // 名字同样是时间戳形状——只看 isDirectory 会把它当目录递归删掉。
-        val names = (0 until 25).map { TempWorkspace.stamp(now + it * 1000L, zone) }
-        names.dropLast(1).forEach { assertTrue(File(base, it).mkdirs()) }
-        val link = File(base, names.last())
+        val touched = workspaces.prepare(root, now)
+        val note = File(requireNotNull(touched.dir), "note").apply { writeText("keep") }
+        workspaces.finish(touched, false, emptyList())
+        assertEquals("keep", note.readText())
+
+        val first = workspaces.prepare(root, now)
+        val dir = requireNotNull(first.dir)
+        val explicit = workspaces.resolve(dir.absolutePath, root, now)
+        workspaces.finish(first, false, emptyList())
+        assertTrue(dir.isDirectory)
+        workspaces.finish(explicit, false, emptyList())
+        assertTrue(dir.isDirectory)
+    }
+
+    @Test
+    fun pruneAndFailureNeverFollowReplacedDirectorySymlinks() {
+        val root = temp.newFolder("Coda")
+        val outcome = workspaces.prepare(root, now)
+        val dir = requireNotNull(outcome.dir)
+        val outside = File(root, "outside")
+        assertTrue(dir.renameTo(outside))
         try {
             java.nio.file.Files
-                .createSymbolicLink(link.toPath(), outside.toPath())
+                .createSymbolicLink(dir.toPath(), outside.toPath())
         } catch (_: Exception) {
-            // 文件系统不支持符号链接（部分 CI 容器）：这条断言无从验证，跳过。
-            return
+            return // 文件系统不支持符号链接。
         }
-
-        TempWorkspace.prune(base, keep = 20)
-
-        assertTrue("链接目标不能被删", keepMe.exists())
-        assertEquals("do not delete", keepMe.readText())
-    }
-
-    @Test
-    fun discardRemovesTheUnusedDirectory() {
-        val root = temp.newFolder("Coda")
-        val outcome = TempWorkspace.prepare(root, now)
-        val dir = requireNotNull(outcome.dir)
-        File(dir, "leftover.txt").writeText("x")
-
-        TempWorkspace.discard(dir)
-
-        assertFalse(dir.exists())
+        workspaces.finish(outcome, false, emptyList())
+        workspaces.prune(TempWorkspace.tmpRoot(root), emptyList(), keep = 0)
+        assertTrue(dir.isDirectory)
+        assertEquals(1, outside.list()!!.size)
     }
 
     @Test
     fun pruneToleratesMissingParent() {
         val root = temp.newFolder("Coda")
-        // 还没建过任何临时目录：清理必须安静地什么都不做。
-        TempWorkspace.prune(File(root, "Workspace/tmp"), keep = 20)
-        assertFalse(File(root, "Workspace/tmp").exists())
+        workspaces.prune(TempWorkspace.tmpRoot(root), emptyList())
+        assertFalse(TempWorkspace.tmpRoot(root).exists())
     }
 }

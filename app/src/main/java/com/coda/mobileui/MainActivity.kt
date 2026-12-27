@@ -1361,7 +1361,7 @@ class MainActivity : BaseActivity() {
         val atts = buildAttachmentsJson()
 
         // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
-        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        // `Coda/Workspace/tmp/{时间戳-UUID}`，显式选择仍然优先。
         val startingNew = pendingNewSession || zc.currentSessionId == null
         if (!startingNew) {
             zc.setMode(protocolMode) { _, _ -> deliverMessage(text, atts) }
@@ -1373,12 +1373,10 @@ class MainActivity : BaseActivity() {
         val root = Workspaces.root(this)
         Bg.run {
             val outcome =
-                TempWorkspace.resolve(
+                TempWorkspace.shared.resolve(
                     explicit = explicit,
                     root = root,
                     now = System.currentTimeMillis(),
-                    // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
-                    pruneNow = false,
                 )
             runOnUiThread {
                 startNewSession(
@@ -1386,7 +1384,6 @@ class MainActivity : BaseActivity() {
                     atts = atts,
                     protocolMode = protocolMode,
                     outcome = outcome,
-                    autoTemp = explicit.isNullOrBlank(),
                 )
             }
         }
@@ -1404,7 +1401,6 @@ class MainActivity : BaseActivity() {
         atts: org.json.JSONArray?,
         protocolMode: String,
         outcome: TempWorkspace.Outcome,
-        autoTemp: Boolean,
     ) {
         val dir = outcome.dir
         if (dir == null) {
@@ -1413,18 +1409,16 @@ class MainActivity : BaseActivity() {
         }
         zc.setMode(protocolMode) { _, _ ->
             zc.newSession(workspaceOverride = dir.absolutePath) { ok, msg ->
+                Bg.run {
+                    // 只读缓存和启动中的空列表都不能证明旧目录已无人使用。
+                    val paths = if (zc.sessionsFresh && !zc.cacheOnly) zc.sessionSnapshot().mapNotNull { it.workspacePath } else null
+                    TempWorkspace.shared.finish(outcome, ok, paths)
+                }
                 if (ok) {
                     pendingNewSession = false
                     composerWorkspace = null
-                    if (autoTemp) {
-                        // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
-                        val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
-                        Bg.run { TempWorkspace.prune(tmp) }
-                    }
                     deliverMessage(text, atts)
                 } else {
-                    // 会话没建成：刚建的空目录一并收掉，别让用户下次清理时才发现。
-                    if (autoTemp) Bg.run { TempWorkspace.discard(dir) }
                     snack("新建会话失败: $msg")
                 }
             }
