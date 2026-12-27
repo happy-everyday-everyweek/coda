@@ -21,7 +21,6 @@ import com.coda.mobileui.core.TarLinkSafety
 import com.coda.mobileui.core.TarListing
 import org.json.JSONObject
 import java.io.File
-import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -97,7 +96,8 @@ open class FilesPage(
     private val highlightTick = Runnable { runHighlight() }
 
     /** 单调编辑计数：TextWatcher 每次改动递增，供高亮缓存判「变过又变回来」。 */
-    private var editorEditRevision = 0L
+    internal var editorEditRevision = 0L
+        private set
 
     /** 逻辑总行数缓存（OCR #821）：文本变化时增量维护，光标移动不再全文扫。 */
     private var editorTotalLines = 1
@@ -238,13 +238,13 @@ open class FilesPage(
         // 文件页刚读过一遍正文：直接用它，别为了同一个文件再读一次。
         val prefetched = host.takePrefetched(path)
         if (prefetched != null) {
-            showEditor(file, prefetched.first, saved.optBoolean("markdown"), prefetched.second)
+            showEditor(file, prefetched, saved.optBoolean("markdown"))
             return
         }
         readInto(
             file,
             onFail = { toast(it) },
-            done = { text, charset, lossy -> showEditor(file, text, saved.optBoolean("markdown"), charset, lossy) },
+            done = { showEditor(file, it, saved.optBoolean("markdown")) },
         )
     }
 
@@ -290,7 +290,7 @@ open class FilesPage(
         val current = editing ?: return
         if (current.absolutePath != oldPath) return
         editing = newFile
-        loadedMtime = runCatching { newFile.lastModified() }.getOrDefault(loadedMtime)
+        saves = saves?.let { EditorSaveQueue(newFile, it.version, ::startSave) }
         sizeCachePath = null
         refreshEditorTitle()
         refreshCursorStatus()
@@ -306,6 +306,7 @@ open class FilesPage(
         // 标签栏就退回通用的「编辑器」，用户分不清保留的是哪个文件（OCR medium）。
         detachedName = current.name
         editing = null
+        saves = null
         // 用独立的 detached 状态而不是 readOnlyPreview（#793）：
         // 后者会强清 dirty 并让 hasUnsavedEditor 失效，未保存编辑被静默丢弃。
         detachedFile = true
@@ -395,55 +396,45 @@ open class FilesPage(
         renderRightPane()
     }
 
-    /** 磁盘上的文件比载入时新：干净就静默重载，脏则保留当前内容并提示。 */
-    private fun refreshEditorIfChangedOnDisk(force: Boolean = false) {
-        val file = editing ?: return
+    override fun onClosed() {
+        saves = null
+    }
+
+    /** 时间戳相同也可能是外部替换。读到同一版不动光标，读到新版先复核页面和编辑状态。 */
+    private fun refreshEditorIfChangedOnDisk() {
+        val queue = saves ?: return
+        if (queue.busy) return
+        val file = queue.file
         if (!file.isFile) {
-            // mtime 归零会被当成「没有更新」，保存时静默重建文件。这里明确提示。
-            toast("文件已被外部删除，继续保存会重新创建它")
-            loadedMtime = 0L
+            toast("文件已被外部删除，重新创建前会再确认")
             return
         }
         if (file.length() > MAX_EDIT_BYTES) {
-            // 外部把文件撑过上限：不能静默 return，否则用户继续编辑陈旧内容，
-            // 保存时会用旧缓冲覆盖更大的磁盘文件。按冲突处理，保存前必须确认。
-            if (!externalConflict) {
-                externalConflict = true
-                toast("磁盘上的文件已超过编辑上限，当前内容保留；保存前会再确认")
-            }
-            return
-        }
-        val mtime = runCatching { file.lastModified() }.getOrDefault(0L)
-        if (!force && mtime <= loadedMtime) return
-        if (dirty) {
-            // 不推进 loadedMtime：否则这次冲突会被“记住已处理”，保存时直接覆盖外部改动。
-            externalConflict = true
-            toast("磁盘上的文件已被修改，当前未保存内容保留；保存前会再确认")
-            return
-        }
-        // 等长替换的判脏是去抖的（OCR r10）：读+解码可能超过 200ms 窗口，
-        // 先结算在途判脏再决定，否则刚打过的字被当成干净覆盖掉。
-        flushDirty()
-        if (dirty) {
-            externalConflict = true
-            toast("磁盘上的文件已被修改，当前未保存内容保留；保存前会再确认")
+            toast("磁盘上的文件已超过编辑上限，当前内容保留；保存前会再确认")
             return
         }
         val token = ++reloadGeneration
         readInto(
             file,
-            onFail = { if (token == reloadGeneration && editing === file) toast(it) },
-            done = { text, charset, lossy ->
-                // 读在途时用户可能已打字（变脏）、切换文件或关掉编辑器：
-                // 迟到的结果直接丢弃，不能覆盖更新的内容。
-                // OCR r12：读之前的 flush 只关了那一段窗口——读+解码在途时
-                // 的等长编辑可能还在 200ms 去抖里，done 里判 dirty 前必须再结算。
+            onFail = { if (token == reloadGeneration && saves === queue) toast(it) },
+            done = { content ->
+                if (token != reloadGeneration || saves !== queue || queue.busy) return@readInto
+                val (text, charset, lossy, version) = content
+                if (version == queue.version) {
+                    conflictVersion = null
+                    return@readInto
+                }
+                // 等长替换的判脏是去抖的；异步读取期间也可能有新编辑。
                 flushDirty()
-                if (token != reloadGeneration || editing !== file || dirty) return@readInto
+                if (dirty) {
+                    conflictVersion = version
+                    toast("磁盘上的文件已被修改，当前未保存内容保留；保存前会再确认")
+                    return@readInto
+                }
+                saves = EditorSaveQueue(file, version, ::startSave)
                 originalText = text
                 editorCharset = charset
                 editorLossyDecode = lossy
-                loadedMtime = mtime
                 suppressEdits = true
                 editorInput.setText(text)
                 suppressEdits = false
@@ -571,7 +562,7 @@ open class FilesPage(
             "刷新" -> {
                 // 编辑器页的「刷新当前标签」不能是空动作：重新读一次磁盘内容。
                 if (editor.visibility == View.VISIBLE) {
-                    refreshEditorIfChangedOnDisk(force = true)
+                    refreshEditorIfChangedOnDisk()
                 } else {
                     renderList()
                     renderRightPane()
@@ -728,13 +719,17 @@ open class FilesPage(
     /** 压缩包内预览：不可写，保存与关闭都不该走正常文件流程。 */
     private var readOnlyPreview = false
 
-    private var loadedMtime = 0L
+    /** 重载、移动、解除绑定和关闭均令旧页面的在途保存失效，同路径重开也不例外。 */
+    private var saves: EditorSaveQueue? = null
+        set(value) {
+            field?.close()
+            field = value
+            reloadGeneration++
+            conflictVersion = null
+        }
 
-    /** 异步重载代际：回调落地前复核，防止迟到的读覆盖新编辑或新文件。 */
     private var reloadGeneration = 0
-
-    /** 磁盘内容在编辑器脏状态下变过：保存前必须再次确认，不能静默覆盖。 */
-    private var externalConflict = false
+    private var conflictVersion: String? = null
 
     /**
      * 目标文件已被删除，但正文留在编辑框里（#793）。
@@ -1278,6 +1273,7 @@ open class FilesPage(
     ) {
         // 先把编辑目标清空：编辑器只用于阅读，保存动作没有可写目标，不会误改原包。
         editing = null
+        saves = null
         readOnlyPreview = true
         markdownMode = false
         editorCharset = Charsets.UTF_8
@@ -3060,20 +3056,13 @@ open class FilesPage(
                     if (!openWithSystem(file)) tryArchiveByContent(file) { showInfo(file, note) }
                 },
                 // 正文已经读出来了，交给编辑器标签直接用，避免同一文件读两遍。
-                done = { text, charset, lossy ->
-                    if (lossy) {
-                        // 编码无法识别：不预读，交给编辑器页自己重读一遍，让它记录
-                        // 「不可安全保存」；把带替换字符的正文预读过去会绕过这层保护。
-                        host.openEditor(file.absolutePath, preview = true, markdown = isMarkdownFile(file))
-                    } else {
-                        host.openEditor(
-                            file.absolutePath,
-                            preview = true,
-                            markdown = isMarkdownFile(file),
-                            prefetchedText = text,
-                            prefetchedCharset = charset,
-                        )
-                    }
+                done = { content ->
+                    host.openEditor(
+                        file.absolutePath,
+                        preview = true,
+                        markdown = isMarkdownFile(file),
+                        prefetched = content,
+                    )
                 },
             )
             return
@@ -3239,23 +3228,16 @@ open class FilesPage(
     private fun readInto(
         file: File,
         onFail: (String) -> Unit,
-        done: (String, java.nio.charset.Charset, Boolean) -> Unit,
+        done: (EditorContent) -> Unit,
     ) {
         host.background(
             work = {
-                runCatching { file.readBytes() }
-                    .fold(
-                        { bytes ->
-                            val decoded = decodeText(bytes)
-                            Read(decoded.text, "", decoded.charset, decoded.lossy)
-                        },
-                        { Read(null, "无法读取，可能是二进制文件", Charsets.UTF_8) },
-                    )
+                val bytes = file.readBytes()
+                val decoded = decodeText(bytes)
+                EditorContent(decoded.text, decoded.charset, decoded.lossy, EditorSavePolicy.version(bytes))
             },
-            then = { result ->
-                val content = result.text
-                if (content == null) onFail(result.note) else done(content, result.charset, result.lossy)
-            },
+            then = done,
+            onError = { onFail("无法读取，可能是二进制文件") },
         )
     }
 
@@ -3317,23 +3299,19 @@ open class FilesPage(
 
     private fun showEditor(
         file: File,
-        content: String,
-        markdown: Boolean = false,
-        charset: java.nio.charset.Charset = Charsets.UTF_8,
-        lossy: Boolean = false,
+        loaded: EditorContent,
+        markdown: Boolean,
     ) {
+        val (content, charset, lossy, version) = loaded
         editing = file
-        // 重开同一文件也要作废在途重载：editing === file 挡不住这种情况。
-        reloadGeneration++
+        saves = EditorSaveQueue(file, version, ::startSave)
         markdownMode = markdown
         readOnlyPreview = false
         detachedFile = false
         detachedName = ""
-        externalConflict = false
         editorCharset = charset
         editorLossyDecode = lossy
         originalText = content
-        loadedMtime = runCatching { file.lastModified() }.getOrDefault(0L)
         sizeCachePath = null
         dirty = false
         editorRules = rulesFor(file)
@@ -3376,10 +3354,10 @@ open class FilesPage(
             EditorSavePolicy.decide(
                 EditorSavePolicy.State(
                     readOnlyPreview = readOnlyPreview,
-                    hasTarget = editing != null,
+                    hasTarget = saves != null,
                     detached = detachedFile,
                     dirty = dirty,
-                    externalConflict = externalConflict,
+                    externalConflict = conflictVersion != null,
                 ),
             )
         when (verdict) {
@@ -3397,22 +3375,37 @@ open class FilesPage(
                 return
             }
 
-            EditorSavePolicy.Verdict.CONFIRM_OVERWRITE -> {
-                // 兑现提示里承诺的「保存前会再确认」（#789）：此前只写标志不读，
-                // 脏编辑器会静默覆盖外部改动，不可逆。
-                // 标志不在这里清：写盘可能失败（例如 GBK 编码不了），
-                // 清早了下次保存就直接覆盖，确认形同虚设。改由写成功回调清。
-                confirmOverwriteExternal { yes ->
-                    if (yes) writeEditor(onDone) else onDone?.invoke(false)
-                }
-                return
-            }
+            // 确认也要排队：前一笔保存可能刚好已经处理了这次冲突。
+            EditorSavePolicy.Verdict.CONFIRM_OVERWRITE, EditorSavePolicy.Verdict.SAVE -> Unit
+        }
+        val text = editorInput.text.toString()
+        val encoded = EditorSavePolicy.encode(text, editorCharset)
+        if (encoded.bytes == null) {
+            toast("${encoded.error}；请改用 UTF-8 保存或移除这些字符")
+            onDone?.invoke(false)
+            return
+        }
+        reloadGeneration++
+        saves?.enqueue(EditorSaveQueue.Request(editorEditRevision, text, encoded.bytes, onDone))
+    }
 
-            EditorSavePolicy.Verdict.SAVE -> {
-                Unit
+    private fun startSave(
+        queue: EditorSaveQueue,
+        request: EditorSaveQueue.Request,
+    ) {
+        val conflict = conflictVersion
+        if (conflict == null) {
+            writeEditor(queue, request, queue.version)
+            return
+        }
+        confirmOverwriteExternal { yes ->
+            if (saves !== queue) return@confirmOverwriteExternal
+            if (yes && request.revision == editorEditRevision) {
+                writeEditor(queue, request, conflict)
+            } else {
+                queue.complete(request, null, editorEditRevision)
             }
         }
-        writeEditor(onDone)
     }
 
     /** 覆盖外部改动前的确认（#789）。 */
@@ -3445,48 +3438,45 @@ open class FilesPage(
         sheet.show()
     }
 
-    /** 真正落盘：编码 REPORT + 原子写（#790）。 */
-    private fun writeEditor(onDone: ((Boolean) -> Unit)?) {
-        val file =
-            editing ?: run {
-                onDone?.invoke(false)
-                return
-            }
-        val text = editorInput.text.toString()
-        val charset = editorCharset
-        // 编码在主线程做：编辑器上限 MAX_EDIT_BYTES，转字节的开销远小于写盘，
-        // 而失败要立刻给出可见提示，不能等到后台回来才说。
-        val encoded = EditorSavePolicy.encode(text, charset)
-        if (!encoded.ok) {
-            toast("${encoded.error}；请改用 UTF-8 保存或移除这些字符")
-            onDone?.invoke(false)
-            return
-        }
+    /** 无论刷新是否发现过冲突，都在后台改名之前复核原始字节版本。 */
+    private fun writeEditor(
+        queue: EditorSaveQueue,
+        request: EditorSaveQueue.Request,
+        expected: String,
+    ) {
         host.background(
-            // 按读入时识别到的编码写回，且先写临时文件再改名（#790）：
-            // 原地截断遇到进程中断会把原文一起丢掉。
-            work = { EditorSavePolicy.writeAtomic(file, encoded.bytes!!) },
-            then = { ok ->
-                if (ok) {
-                    originalText = text
-                    // 冲突只在写成功后才算处理完（#789）：写失败时留着标志，
-                    // 下次保存仍会确认，不会因为「试过一次」就静默覆盖外部改动。
-                    externalConflict = false
-                    // 写盘之后刷新基线，避免切回来时把自己刚写的内容当成"磁盘被改过"。
-                    loadedMtime = runCatching { file.lastModified() }.getOrDefault(loadedMtime)
-                    sizeCachePath = null
-                    dirty = editorInput.text.toString() != text
-                    refreshEditorTitle()
-                    refreshCursorStatus()
-                    toast(if (dirty) "已保存先前内容，当前修改未保存" else "已保存")
-                } else {
-                    toast("保存失败")
+            work = { EditorSavePolicy.writeChecked(queue.file, request.bytes, expected) { !queue.closed } },
+            then = { result ->
+                if (saves !== queue) return@background
+                when (result) {
+                    is EditorSavePolicy.WriteResult.Conflict -> {
+                        // 对话框打开期间又变了也要重新确认，不签发无限次覆盖许可。
+                        conflictVersion = result.version
+                        startSave(queue, request)
+                    }
+
+                    is EditorSavePolicy.WriteResult.Saved -> {
+                        originalText = request.text
+                        conflictVersion = null
+                        sizeCachePath = null
+                        dirty = editorInput.text.toString() != request.text
+                        refreshEditorTitle()
+                        refreshCursorStatus()
+                        toast(if (dirty) "已保存先前内容，当前修改未保存" else "已保存")
+                        queue.complete(request, result.version, editorEditRevision)
+                    }
+
+                    EditorSavePolicy.WriteResult.Failed -> {
+                        toast("保存失败")
+                        queue.complete(request, null, editorEditRevision)
+                    }
                 }
-                onDone?.invoke(ok)
             },
             onError = {
-                toast("保存失败")
-                onDone?.invoke(false)
+                if (saves === queue) {
+                    toast("保存失败")
+                    queue.complete(request, null, editorEditRevision)
+                }
             },
         )
     }
@@ -3501,7 +3491,8 @@ open class FilesPage(
     fun hasUnsavedEditor(): Boolean {
         if (editing == null && !detachedFile) return false
         flushDirty()
-        return dirty
+        // 写盘中撤销到旧基线时 dirty 为假，但写完以后这次撤销仍需保存。
+        return dirty || saves?.busy == true
     }
 
     /** 立刻结算去抖中的判脏，不等 200ms（#791）。 */
@@ -3523,10 +3514,9 @@ open class FilesPage(
 
     /** 关闭前询问；回调 true 才继续关闭。 */
     fun requestLeaveEditor(onDone: (Boolean) -> Unit) {
-        // 先结算去抖中的判脏（#791），否则等长替换后的编辑会被当成干净。
-        flushDirty()
         val file = editing
-        if ((file == null && !detachedFile) || !dirty) {
+        val queue = saves
+        if (!hasUnsavedEditor()) {
             onDone(true)
             return
         }
@@ -3537,7 +3527,7 @@ open class FilesPage(
         fun finish(ok: Boolean) {
             if (answered) return
             answered = true
-            onDone(ok)
+            onDone(ok && queue === saves)
         }
         // detached（文件被删）也要问（#793）：正文还在，直接关掉就没了。
         val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
@@ -3556,17 +3546,19 @@ open class FilesPage(
             // 导致保存成功后标签再也关不掉。
             acted = true
             sheet.dismiss()
-            if (file == null) {
+            if (queue !== saves) {
+                finish(false)
+            } else if (file == null) {
                 dirty = false
                 finish(true)
             } else {
-                saveEditor { ok -> if (ok) finish(true) }
+                saveEditor(::finish)
             }
         }
         sheet.secondaryAction("放弃修改") {
             acted = true
             sheet.dismiss()
-            dirty = false
+            if (queue === saves) dirty = false
             finish(true)
         }
         // 点遮罩或返回键等于取消：不关闭标签。已经选过就不再反悔。
@@ -3575,46 +3567,15 @@ open class FilesPage(
     }
 
     private fun closeEditor() {
-        val file = editing
-        // detached（文件被删）也要问（#793）：这是返回键与菜单关闭走的路径，
-        // 只判 file != null 会让正文被静默丢弃。
-        if ((file != null || detachedFile) && editorInput.text.toString() != originalText) {
-            val sheet = sheet().title("未保存的修改").subtitle(file?.name ?: "已删除的文件")
-            sheet.content { column ->
-                column.addView(
-                    label(
-                        if (file == null) "文件已被删除，正文无法写回；关闭会丢失这些内容。" else "关闭前可以先把修改写回文件。",
-                        13f,
-                        onSurfaceVariant,
-                    ),
-                )
-            }
-            sheet.primaryAction(if (file == null) "仍然关闭" else "保存并关闭") {
-                sheet.dismiss()
-                if (file == null) {
-                    leaveEditor()
-                } else {
-                    // 写盘成功才关标签：失败时保留编辑状态与光标，用户还能重试。
-                    saveEditor { ok -> if (ok) leaveEditor() }
-                }
-            }
-            sheet.secondaryAction("放弃修改") {
-                sheet.dismiss()
-                leaveEditor()
-            }
-            sheet.show()
-            return
-        }
-        leaveEditor()
+        requestLeaveEditor { ok -> if (ok) leaveEditor() }
     }
 
     private fun leaveEditor() {
         editing = null
-        reloadGeneration++
+        saves = null
         readOnlyPreview = false
         detachedFile = false
         detachedName = ""
-        externalConflict = false
         editorLossyDecode = false
         originalText = ""
         editorRules = null
@@ -3693,13 +3654,6 @@ open class FilesPage(
         val childCount: Int,
         val length: Long,
         val modifiedAt: Long,
-    )
-
-    private data class Read(
-        val text: String?,
-        val note: String,
-        val charset: java.nio.charset.Charset = Charsets.UTF_8,
-        val lossy: Boolean = false,
     )
 
     internal companion object {
