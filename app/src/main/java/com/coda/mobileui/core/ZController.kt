@@ -599,7 +599,7 @@ class ZController private constructor(
         val root = rawRoot.optJSONObject("snapshot") ?: rawRoot
         val session = root.optJSONObject("session")
         val parsedSid = ZParse.parseSessionIdFromSnapshot(root)
-        // 迟到/别会话快照只更新列表信息（OCR #819）：newSession/setMode 等
+        // 迟到/别会话快照只更新列表信息（OCR #819）：setMode 等
         // 响应可能带着旧会话 id 回来，无条件切 currentSessionId/mode/messages
         // 会把用户刚切到的会话顶掉。
         val foreign = parsedSid != null && currentSessionId != null && parsedSid != currentSessionId
@@ -687,14 +687,14 @@ class ZController private constructor(
     }
 
     /**
-     * 导入会话的快照应用（#816）：只插列表，不切当前会话。
+     * 创建或导入会话的快照（#816）：只插列表，不切当前会话。
      *
      * applySnapshot 会设置 currentSessionId/mode/running、替换 messages、
      * 写 SessionCache——导入路径一样都不该做。这里只取 id/title/status/mode
      * 建一条 ZSessionInfo 插到列表头，再通知刷新；消息缓存等用户真正打开
      * 该会话时由 openSession 落。
      */
-    private fun applyImportedSession(rawRoot: JSONObject) {
+    private fun addSessionToList(rawRoot: JSONObject) {
         val root = rawRoot.optJSONObject("snapshot") ?: rawRoot
         val sid = ZParse.parseSessionIdFromSnapshot(root) ?: return
         if (sessions.any { it.id == sid }) return
@@ -1782,37 +1782,42 @@ class ZController private constructor(
         }
     }
 
+    /** 空白草稿也是一次切换，不能让之前尚未完成的订阅覆盖它。 */
+    internal fun beginNewChat() {
+        switchGuard.begin(null)
+    }
+
+    internal fun prepareNewSession(protocolMode: String = defaultMode()) = NewSessionRequest(protocolMode, switchGuard)
+
     /**
-     * 新建会话。
+     * 新建会话。仅在已订阅并切换到新会话后才报告成功，调用方可直接发首条消息。
      *
      * [workspaceOverride] 非空时用它当工作区，否则落到默认工作区。
      * 客户端的新会话页允许用户先选/建一个工作区再发第一条消息，
      * 那个选择只能从这条口子进来——会话一旦建立，工作区就由内核绑定，
      * 不该再由这个选择器改动。
      */
-    fun newSession(
+    internal fun newSession(
         workspaceOverride: String? = null,
-        cb: ((Boolean, String) -> Unit)? = null,
+        request: NewSessionRequest = prepareNewSession(),
+        cb: (Boolean, String) -> Unit,
     ) {
         val wp = workspaceOverride?.takeIf { it.isNotBlank() } ?: workspacePath()
         val params =
             JSONObject()
                 .put("workspace", JSONObject().put("workspacePath", wp).put("workspaceKey", wp))
-                .put("mode", prefs.getString("default_mode", "build"))
+                .put("mode", request.mode)
                 .put("titleGenerationEnabled", false)
         val sel = buildModelSelection()
         if (sel != null) params.put("model", sel)
         runtime.call("session/create", params) { ok, body ->
             if (ok) {
                 post {
-                    applySnapshot(body)
-                    // 订阅并载入消息；主线程、且 currentSessionId 就绪后再触发回调
-                    val sid = ZParse.parseSessionIdFromSnapshot(body)
-                    if (sid != null) openSession(sid, null)
-                    cb?.invoke(true, "ok")
+                    addSessionToList(body)
+                    request.openCreated(body, { if (cacheOnly) null else currentSessionId }, ::openSession, cb)
                 }
             } else {
-                post { cb?.invoke(false, errMsg(body)) }
+                post { cb(false, errMsg(body)) }
                 notif { onNotice("新建会话失败: ${errMsg(body)}") }
             }
         }
@@ -1855,7 +1860,7 @@ class ZController private constructor(
                 // 只把新会话插进列表，不动 currentSessionId/mode/running/messages
                 // （#816）：applySnapshot 会无条件切当前会话，批量导入后
                 // 用户的「当前会话」变成最后一个导入项，后续发送/刷新全打错地方。
-                post { applyImportedSession(body) }
+                post { addSessionToList(body) }
             } else {
                 AppLog.w("ChatImport", "建导入会话失败：${errMsg(body)}")
             }
@@ -1878,7 +1883,14 @@ class ZController private constructor(
     ) {
         // 每次打开都领一个新代际：旧请求（订阅、恢复、拉消息）返回时据此丢弃，
         // 否则用户点 C 之后还会被 B 的迟到回调切回去。
-        val token = switchGuard.begin(sessionId)
+        openSession(sessionId, switchGuard.begin(sessionId), cb)
+    }
+
+    private fun openSession(
+        sessionId: String,
+        token: Long,
+        cb: ((Boolean) -> Unit)?,
+    ) {
         // 只读态直接读缓存：内核没起来，订阅请求必然失败，
         // 先发一次再回退只会白等一轮超时，还会闪一下错误提示。
         if (cacheOnly && openCachedSession(sessionId, token)) {
@@ -1931,12 +1943,19 @@ class ZController private constructor(
             if (ok) {
                 post {
                     // 旧代际：期间用户已经点开别的会话，这次结果只属于历史，不能再落地。
-                    if (!switchGuard.isCurrent(token)) {
+                    if (!switchGuard.accepts(token, sessionId)) {
                         cb?.invoke(false, null)
                         return@post
                     }
+                    val snapshot = body.optJSONObject("snapshot")
+                    if (snapshot == null || ZParse.parseSessionIdFromSnapshot(snapshot) != sessionId ||
+                        body.optString("sessionId", sessionId) != sessionId
+                    ) {
+                        cb?.invoke(false, "订阅返回的会话不匹配")
+                        return@post
+                    }
                     currentSessionId = sessionId
-                    body.optJSONObject("snapshot")?.let { applySnapshot(it) }
+                    applySnapshot(snapshot)
                     notif {
                         onSessionOpened(sessionId)
                         onStateChanged()
@@ -2032,11 +2051,16 @@ class ZController private constructor(
     fun send(
         text: String,
         attachments: JSONArray? = null,
+        expectedSessionId: String? = currentSessionId,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
-        val sid = currentSessionId
+        val sid = expectedSessionId
         if (sid == null) {
             cb?.invoke(false, "没有打开的会话")
+            return
+        }
+        if (currentSessionId != sid) {
+            cb?.invoke(false, "已切换会话")
             return
         }
         val trimmed = text.trim()
@@ -2045,6 +2069,10 @@ class ZController private constructor(
             return
         }
         if (trimmed == "/compact" || trimmed.startsWith("/compact ")) {
+            if (attachments != null && attachments.length() > 0) {
+                cb?.invoke(false, "/compact 不支持附件")
+                return
+            }
             // compact 是异步 RPC（可能「无会话」或 RPC 失败），必须把真实结果回传，
             // 不能在请求发出时就回报成功（OCR #854）。
             compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, cb)
@@ -2072,9 +2100,11 @@ class ZController private constructor(
         runtime.call("session/send", params) { ok, body ->
             if (ok) {
                 post {
-                    running = true
-                    scheduleRefreshSoon()
-                    notif { onStateChanged() }
+                    if (currentSessionId == sid) {
+                        running = true
+                        scheduleRefreshSoon()
+                        notif { onStateChanged() }
+                    }
                     cb?.invoke(true, "ok")
                 }
             } else {
@@ -2318,8 +2348,10 @@ class ZController private constructor(
         runtime.call("session/setMode", JSONObject().put("sessionId", sid).put("mode", protocolMode)) { ok, body ->
             if (ok) {
                 post {
-                    mode = protocolMode
-                    applySnapshot(body)
+                    if (currentSessionId == sid) {
+                        mode = protocolMode
+                        applySnapshot(body)
+                    }
                 }
                 cb?.invoke(true, "ok")
             } else {

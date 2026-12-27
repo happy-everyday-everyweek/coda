@@ -59,6 +59,7 @@ import com.coda.mobileui.workspace.WorkspaceGestureAction
 import com.coda.mobileui.workspace.WorkspaceGesturePolicy
 import com.google.android.material.snackbar.Snackbar
 import java.io.File
+import java.util.UUID
 
 /** 会话状态：Working 用灰、待您操作（含错误）用黄、已完成未读用绿、已读则整行不显示。 */
 private enum class ConvStatus { WORKING, WAITING, DONE_UNREAD, NONE }
@@ -215,15 +216,8 @@ class MainActivity : BaseActivity() {
     /** 待办条目上次状态（按内容记录），用于列表重建时正确播放状态切换动画。 */
     private val todoStatusCache = HashMap<String, String>()
 
-    /** 待发送附件（选择后复制到缓存目录，发送时随消息携带）。 */
-    private data class PendingAttach(
-        val path: String,
-        val name: String,
-        val mime: String,
-        val sizeBytes: Long,
-    )
-
-    private val pendingAttachments = mutableListOf<PendingAttach>()
+    private var composerDraft = ComposerDraft()
+    private var pickerDraft: ComposerDraft? = null
     private var attachScroll: View? = null
     private var attachChips: LinearLayout? = null
 
@@ -233,7 +227,9 @@ class MainActivity : BaseActivity() {
             androidx.activity.result.contract.ActivityResultContracts
                 .OpenMultipleDocuments(),
         ) { uris ->
-            uris?.forEach { uri -> importAttachment(uri) }
+            val owner = pickerDraft
+            pickerDraft = null
+            if (owner === composerDraft) uris?.forEach { uri -> importAttachment(uri) }
         }
 
     /** UI 线程 Handler（流式刷新节流用）。 */
@@ -451,6 +447,7 @@ class MainActivity : BaseActivity() {
 
         drawerLayout = findViewById(R.id.drawer_layout)
         inputMessage = findViewById(R.id.input_message)
+        composerDraft = ComposerDraft(zc.currentSessionId)
         inputMessage.renderEnabled = SettingsStore.get(this).inputMarkdownPreview
         // 焦点或文本变化时同步手势拦截状态（失焦/清空后立即恢复手势）
         inputMessage.setOnFocusChangeListener { _, _ -> updateSwipeIntercept() }
@@ -584,6 +581,7 @@ class MainActivity : BaseActivity() {
         attachScroll = findViewById(R.id.attach_scroll)
         attachChips = findViewById(R.id.attach_chips)
         findViewById<View>(R.id.btn_attach).setOnClickListener {
+            pickerDraft = composerDraft
             attachPicker.launch(arrayOf("*/*"))
         }
         // 全面屏 insets：顶部状态栏、底部导航栏/键盘、抽屉
@@ -901,12 +899,7 @@ class MainActivity : BaseActivity() {
                 reasoningStart.clear()
                 reasoningDone.clear()
                 runningSince = null
-                // 新对话不立刻建会话：先回到空态选运行位置，选定后由首次发送建会话。
-                pendingNewSession = true
-                composerWorkspace = null
-                showEmptyState()
-                syncHeaderPill()
-                updateSendAvailability()
+                beginNewChat()
             },
         )
         val botProfile =
@@ -1334,6 +1327,45 @@ class MainActivity : BaseActivity() {
         sendIconView = null
     }
 
+    /** 两处新对话入口都先换草稿，首次发送才真正建会话。 */
+    private fun beginNewChat() {
+        zc.beginNewChat()
+        pendingRestoreConversationId = null
+        pendingNewSession = true
+        draftOrigin = zc.currentSessionId
+        composerWorkspace = null
+        composerDraft = ComposerDraft()
+        renderAttachChips()
+        showEmptyState()
+        syncHeaderPill()
+    }
+
+    private fun selectComposerSession(sessionId: String) {
+        pendingNewSession = false
+        composerDraft = composerDraft.forSession(sessionId)
+        renderAttachChips()
+    }
+
+    private fun openComposerSession(sessionId: String) {
+        selectComposerSession(sessionId)
+        liveText.clear()
+        messageViews.clear()
+        liveReasoning.clear()
+        reasoningViews.clear()
+        reasoningCollapsed.clear()
+        reasoningStart.clear()
+        reasoningDone.clear()
+        runningSince = null
+        val selected = composerDraft
+        zc.openSession(sessionId) { opened ->
+            if (!opened && composerDraft === selected && sessionId != zc.currentSessionId) {
+                // 切换失败仍停在旧会话；不能把为新目标选的文件带回来。
+                composerDraft = ComposerDraft(zc.currentSessionId)
+                renderAttachChips()
+            }
+        }
+    }
+
     /** 发送输入框内容：交给运行时；空输入时若正在运行则变成“停止”。 */
     private fun sendMessage(mode: String) {
         val text =
@@ -1341,8 +1373,8 @@ class MainActivity : BaseActivity() {
                 ?.toString()
                 ?.trim()
                 .orEmpty()
-        if (text.isEmpty() && pendingAttachments.isEmpty()) {
-            if (zc.running) {
+        if (text.isEmpty() && composerDraft.attachments.isEmpty()) {
+            if (!pendingNewSession && zc.running) {
                 zc.stop { ok, msg ->
                     if (!ok) snack("停止失败: $msg")
                 }
@@ -1354,17 +1386,21 @@ class MainActivity : BaseActivity() {
             snack("核心未就绪，正在查看本地缓存（只读）")
             return
         }
-        // 先设置发送模式（确保工具审批等策略在消息发出前生效），完成后再发送（设置失败也继续发送）
         val protocolMode = SendModes.toProtocol(mode)
-        zc.setDefaultMode(protocolMode)
-        hideSettingsPage()
-        val atts = buildAttachmentsJson()
-
         // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
         // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        if (!pendingNewSession && composerDraft.sessionId != zc.currentSessionId) {
+            snack("会话尚未打开")
+            return
+        }
         val startingNew = pendingNewSession || zc.currentSessionId == null
+        val request = if (startingNew) zc.prepareNewSession(protocolMode) else null
+        val submission = composerDraft.beginSend(text, request) ?: return
+        zc.setDefaultMode(protocolMode)
+        hideSettingsPage()
         if (!startingNew) {
-            zc.setMode(protocolMode) { _, _ -> deliverMessage(text, atts) }
+            // 只对已打开的目标设模式；新会话的模式直接随 create 下发。
+            zc.setMode(protocolMode) { _, _ -> deliverMessage(submission) }
             return
         }
         // 建目录要落盘（mkdirs + 可写探测），放在主线程会在点发送这一帧卡住；
@@ -1382,9 +1418,7 @@ class MainActivity : BaseActivity() {
                 )
             runOnUiThread {
                 startNewSession(
-                    text = text,
-                    atts = atts,
-                    protocolMode = protocolMode,
+                    submission = submission,
                     outcome = outcome,
                     autoTemp = explicit.isNullOrBlank(),
                 )
@@ -1400,55 +1434,54 @@ class MainActivity : BaseActivity() {
      * 那既让消息落到别处，也在 tmp 里留一个没人用的空壳。
      */
     private fun startNewSession(
-        text: String,
-        atts: org.json.JSONArray?,
-        protocolMode: String,
+        submission: ComposerDraft.Submission,
         outcome: TempWorkspace.Outcome,
         autoTemp: Boolean,
     ) {
         val dir = outcome.dir
+        // 同秒新建的另一份草稿可能复用这个目录；切走后留给正常的临时目录清理。
+        if (!composerDraft.owns(submission)) return
         if (dir == null) {
+            composerDraft.finish(submission, false)
             snack(outcome.error ?: "无法准备会话工作区")
             return
         }
-        zc.setMode(protocolMode) { _, _ ->
-            zc.newSession(workspaceOverride = dir.absolutePath) { ok, msg ->
-                if (ok) {
-                    pendingNewSession = false
-                    composerWorkspace = null
-                    if (autoTemp) {
-                        // 清理旧的临时工作区放到后台：待删目录里可能有整棵仓库。
-                        val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
-                        Bg.run { TempWorkspace.prune(tmp) }
-                    }
-                    deliverMessage(text, atts)
-                } else {
-                    // 会话没建成：刚建的空目录一并收掉，别让用户下次清理时才发现。
-                    if (autoTemp) Bg.run { TempWorkspace.discard(dir) }
-                    snack("新建会话失败: $msg")
+        val request = requireNotNull(submission.newSession)
+        zc.newSession(dir.absolutePath, request) { ok, msg ->
+            if (autoTemp) {
+                // 订阅失败不等于创建失败，已经绑定到会话的工作区不可丢弃。
+                val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
+                if (request.created) {
+                    Bg.run { TempWorkspace.prune(tmp) }
+                } else if (composerDraft.owns(submission)) {
+                    Bg.run { TempWorkspace.discard(dir) }
                 }
+            }
+            if (!composerDraft.owns(submission)) return@newSession
+            if (ok) {
+                pendingNewSession = false
+                composerWorkspace = null
+                deliverMessage(submission)
+            } else {
+                composerDraft.finish(submission, false)
+                snack("新建会话失败: $msg")
             }
         }
     }
 
     /** 把这一条消息交给运行时，成功后就地收拾输入框与附件。 */
-    private fun deliverMessage(
-        text: String,
-        atts: org.json.JSONArray?,
-    ) {
+    private fun deliverMessage(submission: ComposerDraft.Submission) {
+        if (!composerDraft.owns(submission)) return
         // 思考计时从发送那一刻开始
         lastSendAt = System.currentTimeMillis()
         todoStatusCache.clear()
         maybeAutoScrollToBottom(true)
-        zc.send(text, atts) { ok, msg ->
+        zc.send(submission.text, submission.files, expectedSessionId = submission.sessionId) { ok, msg ->
+            if (!composerDraft.finish(submission, ok)) return@send
             if (ok) {
                 // 只清掉刚发出去的那段文本：发送期间用户新输入的内容要留着。
-                if (inputMessage.text?.toString()?.trim() == text) inputMessage.text?.clear()
-                // 附件同理，避免把发送过程中新加的文件一起清掉。
-                if (buildAttachmentsJson() == atts) {
-                    pendingAttachments.clear()
-                    renderAttachChips()
-                }
+                if (inputMessage.text?.toString()?.trim() == submission.text) inputMessage.text?.clear()
+                renderAttachChips()
                 updateSendAvailability()
             } else {
                 snack("发送失败: $msg")
@@ -1458,6 +1491,7 @@ class MainActivity : BaseActivity() {
 
     /** 附件导入：复制到应用缓存目录（内核进程可直接读取 localPath），加入待发送列表。 */
     private fun importAttachment(uri: android.net.Uri) {
+        val owner = composerDraft
         Bg.run {
             try {
                 var name = "attachment"
@@ -1473,13 +1507,18 @@ class MainActivity : BaseActivity() {
                 val mime = contentResolver.getType(uri) ?: guessMime(name)
                 val dir = java.io.File(cacheDir, "attach").apply { mkdirs() }
                 val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_").take(60)
-                val dest = java.io.File(dir, System.currentTimeMillis().toString() + "_" + safe)
+                val id = UUID.randomUUID().toString()
+                val dest = java.io.File(dir, "${id}_$safe")
                 contentResolver.openInputStream(uri)?.use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
                 } ?: throw IllegalStateException("无法读取所选文件")
                 val size = if (declaredSize > 0) declaredSize else dest.length()
                 runOnUiThread {
-                    pendingAttachments += PendingAttach(dest.absolutePath, name, mime, size)
+                    if (owner !== composerDraft) {
+                        Bg.run { dest.delete() }
+                        return@runOnUiThread
+                    }
+                    owner.attachments += ComposerDraft.Attachment(id, dest.absolutePath, name, mime, size)
                     renderAttachChips()
                 }
             } catch (e: Throwable) {
@@ -1502,39 +1541,12 @@ class MainActivity : BaseActivity() {
             else -> "application/octet-stream"
         }
 
-    /** 组装待发送附件（协议格式：kind / filename / localPath / mimeType / sizeBytes）。 */
-    private fun buildAttachmentsJson(): org.json.JSONArray? {
-        if (pendingAttachments.isEmpty()) return null
-        val arr = org.json.JSONArray()
-        pendingAttachments.forEach { a ->
-            arr.put(
-                org.json
-                    .JSONObject()
-                    .put("kind", kindOf(a.mime))
-                    .put("filename", a.name)
-                    .put("localPath", a.path)
-                    .put("mimeType", a.mime)
-                    .put("sizeBytes", a.sizeBytes),
-            )
-        }
-        return arr
-    }
-
-    private fun kindOf(mime: String): String =
-        when {
-            mime.startsWith("image/") -> "image"
-            mime.startsWith("video/") -> "video"
-            mime.startsWith("audio/") -> "audio"
-            mime == "application/pdf" -> "pdf"
-            else -> "file"
-        }
-
     /** 待发送附件 chips：名称 + 大小 + 移除按钮。 */
     private fun renderAttachChips() {
         val scroll = attachScroll ?: return
         val chips = attachChips ?: return
         chips.removeAllViews()
-        if (pendingAttachments.isEmpty()) {
+        if (composerDraft.attachments.isEmpty()) {
             scroll.visibility = View.GONE
             return
         }
@@ -1545,7 +1557,7 @@ class MainActivity : BaseActivity() {
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
             )
-        pendingAttachments.toList().forEach { att ->
+        composerDraft.attachments.toList().forEach { att ->
             val chip =
                 LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1584,7 +1596,7 @@ class MainActivity : BaseActivity() {
                     lp.marginStart = dp(8)
                     layoutParams = lp
                     setOnClickListener {
-                        pendingAttachments.remove(att)
+                        composerDraft.attachments.remove(att)
                         renderAttachChips()
                     }
                 },
@@ -1989,9 +2001,11 @@ class MainActivity : BaseActivity() {
                 }
 
                 override fun onSessionOpened(sessionId: String) {
+                    // 核心重连会自动重新订阅原会话，这不算用户放弃空白草稿。
+                    if (pendingNewSession && sessionId == draftOrigin) return
                     todoStatusCache.clear()
                     // 会话已经建好/切好，待建态结束。
-                    pendingNewSession = false
+                    selectComposerSession(sessionId)
                     // 换会话等于换上下文：上一回合的"在跑/刚结束"不能带过来，
                     // 否则会一出场就误报"做完了"。
                     petWasRunning = false
@@ -2295,7 +2309,7 @@ class MainActivity : BaseActivity() {
             refreshModelItems?.invoke()
         }
         strengthLevel = controllerStrengthIndex()
-        if (zc.currentSessionId != null) {
+        if (!pendingNewSession && zc.currentSessionId != null) {
             chatView.visibility = View.VISIBLE
             emptyState.visibility = View.GONE
             renderChat()
@@ -3844,17 +3858,8 @@ class MainActivity : BaseActivity() {
                 liveSessionIds = zc.sessions.map { it.id },
                 liveSessionIdsFresh = zc.sessionsFresh,
             )
-            pendingNewSession = false
+            openComposerSession(session.id)
             runSessionOpen {
-                liveText.clear()
-                messageViews.clear()
-                liveReasoning.clear()
-                reasoningViews.clear()
-                reasoningCollapsed.clear()
-                reasoningStart.clear()
-                reasoningDone.clear()
-                runningSince = null
-                zc.openSession(session.id, null)
                 chatView.visibility = View.VISIBLE
                 emptyState.visibility = View.GONE
                 hideSettingsPage()
@@ -4869,11 +4874,7 @@ class MainActivity : BaseActivity() {
                                 }.show()
                         }
                         hideSettingsPage()
-                        pendingNewSession = true
-                        composerWorkspace = null
-                        showEmptyState()
-                        syncHeaderPill()
-                        updateSendAvailability()
+                        beginNewChat()
                     }
                 }
             }
@@ -5526,17 +5527,8 @@ class MainActivity : BaseActivity() {
             liveSessionIds = zc.sessions.map { it.id },
             liveSessionIdsFresh = zc.sessionsFresh,
         )
-        pendingNewSession = false
+        openComposerSession(session.id)
         hideSearchPage()
-        liveText.clear()
-        messageViews.clear()
-        liveReasoning.clear()
-        reasoningViews.clear()
-        reasoningCollapsed.clear()
-        reasoningStart.clear()
-        reasoningDone.clear()
-        runningSince = null
-        zc.openSession(session.id, null)
         chatView.visibility = View.VISIBLE
         emptyState.visibility = View.GONE
         hideSettingsPage()
@@ -6132,6 +6124,7 @@ class MainActivity : BaseActivity() {
      * 都按「没有会话」处理，等首次发送时再真正 session/create。
      */
     private var pendingNewSession = false
+    private var draftOrigin: String? = null
 
     /** 按当前状态刷新胶囊文案：运行位置固定为本机，胶囊始终显示模型。 */
     private fun syncHeaderPill() {

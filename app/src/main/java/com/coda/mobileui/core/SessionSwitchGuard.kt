@@ -15,19 +15,26 @@ internal class SessionSwitchGuard {
     /** 一次打开意图（代数 + 目标会话），整体替换，避免读方看到半新半旧的字段。 */
     private data class Intent(
         val generation: Long,
-        val sessionId: String,
+        val sessionId: String?,
     )
 
     @Volatile
     private var current: Intent? = null
 
-    /** 记录一次新的打开意图，返回这次意图的代际号。 */
+    /** 记录一次新的打开意图，返回这次意图的代际号。新对话草稿还没有 id，也要作废旧订阅。 */
     @Synchronized
-    fun begin(sessionId: String): Long {
+    fun begin(sessionId: String?): Long {
         val next = (current?.generation ?: 0L) + 1
         current = Intent(next, sessionId)
         return next
     }
+
+    /** 创建期间若用户已切走，不能再用迟到的 create 响应抢回打开意图。 */
+    @Synchronized
+    fun beginIfCurrent(
+        token: Long,
+        sessionId: String,
+    ): Long? = if (isCurrent(token)) begin(sessionId) else null
 
     /** 最近一次打开意图的代际号（还没打开过是 0），给稍后要按代际校验的刷新路径带上。 */
     fun currentToken(): Long = current?.generation ?: 0L
