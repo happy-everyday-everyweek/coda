@@ -99,9 +99,15 @@ import com.coda.mobileui.core.ZWorkflowPhase
 import com.coda.mobileui.formatCharCount
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 /** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
@@ -270,7 +276,7 @@ private fun MainHeaderPill(
 /** 聊天流：真实消息或演示会话，自动跟随到底部。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun MainChatList(
+internal fun MainChatList(
     host: MainActivity,
     state: MainUiState,
     modifier: Modifier = Modifier,
@@ -314,7 +320,17 @@ private fun MainChatList(
             MainDemoConversation(demo)
         } else {
             messagesOrDemo.forEach { message ->
-                MainRealMessage(host, state, message, contentColor = scheme.onSurface)
+                // 仅父层订阅了 streamRevision；把每条消息的增量转成不可变参数，否则同一
+                // ZMessage 实例会让 Compose 跳过行重组，思考块和正文都停留在第一笔增量。
+                MainRealMessage(
+                    host,
+                    state,
+                    message,
+                    liveText = host.liveText[message.id]?.toString(),
+                    liveReasoning = host.liveReasoning[message.id]?.toString(),
+                    running = host.zc.running,
+                    contentColor = scheme.onSurface,
+                )
             }
             host.effectiveTodos().takeIf { it.isNotEmpty() }?.let { todos ->
                 MainTodoCard(todos)
@@ -367,6 +383,12 @@ private fun MainDemoToolRow(tool: ToolCall) {
     )
 }
 
+/** 持久化快照可能先于或滞后于流式缓冲，取两者中更完整的正文。 */
+private fun mainDisplayText(
+    persisted: String,
+    live: String?,
+): String = if (live != null && live.length > persisted.length) live else persisted
+
 /** 一条真实消息：用户气泡 / AI 思考块 + 正文 + 工具组 + 工作流卡。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
@@ -374,29 +396,28 @@ private fun MainRealMessage(
     host: MainActivity,
     state: MainUiState,
     message: ZMessage,
+    liveText: String?,
+    liveReasoning: String?,
+    running: Boolean,
     contentColor: Color,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val fullText = message.text()
+    val display = mainDisplayText(message.text(), liveText)
     val tools = message.parts.filterIsInstance<ZPart.ToolPart>()
     val partReasoning = message.parts.filterIsInstance<ZPart.Reasoning>().joinToString("") { it.text }
-    val liveRs = host.liveReasoning[message.id]?.toString()
+    val displayReasoning = mainDisplayText(partReasoning, liveReasoning)
     val files = message.parts.filterIsInstance<ZPart.FilePart>()
-    if (fullText.isEmpty() && tools.isEmpty() && partReasoning.isEmpty() && liveRs == null && files.isEmpty()) {
-        return
-    }
+    // 消息已到、parts 尚空时，首笔增量也要显示。
+    if (display.isEmpty() && tools.isEmpty() && displayReasoning.isEmpty() && files.isEmpty()) return
     if (message.role == "user") {
-        MainUserBubble(fullText)
+        MainUserBubble(display)
         files.forEach { f -> MainAttachmentRow(host, f) }
         return
     }
-    val displayReasoning = if (liveRs != null && liveRs.length > partReasoning.length) liveRs else partReasoning
     if (displayReasoning.isNotEmpty()) {
-        val reasoningStreaming = host.zc.running && liveRs != null && liveRs.length > partReasoning.length
+        val reasoningStreaming = running && displayReasoning.length > partReasoning.length
         MainReasoningBlock(host, state, message.id, displayReasoning, reasoningStreaming)
     }
-    val streaming = host.liveText[message.id]?.toString()
-    val display = if (streaming != null && streaming.length > fullText.length) streaming else fullText
     MainAssistantText(display, contentColor)
     // 工作流工具始终单独成卡；普通工具两个以上折叠成一组
     val workflowTools = tools.filter { ZWorkflowKit.isWorkflowTool(it.tool) }
@@ -962,6 +983,29 @@ private fun MainTodoText(
 
 // ---------------------------------------------------------------- 附件 / 变更卡
 
+// AttachmentReader 每次读取都预分配 20 MiB。所有消息共用限额，直到缩略图解码完成才归还。
+private val thumbnailReadSlots = Semaphore(2)
+
+internal suspend fun loadAttachmentThumbnail(
+    isImage: Boolean,
+    url: String,
+    readAttachment: (String, (Boolean, ByteArray?) -> Unit) -> Unit,
+    decodeFile: suspend (String) -> Bitmap?,
+    decodeBytes: suspend (ByteArray) -> Bitmap?,
+): Bitmap? {
+    if (!isImage || url.isEmpty()) return null
+    return thumbnailReadSlots.withPermit {
+        if (!url.startsWith("zcode-artifact://")) return@withPermit decodeFile(url)
+        // 控制器的读取不可取消。行离开组合时仍等回调再释放名额，否则快速切换会无限叠加读取。
+        val bytes =
+            suspendCoroutine<ByteArray?> { continuation ->
+                readAttachment(url) { ok, data -> continuation.resume(if (ok) data else null) }
+            } ?: return@withPermit null
+        currentCoroutineContext().ensureActive()
+        decodeBytes(bytes)
+    }
+}
+
 /** 用户消息里的附件行：缩略图/图标 + 文件名 + 大小；图片点击全屏预览。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
@@ -972,26 +1016,20 @@ private fun MainAttachmentRow(
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
     val isImage = f.mime.startsWith("image/")
-    var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(f.url) {
-        val url = f.url
-        if (url.isEmpty()) return@LaunchedEffect
-        if (!url.startsWith("zcode-artifact://")) {
-            if (java.io.File(url).exists()) {
-                bitmap = withContext(Dispatchers.IO) { host.decodeSampledFile(url, 128) }
-            }
-            return@LaunchedEffect
-        }
-        host.zc.readAttachment(url) { ok, bytes ->
-            if (ok && bytes != null) {
-                // 解码采样是 CPU/内存密集操作，别在回调所在的主线程做（OCR medium）。
-                scope.launch {
-                    val bmp = withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) }
-                    if (bmp != null) bitmap = bmp
-                }
-            }
-        }
+    var bitmap by remember(f.url, isImage) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(f.url, isImage) {
+        bitmap =
+            loadAttachmentThumbnail(
+                isImage = isImage,
+                url = f.url,
+                readAttachment = host.zc::readAttachment,
+                decodeFile = { path ->
+                    withContext(Dispatchers.IO) {
+                        if (java.io.File(path).exists()) host.decodeSampledFile(path, 128) else null
+                    }
+                },
+                decodeBytes = { bytes -> withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) } },
+            )
     }
     Row(
         modifier =
@@ -1285,6 +1323,7 @@ private fun MainComposer(
                         value = state.input,
                         onValueChange = { host.onInputChange(it) },
                         renderEnabled = state.inputRenderEnabled,
+                        selectionEndTick = state.inputSelectionEndTick,
                         modifier =
                             Modifier
                                 .fillMaxWidth()

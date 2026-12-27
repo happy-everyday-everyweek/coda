@@ -13,12 +13,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
+import com.coda.mobileui.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -125,6 +127,25 @@ class MarkdownEditorTest {
 
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun slashCompletionMovesCaretAfterTheTrailingSpace() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val state = host.ui
+        composeRule.setContent {
+            MarkdownEditor(
+                value = state.input,
+                onValueChange = { state.input = it },
+                selectionEndTick = state.inputSelectionEndTick,
+            )
+        }
+        val node = composeRule.onNode(hasSetTextAction())
+        node.performTextInput("/he")
+        composeRule.runOnIdle { host.insertSlashCommand("help") }
+        composeRule.waitForIdle()
+        node.performTextInput("arg")
+        composeRule.runOnIdle { assertEquals("/help arg", state.input) }
+    }
 
     @Test
     fun `rapid typing updates displayed text without losing characters`() {

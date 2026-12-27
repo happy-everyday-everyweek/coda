@@ -67,6 +67,16 @@ import com.coda.mobileui.workspace.WorkspaceGestureAction
 import com.coda.mobileui.workspace.WorkspaceGesturePolicy
 import java.io.File
 
+/** 只向重建用的 Bundle 写入有界草稿（约 64 KiB），截断时不能切开代理对。 */
+internal const val MAX_MAIN_INPUT_DRAFT_CHARS = 32_000
+
+internal fun boundedMainInputDraft(value: String?): String {
+    val text = value.orEmpty()
+    if (text.length <= MAX_MAIN_INPUT_DRAFT_CHARS) return text
+    val end = if (text[MAX_MAIN_INPUT_DRAFT_CHARS - 1].isHighSurrogate()) MAX_MAIN_INPUT_DRAFT_CHARS - 1 else MAX_MAIN_INPUT_DRAFT_CHARS
+    return text.substring(0, end)
+}
+
 /** 会话状态：Working 用灰、待您操作（含错误）用黄、已完成未读用绿、已读则整行不显示。 */
 enum class ConvStatus { WORKING, WAITING, DONE_UNREAD, NONE }
 
@@ -194,6 +204,7 @@ class MainActivity : BaseActivity() {
         private const val KEY_SHOWING_BOT = "showing_bot"
         private const val KEY_SHOWING_SEARCH = "showing_search"
         private const val KEY_CONVERSATION_ID = "conversation_id"
+        private const val KEY_INPUT_DRAFT = "input_draft"
 
         /** 全屏抽屉点会话或新对话时：先快速收回半屏（这一段时长），再收起抽屉。 */
         private const val COLLAPSE_DURATION = 130L
@@ -207,6 +218,9 @@ class MainActivity : BaseActivity() {
 
     /** 会话状态监听器（随 Activity 生命周期注册/移除）。 */
     private var zListener: ZController.Listener? = null
+
+    /** 尚未收到半屏关闭回调的工作流监听器，销毁时必须从进程级控制器摘除。 */
+    private val workflowWatchers = mutableSetOf<ZController.WorkflowWatcher>()
 
     /** 流式文本缓冲：assistantMessageId → 累计文本。 */
     internal val liveText = HashMap<String, StringBuilder>()
@@ -408,6 +422,9 @@ class MainActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Compose 输入框不再由带 ID 的 EditText 自动保存。先恢复草稿，再分派聊天/设置等页面。
+        ui.input = boundedMainInputDraft(savedInstanceState?.getString(KEY_INPUT_DRAFT))
+        if (ui.input.isNotEmpty()) ui.inputSelectionEndTick++
         setupEdgeToEdge()
         setCodaContent { backdrop ->
             MainScreen(host = this, state = ui, backdrop = backdrop)
@@ -729,6 +746,7 @@ class MainActivity : BaseActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putString(KEY_INPUT_DRAFT, boundedMainInputDraft(ui.input))
         outState.putBoolean(KEY_SHOWING_SETTINGS, ui.page == MainPage.SETTINGS)
         outState.putBoolean(KEY_SHOWING_BOT, ui.page == MainPage.BOT)
         outState.putBoolean(KEY_SHOWING_SEARCH, ui.page == MainPage.SEARCH)
@@ -779,6 +797,7 @@ class MainActivity : BaseActivity() {
     internal fun insertSlashCommand(name: String) {
         SettingsStore.get(this).addSlashRecent(name)
         ui.input = "/$name "
+        ui.inputSelectionEndTick++
         runCatching { ui.inputFocus.requestFocus() }
         updateSwipeIntercept()
     }
@@ -1066,6 +1085,9 @@ class MainActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        // 旋转等销毁路径可能没有先调用半屏的 dismiss()。
+        workflowWatchers.forEach { zc.removeWorkflowWatcher(it) }
+        workflowWatchers.clear()
         // 在途更新下载随 Activity 终止（#776）。
         updateDownloadCancel?.cancel()
         updateDownloadCancel = null
@@ -1133,12 +1155,19 @@ class MainActivity : BaseActivity() {
     }
 
     /** 流式增量刷新：攒 120ms 后统一让聊天流重组（版本号自增）。 */
+    private var streamFlushPending = false
     private val streamFlush =
         Runnable {
+            streamFlushPending = false
             ui.streamRevision++
             // 新内容到达：自动跟随到底部（可在设置关闭）
             ui.followRevision++
         }
+
+    private fun scheduleStreamFlush() {
+        // 不要在每个 token 到达时重新计时，否则连续输出会一直推迟到流结束才显示。
+        if (!streamFlushPending) streamFlushPending = uiHandler.postDelayed(streamFlush, 120L)
+    }
 
     private fun attachZController() {
         if (zListener != null) return
@@ -1192,8 +1221,7 @@ class MainActivity : BaseActivity() {
                 ) {
                     val buf = liveText.getOrPut(assistantMessageId) { StringBuilder() }
                     buf.append(text)
-                    uiHandler.removeCallbacks(streamFlush)
-                    uiHandler.postDelayed(streamFlush, 120)
+                    scheduleStreamFlush()
                 }
 
                 override fun onReasoningDelta(
@@ -1212,8 +1240,7 @@ class MainActivity : BaseActivity() {
                     // streamFlush（streamRevision++）驱动，不再每个 token 重建整个列表。
                     if (zc.messages.any { it.id == assistantMessageId }) {
                         if (firstDelta) ui.revision++
-                        uiHandler.removeCallbacks(streamFlush)
-                        uiHandler.postDelayed(streamFlush, 120)
+                        scheduleStreamFlush()
                     }
                 }
 
@@ -1504,7 +1531,10 @@ class MainActivity : BaseActivity() {
                     }
                 }
             zc.addWorkflowWatcher(watcher)
-            sheet.onDismiss { zc.removeWorkflowWatcher(watcher) }
+            workflowWatchers += watcher
+            sheet.onDismiss {
+                if (workflowWatchers.remove(watcher)) zc.removeWorkflowWatcher(watcher)
+            }
         }
     }
 

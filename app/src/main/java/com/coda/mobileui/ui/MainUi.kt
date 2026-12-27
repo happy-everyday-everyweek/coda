@@ -89,6 +89,9 @@ class MainUiState {
     /** 输入框文本。 */
     var input by mutableStateOf("")
 
+    /** 回填斜杠命令或恢复草稿时自增，普通输入不抢光标。 */
+    var inputSelectionEndTick by mutableIntStateOf(0)
+
     /** 输入框是否渲染 Markdown 预览（设置项 inputMarkdownPreview）。 */
     var inputRenderEnabled by mutableStateOf(true)
 
