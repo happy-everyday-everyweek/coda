@@ -673,6 +673,7 @@ class MainActivity : BaseActivity() {
                     cancel = cancel,
                     onProgress = { done, total ->
                         runOnUiThread {
+                            if (updateDownloadCancel !== cancel || !sheet.canReceiveResults) return@runOnUiThread
                             val tracker = progress
                             if (tracker != null) {
                                 // 已有行：乱序旧帧丢弃，不倒退；总量未知不写百分比（#1096）。
@@ -689,6 +690,7 @@ class MainActivity : BaseActivity() {
                     },
                     onLog = { msg ->
                         runOnUiThread {
+                            if (updateDownloadCancel !== cancel || !sheet.canReceiveResults) return@runOnUiThread
                             // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progress = null
                             log.append(msg)
@@ -696,7 +698,10 @@ class MainActivity : BaseActivity() {
                     },
                 )
             runOnUiThread {
-                if (updateDownloadCancel === cancel) updateDownloadCancel = null
+                // 下载成功后回调可能还在排队；取消或退出页面后不能再拉起安装器。
+                if (updateDownloadCancel !== cancel) return@runOnUiThread
+                updateDownloadCancel = null
+                if (!sheet.canReceiveResults) return@runOnUiThread
                 log.finish()
                 if (file == null) {
                     log.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)

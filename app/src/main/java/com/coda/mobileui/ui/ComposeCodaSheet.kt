@@ -269,6 +269,10 @@ class ComposeCodaSheet(
     var isShowing: Boolean = false
         private set
 
+    /** dismiss 时立即失效，不能等退出动画后的 onDismiss。调用方仍需核对异步任务的身份。 */
+    internal val canReceiveResults: Boolean
+        get() = isShowing && !activity.isFinishing && !activity.isDestroyed
+
     private fun commitPage(navKey: Int = pageState.value.navKey) {
         pageState.value =
             PageSpec(

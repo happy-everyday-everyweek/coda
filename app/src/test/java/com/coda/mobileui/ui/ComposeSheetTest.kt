@@ -171,6 +171,25 @@ class ComposeSheetTest {
     }
 
     @Test
+    fun rejectsLateResultsBeforeDismissCallbackAndWhenHostFinishes() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity)
+        var dismissed = false
+        sheet.title("正在下载更新").onDismiss { dismissed = true }.show()
+        assertTrue(sheet.canReceiveResults)
+        sheet.dismiss()
+        assertFalse("退出动画尚未结束", dismissed)
+        assertFalse("关闭后排队中的下载结果不能拉起安装器", sheet.canReceiveResults)
+        waitForDismiss()
+        assertTrue(dismissed)
+
+        sheet.show()
+        assertTrue(sheet.canReceiveResults)
+        activity.finish()
+        assertFalse("页面正在退出时不能再接收结果", sheet.canReceiveResults)
+    }
+
+    @Test
     fun onDismissStacksInOrderAndGuardsExceptions() {
         val activity = launch()
         val sheet = ComposeCodaSheet(activity)
