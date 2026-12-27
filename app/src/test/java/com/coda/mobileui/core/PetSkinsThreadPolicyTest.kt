@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,6 +50,26 @@ class PetSkinsThreadPolicyTest {
             "all() 的后台路径必须调用 load(ctx) 做真正的磁盘加载",
             "return load(ctx)" in allBody,
         )
+    }
+
+    @Test
+    fun emptyReloadWaitsForBothThrottleWindows() {
+        assertEquals(0L, PetSkins.emptyReloadWaitMs(now = 100L, lastReloadAt = 0L, failedAt = 0L))
+        assertEquals(4_900L, PetSkins.emptyReloadWaitMs(now = 12_100L, lastReloadAt = 0L, failedAt = 12_000L))
+        assertEquals(4_500L, PetSkins.emptyReloadWaitMs(now = 13_000L, lastReloadAt = 12_500L, failedAt = 12_000L))
+        assertEquals(4_500L, PetSkins.emptyReloadWaitMs(now = 13_000L, lastReloadAt = 12_000L, failedAt = 12_500L))
+        assertEquals(0L, PetSkins.emptyReloadWaitMs(now = 17_500L, lastReloadAt = 12_000L, failedAt = 12_500L))
+    }
+
+    @Test
+    fun unchangedCustomSkinsDoNotHideRecoveredBuiltins() {
+        val custom = realSkin().copy(title = "custom")
+        val failed = PetSkins.CustomEntry("same", listOf(custom), emptyList())
+        val sprig = realSkin().copy(id = "sprig")
+        val builtins = listOf(realSkin(), sprig)
+        val recovered = failed.withBase(builtins)
+        assertEquals(listOf(custom, sprig), recovered.merged)
+        assertSame(recovered, recovered.withBase(builtins))
     }
 
     @Test

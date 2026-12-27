@@ -65,10 +65,12 @@ object PetSkins {
     /**
      * 上次「全部内置资产加载失败」的时间（elapsedRealtime）；0 表示没有失败记录。
      *
-     * 只在 [load] 的 loadLock 下读写。内置全失败但自定义皮肤解析成功时 published
+     * 在 [load] 的 loadLock 下写入，[maybeReloadEmpty] 在锁外读取。
+     * 内置全失败但自定义皮肤解析成功时 published
      * 非空，若不限频，每次后台 load() 都会把 7 份内置资产重新打开一遍再合并
      * （OCR #922 medium）。与 [EMPTY_RELOAD_INTERVAL_MS] 同一窗口限频。
      */
+    @Volatile
     private var builtinFailedAt = 0L
 
     /** 最近一次后台加载完成的结果：主线程 [all]/[resolve] 只读这一份（#922）。 */
@@ -243,17 +245,19 @@ object PetSkins {
     private fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
 
     /**
-     * 自定义目录的指纹（文件名 + 长度 + 修改时间）。
-     * 内容没变就不必重新读盘解析——all()/resolve() 会被 UI 反复调用（#338）。
+     * 自定义目录的指纹与解析结果、内置列表及合并结果一起发布（#820）。
+     * 指纹没变就不用重新读盘解析；内置列表也没变时直接复用合并结果。
      */
-    // 签名与列表必须原子发布（OCR #820）：分开的两个 var 会让并发 all()
-    // 看到新签名配旧列表，之后一直走快路径，自定义皮肤永远加载不出来。
-    private class CustomEntry(
+    internal class CustomEntry(
         val signature: String,
-        val skins: List<PetSkin>,
-        /** 合并后的完整列表：指纹没变时原样返回，避免每次调用都新建实例。 */
-        val merged: List<PetSkin>,
-    )
+        private val skins: List<PetSkin>,
+        private val base: List<PetSkin>,
+    ) {
+        val merged = applyCustom(base, skins)
+
+        // 内置加载从全失败恢复时，自定义指纹没有变：复用解析结果，但不能复用旧的合并列表。
+        fun withBase(current: List<PetSkin>): CustomEntry = if (current == base) this else CustomEntry(signature, skins, current)
+    }
 
     @Volatile
     private var customEntry: CustomEntry? = null
@@ -302,7 +306,11 @@ object PetSkins {
         val dir = File(ctx.filesDir, "pet")
         if (!dir.isDirectory) return base
         val sig = signatureOfThrottled(dir)
-        customEntry?.let { if (it.signature == sig) return it.merged }
+        customEntry?.takeIf { it.signature == sig }?.let { cached ->
+            val entry = cached.withBase(base)
+            if (entry !== cached) customEntry = entry
+            return entry.merged
+        }
         val custom = ArrayList<PetSkin>()
         dir
             .listFiles { f -> f.isFile && f.name.endsWith(".json", true) }
@@ -335,7 +343,7 @@ object PetSkins {
                     }
             }
         // 解析完成后一次性发布签名+列表+合并结果，指纹未变时三次调用返回同一实例。
-        val entry = CustomEntry(sig, custom, applyCustom(base, custom))
+        val entry = CustomEntry(sig, custom, base)
         customEntry = entry
         return entry.merged
     }
@@ -382,7 +390,9 @@ object PetSkins {
                     }
                     return placeholder
                 }
-                runCatching { loadAsset(ctx, defaultId) }.getOrElse { e ->
+                try {
+                    loadAsset(ctx, defaultId)
+                } catch (e: Exception) {
                     // 内置资产随包提供，走到这里说明打包已经坏了。带上皮肤名抛出去，
                     // 比让上层看到一个没有上下文的 IO 异常更容易定位。
                     AppLog.e(TAG, "默认皮肤 $defaultId 加载失败", e)
@@ -522,7 +532,9 @@ object PetSkins {
         app: Context,
         id: String,
     ): PetSkin? =
-        runCatching { resolve(app, id) }.getOrElse { e ->
+        try {
+            resolve(app, id)
+        } catch (e: Exception) {
             AppLog.e(TAG, "解析皮肤 $id 失败", e)
             null
         }
@@ -533,6 +545,17 @@ object PetSkins {
         onReady: (PetSkin) -> Unit,
     ) {
         if (isMainThread()) onReady(skin) else mainHandler.post { onReady(skin) }
+    }
+
+    // 预热失败后即使还没提交过重载，load 也会在内置资产的限频窗口内跳过重读。
+    // 两个窗口都结束后再入队，否则唯一一次重载会白跑，调用方一直停在占位。
+    internal fun emptyReloadWaitMs(
+        now: Long,
+        lastReloadAt: Long,
+        failedAt: Long,
+    ): Long {
+        val lastAttempt = maxOf(lastReloadAt, failedAt)
+        return if (lastAttempt == 0L) 0L else (EMPTY_RELOAD_INTERVAL_MS - (now - lastAttempt)).coerceAtLeast(0L)
     }
 
     /**
@@ -553,9 +576,8 @@ object PetSkins {
             mainHandler.post(onReloaded)
             return
         }
-        val now = SystemClock.elapsedRealtime()
-        val wait = EMPTY_RELOAD_INTERVAL_MS - (now - lastEmptyReloadAt)
-        if (wait > 0 && lastEmptyReloadAt != 0L) {
+        val wait = emptyReloadWaitMs(SystemClock.elapsedRealtime(), lastEmptyReloadAt, builtinFailedAt)
+        if (wait > 0) {
             // 限频窗口还没过：轮询间隔封顶在 RETRY_DELAY_MS，别让等待方干等整个窗口
             // （OCR #922 medium：限频静默返回会让这次请求永远停在占位）。
             // 轮询预算必须按整个限频窗口计算（ceil(window/step)）：复用 MAX_RETRIES=3
