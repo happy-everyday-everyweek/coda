@@ -4,17 +4,18 @@
 
     原来写死 48dp 高、水平 32dp，在 CodaSheet 里比卡片左缘还多缩 32dp，
     与「添加供应商」这种卡片标题完全对不齐。现在：
-      · 水平内边距由 SettingsViewBuilder 按 horizontalInsetPx 统一设置，
-        这里不再写死，避免又多一处各自为政的对齐；
-      · 高度改为 wrap_content + 上下 padding，密度更接近系统设置的分组标题。
+      · 水平内边距由 SettingsViewBuilder 按「卡片外距 + 卡片内距」统一设置，
+        与卡片内行文字同一条竖线（标题对齐行文字，而不是卡片边缘）；
+      · 上下 padding 走 MD3 4/8 梯度：上 4dp、下 8dp；
+      · 颜色改用 colorPrimary（MD3 LabelWidget / SegmentedColumn 分组标题）。
 -->
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/header_title"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:gravity="center_vertical"
-    android:paddingTop="14dp"
-    android:paddingBottom="6dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="8dp"
     android:textAppearance="?attr/textAppearanceTitleSmall"
-    android:textColor="?attr/colorOnSurfaceVariant"
+    android:textColor="?attr/colorPrimary"
     android:textStyle="bold" />

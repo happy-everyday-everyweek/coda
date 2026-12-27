@@ -30,7 +30,7 @@ class PetStageView(
         hint.apply {
             textSize = 11.5f
             setTextColor(
-                com.google.android.material.color.MaterialColors.getColor(
+                com.coda.mobileui.PaletteColors.getColor(
                     this@PetStageView,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     Color.GRAY,

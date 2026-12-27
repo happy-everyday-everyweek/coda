@@ -258,6 +258,8 @@ class PetBar(
         attr: Int,
         fallback: Int,
     ): Int {
+        // 有色角色先看种子色色板（路线 A），未命中再走主题属性。
+        PaletteColors.resolve(context, attr)?.let { return it }
         val tv = android.util.TypedValue()
         val ta = context.obtainStyledAttributes(tv.data, intArrayOf(attr))
         return try {

@@ -1,0 +1,5 @@
+page: browser
+title: 浏览器控制
+row: 开启浏览器控制 ▸ 允许 Agent 驱动内置浏览器访问网页 [switch=true]
+hdr: 数据
+row: 清除浏览器数据 ▸ 清除

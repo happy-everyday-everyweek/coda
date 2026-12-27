@@ -19,9 +19,25 @@ def load_guard():
     """只取守卫函数，不导入整个模块（它依赖 aiohttp 等运行时包）。"""
     text = SRC.read_text(encoding="utf-8")
     start = text.index("_READONLY_COMMANDS")
-    end = text.index("def configure_host_controller")
+    # 切到「只读守卫及其依赖」为止，而不是一路切到 configure_host_controller：
+    # 后面新加的工具函数（_is_ok、_ok_or_pending 等）会引用模块级类型，喂不全
+    # 名字就抛 NameError，与被测的守卫逻辑无关。
+    end = text.index("_DEFAULT_TERMINAL_TIMEOUT")
+    if end <= start:
+        end = text.index("def configure_host_controller")
     body = text[start:end]
-    ns = {"Optional": __import__("typing").Optional}
+    # 被测片段里除了守卫函数还定义了同文件的两个小工具函数，它们要用的名字
+    # 也得备好，否则 exec 时抛 NameError（Dict/re 等）。
+    import re as _re
+
+    typing_ns = __import__("typing")
+    ns = {
+        "Optional": typing_ns.Optional,
+        "Dict": typing_ns.Dict,
+        "Any": typing_ns.Any,
+        "List": typing_ns.List,
+        "re": _re,
+    }
     exec(compile(body, str(SRC), "exec"), ns)
     return ns["_readonly_violation"]
 

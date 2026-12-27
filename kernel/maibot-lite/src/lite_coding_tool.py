@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Optional
 
 import asyncio
 import json
+import math
+import re
 
 from src.core.tooling import (
     ToolAvailabilityContext,
@@ -244,6 +246,121 @@ def _readonly_violation(command: str) -> Optional[str]:
     if first not in _READONLY_COMMANDS:
         return f"只读检查不允许执行 {first}；可用命令：grep、ls、cat、head、tail、wc、find、git（只读子命令）等"
     return None
+
+
+_DEFAULT_TERMINAL_TIMEOUT = 20
+
+
+def _is_ok(payload: Dict[str, Any]) -> bool:
+    """严格判定成功：只认 JSON 布尔 true。
+
+    `bool(payload.get("ok"))` 会把字符串 "false" 判成真。当前 Kotlin 端一律发
+    JSON 布尔，但桥两侧是跨语言契约，宽松转换会在将来某次改动后静默失效。
+    """
+
+    return payload.get("ok") is True
+
+
+def _ok_or_pending(tool_name: str, ok: bool, pending: Any, message: str) -> ToolExecutionResult:
+    """把 `{ok:false, pending:true}` 报成「已提交、结果待定」，而不是硬失败。
+
+    Kotlin 侧所有走 `pendingResult(CodaBotTiming.waitOutcome(...))` 的桥方法在等
+    超时都会返回这个形状，且动作其实已经提交。当成失败会让规划模型重试同一动作，
+    造成重复发任务或重复切模型（#157）。调用方传入已判好的 `ok`、原始 `pending`
+    与提示语，这里统一决定 success/content/error_message。
+    """
+
+    if not ok and pending is True:
+        return ToolExecutionResult(
+            tool_name=tool_name,
+            success=True,
+            content=f"{message}（动作已提交，结果待定，不要重试同一动作）",
+            error_message="",
+        )
+    return ToolExecutionResult(
+        tool_name=tool_name,
+        success=ok,
+        content=message,
+        error_message="" if ok else message,
+    )
+
+
+def _timeout_seconds(raw: Any) -> int:
+    """把模型给的 timeout_seconds 转成整数，转不动就用默认值。
+
+    模型常常不严格守类型（"30s"、"半分钟"、null）。直接 int() 会抛 ValueError，
+    被外层 except 吞成一条看不出原因的通用工具错误，用户只会看到「命令失败」。
+    """
+
+    if isinstance(raw, bool) or raw is None:
+        return _DEFAULT_TERMINAL_TIMEOUT
+    if isinstance(raw, float) and not math.isfinite(raw):
+        # json.loads 默认放行 NaN / Infinity 字面量，int(nan) 抛 ValueError、
+        # int(inf) 抛 OverflowError，又落回外层 except 的通用工具错误。
+        return _DEFAULT_TERMINAL_TIMEOUT
+    if isinstance(raw, (int, float)):
+        value = int(raw)
+    else:
+        value = _duration_seconds(str(raw))
+        if value is None:
+            return _DEFAULT_TERMINAL_TIMEOUT
+    if value <= 0:
+        return _DEFAULT_TERMINAL_TIMEOUT
+    # 与 get_terminal_spec() 声明的 maximum 对齐：宿主侧 runContextCommand 也有
+    # 同一夹紧，这里不让 Python 侧依赖另一端的兜底。
+    return min(value, _MAX_TERMINAL_TIMEOUT)
+
+
+_MAX_TERMINAL_TIMEOUT = 30
+
+_UNIT_SECONDS = {
+    "ms": 0.001,
+    "h": 3600,
+    "小时": 3600,
+    "m": 60,
+    "分": 60,
+    "分钟": 60,
+    "s": 1,
+    "秒": 1,
+}
+
+
+def _duration_seconds(text: str) -> Optional[int]:
+    """解析模型给的时长：纯数字、带单位（"30s"）、或复合时长（"1m30s"）。
+
+    不能只取第一个或最后一个数字——`"1m30s"` 取第一个得到 1 秒、取最后一个
+    得到 30 秒，都把分钟部分丢了（OCR 3 轮）。这里按单位累加：认得的单位乘
+    系数，认不出的整串退回默认（None）。负值交给调用方按「非正数→默认」处理。
+    """
+
+    stripped = text.strip()
+    if not stripped:
+        return None
+    # 纯数字（可带负号）没有单位，按秒。
+    if re.fullmatch(r"-?\d+", stripped):
+        return int(stripped)
+    lower = stripped.lower()
+    # 数字部分允许小数（"0.5h" 是 1800 秒，不能被当成 "5h"）；单位备选里
+    # 必须有裸 "分"，否则 "2分" / "1分30秒" 会匹配不到分钟、只留秒（OCR 5 轮）。
+    # `ms` 必须排在 `m` 前面：否则 "500ms" 会匹配成 500 分钟（OCR 6 轮）。
+    pattern = r"(-?\d+(?:\.\d+)?)\s*(小时|分钟|分|秒|ms|h|m|s)"
+    total = 0.0
+    matched = 0
+    for match in re.finditer(pattern, lower):
+        total += float(match.group(1)) * _UNIT_SECONDS[match.group(2)]
+        matched += 1
+    # 一个单位都没认出来 → 不知道说的是多久，交给默认值。
+    if not matched:
+        return None
+    # 还有没被匹配吃掉的字符（如 "半5分钟" 剩下的「半」），说明这串不是我们
+    # 理解的时长，整体退回默认——只查数字会放过残留的汉字。
+    residual = re.sub(pattern, "", lower)
+    if residual.strip():
+        return None
+    if total <= 0:
+        return int(total)
+    # 亚秒级（如 "500ms"）向上取到 1 秒，而不是取整成 0 再被调用方当成非法值。
+    return max(1, int(total))
 
 
 def configure_host_controller(controller: Any) -> None:
@@ -532,12 +649,13 @@ class CodingAgentToolProvider(ToolProvider):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
                 )
-            return ToolExecutionResult(
-                tool_name=invocation.tool_name,
-                success=bool(payload.get("ok")),
-                content=str(payload.get("message") or ""),
-                error_message=None if payload.get("ok") else str(payload.get("message") or "切换失败"),
-            )
+            # `applySessionModel` 同样走 `pendingResult`：等超时会返回
+            # {ok:false, pending:true}，此时模型其实已经切成。只读 ok 会把超时报成
+            # 硬失败，规划模型于是重试切模型（#157 的重复动作）。与 coding_agent
+            # 分支共用同一套判定。
+            ok = _is_ok(payload)
+            message = str(payload.get("message") or ("完成" if ok else "切换失败"))
+            return _ok_or_pending(invocation.tool_name, ok, payload.get("pending"), message)
         if invocation.tool_name == "approve_tool":
             try:
                 payload = json.loads(
@@ -553,11 +671,12 @@ class CodingAgentToolProvider(ToolProvider):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
                 )
+            ok = _is_ok(payload)
             return ToolExecutionResult(
                 tool_name=invocation.tool_name,
-                success=bool(payload.get("ok")),
+                success=ok,
                 content=str(payload.get("message") or ""),
-                error_message=None if payload.get("ok") else str(payload.get("message") or "审批失败"),
+                error_message="" if ok else str(payload.get("message") or "审批失败"),
             )
         if invocation.tool_name == "context_read_file":
             try:
@@ -568,11 +687,14 @@ class CodingAgentToolProvider(ToolProvider):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
                 )
+            # 失败时 content 必须为空：把错误文案塞进 content，会被下游当成文件
+            # 内容回灌给模型，看起来像「文件里就写着这句错误」。
+            ok = _is_ok(payload)
             return ToolExecutionResult(
                 tool_name=invocation.tool_name,
-                success=bool(payload.get("ok")),
-                content=str(payload.get("content") or payload.get("message") or ""),
-                error_message=None if payload.get("ok") else str(payload.get("message") or "读取失败"),
+                success=ok,
+                content=str(payload.get("content") or "") if ok else "",
+                error_message="" if ok else str(payload.get("message") or "读取失败"),
             )
         if invocation.tool_name == "context_run_terminal":
             command = str(invocation.arguments.get("command") or "")
@@ -587,7 +709,7 @@ class CodingAgentToolProvider(ToolProvider):
                         await asyncio.to_thread(
                             _controller.runTerminal,
                             command,
-                            int(invocation.arguments.get("timeout_seconds") or 20),
+                            _timeout_seconds(invocation.arguments.get("timeout_seconds")),
                         )
                     )
                 )
@@ -595,11 +717,15 @@ class CodingAgentToolProvider(ToolProvider):
                 return ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False, error_message=str(exc)
                 )
+            ok = _is_ok(payload)
+            # 命令失败时 output 是真实的 stdout/stderr（编译错误、测试失败详情），
+            # 正是规划模型判断「为什么失败」要看的诊断信息，不能跟着 content 一起
+            # 清空。A4 那条只针对 context_read_file——读取失败时没有任何合法内容。
             return ToolExecutionResult(
                 tool_name=invocation.tool_name,
-                success=bool(payload.get("ok")),
-                content=str(payload.get("output") or payload.get("message") or ""),
-                error_message=None if payload.get("ok") else str(payload.get("message") or "命令失败"),
+                success=ok,
+                content=str(payload.get("output") or ""),
+                error_message="" if ok else str(payload.get("message") or "命令失败"),
             )
         action = str(invocation.arguments.get("action") or "").strip().lower()
         text = str(invocation.arguments.get("text") or "").strip()
@@ -626,14 +752,11 @@ class CodingAgentToolProvider(ToolProvider):
                 success=False,
                 error_message=str(exc),
             )
-        ok = bool(response.get("ok"))
+        # Kotlin 超时会返回 {ok:false, pending:true}：动作其实已经提交，只是结果待定。
+        # 只读 ok 就会把超时报成硬失败，规划模型于是重试同一动作，重复发任务（#157）。
+        ok = _is_ok(response)
         message = str(response.get("message") or ("完成" if ok else "操作失败"))
-        return ToolExecutionResult(
-            tool_name=invocation.tool_name,
-            success=ok,
-            content=message,
-            error_message=None if ok else message,
-        )
+        return _ok_or_pending(invocation.tool_name, ok, response.get("pending"), message)
 
     async def close(self) -> None:
         return None

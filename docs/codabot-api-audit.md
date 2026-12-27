@@ -251,3 +251,25 @@ Python 侧类型转换风险：
 6. **模板漂移的 6 处只做了值比较**，未确认是否有 `legacy_migration.py` 覆盖（该文件存在 `keyword_reaction` 迁移逻辑，`:320-321`），可能有未读到的迁移路径。
 7. **本文引用的计数**：WebUI 路由 376；`bot_config.toml` 63 段 / 340 唯一键；pydantic schema 字段 388；前端 CodaBot 偏好 15 个、设置页 6 个；Listener 方法 11 个（7 个被调用 / 2 个回调 / 2 个死接口）；`personal` 包 `opt*` 用法 10 处；缺陷 14 项。
 8. **未验证 `a_memorix` 是否真的完全不工作**：`maisaka/memory/heuristic_injector.py:64,176,296` 等确实读 `global_config.a_memorix.integration`，若这些路径在插件关闭时仍被调用，行为是「读了配置但功能不可用」，需要运行期确认。
+
+---
+
+## 9. 修复状态（#1102 收尾）
+
+审计的 14 项已按第 7 节的批次全部处理，分三个 PR：
+
+| 批次 | 项 | PR |
+| --- | --- | --- |
+| 第一批（C 类 + A 类真 bug） | C1、C2、C3、C4、A1、A4 | #1124 |
+| 第二批（B 类设置暴露） | B1、B2、B3（合进「人设与提示词」页） | #1129 |
+| 第三批（清理） | A2、A3、A5、A6、B4 | #1130 |
+
+第三批各条的落地方式：
+
+- **A2**：删掉 `_model_capability_lines` 死分支（宿主从不发 `max_output_tokens`，`max_tokens` 永远写不进去）。要恢复输出上限，应在 `ProviderStore.Provider` 上加字段并真正下发，而不是复活这段读不到键的代码。
+- **A3**：`providerConfig()` 不再传 `task`（Python 全仓无读取）。
+- **A5**：删掉 `Listener.sendToSession` / `Listener.stopSession` 及两个只服务于它们的私有 helper（`coding_agent` 的发送/停止走 `controlSession`）。
+- **A6**：`WebUiHost` 的 4 个多会话路由（`/api/session/new`、`/api/session/open/{id}`、`/api/sessions`、`/api/messages`）标注为「已实现、未接线的预留能力」，随包前端只用 `/api/state`、`/api/send`、`/api/stop`。
+- **B4**：新增「内核调试日志」开关（设置 → 日志 → 排障），开 = 内核 `log.log_level` / `console_log_level` 调到 DEBUG，关 = INFO；只在建桥时写入，改完重开 Bot 页生效。单独调 `log.log_level` 不生效——`console_log_level` / `file_log_level` 存在时它只是兜底值。
+
+**仍未处理（第 5 节第二批 / 第三批的其余项）**：`multiple_reply_style`、`expression.*`、`emoji.*`、`response_splitter.*`、`chinese_typo.*`、`visual.*`、`keyword_reaction.*`、`chat.enable_reply_at`、`debug.show_maisaka_thinking` —— 需要新 UI 控件或属于小众偏好，留待后续按需接入。**不建议暴露**的那些（`a_memorix.*`、`webui.*`、`mcp.*`、`plugin_runtime.*` 等）仍按第 7 节第 5 条不做。

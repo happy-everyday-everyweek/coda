@@ -8,7 +8,6 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
 import com.coda.mobileui.core.CodaExtras
-import com.google.android.material.color.MaterialColors
 import org.json.JSONObject
 import java.util.Calendar
 
@@ -52,7 +51,7 @@ class UsageHeatmapView(
     private fun themeColor(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(this, attr, fallback)
+    ): Int = PaletteColors.getColor(this, attr, fallback)
 
     private val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val labelPaint =

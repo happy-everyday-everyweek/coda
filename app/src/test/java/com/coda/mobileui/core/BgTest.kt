@@ -28,4 +28,25 @@ class BgTest {
         assertTrue(first.await(5, TimeUnit.SECONDS))
         assertTrue(second.await(5, TimeUnit.SECONDS))
     }
+
+    @Test
+    fun tryRunReportsAcceptanceAndRunsTheTask() {
+        val done = CountDownLatch(1)
+        val accepted = Bg.tryRun { done.countDown() }
+        assertTrue(accepted)
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun tryRunSwallowsFailuresLikeRun() {
+        val done = CountDownLatch(1)
+        val accepted =
+            Bg.tryRun {
+                throw IllegalStateException("boom")
+            }
+        assertTrue(accepted)
+        // 失败的任务不得影响后续任务。
+        Bg.run { done.countDown() }
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+    }
 }

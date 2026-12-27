@@ -87,4 +87,31 @@ class MirrorScoreboardCorruptLedgerTest {
         assertTrue("能解析的账本不能被当成损坏文件处理", ledger().isFile)
         assertFalse("没坏就不该产生 .corrupt 备份", backup().exists())
     }
+
+    /**
+     * 权重字段坏值（负数 / 0）必须按缺失处理（回退到 0），让评分回退到原始次数口径，
+     * 而不是把坏值当有效权重参与折算（#858）。
+     * （NaN / Infinity 无法以合法 JSON 落盘——org.json 解析即拒——weightOf 的 isFinite
+     * 防御覆盖内存中误存这类坏值的情况。）
+     */
+    @Test
+    fun `bad weight values fall back to zero so scoring uses raw counts`() {
+        val ctx = ctx()
+        // 负权重与 0 权重都是合法 JSON，但都不是有效权重（weightOf 只接受 >0 的有限值）。
+        ledger().writeText(
+            """{"wifi":{"ghproxy":{"verified":5,"verifiedWeight":-3.0,
+                "hashFailed":2,"hashFailedWeight":0.0,
+                "failed":1,"failedWeight":-0.5}}}""",
+        )
+
+        val stat = MirrorScoreboard.load(ctx, MirrorScoreboard.Net.WIFI)["ghproxy"]
+
+        assertEquals("负权重必须回退到 0，评分走原始次数口径", 0.0, stat?.verifiedWeight ?: 0.0, 1e-9)
+        assertEquals("0 权重等同于缺失", 0.0, stat?.hashFailedWeight ?: 0.0, 1e-9)
+        assertEquals("负权重必须回退到 0", 0.0, stat?.failedWeight ?: 0.0, 1e-9)
+        // 原始次数仍被读出，评分不会因坏权重丢掉历史。
+        assertEquals(5, stat?.verified)
+        assertEquals(2, stat?.hashFailed)
+        assertEquals(1, stat?.failed)
+    }
 }

@@ -13,12 +13,15 @@
     app:cardElevation="0dp"
     app:strokeWidth="0dp">
 
+    <!-- 预绑定基线取 @dimen/settings_row_min_height_single；运行时
+         SettingsViewBuilder.applyRowMinHeight 会用同一 dimen 按 fontScale 重设
+         row_inner.minimumHeight，下限 touch_min。单一来源在 dimens.xml。 -->
     <LinearLayout
         android:id="@+id/row_inner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
-        android:minHeight="48dp"
+        android:minHeight="@dimen/settings_row_min_height_single"
         android:orientation="horizontal">
 
         <LinearLayout

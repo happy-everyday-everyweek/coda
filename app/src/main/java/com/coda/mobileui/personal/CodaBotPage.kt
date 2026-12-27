@@ -1,6 +1,7 @@
 package com.coda.mobileui.personal
 
 import com.coda.mobileui.Motion
+import com.coda.mobileui.PaletteColors
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -32,7 +33,6 @@ import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.setupEdgeToEdge
 import com.coda.mobileui.topSafeInsetPx
 import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 
@@ -150,6 +150,12 @@ class CodaBotPage(
             p.plannerModel,
             p.replyProviderId,
             p.replyModel,
+            // 聊天偏好也要进签名（#1102 B1/B2/B3）：它们只在建桥时写进内核配置，
+            // 不进签名的话改完设置页面不会重建桥，开关看起来就是坏的。
+            p.privateContextSize.toString(),
+            p.replyStyle,
+            p.privateReplyPaused.toString(),
+            p.kernelDebugLog.toString(),
             // 供应商端点与密钥也要进签名：只改 key 或 base URL 时上面几项不变，
             // 不重建运行时的话内核会一直用创建桥时的旧凭据。
             providerSignature(p.plannerProviderId, providers),
@@ -822,7 +828,7 @@ class CodaBotPage(
         }, LinearLayout.LayoutParams(-1, -2))
     }
 
-    private fun attr(id: Int): Int = MaterialColors.getColor(this, id, Color.GRAY)
+    private fun attr(id: Int): Int = PaletteColors.getColor(this, id, Color.GRAY)
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + .5f).toInt()
     private fun statusBarHeight(): Int = context.topSafeInsetPx()
     private fun toast(value: String) = Toast.makeText(host, value, Toast.LENGTH_SHORT).show()

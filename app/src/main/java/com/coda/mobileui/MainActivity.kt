@@ -3,6 +3,7 @@ package com.coda.mobileui
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
@@ -51,6 +52,7 @@ import com.coda.mobileui.core.ZWorkflowActor
 import com.coda.mobileui.core.ZWorkflowKit
 import com.coda.mobileui.core.ZWorkflowLive
 import com.coda.mobileui.core.ZWorkflowPhase
+import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
 import com.coda.mobileui.workspace.WorkspaceGestureAction
@@ -455,6 +457,7 @@ class MainActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         setupEdgeToEdge()
         setContentView(R.layout.activity_main)
+        applyPaletteAccents()
 
         drawerLayout = findViewById(R.id.drawer_layout)
         inputMessage = findViewById(R.id.input_message)
@@ -831,6 +834,8 @@ class MainActivity : BaseActivity() {
         var panel: ProgressLogView? = null
         // 进度行原地更新：下载回调几百次，每次追加会把前面步骤挤掉。
         var progressLine: android.widget.TextView? = null
+        // 一个进度行一个实例：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃。
+        var progress: DownloadProgress.ProgressLine? = null
 
         sheet.refreshContent { col ->
             panel = ProgressLogView(activity)
@@ -844,22 +849,32 @@ class MainActivity : BaseActivity() {
                     r,
                     cancel = cancel,
                     onProgress = { done, total ->
-                        val pct = if (total > 0) (done * 100 / total).toInt() else 0
-                        val mb = "%.1f/%.1f MB".format(done / 1024.0 / 1024.0, total / 1024.0 / 1024.0)
                         runOnUiThread {
-                            val text = "下载中 $pct%（$mb）"
+                            val p = panel ?: return@runOnUiThread
                             val line = progressLine
-                            if (line != null && line.parent != null) {
+                            val tracker = progress
+                            if (line != null && line.parent != null && tracker != null) {
+                                // 已有行：乱序旧帧丢弃，不倒退。
+                                val text = tracker.render(done, total) ?: return@runOnUiThread
                                 line.text = text
                             } else {
-                                panel?.append(text)
-                                progressLine = panel?.lastLine()
+                                // 新的一行（换源/重试/新阶段）：新阶段=新行，
+                                // 天然是新的一轮，不用靠阈值猜重启。
+                                val fresh =
+                                    DownloadProgress
+                                        .ProgressLine()
+                                progress = fresh
+                                // 新实例首帧必可渲染，不需要丢弃判定。
+                                p.append(fresh.start(done, total))
+                                progressLine = p.lastLine()
                             }
                         }
                     },
                     onLog = { msg ->
                         runOnUiThread {
+                            // 行失效时 tracker 一起清掉：tracker 的生命周期恰等于这一行。
                             progressLine = null
+                            progress = null
                             panel?.append(msg)
                         }
                     },
@@ -1071,7 +1086,9 @@ class MainActivity : BaseActivity() {
         val send = findViewById<View>(R.id.btn_send)
         // 回到起点时把发送按钮换成取消态，用户能看出松手不会发。
         mode.onCancelStateChanged = { cancelling ->
-            send.setBackgroundResource(if (cancelling) R.drawable.bg_send_cancel_active else R.drawable.btn_send_bg)
+            // 走 applySendBackground：有种子色色板时用色板 primary 现画的 ripple，
+            // 否则回落原 drawable（取消态固定红色）。
+            applySendBackground(cancelling)
         }
         send.setOnTouchListener { view, event ->
             when (event.actionMasked) {
@@ -1553,7 +1570,7 @@ class MainActivity : BaseActivity() {
         }
         scroll.visibility = View.VISIBLE
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -1623,7 +1640,7 @@ class MainActivity : BaseActivity() {
     /** 用户消息里的附件行：缩略图/图标 + 文件名 + 大小；图片点击全屏预览。 */
     private fun buildAttachmentRow(f: com.coda.mobileui.core.ZPart.FilePart): View {
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -2324,7 +2341,7 @@ class MainActivity : BaseActivity() {
         messageViews.clear()
         reasoningViews.clear()
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -2357,7 +2374,7 @@ class MainActivity : BaseActivity() {
         if (trackViews) indexSessionContent(zc.currentSessionId, messages)
         val inflater = LayoutInflater.from(this)
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -2551,13 +2568,13 @@ class MainActivity : BaseActivity() {
         streaming: Boolean,
     ): View {
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
             )
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -2765,21 +2782,21 @@ class MainActivity : BaseActivity() {
     // ------------------------------------------------------- 子代理 / 工作流专用展示
 
     private fun codaNeutral(): Int =
-        com.google.android.material.color.MaterialColors.getColor(
+        com.coda.mobileui.PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurfaceVariant,
             Color.GRAY,
         )
 
     private fun codaOnSurface(): Int =
-        com.google.android.material.color.MaterialColors.getColor(
+        com.coda.mobileui.PaletteColors.getColor(
             this,
             com.google.android.material.R.attr.colorOnSurface,
             Color.BLACK,
         )
 
     private fun codaPrimary(): Int =
-        com.google.android.material.color.MaterialColors.getColor(
+        com.coda.mobileui.PaletteColors.getColor(
             this,
             androidx.appcompat.R.attr.colorPrimary,
             codaNeutral(),
@@ -3308,7 +3325,7 @@ class MainActivity : BaseActivity() {
         click: () -> Unit,
     ): TextView {
         val onPrimary =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnPrimary,
                 Color.WHITE,
@@ -3499,7 +3516,7 @@ class MainActivity : BaseActivity() {
 
     private fun sheetSectionLabel(text: String): TextView {
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -3519,7 +3536,7 @@ class MainActivity : BaseActivity() {
 
     private fun sheetCodeBlock(text: String): TextView {
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -3552,19 +3569,19 @@ class MainActivity : BaseActivity() {
     /** 待办卡片：展示当前会话待办，最多 12 项。 */
     private fun buildTodoCard(todos: List<com.coda.mobileui.core.ZParse.ZTodo>): View {
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
             )
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
             )
         val primary =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 androidx.appcompat.R.attr.colorPrimary,
                 neutral,
@@ -3898,7 +3915,7 @@ class MainActivity : BaseActivity() {
             text = getString(R.string.drawer_search_hint)
             setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(
-                com.google.android.material.color.MaterialColors.getColor(
+                com.coda.mobileui.PaletteColors.getColor(
                     window.decorView,
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
                     android.graphics.Color.GRAY,
@@ -4016,7 +4033,7 @@ class MainActivity : BaseActivity() {
                 .title(session.title.ifEmpty { "未命名会话" })
                 .subtitle("所属工作区：${bound ?: current}")
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
@@ -4290,7 +4307,7 @@ class MainActivity : BaseActivity() {
         markResponded: () -> Unit,
     ) {
         val color =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -4350,7 +4367,7 @@ class MainActivity : BaseActivity() {
         }
         sheet.content { col ->
             val onSurface =
-                com.google.android.material.color.MaterialColors.getColor(
+                com.coda.mobileui.PaletteColors.getColor(
                     this,
                     com.google.android.material.R.attr.colorOnSurface,
                     Color.BLACK,
@@ -4420,7 +4437,7 @@ class MainActivity : BaseActivity() {
         if (labels.isNotEmpty()) {
             sheet.content { col ->
                 val onSurface =
-                    com.google.android.material.color.MaterialColors.getColor(
+                    com.coda.mobileui.PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurface,
                         Color.BLACK,
@@ -4592,19 +4609,19 @@ class MainActivity : BaseActivity() {
         val overlay = findViewById<View>(android.R.id.content) as? ViewGroup ?: return
         val store = SettingsStore.get(this)
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
             )
         val secondary =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
             )
         val surfaceBg =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorSurfaceContainerHigh,
                 0xFFEFEFEF.toInt(),
@@ -4997,13 +5014,13 @@ class MainActivity : BaseActivity() {
 
     private fun buildFullDrawer(): View {
         val surface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorSurface,
                 Color.WHITE,
             )
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
@@ -5102,7 +5119,7 @@ class MainActivity : BaseActivity() {
                             bottomMargin = dp(16) + systemNavigationBarHeight()
                         }
                 setCardBackgroundColor(
-                    com.google.android.material.color.MaterialColors.getColor(
+                    com.coda.mobileui.PaletteColors.getColor(
                         this@MainActivity,
                         com.google.android.material.R.attr.colorSurfaceContainer,
                         surface,
@@ -5130,7 +5147,7 @@ class MainActivity : BaseActivity() {
                 background = null
                 setTextColor(onSurface)
                 setHintTextColor(
-                    com.google.android.material.color.MaterialColors.getColor(
+                    com.coda.mobileui.PaletteColors.getColor(
                         this@MainActivity,
                         com.google.android.material.R.attr.colorOnSurfaceVariant,
                         onSurface,
@@ -5771,7 +5788,7 @@ class MainActivity : BaseActivity() {
                                 text = (if (skin.id == chosen) "✓ " else "") + skin.title
                                 setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
                                 setTextColor(
-                                    com.google.android.material.color.MaterialColors.getColor(
+                                    com.coda.mobileui.PaletteColors.getColor(
                                         window.decorView,
                                         com.google.android.material.R.attr.colorOnSurface,
                                         android.graphics.Color.DKGRAY,
@@ -5893,7 +5910,7 @@ class MainActivity : BaseActivity() {
                         text = "${option.second} · ${option.third}"
                         setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f)
                         setTextColor(
-                            com.google.android.material.color.MaterialColors.getColor(
+                            com.coda.mobileui.PaletteColors.getColor(
                                 window.decorView,
                                 com.google.android.material.R.attr.colorOnSurface,
                                 Color.DKGRAY,
@@ -5982,13 +5999,13 @@ class MainActivity : BaseActivity() {
         }
 
         val surface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorSurface,
                 Color.WHITE,
             )
         val onSurface =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurface,
                 Color.BLACK,
@@ -6089,11 +6106,10 @@ class MainActivity : BaseActivity() {
             return
         }
         title.visibility = View.GONE
-        val recents = recentWorkspaces()
-        if (recents.isEmpty()) {
-            list.addView(pickerHint(getString(R.string.workspace_none_hint)))
-        }
-        for (path in recents) {
+        // 未选 / 无最近目录时不配说明行：发送按钮恒可用本身就是暗示，
+        // 用户点一下就成了，不需要先读一句「你还不能发」。东西落在哪由发完
+        // 之后工作区胶囊上的实际目录回答（#1115）。
+        for (path in recentWorkspaces()) {
             // 只显示最深一层目录名：完整路径太长，而且路径前缀对用户没有信息量。
             list.addView(pickerRow(java.io.File(path).name, onClick = { selectWorkspace(path) }))
         }
@@ -6114,20 +6130,6 @@ class MainActivity : BaseActivity() {
         sheet.show()
     }
 
-    private fun pickerHint(text: String): View =
-        TextView(this).apply {
-            this.text = text
-            textSize = 13f
-            setTextColor(
-                com.google.android.material.color.MaterialColors.getColor(
-                    this@MainActivity,
-                    com.google.android.material.R.attr.colorOnSurfaceVariant,
-                    android.graphics.Color.GRAY,
-                ),
-            )
-            setPadding(dp(4), dp(6), dp(4), dp(10))
-        }
-
     private fun pickerRow(
         text: String,
         accent: Boolean = false,
@@ -6145,7 +6147,7 @@ class MainActivity : BaseActivity() {
                         0xFF1B1B1B.toInt(),
                     )
                 } else {
-                    com.google.android.material.color.MaterialColors.getColor(
+                    com.coda.mobileui.PaletteColors.getColor(
                         this@MainActivity,
                         com.google.android.material.R.attr.colorOnSurface,
                         0xFF000000.toInt(),
@@ -6194,7 +6196,7 @@ class MainActivity : BaseActivity() {
                 setSingleLine()
                 textSize = 15f
                 setTextColor(
-                    com.google.android.material.color.MaterialColors.getColor(
+                    com.coda.mobileui.PaletteColors.getColor(
                         this,
                         com.google.android.material.R.attr.colorOnSurface,
                         0xFF000000.toInt(),
@@ -6719,6 +6721,12 @@ class MainActivity : BaseActivity() {
         val card = inflater.inflate(R.layout.view_strength_card, container, false)
         val labelView = card.findViewById<TextView>(R.id.strength_label)
         val hintView = card.findViewById<TextView>(R.id.strength_hint)
+        // view_strength_card.xml 的 textColor 是 ?attr/colorPrimary（有色角色）：
+        // 种子色色板生效时改由色板给色（路线 A）。
+        PaletteColors.activePalette(this)?.let { palette ->
+            labelView.setTextColor(palette.primary)
+            hintView.setTextColor(palette.primary)
+        }
         val modelView = card.findViewById<TextView>(R.id.strength_model)
         val slider = card.findViewById<StrengthSliderView>(R.id.strength_slider)
 
@@ -6811,7 +6819,7 @@ class MainActivity : BaseActivity() {
                         textSize = 13f
                         setPadding(dp(4), dp(10), dp(4), dp(10))
                         setTextColor(
-                            com.google.android.material.color.MaterialColors.getColor(
+                            com.coda.mobileui.PaletteColors.getColor(
                                 this@MainActivity,
                                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                                 Color.GRAY,
@@ -6831,8 +6839,13 @@ class MainActivity : BaseActivity() {
                                 visibility = if (provider.isBlank()) View.GONE else View.VISIBLE
                                 typeface = Typeface.create("sans-serif", Typeface.NORMAL)
                             }
-                            findViewById<ImageView>(R.id.model_check).visibility =
-                                if (option.key == curKey) View.VISIBLE else View.GONE
+                            findViewById<ImageView>(R.id.model_check).apply {
+                                visibility = if (option.key == curKey) View.VISIBLE else View.GONE
+                                // view_model_option.xml 的 tint 是 ?attr/colorPrimary（有色角色）。
+                                PaletteColors.activePalette(this@MainActivity)?.let {
+                                    imageTintList = ColorStateList.valueOf(it.primary)
+                                }
+                            }
                             setOnClickListener {
                                 if (pendingNewSession) {
                                     // 新对话还没建会话：只记本地，建会话时随 model 下发。
@@ -6942,7 +6955,7 @@ class MainActivity : BaseActivity() {
 
         val inflater = LayoutInflater.from(this)
         val neutral =
-            com.google.android.material.color.MaterialColors.getColor(
+            com.coda.mobileui.PaletteColors.getColor(
                 this,
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 Color.GRAY,
@@ -7082,6 +7095,8 @@ class MainActivity : BaseActivity() {
         attr: Int,
         fallback: Int,
     ): Int {
+        // 有色角色先看种子色色板（路线 A），未命中再走主题属性。
+        PaletteColors.resolve(this, attr)?.let { return it }
         val tv = android.util.TypedValue()
         val ta = obtainStyledAttributes(tv.data, intArrayOf(attr))
         return try {
@@ -7089,6 +7104,50 @@ class MainActivity : BaseActivity() {
         } finally {
             ta.recycle()
         }
+    }
+
+    /**
+     * 种子色色板生效时，把 XML 里 5 处有色角色引用换成色板色值（路线 A）。
+     *
+     * XML 里的 `?attr/colorPrimary` 只能解析到静态主题色（运行期改不了主题属性），
+     * 所以这几处必须改到代码里设置；没有生效的种子色色板时什么都不做，
+     * 保持原来的主题属性解析（预设 / 系统取色行为不变）。
+     */
+    private fun applyPaletteAccents() {
+        val palette = PaletteColors.activePalette(this) ?: return
+        // 1) 发送按钮的圆形底（btn_send_bg 的 solid 是 ?attr/colorPrimary）
+        applySendBackground(cancelling = false)
+        // 2) 发送按钮里的箭头（activity_main.xml 的 android:tint="?attr/colorOnPrimary"）
+        (findViewById<ViewGroup>(R.id.btn_send)?.getChildAt(0) as? ImageView)
+            ?.imageTintList = ColorStateList.valueOf(palette.onPrimary)
+    }
+
+    /**
+     * 发送按钮底色：取消态固定红色；正常态有种子色色板时用色板 primary 现画一个
+     * 等价 ripple（同 btn_send_bg：圆形实心 + 白色 mask + 主题高亮涟漪），
+     * 否则回落原 drawable。
+     */
+    private fun applySendBackground(cancelling: Boolean) {
+        val send = findViewById<View>(R.id.btn_send) ?: return
+        val palette = PaletteColors.activePalette(this)
+        if (cancelling || palette == null) {
+            send.setBackgroundResource(if (cancelling) R.drawable.bg_send_cancel_active else R.drawable.btn_send_bg)
+            return
+        }
+        val highlight =
+            PaletteColors.getColor(this, android.R.attr.colorControlHighlight, 0x1F000000)
+        send.background =
+            android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(highlight),
+                android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(palette.primary)
+                },
+                android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(android.graphics.Color.WHITE)
+                },
+            )
     }
 
     /** 顶部避让高度：取系统状态栏高度与挖孔安全区的较大者（沉浸式下 WindowInsets 会返回 0）。 */

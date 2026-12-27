@@ -12,7 +12,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.coda.mobileui.core.AgentPrompt
-import com.google.android.material.color.MaterialColors
 import java.io.File
 
 /**
@@ -164,10 +163,10 @@ class PromptEditorActivity : BaseActivity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
             }
-        val onSurface = MaterialColors.getColor(root, com.google.android.material.R.attr.colorOnSurface)
-        val onSurfaceVariant = MaterialColors.getColor(root, com.google.android.material.R.attr.colorOnSurfaceVariant)
-        val primary = MaterialColors.getColor(root, androidx.appcompat.R.attr.colorPrimary)
-        root.setBackgroundColor(MaterialColors.getColor(root, com.google.android.material.R.attr.colorSurface))
+        val onSurface = PaletteColors.getColor(root, com.google.android.material.R.attr.colorOnSurface)
+        val onSurfaceVariant = PaletteColors.getColor(root, com.google.android.material.R.attr.colorOnSurfaceVariant)
+        val primary = PaletteColors.getColor(root, androidx.appcompat.R.attr.colorPrimary)
+        root.setBackgroundColor(PaletteColors.getColor(root, com.google.android.material.R.attr.colorSurface))
         root.applySystemBarsInset()
 
         val bar =
@@ -232,7 +231,7 @@ class PromptEditorActivity : BaseActivity() {
 
         root.addView(
             View(this).apply {
-                setBackgroundColor(MaterialColors.getColor(root, com.google.android.material.R.attr.colorOutlineVariant))
+                setBackgroundColor(PaletteColors.getColor(root, com.google.android.material.R.attr.colorOutlineVariant))
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)),
         )

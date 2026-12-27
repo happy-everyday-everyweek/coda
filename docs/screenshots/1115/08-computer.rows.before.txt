@@ -1,0 +1,12 @@
+page: computer
+title: 手机控制
+hdr: 手机控制
+row: 启用手机控制 ▸ 让 Agent 通过无障碍服务操作本机屏幕：读取界面、点击、输入、滑动、截图 · 已停用 [switch=false]
+view: View h=8
+row: 无障碍授权 ▸ 未授权 · 点击前往系统设置开启「Coda 手机控制」
+hdr: 可用工具
+row: 工具列表 ▸ dump_ui / screenshot / tap / long_press / swipe / tap_element / type_text / press_key / open_app / wait
+view: View h=8
+row: 调用方式 ▸ 在对话中直接说，例如：帮我打开设置，找到电池，看看还剩多少电
+view: View h=8
+row: 安全说明 ▸ 仅本机回环访问 + 随机令牌；默认关闭，随时可停

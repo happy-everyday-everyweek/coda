@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 import json
+import logging
 import os
 
 
@@ -34,21 +35,6 @@ def _client_type(item: Dict[str, Any]) -> str:
     # 映射成 "anthropic" 会在运行期抛 KeyError，比早报 unsupported 更难排查。
     # Anthropic 供应商需要经 OpenAI 兼容网关接入，宿主侧应把 api_type 填 openai。
     return "unsupported"
-
-
-def _model_capability_lines(item: Dict[str, Any]) -> list:
-    """ModelInfo 真正消费的能力字段（#797）。
-
-    只写 schema 里存在的键。`max_tokens` 是**输出**上限，不是上下文窗口；
-    宿主给的 context_window 是输入窗口，语义不同，不能拿来填这里。
-    上下文条数由全局 chat.max_context_size 控制，工具能力内核没有模型级开关，
-    两者都不在模型表里表达。
-    """
-    out = []
-    limit = int(item.get("max_output_tokens") or 0)
-    if limit > 0:
-        out.append(f"max_tokens = {limit}")
-    return out
 
 
 def _auth_fields(item: Dict[str, Any]) -> Dict[str, str]:
@@ -142,7 +128,8 @@ def _write_model_config(root: Path, planner: Dict[str, Any], reply: Dict[str, An
                 # 内核的真实情况：上下文预算是全局 chat.max_context_size（**消息条数**，
                 # 默认 30），不是模型级的 token 窗口；工具能力也没有模型级开关。
                 # 所以这里只写 ModelInfo 真正消费的字段，窗口与工具能力另行处理。
-                *_model_capability_lines(item),
+                # 曾经还有一段读输出上限写 max_tokens 的展开，宿主从不发这个键，
+                # 永远是空操作，已删（#1102 A2）。
                 "price_in = 0.0",
                 "cache = false",
                 "cache_price_in = 0.0",
@@ -231,6 +218,84 @@ class _AndroidBotBridge:
 
 
 
+# 与宿主 `CodaBotContextSize` 保持一致的兜底范围。
+_MIN_CONTEXT_SIZE = 1
+_MAX_CONTEXT_SIZE = 500
+
+
+def _apply_chat_preferences(
+    config: Any,
+    private_context_size: int,
+    reply_style: str,
+    private_reply_paused: bool,
+) -> None:
+    """把宿主的聊天偏好写进内核配置（#1102 B1/B3/B2）。
+
+    这三项以前写死成内核默认，用户填的人设管不到说话风格与上下文长度。
+    私聊走 `max_private_context_size`（`maisaka/runtime.py` 按 `is_group_session`
+    选），群聊的 `max_context_size` 不适用于 Coda Bot。
+
+    `reply_style` 留空时回到内核默认风格；给的值不合法时也不能把配置写坏。
+    """
+
+    try:
+        # 上下限与宿主 `CodaBotContextSize` 对齐：这里只做兜底，越界取边界值
+        # 而不是把超大数字写进内核配置。
+        config.chat.max_private_context_size = min(
+            _MAX_CONTEXT_SIZE,
+            max(_MIN_CONTEXT_SIZE, int(private_context_size)),
+        )
+    except (TypeError, ValueError):
+        pass
+    if isinstance(reply_style, str) and reply_style.strip():
+        config.personality.reply_style = reply_style.strip()
+    else:
+        # global_config 是**进程级单例**，重建桥时只 reload model 作用域，
+        # 上一次写进去的自定义风格仍留在内存里。「留空」必须显式回填内核默认，
+        # 否则用户清空口吻后仍然沿用旧风格（OCR 2 轮）。
+        config.personality.reply_style = _default_reply_style()
+    config.chat.reply_timing.private_reply_paused = bool(private_reply_paused)
+
+
+def _default_reply_style() -> str:
+    """内核 schema 里 `personality.reply_style` 的默认值。"""
+
+    from src.config.official_configs import PersonalityConfig
+
+    return str(PersonalityConfig.model_fields["reply_style"].default)
+
+
+def _apply_log_level(config: Any, debug: bool) -> None:
+    """把宿主的内核日志级别开关写进内核配置（#1102 B4）。
+
+    开 = DEBUG（排障用），关 = INFO（默认）。内核 logger 在模块导入时就把
+    `LOG_CONFIG` 读进内存并给 handler 定级，只改 pydantic 配置不会立刻生效，
+    所以这里同时更新 `LOG_CONFIG` 与已建好的控制台、文件两个 handler 级别。
+
+    只调 `log.log_level` 是不够的：`console_log_level` / `file_log_level` 都在
+    配置里有各自的默认值，`log_level` 只是「向下兼容」的兜底值，永远轮不到
+    它决定级别（`common/logger.py`）。
+    """
+
+    level = "DEBUG" if debug else "INFO"
+    config.log.log_level = level
+    config.log.console_log_level = level
+    config.log.file_log_level = level
+    try:
+        from src.common import logger as kernel_logger
+    except Exception:  # pragma: no cover - 内核未装载时只写配置
+        return
+    kernel_logger.LOG_CONFIG["log_level"] = level
+    kernel_logger.LOG_CONFIG["console_log_level"] = level
+    kernel_logger.LOG_CONFIG["file_log_level"] = level
+    level_num = getattr(logging, level, logging.INFO)
+    kernel_logger.get_console_handler().setLevel(level_num)
+    # 排障要看的是实例目录 logs/ 下的文件日志，所以文件 handler 也得跟着调，
+    # 否则开关只影响控制台，落盘文件仍按内核默认（file_log_level 默认 DEBUG）。
+    kernel_logger.get_file_handler().setLevel(level_num)
+    kernel_logger.configure_third_party_loggers()
+
+
 def create_bridge(
     instance_dir: str,
     host: Any,
@@ -240,6 +305,10 @@ def create_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
+    kernel_debug_log: bool = False,
 ) -> _AndroidBotBridge:
     """供 Chaquopy 调用的入口；模型配置必须在导入 src 前落盘。"""
 
@@ -270,6 +339,8 @@ def create_bridge(
         "这些工具都不是替用户直接完成工作的工具，需要交付代码时应规划并控制 Coding Agent 完成。"
     )
     global_config.personality.behavior_style = persona
+    _apply_chat_preferences(global_config, private_context_size, reply_style, private_reply_paused)
+    _apply_log_level(global_config, kernel_debug_log)
     if user_about.strip():
         global_config.personality.personality += f"\n你正在和{user_name}相处。关于对方：{user_about.strip()}"
     configure_host_controller(host)
@@ -285,6 +356,10 @@ def create_android_bridge(
     user_about: str,
     planner_json: str,
     reply_json: str,
+    private_context_size: int = 60,
+    reply_style: str = "",
+    private_reply_paused: bool = False,
+    kernel_debug_log: bool = False,
 ) -> _AndroidBotBridge:
     return create_bridge(
         instance_dir,
@@ -295,4 +370,8 @@ def create_android_bridge(
         user_about,
         planner_json,
         reply_json,
+        private_context_size,
+        reply_style,
+        private_reply_paused,
+        kernel_debug_log,
     )

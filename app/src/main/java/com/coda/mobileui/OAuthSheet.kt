@@ -24,7 +24,6 @@ import com.coda.mobileui.core.OAuthLogin
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.ProxyHost
 import com.coda.mobileui.core.ZController
-import com.google.android.material.color.MaterialColors
 
 /**
  * 授权登录面板。
@@ -81,7 +80,7 @@ class OAuthSheet(
     private fun color(
         attr: Int,
         fallback: Int,
-    ): Int = MaterialColors.getColor(host.window.decorView, attr, fallback)
+    ): Int = PaletteColors.getColor(host.window.decorView, attr, fallback)
 
     private val onSurface: Int
         get() = color(com.google.android.material.R.attr.colorOnSurface, Color.WHITE)
