@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +36,7 @@ class AutomationDispatchTest {
     private var resumeOk = true
     private var remainsCold = false
     private var stillOwned = true
+    private var pauseOnResume = false
     private val accepted = mutableSetOf<Pair<String, String>>()
     private val sessions = mutableListOf("foreground")
 
@@ -63,6 +65,7 @@ class AutomationDispatchTest {
                         // 工作区覆盖只保存在会话内，不能被任务归属工作区 /original 覆盖。
                         assertFalse(params.has("workspace"))
                         if (resumeOk && !remainsCold) sessions += sid
+                        if (pauseOnResume) stillOwned = false
                         callback(resumeOk, JSONObject())
                     }
 
@@ -176,10 +179,78 @@ class AutomationDispatchTest {
 
     @Test
     fun `pause during resume cancels retry`() {
-        stillOwned = false
+        pauseOnResume = true
         dispatch()
         assertEquals(listOf("v4/command", "session/resume"), calls)
         assertNotNull(results.single())
+        assertEquals(DispatchRetry.NEW_COMMAND, retries.single())
         assertTrue(accepted.isEmpty())
+    }
+
+    @Test
+    fun `pause before first submit releases unsent claim but keeps an ambiguous replay`() {
+        stillOwned = false
+        dispatch()
+        row.put("dispatch_id", "command")
+        dispatch()
+        assertTrue(calls.isEmpty())
+        assertEquals(listOf(DispatchRetry.NEW_COMMAND, DispatchRetry.SAME_COMMAND), retries)
+    }
+
+    private fun reconcile(
+        result: Any,
+        sid: String = "bound",
+        ok: Boolean = true,
+    ) {
+        row.put("enabled", 0).put("dispatch_id", "command")
+        val sender =
+            AutomationDispatch(claim) { method, params, callback ->
+                calls += method
+                assertEquals("v4/commands/query", method)
+                val expected = frames.getJSONObject(method).getJSONArray("commands").getJSONObject(0)
+                assertEquals(1, params.getJSONArray("commands").length())
+                assertFrame(expected, params.getJSONArray("commands").getJSONObject(0))
+                val key = JSONObject().put("sessionId", sid).put("commandId", "command")
+                val item = JSONObject().put("key", key).put("result", result)
+                callback(ok, JSONObject().put("results", JSONArray().put(item)))
+            }
+        sender.send(sender.target!!, { false }) { error, retry ->
+            results += error
+            retries += retry
+        }
+    }
+
+    @Test
+    fun `after three lost ACKs only query the accepted one-shot in its original session`() {
+        inactive = false
+        loseAck = true
+        repeat(3) {
+            dispatch()
+            timer!!.run()
+            assertEquals(DispatchRetry.SAME_COMMAND, retries.last())
+            row.put("dispatch_id", "command").put("dispatch_attempts", it + 1)
+        }
+        row.remove("target_task_id")
+        row.put("dispatch_session_id", "bound").put("lifecycle_status", "failed")
+        reconcile(JSONObject().put("commandId", "command").put("status", "accepted"))
+        assertEquals(1, accepted.size)
+        assertNull(results.last())
+        assertEquals(List(3) { "v4/command" } + "v4/commands/query", calls)
+    }
+
+    @Test
+    fun `paused query keeps ambiguous IDs and never replays or resumes`() {
+        row.put("lifecycle_status", "paused")
+        val ack = JSONObject().put("commandId", "command").put("status", "accepted")
+        reconcile("unknown")
+        reconcile(ack, ok = false)
+        reconcile(ack, sid = "other")
+        reconcile(ack.put("commandId", "another"))
+        reconcile(ack.put("commandId", "command").put("status", "failed").put("reasonCode", "fault.command.queryUnavailable"))
+        assertTrue(retries.all { it == DispatchRetry.SAME_COMMAND })
+        reconcile(ack.put("reasonCode", "fault.command.inputCancelled"))
+        assertEquals(DispatchRetry.NONE, retries.last())
+        assertTrue(results.all { it != null })
+        assertEquals(List(6) { "v4/commands/query" }, calls)
     }
 }

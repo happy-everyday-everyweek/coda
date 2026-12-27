@@ -1,5 +1,6 @@
 {
   "session/resume": { "sessionId": "bound" },
+  "v4/commands/query": { "commands": [{ "sessionId": "bound", "commandId": "command" }] },
   "v4/command": {
     "sessionId": "bound",
     "commandId": "command",

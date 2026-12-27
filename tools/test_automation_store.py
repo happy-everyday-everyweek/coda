@@ -53,6 +53,19 @@ class AutomationStoreTest(unittest.TestCase):
     def settle(self, owner="owner", next_run=None):
         return self.db.execute(self.sql["SETTLE"], (20, next_run, "settled", "a", owner, "owner-cmd")).rowcount
 
+    def toggle(self, enabled, revision="owner", now=12):
+        return self.db.execute(self.sql["TOGGLE"], (
+            int(enabled), now + 60_000 if enabled else None, None, now, "toggle", "a", revision, "w",
+        )).rowcount
+
+    def fail(self, retry, owner="owner", now=120_010):
+        return self.db.execute(self.sql["FAIL"], (
+            retry, now + 300_000, "error", now, "failed", "a", owner, "owner-cmd",
+        )).rowcount
+
+    def edit(self):
+        return self.db.execute("UPDATE automations SET prompt='edited' WHERE " + self.sql["EDITABLE"]).rowcount
+
     def test_title_after_acceptance_before_settlement_counts_once(self):
         self.db.execute("UPDATE automations SET recurring=0, max_runs=1, target_task_id='bound'")
         self.assertEqual(self.claim(), 1)
@@ -70,7 +83,7 @@ class AutomationStoreTest(unittest.TestCase):
 
     def test_pause_after_acceptance_keeps_accounting_and_pause(self):
         self.assertEqual(self.claim(), 1)
-        self.db.execute("UPDATE automations SET revision='pause', enabled=0, lifecycle_status='paused'")
+        self.assertEqual(self.toggle(False), 1)
         self.assertEqual(self.settle(next_run=60_000), 1)
         self.assertEqual(self.db.execute("""SELECT scheduled_run_count,enabled,lifecycle_status,next_run_at
                                          FROM automations""").fetchone(), (1, 0, "paused", None))
@@ -79,9 +92,7 @@ class AutomationStoreTest(unittest.TestCase):
         self.assertEqual(self.claim(), 1)
         self.db.execute("UPDATE automations SET dispatch_session_id='session'")
         retry_at = 420_010
-        self.assertEqual(self.db.execute(self.sql["FAIL"], (
-            "retry", 1, retry_at, "timeout", 120_010, "failed", 1, "a", "owner", "owner-cmd",
-        )).rowcount, 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
         self.assertEqual(self.db.execute(self.sql["RENEW"], (900_000, "owner")).rowcount, 0)
         self.db.execute(self.sql["RENAME"], ("new", "edited", 120_011, "a", "w"))
         self.assertIsNone(self.due(retry_at - 1))
@@ -95,21 +106,88 @@ class AutomationStoreTest(unittest.TestCase):
 
     def test_cancelled_input_is_not_due_again(self):
         self.assertEqual(self.claim(), 1)
-        self.assertEqual(self.db.execute(self.sql["FAIL"], (
-            "failed_to_dispatch", 1, None, "cancelled", 12, "failed", 0, "a", "owner", "owner-cmd",
-        )).rowcount, 1)
+        self.assertEqual(self.fail("NONE"), 1)
         self.assertIsNone(self.due(86_400_000))
         self.assertEqual(self.db.execute("SELECT enabled,lifecycle_status,run_count FROM automations").fetchone(),
                          (0, "failed", 0))
 
+    def test_three_lost_acks_then_reenable_cannot_duplicate_one_shot(self):
+        self.db.execute("UPDATE automations SET recurring=0, max_runs=NULL")
+        self.assertEqual(self.claim(), 1)
+        self.db.execute("UPDATE automations SET dispatch_session_id='created'")
+        # 内核首次即接收；同键重放的两个 duplicate 应答也丢失。
+        now, owner = 120_010, "owner"
+        for next_owner in ("second", "third", "query"):
+            self.assertEqual(self.fail("SAME_COMMAND", owner, now), 1)
+            if next_owner == "query":
+                self.assertEqual(self.toggle(True, "failed", now), 0)
+                self.assertEqual(self.edit(), 0)
+            now += 300_000
+            self.assertIsNone(self.due(now - 1))
+            self.assertEqual(self.claim(self.due(now)[0], next_owner, now), 1)
+            self.assertEqual(self.db.execute("SELECT enabled,dispatch_id,dispatch_session_id FROM automations").fetchone(),
+                             (int(next_owner != "query"), "owner-cmd", "created"))
+            owner = next_owner
+        # 查询也可能超时；不得换键、抢跑或允许过期回调结算。
+        self.assertEqual(self.fail("SAME_COMMAND", "query", now), 1)
+        self.assertIsNone(self.due(now + 299_999))
+        self.assertEqual(self.claim("failed", "reconcile", now + 300_000), 1)
+        self.assertEqual(self.settle("third"), 0)
+        self.assertEqual(self.settle("reconcile"), 1)
+        self.assertEqual(self.toggle(True, "settled"), 0)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.db.execute("SELECT run_count,enabled,lifecycle_status,dispatch_id FROM automations").fetchone(),
+                         (1, 0, "completed", None))
+
+    def test_pause_during_lost_ack_reconciles_then_unlocks_edits(self):
+        self.db.execute("UPDATE automations SET target_task_id='bound'")
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.toggle(False), 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
+        self.assertEqual(self.edit(), 0)
+        self.assertEqual(self.toggle(True, "failed"), 0)
+        self.assertEqual(self.claim(self.due(420_010)[0], "query", 420_010), 1)
+        self.assertEqual(self.db.execute("SELECT enabled,target_task_id,dispatch_id FROM automations").fetchone(),
+                         (0, "bound", "owner-cmd"))
+        self.assertEqual(self.settle("query", next_run=500_000), 1)
+        self.assertEqual(self.edit(), 1)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.db.execute("SELECT run_count,enabled,lifecycle_status,next_run_at FROM automations").fetchone(),
+                         (1, 0, "paused", None))
+
+    def test_pause_before_send_releases_claim_and_allows_edits(self):
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.toggle(False), 1)
+        self.assertEqual(self.fail("NEW_COMMAND"), 1)
+        self.assertEqual(self.edit(), 1)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.db.execute("""SELECT running,dispatch_id,dispatch_session_id,retry_at,
+            enabled,lifecycle_status,run_count,last_error FROM automations""").fetchone(),
+                         (0, None, None, None, 0, "paused", 0, None))
+
+    def test_pause_between_retries_survives_query_owner_crash(self):
+        self.db.execute("UPDATE automations SET target_task_id='bound'")
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
+        self.assertEqual(self.toggle(False, "failed"), 1)
+        self.assertIsNone(self.due(420_009))
+        self.assertEqual(self.claim(self.due(420_010)[0], "query", 420_010), 1)
+        self.assertEqual(self.db.execute(self.sql["RECOVER"], (420_071,)).rowcount, 1)
+        self.assertEqual(self.claim(self.due(420_071)[0], "again", 420_071), 1)
+        self.assertEqual(self.fail("NONE", "again"), 1)
+        self.assertEqual(self.edit(), 1)
+        self.assertIsNone(self.due(86_400_000))
+
     def test_pause_or_edit_after_select(self):
         rev, _ = self.due()
-        self.db.execute("UPDATE automations SET enabled=0")
+        self.assertEqual(self.toggle(False, rev), 1)
         self.assertEqual(self.claim(rev), 0)
-        self.db.execute("UPDATE automations SET enabled=1,prompt='new',revision='edit'")
+        self.assertIsNone(self.due())
+        self.assertEqual(self.toggle(True, "toggle"), 1)
+        self.db.execute("UPDATE automations SET prompt='new',revision='edit'")
         self.assertEqual(self.claim(rev), 0)
-        self.assertEqual(self.due(), ("edit", "new"))
-        self.assertEqual(self.claim("edit"), 1)
+        self.assertEqual(self.due(60_012), ("edit", "new"))
+        self.assertEqual(self.claim("edit", now=60_012), 1)
 
     def test_due_predicates_rechecked_at_claim(self):
         for change in ["lifecycle_status='paused'", "next_run_at=200", "retry_at=200",

@@ -541,8 +541,13 @@ class AutomationStore(
         // 每次认领生成新的所有者令牌；慢回调由进程内登记续租。进程退出后租约到期即可接管。
         const val LEASE_MS = 10 * 60_000L
         val liveOwners = ConcurrentHashMap.newKeySet<String>()
-        const val DUE = """enabled = 1 AND running = 0 AND lifecycle_status = 'active'
-            AND dispatch_status IN ('idle', 'retry') AND COALESCE(retry_at, next_run_at) <= CAST(? AS INTEGER)"""
+
+        // 暂停或重试耗尽后只允许原键对账。进程在回调前退出时，回收的认领可能没有 retry_at。
+        const val DUE = """running = 0 AND (
+            (enabled = 1 AND lifecycle_status = 'active' AND dispatch_status IN ('idle', 'retry')) OR
+            (enabled = 0 AND lifecycle_status IN ('paused', 'failed') AND dispatch_id IS NOT NULL
+                AND dispatch_status IN ('idle', 'retry', 'failed_to_dispatch')))
+            AND COALESCE(retry_at, CASE WHEN enabled = 0 THEN 0 ELSE next_run_at END) <= CAST(? AS INTEGER)"""
         const val CLAIM = """UPDATE automations SET running = 1, dispatch_status = 'claimed',
             claimed_at = ?, claim_owner = ?, claim_lease_until = ?, dispatch_id = COALESCE(dispatch_id, ?),
             revision = ?, updated_at = ? WHERE automation_id = ? AND revision = ? AND $DUE"""
@@ -550,19 +555,43 @@ class AutomationStore(
         const val RELEASE = """running = 0, claimed_at = NULL, claim_owner = NULL, claim_lease_until = NULL"""
         const val RENAME = """UPDATE automations SET title = ?, revision = ?, updated_at = ?
             WHERE automation_id = ? AND workspace_key = ?"""
+        const val EDITABLE = """running = 0 AND dispatch_id IS NULL"""
+
+        // 设置页与 CronUpdate 共用开关。暂停不得撤销在途记账；重新启用不能跳过对账或次数上限。
+        const val TOGGLE = """UPDATE automations SET enabled = ?1, next_run_at = CASE WHEN ?1 THEN ?2 END,
+            lifecycle_status = CASE WHEN ?1 THEN 'active' ELSE 'paused' END,
+            title = COALESCE(?3, title), updated_at = ?4, revision = ?5,
+            dispatch_status = CASE WHEN $EDITABLE THEN 'idle' ELSE dispatch_status END,
+            dispatch_attempts = CASE WHEN $EDITABLE THEN 0 ELSE dispatch_attempts END,
+            dispatch_session_id = CASE WHEN NOT ($EDITABLE) THEN dispatch_session_id END,
+            retry_at = CASE WHEN NOT ($EDITABLE) THEN retry_at END,
+            last_error = CASE WHEN NOT ($EDITABLE) THEN last_error END
+            WHERE automation_id = ? AND revision = ? AND workspace_key = ?
+            AND (?1 = 0 OR ((enabled = 1 OR dispatch_id IS NULL)
+                AND (recurring = 1 OR scheduled_run_count < COALESCE(max_runs, 1))))"""
         const val SETTLE = """UPDATE automations SET $RELEASE,
             run_count = run_count + 1, scheduled_run_count = scheduled_run_count + 1,
             last_run_at = ?1, next_run_at = CASE WHEN enabled = 1 THEN ?2 END,
             enabled = CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END,
-            lifecycle_status = CASE WHEN ?2 IS NULL THEN 'completed' ELSE lifecycle_status END,
+            lifecycle_status = CASE WHEN ?2 IS NULL THEN 'completed' WHEN enabled = 0 THEN 'paused' ELSE lifecycle_status END,
             dispatch_id = NULL, dispatch_session_id = NULL, retry_at = NULL, dispatch_status = 'idle',
             dispatch_attempts = 0, last_error = NULL, updated_at = ?1, revision = ?3 WHERE $OWNED"""
+
+        // 三次上限只限制发送，不限制对账。读取写入时的 enabled，涵盖 RPC 发出后用户才暂停的情形。
+        const val STOP_SENDING = """(?1 = 'NONE' OR dispatch_attempts >= 2)"""
+        const val RETRY_PENDING = """(?1 = 'SAME_COMMAND' OR (enabled = 1 AND NOT $STOP_SENDING))"""
         const val FAIL = """UPDATE automations SET $RELEASE,
-            dispatch_status = ?1, dispatch_attempts = ?2, retry_at = ?3,
-            next_run_at = CASE WHEN enabled = 1 THEN ?3 END, last_error = ?4, updated_at = ?5, revision = ?6,
-            enabled = CASE WHEN ?3 IS NULL THEN 0 ELSE enabled END,
-            lifecycle_status = CASE WHEN ?3 IS NULL THEN 'failed' ELSE lifecycle_status END,
-            dispatch_id = CASE WHEN ?7 THEN dispatch_id END WHERE $OWNED"""
+            dispatch_status = CASE WHEN enabled = 0 AND ?1 != 'SAME_COMMAND' THEN 'idle'
+                WHEN $STOP_SENDING THEN 'failed_to_dispatch' ELSE 'retry' END,
+            dispatch_attempts = dispatch_attempts + enabled,
+            retry_at = CASE WHEN $RETRY_PENDING THEN ?2 END,
+            next_run_at = CASE WHEN enabled = 1 AND NOT $STOP_SENDING THEN ?2 END,
+            last_error = CASE WHEN enabled = 0 AND ?1 = 'NEW_COMMAND' THEN NULL ELSE ?3 END,
+            updated_at = ?4, revision = ?5,
+            enabled = CASE WHEN $STOP_SENDING THEN 0 ELSE enabled END,
+            lifecycle_status = CASE WHEN enabled = 1 AND $STOP_SENDING THEN 'failed' ELSE lifecycle_status END,
+            dispatch_id = CASE WHEN ?1 = 'SAME_COMMAND' THEN dispatch_id END,
+            dispatch_session_id = CASE WHEN $RETRY_PENDING THEN dispatch_session_id END WHERE $OWNED"""
         const val RENEW = """UPDATE automations SET claim_lease_until = ? WHERE running = 1 AND claim_owner = ?"""
         const val RECOVER = """UPDATE automations SET $RELEASE, dispatch_status = 'idle'
             WHERE (running = 1 OR dispatch_status = 'claimed')
@@ -777,6 +806,21 @@ class AutomationStore(
         val id = row.getString("automation_id")
         return try {
             val revision = row.getString("revision")
+            val newRevision = UUID.randomUUID().toString()
+            val changesInput = listOf("prompt", "cron_expr", "schedule_rule", "recurring", "max_runs").any(values::containsKey)
+            if (!changesInput && values.containsKey("enabled") && values.getAsString("lifecycle_status") != "completed") {
+                return d.compileStatement(TOGGLE).use { st ->
+                    st.bindLong(1, values.getAsLong("enabled"))
+                    values.getAsLong("next_run_at")?.let { st.bindLong(2, it) }
+                    values.getAsString("title")?.let { st.bindString(3, it) }
+                    st.bindLong(4, values.getAsLong("updated_at"))
+                    st.bindString(5, newRevision)
+                    st.bindString(6, id)
+                    st.bindString(7, revision)
+                    st.bindString(8, workspaceKey ?: row.getString("workspace_key"))
+                    st.executeUpdateDelete() == 1
+                }
+            }
             val (where, args) =
                 if (workspaceKey == null) {
                     "automation_id = ? AND revision = ?" to arrayOf(id, revision)
@@ -786,16 +830,12 @@ class AutomationStore(
             // 认领、结算或另一次编辑已推进版本时，不得以旧快照覆盖它。暂停只阻止后续
             // 发送，不撤销已发出命令的记账权；结果未明时不允许改写同一 ID 的输入或计划。
             val edited = ContentValues(values)
-            edited.put("revision", UUID.randomUUID().toString())
-            if (row.optInt("running") == 1 || !row.isNull("dispatch_id")) {
-                if (listOf("prompt", "cron_expr", "schedule_rule", "recurring", "max_runs").any(values::containsKey)) return false
-            } else {
-                edited.put("dispatch_status", "idle")
-                edited.put("dispatch_attempts", 0)
-                edited.putNull("dispatch_session_id")
-                edited.putNull("retry_at")
-            }
-            d.update("automations", edited, where, args) > 0
+            edited.put("revision", newRevision)
+            edited.put("dispatch_status", "idle")
+            edited.put("dispatch_attempts", 0)
+            edited.putNull("dispatch_session_id")
+            edited.putNull("retry_at")
+            d.update("automations", edited, "$where AND $EDITABLE", args) > 0
         } catch (e: Throwable) {
             AppLog.e(tag, "更新任务失败：$id", e)
             false
@@ -837,7 +877,7 @@ class AutomationStore(
         }
     }
 
-    /** 到期任务：启用、未运行、生命周期 active，且已到 next_run_at 或重试时刻。 */
+    /** 到期的发送或对账；已停用的任务只能按原键查询。 */
     fun listDue(now: Long): List<JSONObject> {
         val d = open() ?: return emptyList()
         val out = mutableListOf<JSONObject>()
@@ -926,14 +966,9 @@ class AutomationStore(
         retry: DispatchRetry = DispatchRetry.SAME_COMMAND,
     ) {
         try {
-            val attempts = claim.row.optLong("dispatch_attempts") + 1
-            val terminal = retry == DispatchRetry.NONE || attempts >= 3
-            val retryAt = if (terminal) null else now + 300_000L
-            val keepCommand = !terminal && retry == DispatchRetry.SAME_COMMAND
-            val status = if (terminal) "failed_to_dispatch" else "retry"
             open()?.execSQL(
                 FAIL,
-                arrayOf<Any?>(status, attempts, retryAt, message.take(500), now, UUID.randomUUID().toString(), keepCommand, *claim.args),
+                arrayOf<Any>(retry.name, now + 300_000L, message.take(500), now, UUID.randomUUID().toString(), *claim.args),
             )
         } catch (e: Exception) {
             AppLog.e(tag, "记录派发失败时出错：${claim.id}", e)
@@ -1238,10 +1273,8 @@ object AutomationHost {
                 !cur.isNull("max_runs") -> cur.optInt("max_runs")
                 else -> null
             }
-        val reachedMaxNow =
-            !nextRecurring &&
-                effectiveMax != null &&
-                effectiveMax <= cur.optInt("scheduled_run_count", 0)
+        // 与创建、结算和设置页开关一致：单次任务省略 maxRuns 时上限仍为 1。
+        val reachedMaxNow = !nextRecurring && (effectiveMax ?: 1) <= cur.optInt("scheduled_run_count", 0)
         // 已达上限时用户仍显式要求启用：不能一边回「启用成功」一边把行留成 completed
         // （下面两个分支都会置 enabled=0）。与 next==null 分支同口径，显式启用意图
         // 无法满足时直接报错，不静默丢弃。
@@ -1503,6 +1536,11 @@ class AutomationScheduler private constructor(
             send(sender.target)
             return
         }
+        // 未绑定会话必须先落库才能发送；回收后仍没有会话即确认未发，暂停时不得新建。
+        if (sender.queryOnly) {
+            store.fail(claim, "会话尚未绑定", System.currentTimeMillis(), DispatchRetry.NEW_COMMAND)
+            return
+        }
         val create =
             JSONObject()
                 .put("workspace", sender.workspace)
@@ -1512,8 +1550,8 @@ class AutomationScheduler private constructor(
         call("session/create", create) { ok, body ->
             val sid = if (ok) ZParse.parseSessionIdFromSnapshot(body) else null
             when {
-                sid == null -> store.fail(claim, "会话创建失败: ${errText(body)}", System.currentTimeMillis())
-                !store.bindDispatchSession(claim, sid) -> store.fail(claim, "绑定会话失败", System.currentTimeMillis())
+                sid == null -> store.fail(claim, "会话创建失败: ${errText(body)}", System.currentTimeMillis(), DispatchRetry.NEW_COMMAND)
+                !store.bindDispatchSession(claim, sid) -> store.fail(claim, "绑定会话失败", System.currentTimeMillis(), DispatchRetry.NEW_COMMAND)
                 else -> send(sid)
             }
         }

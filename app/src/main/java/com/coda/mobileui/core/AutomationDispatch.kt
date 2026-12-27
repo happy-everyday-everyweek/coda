@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class DispatchRetry { SAME_COMMAND, NEW_COMMAND, NONE }
@@ -12,6 +13,7 @@ internal class AutomationDispatch(
     private fun field(key: String): String? = claim.row.optString(key).takeIf { it.isNotBlank() && it != "null" }
 
     val target = field("target_task_id") ?: field("dispatch_session_id")
+    val queryOnly = claim.row.optInt("enabled", 1) == 0
     val workspace: JSONObject get() {
         val path = field("workspace_path") ?: requireNotNull(field("workspace_key"))
         return JSONObject()
@@ -26,6 +28,12 @@ internal class AutomationDispatch(
         stillOwned: () -> Boolean,
         finish: (error: String?, retry: DispatchRetry) -> Unit,
     ) {
+        if (queryOnly) return reconcile(sid, finish)
+        if (!stillOwned()) {
+            // 新认领尚未发送，重放认领则可能已有一次丢失的 ACK。
+            val retry = if (target == null || claim.row.isNull("dispatch_id")) DispatchRetry.NEW_COMMAND else DispatchRetry.SAME_COMMAND
+            return finish("认领已失效", retry)
+        }
         // 旧 session/send 仅 ACK，inputId 本身不去重。V4 CommandInbox 在执行前查
         // (sessionId, commandId) 的在途与持久化记录。不要指定 startNow 抢占用户当前轮。
         val payload =
@@ -48,20 +56,22 @@ internal class AutomationDispatch(
                 val status = ack.optString("status")
                 val reason = ack.optString("reasonCode")
                 when {
-                    matched && (status == "accepted" || (status == "duplicate" && reason.isEmpty())) -> {
+                    matched && accepted(ack) -> {
                         finish(null, DispatchRetry.NONE)
                     }
 
                     // CommandInbox 只在 session 不驻留时给 sendText 这个拒绝码；
                     // 其他失败（包括传输失败）不得触发恢复，也不得递归重试。
                     canResume && matched && status == "rejected" && reason == "proto.sessionNotFound" -> {
+                        if (!stillOwned()) return@call finish("认领已失效", DispatchRetry.NEW_COMMAND)
                         // 表里的 workspace 是任务归属范围，不一定是会话创建时的覆盖目录。
                         // 只传 sessionId，由内核从持久化会话恢复目录与 workspace identity。
                         val resume = JSONObject().put("sessionId", sid)
                         call("session/resume", resume) { resumed, body ->
+                            // 首次提交已明确被拒绝，恢复中止时不存在待对账的发送。
                             when {
-                                !resumed -> finish("会话恢复失败: ${errorText(body)}", DispatchRetry.SAME_COMMAND)
-                                !stillOwned() -> finish("认领已失效", DispatchRetry.SAME_COMMAND)
+                                !resumed -> finish("会话恢复失败: ${errorText(body)}", DispatchRetry.NEW_COMMAND)
+                                !stillOwned() -> finish("认领已失效", DispatchRetry.NEW_COMMAND)
                                 else -> submit(false)
                             }
                         }
@@ -84,6 +94,35 @@ internal class AutomationDispatch(
         }
         submit(target != null)
     }
+
+    /** 已停用时只查账，不触发冷恢复或重发。unknown、坏帧和查账失败都不能证明命令未被接收。 */
+    private fun reconcile(
+        sid: String,
+        finish: (String?, DispatchRetry) -> Unit,
+    ) {
+        val key = JSONObject().put("sessionId", sid).put("commandId", claim.dispatchId)
+        val params = JSONObject().put("commands", JSONArray().put(key))
+        call("v4/commands/query", params) { ok, body ->
+            val item = body.optJSONArray("results")?.takeIf { it.length() == 1 }?.optJSONObject(0)
+            val returned = item?.optJSONObject("key")
+            val ack = item?.optJSONObject("result")
+            if (!ok || returned?.optString("sessionId") != sid || returned.optString("commandId") != claim.dispatchId ||
+                ack?.optString("commandId") != claim.dispatchId
+            ) {
+                finish("派发结果未确认", DispatchRetry.SAME_COMMAND)
+            } else if (accepted(ack)) {
+                finish(null, DispatchRetry.NONE)
+            } else {
+                val terminal =
+                    ack.optString("status") in setOf("rejected", "failed") &&
+                        ack.optString("reasonCode") != "fault.command.queryUnavailable"
+                finish("派发查询: ${errorText(ack)}", if (terminal) DispatchRetry.NONE else DispatchRetry.SAME_COMMAND)
+            }
+        }
+    }
+
+    private fun accepted(ack: JSONObject): Boolean =
+        ack.optString("status") == "accepted" || (ack.optString("status") == "duplicate" && ack.optString("reasonCode").isEmpty())
 
     private fun errorText(body: JSONObject): String = body.optString("message").ifEmpty { body.toString().take(160) }
 }
