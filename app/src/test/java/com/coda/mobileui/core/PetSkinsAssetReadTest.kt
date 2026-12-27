@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -101,6 +102,34 @@ class PetSkinsAssetReadTest {
                 stream.consumed < huge.size,
             )
             assertTrue("最多只该读到上限加一个缓冲块，实际 ${stream.consumed} B", stream.consumed <= limit + 8192)
+        }
+    }
+
+    @Test
+    fun customFingerprintHashesBytesButSkipsOversizeFiles() {
+        val file = File.createTempFile("pet", ".json")
+        try {
+            val original = payload(limit)
+            file.writeBytes(original)
+            assertEquals(original.contentHashCode(), PetSkins.fingerprintContent(file))
+            original[limit - 1] = -1
+            file.writeBytes(original)
+            assertEquals(original.contentHashCode(), PetSkins.fingerprintContent(file))
+            file.appendBytes(byteArrayOf(0))
+            assertNull(PetSkins.fingerprintContent(file))
+            // 模拟 stat 后文件变大：即便长度检查落空，也要在读取过程中截住。
+            val growing =
+                object : File(file.path) {
+                    override fun length(): Long = 1L
+                }
+            try {
+                PetSkins.fingerprintContent(growing)
+                fail("检查文件长度后仍要限制实际读取量")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains(file.name))
+            }
+        } finally {
+            file.delete()
         }
     }
 

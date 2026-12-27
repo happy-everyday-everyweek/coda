@@ -133,18 +133,16 @@ class PetSkinsThreadPolicyTest {
 
     @Test
     fun slowPathParsesOffTheMainThread() {
-        // OCR #922 high：慢路径若只把解析 post 回主线程，resolve() 在主线程会按策略
-        // 直接返回占位，永远解析不出真实皮肤，首次挂载的宠物就永久不可见。
-        // 这里钉住源码形态：耗时解析必须在 Bg 的任务体里，而不是在 post 的 runnable 里。
         val source = sourceOf("core/PetSkins.kt")
-        assertTrue(
-            "resolveCooperatively 的慢路径必须把 safeResolve 交给 Bg，不能只 post 到主线程",
-            Regex("""Bg\.tryRun\s*\{\s*val skin = safeResolve\(\s*app,\s*id\s*\)""").containsMatchIn(source),
-        )
-        assertFalse(
-            "慢路径不能出现「只 post、解析仍在主线程」的写法",
-            Regex("""mainHandler\.post\s*\{\s*onReady\(\s*safeResolve""").containsMatchIn(source),
-        )
+        val cold = source.substringAfter("private fun resolveCooperativelyRetry(").substringBefore("private fun scheduleResolveRetry(")
+        val shared = source.substringAfter("internal class Reload(").substringBefore("private val mainHandler:")
+        // 真机外没有 Looper：冷启动与补载都必须在后台任务内读取，不能只把 IO post 到主线程。
+        assertTrue(Regex("Bg\\.tryRun\\s*\\{\\s*try\\s*\\{\\s*load\\(app\\)").containsMatchIn(cold))
+        assertTrue(Regex("submit\\s*\\{\\s*try\\s*\\{\\s*load\\(\\)").containsMatchIn(shared))
+        assertTrue("submit = Bg::tryRun" in source)
+        assertTrue("if (isMainThread()) bind() else mainHandler.post(bind)" in source)
+        assertTrue("mainHandler.postDelayed(block, delay)" in source)
+        assertTrue("post(0L, ::finish)" in shared)
     }
 
     @Test

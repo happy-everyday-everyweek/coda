@@ -21,6 +21,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.content.ContextCompat
 import com.coda.mobileui.core.AgentAssets
 import com.coda.mobileui.core.AgentPrompt
 import com.coda.mobileui.core.AppLog
@@ -576,9 +577,10 @@ class SettingsDetailActivity :
         if (SettingsData.hasSnapshot(this, key, wp)) return
         if (!snapshotLoading.add(key)) return
         SettingsData.prewarm(this, key, wp) {
-            runOnUiThread {
+            // 队列拒绝时回调就在主线程，仍异步重绘，避免在 renderPage 内重入。
+            ContextCompat.getMainExecutor(this).execute {
                 snapshotLoading.remove(key)
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed) return@execute
                 renderPage()
             }
         }
@@ -832,7 +834,7 @@ class SettingsDetailActivity :
                 }
                 asrScope.launch {
                     // allAsync 可能抛异常：load() 只在「单个资产」外面包了 try/catch，
-                    // 而 signatureOf 会 readBytes 刚才 listFiles 出来的自定义清单——
+                    // 而 signatureOf 会读取刚才 listFiles 出来的自定义清单——
                     // 这中间文件被删掉就会抛 IOException。asrScope 是 SupervisorJob 且
                     // 没有 CoroutineExceptionHandler，未捕获的异常会走到默认处理器直接崩掉进程。
                     val skins =
