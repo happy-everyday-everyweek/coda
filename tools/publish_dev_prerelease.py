@@ -236,7 +236,12 @@ def replace_assets(api, release, expected, rollback, created):
             created.renaming = (asset_id, name)
         else:
             rollback.callback(rename, asset_id, prefix + name)
-        rename(asset_id, name)
+        try:
+            rename(asset_id, name)
+        except subprocess.CalledProcessError as exc:
+            if created and api_status(exc) in REJECTED:
+                created.renaming = None
+            raise
         if created:
             created.assets[asset_id]["name"] = name
             created.renaming = None

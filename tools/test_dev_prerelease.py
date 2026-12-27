@@ -276,7 +276,7 @@ class DevPrereleaseTest(unittest.TestCase):
                 self.assertIsNone(self.release)
                 self.assertEqual(self.tag, tag)
 
-    def assert_takeover_untouched(self, operation, take_over, rejected=False):
+    def assert_takeover_untouched(self, operation, take_over, rejected_status=None):
         self.tag = self.release = None
         self.writes.clear()
         self.fail_after = operation
@@ -285,8 +285,8 @@ class DevPrereleaseTest(unittest.TestCase):
         def other_writer():
             take_over()
             snapshot.update(release=copy.deepcopy(self.release), writes=self.writes.copy())
-            if rejected:
-                raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": 422}))
+            if rejected_status:
+                raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": rejected_status}))
 
         self.after_write[operation] = other_writer
         with self.assertRaises(subprocess.CalledProcessError):
@@ -307,7 +307,7 @@ class DevPrereleaseTest(unittest.TestCase):
             self.release["assets"][-1]["label"] = "其他上传"
 
         self.assert_takeover_untouched("upload coda-dev.apk", relabel)
-        self.assert_takeover_untouched("upload coda-dev.apk", lambda: None, rejected=True)
+        self.assert_takeover_untouched("upload coda-dev.apk", lambda: None, rejected_status=422)
 
     def test_replaced_staged_asset_stops_first_swap(self):
         self.release = None
@@ -340,9 +340,15 @@ class DevPrereleaseTest(unittest.TestCase):
                 self.assertIsNone(self.release)
                 self.assertIsNone(self.tag)
 
+    def test_rejected_first_rename_keeps_peer_rename_of_same_asset(self):
+        # 另一发布者已将同一暂存附件改成正式名，本次 PATCH 明确被拒绝。
+        for status in (403, 422):
+            with self.subTest(status=status):
+                self.assert_takeover_untouched("rename coda-dev.apk", lambda: None, rejected_status=status)
+
     def test_rejected_first_publish_keeps_concurrent_publication(self):
         # 服务端已有同样内容，但本次 PATCH 明确被拒绝。
-        self.assert_takeover_untouched("notes", lambda: None, rejected=True)
+        self.assert_takeover_untouched("notes", lambda: None, rejected_status=422)
         self.assertFalse(self.release["draft"])
 
     def test_lost_draft_response_removes_only_matching_draft(self):
