@@ -242,10 +242,35 @@ test('sender clears input only after success', async () => {
     clearInput: () => cleared.push(1),
     refresh: () => {},
   });
+  sender.onInput();
   const r = await sender.send('hi');
   assert.equal(r.sent, true);
   assert.deepEqual(cleared, [1]);
 });
+
+for (const edits of [['B'], ['B', 'A']]) {
+  test(`sender keeps edits made before success (A → ${edits.join(' → ')})`, async () => {
+    let gate;
+    let input = 'A';
+    let refreshed = 0;
+    const sender = createSender({
+      post: () => new Promise((resolve) => { gate = resolve; }),
+      alert: () => {},
+      clearInput: () => { input = ''; },
+      refresh: () => { refreshed++; },
+    });
+    const pending = sender.send(input);
+    for (const edit of edits) {
+      input = edit;
+      sender.onInput();
+    }
+    gate({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    assert.equal((await pending).sent, true);
+    assert.equal(input, edits.at(-1));
+    assert.equal(refreshed, 1);
+    assert.equal(sender.busy(), false);
+  });
+}
 
 test('sender passes trimmed text to post and refreshes after success', async () => {
   const bodies = [];
