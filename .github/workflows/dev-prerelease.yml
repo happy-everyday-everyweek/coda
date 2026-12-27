@@ -11,14 +11,15 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: dev-prerelease
-  # 推送不能在移动标签与替换附件之间打断发布；过期构建在写远端前跳过。
-  cancel-in-progress: false
-
 jobs:
   prerelease:
     if: github.ref == 'refs/heads/dev'
+    # 保留待运行的推送，避免旧构建重跑时挤掉唯一的新提交；发布前仍须复核 dev。
+    # 上线时还需同步 main 的手动入口，旧版 cancel-in-progress 会打断同组发布。
+    concurrency:
+      group: dev-prerelease
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
