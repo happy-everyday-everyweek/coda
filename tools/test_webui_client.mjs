@@ -1,9 +1,14 @@
-// webui/client.mjs 的单元测试：node --test tools/test_webui_client.mjs
+// Web 前端测试：node --test tools/test_webui_client.mjs
 // 覆盖 #682 截断后签名失效、#683 增量渲染与滚动、#684 单飞串行、#685 发送态、#686 指示灯、
 // #862 成功副作用不得被 DOM 回调抛错反转成「发送失败」。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import { readFileSync } from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
+import * as client from '../webui/client.mjs';
+
+const {
   snapshotSig,
   planRender,
   createPoller,
@@ -15,7 +20,7 @@ import {
   httpFailureMessage,
   dotOn,
   nextDelay,
-} from '../webui/client.mjs';
+} = client;
 
 const msg = (id, text, ts = 1) => ({ id, role: 'assistant', text, ts });
 
@@ -269,6 +274,68 @@ for (const edits of [['B'], ['B', 'A']]) {
     assert.equal(input, edits.at(-1));
     assert.equal(refreshed, 1);
     assert.equal(sender.busy(), false);
+  });
+}
+
+// #1155：执行页面自身的事件绑定，直接调用 sender.onInput 测不出 textarea 监听器缺失。
+function loadPage(fetch) {
+  const html = readFileSync(new URL('../webui/index.html', import.meta.url), 'utf8');
+  const [, source] = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+  // vm 脚本不支持静态 import，只将该行改为从真实客户端模块解构。
+  const script = source.replace(/import\s+(\{[^}]+\})\s+from\s+['"]\.\/client\.mjs['"]/, 'const $1 = client');
+  const input = new EventTarget();
+  const btnSend = Object.assign(new EventTarget(), { style: {} });
+  // Node 的 EventTarget 不会自动调用 onclick 属性。
+  btnSend.addEventListener('click', (e) => btnSend.onclick?.(e));
+  const elements = {
+    input, btnSend, btnStop: { style: {} }, list: {}, state: {}, dot: { classList: { toggle() {} } },
+  };
+  const document = new EventTarget();
+  document.getElementById = (id) => elements[id];
+  runInNewContext(script, {
+    client, document, fetch, AbortSignal, setTimeout() {}, clearTimeout() {},
+  }, { filename: 'webui/index.html' });
+  return { input, btnSend };
+}
+
+for (const [via, edits] of [['click', ['B']], ['Enter', ['B', 'A']], ['click', []]]) {
+  test(`page sends via ${via} and clears only unedited input (${['A', ...edits].join(' → ')})`, async () => {
+    const posts = [];
+    let finish, polls = 0;
+    const { input, btnSend } = loadPage((url, options) => {
+      if (url === '/api/state') {
+        polls++;
+        return { ok: true, json: async () => ({}) };
+      }
+      if (url === '/api/send') {
+        posts.push(JSON.parse(options.body));
+        return new Promise((resolve) => { finish = resolve; });
+      }
+    });
+    const type = (value) => {
+      input.value = value;
+      input.dispatchEvent(new Event('input'));
+    };
+    type('A');
+    if (via === 'click') {
+      btnSend.dispatchEvent(new Event('click'));
+    } else {
+      const enter = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter' });
+      input.dispatchEvent(enter);
+      assert.equal(enter.defaultPrevented, true);
+    }
+    assert.deepEqual(posts, [{ text: 'A' }]);
+    assert.equal(btnSend.disabled, true);
+    assert.notEqual(input.disabled, true);
+    assert.notEqual(input.readOnly, true);
+    assert.equal(input.value, 'A');
+    for (const edit of edits) type(edit);
+    const before = polls;
+    finish({ ok: true, json: async () => ({ ok: true }) });
+    await setImmediate(); // Enter 监听器不返回 Promise，等本轮发送和刷新完成。
+    assert.equal(input.value, edits.at(-1) ?? '');
+    assert.equal(btnSend.disabled, false);
+    assert.equal(polls, before + 1);
   });
 }
 
