@@ -165,6 +165,66 @@ class AutomationStoreTest(unittest.TestCase):
             enabled,lifecycle_status,run_count,last_error FROM automations""").fetchone(),
                          (0, None, None, None, 0, "paused", 0, None))
 
+    def test_no_writer_before_first_send_then_pause_allows_edit_and_reenable(self):
+        self.db.execute("UPDATE automations SET target_task_id='bound'")
+        self.assertEqual(self.claim(), 1)
+        # tick 和所有者检查已通过，tryCall 同步返回 NOT_SENT；随后用户暂停。
+        self.assertEqual(self.fail("NEW_COMMAND"), 1)
+        self.assertEqual(self.toggle(False, "failed"), 1)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.edit(), 1)
+        self.assertEqual(self.toggle(True, "toggle"), 1)
+        self.assertEqual(self.db.execute("SELECT dispatch_id,dispatch_attempts FROM automations").fetchone(),
+                         (None, 0))
+
+    def test_no_writer_during_replay_does_not_release_ambiguous_key(self):
+        self.db.execute("UPDATE automations SET target_task_id='bound'")
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
+        self.assertEqual(self.claim("failed", "replay", 420_010), 1)
+        self.assertEqual(self.fail("SAME_COMMAND", "replay", 420_011), 1)
+        self.assertEqual(self.toggle(False, "failed"), 1)
+        self.assertEqual(self.edit(), 0)
+        self.assertEqual(self.toggle(True, "toggle"), 0)
+        self.assertEqual(self.claim(self.due(720_011)[0], "query", 720_011), 1)
+        self.assertEqual(self.settle("query"), 1)
+
+    def test_orphaned_third_send_only_reconciles_original_key_after_restart(self):
+        self.db.execute("UPDATE automations SET target_task_id='bound', recurring=0")
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
+        self.assertEqual(self.claim("failed", "second", 420_010), 1)
+        self.assertEqual(self.fail("SAME_COMMAND", "second", 420_011), 1)
+        self.assertEqual(self.claim("failed", "third", 720_011), 1)
+        # 第三帧已发，未执行 FAIL 就退出或丢失回调。后续查账自身也可能成为孤儿。
+        for now in (720_072, 720_133, 720_194):
+            self.db.commit()
+            self.db.close()
+            self.db = sqlite3.connect(self.path)
+            self.assertEqual(self.db.execute(self.sql["RECOVER"], (now,)).rowcount, 1)
+            rev, _ = self.due(now)
+            self.assertEqual(self.toggle(True, rev), 0)
+            self.assertEqual(self.edit(), 0)
+            owner = f"query-{now}"
+            self.assertEqual(self.claim(rev, owner, now), 1)
+            self.assertEqual(self.db.execute("""SELECT enabled,lifecycle_status,dispatch_attempts,
+                target_task_id,dispatch_id,next_run_at FROM automations""").fetchone(),
+                             (0, "failed", 3, "bound", "owner-cmd", None))
+        self.assertEqual(self.settle("third"), 0)
+        self.assertEqual(self.settle(owner), 1)
+        self.assertIsNone(self.due(86_400_000))
+
+    def test_cold_resubmission_uses_same_durable_budget(self):
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.db.execute(self.sql["RESUBMIT"], ("a", "owner", "owner-cmd")).rowcount, 1)
+        self.assertEqual(self.fail("SAME_COMMAND"), 1)
+        self.assertEqual(self.claim("failed", "third", 420_010), 1)
+        self.assertEqual(self.db.execute(self.sql["RESUBMIT"], ("a", "third", "owner-cmd")).rowcount, 0)
+        self.assertEqual(self.fail("NEW_COMMAND", "third", 420_011), 1)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.db.execute("SELECT enabled,dispatch_attempts,dispatch_id FROM automations").fetchone(),
+                         (0, 3, None))
+
     def test_pause_between_retries_survives_query_owner_crash(self):
         self.db.execute("UPDATE automations SET target_task_id='bound'")
         self.assertEqual(self.claim(), 1)

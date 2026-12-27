@@ -37,6 +37,7 @@ class AutomationDispatchTest {
     private var remainsCold = false
     private var stillOwned = true
     private var pauseOnResume = false
+    private var budgetLeft = true
     private val accepted = mutableSetOf<Pair<String, String>>()
     private val sessions = mutableListOf("foreground")
 
@@ -95,8 +96,9 @@ class AutomationDispatchTest {
                         error("unexpected foreground operation: $method")
                     }
                 }
+                RpcSubmission.ATTEMPTED
             }
-        sender.send(sender.target!!, { stillOwned }) { error, retry ->
+        sender.send(sender.target!!, { stillOwned }, { stillOwned && budgetLeft }) { error, retry ->
             results += error
             retries += retry
         }
@@ -135,8 +137,9 @@ class AutomationDispatchTest {
             AutomationDispatch(claim) { _, _, callback ->
                 val ack = JSONObject().put("commandId", claim.dispatchId).put("status", "failed")
                 callback(true, ack.put("reasonCode", "fault.command.inputCancelled"))
+                RpcSubmission.ATTEMPTED
             }
-        sender.send("bound", { true }) { error, retry ->
+        sender.send("bound", { true }, { error("unexpected resubmit") }) { error, retry ->
             assertNotNull(error)
             retries += retry
         }
@@ -197,6 +200,33 @@ class AutomationDispatchTest {
         assertEquals(listOf(DispatchRetry.NEW_COMMAND, DispatchRetry.SAME_COMMAND), retries)
     }
 
+    @Test
+    fun `writer gone after ownership check only releases the fresh command`() {
+        repeat(2) {
+            val sender =
+                AutomationDispatch(claim) { method, _, _ ->
+                    calls += method
+                    RpcSubmission.NOT_SENT
+                }
+            sender.send("bound", { true }, { error("unexpected resubmit") }) { error, retry ->
+                assertNotNull(error)
+                retries += retry
+            }
+            row.put("dispatch_id", "command")
+        }
+        assertEquals(listOf("v4/command", "v4/command"), calls)
+        assertEquals(listOf(DispatchRetry.NEW_COMMAND, DispatchRetry.SAME_COMMAND), retries)
+    }
+
+    @Test
+    fun `cold resume cannot bypass the final send reservation`() {
+        budgetLeft = false
+        dispatch()
+        assertEquals(listOf("v4/command", "session/resume"), calls)
+        assertEquals(DispatchRetry.NEW_COMMAND, retries.single())
+        assertTrue(accepted.isEmpty())
+    }
+
     private fun reconcile(
         result: Any,
         sid: String = "bound",
@@ -213,8 +243,9 @@ class AutomationDispatchTest {
                 val key = JSONObject().put("sessionId", sid).put("commandId", "command")
                 val item = JSONObject().put("key", key).put("result", result)
                 callback(ok, JSONObject().put("results", JSONArray().put(item)))
+                RpcSubmission.ATTEMPTED
             }
-        sender.send(sender.target!!, { false }) { error, retry ->
+        sender.send(sender.target!!, { false }, { error("unexpected resubmit") }) { error, retry ->
             results += error
             retries += retry
         }

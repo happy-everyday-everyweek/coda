@@ -8,7 +8,7 @@ internal enum class DispatchRetry { SAME_COMMAND, NEW_COMMAND, NONE }
 /** 仅通过内核 RPC 派发，不切换控制器工作区、当前会话或订阅。 */
 internal class AutomationDispatch(
     private val claim: AutomationDispatchClaim,
-    private val call: (String, JSONObject, (Boolean, JSONObject) -> Unit) -> Unit,
+    private val tryCall: (String, JSONObject, (Boolean, JSONObject) -> Unit) -> RpcSubmission,
 ) {
     private fun field(key: String): String? = claim.row.optString(key).takeIf { it.isNotBlank() && it != "null" }
 
@@ -26,13 +26,20 @@ internal class AutomationDispatch(
     fun send(
         sid: String,
         stillOwned: () -> Boolean,
+        reserveResubmit: () -> Boolean,
         finish: (error: String?, retry: DispatchRetry) -> Unit,
     ) {
         if (queryOnly) return reconcile(sid, finish)
-        if (!stillOwned()) {
-            // 新认领尚未发送，重放认领则可能已有一次丢失的 ACK。
-            val retry = if (target == null || claim.row.isNull("dispatch_id")) DispatchRetry.NEW_COMMAND else DispatchRetry.SAME_COMMAND
-            return finish("认领已失效", retry)
+        // 即使本次明确没有写入，重放的原键也可能已有一次丢失的 ACK。
+        val unsentRetry = if (target == null || claim.row.isNull("dispatch_id")) DispatchRetry.NEW_COMMAND else DispatchRetry.SAME_COMMAND
+        if (!stillOwned()) return finish("认领已失效", unsentRetry)
+
+        fun call(
+            method: String,
+            params: JSONObject,
+            callback: (Boolean, JSONObject) -> Unit,
+        ) {
+            if (tryCall(method, params, callback) == RpcSubmission.NOT_SENT) finish("核心未运行", unsentRetry)
         }
         // 旧 session/send 仅 ACK，inputId 本身不去重。V4 CommandInbox 在执行前查
         // (sessionId, commandId) 的在途与持久化记录。不要指定 startNow 抢占用户当前轮。
@@ -71,7 +78,7 @@ internal class AutomationDispatch(
                             // 首次提交已明确被拒绝，恢复中止时不存在待对账的发送。
                             when {
                                 !resumed -> finish("会话恢复失败: ${errorText(body)}", DispatchRetry.NEW_COMMAND)
-                                !stillOwned() -> finish("认领已失效", DispatchRetry.NEW_COMMAND)
+                                !reserveResubmit() -> finish("认领已失效或已达派发上限", DispatchRetry.NEW_COMMAND)
                                 else -> submit(false)
                             }
                         }
@@ -102,7 +109,11 @@ internal class AutomationDispatch(
     ) {
         val key = JSONObject().put("sessionId", sid).put("commandId", claim.dispatchId)
         val params = JSONObject().put("commands", JSONArray().put(key))
-        call("v4/commands/query", params) { ok, body ->
+
+        fun onResult(
+            ok: Boolean,
+            body: JSONObject,
+        ) {
             val item = body.optJSONArray("results")?.takeIf { it.length() == 1 }?.optJSONObject(0)
             val returned = item?.optJSONObject("key")
             val ack = item?.optJSONObject("result")
@@ -118,6 +129,9 @@ internal class AutomationDispatch(
                         ack.optString("reasonCode") != "fault.command.queryUnavailable"
                 finish("派发查询: ${errorText(ack)}", if (terminal) DispatchRetry.NONE else DispatchRetry.SAME_COMMAND)
             }
+        }
+        if (tryCall("v4/commands/query", params, ::onResult) == RpcSubmission.NOT_SENT) {
+            finish("核心未运行", DispatchRetry.SAME_COMMAND)
         }
     }
 

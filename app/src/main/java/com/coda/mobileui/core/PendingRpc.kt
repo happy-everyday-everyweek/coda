@@ -3,6 +3,9 @@ package com.coda.mobileui.core
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
+/** 只有尚未尝试写入才能确认未发送；写入中断与超时都可能已经被内核接收。 */
+internal enum class RpcSubmission { NOT_SENT, ATTEMPTED }
+
 /** 应答、进程退出、超时共用一次原子 remove；坏帧无法关联请求，只能由各自的超时收尾。 */
 internal class PendingRpc(
     private val postDelayed: (Runnable, Long) -> Boolean,
