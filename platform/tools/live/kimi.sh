@@ -20,9 +20,14 @@ token = 'api_key = "test-token"'
 if 'api_key = ""' in text:
     text = text.replace('api_key = ""', token, 1)
 elif "api_key" not in text:
-    # 新版 kimi-code 的 `provider add` 生成的 [providers.<name>] 不再带 `api_key = ""` 占位；
-    # 直接在 provider 段头后补上，否则运行时报 `provider ... has no credential configured`。
-    text = re.sub(r"(\[providers\.[^\]]+\]\n)", r"\1" + token + "\n", text, count=1)
+    # 新版 kimi-code（2.11+）的 `provider add` 生成 `[providers.x] registry = ...` +
+    # `[provider_registries.x]` 两段，且不带 `api_key = ""` 占位；带 registry 的 provider
+    # 凭据必须写在 `[provider_registries.x]` 段（写在 provider 段会被忽略，运行时报
+    # `provider ... has no credential configured`）。没有 registry 段时退回 providers 段。
+    header = r"(\[provider_registries\.[^\]]+\]\n)"
+    if not re.search(header, text):
+        header = r"(\[providers\.[^\]]+\]\n)"
+    text = re.sub(header, lambda m: m.group(1) + token + "\n", text, count=1)
 if "default_model" not in text:
     text = 'default_model = "coda/coda-gateway"\n' + text
 path.write_text(text)
