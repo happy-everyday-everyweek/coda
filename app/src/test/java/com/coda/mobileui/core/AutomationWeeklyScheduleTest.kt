@@ -1,10 +1,10 @@
 package com.coda.mobileui.core
 
+import org.junit.Assert.assertEquals
+import org.junit.Test
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
-import org.junit.Assert.assertEquals
-import org.junit.Test
 
 class AutomationWeeklyScheduleTest {
     private val zone = ZoneId.systemDefault()

@@ -14,6 +14,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.math.max
 
@@ -21,6 +22,15 @@ import kotlin.math.max
 class AutomationException(
     message: String,
 ) : Exception(message)
+
+internal data class AutomationDispatchClaim(
+    val row: JSONObject,
+    val ownerId: String,
+    val dispatchId: String,
+) {
+    val id: String = row.getString("automation_id")
+    val args: Array<String> get() = arrayOf(id, ownerId, dispatchId)
+}
 
 /**
  * 调度计算层：标准五段 cron 解析与下次触发时间、scheduleRule（自定义重复规则）推进。
@@ -527,11 +537,22 @@ class AutomationStore(
     @Volatile
     private var db: SQLiteDatabase? = null
 
-    /** 认领超时：超过这个时间仍是 running=1，视为孤儿认领，可被回收。 */
-    // 认领超时（OCR #819）：session/create+send 回调在核忙时可远超 10 分钟，
-    // 固定 10 分钟会把合法在途任务回收再派发一遍。放宽到 30 分钟，并且
-    // 回收时只清真死行（见 resetStaleRunning 的 dispatch_status 条件）。
-    private val claimTimeoutMs = 30 * 60_000L
+    private companion object {
+        // 每次认领生成新的所有者令牌；慢回调由进程内登记续租。进程退出后租约到期即可接管。
+        const val LEASE_MS = 10 * 60_000L
+        val liveOwners = ConcurrentHashMap.newKeySet<String>()
+        const val DUE = """enabled = 1 AND running = 0 AND lifecycle_status = 'active'
+            AND dispatch_status IN ('idle', 'retry') AND COALESCE(retry_at, next_run_at) <= CAST(? AS INTEGER)"""
+        const val CLAIM = """UPDATE automations SET running = 1, dispatch_status = 'claimed',
+            claimed_at = ?, claim_owner = ?, claim_lease_until = ?, dispatch_id = COALESCE(dispatch_id, ?),
+            revision = ?, updated_at = ? WHERE automation_id = ? AND revision = ? AND $DUE"""
+        const val OWNED = """automation_id = ? AND running = 1 AND claim_owner = ? AND dispatch_id = ?"""
+        const val RELEASE = """running = 0, claimed_at = NULL, claim_owner = NULL, claim_lease_until = NULL"""
+        const val RENEW = """UPDATE automations SET claim_lease_until = ? WHERE running = 1 AND claim_owner = ?"""
+        const val RECOVER = """UPDATE automations SET $RELEASE, dispatch_status = 'idle'
+            WHERE (running = 1 OR dispatch_status = 'claimed')
+            AND (claim_owner IS NULL OR claim_lease_until IS NULL OR claim_lease_until <= ?)"""
+    }
 
     private val tag = "AutomationStore"
 
@@ -573,15 +594,12 @@ class AutomationStore(
                 } catch (e: Throwable) {
                     AppLog.w(tag, "设置 busy_timeout 失败：${e.message}")
                 }
-                for (stmt in schemaStatements) {
-                    try {
-                        d.execSQL(stmt)
-                    } catch (e: Throwable) {
-                        // 建表失败不能返回一个半初始化句柄：关掉连接并抛出，调用方会拿到 null。
-                        AppLog.e(tag, "初始化表结构失败：$stmt", e)
-                        runCatching { d.close() }
-                        throw IllegalStateException("初始化 automations 表失败", e)
-                    }
+                try {
+                    for (stmt in schemaStatements) d.execSQL(stmt)
+                    ensureClaimColumns(d)
+                } catch (e: Exception) {
+                    runCatching { d.close() }
+                    throw IllegalStateException("初始化 automations 表失败", e)
                 }
                 // 一次性回填（#758，OCR r7 修正）：只修旧版 fail() 留下的
                 // 死行——failed_to_dispatch 且 enabled=1/active/无重试时刻。
@@ -614,6 +632,34 @@ class AutomationStore(
                 AppLog.e(tag, "打开任务库失败", e)
                 null
             }
+        }
+    }
+
+    private fun ensureClaimColumns(d: SQLiteDatabase) {
+        // 内核也可能先建共享表；事务内检查、补列，避免多个 Store 同时升级。
+        d.beginTransaction()
+        try {
+            val columns = mutableSetOf<String>()
+            d.rawQuery("PRAGMA table_info(automations)", null).use { c ->
+                val name = c.getColumnIndexOrThrow("name")
+                while (c.moveToNext()) columns += c.getString(name)
+            }
+            val additions =
+                listOf(
+                    "claim_owner TEXT",
+                    "claim_lease_until INTEGER",
+                    "dispatch_id TEXT",
+                    "dispatch_session_id TEXT",
+                    "revision TEXT NOT NULL DEFAULT ''",
+                )
+            for (definition in additions) {
+                if (definition.substringBefore(' ') !in columns) {
+                    d.execSQL("ALTER TABLE automations ADD COLUMN $definition")
+                }
+            }
+            d.setTransactionSuccessful()
+        } finally {
+            d.endTransaction()
         }
     }
 
@@ -702,7 +748,16 @@ class AutomationStore(
                 } else {
                     "automation_id = ? AND workspace_key = ?" to arrayOf(id, workspaceKey)
                 }
-            d.update("automations", values, where, args) > 0
+            // 用户编辑与暂停即使发生在同一毫秒也必须使旧快照及迟到回调失效。
+            val edited = ContentValues(values)
+            edited.put("revision", UUID.randomUUID().toString())
+            edited.put("running", 0)
+            edited.put("dispatch_status", "idle")
+            edited.put("dispatch_attempts", 0)
+            for (key in listOf("claimed_at", "claim_owner", "claim_lease_until", "dispatch_id", "dispatch_session_id", "retry_at")) {
+                edited.putNull(key)
+            }
+            d.update("automations", edited, where, args) > 0
         } catch (e: Throwable) {
             AppLog.e(tag, "更新任务失败：$id", e)
             false
@@ -751,10 +806,8 @@ class AutomationStore(
         try {
             d
                 .rawQuery(
-                    "SELECT * FROM automations WHERE enabled = 1 AND running = 0 AND lifecycle_status = 'active' " +
-                        "AND dispatch_status IN ('idle','retry') AND " +
-                        "((next_run_at IS NOT NULL AND next_run_at <= ?) OR (retry_at IS NOT NULL AND retry_at <= ?))",
-                    arrayOf(now.toString(), now.toString()),
+                    "SELECT * FROM automations WHERE $DUE",
+                    arrayOf(now.toString()),
                 ).use { c ->
                     while (c.moveToNext()) out += rowToJson(c)
                 }
@@ -764,129 +817,113 @@ class AutomationStore(
         return out
     }
 
-    /** 原子认领：仅当 running = 0 时置为运行中。 */
-    fun claim(
-        id: String,
+    /** 只有仍到期且未被编辑的快照才能派发；每次认领也推进版本，阻止旧 tick 重用快照。 */
+    internal fun claim(
+        row: JSONObject,
         now: Long,
+    ): AutomationDispatchClaim? {
+        val d = open() ?: return null
+        val owner = UUID.randomUUID().toString()
+        val dispatchId = if (row.isNull("dispatch_id")) UUID.randomUUID().toString() else row.getString("dispatch_id")
+        val claim = AutomationDispatchClaim(row, owner, dispatchId)
+        liveOwners.add(owner)
+        var claimed = false
+        try {
+            d.compileStatement(CLAIM).use { st ->
+                st.bindLong(1, now)
+                st.bindString(2, owner)
+                st.bindLong(3, now + LEASE_MS)
+                st.bindString(4, dispatchId)
+                st.bindString(5, owner)
+                st.bindLong(6, now)
+                st.bindString(7, claim.id)
+                st.bindString(8, row.getString("revision"))
+                st.bindLong(9, now)
+                claimed = st.executeUpdateDelete() == 1
+            }
+            return claim.takeIf { claimed }
+        } catch (e: Exception) {
+            AppLog.e(tag, "认领任务失败：${claim.id}", e)
+            return null
+        } finally {
+            if (!claimed) liveOwners.remove(owner)
+        }
+    }
+
+    /** 后台队列拒绝回调时停止续租，下一次回收可安全重放同一命令。 */
+    internal fun stopRenewing(claim: AutomationDispatchClaim) {
+        liveOwners.remove(claim.ownerId)
+    }
+
+    /** 临时会话只绑定到本轮，确保 ACK 丢失后仍在同一个会话内去重。 */
+    internal fun bindDispatchSession(
+        claim: AutomationDispatchClaim,
+        sid: String,
     ): Boolean {
         val d = open() ?: return false
-        return try {
-            val st =
-                d.compileStatement(
-                    // 同内核 claimDue（automationRepo.ts:750）：认领必须同时置
-                    // dispatch_status='claimed'，否则 resetStaleRunning 认不出这是
-                    // 在途派发，超时后会把等待 session 回调的任务回收再派发一遍。
-                    "UPDATE automations SET running = 1, claimed_at = ?, dispatch_status = 'claimed', updated_at = ? WHERE automation_id = ? AND running = 0",
-                )
-            try {
-                st.bindLong(1, now)
-                st.bindLong(2, now)
-                st.bindString(3, id)
-                st.executeUpdateDelete() > 0
-            } finally {
-                st.close()
-            }
-        } catch (_: Throwable) {
-            false
-        }
+        val values = ContentValues().apply { put("dispatch_session_id", sid) }
+        return d.update("automations", values, OWNED, claim.args) == 1
     }
 
-    /**
-     * 运行完成结算：计数 +1，清运行态；nextRunAt 为 null 时进入 completed 终态。
-     * claimedAt 是本次派发的认领令牌：迟到的旧回调（行已被回收并重新派发）不得
-     * 结算新一次在途派发，否则计数翻倍且新派发永远无法结算。
-     */
-    fun settle(
-        id: String,
+    /** 成功只结算一次；所有者令牌防止旧回调覆盖接管者或用户编辑。 */
+    internal fun settle(
+        claim: AutomationDispatchClaim,
         now: Long,
         nextRunAt: Long?,
-        claimedAt: Long,
     ) {
-        val d = open() ?: return
         try {
-            if (nextRunAt == null) {
-                d.execSQL(
-                    "UPDATE automations SET run_count = run_count + 1, scheduled_run_count = scheduled_run_count + 1, " +
-                        "last_run_at = ?, running = 0, claimed_at = NULL, retry_at = NULL, dispatch_status = 'idle', " +
-                        "dispatch_attempts = 0, last_error = NULL, next_run_at = NULL, lifecycle_status = 'completed', " +
-                        "enabled = 0, updated_at = ? WHERE automation_id = ? AND running = 1 AND claimed_at = ?",
-                    arrayOf<Any?>(now, now, id, claimedAt),
-                )
-            } else {
-                d.execSQL(
-                    "UPDATE automations SET run_count = run_count + 1, scheduled_run_count = scheduled_run_count + 1, " +
-                        "last_run_at = ?, running = 0, claimed_at = NULL, retry_at = NULL, dispatch_status = 'idle', " +
-                        "dispatch_attempts = 0, last_error = NULL, next_run_at = ?, " +
-                        // 只有仍处于启用态的行才回到 active：run 期间被用户暂停的行
-                        // 不能一边 enabled=0 一边 lifecycle_status=active（#216）。
-                        "lifecycle_status = CASE WHEN enabled = 1 THEN 'active' ELSE 'paused' END, " +
-                        "updated_at = ? WHERE automation_id = ? AND running = 1 AND claimed_at = ?",
-                    arrayOf<Any?>(now, nextRunAt, now, id, claimedAt),
-                )
-            }
-        } catch (_: Throwable) {
+            val completion = if (nextRunAt == null) "enabled = 0, lifecycle_status = 'completed', " else ""
+            open()?.execSQL(
+                "UPDATE automations SET $RELEASE, $completion run_count = run_count + 1, " +
+                    "scheduled_run_count = scheduled_run_count + 1, last_run_at = ?, next_run_at = ?, " +
+                    "dispatch_id = NULL, dispatch_session_id = NULL, retry_at = NULL, dispatch_status = 'idle', " +
+                    "dispatch_attempts = 0, last_error = NULL, updated_at = ? WHERE $OWNED",
+                arrayOf<Any?>(now, nextRunAt, now, *claim.args),
+            )
+        } catch (e: Exception) {
+            AppLog.e(tag, "结算任务失败：${claim.id}", e)
+        } finally {
+            stopRenewing(claim)
         }
     }
 
-    /** 派发失败：记录错误，最多重试 3 次（5 分钟退避）。claimedAt 同 settle 的认领令牌。 */
-    fun fail(
-        id: String,
+    /** 未收到明确拒绝时沿用原 commandId；否则旧失败 ACK 会阻止真正的重试。 */
+    internal fun fail(
+        claim: AutomationDispatchClaim,
         message: String,
         now: Long,
-        claimedAt: Long,
+        rejected: Boolean = false,
     ) {
-        val d = open() ?: return
         try {
-            d.beginTransaction()
-            try {
-                var attempts = 0L
-                d.rawQuery("SELECT dispatch_attempts FROM automations WHERE automation_id = ?", arrayOf(id)).use { c ->
-                    if (c.moveToNext()) attempts = c.getLong(0)
-                }
-                val attemptsAfter = attempts + 1
-                if (attemptsAfter >= 3) {
-                    // 到达上限进入终态：清掉 next_run_at 与重试时刻，listDue 不会再取到这一行。
-                    d.execSQL(
-                        "UPDATE automations SET running = 0, claimed_at = NULL, dispatch_status = 'failed_to_dispatch', " +
-                            "dispatch_attempts = ?, retry_at = NULL, next_run_at = NULL, lifecycle_status = 'failed', " +
-                            "enabled = 0, last_error = ?, updated_at = ? " +
-                            "WHERE automation_id = ? AND running = 1 AND claimed_at = ?",
-                        arrayOf<Any?>(attemptsAfter, message.take(500), now, id, claimedAt),
-                    )
-                } else {
-                    // 退避必须同时写进 next_run_at：只写 retry_at 会被 OR 条件里的旧 next_run_at 短路。
-                    val retryAt = now + 300_000L
-                    d.execSQL(
-                        "UPDATE automations SET running = 0, claimed_at = NULL, dispatch_status = 'retry', " +
-                            "dispatch_attempts = ?, retry_at = ?, next_run_at = ?, last_error = ?, updated_at = ? " +
-                            "WHERE automation_id = ? AND running = 1 AND claimed_at = ?",
-                        arrayOf<Any?>(attemptsAfter, retryAt, retryAt, message.take(500), now, id, claimedAt),
-                    )
-                }
-                d.setTransactionSuccessful()
-            } finally {
-                d.endTransaction()
-            }
-        } catch (e: Throwable) {
-            AppLog.e(tag, "记录派发失败时出错：$id", e)
+            val attempts = claim.row.optLong("dispatch_attempts") + 1
+            val terminal = attempts >= 3
+            val retryAt = if (terminal) null else now + 300_000L
+            val failure = if (terminal) "enabled = 0, lifecycle_status = 'failed', " else ""
+            val reset = if (terminal || rejected) "dispatch_id = NULL, " else ""
+            val status = if (terminal) "failed_to_dispatch" else "retry"
+            open()?.execSQL(
+                "UPDATE automations SET $RELEASE, $failure $reset dispatch_status = ?, dispatch_attempts = ?, " +
+                    "retry_at = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE $OWNED",
+                arrayOf<Any?>(status, attempts, retryAt, retryAt, message.take(500), now, *claim.args),
+            )
+        } catch (e: Exception) {
+            AppLog.e(tag, "记录派发失败时出错：${claim.id}", e)
+        } finally {
+            stopRenewing(claim)
         }
     }
 
-    /** 回收孤儿认领：只清理超过认领超时时间、仍标记为运行中的行。 */
+    /** 先续租再回收，避免休眠后首个 tick 把仍在等回调的慢任务重复派发。 */
     fun resetStaleRunning(now: Long) {
         val d = open() ?: return
+        d.beginTransaction()
         try {
-            // 只回收「认领后一直没进入派发/重试」的行（OCR #819）：
-            // dispatch_status 已是 claimed/retry 的由内核回调链管理，
-            // 按时间一刀切会把慢回调的在途任务重复派发。
-            d.execSQL(
-                "UPDATE automations SET running = 0, claimed_at = NULL WHERE running = 1 " +
-                    "AND (claimed_at IS NULL OR claimed_at < ?) " +
-                    "AND (dispatch_status IS NULL OR dispatch_status NOT IN ('claimed', 'retry'))",
-                arrayOf<Any?>(now - claimTimeoutMs),
-            )
-        } catch (e: Throwable) {
-            AppLog.e(tag, "回收孤儿认领失败", e)
+            for (owner in liveOwners) d.execSQL(RENEW, arrayOf(now + LEASE_MS, owner))
+            // 两个闸门一起复位；保留 dispatch_id 和本轮会话，重放由 CommandInbox 去重。
+            d.execSQL(RECOVER, arrayOf(now))
+            d.setTransactionSuccessful()
+        } finally {
+            d.endTransaction()
         }
     }
 
@@ -1206,11 +1243,7 @@ object AutomationHost {
             }
             // 否则保持 cur 的 enabled/lifecycle_status：暂停仍是暂停。
         }
-        cv.putNull("retry_at")
-        cv.put("dispatch_attempts", 0)
-        // 旧版 fail() 留下的 failed_to_dispatch 行要能重新派发（#758）：
-        // listDue 的新闸门只认 idle/retry，不重置就永久选不中。
-        cv.put("dispatch_status", "idle")
+        // 旧失败与重试状态由 Store.update 同编辑版本一起重置。
         cv.putNull("last_error")
         cv.put("updated_at", now)
         store.update(id, cv, wp)
@@ -1270,7 +1303,7 @@ object AutomationHost {
 
 /**
  * 移动端前台调度器：应用核心进程存活时周期性检查到期任务，
- * 派发方式为「新建独立会话并发送 prompt」。后台（进程被杀）不执行，与桌面端的宿主多进程方案不同。
+ * 向绑定会话派发；没有绑定才新建本轮独立会话。进程被杀后由后续 tick 回收过期认领。
  */
 class AutomationScheduler private constructor(
     @Volatile private var ctrl: ZController,
@@ -1377,112 +1410,87 @@ class AutomationScheduler private constructor(
         if (!ctrl.runtime.isRunning) return
         val store = AutomationStore(ctrl.appContext())
         val now = System.currentTimeMillis()
-        // 每个 tick 都回收超时的孤儿认领：只在进程启动时清一次会让漏回调的任务永久卡死。
         store.resetStaleRunning(now)
-        val due = store.listDue(now)
-        for (row in due) {
-            val id = row.optString("automation_id")
-            if (id.isEmpty()) continue
-            if (!store.claim(id, now)) continue
-            // now 即本次认领的 claimed_at：结算/失败回写都要带上它，
-            // 迟到的旧回调才不会结算别人新一轮的派发。
+        for (row in store.listDue(now)) {
+            val claim = store.claim(row, now) ?: continue
             try {
-                dispatch(row, store, now)
-            } catch (e: Throwable) {
-                // 同步抛异常时也必须释放认领，不能等回调。
-                AppLog.e("AutomationScheduler", "派发任务失败：$id", e)
-                failRow(store, id, e.message ?: e.toString(), now)
+                dispatch(store, claim)
+            } catch (e: Exception) {
+                AppLog.e("AutomationScheduler", "派发任务失败：${claim.id}", e)
+                store.fail(claim, e.message ?: e.toString(), System.currentTimeMillis())
             }
         }
     }
 
     private fun dispatch(
-        row: JSONObject,
         store: AutomationStore,
-        claimedAt: Long,
+        claim: AutomationDispatchClaim,
     ) {
-        val id = row.optString("automation_id")
-        // 工作区以行内记录为准：用当前控制器的默认目录会把 A 工作区的任务派发到 B。
-        val wp =
-            row.optString("workspace_path").takeIf { it.isNotEmpty() && it != "null" }
-                ?: row.optString("workspace_key").takeIf { it.isNotEmpty() && it != "null" }
-                ?: ctrl.workspacePath()
-        val target = row.optString("target_task_id").takeIf { it.isNotEmpty() && it != "null" }
-        if (target != null) {
-            // 已绑定目标会话：直接发给它，不再新建会话。
-            sendPrompt(row, store, target, claimedAt)
+        val runtime = ctrl.runtime
+
+        fun call(
+            method: String,
+            params: JSONObject,
+            callback: (Boolean, JSONObject) -> Unit,
+        ) {
+            runtime.call(method, params) { ok, body ->
+                // RPC 回调来自主线程，认领校验与结算必须切回后台。
+                val accepted =
+                    Bg.tryRun {
+                        try {
+                            callback(ok, body)
+                        } catch (e: Exception) {
+                            store.fail(claim, e.message ?: e.toString(), System.currentTimeMillis())
+                        }
+                    }
+                if (!accepted) store.stopRenewing(claim)
+            }
+        }
+        val sender = AutomationDispatch(claim, ::call)
+
+        fun send(sid: String) {
+            sender.send(sid, { store.getRow(claim.id)?.optString("claim_owner") == claim.ownerId }) { error, rejected ->
+                val now = System.currentTimeMillis()
+                if (error == null) {
+                    settleRow(store, claim, now)
+                } else {
+                    store.fail(claim, error, now, rejected)
+                }
+            }
+        }
+        if (sender.target != null) {
+            send(sender.target)
             return
         }
         val create =
             JSONObject()
-                .put("workspace", JSONObject().put("workspacePath", wp).put("workspaceKey", wp))
-                .put("mode", row.optString("mode").takeIf { it.isNotEmpty() } ?: ctrl.defaultMode())
+                .put("workspace", sender.workspace)
+                .put("mode", claim.row.optString("mode").takeIf { it.isNotEmpty() && it != "null" } ?: ctrl.defaultMode())
                 .put("titleGenerationEnabled", false)
-        parseSel(row)?.let { create.put("model", it) }
-        ctrl.runtime.call("session/create", create) { ok, body ->
-            if (!ok) {
-                failRow(store, id, "会话创建失败: " + errText(body), claimedAt)
-                return@call
-            }
-            val sid = ZParse.parseSessionIdFromSnapshot(body)
-            if (sid == null) {
-                failRow(store, id, "会话创建失败：响应中没有会话 ID", claimedAt)
-                return@call
-            }
-            sendPrompt(row, store, sid, claimedAt)
-        }
-    }
-
-    private fun sendPrompt(
-        row: JSONObject,
-        store: AutomationStore,
-        sid: String,
-        claimedAt: Long,
-    ) {
-        val id = row.optString("automation_id")
-        val send = JSONObject().put("sessionId", sid).put("content", row.optString("prompt"))
-        parseSel(row)?.let { send.put("modelSelection", it) }
-        ctrl.runtime.call("session/send", send) { ok, body ->
-            if (ok) {
-                settleRow(row, store, System.currentTimeMillis(), claimedAt)
-            } else {
-                failRow(store, id, "发送失败: " + errText(body), claimedAt)
+                .put("model", sender.model)
+        call("session/create", create) { ok, body ->
+            val sid = if (ok) ZParse.parseSessionIdFromSnapshot(body) else null
+            when {
+                sid == null -> store.fail(claim, "会话创建失败: ${errText(body)}", System.currentTimeMillis())
+                !store.bindDispatchSession(claim, sid) -> store.fail(claim, "绑定会话失败", System.currentTimeMillis())
+                else -> send(sid)
             }
         }
-    }
-
-    private fun parseSel(row: JSONObject): JSONObject? {
-        val s = row.optString("model_selection").takeIf { it.isNotEmpty() && it != "null" } ?: return null
-        return try {
-            JSONObject(s)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun failRow(
-        store: AutomationStore,
-        id: String,
-        message: String,
-        claimedAt: Long,
-    ) {
-        store.fail(id, message, System.currentTimeMillis(), claimedAt)
     }
 
     private fun settleRow(
-        row: JSONObject,
         store: AutomationStore,
+        claim: AutomationDispatchClaim,
         now: Long,
-        claimedAt: Long,
     ) {
-        val id = row.optString("automation_id")
+        val row = claim.row
         val rule = AutomationSchedule.parseRule(row.optString("schedule_rule").takeIf { it != "null" })
         val recurring = row.optLong("recurring", 1L) != 0L
         val maxRuns = if (!row.isNull("max_runs")) row.optLong("max_runs") else null
         val runCountAfter = row.optLong("run_count", 0L) + 1
         val done = !recurring && (maxRuns ?: 1L) <= runCountAfter
         val next = if (done) null else AutomationSchedule.computeNext(row.optString("cron_expr"), rule, now)
-        store.settle(id, now, next, claimedAt)
+        store.settle(claim, now, next)
     }
 
     private fun errText(body: JSONObject): String = body.optString("message").ifEmpty { body.toString().take(160) }
