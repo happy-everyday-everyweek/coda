@@ -13,6 +13,7 @@ import pytest
 
 from src.lite_runtime import AndroidLiteDriver, LiteRuntime
 from src.platform_io import DeliveryStatus, DriverKind, RouteKey
+import src.lite_runtime as lite_runtime
 
 
 @pytest.mark.asyncio
@@ -68,8 +69,6 @@ async def test_runtime_reopen_does_not_deadlock_on_previous_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A new runtime must tear down the previous owner without taking its lock again."""
-    import src.lite_runtime as lite_runtime
-
     previous = LiteRuntime(tmp_path / "previous", on_message=lambda _: None)
     current = LiteRuntime(tmp_path / "current", on_message=lambda _: None)
     previous._started = True
@@ -101,8 +100,6 @@ async def test_runtime_reopen_does_not_deadlock_on_previous_teardown(
 async def test_runtime_bridge_reports_success_error_and_ignores_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.lite_runtime as lite_runtime
-
     errors: List[str] = []
     error_seen = threading.Event()
 
@@ -143,8 +140,6 @@ async def test_runtime_bridge_reports_success_error_and_ignores_cancellation(
 async def test_runtime_bridge_stops_thread_after_stop_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import src.lite_runtime as lite_runtime
-
     class HangingRuntime:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             pass
@@ -160,3 +155,147 @@ async def test_runtime_bridge_stops_thread_after_stop_timeout(
         bridge.close()
 
     assert not bridge._thread.is_alive()
+
+
+def _active_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown: Any) -> lite_runtime.LiteRuntimeBridge:
+    """Use a real bridge loop and stop path; replace only the underlying services."""
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+
+    monkeypatch.setattr(heartflow_manager, "shutdown", shutdown)
+    bridge = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+    owner = bridge._runtime
+    owner._owner_loop = bridge._loop
+    owner._started = True
+    owner._driver = AndroidLiteDriver(owner._on_message)
+    owner._plugin_manager = SimpleNamespace(_hook_dispatcher=SimpleNamespace(stop=AsyncMock()))
+    monkeypatch.setattr(lite_runtime, "_ACTIVE_RUNTIME", owner)
+    return bridge
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cross_loop_handoff_cannot_release_driver_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = asyncio.Event()
+    calls: List[str] = []
+
+    async def shutdown() -> None:
+        entered.set()
+        await release.wait()
+
+    async def remove_driver(driver_id: str) -> None:
+        calls.append(f"remove {driver_id}")
+
+    manager = SimpleNamespace(remove_driver=remove_driver, stop=AsyncMock())
+    monkeypatch.setattr("src.platform_io.get_platform_io_manager", lambda: manager)
+    bridge = _active_bridge(tmp_path, monkeypatch, shutdown)
+    cancelled = LiteRuntime(tmp_path, lambda _: None)
+    next_owner = LiteRuntime(tmp_path, lambda _: None)
+
+    async def start_next() -> None:
+        assert bridge.is_terminated()
+        calls.append("register android.local")
+
+    monkeypatch.setattr(next_owner, "_start_locked", start_next)
+    try:
+        handoff = asyncio.create_task(cancelled.start())
+        assert await asyncio.to_thread(entered.wait, 2)
+        handoff.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handoff
+        reopen = asyncio.create_task(next_owner.start())
+        await asyncio.sleep(0)
+        assert not reopen.done()
+        assert calls == []
+        bridge._loop.call_soon_threadsafe(release.set)
+        await asyncio.wait_for(reopen, timeout=2)
+        assert calls == ["remove android.local", "register android.local"]
+        assert lite_runtime._ACTIVE_RUNTIME is next_owner
+    finally:
+        if not bridge.is_terminated():
+            bridge._loop.call_soon_threadsafe(release.set)
+            await asyncio.to_thread(bridge.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_unavailable_owner_loop_rejects_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed: bool
+) -> None:
+    previous = LiteRuntime(tmp_path, lambda _: None)
+    previous._started = True
+    previous._owner_loop = asyncio.new_event_loop()
+    if closed:
+        previous._owner_loop.close()
+    monkeypatch.setattr(lite_runtime, "_ACTIVE_RUNTIME", previous)
+    current = LiteRuntime(tmp_path, lambda _: None)
+    try:
+        with pytest.raises(RuntimeError, match="事件循环不可用"):
+            await asyncio.wait_for(current.start(), timeout=0.5)
+        assert lite_runtime._ACTIVE_RUNTIME is previous
+        assert previous.is_started
+    finally:
+        previous._owner_loop.close()
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_real_stop_runs_remaining_steps_after_shutdown_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: bool
+) -> None:
+    hooks_stopped = asyncio.Event()
+
+    async def shutdown() -> None:
+        if timeout:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # A slow cancellation handler must not consume the budget for later steps.
+                await hooks_stopped.wait()
+                raise
+        raise RuntimeError("shutdown failed")
+
+    manager = SimpleNamespace(remove_driver=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr("src.platform_io.get_platform_io_manager", lambda: manager)
+    bridge = _active_bridge(tmp_path, monkeypatch, shutdown)
+    bridge._runtime._plugin_manager._hook_dispatcher.stop.side_effect = hooks_stopped.set
+    monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.4)
+
+    with pytest.raises(TimeoutError if timeout else RuntimeError, match="heartflow shutdown"):
+        bridge.close()
+
+    assert bridge.is_terminated()
+    manager.remove_driver.assert_awaited_once_with("android.local")
+    manager.stop.assert_awaited_once()
+    bridge._runtime._plugin_manager._hook_dispatcher.stop.assert_awaited_once()
+    assert bridge._runtime._driver is None
+    assert lite_runtime._ACTIVE_RUNTIME is None
+
+
+def test_live_executor_after_join_timeout_blocks_bridge_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block() -> None:
+        entered.set()
+        release.wait(5)
+
+    bridge = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+    monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.2)
+    try:
+        asyncio.run_coroutine_threadsafe(asyncio.to_thread(block), bridge._loop)
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError, match="事件循环未能按时退出"):
+            bridge.close()
+        assert not bridge.is_terminated()
+        with pytest.raises(RuntimeError, match="事件循环已停止"):
+            bridge.notify_event("late event")
+        with pytest.raises(RuntimeError, match="事件循环尚未退出"):
+            lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+    finally:
+        release.set()
+        bridge._thread.join(2)
+    assert bridge.is_terminated()
+    lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None).close()

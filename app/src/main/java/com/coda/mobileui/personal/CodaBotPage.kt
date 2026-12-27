@@ -660,8 +660,10 @@ class CodaBotPage(
                 host.runOnUiThread { toast("消息未能保存到本地历史") }
             }
         }
+        val generation = runtimeGeneration
         runtime?.send(text, message.replyToId, message.id) { error ->
             host.runOnUiThread {
+                if (generation != runtimeGeneration) return@runOnUiThread
                 pet.showError(error)
                 toast(error)
             }

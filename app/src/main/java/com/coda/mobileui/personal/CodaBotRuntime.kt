@@ -30,9 +30,7 @@ class CodaBotRuntime(
         fun runTerminal(command: String, timeoutSeconds: Int): String
     }
 
-    // 只在 bridgeQueue 上读写；过期的宿主事件（含延迟补发）不能重建已关闭的桥。
-    private var bridge: PyObject? = null
-    private var closed = false
+    private val bridge = bridgeQueue.Generation(::createBridge)
 
     /** 最近一次 send 的错误回调：桥只创建一次，异步错误要投递给当前调用方。 */
     @Volatile
@@ -112,13 +110,8 @@ class CodaBotRuntime(
         }
         // 桥只创建一次，后续 send 的异步错误也要投递给当前调用方。
         currentErrorCallback = errorCallback
-        bridgeQueue.execute {
-            if (closed) return@execute
-            try {
-                ensureBridge().callAttr("send", text, replyToId, messageId)
-            } catch (t: Throwable) {
-                errorCallback(t.message ?: t.javaClass.simpleName)
-            }
+        bridge.submit(onFailure = { errorCallback(it.message ?: it.javaClass.simpleName) }) {
+            it.callAttr("send", text, replyToId, messageId)
         }
     }
 
@@ -126,8 +119,7 @@ class CodaBotRuntime(
      * 仅在 [bridgeQueue] 上按需创建桥。宿主事件可能早于第一次 send 到达，
      * 不能静默丢弃 notify_event（尤其是审批）。
      */
-    private fun ensureBridge(): PyObject {
-        bridge?.let { return it }
+    private fun createBridge(): PyObject {
         val module = ensurePython().getModule("src.lite_android_bridge")
         val created =
             module.callAttr(
@@ -184,7 +176,6 @@ class CodaBotRuntime(
                 // #1102 B4：内核日志级别（排障开关）。
                 profile.kernelDebugLog,
             )
-        bridge = created
         return created
     }
 
@@ -486,16 +477,15 @@ class CodaBotRuntime(
     }
 
     private fun sendEvent(body: String) {
-        bridgeQueue.execute {
-            if (closed) return@execute
-            runCatching {
-                ensureBridge().callAttr("notify_event", body)
-            }.onFailure { error ->
+        bridge.submit(
+            onFailure = { error ->
                 AppLog.w(
                     "CodaBot",
                     "宿主事件注入失败：${error.message ?: error.javaClass.simpleName}",
                 )
-            }
+            },
+        ) {
+            it.callAttr("notify_event", body)
         }
     }
 
@@ -573,15 +563,13 @@ class CodaBotRuntime(
         codingAgent.removeListener(hostListener)
         expiryHandler.removeCallbacks(expiryTick)
         denyPendingPermissions()
-        bridgeQueue.execute {
-            closed = true
-            try {
-                bridge?.callAttr("close")
-            } catch (error: Throwable) {
-                AppLog.w("CodaBot", "关闭 Python 桥失败：${error.message ?: error.javaClass.simpleName}")
-            } finally {
-                bridge = null
-            }
+        synchronized(eventLock) {
+            mergedRunnables.values.forEach { expiryHandler.removeCallbacks(it) }
+            mergedRunnables.clear()
+            mergedEvents.clear()
+        }
+        bridge.close { error ->
+            AppLog.w("CodaBot", "关闭 Python 桥失败：${error.message ?: error.javaClass.simpleName}")
         }
     }
 
@@ -589,8 +577,12 @@ class CodaBotRuntime(
         // 所有代际共享 FIFO：close 是下一次建桥前的屏障，等旧 Python 循环退出，
         // 再改进程级模型配置和控制器。不能用每个实例各自的锁，也不能阻塞 UI。
         val bridgeQueue =
-            Executors.newSingleThreadExecutor { task ->
-                Thread(task, "coda-bot-bridge").apply { isDaemon = true }
-            }
+            CodaBotBridgeQueue<PyObject>(
+                executor = Executors.newSingleThreadExecutor { task ->
+                    Thread(task, "coda-bot-bridge").apply { isDaemon = true }
+                },
+                closeBridge = { it.callAttr("close") },
+                isTerminated = { it.callAttr("is_terminated").toBoolean() },
+            )
     }
 }
