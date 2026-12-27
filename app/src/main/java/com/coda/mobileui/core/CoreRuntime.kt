@@ -15,7 +15,6 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -74,8 +73,8 @@ class CoreRuntime(
     private val startSeq = AtomicInteger(0)
 
     private val nextId = AtomicInteger(1)
-    private val pending = ConcurrentHashMap<String, (Boolean, JSONObject) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pending = PendingRpc(mainHandler::postDelayed, mainHandler::removeCallbacks)
 
     lateinit var coreDir: File
         private set
@@ -659,13 +658,11 @@ class CoreRuntime(
                 while (true) {
                     val line = br.readLine() ?: break
                     if (line.isBlank()) continue
-                    val obj =
-                        try {
-                            JSONObject(line)
-                        } catch (_: Throwable) {
-                            log("[proto] 非法帧: ${line.take(200)}")
-                            continue
-                        }
+                    val obj = RpcFrame.parse(line)
+                    if (obj == null) {
+                        log("[proto] 非法帧: ${line.take(200)}")
+                        continue
+                    }
                     try {
                         handleFrame(obj)
                     } catch (t: Throwable) {
@@ -903,6 +900,7 @@ class CoreRuntime(
     fun call(
         method: String,
         params: JSONObject,
+        timeoutMs: Long? = null,
         cb: ((Boolean, JSONObject) -> Unit)? = null,
     ) {
         val id = nextId.getAndIncrement()
@@ -915,7 +913,7 @@ class CoreRuntime(
         }
         // id 就是本地自增的 Int（OCR low #827）：直接用它做键，不必再走 idKey 的
         // Number 归一化，也就不需要非空断言。
-        if (cb != null) pending[id.toString()] = cb
+        if (cb != null) pending.register(id.toString(), timeoutMs, cb)
         writeFrame(JSONObject().put("id", id).put("method", method).put("params", params))
     }
 

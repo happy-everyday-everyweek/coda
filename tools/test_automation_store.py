@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 
-SOURCE = pathlib.Path(__file__).resolve().parents[1] / (
-    "app/src/main/java/com/coda/mobileui/core/AutomationCore.kt"
-)
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "app/src/main/java/com/coda/mobileui/core/AutomationCore.kt"
+KERNEL_SCHEMA = ROOT / "kernel/zcode/packages/services/src/session/tasksDatabase/schema-v1.ts"
 
 
 def scheduler_sql():
@@ -23,6 +23,10 @@ def scheduler_sql():
 
 
 class AutomationStoreTest(unittest.TestCase):
+    def create_schema(self):
+        schema = SOURCE.read_text().split("private val schemaStatements =", 1)[1].split("CREATE INDEX", 1)[0]
+        self.db.execute("".join(re.findall(r'"([^"]+)"', schema)))
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -31,12 +35,10 @@ class AutomationStoreTest(unittest.TestCase):
         self.addCleanup(lambda: self.db.close())
         self.sql = scheduler_sql()
         # 从原建表语句升级一行已存在的任务，覆盖旧库的版本默认值。
-        source = SOURCE.read_text()
-        schema = source.split("private val schemaStatements =", 1)[1].split("CREATE INDEX", 1)[0]
-        self.db.execute("".join(re.findall(r'"([^"]+)"', schema)))
+        self.create_schema()
         self.db.execute("""INSERT INTO automations(automation_id, prompt, cron_expr, workspace_key,
             workspace_path, next_run_at, created_at, updated_at) VALUES ('a','old','* * * * *','w','w',1,0,0)""")
-        additions = source.split("val additions =", 1)[1].split("for (definition", 1)[0]
+        additions = SOURCE.read_text().split("val additions =", 1)[1].split("for (definition", 1)[0]
         for column in re.findall(r'"([^"]+)"', additions):
             self.db.execute("ALTER TABLE automations ADD COLUMN " + column)
 
@@ -45,8 +47,60 @@ class AutomationStoreTest(unittest.TestCase):
             now, owner, now + 60, owner + "-cmd", owner, now, "a", revision, now,
         )).rowcount
 
-    def due(self):
-        return self.db.execute("SELECT revision,prompt FROM automations WHERE " + self.sql["DUE"], (100,)).fetchone()
+    def due(self, now=100):
+        return self.db.execute("SELECT revision,prompt FROM automations WHERE " + self.sql["DUE"], (now,)).fetchone()
+
+    def settle(self, owner="owner", next_run=None):
+        return self.db.execute(self.sql["SETTLE"], (20, next_run, "settled", "a", owner, "owner-cmd")).rowcount
+
+    def test_title_after_acceptance_before_settlement_counts_once(self):
+        self.db.execute("UPDATE automations SET recurring=0, max_runs=1, target_task_id='bound'")
+        self.assertEqual(self.claim(), 1)
+        # 模拟内核已接收、ACK 仍在回调队列时，另一连接改名。
+        self.db.commit()
+        with sqlite3.connect(self.path) as editor:
+            self.assertEqual(editor.execute(self.sql["RENAME"], ("new", "edit", 12, "a", "w")).rowcount, 1)
+        self.assertIsNone(self.due(60_000))
+        self.assertEqual(self.settle(), 1)
+        self.assertEqual(self.settle(), 0)
+        self.assertEqual(self.db.execute("""SELECT title,run_count,scheduled_run_count,enabled,
+            lifecycle_status,dispatch_id,next_run_at FROM automations""").fetchone(),
+                         ("new", 1, 1, 0, "completed", None, None))
+        self.assertEqual(self.claim("settled", "second", 60_000), 0)
+
+    def test_pause_after_acceptance_keeps_accounting_and_pause(self):
+        self.assertEqual(self.claim(), 1)
+        self.db.execute("UPDATE automations SET revision='pause', enabled=0, lifecycle_status='paused'")
+        self.assertEqual(self.settle(next_run=60_000), 1)
+        self.assertEqual(self.db.execute("""SELECT scheduled_run_count,enabled,lifecycle_status,next_run_at
+                                         FROM automations""").fetchone(), (1, 0, "paused", None))
+
+    def test_timeout_releases_owner_then_replays_original_ids(self):
+        self.assertEqual(self.claim(), 1)
+        self.db.execute("UPDATE automations SET dispatch_session_id='session'")
+        retry_at = 420_010
+        self.assertEqual(self.db.execute(self.sql["FAIL"], (
+            "retry", 1, retry_at, "timeout", 120_010, "failed", 1, "a", "owner", "owner-cmd",
+        )).rowcount, 1)
+        self.assertEqual(self.db.execute(self.sql["RENEW"], (900_000, "owner")).rowcount, 0)
+        self.db.execute(self.sql["RENAME"], ("new", "edited", 120_011, "a", "w"))
+        self.assertIsNone(self.due(retry_at - 1))
+        rev, _ = self.due(retry_at)
+        self.assertEqual(self.claim(rev, "replacement", retry_at), 1)
+        self.assertEqual(self.db.execute("SELECT dispatch_id,dispatch_session_id FROM automations").fetchone(),
+                         ("owner-cmd", "session"))
+        self.assertEqual(self.settle(), 0)
+        self.assertEqual(self.settle("replacement"), 1)
+        self.assertEqual(self.db.execute("SELECT run_count FROM automations").fetchone(), (1,))
+
+    def test_cancelled_input_is_not_due_again(self):
+        self.assertEqual(self.claim(), 1)
+        self.assertEqual(self.db.execute(self.sql["FAIL"], (
+            "failed_to_dispatch", 1, None, "cancelled", 12, "failed", 0, "a", "owner", "owner-cmd",
+        )).rowcount, 1)
+        self.assertIsNone(self.due(86_400_000))
+        self.assertEqual(self.db.execute("SELECT enabled,lifecycle_status,run_count FROM automations").fetchone(),
+                         (0, "failed", 0))
 
     def test_pause_or_edit_after_select(self):
         rev, _ = self.due()
@@ -93,3 +147,11 @@ class AutomationStoreTest(unittest.TestCase):
         self.db.execute("UPDATE automations SET running=1, dispatch_status='claimed'")
         self.assertEqual(self.db.execute(self.sql["RECOVER"], (100,)).rowcount, 1)
         self.assertIsNotNone(self.due())
+
+
+class KernelFirstStoreTest(AutomationStoreTest):
+    """内核先创建共享库时也要能升级、接管、结算。"""
+
+    def create_schema(self):
+        schema = KERNEL_SCHEMA.read_text().split("export const AUTOMATION_SCHEMA = `", 1)[1].split("`", 1)[0]
+        self.db.executescript(schema)

@@ -548,6 +548,21 @@ class AutomationStore(
             revision = ?, updated_at = ? WHERE automation_id = ? AND revision = ? AND $DUE"""
         const val OWNED = """automation_id = ? AND running = 1 AND claim_owner = ? AND dispatch_id = ?"""
         const val RELEASE = """running = 0, claimed_at = NULL, claim_owner = NULL, claim_lease_until = NULL"""
+        const val RENAME = """UPDATE automations SET title = ?, revision = ?, updated_at = ?
+            WHERE automation_id = ? AND workspace_key = ?"""
+        const val SETTLE = """UPDATE automations SET $RELEASE,
+            run_count = run_count + 1, scheduled_run_count = scheduled_run_count + 1,
+            last_run_at = ?1, next_run_at = CASE WHEN enabled = 1 THEN ?2 END,
+            enabled = CASE WHEN ?2 IS NULL THEN 0 ELSE enabled END,
+            lifecycle_status = CASE WHEN ?2 IS NULL THEN 'completed' ELSE lifecycle_status END,
+            dispatch_id = NULL, dispatch_session_id = NULL, retry_at = NULL, dispatch_status = 'idle',
+            dispatch_attempts = 0, last_error = NULL, updated_at = ?1, revision = ?3 WHERE $OWNED"""
+        const val FAIL = """UPDATE automations SET $RELEASE,
+            dispatch_status = ?1, dispatch_attempts = ?2, retry_at = ?3,
+            next_run_at = CASE WHEN enabled = 1 THEN ?3 END, last_error = ?4, updated_at = ?5, revision = ?6,
+            enabled = CASE WHEN ?3 IS NULL THEN 0 ELSE enabled END,
+            lifecycle_status = CASE WHEN ?3 IS NULL THEN 'failed' ELSE lifecycle_status END,
+            dispatch_id = CASE WHEN ?7 THEN dispatch_id END WHERE $OWNED"""
         const val RENEW = """UPDATE automations SET claim_lease_until = ? WHERE running = 1 AND claim_owner = ?"""
         const val RECOVER = """UPDATE automations SET $RELEASE, dispatch_status = 'idle'
             WHERE (running = 1 OR dispatch_status = 'claimed')
@@ -735,27 +750,50 @@ class AutomationStore(
         return out
     }
 
-    fun update(
+    /** 标题不影响本轮输入，也不能抹掉在途命令、重试退避或结算结果。 */
+    internal fun rename(
         id: String,
+        workspaceKey: String,
+        title: String,
+        now: Long,
+    ): Boolean {
+        val d = open() ?: return false
+        return d.compileStatement(RENAME).use { st ->
+            st.bindString(1, title)
+            st.bindString(2, UUID.randomUUID().toString())
+            st.bindLong(3, now)
+            st.bindString(4, id)
+            st.bindString(5, workspaceKey)
+            st.executeUpdateDelete() == 1
+        }
+    }
+
+    internal fun update(
+        row: JSONObject,
         values: ContentValues,
         workspaceKey: String? = null,
     ): Boolean {
         val d = open() ?: return false
+        val id = row.getString("automation_id")
         return try {
+            val revision = row.getString("revision")
             val (where, args) =
                 if (workspaceKey == null) {
-                    "automation_id = ?" to arrayOf(id)
+                    "automation_id = ? AND revision = ?" to arrayOf(id, revision)
                 } else {
-                    "automation_id = ? AND workspace_key = ?" to arrayOf(id, workspaceKey)
+                    "automation_id = ? AND revision = ? AND workspace_key = ?" to arrayOf(id, revision, workspaceKey)
                 }
-            // 用户编辑与暂停即使发生在同一毫秒也必须使旧快照及迟到回调失效。
+            // 认领、结算或另一次编辑已推进版本时，不得以旧快照覆盖它。暂停只阻止后续
+            // 发送，不撤销已发出命令的记账权；结果未明时不允许改写同一 ID 的输入或计划。
             val edited = ContentValues(values)
             edited.put("revision", UUID.randomUUID().toString())
-            edited.put("running", 0)
-            edited.put("dispatch_status", "idle")
-            edited.put("dispatch_attempts", 0)
-            for (key in listOf("claimed_at", "claim_owner", "claim_lease_until", "dispatch_id", "dispatch_session_id", "retry_at")) {
-                edited.putNull(key)
+            if (row.optInt("running") == 1 || !row.isNull("dispatch_id")) {
+                if (listOf("prompt", "cron_expr", "schedule_rule", "recurring", "max_runs").any(values::containsKey)) return false
+            } else {
+                edited.put("dispatch_status", "idle")
+                edited.put("dispatch_attempts", 0)
+                edited.putNull("dispatch_session_id")
+                edited.putNull("retry_at")
             }
             d.update("automations", edited, where, args) > 0
         } catch (e: Throwable) {
@@ -862,24 +900,17 @@ class AutomationStore(
     ): Boolean {
         val d = open() ?: return false
         val values = ContentValues().apply { put("dispatch_session_id", sid) }
-        return d.update("automations", values, OWNED, claim.args) == 1
+        return d.update("automations", values, "$OWNED AND enabled = 1", claim.args) == 1
     }
 
-    /** 成功只结算一次；所有者令牌防止旧回调覆盖接管者或用户编辑。 */
+    /** 按所有者而非编辑版本结算一次；已暂停的任务仍计次，但不安排下一轮。 */
     internal fun settle(
         claim: AutomationDispatchClaim,
         now: Long,
         nextRunAt: Long?,
     ) {
         try {
-            val completion = if (nextRunAt == null) "enabled = 0, lifecycle_status = 'completed', " else ""
-            open()?.execSQL(
-                "UPDATE automations SET $RELEASE, $completion run_count = run_count + 1, " +
-                    "scheduled_run_count = scheduled_run_count + 1, last_run_at = ?, next_run_at = ?, " +
-                    "dispatch_id = NULL, dispatch_session_id = NULL, retry_at = NULL, dispatch_status = 'idle', " +
-                    "dispatch_attempts = 0, last_error = NULL, updated_at = ? WHERE $OWNED",
-                arrayOf<Any?>(now, nextRunAt, now, *claim.args),
-            )
+            open()?.execSQL(SETTLE, arrayOf<Any?>(now, nextRunAt, UUID.randomUUID().toString(), *claim.args))
         } catch (e: Exception) {
             AppLog.e(tag, "结算任务失败：${claim.id}", e)
         } finally {
@@ -892,19 +923,17 @@ class AutomationStore(
         claim: AutomationDispatchClaim,
         message: String,
         now: Long,
-        rejected: Boolean = false,
+        retry: DispatchRetry = DispatchRetry.SAME_COMMAND,
     ) {
         try {
             val attempts = claim.row.optLong("dispatch_attempts") + 1
-            val terminal = attempts >= 3
+            val terminal = retry == DispatchRetry.NONE || attempts >= 3
             val retryAt = if (terminal) null else now + 300_000L
-            val failure = if (terminal) "enabled = 0, lifecycle_status = 'failed', " else ""
-            val reset = if (terminal || rejected) "dispatch_id = NULL, " else ""
+            val keepCommand = !terminal && retry == DispatchRetry.SAME_COMMAND
             val status = if (terminal) "failed_to_dispatch" else "retry"
             open()?.execSQL(
-                "UPDATE automations SET $RELEASE, $failure $reset dispatch_status = ?, dispatch_attempts = ?, " +
-                    "retry_at = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE $OWNED",
-                arrayOf<Any?>(status, attempts, retryAt, retryAt, message.take(500), now, *claim.args),
+                FAIL,
+                arrayOf<Any?>(status, attempts, retryAt, message.take(500), now, UUID.randomUUID().toString(), keepCommand, *claim.args),
             )
         } catch (e: Exception) {
             AppLog.e(tag, "记录派发失败时出错：${claim.id}", e)
@@ -933,6 +962,7 @@ class AutomationStore(
         nextRunAt: Long?,
         now: Long,
     ): Boolean {
+        val row = getRow(id) ?: return false
         val cv = ContentValues()
         cv.put("enabled", if (enabled) 1 else 0)
         if (enabled) {
@@ -948,7 +978,7 @@ class AutomationStore(
             cv.put("lifecycle_status", "paused")
         }
         cv.put("updated_at", now)
-        return update(id, cv)
+        return update(row, cv)
     }
 }
 
@@ -1131,6 +1161,10 @@ object AutomationHost {
 
         fun has(k: String): Boolean = params.has(k) && !params.isNull(k)
 
+        if (has("title") && listOf("prompt", "cronExpr", "recurring", "maxRuns", "intervalUnit", "interval", "enabled").none(::has)) {
+            if (!store.rename(id, wp, params.optString("title"), now)) return null
+            return store.getRow(id, wp)?.let(::toProtocol)
+        }
         if (has("title")) cv.put("title", params.optString("title"))
         if (has("prompt")) {
             val p = params.optString("prompt").trim()
@@ -1246,7 +1280,7 @@ object AutomationHost {
         // 旧失败与重试状态由 Store.update 同编辑版本一起重置。
         cv.putNull("last_error")
         cv.put("updated_at", now)
-        store.update(id, cv, wp)
+        if (!store.update(cur, cv, wp)) throw AutomationException("任务正在派发或已变更，请稍后重试")
         val row = store.getRow(id, wp) ?: return null
         return toProtocol(row)
     }
@@ -1309,6 +1343,9 @@ class AutomationScheduler private constructor(
     @Volatile private var ctrl: ZController,
 ) {
     companion object {
+        // 单次派发最多三个 RPC。坏帧或丢包不意味着内核未接收；超时按原命令退避重放。
+        private const val RPC_TIMEOUT_MS = 120_000L
+
         @Volatile
         private var instance: AutomationScheduler? = null
 
@@ -1433,7 +1470,7 @@ class AutomationScheduler private constructor(
             params: JSONObject,
             callback: (Boolean, JSONObject) -> Unit,
         ) {
-            runtime.call(method, params) { ok, body ->
+            runtime.call(method, params, timeoutMs = RPC_TIMEOUT_MS) { ok, body ->
                 // RPC 回调来自主线程，认领校验与结算必须切回后台。
                 val accepted =
                     Bg.tryRun {
@@ -1449,12 +1486,16 @@ class AutomationScheduler private constructor(
         val sender = AutomationDispatch(claim, ::call)
 
         fun send(sid: String) {
-            sender.send(sid, { store.getRow(claim.id)?.optString("claim_owner") == claim.ownerId }) { error, rejected ->
+            fun stillOwned(): Boolean {
+                val row = store.getRow(claim.id) ?: return false
+                return row.optString("claim_owner") == claim.ownerId && row.optInt("enabled") == 1
+            }
+            sender.send(sid, ::stillOwned) { error, retry ->
                 val now = System.currentTimeMillis()
                 if (error == null) {
                     settleRow(store, claim, now)
                 } else {
-                    store.fail(claim, error, now, rejected)
+                    store.fail(claim, error, now, retry)
                 }
             }
         }
@@ -1487,7 +1528,7 @@ class AutomationScheduler private constructor(
         val rule = AutomationSchedule.parseRule(row.optString("schedule_rule").takeIf { it != "null" })
         val recurring = row.optLong("recurring", 1L) != 0L
         val maxRuns = if (!row.isNull("max_runs")) row.optLong("max_runs") else null
-        val runCountAfter = row.optLong("run_count", 0L) + 1
+        val runCountAfter = row.optLong("scheduled_run_count", 0L) + 1
         val done = !recurring && (maxRuns ?: 1L) <= runCountAfter
         val next = if (done) null else AutomationSchedule.computeNext(row.optString("cron_expr"), rule, now)
         store.settle(claim, now, next)

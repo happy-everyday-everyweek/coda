@@ -2,12 +2,15 @@ package com.coda.mobileui.core
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutomationDispatchTest {
+    // tools/test_automation_dispatch.cjs 还会把同一组帧交给随包内核的真实协议校验器。
+    private val frames = JSONObject(javaClass.getResourceAsStream("/automation-dispatch.json")!!.bufferedReader().use { it.readText() })
     private val row =
         JSONObject()
             .put("automation_id", "alarm")
@@ -15,12 +18,19 @@ class AutomationDispatchTest {
             .put("prompt", "report")
             .put("workspace_path", "/original")
             .put("workspace_key", "original-key")
-            .put("model_selection", "{\"modelId\":\"test\"}")
+            .put("model_selection", "{\"providerId\":\"example\",\"modelId\":\"test\"}")
     private val claim = AutomationDispatchClaim(row, "owner", "command")
     private val calls = mutableListOf<String>()
     private val results = mutableListOf<String?>()
+    private val retries = mutableListOf<DispatchRetry>()
     private var inactive = true
-    private var dropAck = false
+    private var loseAck = false
+    private var timer: Runnable? = null
+    private val pending =
+        PendingRpc({ task, _ ->
+            timer = task
+            true
+        }, { timer = null })
     private var failure = "proto.sessionNotFound"
     private var resumeOk = true
     private var remainsCold = false
@@ -28,27 +38,35 @@ class AutomationDispatchTest {
     private val accepted = mutableSetOf<Pair<String, String>>()
     private val sessions = mutableListOf("foreground")
 
-    private fun dispatch(attempt: AutomationDispatchClaim = claim) {
+    private fun assertFrame(
+        expected: JSONObject,
+        actual: JSONObject,
+    ) {
+        assertEquals(expected.length(), actual.length())
+        for (key in expected.keys()) {
+            val value = expected.get(key)
+            if (value is JSONObject) assertFrame(value, actual.getJSONObject(key)) else assertEquals(key, value, actual.get(key))
+        }
+    }
+
+    private fun dispatch() {
         val sender =
-            AutomationDispatch(attempt) { method, params, callback ->
+            AutomationDispatch(claim) { method, params, callback ->
                 calls += method
                 val sid = params.getString("sessionId")
                 assertEquals("bound", sid)
+                val expected = frames.getJSONObject(method)
+                if (method == "v4/command") expected.put("issuedAt", params.getLong("issuedAt"))
+                assertFrame(expected, params)
                 when (method) {
                     "session/resume" -> {
-                        val workspace = params.getJSONObject("workspace")
-                        assertEquals("/original", workspace.getString("workspacePath"))
-                        assertEquals("original-key", workspace.getString("workspaceKey"))
+                        // 工作区覆盖只保存在会话内，不能被任务归属工作区 /original 覆盖。
+                        assertFalse(params.has("workspace"))
                         if (resumeOk && !remainsCold) sessions += sid
                         callback(resumeOk, JSONObject())
                     }
 
                     "v4/command" -> {
-                        assertEquals("sendText", params.getString("type"))
-                        val payload = params.getJSONObject("payload")
-                        assertEquals("report", payload.getString("text"))
-                        assertEquals("alarm", payload.getString("automationId"))
-                        assertEquals("test", payload.getJSONObject("modelSelection").getString("modelId"))
                         val key = sid to params.getString("commandId")
                         val ack = JSONObject().put("commandId", key.second)
                         when {
@@ -65,7 +83,9 @@ class AutomationDispatchTest {
                                 ack.put("status", "accepted")
                             }
                         }
-                        if (!dropAck) callback(true, ack)
+                        val rpcId = calls.size.toString()
+                        pending.register(rpcId, 120_000, callback)
+                        if (!loseAck) pending.remove(rpcId)!!(true, ack)
                     }
 
                     else -> {
@@ -73,7 +93,10 @@ class AutomationDispatchTest {
                     }
                 }
             }
-        sender.send(sender.target!!, { stillOwned }) { error, _ -> results += error }
+        sender.send(sender.target!!, { stillOwned }) { error, retry ->
+            results += error
+            retries += retry
+        }
     }
 
     @Test
@@ -86,17 +109,35 @@ class AutomationDispatchTest {
     }
 
     @Test
-    fun `restart after lost ACK replays same command instead of accepting twice`() {
+    fun `lost ACK times out without process exit and replay returns duplicate`() {
         inactive = false
-        dropAck = true
+        loseAck = true
         dispatch()
         assertTrue(results.isEmpty())
-        dropAck = false
+        timer!!.run()
+        assertNotNull(results.single())
+        assertEquals(DispatchRetry.SAME_COMMAND, retries.single())
+        assertNull(pending.remove("1"))
+        loseAck = false
         inactive = true
-        dispatch(claim.copy(ownerId = "replacement"))
-        assertNull(results.single())
+        dispatch()
+        assertNull(results.last())
         assertEquals(1, accepted.size)
         assertEquals(listOf("v4/command", "v4/command"), calls)
+    }
+
+    @Test
+    fun `cancelled queued input is a terminal failure and is not reissued`() {
+        val sender =
+            AutomationDispatch(claim) { _, _, callback ->
+                val ack = JSONObject().put("commandId", claim.dispatchId).put("status", "failed")
+                callback(true, ack.put("reasonCode", "fault.command.inputCancelled"))
+            }
+        sender.send("bound", { true }) { error, retry ->
+            assertNotNull(error)
+            retries += retry
+        }
+        assertEquals(DispatchRetry.NONE, retries.single())
     }
 
     @Test
@@ -105,6 +146,7 @@ class AutomationDispatchTest {
         dispatch()
         assertEquals(listOf("v4/command"), calls)
         assertNotNull(results.single())
+        assertEquals(DispatchRetry.NEW_COMMAND, retries.single())
     }
 
     @Test
