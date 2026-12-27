@@ -1144,20 +1144,19 @@ object SettingsData {
     }
 
     /**
-     * 实验性 Web UI 设置页。
-     *
-     * 资产不打进 APK：首次开启时从 GitHub Release 拉取 coda-webui.zip，解压到
-     * filesDir/webui/dist/，再由内置 HTTP 服务承载。这一页只编排状态展示与入口，
-     * 动作处理在 SettingsDetailActivity（webui_download / webui_start / webui_stop）。
-     */
-    /**
      * 桌面节点桥设置页（实验性）：显示配对所需地址与令牌，控制前台服务。
      * 动作在 SettingsDetailActivity（node_start / node_stop / node_copy / node_reset）。
      */
     fun nodeBridge(ctx: Context): SettingsPage {
-        val running = com.coda.mobileui.core.NodeBridge.isRunning()
+        val running =
+            com.coda.mobileui.core.NodeBridge
+                .isRunning()
         val rows = mutableListOf<SettingRow>()
-        val port = com.coda.mobileui.core.NodeBridge.port().takeIf { it > 0 } ?: com.coda.mobileui.core.NodeBridge.configuredPort(ctx)
+        val port =
+            com.coda.mobileui.core.NodeBridge
+                .port()
+                .takeIf { it > 0 } ?: com.coda.mobileui.core.NodeBridge
+                .configuredPort(ctx)
         rows.add(SettingRow.Header("实验性功能"))
         rows.add(
             SettingRow.Value(
@@ -1168,18 +1167,40 @@ object SettingsData {
         rows.add(SettingRow.Value("服务状态", if (running) "运行中" else "未启动"))
         rows.add(SettingRow.Value("客户端", "${com.coda.mobileui.core.NodeBridge.clientCount()} 个已认证连接"))
         rows.add(SettingRow.Value("监听端口", "$port"))
-        val addresses = com.coda.mobileui.core.NodeBridge.localAddresses()
+        val addresses =
+            com.coda.mobileui.core.NodeBridge
+                .localAddresses()
         rows.add(
             SettingRow.Value(
                 "连接地址",
                 if (addresses.isEmpty()) "未检测到局域网地址（可先连 Wi-Fi）" else addresses.joinToString(" / ") { "$it:$port" },
             ),
         )
-        rows.add(SettingRow.Value("配对令牌", com.coda.mobileui.core.NodeBridge.token(ctx)))
-        rows.add(SettingRow.Value("设备 ID", com.coda.mobileui.core.NodeBridge.deviceId(ctx)))
-        rows.add(SettingRow.Value("设备指纹", com.coda.mobileui.core.NodeBridge.deviceFingerprint(ctx)))
+        rows.add(
+            SettingRow.Value(
+                "配对令牌",
+                com.coda.mobileui.core.NodeBridge
+                    .token(ctx),
+            ),
+        )
+        rows.add(
+            SettingRow.Value(
+                "设备 ID",
+                com.coda.mobileui.core.NodeBridge
+                    .deviceId(ctx),
+            ),
+        )
+        rows.add(
+            SettingRow.Value(
+                "设备指纹",
+                com.coda.mobileui.core.NodeBridge
+                    .deviceFingerprint(ctx),
+            ),
+        )
         rows.add(SettingRow.Value("生成配对码", "5 分钟内有效、一次性；桌面端用它换自己的凭据", "node_pair_code"))
-        val credentials = com.coda.mobileui.core.NodeBridge.credentials(ctx)
+        val credentials =
+            com.coda.mobileui.core.NodeBridge
+                .credentials(ctx)
         rows.add(SettingRow.Header("授权设备"))
         if (credentials.isEmpty()) {
             rows.add(SettingRow.Value("尚无授权设备", "先生成配对码，再在桌面端输入"))
@@ -1189,7 +1210,9 @@ object SettingsData {
                     if (credential.lastUsedAt <= 0L) {
                         "从未使用"
                     } else {
-                        "最近使用 " + android.text.format.DateFormat.format("MM-dd HH:mm", credential.lastUsedAt)
+                        "最近使用 " +
+                            android.text.format.DateFormat
+                                .format("MM-dd HH:mm", credential.lastUsedAt)
                     }
                 if (credential.revoked) {
                     rows.add(SettingRow.Value("${credential.label}（已撤销）", used))
@@ -1211,6 +1234,14 @@ object SettingsData {
         rows.add(SettingRow.Value("数据范围", "会话列表、发送、停止、审批；暂不开放终端与附件"))
         return SettingsPage("节点桥", rows)
     }
+
+    /**
+     * 实验性 Web UI 设置页。
+     *
+     * 资产不打进 APK：首次开启时从 GitHub Release 拉取 coda-webui.zip，解压到
+     * filesDir/webui/dist/，再由内置 HTTP 服务承载。这一页只编排状态展示与入口，
+     * 动作处理在 SettingsDetailActivity（webui_download / webui_start / webui_stop）。
+     */
 
     fun webUi(
         store: SettingsStore,
@@ -1381,7 +1412,6 @@ object SettingsData {
         )
 
     /** 静态页面表；日志页每次打开都要重新统计，不缓存在这里，直接调 [logsPage]。 */
-
 
     /**
      * 系统提示词页。

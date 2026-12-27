@@ -3801,45 +3801,6 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 缓存会话只读查看：显示已缓存的消息正文；不伪造远端可继续执行。 */
-    private fun showCachedConversation(
-        session: ZSessionInfo,
-        deviceId: String,
-        deviceLabel: String,
-    ) {
-        val messages =
-            com.coda.mobileui.core.DeviceStore
-                .cachedMessages(this, deviceId, session.id)
-        if (messages.length() == 0) {
-            snack("$deviceLabel 的「${session.title}」还没有缓存正文")
-            return
-        }
-        val sheet = CodaSheet(this).title(session.title.ifEmpty { "缓存会话" })
-        sheet.subtitle("$deviceLabel · 只读缓存")
-        sheet.content { col ->
-            for (i in 0 until messages.length()) {
-                val message = messages.optJSONObject(i) ?: continue
-                val role = if (message.optString("role") == "user") "你" else "Agent"
-                col.addView(
-                    TextView(this).apply {
-                        text = "$role\n${message.optString("text", "")}"
-                        textSize = 14f
-                        setPadding(dp(4), dp(8), dp(4), dp(8))
-                        setTextColor(
-                            com.google.android.material.color.MaterialColors.getColor(
-                                this@MainActivity,
-                                com.google.android.material.R.attr.colorOnSurface,
-                                0xFF000000.toInt(),
-                            ),
-                        )
-                    },
-                )
-            }
-        }
-        sheet.secondaryAction("关闭") { sheet.dismiss() }
-        sheet.show()
-    }
-
     /** 缓存会话行：只读投影，未连接时不允许继续执行。 */
     private fun createCachedSessionRow(
         inflater: LayoutInflater,
