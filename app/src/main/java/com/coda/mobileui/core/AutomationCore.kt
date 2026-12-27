@@ -270,7 +270,8 @@ object AutomationSchedule {
                 var anchorWeek = anchor.toLocalDate()
                 val dowSun0 = anchorWeek.dayOfWeek.value % 7
                 anchorWeek = anchorWeek.minusDays(((dowSun0 + 6) % 7).toLong())
-                val weekdays = (rule.weekdays?.takeIf { it.isNotEmpty() } ?: listOf(1)).sorted()
+                // cron 周日为 0，间隔周以周一为起点，遍历顺序须与下方 dayOffset 一致。
+                val weekdays = (rule.weekdays?.takeIf { it.isNotEmpty() } ?: listOf(1)).sortedBy { (it + 6) % 7 }
                 var week = 0
                 while (week < 5_220) {
                     for (weekday in weekdays) {
