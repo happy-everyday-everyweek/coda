@@ -191,8 +191,15 @@ class LiteRuntime:
             # 所有权在锁内认领（OCR #824）：锁外赋值时旧 stop 可能已把
             # 指针判成 None/旧值并认领全局，await 间隙新实例启动后，
             # 旧 stop 恢复执行会把新实例的单例一起拆掉。
-            self._owner_loop = asyncio.get_running_loop()
-            _ACTIVE_RUNTIME = self
+            with _LIFECYCLE_GUARD:
+                if self._bridge_thread not in _RETIRING_THREADS:
+                    self._owner_loop = asyncio.get_running_loop()
+                    _ACTIVE_RUNTIME = self
+                    return
+            # close 可能在等交接锁时超时。不能发布即将退出的 owner，也不能
+            # 再等 stop 取锁；趁还在所属循环并持有交接锁，直接回滚本次启动。
+            await self._stop_locked()
+            raise asyncio.CancelledError
 
     async def _start_locked(self) -> None:
         self._prepare_configuration()
@@ -362,6 +369,7 @@ class LiteRuntime:
         )
         failures: List[str] = []
         draining: List[asyncio.Task[Any]] = []
+        step_timeout = _STOP_TIMEOUT_SECONDS / (len(steps) + 1)
         cancelled = timed_out = False
         for label, step, instance_local in steps:
             # 不是当前活动实例时，只停自己的 hook dispatcher，不动全局单例。
@@ -371,7 +379,7 @@ class LiteRuntime:
                 # 给后续每一步留出时间；外层超时取消也不能跳过驱动和监听器的释放。
                 task = asyncio.create_task(step())
                 try:
-                    async with asyncio.timeout(_STOP_TIMEOUT_SECONDS / (len(steps) + 1)):
+                    async with asyncio.timeout(step_timeout):
                         await asyncio.shield(task)
                 finally:
                     if not task.done():
@@ -388,7 +396,15 @@ class LiteRuntime:
         # 拖延响应取消的步骤不能拦住后续清理，也不能越过交接屏障去动新实例。
         try:
             if draining:
-                await asyncio.gather(*draining, return_exceptions=True)
+                # 仅即将退出的桥有线程退出屏障。给取消处理留最后一份预算，超时后
+                # 让 Runner 再次取消仍挂起的任务；外部循环则必须等任务真正结束。
+                with _LIFECYCLE_GUARD:
+                    retiring = self._bridge_thread in _RETIRING_THREADS
+                drain = asyncio.gather(*draining, return_exceptions=True)
+                if retiring:
+                    await asyncio.wait([drain], timeout=step_timeout)
+                else:
+                    await drain
         finally:
             # 关停结束就要把入口重新打开：管理器是单例，退出 Bot 页只是停一次运行时，
             # 下一次进入必须还能创建会话。这里放在最后，避免和 reset() 抢时序。

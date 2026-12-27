@@ -172,6 +172,104 @@ def _active_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown: An
     return bridge
 
 
+def test_start_finishing_at_close_deadline_rolls_back_on_owner_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.chat.heart_flow.heartflow_manager import heartflow_manager
+
+    entered = threading.Event()
+    finish_start = asyncio.Event()
+    cleanup_loops: List[asyncio.AbstractEventLoop] = []
+
+    async def shutdown() -> None:
+        cleanup_loops.append(asyncio.get_running_loop())
+
+    manager = SimpleNamespace(remove_driver=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr(heartflow_manager, "shutdown", shutdown)
+    monkeypatch.setattr("src.platform_io.get_platform_io_manager", lambda: manager)
+    monkeypatch.setattr(lite_runtime, "_ACTIVE_RUNTIME", None)
+    monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.2)
+    bridge = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+    owner = bridge._runtime
+    owner._plugin_manager = SimpleNamespace(_hook_dispatcher=SimpleNamespace(stop=AsyncMock()))
+    stop = owner.stop
+
+    async def start_locked() -> None:
+        entered.set()
+        await finish_start.wait()
+        owner._driver = AndroidLiteDriver(owner._on_message)
+        owner._started = True
+
+    async def stop_at_deadline() -> None:
+        try:
+            await stop()
+        finally:
+            # Wake startup in the same loop turn that the lock waiter times out.
+            finish_start.set()
+
+    monkeypatch.setattr(owner, "_start_locked", start_locked)
+    monkeypatch.setattr(owner, "stop", stop_at_deadline)
+    startup = asyncio.run_coroutine_threadsafe(owner.start(), bridge._loop)
+    assert entered.wait(2)
+    with pytest.raises(TimeoutError):
+        bridge.close()
+
+    bridge._thread.join(2)
+    assert bridge.is_terminated()
+    assert startup.cancelled()
+    assert lite_runtime._ACTIVE_RUNTIME is None
+    assert not owner.is_started
+    assert cleanup_loops == [bridge._loop]
+    manager.remove_driver.assert_awaited_once_with("android.local")
+    manager.stop.assert_awaited_once()
+    owner._plugin_manager._hook_dispatcher.stop.assert_awaited_once()
+    next_owner = LiteRuntime(tmp_path, lambda _: None)
+    monkeypatch.setattr(next_owner, "_start_locked", AsyncMock())
+    asyncio.run(next_owner.start())
+    assert lite_runtime._ACTIVE_RUNTIME is next_owner
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_handoff_escalates_stuck_cleanup_on_retiring_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = asyncio.Event()
+    escalated = threading.Event()
+
+    async def shutdown() -> None:
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                escalated.set()
+                raise
+
+    manager = SimpleNamespace(remove_driver=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr("src.platform_io.get_platform_io_manager", lambda: manager)
+    bridge = _active_bridge(tmp_path, monkeypatch, shutdown)
+    monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.4)
+    next_owner = LiteRuntime(tmp_path, lambda _: None)
+    monkeypatch.setattr(next_owner, "_start_locked", AsyncMock())
+    try:
+        with pytest.raises(TimeoutError):
+            await next_owner.start()
+        await asyncio.to_thread(bridge.close)
+        assert escalated.is_set()
+        assert bridge.is_terminated()
+        assert lite_runtime._ACTIVE_RUNTIME is None
+        manager.remove_driver.assert_awaited_once_with("android.local")
+        manager.stop.assert_awaited_once()
+        bridge._runtime._plugin_manager._hook_dispatcher.stop.assert_awaited_once()
+        await next_owner.start()
+        assert lite_runtime._ACTIVE_RUNTIME is next_owner
+    finally:
+        if not bridge.is_terminated():
+            bridge._loop.call_soon_threadsafe(release.set)
+            await asyncio.to_thread(bridge.close)
+
+
 @pytest.mark.asyncio
 async def test_cancelled_cross_loop_handoff_cannot_release_driver_early(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
