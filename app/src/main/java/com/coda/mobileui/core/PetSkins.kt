@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 皮肤库。
@@ -39,7 +40,7 @@ object PetSkins {
      * 多留 1 次余量：postDelayed 偶尔会比预期早一毫秒触发，恰好卡在窗口边界时
      * 不至于把本来该触发重载的那次轮询判成超预算。
      */
-    private val EMPTY_RELOAD_POLL_BUDGET = ((EMPTY_RELOAD_INTERVAL_MS + RETRY_DELAY_MS - 1) / RETRY_DELAY_MS).toInt() + 1
+    private const val EMPTY_RELOAD_POLL_BUDGET = ((EMPTY_RELOAD_INTERVAL_MS + RETRY_DELAY_MS - 1) / RETRY_DELAY_MS).toInt() + 1
 
     /** 单份自定义 manifest 的大小上限：超过就拒读，防超大文件拖出 OOM。 */
     private const val MAX_MANIFEST_BYTES = 1 shl 20
@@ -81,9 +82,13 @@ object PetSkins {
     @Volatile
     private var lastEmptyReloadAt = 0L
 
-    /** 上次记录「空库交付占位」告警的时间：节流用，避免每次交互都刷日志（OCR #922 low）。 */
-    @Volatile
-    private var lastEmptyWarnAt = 0L
+    /**
+     * 上次记录「空库交付占位」告警的时间：节流用，避免每次交互都刷日志（OCR #922 low）。
+     *
+     * resolveCooperatively 首提交可能来自任意线程（只有重试 post 到主线程），
+     * 用 AtomicLong + CAS 做节流，避免 check-then-set 的竞态重复/漏记（OCR low）。
+     */
+    private val lastEmptyWarnAt = AtomicLong(0L)
 
     /** load() 的内部锁：用私有对象而不是 this，避免外部对单例加锁拖住 IO 段（OCR #922 low）。 */
     private val loadLock = Any()
@@ -115,9 +120,27 @@ object PetSkins {
             if (PetSkinsThreadPolicy.warnMainThreadOnce()) {
                 AppLog.w(TAG, "all() 在主线程调用：只返回内存缓存，磁盘加载已跳过（#922）")
             }
+            // 缓存还没就绪：prime 可能从未调用，或被拒后已放弃重试。这里补一次
+            // 限频的后台预热，否则主线程调用方整场会话都拿空列表、没有自愈路径
+            // （OCR medium）。
+            maybePrimeFromMainThread(ctx.applicationContext)
             return emptyList()
         }
         return load(ctx)
+    }
+
+    /** 上次主线程 [all] 兜底预热的时间：节流用，只在主线程读写（OCR medium）。 */
+    private var lastFallbackPrimeAt = 0L
+
+    /**
+     * 主线程 [all] 在内存缓存未就绪时的兜底预热：限频调用 [prime]，
+     * 避免渲染路径每帧都往队列压任务（OCR medium）。
+     */
+    private fun maybePrimeFromMainThread(app: Context) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastFallbackPrimeAt != 0L && now - lastFallbackPrimeAt < EMPTY_RELOAD_INTERVAL_MS) return
+        lastFallbackPrimeAt = now
+        prime(app)
     }
 
     /**
@@ -154,8 +177,9 @@ object PetSkins {
      */
     private fun submitPrime(app: Context): Boolean =
         Bg.tryRun {
-            // 只兜 Exception：与 Bg 的线程池策略一致，Error（OOM 等）不吞，
-            // 否则 runCatching 会把 Error 一起吞掉并当作普通失败记日志（OCR #922 low）。
+            // 只兜 Exception：Error（OOM 等）到达不了这里——Bg 的工作线程包装
+            // 已先一步捕获 Error 并记日志，本任务的失败/重试语义对其不生效
+            // （OCR low：此前注释声称「Error 不吞」与实际行为不符）。
             try {
                 load(app)
             } catch (e: Exception) {
@@ -457,8 +481,8 @@ object PetSkins {
             // 会把宠物清空（OCR #922 high）。
             // 告警节流：空库会持续被渲染路径反复命中，逐次打日志会淹掉有用信息（OCR #922 low）。
             val nowWarn = SystemClock.elapsedRealtime()
-            if (nowWarn - lastEmptyWarnAt >= EMPTY_RELOAD_INTERVAL_MS) {
-                lastEmptyWarnAt = nowWarn
+            val prevWarn = lastEmptyWarnAt.get()
+            if (nowWarn - prevWarn >= EMPTY_RELOAD_INTERVAL_MS && lastEmptyWarnAt.compareAndSet(prevWarn, nowWarn)) {
                 AppLog.w(TAG, "皮肤库已加载但为空，交付占位皮肤：$id")
             }
             deliver(placeholder, onReady)
@@ -485,7 +509,7 @@ object PetSkins {
                 } else {
                     // 解析失败不当作终态：占位会被 shouldApply 滤掉、本次请求静默结束，
                     // 皮肤会一直空白。按预算重试，下次 IO 很可能就成功了（OCR #922 medium）。
-                    scheduleResolveRetry(app, id, onReady, attempt, isCancelled, "解析失败")
+                    scheduleResolveRetry(app, id, onReady, attempt, isCancelled, "结果为空")
                 }
             }
         if (!queued) {
