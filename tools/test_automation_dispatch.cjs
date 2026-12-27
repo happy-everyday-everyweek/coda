@@ -5,7 +5,29 @@ const fs = require('node:fs');
 const test = require('node:test');
 const frames = require('../app/src/test/resources/automation-dispatch.json');
 
-const source = fs.readFileSync(require.resolve('../app/src/main/assets/core/zcode.cjs'), 'utf8');
+// CoreRuntime 执行的是 Android SEA，不是旁边的 cjs。按固定的 Node 24 arm64 格式读取
+// NODE_SEA_BLOB 主脚本：magic、flags、execArgv 扩展位，随后是两个带 u64 长度的字符串。
+function embeddedMain() {
+  const sea = fs.readFileSync(require.resolve('../app/src/main/assets/core/zcode'));
+  const marker = Buffer.from('NODE_SEA_BLOB\0\0\0');
+  const note = sea.indexOf(marker);
+  assert.ok(note >= 0, 'missing NODE_SEA_BLOB note');
+  const blob = note + marker.length;
+  assert.equal(sea.readUInt32LE(blob), 0x0143da20, 'unexpected Node SEA header');
+  const pathSize = Number(sea.readBigUInt64LE(blob + 9));
+  const sizeAt = blob + 9 + 8 + pathSize;
+  const end = sizeAt + 8 + Number(sea.readBigUInt64LE(sizeAt));
+  assert.ok(end <= blob + sea.readUInt32LE(note - 8), 'truncated SEA main script');
+  return sea.subarray(sizeAt + 8, end);
+}
+
+const embedded = embeddedMain();
+test('Android SEA runs the exact sibling zcode.cjs', () => {
+  const bundle = fs.readFileSync(require.resolve('../app/src/main/assets/core/zcode.cjs'));
+  assert.ok(embedded.equals(bundle), 'stale core assets: run tools/build-core-payload.sh');
+});
+
+const source = embedded.toString('utf8');
 const start = source.indexOf('var __create = Object.create;');
 const end = source.lastIndexOf('void main();');
 assert.ok(start >= 0 && end > start, 'unexpected kernel bundle entry point');
@@ -15,15 +37,28 @@ const loadProtocol = new Function('require', 'module', 'exports', '__filename', 
     init_v4_gateway();
     init_command_inbox();
     init_persistent_command_facts();
-    return { CommandInbox, loadPersistentCommandFacts, zcodeSessionResumeParamsSchema,
+    init_automation_port2();
+    return { CommandInbox, createProtocolAutomationPort, loadPersistentCommandFacts, zcodeSessionResumeParamsSchema,
       activateSessionForResume, ConversationV4Gateway, SessionEventType };
   `);
-const { CommandInbox, loadPersistentCommandFacts, zcodeSessionResumeParamsSchema,
+const { CommandInbox, createProtocolAutomationPort, loadPersistentCommandFacts, zcodeSessionResumeParamsSchema,
   activateSessionForResume, ConversationV4Gateway, SessionEventType } =
   loadProtocol(require, module, exports, __filename, __dirname);
 const command = frames['v4/command'];
 const { commandId, sessionId } = command;
 const coldHost = { getRevision: () => null, getLogEpoch: () => null };
+
+test('CronCreate uses the owner session for both binding check and creation without tool context', async () => {
+  const calls = [];
+  const port = createProtocolAutomationPort({
+    async requestClient(method, params) {
+      calls.push([method, params.targetTaskId]);
+      return method === 'automation/checkTaskBinding' ? { bound: false } : { automation: params };
+    },
+  }, () => ({ app: { sessionId, runtime: { getSessionModelSelection() {} }, getMode() {} } }));
+  await port.create({ prompt: 'report', title: '' });
+  assert.deepEqual(calls, [['automation/checkTaskBinding', sessionId], ['automation/create', sessionId]]);
+});
 
 test('bound resume leaves persisted workspace intact, and duplicate sendText is not executed', async () => {
   const sessions = new Map([['foreground', {}]]);

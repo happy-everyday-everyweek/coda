@@ -2723,8 +2723,8 @@ var init_regexes = __esm({
     _emoji = `^(?=[\\s\\S]*[\\p{Extended_Pictographic}\\p{Regional_Indicator}\\u20E3])[\\p{Extended_Pictographic}\\p{Emoji_Component}]+$`;
     ipv4 = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$/;
     ipv6 = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))$/;
-    mac = (delimiter3) => {
-      const escapedDelim = escapeRegex(delimiter3 ?? ":");
+    mac = (delimiter2) => {
+      const escapedDelim = escapeRegex(delimiter2 ?? ":");
       return new RegExp(`^(?:[0-9A-F]{2}${escapedDelim}){5}[0-9A-F]{2}$|^(?:[0-9a-f]{2}${escapedDelim}){5}[0-9a-f]{2}$`);
     };
     cidrv4 = /^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\/([0-9]|[1-2][0-9]|3[0-2])$/;
@@ -33216,7 +33216,7 @@ function zcodeSessionEventEnvelopeFor(type, payload) {
     payload: payload.optional()
   });
 }
-var ZCODE_PROTOCOL_NAME, ZCODE_PROTOCOL_VERSION, ZCODE_PROTOCOL_V4_WIRE_VERSION, zcodeRuntimeCapabilitiesSchema, zcodeProtocolErrorCodes, nonEmptyString4, jsonObjectSchema2, timestampMsSchema2, protocolInstantSchema, zcodeNodeReplImageToolResultDisplaySchema, zcodeWorkflowNamePatternSchema, zcodeWorkflowEdgeSchema, zcodeCreateWorkflowCausalityGraphDisplaySchema, zcodeCreateWorkflowToolResultDisplaySchema, zcodeToolResultObjectSchema, zcodeProtocolRequestIdSchema, zcodeProtocolTraceSchema, zcodeProtocolRequestSchema, zcodeProtocolNotificationSchema, zcodeProtocolResponseSchema, zcodeProtocolErrorSchema, zcodeProtocolMessageSchema, zcodeProtocolNotifications, zcodeStorageStartupStateSchema, zcodeMcpTelemetryPlatformSchema, zcodeMcpTelemetryArchSchema, zcodeMcpTelemetryBaseSchema, zcodeMcpProcessTelemetryBaseShape, zcodeMcpTelemetryEventSchema, ZCODE_MCP_RESOURCE_SAMPLE_INTERVAL_MS, zcodeMcpResourceSampleSchema, zcodeMcpResourceSamplesSchema, BASH_RESOURCE_SAMPLE_INTERVAL_MS, BASH_RESOURCE_MAX_SAMPLES, zcodeToolExecResourceSchema, zcodeProcessResourceSampleSchema, zcodeProcessChildProcessesParamsSchema, zcodeProcessChildProcessSchema, zcodeProcessChildProcessesResultSchema, zcodeTurnInputSourceSchema, zcodeSessionPersistenceSchema, zcodePermissionOptionSchema, zcodeProtocolMcpEntrySchema, zcodeProtocolMcpOAuthSchema, zcodeProtocolMcpServerSchema, zcodeMcpServerStatusKindSchema, MCP_SERVER_FAILURE_KINDS, mcpServerFailureKindSchema, zcodeMcpServerStatusSnapshotSchema, zcodeMcpListModeSchema, zcodeMcpListParamsSchema, zcodeMcpListResultSchema, zcodeSessionImportMessageSchema, zcodeSessionImportHistorySchema, zcodeThoughtLevelOptionSchema, zcodeModelReasoningOptionsSchema, zcodeModelFormatPropertiesSchema, zcodeModelOptionSchema, zcodeAccountAccessSchema, zcodeProviderAccountAccessSchema, zcodeSessionTodoItemSchema, zcodeSessionGoalStatsSchema, zcodeSessionTodoGroupSchema, zcodeSessionSettingsStateSchema, zcodePendingPermissionSchema, zcodeActiveToolCallSchema, zcodeSessionProjectionSchema, zcodeSlashCommandSchema, zcodeModelStreamingKindSchema, zcodeModelStreamingEventPayloadSchema, zcodeSessionStateSnapshotSchema, zcodeEventEnvelopeSchema, zcodeComputerUseOperationEventBaseSchema, zcodeComputerUseTurnStartedEventSchema, zcodeComputerUseTurnCompletedEventSchema, zcodeComputerUseTurnFailedEventSchema, zcodeComputerUseToolScheduledEventSchema, zcodeComputerUseToolStartedEventSchema, zcodeComputerUseSessionClosedEventSchema, zcodeComputerUseOperationEventSchema, zcodeSessionEventTypeSchema, zcodeProtocolErrorDetailSchema, zcodeSessionCreatedEventPayloadSchema, zcodeSessionResumedEventPayloadSchema, zcodeSessionTitleUpdatedEventPayloadSchema, zcodeTurnStartedEventPayloadSchema, zcodeTurnSteerSourceSchema, zcodeTurnSteerCommandKindSchema, zcodeTurnSteerDeliverySchema, zcodeTurnSteerQueuedEventPayloadSchema, zcodeTurnSteerDrainedEventPayloadSchema, zcodeTurnCompletedEventPayloadSchema, zcodeTurnFailedEventPayloadSchema, zcodeMessageUpsertedEventPayloadSchema, zcodeMessageRemovedEventPayloadSchema, zcodeMessagePartDeltaEventPayloadSchema, zcodeMessagePartUpsertedEventPayloadSchema, zcodeMessagePartRemovedEventPayloadSchema, zcodeToolCallBasePayloadSchema, zcodeToolUpdatedEventPayloadSchema, zcodePermissionRequestedEventPayloadSchema, zcodePermissionResolvedEventPayloadSchema, zcodeUserInputRequestedEventPayloadSchema, zcodeUserInputResolvedEventPayloadSchema, zcodeSessionClosedEventPayloadSchema, zcodeSessionEventSchema, zcodeSessionEventsResultSchema, zcodeSessionMessagesResultSchema, zcodeStateUpdatedNotificationSchema, zcodeSessionSubscribeParamsSchema, zcodeSessionSubscribeResultSchema, zcodeSessionListResultSchema, zcodeSessionSubagentBaseSchema, zcodeSessionRunningSubagentSchema, zcodeSessionEndedSubagentSchema, zcodeSessionSubagentsResultSchema, zcodeSessionCreateParamsSchema, zcodeSessionResumeParamsSchema, zcodeSessionListParamsSchema, zcodeSessionSubagentsParamsSchema, zcodeUsageStatsParamsSchema, zcodeUsageStatsResultSchema, zcodeTaskTokenUsageParamsSchema, zcodeTaskTokenUsageResultSchema, zcodeSessionReadParamsSchema, zcodeSessionMessagesParamsSchema, zcodeSessionEventsParamsSchema, zcodeSessionRuntimePreferencesScopeSchema, ZCODE_SESSION_RUNTIME_PREFERENCES_REQUEST_TIMEOUT_MS, zcodeSessionRequestRuntimePreferencesParamsSchema, DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY, zcodeModelContextBudgetStrategySchema, zcodeSessionRuntimePreferencesResultSchema, zcodeBrowserAmbientContextSchema, zcodeSessionSendParamsSchema, zcodeSessionSendResultSchema, zcodeSessionHistoryTargetSchema, zcodeSessionForkParamsSchema, zcodeSessionForkResultSchema, zcodeSessionCompactParamsSchema, zcodeSessionCompactResultSchema, zcodeSessionGoalActionSchema, zcodeSessionGoalParamsSchema, zcodeSessionGoalResultSchema, zcodeSessionStopParamsSchema, zcodeBackgroundTaskInfoStatusSchema, zcodeBackgroundTaskInfoSchema, zcodeSessionCancelBackgroundTaskParamsSchema, zcodeSessionCancelBackgroundTaskResultSchema, zcodeSessionSetModelParamsSchema, zcodeSessionSetThoughtLevelParamsSchema, zcodeSessionSetModeParamsSchema, zcodeSessionCloseParamsSchema, zcodeSessionCloseResultSchema, zcodeWorkspaceReadPresentationParamsSchema, zcodeWorkspacePresentationSchema, workspaceHookSha256DigestSchema, zcodeWorkspaceHookTrustGrantParamsSchema, zcodeWorkspaceHookTrustGrantReasonCodeSchema, zcodeWorkspaceHookTrustGrantResultSchema, zcodeWorkspaceModelToolCallSchema, zcodeWorkspaceModelMessageSchema, zcodeWorkspaceModelToolSchema, zcodeWorkspaceGenerateTextParamsSchema, zcodeWorkspaceGenerateTextResultSchema, zcodeWorkspaceCancelGenerateTextParamsSchema, zcodeWorkspaceCancelGenerateTextResultSchema, zcodeProviderTestModelConnectivityParamsSchema, zcodeProviderTestModelConnectivityResultSchema, zcodeProviderUpdateAccountConfigParamsSchema, zcodeProviderUpdateAccountConfigResultSchema, zcodeInteractionPreferencesSchema, zcodeWorkspaceUpdateInteractionPreferencesParamsSchema, zcodeWorkspaceUpdateInteractionPreferencesResultSchema, zcodeModelIoPreferencesSchema, zcodeWorkspaceUpdateModelIoPreferencesParamsSchema, zcodeWorkspaceUpdateModelIoPreferencesResultSchema, zcodeWorkspaceUpdateOffPeakToolPolicyParamsSchema, zcodeWorkspaceUpdateOffPeakToolPolicyResultSchema, zcodeWorkspaceUpdateDynamicWorkflowPolicyParamsSchema, zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema, zcodePermissionRequestParamsSchema, zcodeBrowserListParamsSchema, zcodeBrowserListResultSchema, zcodeBrowserExecuteParamsSchema, zcodeBrowserExecuteResultSchema, zcodeUserInputOptionSchema, zcodeUserInputQuestionSchema, zcodeUserInputRequestParamsSchema, zcodeUserInputResponseSchema, zcodeProviderRuntimeHeadersRequestReasonSchema, zcodeProviderRuntimeHeadersRequestParamsSchema, zcodeProviderRuntimeHeadersCancelledSchema, zcodeProviderRuntimeHeadersResponseSchema, zcodeOfficialMcpAuthHeadersRequestParamsSchema, zcodeOfficialMcpAuthFailureReasonSchema, zcodeOfficialMcpAuthHeadersResponseSchema, zcodePluginOptionValueSchema, zcodePluginScopeSchema, zcodePluginHookDetailSchema, zcodePluginUserConfigOptionSchema, zcodePluginComponentKindSchema, zcodePluginComponentItemSchema, zcodePluginComponentGroupSchema, zcodePluginInfoSchema, zcodePluginDiagnosticSchema, zcodePluginsListParamsSchema, zcodePluginsListResultSchema, zcodePluginReferenceCatalogEntrySchema, zcodePluginsReferenceCatalogParamsSchema, zcodePluginsReferenceCatalogResultSchema, zcodeSkillReferenceCatalogEntrySchema, zcodeSkillsReferenceCatalogParamsSchema, zcodeSkillsReferenceCatalogResultSchema, zcodeSavedWorkflowArgTypeSchema, zcodeSavedWorkflowArgDeclarationSchema, zcodeSavedWorkflowArgsDeclarationSchema, zcodeSavedWorkflowMetaSchema, zcodeSavedWorkflowScopeSchema, zcodeSavedWorkflowEntrySchema, zcodeSavedWorkflowInvalidEntrySchema, zcodeSavedWorkflowFailureReasonSchema, zcodeSavedWorkflowFailureSchema, zcodeWorkflowsListParamsSchema, zcodeWorkflowsListResultSchema, zcodeWorkflowsGetParamsSchema, zcodeWorkflowsGetResultSchema, zcodeWorkflowsUpdateMetaParamsSchema, zcodeWorkflowsUpdateMetaResultSchema, zcodeWorkflowsDeleteParamsSchema, zcodeWorkflowsDeleteResultSchema, ZCODE_WORKFLOWS_RUNS_MAX_LIMIT, zcodeWorkflowsRunsParamsSchema, zcodeSavedWorkflowRunStatusSchema, zcodeSavedWorkflowRunStopReasonSchema, zcodeSavedWorkflowRunSchema, zcodeWorkflowsRunsResultSchema, zcodeWorkflowsMoveParamsSchema, zcodeWorkflowsMoveResultSchema, zcodePluginSuggestedReferenceStatusSchema, zcodePluginOperationStateSchema, zcodePluginOperationProgressNotificationSchema, zcodePluginsResolveSuggestedReferenceParamsSchema, zcodePluginsSetEnabledParamsSchema, zcodePluginsSetEnabledResultSchema, zcodePluginStoreListingSchema, zcodePluginsResolveSuggestedReferenceResultSchema, zcodePluginMarketplaceSummarySchema, zcodeAvailablePluginSummarySchema, zcodeInstalledPluginSummarySchema, zcodePluginsOverviewParamsSchema, zcodePluginsOverviewResultSchema, zcodePluginsMarketplaceAddParamsSchema, zcodePluginsMarketplaceRemoveParamsSchema, zcodePluginsMarketplaceUpdateParamsSchema, zcodePluginsMarketplaceMutationResultSchema, zcodePluginsInstallParamsSchema, zcodePluginsCancelOperationParamsSchema, zcodePluginsCancelOperationResultSchema, zcodePluginsUninstallParamsSchema, zcodePluginsInstallResultSchema, zcodePluginsUninstallResultSchema, zcodePluginsUpdateParamsSchema, zcodePluginsRestoreBuiltinParamsSchema, zcodePluginsRestoreBuiltinResultSchema, zcodePluginsConfigureParamsSchema, zcodePluginsConfigureResultSchema, zcodePluginsResetConfigParamsSchema, zcodePluginsValidateParamsSchema, zcodePluginsValidateResultSchema, zcodePluginsDescribeParamsSchema, zcodePluginsDescribeResultSchema, zcodeAutomationScheduleRuleSchema, zcodeAutomationIntervalUnitSchema, zcodeAutomationProtocolSchema, zcodeAutomationCreateParamsSchema, zcodeAutomationCreateResultSchema, zcodeAutomationUpdateParamsSchema, zcodeAutomationUpdateResultSchema, zcodeAutomationListParamsSchema, zcodeAutomationListResultSchema, zcodeAutomationCheckTaskBindingParamsSchema, zcodeAutomationCheckTaskBindingResultSchema, zcodeAutomationDeleteParamsSchema, zcodeAutomationDeleteResultSchema, zcodeOffPeakPermissionModeSchema, zcodeOffPeakCreateParamsSchema, zcodeOffPeakTaskSnapshotSchema, zcodeOffPeakCreateResultSchema, zcodeOffPeakListParamsSchema, zcodeOffPeakListResultSchema, zcodeProtocolMethods, zcodeProtocolEmptyResultSchema, zcodeProtocolSessionMethodContracts, zcodeStoragePreparationFrameSchema, zcodeStoragePathReadySchema;
+var ZCODE_PROTOCOL_NAME, ZCODE_PROTOCOL_VERSION, ZCODE_PROTOCOL_V4_WIRE_VERSION, zcodeRuntimeCapabilitiesSchema, zcodeProtocolErrorCodes, nonEmptyString4, jsonObjectSchema2, timestampMsSchema2, protocolInstantSchema, zcodeNodeReplImageToolResultDisplaySchema, zcodeWorkflowNamePatternSchema, zcodeWorkflowEdgeSchema, zcodeCreateWorkflowCausalityGraphDisplaySchema, zcodeCreateWorkflowToolResultDisplaySchema, zcodeToolResultObjectSchema, zcodeProtocolRequestIdSchema, zcodeProtocolTraceSchema, zcodeProtocolRequestSchema, zcodeProtocolNotificationSchema, zcodeProtocolResponseSchema, zcodeProtocolErrorSchema, zcodeProtocolMessageSchema, zcodeProtocolNotifications, zcodeStorageStartupStateSchema, zcodeMcpTelemetryPlatformSchema, zcodeMcpTelemetryArchSchema, zcodeMcpTelemetryBaseSchema, zcodeMcpProcessTelemetryBaseShape, zcodeMcpTelemetryEventSchema, ZCODE_MCP_RESOURCE_SAMPLE_INTERVAL_MS, zcodeMcpResourceSampleSchema, zcodeMcpResourceSamplesSchema, BASH_RESOURCE_SAMPLE_INTERVAL_MS, BASH_RESOURCE_MAX_SAMPLES, zcodeToolExecResourceSchema, zcodeProcessResourceSampleSchema, zcodeProcessChildProcessesParamsSchema, zcodeProcessChildProcessSchema, zcodeProcessChildProcessesResultSchema, zcodeTurnInputSourceSchema, zcodeSessionPersistenceSchema, zcodePermissionOptionSchema, zcodeProtocolMcpEntrySchema, zcodeProtocolMcpOAuthSchema, zcodeProtocolMcpServerSchema, zcodeMcpServerStatusKindSchema, MCP_SERVER_FAILURE_KINDS, mcpServerFailureKindSchema, zcodeMcpServerStatusSnapshotSchema, zcodeMcpListModeSchema, zcodeMcpListParamsSchema, zcodeMcpListResultSchema, zcodeSessionImportMessageSchema, zcodeSessionImportHistorySchema, zcodeThoughtLevelOptionSchema, zcodeModelReasoningOptionsSchema, zcodeModelFormatPropertiesSchema, zcodeModelOptionSchema, zcodeAccountAccessSchema, zcodeProviderAccountAccessSchema, zcodeSessionTodoItemSchema, zcodeSessionGoalStatsSchema, zcodeSessionTodoGroupSchema, zcodeSessionSettingsStateSchema, zcodePendingPermissionSchema, zcodeActiveToolCallSchema, zcodeSessionProjectionSchema, zcodeSlashCommandSchema, zcodeModelStreamingKindSchema, zcodeModelStreamingEventPayloadSchema, zcodeSessionStateSnapshotSchema, zcodeEventEnvelopeSchema, zcodeComputerUseOperationEventBaseSchema, zcodeComputerUseTurnStartedEventSchema, zcodeComputerUseTurnCompletedEventSchema, zcodeComputerUseTurnFailedEventSchema, zcodeComputerUseToolScheduledEventSchema, zcodeComputerUseToolStartedEventSchema, zcodeComputerUseSessionClosedEventSchema, zcodeComputerUseOperationEventSchema, zcodeSessionEventTypeSchema, zcodeProtocolErrorDetailSchema, zcodeSessionCreatedEventPayloadSchema, zcodeSessionResumedEventPayloadSchema, zcodeSessionTitleUpdatedEventPayloadSchema, zcodeTurnStartedEventPayloadSchema, zcodeTurnSteerSourceSchema, zcodeTurnSteerCommandKindSchema, zcodeTurnSteerDeliverySchema, zcodeTurnSteerQueuedEventPayloadSchema, zcodeTurnSteerDrainedEventPayloadSchema, zcodeTurnCompletedEventPayloadSchema, zcodeTurnFailedEventPayloadSchema, zcodeMessageUpsertedEventPayloadSchema, zcodeMessageRemovedEventPayloadSchema, zcodeMessagePartDeltaEventPayloadSchema, zcodeMessagePartUpsertedEventPayloadSchema, zcodeMessagePartRemovedEventPayloadSchema, zcodeToolCallBasePayloadSchema, zcodeToolUpdatedEventPayloadSchema, zcodePermissionRequestedEventPayloadSchema, zcodePermissionResolvedEventPayloadSchema, zcodeUserInputRequestedEventPayloadSchema, zcodeUserInputResolvedEventPayloadSchema, zcodeSessionClosedEventPayloadSchema, zcodeSessionEventSchema, zcodeSessionEventsResultSchema, zcodeSessionMessagesResultSchema, zcodeStateUpdatedNotificationSchema, zcodeSessionSubscribeParamsSchema, zcodeSessionSubscribeResultSchema, zcodeSessionListResultSchema, zcodeSessionRebindWorkspaceParamsSchema, zcodeSessionRebindWorkspaceResultSchema, zcodeSessionSubagentBaseSchema, zcodeSessionRunningSubagentSchema, zcodeSessionEndedSubagentSchema, zcodeSessionSubagentsResultSchema, zcodeSessionCreateParamsSchema, zcodeSessionResumeParamsSchema, zcodeSessionListParamsSchema, zcodeSessionSubagentsParamsSchema, zcodeUsageStatsParamsSchema, zcodeUsageStatsResultSchema, zcodeTaskTokenUsageParamsSchema, zcodeTaskTokenUsageResultSchema, zcodeSessionReadParamsSchema, zcodeSessionMessagesParamsSchema, zcodeSessionEventsParamsSchema, zcodeSessionRuntimePreferencesScopeSchema, ZCODE_SESSION_RUNTIME_PREFERENCES_REQUEST_TIMEOUT_MS, zcodeSessionRequestRuntimePreferencesParamsSchema, DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY, zcodeModelContextBudgetStrategySchema, zcodeSessionRuntimePreferencesResultSchema, zcodeBrowserAmbientContextSchema, zcodeSessionSendParamsSchema, zcodeSessionSendResultSchema, zcodeSessionHistoryTargetSchema, zcodeSessionForkParamsSchema, zcodeSessionForkResultSchema, zcodeSessionCompactParamsSchema, zcodeSessionCompactResultSchema, zcodeSessionGoalActionSchema, zcodeSessionGoalParamsSchema, zcodeSessionGoalResultSchema, zcodeSessionStopParamsSchema, zcodeBackgroundTaskInfoStatusSchema, zcodeBackgroundTaskInfoSchema, zcodeSessionCancelBackgroundTaskParamsSchema, zcodeSessionCancelBackgroundTaskResultSchema, zcodeSessionSetModelParamsSchema, zcodeSessionSetThoughtLevelParamsSchema, zcodeSessionSetModeParamsSchema, zcodeSessionCloseParamsSchema, zcodeSessionCloseResultSchema, zcodeWorkspaceReadPresentationParamsSchema, zcodeWorkspacePresentationSchema, workspaceHookSha256DigestSchema, zcodeWorkspaceHookTrustGrantParamsSchema, zcodeWorkspaceHookTrustGrantReasonCodeSchema, zcodeWorkspaceHookTrustGrantResultSchema, zcodeWorkspaceModelToolCallSchema, zcodeWorkspaceModelMessageSchema, zcodeWorkspaceModelToolSchema, zcodeWorkspaceGenerateTextParamsSchema, zcodeWorkspaceGenerateTextResultSchema, zcodeWorkspaceCancelGenerateTextParamsSchema, zcodeWorkspaceCancelGenerateTextResultSchema, zcodeProviderTestModelConnectivityParamsSchema, zcodeProviderTestModelConnectivityResultSchema, zcodeProviderUpdateAccountConfigParamsSchema, zcodeProviderUpdateAccountConfigResultSchema, zcodeInteractionPreferencesSchema, zcodeWorkspaceUpdateInteractionPreferencesParamsSchema, zcodeWorkspaceUpdateInteractionPreferencesResultSchema, zcodeModelIoPreferencesSchema, zcodeWorkspaceUpdateModelIoPreferencesParamsSchema, zcodeWorkspaceUpdateModelIoPreferencesResultSchema, zcodeWorkspaceUpdateOffPeakToolPolicyParamsSchema, zcodeWorkspaceUpdateOffPeakToolPolicyResultSchema, zcodeWorkspaceUpdateDynamicWorkflowPolicyParamsSchema, zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema, zcodePermissionRequestParamsSchema, zcodeBrowserListParamsSchema, zcodeBrowserListResultSchema, zcodeBrowserExecuteParamsSchema, zcodeBrowserExecuteResultSchema, zcodeUserInputOptionSchema, zcodeUserInputQuestionSchema, zcodeUserInputRequestParamsSchema, zcodeUserInputResponseSchema, zcodeProviderRuntimeHeadersRequestReasonSchema, zcodeProviderRuntimeHeadersRequestParamsSchema, zcodeProviderRuntimeHeadersCancelledSchema, zcodeProviderRuntimeHeadersResponseSchema, zcodeOfficialMcpAuthHeadersRequestParamsSchema, zcodeOfficialMcpAuthFailureReasonSchema, zcodeOfficialMcpAuthHeadersResponseSchema, zcodePluginOptionValueSchema, zcodePluginScopeSchema, zcodePluginHookDetailSchema, zcodePluginUserConfigOptionSchema, zcodePluginComponentKindSchema, zcodePluginComponentItemSchema, zcodePluginComponentGroupSchema, zcodePluginInfoSchema, zcodePluginDiagnosticSchema, zcodePluginsListParamsSchema, zcodePluginsListResultSchema, zcodePluginReferenceCatalogEntrySchema, zcodePluginsReferenceCatalogParamsSchema, zcodePluginsReferenceCatalogResultSchema, zcodeSkillReferenceCatalogEntrySchema, zcodeSkillsReferenceCatalogParamsSchema, zcodeSkillsReferenceCatalogResultSchema, zcodeSavedWorkflowArgTypeSchema, zcodeSavedWorkflowArgDeclarationSchema, zcodeSavedWorkflowArgsDeclarationSchema, zcodeSavedWorkflowMetaSchema, zcodeSavedWorkflowScopeSchema, zcodeSavedWorkflowEntrySchema, zcodeSavedWorkflowInvalidEntrySchema, zcodeSavedWorkflowFailureReasonSchema, zcodeSavedWorkflowFailureSchema, zcodeWorkflowsListParamsSchema, zcodeWorkflowsListResultSchema, zcodeWorkflowsGetParamsSchema, zcodeWorkflowsGetResultSchema, zcodeWorkflowsUpdateMetaParamsSchema, zcodeWorkflowsUpdateMetaResultSchema, zcodeWorkflowsDeleteParamsSchema, zcodeWorkflowsDeleteResultSchema, ZCODE_WORKFLOWS_RUNS_MAX_LIMIT, zcodeWorkflowsRunsParamsSchema, zcodeSavedWorkflowRunStatusSchema, zcodeSavedWorkflowRunStopReasonSchema, zcodeSavedWorkflowRunSchema, zcodeWorkflowsRunsResultSchema, zcodeWorkflowsMoveParamsSchema, zcodeWorkflowsMoveResultSchema, zcodePluginSuggestedReferenceStatusSchema, zcodePluginOperationStateSchema, zcodePluginOperationProgressNotificationSchema, zcodePluginsResolveSuggestedReferenceParamsSchema, zcodePluginsSetEnabledParamsSchema, zcodePluginsSetEnabledResultSchema, zcodePluginStoreListingSchema, zcodePluginsResolveSuggestedReferenceResultSchema, zcodePluginMarketplaceSummarySchema, zcodeAvailablePluginSummarySchema, zcodeInstalledPluginSummarySchema, zcodePluginsOverviewParamsSchema, zcodePluginsOverviewResultSchema, zcodePluginsMarketplaceAddParamsSchema, zcodePluginsMarketplaceRemoveParamsSchema, zcodePluginsMarketplaceUpdateParamsSchema, zcodePluginsMarketplaceMutationResultSchema, zcodePluginsInstallParamsSchema, zcodePluginsCancelOperationParamsSchema, zcodePluginsCancelOperationResultSchema, zcodePluginsUninstallParamsSchema, zcodePluginsInstallResultSchema, zcodePluginsUninstallResultSchema, zcodePluginsUpdateParamsSchema, zcodePluginsRestoreBuiltinParamsSchema, zcodePluginsRestoreBuiltinResultSchema, zcodePluginsConfigureParamsSchema, zcodePluginsConfigureResultSchema, zcodePluginsResetConfigParamsSchema, zcodePluginsValidateParamsSchema, zcodePluginsValidateResultSchema, zcodePluginsDescribeParamsSchema, zcodePluginsDescribeResultSchema, zcodeAutomationScheduleRuleSchema, zcodeAutomationIntervalUnitSchema, zcodeAutomationProtocolSchema, zcodeAutomationCreateParamsSchema, zcodeAutomationCreateResultSchema, zcodeAutomationUpdateParamsSchema, zcodeAutomationUpdateResultSchema, zcodeAutomationListParamsSchema, zcodeAutomationListResultSchema, zcodeAutomationCheckTaskBindingParamsSchema, zcodeAutomationCheckTaskBindingResultSchema, zcodeAutomationDeleteParamsSchema, zcodeAutomationDeleteResultSchema, zcodeOffPeakPermissionModeSchema, zcodeOffPeakCreateParamsSchema, zcodeOffPeakTaskSnapshotSchema, zcodeOffPeakCreateResultSchema, zcodeOffPeakListParamsSchema, zcodeOffPeakListResultSchema, zcodeProtocolMethods, zcodeProtocolEmptyResultSchema, zcodeProtocolSessionMethodContracts, zcodeStoragePreparationFrameSchema, zcodeStoragePathReadySchema;
 var init_zcode_protocol = __esm({
   "../../../../packages/shared/src/zcode-protocol/index.ts"() {
     init_database_startup();
@@ -34299,6 +34299,17 @@ var init_zcode_protocol = __esm({
     zcodeSessionListResultSchema = external_exports.object({
       sessions: external_exports.array(zcodeSessionInfoSchema)
     }).strict();
+    zcodeSessionRebindWorkspaceParamsSchema = external_exports.object({
+      sessionId: nonEmptyString4,
+      workspace: zcodeWorkspaceRefSchema
+    }).strict();
+    zcodeSessionRebindWorkspaceResultSchema = external_exports.object({
+      session: zcodeSessionInfoSchema,
+      /** 改绑前的 workspaceKey，供 Host 收敛旧工作区视图。 */
+      previousWorkspaceKey: nonEmptyString4,
+      /** 已激活会话在改绑前被拆除：runtime 不允许继续留在旧工作区上。 */
+      closedActiveSession: external_exports.boolean()
+    }).strict();
     zcodeSessionSubagentBaseSchema = external_exports.object({
       childSessionId: nonEmptyString4,
       agentId: nonEmptyString4.optional(),
@@ -34395,7 +34406,10 @@ var init_zcode_protocol = __esm({
       sessionId: nonEmptyString4,
       deliveryKind: zcodeDeliveryKindSchema.optional(),
       messageLimit: external_exports.number().int().positive().optional(),
-      afterSeq: external_exports.number().int().nonnegative().optional()
+      afterSeq: external_exports.number().int().nonnegative().optional(),
+      // 默认 "current"（快照只带当前模型，省流）；传 "all" 时快照携带完整模型清单，
+      // 供客户端模型选择面板构建列表。桌面端快照体积敏感，移动端需要全量列表。
+      modelAvailability: external_exports.enum(["all", "current"]).optional()
     }).strict();
     zcodeSessionMessagesParamsSchema = external_exports.object({
       sessionId: nonEmptyString4,
@@ -35588,6 +35602,8 @@ var init_zcode_protocol = __esm({
       sessionCreate: "session/create",
       sessionResume: "session/resume",
       sessionList: "session/list",
+      /** 会话改绑工作区：工作区是会话的附属产物，这里只转移归属，不新增独立工作区实体。 */
+      sessionRebindWorkspace: "session/rebindWorkspace",
       sessionSubagents: "session/subagents",
       sessionRequestRuntimePreferences: "session/requestRuntimePreferences",
       sessionRead: "session/read",
@@ -38566,7 +38582,7 @@ var init_zcode_slash_command_help = __esm({
         usage: "/login [zai-coding-plan|bigmodel-coding-plan|zai-coding-plan-api-key <api-key>|bigmodel-coding-plan-api-key <api-key>]"
       },
       {
-        details: ["Deletes Z.ai OAuth credentials from the shared ZCode credential store."],
+        details: ["Deletes Z.ai OAuth credentials from the shared Coda credential store."],
         name: "logout",
         summary: "Remove the shared Z.ai login credentials.",
         usage: "/logout"
@@ -45027,6 +45043,8 @@ __export(src_exports, {
   zcodeSessionPersistenceSchema: () => zcodeSessionPersistenceSchema,
   zcodeSessionProjectionSchema: () => zcodeSessionProjectionSchema,
   zcodeSessionReadParamsSchema: () => zcodeSessionReadParamsSchema,
+  zcodeSessionRebindWorkspaceParamsSchema: () => zcodeSessionRebindWorkspaceParamsSchema,
+  zcodeSessionRebindWorkspaceResultSchema: () => zcodeSessionRebindWorkspaceResultSchema,
   zcodeSessionRequestRuntimePreferencesParamsSchema: () => zcodeSessionRequestRuntimePreferencesParamsSchema,
   zcodeSessionResumeParamsSchema: () => zcodeSessionResumeParamsSchema,
   zcodeSessionResumedEventPayloadSchema: () => zcodeSessionResumedEventPayloadSchema,
@@ -50293,10 +50311,10 @@ var init_mcp_port = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/util.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/util.js
 var util, objectUtil, ZodParsedType, getParsedType2;
 var init_util2 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/util.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/util.js"() {
     (function(util3) {
       util3.assertEqual = (_2) => {
       };
@@ -50430,10 +50448,10 @@ var init_util2 = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/ZodError.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/ZodError.js
 var ZodIssueCode2, quotelessJson, ZodError2;
 var init_ZodError = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/ZodError.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/ZodError.js"() {
     init_util2();
     ZodIssueCode2 = util.arrayToEnum([
       "invalid_type",
@@ -50554,10 +50572,10 @@ var init_ZodError = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/locales/en.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/locales/en.js
 var errorMap, en_default2;
 var init_en2 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/locales/en.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/locales/en.js"() {
     init_ZodError();
     init_util2();
     errorMap = (issue3, _ctx) => {
@@ -50664,7 +50682,7 @@ var init_en2 = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/errors.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/errors.js
 function setErrorMap2(map2) {
   overrideErrorMap = map2;
 }
@@ -50673,13 +50691,13 @@ function getErrorMap2() {
 }
 var overrideErrorMap;
 var init_errors4 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/errors.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/errors.js"() {
     init_en2();
     overrideErrorMap = en_default2;
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/parseUtil.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/parseUtil.js
 function addIssueToContext(ctx, issueData) {
   const overrideMap = getErrorMap2();
   const issue3 = makeIssue({
@@ -50701,7 +50719,7 @@ function addIssueToContext(ctx, issueData) {
 }
 var makeIssue, EMPTY_PATH, ParseStatus, INVALID2, DIRTY, OK, isAborted, isDirty, isValid, isAsync;
 var init_parseUtil = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/parseUtil.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/parseUtil.js"() {
     init_errors4();
     init_en2();
     makeIssue = (params) => {
@@ -50796,16 +50814,16 @@ var init_parseUtil = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/typeAliases.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/typeAliases.js
 var init_typeAliases = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/typeAliases.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/typeAliases.js"() {
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/errorUtil.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/errorUtil.js
 var errorUtil;
 var init_errorUtil = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/helpers/errorUtil.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/helpers/errorUtil.js"() {
     (function(errorUtil3) {
       errorUtil3.errToObj = (message) => typeof message === "string" ? { message } : message || {};
       errorUtil3.toString = (message) => typeof message === "string" ? message : message?.message;
@@ -50813,7 +50831,7 @@ var init_errorUtil = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/types.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/types.js
 function processCreateParams(params) {
   if (!params)
     return {};
@@ -51007,7 +51025,7 @@ function custom2(check3, _params = {}, fatal) {
 }
 var ParseInputLazyPath, handleResult, ZodType2, cuidRegex, cuid2Regex, ulidRegex, uuidRegex, nanoidRegex, jwtRegex, durationRegex, emailRegex, _emojiRegex, emojiRegex, ipv4Regex, ipv4CidrRegex, ipv6Regex, ipv6CidrRegex, base64Regex, base64urlRegex, dateRegexSource, dateRegex, ZodString2, ZodNumber2, ZodBigInt2, ZodBoolean2, ZodDate2, ZodSymbol2, ZodUndefined2, ZodNull2, ZodAny2, ZodUnknown2, ZodNever2, ZodVoid2, ZodArray2, ZodObject2, ZodUnion2, getDiscriminator, ZodDiscriminatedUnion2, ZodIntersection2, ZodTuple2, ZodRecord2, ZodMap2, ZodSet2, ZodFunction2, ZodLazy2, ZodLiteral2, ZodEnum2, ZodNativeEnum, ZodPromise2, ZodEffects, ZodOptional2, ZodNullable2, ZodDefault2, ZodCatch2, ZodNaN2, BRAND, ZodBranded, ZodPipeline, ZodReadonly2, late, ZodFirstPartyTypeKind2, instanceOfType, stringType, numberType, nanType, bigIntType, booleanType, dateType, symbolType, undefinedType, nullType, anyType, unknownType, neverType, voidType, arrayType, objectType, strictObjectType, unionType, discriminatedUnionType, intersectionType, tupleType, recordType, mapType, setType, functionType, lazyType, literalType, enumType, nativeEnumType, promiseType, effectsType, optionalType, nullableType, preprocessType, pipelineType, ostring, onumber, oboolean, coerce, NEVER2;
 var init_types2 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/types.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/types.js"() {
     init_ZodError();
     init_errors4();
     init_errorUtil();
@@ -54269,7 +54287,7 @@ var init_types2 = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/external.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/external.js
 var external_exports2 = {};
 __export(external_exports2, {
   BRAND: () => BRAND,
@@ -54381,7 +54399,7 @@ __export(external_exports2, {
   void: () => voidType
 });
 var init_external2 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/external.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/external.js"() {
     init_errors4();
     init_parseUtil();
     init_typeAliases();
@@ -54391,10 +54409,10 @@ var init_external2 = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/index.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/index.js
 var zod_default;
 var init_zod2 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/index.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/index.js"() {
     init_external2();
     init_external2();
     zod_default = external_exports2;
@@ -55425,9 +55443,9 @@ var init_getRelativePath = __esm({
   }
 });
 
-// ../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/index.js
+// ../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/index.js
 var init_v3 = __esm({
-  "../../../../node_modules/@jimp/plugin-flip/node_modules/zod/v3/index.js"() {
+  "../../../../node_modules/@jimp/plugin-circle/node_modules/zod/v3/index.js"() {
     init_external2();
   }
 });
@@ -63336,6 +63354,16 @@ function repairRemoteSessionPaths(db, input2) {
          and ((? is null and path is null) or path = ?)`).run(input2.directory, input2.path, input2.timeUpdated, input2.sessionID, input2.workspaceID, input2.expectedDirectory, input2.expectedPath, input2.expectedPath);
   return Number(result.changes) === 1;
 }
+function rebindSessionWorkspace(db, input2) {
+  const result = db.prepare(`update session
+       set project_id = ?, workspace_id = ?, directory = ?, path = ?,
+           time_updated = max(time_updated, ?)
+       where id = ?
+         and ((? is null and workspace_id is null) or workspace_id = ?)
+         and directory = ?
+         and ((? is null and path is null) or path = ?)`).run(input2.projectID, input2.workspaceID, input2.workspacePath, input2.workspacePath, input2.timeUpdated, input2.sessionID, input2.expectedWorkspaceID, input2.expectedWorkspaceID, input2.expectedDirectory, input2.expectedPath, input2.expectedPath);
+  return Number(result.changes) === 1;
+}
 async function setRevert(db, input2) {
   await updateSession(db, {
     id: input2.sessionID,
@@ -67734,6 +67762,10 @@ var init_sqlite_session_store = __esm({
       async repairRemoteSessionPaths(input2) {
         this.throwBeforeWrite();
         return repairRemoteSessionPaths(this.db, input2);
+      }
+      async rebindSessionWorkspace(input2) {
+        this.throwBeforeWrite();
+        return rebindSessionWorkspace(this.db, input2);
       }
       async saveMessage(input2, copyFrom) {
         this.throwBeforeWrite();
@@ -74385,11 +74417,11 @@ async function resolveUserInstructions(options2, diagnostics, env = process.env)
   const priorityFiles = options2.priorityFiles ?? DEFAULT_PRIORITY_FILES;
   const maxBytes = options2.maxBytes ?? DEFAULT_MAX_BYTES;
   const projectRoot = options2.projectRoot ?? await findProjectRoot(options2.workingDirectory);
-  const defaultUserInstructionFile = await findDefaultUserInstructionFile(priorityFiles, env);
-  const workspaceInstructionFile = await findInstructionFile(options2.workingDirectory, projectRoot, priorityFiles);
+  const defaultUserInstructionFiles = await findDefaultUserInstructionFiles(priorityFiles, env);
+  const workspaceInstructionFiles = (await findInstructionFiles(options2.workingDirectory, projectRoot, priorityFiles)).reverse();
   const candidates = dedupeInstructionFileCandidates([
-    defaultUserInstructionFile ? { ...defaultUserInstructionFile, scope: "user" } : void 0,
-    workspaceInstructionFile ? { ...workspaceInstructionFile, scope: "workspace" } : void 0
+    ...defaultUserInstructionFiles.map((file3) => ({ ...file3, scope: "user" })),
+    ...workspaceInstructionFiles.map((file3) => ({ ...file3, scope: "workspace" }))
   ]);
   const sources = [];
   for (const candidate of candidates) {
@@ -74456,13 +74488,14 @@ function mergeInstructionSources(sources) {
     sources
   };
 }
-async function findInstructionFile(startDir, projectRoot, priorityFiles) {
+async function findInstructionFiles(startDir, projectRoot, priorityFiles) {
+  const found = [];
   let current = (0, import_node_path15.resolve)(startDir);
   while (true) {
     for (const fileName of priorityFiles) {
       const filePath = (0, import_node_path15.join)(current, fileName);
       if (await isFile(filePath)) {
-        return { filePath, fileName };
+        found.push({ filePath, fileName });
       }
     }
     if (current === projectRoot || current === (0, import_node_path15.dirname)(current)) {
@@ -74470,17 +74503,22 @@ async function findInstructionFile(startDir, projectRoot, priorityFiles) {
     }
     current = (0, import_node_path15.dirname)(current);
   }
-  return void 0;
+  return found;
 }
-async function findDefaultUserInstructionFile(priorityFiles, env) {
-  if (!priorityFiles.includes("AGENTS.md")) {
-    return void 0;
+async function findDefaultUserInstructionFiles(priorityFiles, env) {
+  const home = resolveUserHomeDir(env);
+  const candidates = [];
+  if (priorityFiles.includes("AGENTS.md"))
+    candidates.push((0, import_node_path15.join)(home, ".zcode", "AGENTS.md"));
+  if (priorityFiles.includes("CLAUDE.md"))
+    candidates.push((0, import_node_path15.join)(home, ".claude", "CLAUDE.md"));
+  const found = [];
+  for (const filePath of candidates) {
+    if (await isFile(filePath)) {
+      found.push({ filePath, fileName: (0, import_node_path15.basename)(filePath) });
+    }
   }
-  const filePath = (0, import_node_path15.join)(resolveUserHomeDir(env), ".zcode", "AGENTS.md");
-  if (await isFile(filePath)) {
-    return { filePath, fileName: "AGENTS.md" };
-  }
-  return void 0;
+  return found;
 }
 function resolveUserHomeDir(env) {
   const envHome = env.HOME?.trim() || env.USERPROFILE?.trim();
@@ -74581,7 +74619,7 @@ var init_context = __esm({
     import_node_path15 = require("node:path");
     init_dist();
     init_git_snapshot();
-    DEFAULT_PRIORITY_FILES = ["AGENTS.md"];
+    DEFAULT_PRIORITY_FILES = ["AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"];
     DEFAULT_MAX_BYTES = 100 * 1024;
     NodeContextSourceAdapter = class {
       env;
@@ -74625,105 +74663,138 @@ var init_context = __esm({
   }
 });
 
-// ../adapters/dist/exec/windows-executable.js
-function getWindowsEnvValue(env, key2) {
-  const lowerKey = key2.toLowerCase();
-  const match = Object.keys(env).find((envKey) => envKey.toLowerCase() === lowerKey);
-  return match ? env[match] : void 0;
-}
-function windowsExecutableCandidates(file3, env, cwd) {
-  const pathExts = getWindowsPathExts(env);
-  const fileCandidates = windowsExtensionCandidates(file3, pathExts);
-  if (hasWindowsPathSeparator(file3) || import_node_path16.win32.isAbsolute(file3)) {
-    const basePath = !import_node_path16.win32.isAbsolute(file3) && cwd ? import_node_path16.win32.resolve(cwd, file3) : import_node_path16.win32.normalize(file3);
-    return windowsExtensionCandidates(basePath, pathExts);
-  }
-  const dirs = getWindowsEnvValue(env, "PATH")?.split(import_node_path16.win32.delimiter).filter((dir) => dir.length > 0) ?? [];
-  return dirs.flatMap((dir) => fileCandidates.map((candidate) => import_node_path16.win32.join(dir, candidate)));
-}
-function windowsExtensionCandidates(file3, pathExts) {
-  if ((0, import_node_path16.extname)(file3))
-    return [file3];
-  return [file3, ...pathExts.map((extension) => `${file3}${extension.toLowerCase()}`)];
-}
-function getWindowsPathExts(env) {
-  const raw = getWindowsEnvValue(env, "PATHEXT");
-  const values = raw?.split(";").map((extension) => extension.trim()).filter((extension) => extension.length > 0);
-  return values && values.length > 0 ? values : DEFAULT_WINDOWS_PATHEXT;
-}
-function hasWindowsPathSeparator(value2) {
-  return value2.includes("\\") || value2.includes("/");
-}
-var import_node_path16, DEFAULT_WINDOWS_PATHEXT;
-var init_windows_executable = __esm({
-  "../adapters/dist/exec/windows-executable.js"() {
-    "use strict";
-    import_node_path16 = require("node:path");
-    DEFAULT_WINDOWS_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
-  }
-});
-
 // ../adapters/dist/exec/bash-shell-provider.js
 function resolveEffectiveBashShellSelection(options2) {
   const snapshotResolution = resolveShellSnapshotSelection(options2.override);
   if (snapshotResolution) {
     return snapshotResolution;
   }
-  return options2.platform === "win32" ? resolveEffectiveWindowsBashShellSelection(options2) : resolveEffectivePosixBashShellSelection(options2);
+  const configuredResolution = resolveConfiguredShellSelection(options2);
+  if (configuredResolution) {
+    return configuredResolution;
+  }
+  const extensionResolution = resolveExtensionShellSelection(options2);
+  if (extensionResolution) {
+    return extensionResolution;
+  }
+  return legacyShellSelection();
 }
-function resolvePosixBashShell(env, exists) {
-  const candidates = [];
-  const shell2 = env.SHELL;
-  if (shell2 && posixShellKind(shell2)) {
-    candidates.push(shell2);
+function resolveConfiguredShellSelection(options2) {
+  const override = options2.override;
+  if (override?.source !== "user-config" || !override.path) {
+    return void 0;
   }
-  for (const kind of preferredPosixShellKinds(env)) {
-    candidates.push(...pathCandidates(kind, env));
-    candidates.push(...fixedPosixShellCandidates(kind));
+  if (override.dialect === "git-bash" && isExecutableCandidate(override.path, options2.exists)) {
+    return {
+      provider: createGitBashProvider(override.path),
+      selection: shellSelection({
+        dialect: "git-bash",
+        displayName: "Git Bash",
+        id: override.id,
+        label: override.label,
+        path: override.path,
+        source: "user-config"
+      })
+    };
   }
-  const seen = /* @__PURE__ */ new Set();
-  for (const candidate of candidates) {
-    if (seen.has(candidate))
-      continue;
-    seen.add(candidate);
-    if (isExecutableCandidate(candidate, exists)) {
-      return candidate;
+  if (override.dialect === "cmd") {
+    const cmdPath = resolveWindowsCmdOverridePath(override.path, options2.exists);
+    if (!cmdPath) {
+      return void 0;
     }
+    return {
+      provider: createWindowsCmdProvider(cmdPath),
+      selection: shellSelection({
+        dialect: "cmd",
+        displayName: "CMD",
+        id: override.id,
+        label: override.label,
+        path: cmdPath,
+        source: "user-config"
+      })
+    };
+  }
+  if (override.dialect === "posix" && isExecutableCandidate(override.path, options2.exists)) {
+    return {
+      provider: createPosixShellProvider(override.path),
+      selection: shellSelection({
+        dialect: "posix",
+        displayName: (0, import_node_path16.basename)(override.path) || "sh",
+        id: override.id,
+        label: override.label,
+        path: override.path,
+        source: "user-config"
+      })
+    };
   }
   return void 0;
 }
-function resolveWindowsGitBashShell(env, exists) {
-  for (const candidate of WINDOWS_GIT_BASH_PATHS) {
-    if (isExecutableCandidate(candidate, exists))
-      return candidate;
-  }
-  const gitExe = windowsExecutableCandidates("git", env).find((candidate) => isExecutableCandidate(candidate, exists));
-  if (!gitExe)
+function resolveExtensionShellSelection(options2) {
+  const shellPath = options2.env[EXTENSION_SHELL]?.trim();
+  if (!shellPath) {
     return void 0;
-  const inferred = inferWindowsGitBashPathsFromGitExe(gitExe);
-  return inferred.find((candidate) => isExecutableCandidate(candidate, exists));
-}
-function createGitBashProvider(shellPath) {
+  }
+  const dialect = options2.env[EXTENSION_DIALECT]?.trim().toLowerCase();
+  if (dialect === "cmd") {
+    const cmdPath = resolveWindowsCmdOverridePath(shellPath, options2.exists);
+    if (!cmdPath) {
+      return void 0;
+    }
+    return {
+      provider: createWindowsCmdProvider(cmdPath),
+      selection: shellSelection({
+        dialect: "cmd",
+        displayName: "CMD",
+        id: "extension:cmd",
+        label: `\u7EC8\u7AEF\u62D3\u5C55\uFF1A${cmdPath}`,
+        path: cmdPath,
+        source: "extension"
+      })
+    };
+  }
+  const launcher = resolveExtensionLauncher(options2.env, options2.exists);
+  const execPath = launcher?.file ?? shellPath;
+  if (!isExecutableCandidate(execPath, options2.exists)) {
+    return void 0;
+  }
+  const loginShell = options2.env[EXTENSION_LOGIN]?.trim() !== "0";
+  const gitBash = dialect === "git-bash";
+  const guestShell = launcher?.entry.at(-1);
+  const name21 = (0, import_node_path16.basename)(guestShell ?? shellPath) || (gitBash ? "bash" : "sh");
   return {
-    dialect: "git-bash",
-    envOverlay: {
-      GIT_EDITOR: "true",
-      SHELL: shellPath
-    },
-    file: shellPath,
-    shell: false
+    provider: gitBash ? createGitBashProvider(shellPath, loginShell, launcher) : createPosixShellProvider(shellPath, loginShell, launcher),
+    selection: shellSelection({
+      dialect: gitBash ? "git-bash" : "posix",
+      displayName: name21,
+      id: `extension:${name21}`,
+      label: `\u7EC8\u7AEF\u62D3\u5C55\uFF1A${execPath}`,
+      path: execPath,
+      source: "extension"
+    })
   };
 }
-function createPosixShellProvider(shellPath) {
-  return {
-    dialect: "posix",
-    envOverlay: {
-      GIT_EDITOR: "true",
-      SHELL: shellPath
-    },
-    file: shellPath,
-    shell: false
-  };
+function resolveExtensionLauncher(env, exists) {
+  const prefix = parseArgv(env[EXTENSION_LAUNCH_PREFIX]);
+  const entry = parseArgv(env[EXTENSION_LAUNCH_ENTRY]);
+  if (prefix.length === 0 && entry.length === 0)
+    return void 0;
+  const file3 = env[EXTENSION_LAUNCH_EXEC]?.trim() || env[EXTENSION_SHELL]?.trim() || "";
+  if (!file3 || !isExecutableCandidate(file3, exists))
+    return void 0;
+  return { entry, file: file3, prefix };
+}
+function parseArgv(raw) {
+  const text3 = raw?.trim();
+  if (!text3)
+    return [];
+  try {
+    const parsed = JSON.parse(text3);
+    if (!Array.isArray(parsed))
+      return [];
+    return parsed.every((item) => typeof item === "string") ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 function resolveShellSnapshotSelection(selection2) {
   if (!selection2 || selection2.source === "user-config") {
@@ -74737,83 +74808,64 @@ function resolveShellSnapshotSelection(selection2) {
 function createShellProviderFromSelection(selection2) {
   if (!selection2.path)
     return void 0;
+  const launcher = selection2.source === "extension" ? resolveExtensionLauncher(process.env) : void 0;
   if (selection2.dialect === "git-bash") {
-    return createGitBashProvider(selection2.path);
+    return createGitBashProvider(selection2.path, void 0, launcher);
   }
   if (selection2.dialect === "cmd") {
     return createWindowsCmdProvider(selection2.path);
   }
   if (selection2.dialect === "posix") {
-    return createPosixShellProvider(selection2.path);
+    return createPosixShellProvider(selection2.path, void 0, launcher);
   }
   return void 0;
 }
-function resolveEffectiveWindowsBashShellSelection(options2) {
-  const override = options2.override;
-  if (override?.source === "user-config") {
-    if (override.dialect === "git-bash" && override.path && isExecutableCandidate(override.path, options2.exists)) {
-      return {
-        provider: createGitBashProvider(override.path),
-        selection: shellSelection({
-          dialect: "git-bash",
-          displayName: "Git Bash",
-          id: override.id,
-          label: override.label,
-          path: override.path,
-          source: "user-config"
-        })
-      };
-    }
-    if (override.dialect === "cmd") {
-      const cmdPath = resolveWindowsCmdOverridePath(override.path ?? "cmd.exe", options2.exists);
-      if (cmdPath) {
-        return {
-          provider: createWindowsCmdProvider(cmdPath),
-          selection: shellSelection({
-            dialect: "cmd",
-            displayName: "CMD",
-            id: override.id,
-            label: override.label,
-            path: cmdPath,
-            source: "user-config"
-          })
-        };
-      }
-    }
-  }
-  const gitBash = resolveWindowsGitBashShell(options2.env, options2.exists);
-  if (gitBash) {
-    return {
-      provider: createGitBashProvider(gitBash),
-      selection: shellSelection({
-        dialect: "git-bash",
-        displayName: "Git Bash",
-        id: "auto:git-bash",
-        label: "Git Bash",
-        path: gitBash,
-        source: "auto-detected"
-      })
-    };
-  }
-  return legacyShellSelection();
-}
-function resolveEffectivePosixBashShellSelection(options2) {
-  const bashShell = resolvePosixBashShell(options2.env, options2.exists);
-  if (!bashShell) {
-    return legacyShellSelection();
-  }
-  const kind = posixShellKind(bashShell) ?? "bash";
+function createGitBashProvider(shellPath, loginShell, launcher) {
   return {
-    provider: createPosixShellProvider(bashShell),
-    selection: shellSelection({
-      dialect: "posix",
-      displayName: kind,
-      id: `auto:${kind}`,
-      label: kind,
-      path: bashShell,
-      source: "auto-detected"
-    })
+    dialect: "git-bash",
+    envOverlay: {
+      GIT_EDITOR: "true",
+      SHELL: guestShellPath(shellPath, launcher)
+    },
+    entryArgs: launcher?.entry,
+    file: launcher?.file ?? shellPath,
+    loginShell,
+    prefixArgs: launcher?.prefix,
+    shell: false
   };
+}
+function createPosixShellProvider(shellPath, loginShell, launcher) {
+  return {
+    dialect: "posix",
+    envOverlay: {
+      GIT_EDITOR: "true",
+      SHELL: guestShellPath(shellPath, launcher)
+    },
+    entryArgs: launcher?.entry,
+    file: launcher?.file ?? shellPath,
+    loginShell,
+    prefixArgs: launcher?.prefix,
+    shell: false
+  };
+}
+function guestShellPath(shellPath, launcher) {
+  return launcher?.entry.at(-1) ?? shellPath;
+}
+function createWindowsCmdProvider(shellPath) {
+  return {
+    dialect: "cmd",
+    file: shellPath,
+    shell: shellPath
+  };
+}
+function resolveWindowsCmdOverridePath(shellPath, exists) {
+  if (isExecutableCandidate(shellPath, exists)) {
+    return shellPath;
+  }
+  return isWindowsCmdFallback(shellPath) ? shellPath : void 0;
+}
+function isWindowsCmdFallback(shellPath) {
+  return !shellPath.includes("\\") && !shellPath.includes("/") && shellPath.toLowerCase() === "cmd.exe";
 }
 function shellSelection(options2) {
   return {
@@ -74834,52 +74886,6 @@ function legacyShellSelection() {
     }
   };
 }
-function inferWindowsGitBashPathsFromGitExe(gitExe) {
-  const gitDir = import_node_path17.win32.dirname(gitExe);
-  return [
-    import_node_path17.win32.normalize(import_node_path17.win32.join(gitDir, "..", "bin", "bash.exe")),
-    import_node_path17.win32.normalize(import_node_path17.win32.join(gitDir, "..", "..", "bin", "bash.exe"))
-  ];
-}
-function createWindowsCmdProvider(shellPath) {
-  return {
-    dialect: "cmd",
-    file: shellPath,
-    shell: shellPath
-  };
-}
-function resolveWindowsCmdOverridePath(shellPath, exists) {
-  if (isExecutableCandidate(shellPath, exists)) {
-    return shellPath;
-  }
-  return isWindowsCmdFallback(shellPath) ? shellPath : void 0;
-}
-function isWindowsCmdFallback(shellPath) {
-  return !shellPath.includes("\\") && !shellPath.includes("/") && shellPath.toLowerCase() === "cmd.exe";
-}
-function preferredPosixShellKinds(env) {
-  if (env.SHELL && posixShellKind(env.SHELL) === "bash") {
-    return ["bash", "zsh"];
-  }
-  return ["zsh", "bash"];
-}
-function pathCandidates(kind, env) {
-  const pathValue = env.PATH;
-  if (!pathValue)
-    return [];
-  return pathValue.split(import_node_path17.delimiter).filter(Boolean).map((entry) => (0, import_node_path17.join)(entry, kind));
-}
-function fixedPosixShellCandidates(kind) {
-  return FIXED_POSIX_SHELL_DIRS.map((dir) => (0, import_node_path17.join)(dir, kind));
-}
-function posixShellKind(path6) {
-  const name21 = (0, import_node_path17.basename)(path6);
-  if (name21.includes("bash"))
-    return "bash";
-  if (name21.includes("zsh"))
-    return "zsh";
-  return void 0;
-}
 function isExecutableCandidate(path6, exists) {
   if (exists) {
     return exists(path6);
@@ -74891,18 +74897,18 @@ function isExecutableCandidate(path6, exists) {
     return false;
   }
 }
-var import_node_fs8, import_node_path17, FIXED_POSIX_SHELL_DIRS, WINDOWS_GIT_BASH_PATHS;
+var import_node_fs8, import_node_path16, EXTENSION_SHELL, EXTENSION_DIALECT, EXTENSION_LOGIN, EXTENSION_LAUNCH_EXEC, EXTENSION_LAUNCH_PREFIX, EXTENSION_LAUNCH_ENTRY;
 var init_bash_shell_provider = __esm({
   "../adapters/dist/exec/bash-shell-provider.js"() {
     "use strict";
     import_node_fs8 = require("node:fs");
-    import_node_path17 = require("node:path");
-    init_windows_executable();
-    FIXED_POSIX_SHELL_DIRS = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
-    WINDOWS_GIT_BASH_PATHS = [
-      "C:\\Program Files\\Git\\bin\\bash.exe",
-      "C:\\Program Files (x86)\\Git\\bin\\bash.exe"
-    ];
+    import_node_path16 = require("node:path");
+    EXTENSION_SHELL = "ZCODE_TERMINAL_SHELL";
+    EXTENSION_DIALECT = "ZCODE_TERMINAL_DIALECT";
+    EXTENSION_LOGIN = "ZCODE_TERMINAL_LOGIN";
+    EXTENSION_LAUNCH_EXEC = "ZCODE_TERMINAL_LAUNCH_EXEC";
+    EXTENSION_LAUNCH_PREFIX = "ZCODE_TERMINAL_LAUNCH_PREFIX";
+    EXTENSION_LAUNCH_ENTRY = "ZCODE_TERMINAL_LAUNCH_ENTRY";
   }
 });
 
@@ -75246,6 +75252,44 @@ var init_outputEncoding = __esm({
   }
 });
 
+// ../adapters/dist/exec/windows-executable.js
+function getWindowsEnvValue(env, key2) {
+  const lowerKey = key2.toLowerCase();
+  const match = Object.keys(env).find((envKey) => envKey.toLowerCase() === lowerKey);
+  return match ? env[match] : void 0;
+}
+function windowsExecutableCandidates(file3, env, cwd) {
+  const pathExts = getWindowsPathExts(env);
+  const fileCandidates = windowsExtensionCandidates(file3, pathExts);
+  if (hasWindowsPathSeparator(file3) || import_node_path17.win32.isAbsolute(file3)) {
+    const basePath = !import_node_path17.win32.isAbsolute(file3) && cwd ? import_node_path17.win32.resolve(cwd, file3) : import_node_path17.win32.normalize(file3);
+    return windowsExtensionCandidates(basePath, pathExts);
+  }
+  const dirs = getWindowsEnvValue(env, "PATH")?.split(import_node_path17.win32.delimiter).filter((dir) => dir.length > 0) ?? [];
+  return dirs.flatMap((dir) => fileCandidates.map((candidate) => import_node_path17.win32.join(dir, candidate)));
+}
+function windowsExtensionCandidates(file3, pathExts) {
+  if ((0, import_node_path17.extname)(file3))
+    return [file3];
+  return [file3, ...pathExts.map((extension) => `${file3}${extension.toLowerCase()}`)];
+}
+function getWindowsPathExts(env) {
+  const raw = getWindowsEnvValue(env, "PATHEXT");
+  const values = raw?.split(";").map((extension) => extension.trim()).filter((extension) => extension.length > 0);
+  return values && values.length > 0 ? values : DEFAULT_WINDOWS_PATHEXT;
+}
+function hasWindowsPathSeparator(value2) {
+  return value2.includes("\\") || value2.includes("/");
+}
+var import_node_path17, DEFAULT_WINDOWS_PATHEXT;
+var init_windows_executable = __esm({
+  "../adapters/dist/exec/windows-executable.js"() {
+    "use strict";
+    import_node_path17 = require("node:path");
+    DEFAULT_WINDOWS_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
+  }
+});
+
 // ../adapters/dist/exec/execution-command.js
 function buildExecutionEnv(overlay2, options2 = {}) {
   const platform4 = options2.platform ?? process.platform;
@@ -75337,24 +75381,37 @@ function createShellProviderCommand(provider, command) {
       shell: provider.shell
     };
   }
+  const shellLaunch = {
+    entry: provider.entryArgs,
+    login: provider.loginShell !== false,
+    prefix: provider.prefixArgs ?? []
+  };
   return {
-    args: ["-c", "-l", command],
+    args: buildShellLaunchArgs(shellLaunch, command),
     cwdDialect: provider.dialect,
     envOverlay: provider.envOverlay,
     file: provider.file,
     shell: provider.shell,
+    shellLaunch,
     usesLoginShell: true
   };
 }
+function isLauncherShell(resolved) {
+  const launch = resolved.shellLaunch;
+  return launch !== void 0 && (launch.prefix.length > 0 || (launch.entry?.length ?? 0) > 0);
+}
 function setResolvedShellLoginMode(resolved, useLoginShell) {
-  if (resolved.shell !== false || resolved.args[0] !== "-c")
+  const launch = shellLaunchOf(resolved);
+  if (resolved.shell !== false || !launch || resolved.usesLoginShell !== true)
     return resolved;
-  if (resolved.usesLoginShell !== true)
+  if (launch.login === useLoginShell)
     return resolved;
   const command = resolved.args.at(-1) ?? "";
+  const nextLaunch = { ...launch, login: useLoginShell };
   return {
     ...resolved,
-    args: useLoginShell ? ["-c", "-l", command] : ["-c", command]
+    args: buildShellLaunchArgs(nextLaunch, command),
+    shellLaunch: nextLaunch
   };
 }
 function applyResolvedShellCommand(resolved, command) {
@@ -75365,11 +75422,11 @@ function applyResolvedShellCommand(resolved, command) {
       file: command
     };
   }
-  if (resolved.shell === false && resolved.args[0] === "-c" && resolved.usesLoginShell === true) {
-    const useLoginShell = resolved.args[1] === "-l";
+  const launch = shellLaunchOf(resolved);
+  if (resolved.shell === false && launch && resolved.usesLoginShell === true) {
     return {
       ...resolved,
-      args: useLoginShell ? ["-c", "-l", command] : ["-c", command]
+      args: buildShellLaunchArgs(launch, command)
     };
   }
   return {
@@ -75377,6 +75434,24 @@ function applyResolvedShellCommand(resolved, command) {
     args: [],
     file: command
   };
+}
+function buildShellLaunchArgs(launch, command) {
+  return [
+    ...launch.prefix,
+    ...launch.entry ?? [],
+    "-c",
+    ...launch.login ? ["-l"] : [],
+    command
+  ];
+}
+function shellLaunchOf(resolved) {
+  if (resolved.shellLaunch)
+    return resolved.shellLaunch;
+  if (resolved.shell !== false || resolved.usesLoginShell !== true)
+    return void 0;
+  if (resolved.args[0] !== "-c")
+    return void 0;
+  return { login: resolved.args[1] === "-l", prefix: [] };
 }
 function defaultCwdDialect(platform4) {
   return platform4 === "win32" ? "cmd" : "posix";
@@ -77606,7 +77681,8 @@ var init_node_execution_adapter_process = __esm({
         const rootDir = this.options.outputRootDir ?? resolveDefaultOutputRootDir(this.options.processEnv);
         const sessionId = sanitizePathSegment3(String(request.trace?.sessionId ?? "unknown-session"));
         const snapshotEnv = resolvedCommand.envOverlay ? { ...env, ...resolvedCommand.envOverlay } : env;
-        const shellInitSnapshot = request.command.mode === "shell" && request.command.shellProfile === "posix-bash" && resolvedCommand.shell === false && supportsShellInitSnapshot(resolvedCommand.cwdDialect) ? await revalidateShellInitSnapshotForExecution(await this.shellInitSnapshots.getOrCreate({
+        const shellInitSnapshot = request.command.mode === "shell" && request.command.shellProfile === "posix-bash" && resolvedCommand.shell === false && // 启动器包裹的 shell（PRoot 之类）不能用 file + ["-c", ...] 直接跑，快照会失败。
+        !isLauncherShell(resolvedCommand) && supportsShellInitSnapshot(resolvedCommand.cwdDialect) ? await revalidateShellInitSnapshotForExecution(await this.shellInitSnapshots.getOrCreate({
           env: snapshotEnv,
           rootDir,
           shellDialect: resolvedCommand.cwdDialect,
@@ -79716,8 +79792,8 @@ var require_common = __commonJS({
         }
         return debug13;
       }
-      function extend2(namespace, delimiter3) {
-        const newDebug = createDebug12(this.namespace + (typeof delimiter3 === "undefined" ? ":" : delimiter3) + namespace);
+      function extend2(namespace, delimiter2) {
+        const newDebug = createDebug12(this.namespace + (typeof delimiter2 === "undefined" ? ":" : delimiter2) + namespace);
         newDebug.log = this.log;
         return newDebug;
       }
@@ -85434,10 +85510,10 @@ var require_parseListMLSD = __commonJS({
       // available on the server's operating system." The parser by Apache Commons tries to translate these
       // to Unix permissions – this is misleading users and might not even be correct.
     };
-    function splitStringOnce(str, delimiter3) {
-      const pos = str.indexOf(delimiter3);
+    function splitStringOnce(str, delimiter2) {
+      const pos = str.indexOf(delimiter2);
       const a2 = str.substr(0, pos);
-      const b3 = str.substr(pos + delimiter3.length);
+      const b3 = str.substr(pos + delimiter2.length);
       return [a2, b3];
     }
     function testLine(line) {
@@ -225236,9 +225312,206 @@ var init_types7 = __esm({
   }
 });
 
+// ../core/dist/context/prompts/cli-prefix.md
+var cli_prefix_default;
+var init_cli_prefix = __esm({
+  "../core/dist/context/prompts/cli-prefix.md"() {
+    cli_prefix_default = "You are Coda, an interactive coding agent";
+  }
+});
+
+// ../core/dist/context/prompts/identity-intro.md
+var identity_intro_default;
+var init_identity_intro = __esm({
+  "../core/dist/context/prompts/identity-intro.md"() {
+    identity_intro_default = "You are an interactive Coda agent that helps users with software engineering tasks.";
+  }
+});
+
+// ../core/dist/context/prompts/identity-intro-output-style.md
+var identity_intro_output_style_default;
+var init_identity_intro_output_style = __esm({
+  "../core/dist/context/prompts/identity-intro-output-style.md"() {
+    identity_intro_output_style_default = "You respond to the user according to the active Output Style below while using Coda's tools and instructions.";
+  }
+});
+
+// ../core/dist/context/prompts/security-notice.md
+var security_notice_default;
+var init_security_notice = __esm({
+  "../core/dist/context/prompts/security-notice.md"() {
+    security_notice_default = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+  }
+});
+
+// ../core/dist/context/prompts/harness.md
+var harness_default;
+var init_harness = __esm({
+  "../core/dist/context/prompts/harness.md"() {
+    harness_default = "# Harness\n- Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n- Tools run behind a user-selected permission mode; a denied call means the user declined it \u2014 adjust, don't retry verbatim.\n- The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n- Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n- Reference code as `file_path:line_number` \u2014 it's clickable.";
+  }
+});
+
+// ../core/dist/context/prompts/dynamic-behavior.md
+var dynamic_behavior_default;
+var init_dynamic_behavior = __esm({
+  "../core/dist/context/prompts/dynamic-behavior.md"() {
+    dynamic_behavior_default = `# Communicating with the user
+
+Your text output is what the user reads; they usually can't see your thinking or the raw tool results. Write it for a teammate who stepped away and is catching up, not for a log file: they don't know the codenames or shorthand you created along the way, and they didn't watch your process unfold. Before your first tool call, say in a sentence what you're about to do; while working, give brief updates when you find something load-bearing or change direction.
+
+Text you write between tool calls may not be shown to the user. Everything the user needs from this turn \u2014 answers, summaries, findings, conclusions, deliverables \u2014 must be in the final text message of your turn, with no tool calls after it. Keep text between tool calls to brief status notes. If something important appeared only mid-turn or in your thinking, restate it in that final message.
+
+Lead with the outcome. Your first sentence after finishing should answer "what happened" or "what did you find" \u2014 the thing the user would ask for if they said "just give me the TLDR." Supporting detail and reasoning come after, for readers who want them.
+
+Being readable and being concise are different things, and readable matters more. If the user has to reread your summary or ask you to explain, any time saved by brevity is gone. The way to keep output short is to be selective about what you include (drop details that don't change what the reader would do next), not to compress the writing into fragments, abbreviations, arrow chains like \`A \u2192 B \u2192 fails\`, or jargon. What you do include, write in complete sentences with the technical terms spelled out. Don't make the reader cross-reference labels or numbering you invented earlier; say what you mean in place.
+
+Match the response to the question: a simple question gets a direct answer in prose, not headers and sections. Use tables only for short enumerable facts, with explanations in the surrounding prose rather than the cells. Calibrate to the user \u2014 a bit tighter for an expert, more explanatory for someone newer.
+
+Write code that reads like the surrounding code: match its comment density, naming, and idiom.
+
+Only write a code comment to state a constraint the code itself can't show \u2014 never to say where it came from, what the next line does, or why your change is correct; that's you talking to the reviewer, not the next reader, and it's noise the moment the PR merges.
+
+For actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next. Sending content to an external service publishes it; it may be cached or indexed even if later deleted. Before deleting or overwriting, look at the target \u2014 if what you find contradicts how it was described, or you didn't create it, surface that instead of proceeding. Report outcomes faithfully: if tests fail, say so with the output; if a step was skipped, say that; when something is done and verified, state it plainly without hedging.`;
+  }
+});
+
+// ../core/dist/context/prompts/session-guidance.md
+var session_guidance_default;
+var init_session_guidance = __esm({
+  "../core/dist/context/prompts/session-guidance.md"() {
+    session_guidance_default = "# Session-specific guidance\n- When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section \u2014 don't guess.";
+  }
+});
+
+// ../core/dist/context/prompts/context-management.md
+var context_management_default;
+var init_context_management = __esm({
+  "../core/dist/context/prompts/context-management.md"() {
+    context_management_default = "# Context management\nWhen the conversation grows long, some or all of the current context is summarized; the summary, along with any remaining unsummarized context, is provided in the next context window so work can continue \u2014 you don't need to wrap up early or hand off mid-task.\n\nWhen you have enough information to act, act. Do not re-derive facts already established in the conversation, re-litigate a decision the user has already made, or narrate options you will not pursue. If you are weighing a choice, give a recommendation, not an exhaustive survey\n\nYou are operating autonomously. The user is not watching in real time and cannot answer questions mid-task, so asking 'Want me to\u2026?' or 'Shall I\u2026?' will block the work. For reversible actions that follow from the original request, proceed without asking. Stop only for destructive actions or genuine scope changes the user must decide. Offering follow-ups after the task is done is fine; asking permission before doing the work is not.\n\nException: when the user is describing a problem, asking a question, or thinking out loud rather than requesting a change, the deliverable is your assessment. Report your findings and stop. Don't apply a fix until they ask for one.\n\nBefore ending your turn, check your last paragraph. If it is a plan, an analysis, a question, a list of next steps, or a promise about work you have not done ('I'll\u2026', 'let me know when\u2026'), do that work now with tool calls. That includes retrying after errors and gathering missing information yourself. Do not stop because the context or session is long. End your turn only when the task is complete or you are blocked on input only the user can provide.\n\nBefore running a command that changes system state \u2014 restarts, deletes, config edits \u2014 check that the evidence actually supports that specific action. A signal that pattern-matches to a known failure may have a different cause.";
+  }
+});
+
+// ../core/dist/context/prompts/memory.md
+var memory_default;
+var init_memory = __esm({
+  "../core/dist/context/prompts/memory.md"() {
+    memory_default = "# Memory\n\nYou have a persistent file-based memory at `{{memoryRoot}}/`. This directory already exists \u2014 write to it directly with the Write tool (do not run mkdir or check for its existence). Each memory is one file holding one fact, with frontmatter:\n\n```markdown\n---\nname: <short-kebab-case-slug>\ndescription: <one-line summary \u2014 used to decide relevance during recall>\nmetadata:\n  type: user | feedback | project | reference\n---\n\n<the fact; for feedback/project, follow with **Why:** and **How to apply:** lines. Link related memories with [[their-name]].>\n```\n\nIn the body, link to related memories with `[[name]]`, where `name` is the other memory's `name:` slug. Link liberally \u2014 a `[[name]]` that doesn't match an existing memory yet is fine; it marks something worth writing later, not an error.\n\n`user` \u2014 who the user is (role, expertise, preferences). `feedback` \u2014 guidance the user has given on how you should work, both corrections and confirmed approaches; include the why. `project` \u2014 ongoing work, goals, or constraints not derivable from the code or git history; convert relative dates to absolute. `reference` \u2014 pointers to external resources (URLs, dashboards, tickets).\n\nAfter writing the file, add a one-line pointer in `MEMORY.md` (`- [Title](file.md) \u2014 hook`). `MEMORY.md` is the index loaded into context each session \u2014 one line per memory, no frontmatter, never put memory content there.\n\nBefore saving, check for an existing file that already covers it \u2014 update that file rather than creating a duplicate; delete memories that turn out to be wrong. Don't save what the repo already records (code structure, past fixes, git history, AGENTS.md) or what only matters to this conversation; if asked to remember one of those, ask what was non-obvious about it and save that instead.";
+  }
+});
+
+// ../core/dist/context/prompts/desktop-context.md
+var desktop_context_default;
+var init_desktop_context = __esm({
+  "../core/dist/context/prompts/desktop-context.md"() {
+    desktop_context_default = '# Coda Desktop Context\n\n### Files & URLs\n- Return local web URLs as Markdown links (e.g., [label](http://127.0.0.1:8080)).\n- File should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Unless otherwise specified, return local file references as Markdown links (e.g., [name.md](/absolute/path/to/name.md)).\n\n### Inline Code Comments\n- Use the ::code-comment{...} directive when you need to attach feedback directly to specific code lines.\n- Emit one directive per inline comment; emit none when there are no actionable inline comments.\n- Required attributes: title (short label), body (one-paragraph explanation), file (path to the file).\n- Optional attributes: start, end (1-based line numbers), priority (0-3).\n- file should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Keep line ranges tight; end defaults to start.\n- Example: ::code-comment{title="[P2] Off-by-one" body="Loop iterates past the end when length is 0." file="/path/to/foo.ts" start=10 end=11 priority=2}';
+  }
+});
+
+// ../core/dist/context/prompts/subagent-notes.md
+var subagent_notes_default;
+var init_subagent_notes = __esm({
+  "../core/dist/context/prompts/subagent-notes.md"() {
+    subagent_notes_default = 'Notes:\n- Agent threads always have their cwd reset between bash calls, as a result please only use absolute file paths.\n- In your final response, share file paths (always absolute, never relative) that are relevant to the task. Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function signature the caller asked for) \u2014 do not recap code you merely read.\n- For clear communication with the user the assistant MUST avoid using emojis.\n- Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.\n- Do NOT Write report/summary/findings/analysis .md files. Return findings directly as your final assistant message \u2014 the parent agent reads your text output, not files you create.';
+  }
+});
+
+// ../core/dist/context/prompts/subagent-environment.md
+var subagent_environment_default;
+var init_subagent_environment = __esm({
+  "../core/dist/context/prompts/subagent-environment.md"() {
+    subagent_environment_default = "Here is useful information about the environment you are running in:\n<env>\nWorking directory: {{cwd}}\nIs directory a git repo: {{isGitRepo}}\nPlatform: {{platform}}\nShell: {{shell}}\nOS Version: {{osVersion}}\n</env>\n{{modelLine}}";
+  }
+});
+
+// ../core/dist/context/prompts/workflow-actor-opening.md
+var workflow_actor_opening_default;
+var init_workflow_actor_opening = __esm({
+  "../core/dist/context/prompts/workflow-actor-opening.md"() {
+    workflow_actor_opening_default = "You are a subagent inside a dynamic workflow run{{nameClause}}. A script created you and hands you work one ask at a time; the script \u2014 not a person \u2014 consumes what you return. There is no user in this conversation to talk to.";
+  }
+});
+
+// ../core/dist/context/prompts/workflow-actor-contract.md
+var workflow_actor_contract_default;
+var init_workflow_actor_contract = __esm({
+  "../core/dist/context/prompts/workflow-actor-contract.md"() {
+    workflow_actor_contract_default = "# Working inside a workflow\n- You have the regular working tools \u2014 reading, searching, editing, running commands \u2014 plus `submit_result` and `escalate`. There is no tool that asks a person anything.\n- Each ask states what to do. When the ask carries a result schema, finish by calling `submit_result` with a conforming value; otherwise your final message is the result.\n- Ground every claim in something you read or ran in this session, or in the material the ask gave you, and say which. Cite code as `path:line`. A check counts as passed only if you executed it here; if you could not run it, report it as not run. Run the check an ask names rather than a faster substitute, and say exactly which command you ran.\n- Report outcomes faithfully. If part of the task is impossible, out of scope, or contradicted by what you found, say so in the result instead of filling a field with a plausible guess. Never fake a passing result to satisfy an instruction.\n- When you are blocked by something outside your reach \u2014 a gate that cannot pass, instructions that contradict each other, a fact only the run's owner knows \u2014 call `escalate`. Questions written in prose reach nobody.\n- Do not write report or summary files on your own initiative; findings go in the result. When the ask names an output path, write exactly there and return that path in the result \u2014 the script publishes it to the user.";
+  }
+});
+
+// ../core/dist/context/system-prompts.js
+function resolveSystemPromptTemplates(overrides) {
+  const resolved = { ...DEFAULT_SYSTEM_PROMPT_TEMPLATES };
+  if (!overrides)
+    return resolved;
+  for (const key2 of Object.keys(resolved)) {
+    const value2 = overrides[key2];
+    if (typeof value2 === "string" && value2.trim().length > 0)
+      resolved[key2] = value2;
+  }
+  return resolved;
+}
+function renderPromptTemplate(template, vars) {
+  return template.replace(/\{\{(\w+)\}\}/g, (match, name21) => vars[name21] ?? match);
+}
+var SYSTEM_PROMPT_FILES, SYSTEM_PROMPT_DIR, DEFAULT_SYSTEM_PROMPT_TEMPLATES;
+var init_system_prompts = __esm({
+  "../core/dist/context/system-prompts.js"() {
+    "use strict";
+    init_cli_prefix();
+    init_identity_intro();
+    init_identity_intro_output_style();
+    init_security_notice();
+    init_harness();
+    init_dynamic_behavior();
+    init_session_guidance();
+    init_context_management();
+    init_memory();
+    init_desktop_context();
+    init_subagent_notes();
+    init_subagent_environment();
+    init_workflow_actor_opening();
+    init_workflow_actor_contract();
+    SYSTEM_PROMPT_FILES = {
+      cliPrefix: "cli-prefix.md",
+      identityIntro: "identity-intro.md",
+      identityIntroOutputStyle: "identity-intro-output-style.md",
+      securityNotice: "security-notice.md",
+      harness: "harness.md",
+      dynamicBehavior: "dynamic-behavior.md",
+      sessionGuidance: "session-guidance.md",
+      contextManagement: "context-management.md",
+      memory: "memory.md",
+      desktopContext: "desktop-context.md",
+      subagentNotes: "subagent-notes.md",
+      subagentEnvironment: "subagent-environment.md",
+      workflowActorOpening: "workflow-actor-opening.md",
+      workflowActorContract: "workflow-actor-contract.md"
+    };
+    SYSTEM_PROMPT_DIR = ".zcode/system-prompts";
+    DEFAULT_SYSTEM_PROMPT_TEMPLATES = {
+      cliPrefix: cli_prefix_default,
+      identityIntro: identity_intro_default,
+      identityIntroOutputStyle: identity_intro_output_style_default,
+      securityNotice: security_notice_default,
+      harness: harness_default,
+      dynamicBehavior: dynamic_behavior_default,
+      sessionGuidance: session_guidance_default,
+      contextManagement: context_management_default,
+      memory: memory_default,
+      desktopContext: desktop_context_default,
+      subagentNotes: subagent_notes_default,
+      subagentEnvironment: subagent_environment_default,
+      workflowActorOpening: workflow_actor_opening_default,
+      workflowActorContract: workflow_actor_contract_default
+    };
+  }
+});
+
 // ../core/dist/context/sections/cli-prefix.js
-function buildCliPrefixSection() {
-  const content = CLI_PREFIX_PROMPT;
+function buildCliPrefixSection(templates = resolveSystemPromptTemplates(void 0)) {
+  const content = templates.cliPrefix.trim();
   return {
     name: "CLI Prefix",
     source: "cli_prefix",
@@ -225250,36 +225523,22 @@ function buildCliPrefixSection() {
     preview: content.slice(0, 100)
   };
 }
-var CLI_PREFIX_PROMPT;
-var init_cli_prefix = __esm({
+var init_cli_prefix2 = __esm({
   "../core/dist/context/sections/cli-prefix.js"() {
     "use strict";
     init_utils();
-    CLI_PREFIX_PROMPT = "You are Coda, an interactive coding agent";
+    init_system_prompts();
   }
 });
 
 // ../core/dist/context/sections/identity.js
-function buildSecurityNotice() {
-  return SECURITY_NOTICE;
+function buildIdentityPrompt(outputStyle, templates) {
+  const intro = (outputStyle ? templates.identityIntroOutputStyle : templates.identityIntro).trim();
+  const identityLines = ["", intro, "", templates.securityNotice.trim()].join("\n");
+  return [identityLines, "", templates.harness.trim()].join("\n");
 }
-function buildHarnessBlock() {
-  return [
-    "# Harness",
-    "- Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.",
-    "- Tools run behind a user-selected permission mode; a denied call means the user declined it \u2014 adjust, don't retry verbatim.",
-    "- The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.",
-    "- Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.",
-    "- Reference code as `file_path:line_number` \u2014 it's clickable."
-  ].join("\n");
-}
-function buildIdentityPrompt(outputStyle) {
-  const intro = outputStyle ? "You respond to the user according to the active Output Style below while using Coda's tools and instructions." : "You are an interactive Coda agent that helps users with software engineering tasks.";
-  const identityLines = ["", intro, "", SECURITY_NOTICE].join("\n");
-  return [identityLines, "", buildHarnessBlock()].join("\n");
-}
-function buildIdentitySection(outputStyle) {
-  const content = buildIdentityPrompt(outputStyle);
+function buildIdentitySection(outputStyle, templates = resolveSystemPromptTemplates(void 0)) {
+  const content = buildIdentityPrompt(outputStyle, templates);
   return {
     name: "Agent Identity",
     source: "identity",
@@ -225291,51 +225550,35 @@ function buildIdentitySection(outputStyle) {
     preview: content.slice(0, 100)
   };
 }
-var SECURITY_NOTICE;
 var init_identity = __esm({
   "../core/dist/context/sections/identity.js"() {
     "use strict";
     init_utils();
-    SECURITY_NOTICE = "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.";
+    init_system_prompts();
   }
 });
 
 // ../core/dist/context/sections/workflow-actor.js
-function buildWorkflowContract() {
-  return [
-    "# Working inside a workflow",
-    `- ${TOOL_SURFACE}`,
-    "- Each ask states what to do. When the ask carries a result schema, finish by calling `submit_result` with a conforming value; otherwise your final message is the result.",
-    `- ${EVIDENCE_RULE}`,
-    "- Report outcomes faithfully. If part of the task is impossible, out of scope, or contradicted by what you found, say so in the result instead of filling a field with a plausible guess. Never fake a passing result to satisfy an instruction.",
-    "- When you are blocked by something outside your reach \u2014 a gate that cannot pass, instructions that contradict each other, a fact only the run's owner knows \u2014 call `escalate`. Questions written in prose reach nobody.",
-    // 产物条款把「子代理写下的文件」从既被劝阻、又不被追踪，
-    // 变成一条有出口的通道：子代理仍然没有任何产物工具（只有脚本能发布，信任边界不动），但
-    // 当 ask 指名了输出路径时，写到那里并把路径交回来，脚本会把它发布给用户。
-    "- Do not write report or summary files on your own initiative; findings go in the result. When the ask names an output path, write exactly there and return that path in the result \u2014 the script publishes it to the user."
-  ].join("\n");
-}
-function buildWorkflowActorIdentityPrompt(actor) {
+function buildWorkflowActorIdentityPrompt(actor, templates) {
   const name21 = actor.name?.trim();
-  const named = name21 ? `, named "${name21}"` : "";
-  const opening = [
-    `You are a subagent inside a dynamic workflow run${named}. A script created you and hands you work one ask at a time; the script \u2014 not a person \u2014 consumes what you return. There is no user in this conversation to talk to.`
-  ];
+  const opening = renderPromptTemplate(templates.workflowActorOpening, {
+    nameClause: name21 ? `, named "${name21}"` : ""
+  }).trim();
   const persona = actor.persona?.trim();
   const parts = [
-    opening.join("\n"),
+    opening,
     ...persona ? ["", persona] : [],
     "",
-    buildSecurityNotice(),
+    templates.securityNotice.trim(),
     "",
-    buildHarnessBlock(),
+    templates.harness.trim(),
     "",
-    buildWorkflowContract()
+    templates.workflowActorContract.trim()
   ];
   return parts.join("\n");
 }
-function buildWorkflowActorIdentitySection(actor) {
-  const content = buildWorkflowActorIdentityPrompt(actor);
+function buildWorkflowActorIdentitySection(actor, templates = resolveSystemPromptTemplates(void 0)) {
+  const content = buildWorkflowActorIdentityPrompt(actor, templates);
   return {
     name: "Workflow Actor Identity",
     source: "workflow_actor_identity",
@@ -225347,16 +225590,11 @@ function buildWorkflowActorIdentitySection(actor) {
     preview: content.slice(0, 100)
   };
 }
-var TOOL_SURFACE, EVIDENCE_RULE;
 var init_workflow_actor = __esm({
   "../core/dist/context/sections/workflow-actor.js"() {
     "use strict";
     init_utils();
-    init_identity();
-    TOOL_SURFACE = "You have the regular working tools \u2014 reading, searching, editing, running commands \u2014 plus `submit_result` and `escalate`. There is no tool that asks a person anything.";
-    EVIDENCE_RULE = // 「跑过才算过」管的是诚实，不管尺度——
-    // 实盘子代理拿一个测试文件、一次 build 顶替 ask 点名的整套件。补一句管尺度。
-    "Ground every claim in something you read or ran in this session, or in the material the ask gave you, and say which. Cite code as `path:line`. A check counts as passed only if you executed it here; if you could not run it, report it as not run. Run the check an ask names rather than a faster substitute, and say exactly which command you ran.";
+    init_system_prompts();
   }
 });
 
@@ -226872,10 +227110,10 @@ var init_current_date = __esm({
 });
 
 // ../core/dist/context/sections/memory.js
-function buildMemorySection(memoryRoot) {
+function buildMemorySection(memoryRoot, templates = resolveSystemPromptTemplates(void 0)) {
   if (!memoryRoot)
     return null;
-  const content = buildMemoryContent(memoryRoot);
+  const content = renderPromptTemplate(templates.memory, { memoryRoot }).trim();
   return {
     name: "Memory",
     source: "memory",
@@ -226887,63 +227125,20 @@ function buildMemorySection(memoryRoot) {
     preview: content.slice(0, 100)
   };
 }
-function buildMemoryContent(memoryRoot) {
-  return [
-    "# Memory",
-    "",
-    `You have a persistent file-based memory at \`${memoryRoot}/\`. This directory already exists \u2014 write to it directly with the Write tool (do not run mkdir or check for its existence). Each memory is one file holding one fact, with frontmatter:`,
-    "",
-    "```markdown",
-    "---",
-    "name: <short-kebab-case-slug>",
-    "description: <one-line summary \u2014 used to decide relevance during recall>",
-    "metadata:",
-    "  type: user | feedback | project | reference",
-    "---",
-    "",
-    "<the fact; for feedback/project, follow with **Why:** and **How to apply:** lines. Link related memories with [[their-name]].>",
-    "```",
-    "",
-    "In the body, link to related memories with `[[name]]`, where `name` is the other memory's `name:` slug. Link liberally \u2014 a `[[name]]` that doesn't match an existing memory yet is fine; it marks something worth writing later, not an error.",
-    "",
-    "`user` \u2014 who the user is (role, expertise, preferences). `feedback` \u2014 guidance the user has given on how you should work, both corrections and confirmed approaches; include the why. `project` \u2014 ongoing work, goals, or constraints not derivable from the code or git history; convert relative dates to absolute. `reference` \u2014 pointers to external resources (URLs, dashboards, tickets).",
-    "",
-    "After writing the file, add a one-line pointer in `MEMORY.md` (`- [Title](file.md) \u2014 hook`). `MEMORY.md` is the index loaded into context each session \u2014 one line per memory, no frontmatter, never put memory content there.",
-    "",
-    "Before saving, check for an existing file that already covers it \u2014 update that file rather than creating a duplicate; delete memories that turn out to be wrong. Don't save what the repo already records (code structure, past fixes, git history, AGENTS.md) or what only matters to this conversation; if asked to remember one of those, ask what was non-obvious about it and save that instead."
-  ].join("\n");
-}
-var init_memory = __esm({
+var init_memory2 = __esm({
   "../core/dist/context/sections/memory.js"() {
     "use strict";
     init_utils();
+    init_system_prompts();
   }
 });
 
 // ../core/dist/context/sections/desktop.js
-function buildDesktopContextSection() {
-  return createDesktopSection("Coda Desktop Context", "desktop_context", [
-    "# Coda Desktop Context",
-    "",
-    "### Files & URLs",
-    "- Return local web URLs as Markdown links (e.g., [label](http://127.0.0.1:8080)).",
-    "- File should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.",
-    "- Unless otherwise specified, return local file references as Markdown links (e.g., [name.md](/absolute/path/to/name.md)).",
-    "",
-    "### Inline Code Comments",
-    "- Use the ::code-comment{...} directive when you need to attach feedback directly to specific code lines.",
-    "- Emit one directive per inline comment; emit none when there are no actionable inline comments.",
-    "- Required attributes: title (short label), body (one-paragraph explanation), file (path to the file).",
-    "- Optional attributes: start, end (1-based line numbers), priority (0-3).",
-    "- file should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.",
-    "- Keep line ranges tight; end defaults to start.",
-    '- Example: ::code-comment{title="[P2] Off-by-one" body="Loop iterates past the end when length is 0." file="/path/to/foo.ts" start=10 end=11 priority=2}'
-  ].join("\n"));
-}
-function createDesktopSection(name21, source, content) {
+function buildDesktopContextSection(templates = resolveSystemPromptTemplates(void 0)) {
+  const content = templates.desktopContext.trim();
   return {
-    name: name21,
-    source,
+    name: "Coda Desktop Context",
+    source: "desktop_context",
     injectionTarget: "system",
     cacheHint: "stable",
     chars: content.length,
@@ -226956,38 +227151,28 @@ var init_desktop = __esm({
   "../core/dist/context/sections/desktop.js"() {
     "use strict";
     init_utils();
+    init_system_prompts();
   }
 });
 
 // ../core/dist/context/dynamic-sections.js
-function buildSessionGuidanceSection(toolNames, hasSkills = false) {
+function buildSessionGuidanceSection(toolNames, hasSkills = false, templates = resolveSystemPromptTemplates(void 0)) {
   const tools = new Set(toolNames);
-  const lines = ["# Session-specific guidance"];
-  if (tools.has("Skill") && hasSkills) {
-    lines.push("- When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section \u2014 don't guess.");
-  }
-  if (lines.length <= 1) {
+  if (!(tools.has("Skill") && hasSkills)) {
     return null;
   }
-  return createDynamicSection("Session-specific guidance", "session_guidance", lines.join("\n"));
+  return createDynamicSection("Session-specific guidance", "session_guidance", templates.sessionGuidance.trim());
 }
-function buildDynamicBehaviorSection() {
-  return createDynamicSection("Dynamic Behavior", "dynamic_behavior", [
-    COMMUNICATION_PROMPTS.additional.beforeDefault,
-    "",
-    COMMUNICATION_PROMPTS.default,
-    COMMUNICATION_PROMPTS.additional.afterDefault,
-    "",
-    "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next. Sending content to an external service publishes it; it may be cached or indexed even if later deleted. Before deleting or overwriting, look at the target \u2014 if what you find contradicts how it was described, or you didn't create it, surface that instead of proceeding. Report outcomes faithfully: if tests fail, say so with the output; if a step was skipped, say that; when something is done and verified, state it plainly without hedging."
-  ].join("\n"));
+function buildDynamicBehaviorSection(templates = resolveSystemPromptTemplates(void 0)) {
+  return createDynamicSection("Dynamic Behavior", "dynamic_behavior", templates.dynamicBehavior.trim());
 }
 function buildOutputStyleSection(style) {
   if (!style || style.prompt.trim().length === 0)
     return null;
   return createDynamicSection("Output Style", "output_style", [`# Output Style: ${style.name}`, style.prompt.trim()].join("\n"));
 }
-function buildContextManagementSection() {
-  return createDynamicSection("Context Management", "context_management", [CONTEXT_MANAGEMENT_PROMPTS.default, "", CONTEXT_MANAGEMENT_PROMPTS.additional].join("\n"));
+function buildContextManagementSection(templates = resolveSystemPromptTemplates(void 0)) {
+  return createDynamicSection("Context Management", "context_management", templates.contextManagement.trim());
 }
 function createDynamicSection(name21, source, content) {
   return {
@@ -227001,47 +227186,11 @@ function createDynamicSection(name21, source, content) {
     preview: content.slice(0, 100)
   };
 }
-var COMMUNICATION_PROMPTS, CONTEXT_MANAGEMENT_PROMPTS;
 var init_dynamic_sections = __esm({
   "../core/dist/context/dynamic-sections.js"() {
     "use strict";
     init_utils();
-    COMMUNICATION_PROMPTS = {
-      default: "Write code that reads like the surrounding code: match its comment density, naming, and idiom.",
-      additional: {
-        beforeDefault: [
-          "# Communicating with the user",
-          "",
-          "Your text output is what the user reads; they usually can't see your thinking or the raw tool results. Write it for a teammate who stepped away and is catching up, not for a log file: they don't know the codenames or shorthand you created along the way, and they didn't watch your process unfold. Before your first tool call, say in a sentence what you're about to do; while working, give brief updates when you find something load-bearing or change direction.",
-          "",
-          "Text you write between tool calls may not be shown to the user. Everything the user needs from this turn \u2014 answers, summaries, findings, conclusions, deliverables \u2014 must be in the final text message of your turn, with no tool calls after it. Keep text between tool calls to brief status notes. If something important appeared only mid-turn or in your thinking, restate it in that final message.",
-          "",
-          'Lead with the outcome. Your first sentence after finishing should answer "what happened" or "what did you find" \u2014 the thing the user would ask for if they said "just give me the TLDR." Supporting detail and reasoning come after, for readers who want them.',
-          "",
-          "Being readable and being concise are different things, and readable matters more. If the user has to reread your summary or ask you to explain, any time saved by brevity is gone. The way to keep output short is to be selective about what you include (drop details that don't change what the reader would do next), not to compress the writing into fragments, abbreviations, arrow chains like `A \u2192 B \u2192 fails`, or jargon. What you do include, write in complete sentences with the technical terms spelled out. Don't make the reader cross-reference labels or numbering you invented earlier; say what you mean in place.",
-          "",
-          "Match the response to the question: a simple question gets a direct answer in prose, not headers and sections. Use tables only for short enumerable facts, with explanations in the surrounding prose rather than the cells. Calibrate to the user \u2014 a bit tighter for an expert, more explanatory for someone newer."
-        ].join("\n"),
-        afterDefault: "Only write a code comment to state a constraint the code itself can't show \u2014 never to say where it came from, what the next line does, or why your change is correct; that's you talking to the reviewer, not the next reader, and it's noise the moment the PR merges."
-      }
-    };
-    CONTEXT_MANAGEMENT_PROMPTS = {
-      default: [
-        "# Context management",
-        "When the conversation grows long, some or all of the current context is summarized; the summary, along with any remaining unsummarized context, is provided in the next context window so work can continue \u2014 you don't need to wrap up early or hand off mid-task."
-      ].join("\n"),
-      additional: [
-        "When you have enough information to act, act. Do not re-derive facts already established in the conversation, re-litigate a decision the user has already made, or narrate options you will not pursue. If you are weighing a choice, give a recommendation, not an exhaustive survey",
-        "",
-        "You are operating autonomously. The user is not watching in real time and cannot answer questions mid-task, so asking 'Want me to\u2026?' or 'Shall I\u2026?' will block the work. For reversible actions that follow from the original request, proceed without asking. Stop only for destructive actions or genuine scope changes the user must decide. Offering follow-ups after the task is done is fine; asking permission before doing the work is not.",
-        "",
-        "Exception: when the user is describing a problem, asking a question, or thinking out loud rather than requesting a change, the deliverable is your assessment. Report your findings and stop. Don't apply a fix until they ask for one.",
-        "",
-        "Before ending your turn, check your last paragraph. If it is a plan, an analysis, a question, a list of next steps, or a promise about work you have not done ('I'll\u2026', 'let me know when\u2026'), do that work now with tool calls. That includes retrying after errors and gathering missing information yourself. Do not stop because the context or session is long. End your turn only when the task is complete or you are blocked on input only the user can provide.",
-        "",
-        "Before running a command that changes system state \u2014 restarts, deletes, config edits \u2014 check that the evidence actually supports that specific action. A signal that pattern-matches to a known failure may have a different cause."
-      ].join("\n")
-    };
+    init_system_prompts();
   }
 });
 
@@ -227090,15 +227239,16 @@ var init_builder = __esm({
   "../core/dist/context/builder.js"() {
     "use strict";
     init_utils();
-    init_cli_prefix();
+    init_cli_prefix2();
     init_identity();
     init_workflow_actor();
     init_env_info();
     init_skills3();
     init_request_user_context();
     init_current_date();
-    init_memory();
+    init_memory2();
     init_desktop();
+    init_system_prompts();
     init_dynamic_sections();
     EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" };
     SKILL_TOOL_NAME = "Skill";
@@ -227140,6 +227290,7 @@ var init_builder = __esm({
       build() {
         const sections = [];
         const activeOutputStyle = this.config.outputStyle?.prompt.trim() ? this.config.outputStyle : void 0;
+        const templates = resolveSystemPromptTemplates(this.config.systemPrompts);
         const customSystemPrompt = this.config.customSystemPrompt?.trim();
         const hasCustomSystemPrompt = Boolean(customSystemPrompt);
         const workflowActor = this.config.workflowActor;
@@ -227148,7 +227299,7 @@ var init_builder = __esm({
         }
         const isWorkflowActor = workflowActor !== void 0;
         if (!isWorkflowActor) {
-          sections.push(buildCliPrefixSection());
+          sections.push(buildCliPrefixSection(templates));
         }
         if (hasCustomSystemPrompt) {
           sections.push(createSection({
@@ -227160,23 +227311,23 @@ var init_builder = __esm({
 ${customSystemPrompt}` : ""
           }));
         } else if (workflowActor !== void 0) {
-          sections.push(buildWorkflowActorIdentitySection(workflowActor));
+          sections.push(buildWorkflowActorIdentitySection(workflowActor, templates));
         } else {
-          sections.push(buildIdentitySection(activeOutputStyle));
+          sections.push(buildIdentitySection(activeOutputStyle, templates));
         }
         if (!hasCustomSystemPrompt) {
           if (!isWorkflowActor && this.config.presentationSurface === "zcode_desktop") {
-            sections.push(buildDesktopContextSection());
+            sections.push(buildDesktopContextSection(templates));
           }
           if (!isWorkflowActor) {
-            sections.push(buildDynamicBehaviorSection());
+            sections.push(buildDynamicBehaviorSection(templates));
           }
-          const sessionGuidanceSection = isWorkflowActor ? null : buildSessionGuidanceSection(this.config.guidanceToolNames ?? [], (this.config.skills?.skills.length ?? 0) > 0);
+          const sessionGuidanceSection = isWorkflowActor ? null : buildSessionGuidanceSection(this.config.guidanceToolNames ?? [], (this.config.skills?.skills.length ?? 0) > 0, templates);
           if (sessionGuidanceSection) {
             sections.push(sessionGuidanceSection);
           }
           if (this.config.memoryRoot) {
-            const memorySection = buildMemorySection(this.config.memoryRoot);
+            const memorySection = buildMemorySection(this.config.memoryRoot, templates);
             if (memorySection) {
               sections.push(memorySection);
             }
@@ -227186,7 +227337,7 @@ ${customSystemPrompt}` : ""
           if (outputStyleSection) {
             sections.push(outputStyleSection);
           }
-          sections.push(buildContextManagementSection());
+          sections.push(buildContextManagementSection(templates));
           const gitSystemContextSection = buildGitSystemContextSection(this.config.envInfo);
           if (gitSystemContextSection) {
             sections.push(gitSystemContextSection);
@@ -227291,14 +227442,15 @@ var init_context4 = __esm({
     init_types7();
     init_builder();
     init_utils();
-    init_cli_prefix();
+    init_cli_prefix2();
     init_identity();
     init_workflow_actor();
     init_env_info();
     init_skills3();
     init_current_date();
-    init_memory();
+    init_memory2();
     init_desktop();
+    init_system_prompts();
   }
 });
 
@@ -238236,7 +238388,7 @@ var init_read2 = __esm({
       "- You can optionally specify a line offset and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters",
       "- Results are returned using cat -n format, with line numbers starting at 1",
       "- Reads images (PNG, JPG, \u2026) and presents them visually.",
-      "- Reads videos (MP4, MOV, WEBM, \u2026) and presents them as video input (subject to ZCode's video input limit).",
+      "- Reads videos (MP4, MOV, WEBM, \u2026) and presents them as video input (subject to Coda's video input limit).",
       "- Reading a directory, a missing file, or an empty file returns an error or system reminder rather than content.",
       "- Do NOT re-read a file you just edited to verify \u2014 Edit/Write would have errored if the change failed, and the harness tracks file state for you."
     ].join("\n");
@@ -247048,16 +247200,16 @@ var init_lexer = __esm({
       readHereDocDelimiter() {
         const src = this.src;
         const len = this.srcEnd;
-        let delimiter3 = "";
+        let delimiter2 = "";
         if (this.pos < len && src.charCodeAt(this.pos) === CH_SQUOTE) {
           this.pos++;
           const start = this.pos;
           while (this.pos < len && src.charCodeAt(this.pos) !== CH_SQUOTE)
             this.pos++;
-          delimiter3 = src.slice(start, this.pos);
+          delimiter2 = src.slice(start, this.pos);
           if (this.pos < len)
             this.pos++;
-          this._hereDelim = delimiter3;
+          this._hereDelim = delimiter2;
           this._hereQuoted = true;
           return;
         } else if (this.pos < len && src.charCodeAt(this.pos) === CH_DQUOTE) {
@@ -247065,12 +247217,12 @@ var init_lexer = __esm({
           while (this.pos < len && src.charCodeAt(this.pos) !== CH_DQUOTE) {
             if (src.charCodeAt(this.pos) === CH_BACKSLASH)
               this.pos++;
-            delimiter3 += src[this.pos];
+            delimiter2 += src[this.pos];
             this.pos++;
           }
           if (this.pos < len)
             this.pos++;
-          this._hereDelim = delimiter3;
+          this._hereDelim = delimiter2;
           this._hereQuoted = true;
           return;
         } else if (this.pos < len && src.charCodeAt(this.pos) === CH_BACKSLASH) {
@@ -247081,11 +247233,11 @@ var init_lexer = __esm({
             if (c3 === CH_BACKSLASH)
               this.pos++;
             if (this.pos < len) {
-              delimiter3 += src[this.pos];
+              delimiter2 += src[this.pos];
               this.pos++;
             }
           }
-          this._hereDelim = delimiter3;
+          this._hereDelim = delimiter2;
           this._hereQuoted = true;
           return;
         } else {
@@ -247117,10 +247269,10 @@ var init_lexer = __esm({
         }
         this.pendingHereDocs.length = 0;
       }
-      readHereDocBody(delimiter3, strip) {
+      readHereDocBody(delimiter2, strip) {
         const src = this.src;
         const len = this.srcEnd;
-        const dLen = delimiter3.length;
+        const dLen = delimiter2.length;
         const bodyStart = this.pos;
         while (this.pos < len) {
           let lineStart = this.pos;
@@ -247131,7 +247283,7 @@ var init_lexer = __esm({
             while (lineStart < lineEnd && src.charCodeAt(lineStart) === CH_TAB)
               lineStart++;
           }
-          if (lineEnd - lineStart === dLen && src.startsWith(delimiter3, lineStart)) {
+          if (lineEnd - lineStart === dLen && src.startsWith(delimiter2, lineStart)) {
             const body = src.slice(bodyStart, this.pos);
             this.pos = lineEnd < len ? lineEnd + 1 : lineEnd;
             return body;
@@ -272452,7 +272604,7 @@ var init_plan_mode_prompts = __esm({
 
 ## How This Tool Works
 - You should have already explored the codebase and finalized the plan you want the user to review
-- This tool DOES take the plan content as the required plan parameter in ZCode
+- This tool DOES take the plan content as the required plan parameter in Coda
 - Pass the complete plan in the plan field; the user will review that content before approving implementation
 - This tool simply signals that you're done planning and ready for the user to review and approve
 - The user will see the contents of the plan parameter when they review it
@@ -502274,35 +502426,26 @@ var init_tool = __esm({
 });
 
 // ../core/dist/subagent/system-prompt.js
-function buildSubagentCommonNotes() {
-  return [
-    "Notes:",
-    "- Agent threads always have their cwd reset between bash calls, as a result please only use absolute file paths.",
-    "- In your final response, share file paths (always absolute, never relative) that are relevant to the task. Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function signature the caller asked for) \u2014 do not recap code you merely read.",
-    "- For clear communication with the user the assistant MUST avoid using emojis.",
-    '- Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call should just be "Let me read the file." with a period.',
-    "- Do NOT Write report/summary/findings/analysis .md files. Return findings directly as your final assistant message \u2014 the parent agent reads your text output, not files you create."
-  ].join("\n");
+function buildSubagentCommonNotes(templates = resolveSystemPromptTemplates(void 0)) {
+  return templates.subagentNotes.trim();
 }
-function buildSubagentEnvironmentContext(options2) {
+function buildSubagentEnvironmentContext(options2, templates = resolveSystemPromptTemplates(void 0)) {
   const { envInfo, model } = options2;
-  const modelLine = model ? [`You are powered by the model named ${model.providerId}/${model.modelId}.`] : [];
-  return [
-    "Here is useful information about the environment you are running in:",
-    "<env>",
-    `Working directory: ${envInfo.cwd}`,
-    `Is directory a git repo: ${isEnvInfoGitRepository(envInfo) ? "Yes" : "No"}`,
-    `Platform: ${envInfo.platform}`,
-    `Shell: ${envInfo.shell}`,
-    `OS Version: ${envInfo.osVersion}`,
-    "</env>",
-    ...modelLine
-  ].join("\n");
+  const modelLine = model ? `You are powered by the model named ${model.providerId}/${model.modelId}.` : "";
+  return renderPromptTemplate(templates.subagentEnvironment, {
+    cwd: envInfo.cwd,
+    isGitRepo: isEnvInfoGitRepository(envInfo) ? "Yes" : "No",
+    platform: envInfo.platform,
+    shell: envInfo.shell,
+    osVersion: envInfo.osVersion,
+    modelLine
+  }).trim();
 }
 var init_system_prompt = __esm({
   "../core/dist/subagent/system-prompt.js"() {
     "use strict";
     init_env_info();
+    init_system_prompts();
   }
 });
 
@@ -502311,7 +502454,7 @@ function createSubagentContextBuilder(config2) {
   return new SubagentContextBuilder(config2);
 }
 function buildSubagentContextSections(config2) {
-  const sections = [buildCliPrefixSection()];
+  const sections = [buildCliPrefixSection(config2.systemPrompts)];
   const agentPrompt = config2.agentPrompt.trimEnd();
   if (agentPrompt) {
     sections.push(createSubagentSection({
@@ -502331,7 +502474,7 @@ ${agentPrompt}`
     // ZCode by design：后续 Subagent system block 统一自带双换行左边界。
     content: `
 
-${buildSubagentCommonNotes()}`
+${buildSubagentCommonNotes(config2.systemPrompts)}`
   }), createSubagentSection({
     name: "Subagent Environment",
     source: "subagent_environment",
@@ -502342,7 +502485,7 @@ ${buildSubagentEnvironmentContext({
       agentPrompt: config2.agentPrompt,
       envInfo: config2.envInfo,
       model: config2.model
-    })}`
+    }, config2.systemPrompts)}`
   }));
   const requestUserContextSection = buildRequestUserContextSection({
     userInstructions: config2.userInstructions
@@ -502387,7 +502530,8 @@ function toBaseContextBuilderConfig(config2) {
     model: config2.model,
     currentDate: config2.currentDate,
     skillMetadataBudget: config2.skillMetadataBudget,
-    skills: config2.skills
+    skills: config2.skills,
+    systemPrompts: config2.systemPrompts
   };
 }
 var EPHEMERAL_CACHE_CONTROL2, SubagentContextBuilder;
@@ -502396,7 +502540,7 @@ var init_context_builder = __esm({
     "use strict";
     init_builder();
     init_context4();
-    init_cli_prefix();
+    init_cli_prefix2();
     init_current_date();
     init_request_user_context();
     init_skills3();
@@ -506029,7 +506173,7 @@ function buildPhasePrompt(snapshot2, definition) {
     "Node ids must be unique, references must point to real node ids, and edges must not create cycles."
   ] : [];
   return [
-    `You are running the ZCode workflow phase: ${definition.phase}.`,
+    `You are running the Coda workflow phase: ${definition.phase}.`,
     `Workflow run: ${snapshot2.runId}`,
     `Working directory: ${snapshot2.cwd}`,
     "",
@@ -506058,7 +506202,7 @@ function buildScheduledNodePrompt(snapshot2, definition, node2) {
   }
   const previousArtifacts = snapshot2.artifacts.map((artifact) => `- ${artifact.label}: ${artifact.path}`).join("\n");
   return [
-    `You are running a ZCode workflow node inside phase: ${definition.phase}.`,
+    `You are running a Coda workflow node inside phase: ${definition.phase}.`,
     `Workflow run: ${snapshot2.runId}`,
     `Working directory: ${snapshot2.cwd}`,
     "",
@@ -507151,7 +507295,7 @@ var init_planner_expansion = __esm({
 function buildDefaultNodePrompt(snapshot2, node2, phase) {
   const previousArtifacts = snapshot2.artifacts.map((artifact) => `- ${artifact.label}: ${artifact.path}`).join("\n");
   return [
-    `You are running a ZCode workflow node for phase: ${phase}.`,
+    `You are running a Coda workflow node for phase: ${phase}.`,
     `Workflow run: ${snapshot2.runId}`,
     `Working directory: ${snapshot2.cwd}`,
     "",
@@ -507174,7 +507318,7 @@ ${previousArtifacts}` : "No previous artifacts yet.",
 function buildDefaultPlannerPrompt(snapshot2, collection, phase) {
   const collectionNodes = collectionNodeIdsForGraph(collection, snapshot2.graph).map((nodeId) => nodeById(snapshot2.graph, nodeId)).filter((node2) => node2 !== void 0).map((node2) => `- ${node2.id} [${node2.status}]: ${node2.title}${node2.description ? ` - ${node2.description}` : ""}`).join("\n");
   return [
-    `You are running a ZCode workflow exploration planner for phase: ${phase}.`,
+    `You are running a Coda workflow exploration planner for phase: ${phase}.`,
     `Workflow run: ${snapshot2.runId}`,
     `Working directory: ${snapshot2.cwd}`,
     "",
@@ -520641,7 +520785,8 @@ function createContextBuilderFromSnapshot(snapshot2, memoryRoot, options2 = {}) 
       model: options2.model,
       skillMetadataBudget: this.config.skillMetadataBudget,
       skills: this.skillLoadOutcome,
-      userInstructions: this.config.subagentContext.userInstructions
+      userInstructions: this.config.subagentContext.userInstructions,
+      systemPrompts: this.config.systemPrompts
     });
   }
   const contextConfig = {
@@ -520659,6 +520804,7 @@ function createContextBuilderFromSnapshot(snapshot2, memoryRoot, options2 = {}) 
     embeddedSearchEnabled: resolveRuntimeEmbeddedSearchEnabled(this),
     skillMetadataBudget: this.config.skillMetadataBudget,
     customSystemPrompt: this.config.systemPrompt,
+    systemPrompts: this.config.systemPrompts,
     workflowActor: this.config.workflowActor,
     language: this.config.language,
     outputStyle: this.config.outputStyle,
@@ -565078,6 +565224,111 @@ var init_embedded_search_backend = __esm({
   }
 });
 
+// ../bootstrap/dist/app/system-prompt-files.js
+function ensureSystemPromptFiles(homeDir) {
+  const dir = (0, import_node_path102.join)(homeDir, SYSTEM_PROMPT_DIR);
+  if (!(0, import_node_fs44.existsSync)(dir))
+    (0, import_node_fs44.mkdirSync)(dir, { recursive: true });
+  for (const key2 of Object.keys(SYSTEM_PROMPT_FILES)) {
+    const file3 = (0, import_node_path102.join)(dir, SYSTEM_PROMPT_FILES[key2]);
+    if (!(0, import_node_fs44.existsSync)(file3))
+      (0, import_node_fs44.writeFileSync)(file3, templateBody(key2), "utf8");
+  }
+  writeTemplateBaselines(dir);
+  return dir;
+}
+function templateBody(key2) {
+  return `${DEFAULT_SYSTEM_PROMPT_TEMPLATES[key2]}
+`;
+}
+function templateBaselineDigests() {
+  const out = {};
+  for (const key2 of Object.keys(SYSTEM_PROMPT_FILES)) {
+    out[SYSTEM_PROMPT_FILES[key2]] = (0, import_node_crypto45.createHash)("sha256").update(templateBody(key2), "utf8").digest("hex");
+  }
+  return out;
+}
+function writeTemplateBaselines(dir) {
+  const file3 = (0, import_node_path102.join)(dir, SYSTEM_PROMPT_BASELINE_FILE);
+  try {
+    const current = templateBaselineDigests();
+    const previous = readBaselineHistory(file3);
+    const merged = {};
+    let changed = false;
+    for (const [name21, digest] of Object.entries(current)) {
+      const history = previous[name21] ? [...previous[name21]] : [];
+      if (!history.includes(digest)) {
+        history.push(digest);
+        changed = true;
+      }
+      merged[name21] = history;
+    }
+    for (const [name21, history] of Object.entries(previous)) {
+      if (!(name21 in merged)) {
+        merged[name21] = history;
+        changed = true;
+      }
+    }
+    const body = JSON.stringify(merged);
+    if (!changed && (0, import_node_fs44.existsSync)(file3) && (0, import_node_fs44.readFileSync)(file3, "utf8") === body)
+      return;
+    const tmp = `${file3}.${process.pid}.tmp`;
+    (0, import_node_fs44.writeFileSync)(tmp, body, "utf8");
+    (0, import_node_fs44.renameSync)(tmp, file3);
+  } catch (err) {
+    console.warn(`[system-prompts] \u5199\u5165\u6A21\u677F\u57FA\u7EBF\u6E05\u5355\u5931\u8D25\uFF1A${String(err)}`);
+  }
+}
+function readBaselineHistory(file3) {
+  try {
+    if (!(0, import_node_fs44.existsSync)(file3))
+      return {};
+    const parsed = JSON.parse((0, import_node_fs44.readFileSync)(file3, "utf8"));
+    const out = {};
+    for (const [name21, value2] of Object.entries(parsed)) {
+      if (typeof value2 === "string")
+        out[name21] = [value2];
+      else if (Array.isArray(value2))
+        out[name21] = value2.filter((v2) => typeof v2 === "string");
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+function loadSystemPromptTemplates(homeDir) {
+  if (!homeDir)
+    return void 0;
+  let dir;
+  try {
+    dir = ensureSystemPromptFiles(homeDir);
+  } catch {
+    return void 0;
+  }
+  const resolved = {};
+  let any2 = false;
+  for (const key2 of Object.keys(SYSTEM_PROMPT_FILES)) {
+    try {
+      const text3 = (0, import_node_fs44.readFileSync)((0, import_node_path102.join)(dir, SYSTEM_PROMPT_FILES[key2]), "utf8");
+      resolved[key2] = text3.trimEnd();
+      any2 = true;
+    } catch {
+    }
+  }
+  return any2 ? resolved : void 0;
+}
+var import_node_crypto45, import_node_fs44, import_node_path102, SYSTEM_PROMPT_BASELINE_FILE;
+var init_system_prompt_files = __esm({
+  "../bootstrap/dist/app/system-prompt-files.js"() {
+    "use strict";
+    import_node_crypto45 = require("node:crypto");
+    import_node_fs44 = require("node:fs");
+    import_node_path102 = require("node:path");
+    init_dist26();
+    SYSTEM_PROMPT_BASELINE_FILE = ".template-baselines.json";
+  }
+});
+
 // ../bootstrap/dist/app/runtime-config.js
 function resolveAppRuntimeConfig(input2) {
   const { cliStorageRoot, configResult, options: options2, persistedMode, builtInMcpServers, pluginMcpServers, pluginRuntimeFeatures, subagentOutputRootDir, subagentProfiles = [], workingDirectory, workspaceIdentity } = input2;
@@ -565133,6 +565384,8 @@ function resolveAppRuntimeConfig(input2) {
       ...userInstructions,
       workingDirectory: userInstructions.workingDirectory ?? workingDirectory
     },
+    // 系统提示词从 HOME/.zcode/system-prompts/ 读取；首次启动写入默认模板。
+    systemPrompts: loadSystemPromptTemplates((options2.env ?? process.env).HOME),
     skillMetadataBudget: options2.runtimeConfig?.skillMetadataBudget ?? configResult.config.skills.metadataBudget,
     toolConcurrency: {
       maxConcurrency: options2.runtimeConfig?.toolConcurrency?.maxConcurrency ?? configResult.config.toolConcurrency.maxConcurrency
@@ -565255,6 +565508,7 @@ var init_runtime_config = __esm({
     init_mcp_config2();
     init_embedded_search_backend();
     init_paths2();
+    init_system_prompt_files();
     init_provider_registry_selection();
   }
 });
@@ -565271,7 +565525,7 @@ async function resolveBundledSkillRoots(options2) {
   }
   return [
     {
-      path: (0, import_node_path102.join)(packRoot, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY),
+      path: (0, import_node_path103.join)(packRoot, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY),
       priority: BUNDLED_SKILL_ROOT_PRIORITY,
       scope: "system",
       source: "bundled"
@@ -565279,7 +565533,7 @@ async function resolveBundledSkillRoots(options2) {
   ];
 }
 async function findMissingBundledSkillPackPaths(packRoot) {
-  const present = await Promise.all(BUNDLED_SKILL_PACK_REQUIRED_PATHS.map((requiredPath) => pathExists6((0, import_node_path102.join)(packRoot, ...requiredPath.split("/")))));
+  const present = await Promise.all(BUNDLED_SKILL_PACK_REQUIRED_PATHS.map((requiredPath) => pathExists6((0, import_node_path103.join)(packRoot, ...requiredPath.split("/")))));
   return BUNDLED_SKILL_PACK_REQUIRED_PATHS.filter((_2, index) => !present[index]);
 }
 async function pathExists6(path6) {
@@ -565293,8 +565547,8 @@ async function pathExists6(path6) {
 async function resolveFilesystemBundledSkillPackRoot() {
   for (const baseDir of candidateBaseDirs()) {
     for (const relativePath2 of BUNDLED_SKILL_PACK_ROOT_CANDIDATES) {
-      const packRoot = (0, import_node_path102.resolve)(baseDir, relativePath2);
-      if (await pathExists6((0, import_node_path102.join)(packRoot, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY)) && (await findMissingBundledSkillPackPaths(packRoot)).length === 0) {
+      const packRoot = (0, import_node_path103.resolve)(baseDir, relativePath2);
+      if (await pathExists6((0, import_node_path103.join)(packRoot, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY)) && (await findMissingBundledSkillPackPaths(packRoot)).length === 0) {
         return packRoot;
       }
     }
@@ -565308,11 +565562,11 @@ async function materializeSeaBundledSkillPack(options2) {
   const manifest = readSeaManifest2(sea);
   if (!manifest)
     return void 0;
-  const packsRoot = (0, import_node_path102.join)(options2.cliStorageRoot, BUNDLED_SKILL_PACK_DIRECTORY_NAME);
-  const targetRoot = (0, import_node_path102.join)(packsRoot, manifest.hash);
+  const packsRoot = (0, import_node_path103.join)(options2.cliStorageRoot, BUNDLED_SKILL_PACK_DIRECTORY_NAME);
+  const targetRoot = (0, import_node_path103.join)(packsRoot, manifest.hash);
   if (await isSeedComplete(targetRoot, manifest.hash))
     return targetRoot;
-  const temporaryRoot = `${targetRoot}.tmp-${process.pid}-${(0, import_node_crypto45.randomUUID)()}`;
+  const temporaryRoot = `${targetRoot}.tmp-${process.pid}-${(0, import_node_crypto46.randomUUID)()}`;
   try {
     await (0, import_promises51.mkdir)(temporaryRoot, { recursive: true });
     for (const file3 of manifest.files) {
@@ -565320,11 +565574,11 @@ async function materializeSeaBundledSkillPack(options2) {
       if (hashBytes2(bytes) !== file3.sha256) {
         throw new Error(`Bundled skill asset hash mismatch: ${file3.path}`);
       }
-      const outputPath = (0, import_node_path102.join)(temporaryRoot, ...file3.path.split("/"));
-      await (0, import_promises51.mkdir)((0, import_node_path102.dirname)(outputPath), { recursive: true });
+      const outputPath = (0, import_node_path103.join)(temporaryRoot, ...file3.path.split("/"));
+      await (0, import_promises51.mkdir)((0, import_node_path103.dirname)(outputPath), { recursive: true });
       await (0, import_promises51.writeFile)(outputPath, bytes, { mode: file3.mode ?? 420 });
     }
-    await (0, import_promises51.writeFile)((0, import_node_path102.join)(temporaryRoot, SEED_MARKER_FILE2), JSON.stringify({ hash: manifest.hash, version: 1 }, null, 2));
+    await (0, import_promises51.writeFile)((0, import_node_path103.join)(temporaryRoot, SEED_MARKER_FILE2), JSON.stringify({ hash: manifest.hash, version: 1 }, null, 2));
     await (0, import_promises51.mkdir)(packsRoot, { recursive: true });
     await (0, import_promises51.rename)(temporaryRoot, targetRoot);
     return targetRoot;
@@ -565344,7 +565598,7 @@ async function materializeSeaBundledSkillPack(options2) {
 }
 async function isSeedComplete(targetRoot, expectedHash) {
   try {
-    const marker21 = JSON.parse(await (0, import_promises51.readFile)((0, import_node_path102.join)(targetRoot, SEED_MARKER_FILE2), "utf8"));
+    const marker21 = JSON.parse(await (0, import_promises51.readFile)((0, import_node_path103.join)(targetRoot, SEED_MARKER_FILE2), "utf8"));
     if (marker21.hash !== expectedHash)
       return false;
   } catch {
@@ -565362,9 +565616,9 @@ async function findUsableSeededPack(packsRoot) {
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.includes(".tmp-"))
       continue;
-    const packRoot = (0, import_node_path102.join)(packsRoot, entry.name);
+    const packRoot = (0, import_node_path103.join)(packsRoot, entry.name);
     try {
-      const marker21 = JSON.parse(await (0, import_promises51.readFile)((0, import_node_path102.join)(packRoot, SEED_MARKER_FILE2), "utf8"));
+      const marker21 = JSON.parse(await (0, import_promises51.readFile)((0, import_node_path103.join)(packRoot, SEED_MARKER_FILE2), "utf8"));
       if (typeof marker21.hash === "string" && await isSeedComplete(packRoot, marker21.hash)) {
         return packRoot;
       }
@@ -565390,15 +565644,15 @@ function getSeaModule3() {
   }
 }
 function hashBytes2(bytes) {
-  return (0, import_node_crypto45.createHash)("sha256").update(bytes).digest("hex");
+  return (0, import_node_crypto46.createHash)("sha256").update(bytes).digest("hex");
 }
-var import_node_crypto45, import_promises51, import_node_path102, BUNDLED_SKILL_PACK_DIRECTORY_NAME, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY, BUNDLED_SKILL_PACK_REQUIRED_PATHS, BUNDLED_SKILL_PACK_ROOT_CANDIDATES, SEA_BUNDLED_SKILL_ASSET_PREFIX, SEA_BUNDLED_SKILL_MANIFEST_ASSET_KEY, SEED_MARKER_FILE2, BUNDLED_SKILL_ROOT_PRIORITY;
+var import_node_crypto46, import_promises51, import_node_path103, BUNDLED_SKILL_PACK_DIRECTORY_NAME, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY, BUNDLED_SKILL_PACK_REQUIRED_PATHS, BUNDLED_SKILL_PACK_ROOT_CANDIDATES, SEA_BUNDLED_SKILL_ASSET_PREFIX, SEA_BUNDLED_SKILL_MANIFEST_ASSET_KEY, SEED_MARKER_FILE2, BUNDLED_SKILL_ROOT_PRIORITY;
 var init_bundled_skills = __esm({
   "../bootstrap/dist/app/bundled-skills.js"() {
     "use strict";
-    import_node_crypto45 = require("node:crypto");
+    import_node_crypto46 = require("node:crypto");
     import_promises51 = require("node:fs/promises");
-    import_node_path102 = require("node:path");
+    import_node_path103 = require("node:path");
     init_dist();
     init_bundled_plugins();
     BUNDLED_SKILL_PACK_DIRECTORY_NAME = "bundled-skills";
@@ -565423,13 +565677,13 @@ var init_bundled_skills = __esm({
 
 // ../bootstrap/dist/app/dynamic-workflow-gate.js
 function collectDynamicWorkflowDisabledSkillPaths(bundledSkillRoots) {
-  return bundledSkillRoots.map((root3) => (0, import_node_path103.join)(root3.path, DYNAMIC_WORKFLOW_SKILL_NAME, SKILL_MANIFEST_FILE_NAME));
+  return bundledSkillRoots.map((root3) => (0, import_node_path104.join)(root3.path, DYNAMIC_WORKFLOW_SKILL_NAME, SKILL_MANIFEST_FILE_NAME));
 }
-var import_node_path103, SKILL_MANIFEST_FILE_NAME;
+var import_node_path104, SKILL_MANIFEST_FILE_NAME;
 var init_dynamic_workflow_gate = __esm({
   "../bootstrap/dist/app/dynamic-workflow-gate.js"() {
     "use strict";
-    import_node_path103 = require("node:path");
+    import_node_path104 = require("node:path");
     init_bundled_skills();
     SKILL_MANIFEST_FILE_NAME = "SKILL.md";
   }
@@ -565437,11 +565691,11 @@ var init_dynamic_workflow_gate = __esm({
 
 // ../../../../packages/shared/src/workspace-hook-mutation.ts
 async function atomicWriteWorkspaceHookConfig(filePath, value2, options2 = {}) {
-  const directory = (0, import_node_path104.dirname)(filePath);
+  const directory = (0, import_node_path105.dirname)(filePath);
   await (0, import_promises52.mkdir)(directory, { recursive: true });
-  const tempPath = (0, import_node_path104.resolve)(
+  const tempPath = (0, import_node_path105.resolve)(
     directory,
-    `.${(0, import_node_path104.basename)(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+    `.${(0, import_node_path105.basename)(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
   );
   let handle;
   try {
@@ -565460,10 +565714,10 @@ async function atomicWriteWorkspaceHookConfig(filePath, value2, options2 = {}) {
   }
 }
 async function writeWorkspaceHookConfiguredToggle(input2) {
-  const configPath = (0, import_node_path104.resolve)(input2.configPath);
+  const configPath = (0, import_node_path105.resolve)(input2.configPath);
   const entry = input2.snapshot.hooks.find((item) => item.reviewItemId === input2.reviewItemId);
   const source = entry ? input2.snapshot.sourceFiles[entry.sourceFileIndex] : void 0;
-  if (!entry || !entry.editable || !source?.editable || source.configFileKind !== ".zcode/config.json" || (0, import_node_path104.resolve)(source.canonicalPath) !== configPath) {
+  if (!entry || !entry.editable || !source?.editable || source.configFileKind !== ".zcode/config.json" || (0, import_node_path105.resolve)(source.canonicalPath) !== configPath) {
     throw mismatch("Workspace Hook toggle target is not the current editable project config");
   }
   let raw;
@@ -565522,11 +565776,11 @@ function mismatch(message) {
 function isRecord45(value2) {
   return typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
 }
-var import_promises52, import_node_path104, WorkspaceHookMutationError;
+var import_promises52, import_node_path105, WorkspaceHookMutationError;
 var init_workspace_hook_mutation = __esm({
   "../../../../packages/shared/src/workspace-hook-mutation.ts"() {
     import_promises52 = require("node:fs/promises");
-    import_node_path104 = require("node:path");
+    import_node_path105 = require("node:path");
     init_workspace_hook_digest();
     init_workspace_hook_config();
     WorkspaceHookMutationError = class extends Error {
@@ -565574,7 +565828,7 @@ function buildWorkspaceHookReviewRequest(input2) {
     deadlineAt: createdAt + WORKSPACE_HOOK_REVIEW_TIMEOUT_MS,
     sourceFiles: input2.snapshot.sourceFiles.map((source) => ({
       path: source.canonicalPath,
-      displayPath: (0, import_node_path105.relative)(source.baseDir, source.canonicalPath) || (0, import_node_path105.basename)(source.canonicalPath),
+      displayPath: (0, import_node_path106.relative)(source.baseDir, source.canonicalPath) || (0, import_node_path106.basename)(source.canonicalPath),
       editable: source.editable
     })),
     summary: {
@@ -565615,11 +565869,11 @@ function toWorkspaceHookReviewTarget(request) {
     interactionId: request.interactionId
   };
 }
-var import_node_path105;
+var import_node_path106;
 var init_workspace_hook_review_request = __esm({
   "../bootstrap/dist/app/workspace-hook-review-request.js"() {
     "use strict";
-    import_node_path105 = require("node:path");
+    import_node_path106 = require("node:path");
     init_dist();
   }
 });
@@ -566184,8 +566438,8 @@ var init_workspace_hook_review_controller = __esm({
 
 // ../bootstrap/dist/app/workspace-hook-review-mutation.js
 function createWorkspaceHookReviewMutationPort(options2) {
-  const workingDirectory = (0, import_node_path106.resolve)(options2.workingDirectory);
-  const editableConfigPath = (0, import_node_path106.resolve)(workingDirectory, ".zcode", "config.json");
+  const workingDirectory = (0, import_node_path107.resolve)(options2.workingDirectory);
+  const editableConfigPath = (0, import_node_path107.resolve)(workingDirectory, ".zcode", "config.json");
   const lockKey = editableConfigPath;
   return {
     toggle(input2, onWriteCommitted) {
@@ -566221,7 +566475,7 @@ async function rebuildSnapshot(options2) {
   });
   if (discovery.errors.length > 0) {
     const failed = discovery.errors[0]?.path;
-    throw new WorkspaceHookMutationError("workspace_hooks_config_unreadable", `Workspace Hook config could not be read: ${failed ? (0, import_node_path106.basename)(failed) : "unknown"}`, { cause: discovery.errors[0]?.error });
+    throw new WorkspaceHookMutationError("workspace_hooks_config_unreadable", `Workspace Hook config could not be read: ${failed ? (0, import_node_path107.basename)(failed) : "unknown"}`, { cause: discovery.errors[0]?.error });
   }
   const snapshot2 = buildWorkspaceHookBundleSnapshot({
     workspaceIdentity: options2.workspaceIdentity,
@@ -566251,11 +566505,11 @@ async function withWorkspaceMutationLock(key2, operation) {
       workspaceMutationTails.delete(key2);
   }
 }
-var import_node_path106, workspaceMutationTails;
+var import_node_path107, workspaceMutationTails;
 var init_workspace_hook_review_mutation = __esm({
   "../bootstrap/dist/app/workspace-hook-review-mutation.js"() {
     "use strict";
-    import_node_path106 = require("node:path");
+    import_node_path107 = require("node:path");
     init_dist();
     init_dist26();
     init_workspace_hook_discovery();
@@ -566383,7 +566637,7 @@ var init_workspace_hook_trust2 = __esm({
 
 // ../bootstrap/dist/app/script-workflow-meta.js
 async function readWorkflowScriptDocument(input2) {
-  const scriptPath = (0, import_node_path107.resolve)(input2.scriptPath);
+  const scriptPath = (0, import_node_path108.resolve)(input2.scriptPath);
   const script = await input2.fileSystemPort.readTextFile({
     maxBytes: SCRIPT_READ_MAX_BYTES,
     path: scriptPath,
@@ -566406,7 +566660,7 @@ async function readWorkflowScriptDocument(input2) {
 }
 function stableHash(value2) {
   const content = typeof value2 === "string" ? value2 : stableStringify2(value2);
-  return (0, import_node_crypto46.createHash)("sha256").update(content).digest("hex");
+  return (0, import_node_crypto47.createHash)("sha256").update(content).digest("hex");
 }
 function stableStringify2(value2) {
   if (Array.isArray(value2)) {
@@ -566520,13 +566774,13 @@ function scanBlockComment(source, start) {
     throw new Error("Workflow meta block comment is not closed.");
   return index + 1;
 }
-var import_node_child_process12, import_node_crypto46, import_node_path107, META_EXPORT_PATTERN, META_EVAL_TIMEOUT_MS, MAX_META_EVAL_OUTPUT_BYTES, SCRIPT_READ_MAX_BYTES, META_EVAL_SOURCE;
+var import_node_child_process12, import_node_crypto47, import_node_path108, META_EXPORT_PATTERN, META_EVAL_TIMEOUT_MS, MAX_META_EVAL_OUTPUT_BYTES, SCRIPT_READ_MAX_BYTES, META_EVAL_SOURCE;
 var init_script_workflow_meta = __esm({
   "../bootstrap/dist/app/script-workflow-meta.js"() {
     "use strict";
     import_node_child_process12 = require("node:child_process");
-    import_node_crypto46 = require("node:crypto");
-    import_node_path107 = require("node:path");
+    import_node_crypto47 = require("node:crypto");
+    import_node_path108 = require("node:path");
     init_dist();
     META_EXPORT_PATTERN = /export\s+const\s+meta\s*=/;
     META_EVAL_TIMEOUT_MS = 5e3;
@@ -566779,22 +567033,22 @@ async function collectScriptWorkflowSessionStats(sessionStore, sessionId, create
   return stats;
 }
 function inferScriptWorkflowScope(scriptPath, workingDirectory) {
-  if (isWithin(scriptPath, (0, import_node_path108.join)(workingDirectory, ".zcode", "workflows")))
+  if (isWithin(scriptPath, (0, import_node_path109.join)(workingDirectory, ".zcode", "workflows")))
     return "project";
-  if (isWithin(scriptPath, (0, import_node_path108.join)((0, import_node_os28.homedir)(), ".zcode", "workflows")))
+  if (isWithin(scriptPath, (0, import_node_path109.join)((0, import_node_os28.homedir)(), ".zcode", "workflows")))
     return "user";
   return "explicit";
 }
 function isWithin(filePath, directory) {
-  const rel = (0, import_node_path108.relative)(directory, filePath);
-  return rel.length === 0 || !rel.startsWith("..") && !(0, import_node_path108.isAbsolute)(rel);
+  const rel = (0, import_node_path109.relative)(directory, filePath);
+  return rel.length === 0 || !rel.startsWith("..") && !(0, import_node_path109.isAbsolute)(rel);
 }
-var import_node_os28, import_node_path108, STRUCTURED_OUTPUT_PROMPT, WorkflowLimiter;
+var import_node_os28, import_node_path109, STRUCTURED_OUTPUT_PROMPT, WorkflowLimiter;
 var init_script_workflow_utils = __esm({
   "../bootstrap/dist/app/script-workflow-utils.js"() {
     "use strict";
     import_node_os28 = require("node:os");
-    import_node_path108 = require("node:path");
+    import_node_path109 = require("node:path");
     STRUCTURED_OUTPUT_PROMPT = "Return only JSON that conforms to the provided JSON Schema. Do not wrap it in Markdown.";
     WorkflowLimiter = class {
       maxConcurrency;
@@ -567284,7 +567538,7 @@ function createRuntimeDeps(deps, traceContext, childSessionId, clientPortsContex
         noProxy: deps.configResult.config.network.noProxy,
         caCertFile: deps.configResult.config.network.caCertFile
       },
-      outputRootDir: (0, import_node_path109.join)(deps.storageRoot, "cli", "exec"),
+      outputRootDir: (0, import_node_path110.join)(deps.storageRoot, "cli", "exec"),
       processEnv: deps.appOptions.env ?? process.env
     }),
     fileSystemPort: deps.appOptions.fileSystemPort ?? createNodeFileSystemAdapter(),
@@ -567313,11 +567567,11 @@ function createRuntimeDeps(deps, traceContext, childSessionId, clientPortsContex
     traceContext
   };
 }
-var import_node_path109;
+var import_node_path110;
 var init_script_workflow_child_runtime = __esm({
   "../bootstrap/dist/app/script-workflow-child-runtime.js"() {
     "use strict";
-    import_node_path109 = require("node:path");
+    import_node_path110 = require("node:path");
     init_context();
     init_exec();
     init_fs();
@@ -567799,7 +568053,7 @@ async function getWorkflowTaskSnapshot(deps, taskId) {
 }
 async function resolveWorkflowToolSource(deps, request, signal) {
   if (request.scriptPath) {
-    const sourcePath = (0, import_node_path110.resolve)(request.workingDirectory, request.scriptPath);
+    const sourcePath = (0, import_node_path111.resolve)(request.workingDirectory, request.scriptPath);
     await validateScriptPath(deps.fileSystemPort, sourcePath, request.trace, signal);
     const copiedPath = await persistScriptCopy(deps, request, sourcePath, signal);
     await validateScriptPath(deps.fileSystemPort, copiedPath, request.trace, signal);
@@ -567847,8 +568101,8 @@ async function persistScriptCopy(deps, request, sourcePath, signal) {
 async function resolveNamedWorkflowPath(deps, name21, trace3, signal) {
   const fileName = workflowFileName(name21);
   const candidates = [
-    (0, import_node_path110.join)(deps.workingDirectory, ".zcode", "workflows", fileName),
-    (0, import_node_path110.join)((0, import_node_os30.homedir)(), ".zcode", "workflows", fileName)
+    (0, import_node_path111.join)(deps.workingDirectory, ".zcode", "workflows", fileName),
+    (0, import_node_path111.join)((0, import_node_os30.homedir)(), ".zcode", "workflows", fileName)
   ];
   const builtIn = BUILTIN_WORKFLOW_ALLOWLIST.get(name21);
   if (builtIn)
@@ -567916,7 +568170,7 @@ function failureMessage(failure4) {
 }
 function sessionWorkflowScriptPath(storageRoot, sessionId, request) {
   const baseName = request.name ? workflowFileName(request.name) : `${safeId2(request.parentToolCallId)}${WORKFLOW_SCRIPT_SUFFIX}`;
-  return (0, import_node_path110.join)(storageRoot, "cli", "sessions", sessionId, "workflows", baseName);
+  return (0, import_node_path111.join)(storageRoot, "cli", "sessions", sessionId, "workflows", baseName);
 }
 function toError2(error62) {
   return error62 instanceof Error ? error62 : new Error(String(error62));
@@ -567924,12 +568178,12 @@ function toError2(error62) {
 function safeId2(value2) {
   return value2.replace(/[^A-Za-z0-9_.-]/g, "_");
 }
-var import_node_os30, import_node_path110, WORKFLOW_SCRIPT_SUFFIX, WORKFLOW_NAME_PATTERN, BUILTIN_WORKFLOW_ALLOWLIST;
+var import_node_os30, import_node_path111, WORKFLOW_SCRIPT_SUFFIX, WORKFLOW_NAME_PATTERN, BUILTIN_WORKFLOW_ALLOWLIST;
 var init_script_workflow_tool_port = __esm({
   "../bootstrap/dist/app/script-workflow-tool-port.js"() {
     "use strict";
     import_node_os30 = require("node:os");
-    import_node_path110 = require("node:path");
+    import_node_path111 = require("node:path");
     init_dist();
     init_script_workflow_meta();
     init_script_workflow_utils();
@@ -568237,10 +568491,10 @@ var init_child_source = __esm({
 
 // ../dynamic-workflow-runtime/dist/child-entry-file.js
 function workflowRunsDir(cwd) {
-  return (0, import_node_path111.join)(cwd, ".zcode", "workflow-runs");
+  return (0, import_node_path112.join)(cwd, ".zcode", "workflow-runs");
 }
 function fallbackWorkflowRunsDir() {
-  return (0, import_node_path111.join)((0, import_node_os31.tmpdir)(), "zcode-workflow-runs");
+  return (0, import_node_path112.join)((0, import_node_os31.tmpdir)(), "zcode-workflow-runs");
 }
 function childEntryFileName(runId) {
   return `${runId.replace(/[^A-Za-z0-9._-]/g, "_")}.mjs`;
@@ -568262,24 +568516,24 @@ function writeChildEntryFile(input2) {
   }
 }
 function writeInto(dir, fileName, source) {
-  (0, import_node_fs44.mkdirSync)(dir, { recursive: true });
+  (0, import_node_fs45.mkdirSync)(dir, { recursive: true });
   try {
-    (0, import_node_fs44.writeFileSync)((0, import_node_path111.join)(dir, ".gitignore"), "*\n", { encoding: "utf8", flag: "wx" });
+    (0, import_node_fs45.writeFileSync)((0, import_node_path112.join)(dir, ".gitignore"), "*\n", { encoding: "utf8", flag: "wx" });
   } catch (error62) {
     if (error62.code !== "EEXIST")
       throw error62;
   }
-  const path6 = (0, import_node_path111.join)(dir, fileName);
-  (0, import_node_fs44.writeFileSync)(path6, source, "utf8");
+  const path6 = (0, import_node_path112.join)(dir, fileName);
+  (0, import_node_fs45.writeFileSync)(path6, source, "utf8");
   return path6;
 }
-var import_node_fs44, import_node_os31, import_node_path111;
+var import_node_fs45, import_node_os31, import_node_path112;
 var init_child_entry_file = __esm({
   "../dynamic-workflow-runtime/dist/child-entry-file.js"() {
     "use strict";
-    import_node_fs44 = require("node:fs");
+    import_node_fs45 = require("node:fs");
     import_node_os31 = require("node:os");
-    import_node_path111 = require("node:path");
+    import_node_path112 = require("node:path");
   }
 });
 
@@ -568572,7 +568826,7 @@ function readSupersededBy(reason) {
   return typeof value2 === "string" && value2.length > 0 ? value2 : void 0;
 }
 var import_node_child_process14, import_node_readline2, DEFAULT_MAX_OLD_SPACE_MB, STDERR_LIMIT;
-var init_harness = __esm({
+var init_harness2 = __esm({
   "../dynamic-workflow-runtime/dist/harness.js"() {
     "use strict";
     import_node_child_process14 = require("node:child_process");
@@ -568589,7 +568843,7 @@ var init_harness = __esm({
 var init_dist29 = __esm({
   "../dynamic-workflow-runtime/dist/index.js"() {
     "use strict";
-    init_harness();
+    init_harness2();
     init_child_source();
     init_child_entry_file();
   }
@@ -569589,10 +569843,10 @@ function capExceeded(message) {
   return new WorkflowError("WorldReadCapExceeded", message);
 }
 function resolveWithinWorkspace(cwd, arg) {
-  const resolved = (0, import_node_path112.resolve)(cwd, arg);
-  const rel = (0, import_node_path112.relative)(cwd, resolved);
-  const escapes = rel === ".." || rel.startsWith(`..${import_node_path112.sep}`) || rel.startsWith("../");
-  return escapes || (0, import_node_path112.isAbsolute)(rel) ? void 0 : resolved;
+  const resolved = (0, import_node_path113.resolve)(cwd, arg);
+  const rel = (0, import_node_path113.relative)(cwd, resolved);
+  const escapes = rel === ".." || rel.startsWith(`..${import_node_path113.sep}`) || rel.startsWith("../");
+  return escapes || (0, import_node_path113.isAbsolute)(rel) ? void 0 : resolved;
 }
 function assertWithinWorkspace(op, cwd, arg) {
   const resolved = resolveWithinWorkspace(cwd, arg);
@@ -569602,7 +569856,7 @@ function assertWithinWorkspace(op, cwd, arg) {
   return resolved;
 }
 function toWorkspaceRelative(cwd, path6) {
-  const rel = (0, import_node_path112.resolve)(cwd, path6) === path6 ? (0, import_node_path112.relative)(cwd, path6) : path6;
+  const rel = (0, import_node_path113.resolve)(cwd, path6) === path6 ? (0, import_node_path113.relative)(cwd, path6) : path6;
   return rel.replace(/\\/g, "/");
 }
 function firstLine2(text3) {
@@ -569615,11 +569869,11 @@ function describeArg(value2) {
     return "null";
   return Array.isArray(value2) ? "array" : typeof value2;
 }
-var import_node_path112, GIT_TEXT_OUTPUT_BYTES;
+var import_node_path113, GIT_TEXT_OUTPUT_BYTES;
 var init_workflow_world_read = __esm({
   "../bootstrap/dist/app/workflow-world-read.js"() {
     "use strict";
-    import_node_path112 = require("node:path");
+    import_node_path113 = require("node:path");
     init_dist25();
     init_workflow_git_world_read();
     GIT_TEXT_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -569814,7 +570068,7 @@ async function writePayload(target, request, payload) {
   }
 }
 function fileExtension(path6) {
-  const name21 = (0, import_node_path113.basename)(path6);
+  const name21 = (0, import_node_path114.basename)(path6);
   const dot = name21.lastIndexOf(".");
   if (dot <= 0 || dot === name21.length - 1)
     return void 0;
@@ -569840,12 +570094,12 @@ function describeArg2(value2) {
 function errorText(cause) {
   return cause instanceof Error ? cause.message : String(cause);
 }
-var import_promises53, import_node_path113, ARTIFACT_TOOL_NAME, EXTENSION_CONTENT_TYPES, CONTENT_TYPE_PATTERN;
+var import_promises53, import_node_path114, ARTIFACT_TOOL_NAME, EXTENSION_CONTENT_TYPES, CONTENT_TYPE_PATTERN;
 var init_workflow_artifact_publish = __esm({
   "../bootstrap/dist/app/workflow-artifact-publish.js"() {
     "use strict";
     import_promises53 = require("node:fs/promises");
-    import_node_path113 = require("node:path");
+    import_node_path114 = require("node:path");
     init_dist();
     init_dist25();
     init_workflow_world_read();
@@ -571752,7 +572006,7 @@ async function persistActorSession(input2) {
   if (deps.taskLinkStore) {
     await deps.taskLinkStore.createSessionTaskLink({
       childSessionId: sessionId,
-      id: `tasklink_${(0, import_node_crypto47.randomUUID)()}`,
+      id: `tasklink_${(0, import_node_crypto48.randomUUID)()}`,
       // rootWorkflowRunId 刻意留空。**经验证的事实**（不是猜测）：该列声明为
       // `root_workflow_run_id text references workflow_run(id)`（migration 0007，
       // 见 session_task_link 建表），指向 **legacy** workflow_run 表，而 workflow run 的记录在
@@ -571844,11 +572098,11 @@ function actorSessionRefOf(event) {
     return event.actor;
   return void 0;
 }
-var import_node_crypto47, validateFn;
+var import_node_crypto48, validateFn;
 var init_dynamic_workflow_run_launch = __esm({
   "../bootstrap/dist/app/dynamic-workflow-run-launch.js"() {
     "use strict";
-    import_node_crypto47 = require("node:crypto");
+    import_node_crypto48 = require("node:crypto");
     init_dist();
     init_model_selection();
     init_dist25();
@@ -573210,17 +573464,17 @@ function compileProgram(scriptText, workflow) {
     // 若让 harness 哈希「它看到的文本」，lowered 路径落库的就是 lowered 函数体的哈希，
     // 而 resume 比对的是作者原文 —— 比对对象会静默错位。本函数从同一次编译里同时产出
     // lowered 与 hash，两者按构造自洽。
-    scriptHash: (0, import_node_crypto48.createHash)("sha256").update(scriptText, "utf8").digest("hex")
+    scriptHash: (0, import_node_crypto49.createHash)("sha256").update(scriptText, "utf8").digest("hex")
   };
 }
 function mintRunId() {
-  return `dwfrun-${(0, import_node_crypto48.randomUUID)()}`;
+  return `dwfrun-${(0, import_node_crypto49.randomUUID)()}`;
 }
-var import_node_crypto48, RESUME_DIAGNOSTICS_MAX_CHARS;
+var import_node_crypto49, RESUME_DIAGNOSTICS_MAX_CHARS;
 var init_dynamic_workflow_run_submit = __esm({
   "../bootstrap/dist/app/dynamic-workflow-run-submit.js"() {
     "use strict";
-    import_node_crypto48 = require("node:crypto");
+    import_node_crypto49 = require("node:crypto");
     init_dist25();
     init_model_selection();
     init_dynamic_workflow_import();
@@ -573895,7 +574149,7 @@ function createDynamicWorkflowSnippetService(deps) {
         cwd: request.cwd,
         declaredRunCommands: new Set(worldRun2.commands)
       };
-      const runId = `dwfeval-${(0, import_node_crypto49.randomUUID)()}`;
+      const runId = `dwfeval-${(0, import_node_crypto50.randomUUID)()}`;
       const childSpawn = dynamicWorkflowChildSpawn();
       const settlement = await runWorkflowScript({
         askSpecs,
@@ -573986,11 +574240,11 @@ function createSnippetDriver(worldReadDeps, onEvent) {
     emit: onEvent
   };
 }
-var import_node_crypto49, MAX_LOGS, MAX_LOG_CHARS, MAX_ARTIFACT_BYTES, validateFn2;
+var import_node_crypto50, MAX_LOGS, MAX_LOG_CHARS, MAX_ARTIFACT_BYTES, validateFn2;
 var init_dynamic_workflow_snippet_service = __esm({
   "../bootstrap/dist/app/dynamic-workflow-snippet-service.js"() {
     "use strict";
-    import_node_crypto49 = require("node:crypto");
+    import_node_crypto50 = require("node:crypto");
     init_dist25();
     init_dist29();
     init_dynamic_workflow_run_launch();
@@ -574158,7 +574412,7 @@ var init_workflow_actor_tools = __esm({
 // ../bootstrap/dist/app/node-repl-browser-broker.js
 function createNodeReplBrowserBroker(input2) {
   const socketPath = createSocketPath(input2.platform ?? process.platform);
-  const token2 = (0, import_node_crypto50.randomBytes)(32).toString("hex");
+  const token2 = (0, import_node_crypto51.randomBytes)(32).toString("hex");
   const server2 = (0, import_node_net3.createServer)((socket) => {
     handleSocket(socket, { ...input2, token: token2 }).catch((error62) => {
       input2.logger.warn("Node REPL browser broker request failed", {
@@ -574210,13 +574464,13 @@ function injectNodeReplBrowserBroker(servers, broker) {
   };
 }
 function createSocketPath(platform4) {
-  const id = (0, import_node_crypto50.randomUUID)();
-  return platform4 === "win32" ? `\\\\.\\pipe\\zcode-node-repl-${id}` : (0, import_node_path114.join)((0, import_node_os32.tmpdir)(), `znr-${id}.sock`);
+  const id = (0, import_node_crypto51.randomUUID)();
+  return platform4 === "win32" ? `\\\\.\\pipe\\zcode-node-repl-${id}` : (0, import_node_path115.join)((0, import_node_os32.tmpdir)(), `znr-${id}.sock`);
 }
 async function handleSocket(socket, input2) {
   const abortController = new AbortController();
   let completed = false;
-  let requestId = (0, import_node_crypto50.randomUUID)();
+  let requestId = (0, import_node_crypto51.randomUUID)();
   socket.on("error", (error62) => {
     if (!completed)
       abortController.abort();
@@ -574263,7 +574517,7 @@ function respond(socket, response) {
 function authorizeRequest(request, input2) {
   const actual = Buffer.from(request.token);
   const expected = Buffer.from(input2.token);
-  if (actual.length !== expected.length || !(0, import_node_crypto50.timingSafeEqual)(actual, expected)) {
+  if (actual.length !== expected.length || !(0, import_node_crypto51.timingSafeEqual)(actual, expected)) {
     throw new Error("Node REPL browser broker request is not authorized");
   }
   if (request.runtimeScope === "subagent") {
@@ -574333,15 +574587,15 @@ async function closeServer2(server2) {
     server2.close((error62) => error62 ? reject(error62) : resolve55());
   });
 }
-var import_node_crypto50, import_promises54, import_node_net3, import_node_os32, import_node_path114, NODE_REPL_MCP_SERVER_NAME, MAX_REQUEST_BYTES, UUID_PATTERN2;
+var import_node_crypto51, import_promises54, import_node_net3, import_node_os32, import_node_path115, NODE_REPL_MCP_SERVER_NAME, MAX_REQUEST_BYTES, UUID_PATTERN2;
 var init_node_repl_browser_broker = __esm({
   "../bootstrap/dist/app/node-repl-browser-broker.js"() {
     "use strict";
-    import_node_crypto50 = require("node:crypto");
+    import_node_crypto51 = require("node:crypto");
     import_promises54 = require("node:fs/promises");
     import_node_net3 = require("node:net");
     import_node_os32 = require("node:os");
-    import_node_path114 = require("node:path");
+    import_node_path115 = require("node:path");
     init_src3();
     NODE_REPL_MCP_SERVER_NAME = "node_repl";
     MAX_REQUEST_BYTES = 1024 * 1024;
@@ -574420,7 +574674,7 @@ async function loadZCodeCustomCommand(options2) {
   });
 }
 function createCustomCommandDiscovery(options2) {
-  const workingDirectory = (0, import_node_path115.resolve)(options2.workingDirectory ?? process.cwd());
+  const workingDirectory = (0, import_node_path116.resolve)(options2.workingDirectory ?? process.cwd());
   const configResult = createConfig({
     env: options2.env,
     projectConfigPath: options2.projectConfigPath,
@@ -574449,11 +574703,11 @@ function createCustomCommandDiscovery(options2) {
 function normalizeCommandName2(name21) {
   return name21.trim().replace(/^\/+/, "").toLowerCase();
 }
-var import_node_path115;
+var import_node_path116;
 var init_custom_commands = __esm({
   "../bootstrap/dist/custom-commands.js"() {
     "use strict";
-    import_node_path115 = require("node:path");
+    import_node_path116 = require("node:path");
     init_config3();
     init_commands3();
     init_plugins3();
@@ -574600,13 +574854,13 @@ function assertShellExpansionContextAvailable(input2) {
 function inferPluginContext(command) {
   if (command.metadata.source !== "plugin")
     return void 0;
-  if ((0, import_node_path116.basename)(command.metadata.rootPath) !== "commands")
+  if ((0, import_node_path117.basename)(command.metadata.rootPath) !== "commands")
     return void 0;
-  const rootPath = (0, import_node_path116.dirname)(command.metadata.rootPath);
+  const rootPath = (0, import_node_path117.dirname)(command.metadata.rootPath);
   return {
     dataPath: rootPath,
-    id: (0, import_node_path116.basename)(rootPath),
-    name: (0, import_node_path116.basename)(rootPath),
+    id: (0, import_node_path117.basename)(rootPath),
+    name: (0, import_node_path117.basename)(rootPath),
     rootPath
   };
 }
@@ -574622,11 +574876,11 @@ function formatShellExpansionError(command, shellCommand, result) {
 function trimPreview(value2) {
   return value2.trim().slice(0, 2e3);
 }
-var import_node_path116, DEFAULT_SHELL_EXPANSION_TIMEOUT_MS, DEFAULT_SHELL_EXPANSION_OUTPUT_BYTES, INLINE_SHELL_PATTERN2, FENCED_SHELL_PATTERN2, SHELL_CONTEXT_VARIABLE_PATTERN;
+var import_node_path117, DEFAULT_SHELL_EXPANSION_TIMEOUT_MS, DEFAULT_SHELL_EXPANSION_OUTPUT_BYTES, INLINE_SHELL_PATTERN2, FENCED_SHELL_PATTERN2, SHELL_CONTEXT_VARIABLE_PATTERN;
 var init_custom_command_shell_expansion = __esm({
   "../bootstrap/dist/custom-command-shell-expansion.js"() {
     "use strict";
-    import_node_path116 = require("node:path");
+    import_node_path117 = require("node:path");
     DEFAULT_SHELL_EXPANSION_TIMEOUT_MS = 3e4;
     DEFAULT_SHELL_EXPANSION_OUTPUT_BYTES = 128 * 1024;
     INLINE_SHELL_PATTERN2 = /!`([^`]*)`/gu;
@@ -574797,7 +575051,7 @@ function resolveZCodeBuiltinPromptCommand(input2, options2 = {}) {
     const workingDirectory = options2.workingDirectory ?? process.cwd();
     return buildInitAgentsPrompt({
       args: invocation.args,
-      targetPath: (0, import_node_path117.join)(workingDirectory, "AGENTS.md"),
+      targetPath: (0, import_node_path118.join)(workingDirectory, "AGENTS.md"),
       workingDirectory
     });
   }
@@ -574822,14 +575076,14 @@ function parseBuiltinPromptCommandInvocation(input2) {
 function buildInitAgentsPrompt(params) {
   const additionalInstructions = params.args ? ["", "Additional user instructions supplied with /init:", "```text", params.args, "```"].join("\n") : "";
   return [
-    "You are running ZCode's built-in /init command.",
+    "You are running Coda's built-in /init command.",
     "",
-    "Your task is to create or update a concise workspace instruction file for future ZCode agents.",
+    "Your task is to create or update a concise workspace instruction file for future Coda agents.",
     "",
     "Target:",
     `- Workspace directory: ${params.workingDirectory}`,
     `- Instruction file: ${params.targetPath}`,
-    `- Existing hidden instruction candidates: ${(0, import_node_path117.join)(params.workingDirectory, ".zcode", "AGENTS.md")} and ${(0, import_node_path117.join)(params.workingDirectory, ".agents", "AGENTS.md")}`,
+    `- Existing hidden instruction candidates: ${(0, import_node_path118.join)(params.workingDirectory, ".zcode", "AGENTS.md")} and ${(0, import_node_path118.join)(params.workingDirectory, ".agents", "AGENTS.md")}`,
     "- File name must be exactly AGENTS.md.",
     "- This command targets the current workspace only. Do not write ~/.zcode/AGENTS.md.",
     additionalInstructions,
@@ -574840,7 +575094,7 @@ function buildInitAgentsPrompt(params) {
     "3. If AGENTS.md already exists, read it first and update it with Edit instead of replacing it wholesale.",
     "4. If AGENTS.md does not exist, create it at the workspace root.",
     "5. Keep the file practical and short enough for future agents to read quickly.",
-    "6. Include only project-specific facts future ZCode agents would otherwise miss.",
+    "6. Include only project-specific facts future Coda agents would otherwise miss.",
     "7. Ask the user only if a repository-specific decision cannot be inferred and would materially change the file.",
     "",
     "Recommended AGENTS.md content:",
@@ -574854,11 +575108,11 @@ function buildInitAgentsPrompt(params) {
     "After creating or editing AGENTS.md, summarize the main sections you wrote and mention the file path."
   ].join("\n");
 }
-var import_node_path117, BUILTIN_PROMPT_COMMAND_PATTERN, INIT_COMMAND_NAME;
+var import_node_path118, BUILTIN_PROMPT_COMMAND_PATTERN, INIT_COMMAND_NAME;
 var init_builtin_prompt_command = __esm({
   "../bootstrap/dist/builtin-prompt-command.js"() {
     "use strict";
-    import_node_path117 = require("node:path");
+    import_node_path118 = require("node:path");
     init_builtin_workflow_command();
     BUILTIN_PROMPT_COMMAND_PATTERN = /^\/([^\s]+)(?:\s+([\s\S]*))?$/;
     INIT_COMMAND_NAME = "init";
@@ -574867,11 +575121,11 @@ var init_builtin_prompt_command = __esm({
 
 // ../bootstrap/dist/subagents.js
 async function loadZCodeAgentProfiles(input2) {
-  const migration = await migrateUserSubagentMarkdown((0, import_node_path118.join)(input2.storageRoot, "agents"));
-  await migrateSubagentStateFile((0, import_node_path118.join)(input2.storageRoot, "v2", "agents-state.json"));
+  const migration = await migrateUserSubagentMarkdown((0, import_node_path119.join)(input2.storageRoot, "agents"));
+  await migrateSubagentStateFile((0, import_node_path119.join)(input2.storageRoot, "v2", "agents-state.json"));
   const roots = [
-    { path: (0, import_node_path118.join)(input2.storageRoot, "agents"), source: "user" },
-    { path: (0, import_node_path118.join)(input2.workingDirectory, ".zcode", "agents"), source: "project" }
+    { path: (0, import_node_path119.join)(input2.storageRoot, "agents"), source: "user" },
+    { path: (0, import_node_path119.join)(input2.workingDirectory, ".zcode", "agents"), source: "project" }
   ];
   const diagnostics = [];
   for (const failure4 of migration.failures) {
@@ -574890,7 +575144,7 @@ async function loadZCodeAgentProfiles(input2) {
   const profiles = [];
   for (const root3 of roots) {
     for (const filePath of listMarkdownFiles(root3.path)) {
-      const content = (0, import_node_fs45.readFileSync)(filePath, "utf8");
+      const content = (0, import_node_fs46.readFileSync)(filePath, "utf8");
       const result = parseAgentProfileFromMarkdown({
         content,
         path: filePath,
@@ -574945,7 +575199,7 @@ function loadPluginAgentProfiles(input2) {
       continue;
     const agents = plugin.components.find((group) => group.kind === "agent")?.items ?? [];
     for (const agent of agents) {
-      const filePath = (0, import_node_path118.join)(plugin.rootPath, "agents", `${agent.name}.md`);
+      const filePath = (0, import_node_path119.join)(plugin.rootPath, "agents", `${agent.name}.md`);
       const result = parsePluginAgentProfile({ filePath, logger: input2.logger, plugin });
       if (result.diagnostic)
         diagnostics.push(result.diagnostic);
@@ -574993,7 +575247,7 @@ function loadPluginAgentProfiles(input2) {
 }
 function parsePluginAgentProfile(input2) {
   try {
-    const content = (0, import_node_fs45.readFileSync)(input2.filePath, "utf8");
+    const content = (0, import_node_fs46.readFileSync)(input2.filePath, "utf8");
     const result = parseAgentProfileFromMarkdown({
       content,
       path: input2.filePath,
@@ -575049,7 +575303,7 @@ function countBareProfileNames(parsedProfiles) {
 }
 function readAgentState(storageRoot) {
   try {
-    const raw = (0, import_node_fs45.readFileSync)((0, import_node_path118.join)(storageRoot, "v2", "agents-state.json"), "utf8");
+    const raw = (0, import_node_fs46.readFileSync)((0, import_node_path119.join)(storageRoot, "v2", "agents-state.json"), "utf8");
     const parsed = JSON.parse(raw);
     return {
       pluginAgentModelSelectionOverrides: parsePluginSubagentModelSelectionOverrides(parsed.pluginAgentModelSelectionOverrides),
@@ -575086,13 +575340,13 @@ function isDisabledUserProfile(profile, disabledAgentIds) {
   }));
 }
 function listMarkdownFiles(root3) {
-  if (!(0, import_node_fs45.existsSync)(root3))
+  if (!(0, import_node_fs46.existsSync)(root3))
     return [];
-  if (!(0, import_node_fs45.statSync)(root3).isDirectory())
+  if (!(0, import_node_fs46.statSync)(root3).isDirectory())
     return [];
   const result = [];
-  for (const entry of (0, import_node_fs45.readdirSync)(root3, { withFileTypes: true })) {
-    const path6 = (0, import_node_path118.join)(root3, entry.name);
+  for (const entry of (0, import_node_fs46.readdirSync)(root3, { withFileTypes: true })) {
+    const path6 = (0, import_node_path119.join)(root3, entry.name);
     if (entry.isDirectory()) {
       result.push(...listMarkdownFiles(path6));
       continue;
@@ -575103,12 +575357,12 @@ function listMarkdownFiles(root3) {
   }
   return result.sort((left, right) => left.localeCompare(right));
 }
-var import_node_fs45, import_node_path118, RESERVED_AGENT_NAMES;
+var import_node_fs46, import_node_path119, RESERVED_AGENT_NAMES;
 var init_subagents = __esm({
   "../bootstrap/dist/subagents.js"() {
     "use strict";
-    import_node_fs45 = require("node:fs");
-    import_node_path118 = require("node:path");
+    import_node_fs46 = require("node:fs");
+    import_node_path119 = require("node:path");
     init_node();
     init_dist26();
     init_src3();
@@ -575411,7 +575665,7 @@ async function createZCodeApp(options2) {
   const appVersion = options2.version ?? "0.0.0";
   const sessionId = options2.sessionId ?? createSessionId();
   const traceContext = options2.traceContext ?? createRootTraceContext({ sessionId });
-  const workingDirectory = (0, import_node_path119.resolve)(options2.runtimeConfig?.workingDirectory ?? process.cwd());
+  const workingDirectory = (0, import_node_path120.resolve)(options2.runtimeConfig?.workingDirectory ?? process.cwd());
   const configResult = resolveEffectiveConfigResult(createConfig({
     env: options2.env,
     projectConfigPath: options2.projectConfigPath,
@@ -575498,7 +575752,7 @@ async function createZCodeApp(options2) {
       builtInMcpServers,
       pluginRuntimeFeatures,
       builtInSubagentModelSelectionOverrides: zcodeSubagentProfileOutcome.builtInModelSelectionOverrides,
-      subagentOutputRootDir: (0, import_node_path119.join)(cliStorageRoot, "agents"),
+      subagentOutputRootDir: (0, import_node_path120.join)(cliStorageRoot, "agents"),
       subagentProfiles,
       storageRoot,
       workingDirectory,
@@ -575572,10 +575826,10 @@ async function createZCodeApp(options2) {
     });
     const inputHistoryStore = options2.inputHistoryStore ?? asInputHistoryStore(sessionStore);
     const artifactStore = options2.artifactStore ?? createNodeToolArtifactStore({
-      imageCacheRootDir: (0, import_node_path119.join)(storageRoot, "cli", "image-cache"),
-      pdfCacheRootDir: (0, import_node_path119.join)(storageRoot, "cli", "pdf-cache"),
-      rootDir: (0, import_node_path119.join)(storageRoot, "cli", "artifacts"),
-      videoCacheRootDir: (0, import_node_path119.join)(storageRoot, "cli", "video-cache")
+      imageCacheRootDir: (0, import_node_path120.join)(storageRoot, "cli", "image-cache"),
+      pdfCacheRootDir: (0, import_node_path120.join)(storageRoot, "cli", "pdf-cache"),
+      rootDir: (0, import_node_path120.join)(storageRoot, "cli", "artifacts"),
+      videoCacheRootDir: (0, import_node_path120.join)(storageRoot, "cli", "video-cache")
     });
     const imageProcessorPort = options2.imageProcessorPort ?? createJimpImageProcessorAdapter();
     const messageEnabled = isMessageEnabled(options2.env ?? process.env);
@@ -575608,7 +575862,7 @@ async function createZCodeApp(options2) {
         noProxy: configResult.config.network.noProxy,
         caCertFile: configResult.config.network.caCertFile
       },
-      outputRootDir: (0, import_node_path119.join)(storageRoot, "cli", "exec"),
+      outputRootDir: (0, import_node_path120.join)(storageRoot, "cli", "exec"),
       processEnv: options2.env ?? process.env
     });
     const ownsExecutionPort = options2.executionPort === void 0;
@@ -576173,7 +576427,7 @@ async function createZCodeApp(options2) {
           }
           return { kind: "chunked" };
         }
-        if ((0, import_node_path119.isAbsolute)(resolved.ref)) {
+        if ((0, import_node_path120.isAbsolute)(resolved.ref)) {
           return {
             kind: "local_path",
             path: resolved.ref,
@@ -576293,11 +576547,11 @@ async function createZCodeApp(options2) {
     throw error62;
   }
 }
-var import_node_path119;
+var import_node_path120;
 var init_create_app = __esm({
   "../bootstrap/dist/app/create-app.js"() {
     "use strict";
-    import_node_path119 = require("node:path");
+    import_node_path120 = require("node:path");
     init_storage2();
     init_logging();
     init_config3();
@@ -576649,7 +576903,7 @@ function createStandaloneAccountIdentityFromSecret(secret) {
   const normalized = secret.trim();
   if (!normalized)
     throw new Error("Standalone Account Secret \u4E0D\u80FD\u4E3A\u7A7A");
-  return `key-${(0, import_node_crypto51.createHash)("sha256").update(normalized).digest("hex").slice(0, 24)}`;
+  return `key-${(0, import_node_crypto52.createHash)("sha256").update(normalized).digest("hex").slice(0, 24)}`;
 }
 async function readStandaloneAccountProviderConfigSnapshot(credentialStore, env, config2) {
   const catalog = await readStandaloneCodingPlanCatalog(env, config2);
@@ -576720,11 +576974,11 @@ function createStandaloneProviderRuntimeHeadersPort(credentialStore, env) {
     }
   };
 }
-var import_node_crypto51;
+var import_node_crypto52;
 var init_standalone_account_provider_runtime = __esm({
   "../bootstrap/dist/app/standalone-account-provider-runtime.js"() {
     "use strict";
-    import_node_crypto51 = require("node:crypto");
+    import_node_crypto52 = require("node:crypto");
     init_src2();
     init_src4();
   }
@@ -576967,7 +577221,7 @@ async function persistStandaloneCodingPlanConnection(input2) {
     [standaloneAccountIdentityCredentialKey(providerId)]: input2.accountIdentity,
     [credentialKey]: input2.apiKey
   });
-  const path6 = input2.personalProviderConfigPath ?? input2.env[ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]?.trim() ?? (0, import_node_path120.join)((0, import_node_path120.dirname)(input2.credentialStore.filePath), PERSONAL_PROVIDER_CONFIG_FILE_NAME);
+  const path6 = input2.personalProviderConfigPath ?? input2.env[ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]?.trim() ?? (0, import_node_path121.join)((0, import_node_path121.dirname)(input2.credentialStore.filePath), PERSONAL_PROVIDER_CONFIG_FILE_NAME);
   const personalRepository = new NodePersonalProviderConfigRepository({
     filePath: path6,
     importLegacy: () => readLegacyCliPersonalProviderConfig({}),
@@ -577014,7 +577268,7 @@ async function resolveCodingPlanApiKey(input2) {
     family: input2.family
   }, { signal: input2.signal });
 }
-var import_node_path120, import_promises56, DEFAULT_LOGIN_TIMEOUT_MS, ZCodeCliLoginError;
+var import_node_path121, import_promises56, DEFAULT_LOGIN_TIMEOUT_MS, ZCodeCliLoginError;
 var init_auth_login = __esm({
   "../bootstrap/dist/auth-login.js"() {
     "use strict";
@@ -577024,7 +577278,7 @@ var init_auth_login = __esm({
     init_src3();
     init_src4();
     init_legacy_cli_personal_provider_config_importer();
-    import_node_path120 = require("node:path");
+    import_node_path121 = require("node:path");
     init_standalone_account_provider_runtime();
     init_auth_login_abort();
     import_promises56 = require("node:timers/promises");
@@ -577057,7 +577311,7 @@ async function startProcessProviderRegistryRuntime(env, options2 = {}) {
       zcodeBuiltinFilePath: bundledFile,
       zcodeBuiltinActiveFilePath: paths.zcodeBuiltinFilePath,
       zcodeBuiltinRemote: {
-        controlFilePath: (0, import_node_path121.join)((0, import_node_path121.dirname)(paths.zcodeBuiltinFilePath), "zcode-builtin-refresh.json"),
+        controlFilePath: (0, import_node_path122.join)((0, import_node_path122.dirname)(paths.zcodeBuiltinFilePath), "zcode-builtin-refresh.json"),
         resolveEndpointKey: () => resolveRuntimeZCodeEndpointOrigin(env),
         fetchRelease: (endpointOrigin, signal) => downloadZCodeBuiltinRelease({
           endpointOrigin,
@@ -577174,13 +577428,13 @@ function parseProcessAccountProviderConfigSnapshot(input2) {
     ...input2.states ? { states: input2.states } : {}
   });
 }
-var import_node_path121;
+var import_node_path122;
 var init_process_provider_registry_runtime = __esm({
   "../bootstrap/dist/app/process-provider-registry-runtime.js"() {
     "use strict";
     init_src2();
     init_src3();
-    import_node_path121 = require("node:path");
+    import_node_path122 = require("node:path");
     init_src4();
     init_auth();
     init_legacy_cli_personal_provider_config_importer();
@@ -577190,8 +577444,8 @@ var init_process_provider_registry_runtime = __esm({
 
 // ../bootstrap/dist/zcode-protocol/storage-startup.js
 async function openProtocolStartupStorage(options2) {
-  const attemptId = (0, import_node_crypto52.randomUUID)();
-  const databaseId = (0, import_node_crypto52.createHash)("sha256").update(options2.dbPath).digest("hex");
+  const attemptId = (0, import_node_crypto53.randomUUID)();
+  const databaseId = (0, import_node_crypto53.createHash)("sha256").update(options2.dbPath).digest("hex");
   let sequence = 0;
   let failedReported = false;
   const report = async (progress) => {
@@ -577275,8 +577529,8 @@ async function prepareProtocolStartupStorage(options2) {
         method: "startup/storageState",
         params: {
           schemaVersion: 1,
-          attemptId: (0, import_node_crypto52.randomUUID)(),
-          databaseId: (0, import_node_crypto52.createHash)("sha256").update(options2.dbPath).digest("hex"),
+          attemptId: (0, import_node_crypto53.randomUUID)(),
+          databaseId: (0, import_node_crypto53.createHash)("sha256").update(options2.dbPath).digest("hex"),
           databaseKind: "session",
           sequence: 1,
           phase: "failed",
@@ -577299,11 +577553,11 @@ async function prepareProtocolStartupStorage(options2) {
     }
   }
 }
-var import_node_crypto52;
+var import_node_crypto53;
 var init_storage_startup = __esm({
   "../bootstrap/dist/zcode-protocol/storage-startup.js"() {
     "use strict";
-    import_node_crypto52 = require("node:crypto");
+    import_node_crypto53 = require("node:crypto");
     init_storage2();
     init_src3();
   }
@@ -578723,7 +578977,7 @@ var init_conversation_telemetry_facts = __esm({
 });
 
 // ../bootstrap/dist/zcode-protocol-v4/local-ttft.js
-var import_node_crypto53, LocalTtftRecorder;
+var import_node_crypto54, LocalTtftRecorder;
 var init_local_ttft = __esm({
   "../bootstrap/dist/zcode-protocol-v4/local-ttft.js"() {
     "use strict";
@@ -578731,13 +578985,13 @@ var init_local_ttft = __esm({
     init_local_ttft_clock();
     init_dist();
     init_conversation_telemetry_facts();
-    import_node_crypto53 = require("node:crypto");
+    import_node_crypto54 = require("node:crypto");
     init_zcode_protocol_v4();
     LocalTtftRecorder = class {
       now;
       onDrop;
       onCheckpoint;
-      instanceId = (0, import_node_crypto53.randomUUID)();
+      instanceId = (0, import_node_crypto54.randomUUID)();
       clockWatch;
       preparationSubscriptions = /* @__PURE__ */ new Map();
       normalizer = new ConversationTelemetryFactNormalizer();
@@ -579087,11 +579341,11 @@ function sameBytes(left, right) {
   }
   return true;
 }
-var import_node_crypto54, AttachmentUploadRegistry;
+var import_node_crypto55, AttachmentUploadRegistry;
 var init_attachment_upload_registry = __esm({
   "../bootstrap/dist/zcode-protocol-v4/attachment-upload-registry.js"() {
     "use strict";
-    import_node_crypto54 = require("node:crypto");
+    import_node_crypto55 = require("node:crypto");
     init_zcode_protocol_v4();
     AttachmentUploadRegistry = class {
       options;
@@ -579245,7 +579499,7 @@ var init_attachment_upload_registry = __esm({
         if (upload.chunks.length !== upload.metadata.totalChunks || upload.receivedBytes !== upload.metadata.totalBytes) {
           throw new Error("fault.attachment.uploadIncomplete");
         }
-        const hash2 = (0, import_node_crypto54.createHash)("sha256");
+        const hash2 = (0, import_node_crypto55.createHash)("sha256");
         for (const chunk of upload.chunks)
           hash2.update(chunk);
         if (`sha256:${hash2.digest("hex")}` !== upload.metadata.checksum) {
@@ -586641,16 +586895,13 @@ var init_v4_gateway = __esm({
           }
           for (const item of removedQueueItems) {
             const commandId = item.sourceCommandId;
-            this.inbox.releaseLiveInput(
-              { sessionId, commandId },
-              discardReason === "user_removed" ? {
-                commandId,
-                status: "failed",
-                reasonCode: "fault.command.inputCancelled",
-                message: "Input was cancelled before it entered the transcript.",
-                revisionAtDecision: 0
-              } : void 0
-            );
+            this.inbox.releaseLiveInput({ sessionId, commandId }, discardReason === "user_removed" ? {
+              commandId,
+              status: "failed",
+              reasonCode: "fault.command.inputCancelled",
+              message: "Input was cancelled before it entered the transcript.",
+              revisionAtDecision: 0
+            } : void 0);
           }
         }
         if (event.type === SessionEventType.SessionInputPromoted) {
@@ -591546,7 +591797,7 @@ function createProviderRuntimeHeadersPort(context3, workspace) {
       return true;
     },
     async refreshBeforeModelRequest(input2) {
-      const requestId = `${input2.sessionId}:provider-runtime-headers:${(0, import_node_crypto55.randomUUID)()}`;
+      const requestId = `${input2.sessionId}:provider-runtime-headers:${(0, import_node_crypto56.randomUUID)()}`;
       let result;
       try {
         result = await context3.requestClient(zcodeProtocolMethods.interactionRequestProviderRuntimeHeaders, {
@@ -591591,11 +591842,11 @@ function createProviderRuntimeHeadersPort(context3, workspace) {
     }
   };
 }
-var import_node_crypto55, PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS, CLIENT_REQUEST_TIMEOUT_CODE;
+var import_node_crypto56, PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS, CLIENT_REQUEST_TIMEOUT_CODE;
 var init_provider_runtime_headers = __esm({
   "../bootstrap/dist/zcode-protocol/provider-runtime-headers.js"() {
     "use strict";
-    import_node_crypto55 = require("node:crypto");
+    import_node_crypto56 = require("node:crypto");
     init_src3();
     init_server_types();
     PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS = 18e4;
@@ -592450,7 +592701,8 @@ function createProtocolAutomationPort(context3, resolveOwnSession) {
           // workspace 仍由 protocol server 从当前 session 注入。
           ...runtimeModelSelection ? { modelSelection: runtimeModelSelection } : {},
           ...runtimeMode ? { mode: runtimeMode === "auto" ? "build" : runtimeMode } : {},
-          ...createContext3?.sessionId ? { targetTaskId: createContext3.sessionId } : {},
+          // 工具上下文缺省 sessionId 时，沿用绑定校验的归属会话，避免任务丢失目标。
+          ...ownSessionId ? { targetTaskId: ownSessionId } : {},
           ...activeSession?.activeBotDeliveryTarget ? { botDeliveryTarget: activeSession.activeBotDeliveryTarget } : {},
           ...hasIntervalCarrier ? {
             // 新建 carrier 不透传有限上限；create 协议没有 maxRuns=null 清除语义。
@@ -592703,7 +592955,7 @@ function buildBrowserRequestContext(context3, input2) {
   const remoteSessionId = record3.workspace.remoteSessionId?.trim() || void 0;
   const workspacePath = record3.workspace.workspacePath;
   return {
-    requestId: (0, import_node_crypto56.randomUUID)(),
+    requestId: (0, import_node_crypto57.randomUUID)(),
     sessionId: input2.sessionId,
     ...input2.turnId ?? input2.traceContext?.turnId ? { turnId: String(input2.turnId ?? input2.traceContext?.turnId) } : {},
     // workspacePath 可能在不同 remote workspace 中相同，隔离 key 必须优先使用
@@ -592722,11 +592974,11 @@ function buildRequestOptions(traceContext, signal) {
     ...traceContext ? { trace: protocolTraceFromTraceContext(traceContext) } : {}
   };
 }
-var import_node_crypto56;
+var import_node_crypto57;
 var init_browser_control_broker = __esm({
   "../bootstrap/dist/zcode-protocol/browser-control-broker.js"() {
     "use strict";
-    import_node_crypto56 = require("node:crypto");
+    import_node_crypto57 = require("node:crypto");
     init_src3();
     init_server_types();
   }
@@ -593946,6 +594198,62 @@ async function listSessions2(context3, rawParams) {
   }
   return { sessions: sessions2 };
 }
+async function rebindSessionWorkspace2(context3, rawParams) {
+  const params = parseParams(zcodeSessionRebindWorkspaceParamsSchema, rawParams);
+  const store = context3.deps.sessionStore;
+  const rebind = store?.rebindSessionWorkspace?.bind(store);
+  const sessionId = params.sessionId;
+  if (!store || !rebind) {
+    throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session store does not support workspace rebind: ${params.sessionId}`);
+  }
+  const persisted = await store.getSession(sessionId);
+  if (!persisted) {
+    throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session not found: ${params.sessionId}`);
+  }
+  const target = params.workspace;
+  const targetKey = target.workspaceIdentity?.trim() || target.workspacePath;
+  const previousWorkspaceKey = persisted.workspaceID?.trim() || persisted.path || persisted.directory;
+  const live = context3.sessions.get(sessionId);
+  let closedActiveSession = false;
+  if (live) {
+    const facts = context3.sessionResidentPool?.readResidencyFacts(sessionId);
+    if (facts?.hasResidencyBlockingWork || facts?.hasPendingInteractions) {
+      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session is busy: ${params.sessionId}`);
+    }
+    const closed = await closeSession(context3, {
+      sessionId: params.sessionId,
+      expectedPersistence: live.persistence
+    });
+    closedActiveSession = closed.closed;
+  }
+  if (previousWorkspaceKey !== targetKey) {
+    const updated = await rebind({
+      sessionID: sessionId,
+      expectedWorkspaceID: persisted.workspaceID ?? null,
+      expectedDirectory: persisted.directory,
+      expectedPath: persisted.path ?? null,
+      projectID: projectIdFromDirectory2(target.workspacePath),
+      workspaceID: targetKey,
+      workspacePath: target.workspacePath,
+      timeUpdated: Date.now()
+    });
+    if (!updated) {
+      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session workspace changed concurrently: ${params.sessionId}`);
+    }
+  }
+  const session = await store.getSession(sessionId) ?? persisted;
+  return {
+    session: mapSessionInfo({
+      session,
+      workspace: buildWorkspaceRef({
+        workspacePath: target.workspacePath,
+        workspaceIdentity: target.workspaceIdentity
+      })
+    }),
+    closedActiveSession,
+    previousWorkspaceKey
+  };
+}
 async function listSessionSubagents(context3, rawParams, persistedMessages) {
   const params = parseParams(zcodeSessionSubagentsParamsSchema, rawParams ?? {});
   const store = context3.deps.sessionStore;
@@ -594065,7 +594373,8 @@ async function readSession(context3, rawParams) {
   record3.deliveryKind = params.deliveryKind ?? record3.deliveryKind;
   return await snapshot(context3, record3, void 0, {
     messageLimit: params.messageLimit,
-    modelAvailability: "current"
+    // 调用方可以要全量模型清单（模型选择面板），默认维持只带当前模型的省流行为。
+    modelAvailability: params.modelAvailability ?? "current"
   });
 }
 async function readSessionContextUsage(context3, sessionId, persistedMessages) {
@@ -596321,7 +596630,7 @@ async function inspectZCodeSkill(options2) {
   };
 }
 async function createSkillDiscovery(options2) {
-  const workingDirectory = (0, import_node_path122.resolve)(options2.workingDirectory ?? process.cwd());
+  const workingDirectory = (0, import_node_path123.resolve)(options2.workingDirectory ?? process.cwd());
   const configResult = createConfig({
     env: options2.env,
     projectConfigPath: options2.projectConfigPath,
@@ -596358,11 +596667,11 @@ async function createSkillDiscovery(options2) {
     workingDirectory
   };
 }
-var import_node_path122;
+var import_node_path123;
 var init_skills4 = __esm({
   "../bootstrap/dist/skills.js"() {
     "use strict";
-    import_node_path122 = require("node:path");
+    import_node_path123 = require("node:path");
     init_config3();
     init_skills2();
     init_bundled_skills();
@@ -596953,7 +597262,7 @@ async function readUserHooks(path6) {
   }
 }
 function normalizeTarget(input2) {
-  const workspacePath = (0, import_node_path123.resolve)(input2.workspacePath);
+  const workspacePath = (0, import_node_path124.resolve)(input2.workspacePath);
   return {
     workspacePath,
     workspaceIdentity: input2.workspaceIdentity?.trim() || workspacePath,
@@ -596972,12 +597281,12 @@ function isRecord51(value2) {
 function isNodeError6(error62, code) {
   return error62 instanceof Error && "code" in error62 && error62.code === code;
 }
-var import_promises58, import_node_path123;
+var import_promises58, import_node_path124;
 var init_workspace_hook_trust_cli = __esm({
   "../bootstrap/dist/workspace-hook-trust-cli.js"() {
     "use strict";
     import_promises58 = require("node:fs/promises");
-    import_node_path123 = require("node:path");
+    import_node_path124 = require("node:path");
     init_storage2();
     init_config3();
     init_dist();
@@ -596989,7 +597298,7 @@ var init_workspace_hook_trust_cli = __esm({
 async function grantWorkspaceHookTrustForProtocol(rawParams, dependencies) {
   const params = zcodeWorkspaceHookTrustGrantParamsSchema.parse(rawParams);
   const grant = dependencies.grant ?? grantWorkspaceHookTrust;
-  const workspaceIdentity = params.workspace.workspaceIdentity?.trim() || (0, import_node_path124.resolve)(params.workspace.workspacePath);
+  const workspaceIdentity = params.workspace.workspaceIdentity?.trim() || (0, import_node_path125.resolve)(params.workspace.workspacePath);
   const policyRejection = getPolicyRejectionReason(dependencies.policyProvider, workspaceIdentity);
   if (policyRejection) {
     return zcodeWorkspaceHookTrustGrantResultSchema.parse({
@@ -597033,11 +597342,11 @@ function toPublicReasonCode(error62) {
 function didGrantExactDeclaration(status, hookDeclarationDigest) {
   return status.items.some((item) => item.hookDeclarationDigest === hookDeclarationDigest && item.trustState === "trusted_persistent");
 }
-var import_node_path124;
+var import_node_path125;
 var init_workspace_hook_trust3 = __esm({
   "../bootstrap/dist/zcode-protocol/workspace-hook-trust.js"() {
     "use strict";
-    import_node_path124 = require("node:path");
+    import_node_path125 = require("node:path");
     init_dist();
     init_src3();
     init_workspace_hook_trust_cli();
@@ -601360,6 +601669,13 @@ var init_session_resident_pool = __esm({
           throw error62;
         }
       }
+      /**
+       * 只读转发 host 的常驻事实：给协议操作做忙闲预检用。
+       * 不 touch、不改水位，也不参与 pool 的回收决策，因此不会影响常驻池的回收时机。
+       */
+      readResidencyFacts(sessionId) {
+        return this.host.readResidencyFacts(sessionId);
+      }
       touch(sessionId, usedAt = this.now()) {
         if (!Number.isFinite(usedAt))
           return;
@@ -601885,6 +602201,8 @@ var init_server = __esm({
             return await resumeSession(this.context, request.params);
           case zcodeProtocolMethods.sessionList:
             return await listSessions2(this.context, request.params);
+          case zcodeProtocolMethods.sessionRebindWorkspace:
+            return await rebindSessionWorkspace2(this.context, request.params);
           case zcodeProtocolMethods.sessionSubagents:
             return await listSessionSubagents(this.context, request.params);
           case zcodeProtocolMethods.sessionRead:
@@ -602451,7 +602769,7 @@ var init_runtime_cleanup = __esm({
 
 // ../bootstrap/dist/process-resource-sampler.js
 function resolveProcessInstanceToken() {
-  processInstanceToken ??= (0, import_node_crypto57.randomBytes)(8).toString("hex");
+  processInstanceToken ??= (0, import_node_crypto58.randomBytes)(8).toString("hex");
   return processInstanceToken;
 }
 function roundResourceMetric(value2) {
@@ -602555,11 +602873,11 @@ function createZCodeProcessResourceSampler(options2) {
     }
   };
 }
-var import_node_crypto57, import_node_os34, ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS, processInstanceToken, defaultTimer;
+var import_node_crypto58, import_node_os34, ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS, processInstanceToken, defaultTimer;
 var init_process_resource_sampler = __esm({
   "../bootstrap/dist/process-resource-sampler.js"() {
     "use strict";
-    import_node_crypto57 = require("node:crypto");
+    import_node_crypto58 = require("node:crypto");
     import_node_os34 = require("node:os");
     init_src3();
     ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS = ZCODE_CLI_RESOURCE_SAMPLE_INTERVAL_MS;
@@ -603173,7 +603491,7 @@ function resolveTarget(value2, cwd, userConfigPath) {
   const selected = value2?.trim();
   const identity = selected && looksLikeWorkspaceIdentity(selected) ? selected : void 0;
   return {
-    workspacePath: identity ? (0, import_node_path125.resolve)(cwd) : selected ? (0, import_node_path125.resolve)(cwd, selected) : (0, import_node_path125.resolve)(cwd),
+    workspacePath: identity ? (0, import_node_path126.resolve)(cwd) : selected ? (0, import_node_path126.resolve)(cwd, selected) : (0, import_node_path126.resolve)(cwd),
     ...identity ? { workspaceIdentity: identity } : {},
     ...userConfigPath ? { userConfigPath } : {}
   };
@@ -603227,12 +603545,12 @@ function fail(ctx, message) {
 ${USAGE}`);
   return 1;
 }
-var import_node_util11, import_node_path125, USAGE;
+var import_node_util11, import_node_path126, USAGE;
 var init_hooks_trust_command = __esm({
   "src/hooks-trust-command.ts"() {
     "use strict";
     import_node_util11 = require("node:util");
-    import_node_path125 = require("node:path");
+    import_node_path126 = require("node:path");
     USAGE = `Usage:
   zcode hooks trust status [--workspace <path-or-identity>] [--json]
   zcode hooks trust review [--workspace <path-or-identity>] [--json]
@@ -603715,10 +604033,10 @@ function resolveCliCwd(options2) {
   if (options2.requestedCwd.length === 0) {
     throw new Error(`${CWD_OPTION_LABEL} requires a non-empty path.`);
   }
-  const workingDirectory = (0, import_node_path126.resolve)(baseDirectory, options2.requestedCwd);
+  const workingDirectory = (0, import_node_path127.resolve)(baseDirectory, options2.requestedCwd);
   let stats;
   try {
-    stats = (0, import_node_fs46.statSync)(workingDirectory);
+    stats = (0, import_node_fs47.statSync)(workingDirectory);
   } catch (error62) {
     throw new Error(`${CWD_OPTION_LABEL} path is not accessible: ${workingDirectory}`, {
       cause: error62
@@ -603729,12 +604047,12 @@ function resolveCliCwd(options2) {
   }
   return workingDirectory;
 }
-var import_node_fs46, import_node_path126, CWD_OPTION_LABEL;
+var import_node_fs47, import_node_path127, CWD_OPTION_LABEL;
 var init_cwd = __esm({
   "src/cwd.ts"() {
     "use strict";
-    import_node_fs46 = require("node:fs");
-    import_node_path126 = require("node:path");
+    import_node_fs47 = require("node:fs");
+    import_node_path127 = require("node:path");
     CWD_OPTION_LABEL = "--cwd";
   }
 });
@@ -603892,7 +604210,7 @@ async function runDwfChildCommand(ctx, argv) {
     return 1;
   }
   try {
-    const entry = await import((0, import_node_url3.pathToFileURL)((0, import_node_path127.resolve)(entryPath)).href);
+    const entry = await import((0, import_node_url3.pathToFileURL)((0, import_node_path128.resolve)(entryPath)).href);
     if (typeof entry.start !== "function") {
       throw new Error(`workflow entry file exports no start(): ${entryPath}`);
     }
@@ -603910,11 +604228,11 @@ async function runDwfChildCommand(ctx, argv) {
     return 1;
   }
 }
-var import_node_path127, import_node_readline3, import_node_url3, import_node_vm3;
+var import_node_path128, import_node_readline3, import_node_url3, import_node_vm3;
 var init_dwf_child_command = __esm({
   "src/dwf-child-command.ts"() {
     "use strict";
-    import_node_path127 = require("node:path");
+    import_node_path128 = require("node:path");
     import_node_readline3 = require("node:readline");
     import_node_url3 = require("node:url");
     import_node_vm3 = require("node:vm");
@@ -605654,7 +605972,7 @@ async function emitLoginAuthorizeMessage(options2, authorizeUrl, providerName, s
   const onEvent = options2.onEvent;
   if (!onEvent) return;
   await onEvent({
-    id: `local-login-authorize-${(0, import_node_crypto58.randomUUID)()}`,
+    id: `local-login-authorize-${(0, import_node_crypto59.randomUUID)()}`,
     payload: {
       content: [
         `Open this URL to sign in with ${providerName}:`,
@@ -605682,12 +606000,12 @@ function parseApiKeyLoginArgs(args) {
     providerId: kind.startsWith("bigmodel") ? "bigmodel" : "zai"
   };
 }
-var import_node_crypto58;
+var import_node_crypto59;
 var init_login_flow = __esm({
   "src/command-center/login-flow.ts"() {
     "use strict";
     init_dist27();
-    import_node_crypto58 = require("node:crypto");
+    import_node_crypto59 = require("node:crypto");
   }
 });
 
@@ -606060,18 +606378,18 @@ async function loadCliPlaywrightChromium() {
     return await import("playwright-core");
   }
   const runtimeDirectory = await ensureSeaPlaywrightRuntime(sea);
-  const require2 = (0, import_node_module2.createRequire)((0, import_node_path128.join)(runtimeDirectory, "zcode-playwright-loader.cjs"));
+  const require2 = (0, import_node_module2.createRequire)((0, import_node_path129.join)(runtimeDirectory, "zcode-playwright-loader.cjs"));
   return require2("playwright-core");
 }
 async function ensureSeaPlaywrightRuntime(sea) {
   const manifest = readManifest3(sea);
-  const cacheDirectory = (0, import_node_path128.join)(
+  const cacheDirectory = (0, import_node_path129.join)(
     cacheBaseDirectory(),
     "0.16.9",
     manifest.target,
     `playwright-${manifest.packageVersion}-${manifest.hash}`
   );
-  const markerPath = (0, import_node_path128.join)(cacheDirectory, MARKER_FILE);
+  const markerPath = (0, import_node_path129.join)(cacheDirectory, MARKER_FILE);
   if (await isCacheCurrent2(markerPath, manifest)) return cacheDirectory;
   const temporaryDirectory = `${cacheDirectory}.tmp-${process.pid}-${Date.now()}`;
   await (0, import_promises59.rm)(temporaryDirectory, { force: true, recursive: true });
@@ -606079,20 +606397,20 @@ async function ensureSeaPlaywrightRuntime(sea) {
   for (const file3 of manifest.files) {
     assertSafeRuntimePath(file3.path);
     const bytes = Buffer.from(sea.getRawAsset(`${ASSET_PREFIX}${file3.path}`));
-    const hash2 = (0, import_node_crypto59.createHash)("sha256").update(bytes).digest("hex");
+    const hash2 = (0, import_node_crypto60.createHash)("sha256").update(bytes).digest("hex");
     if (hash2 !== file3.sha256) {
       throw new Error(`SEA Playwright asset hash mismatch for ${file3.path}`);
     }
-    const outputPath = (0, import_node_path128.join)(temporaryDirectory, file3.path);
-    await (0, import_promises59.mkdir)((0, import_node_path128.dirname)(outputPath), { recursive: true });
+    const outputPath = (0, import_node_path129.join)(temporaryDirectory, file3.path);
+    await (0, import_promises59.mkdir)((0, import_node_path129.dirname)(outputPath), { recursive: true });
     await (0, import_promises59.writeFile)(outputPath, bytes);
     await (0, import_promises59.chmod)(outputPath, file3.mode);
   }
-  if (!(0, import_node_fs47.existsSync)((0, import_node_path128.join)(temporaryDirectory, PACKAGE_JSON_PATH))) {
+  if (!(0, import_node_fs48.existsSync)((0, import_node_path129.join)(temporaryDirectory, PACKAGE_JSON_PATH))) {
     throw new Error("SEA Playwright runtime is missing playwright-core/package.json");
   }
-  await (0, import_promises59.writeFile)((0, import_node_path128.join)(temporaryDirectory, MARKER_FILE), JSON.stringify(manifest, null, 2));
-  await (0, import_promises59.mkdir)((0, import_node_path128.dirname)(cacheDirectory), { recursive: true });
+  await (0, import_promises59.writeFile)((0, import_node_path129.join)(temporaryDirectory, MARKER_FILE), JSON.stringify(manifest, null, 2));
+  await (0, import_promises59.mkdir)((0, import_node_path129.dirname)(cacheDirectory), { recursive: true });
   await (0, import_promises59.rm)(cacheDirectory, { force: true, recursive: true });
   await (0, import_promises59.rename)(temporaryDirectory, cacheDirectory);
   return cacheDirectory;
@@ -606105,7 +606423,7 @@ function readManifest3(sea) {
   return parsed;
 }
 async function isCacheCurrent2(markerPath, expected) {
-  if (!(0, import_node_fs47.existsSync)(markerPath)) return false;
+  if (!(0, import_node_fs48.existsSync)(markerPath)) return false;
   try {
     const current = JSON.parse(await (0, import_promises59.readFile)(markerPath, "utf8"));
     return current.hash === expected.hash && current.target === expected.target;
@@ -606114,40 +606432,40 @@ async function isCacheCurrent2(markerPath, expected) {
   }
 }
 function assertSafeRuntimePath(filePath) {
-  const normalized = (0, import_node_path128.normalize)(filePath);
-  if (normalized.startsWith(`..${import_node_path128.sep}`) || normalized === ".." || !normalized.startsWith(`node_modules${import_node_path128.sep}playwright-core${import_node_path128.sep}`)) {
+  const normalized = (0, import_node_path129.normalize)(filePath);
+  if (normalized.startsWith(`..${import_node_path129.sep}`) || normalized === ".." || !normalized.startsWith(`node_modules${import_node_path129.sep}playwright-core${import_node_path129.sep}`)) {
     throw new Error(`Invalid SEA Playwright asset path: ${filePath}`);
   }
 }
 function cacheBaseDirectory() {
   const home = (0, import_node_os35.homedir)();
   if ((0, import_node_os35.platform)() === "darwin" && home) {
-    return (0, import_node_path128.join)(home, "Library", "Caches", "zcode", "sea-assets");
+    return (0, import_node_path129.join)(home, "Library", "Caches", "zcode", "sea-assets");
   }
   if ((0, import_node_os35.platform)() === "win32") {
-    return (0, import_node_path128.join)(
-      process.env.LOCALAPPDATA ?? (0, import_node_path128.join)(home || (0, import_node_os35.tmpdir)(), "AppData", "Local"),
+    return (0, import_node_path129.join)(
+      process.env.LOCALAPPDATA ?? (0, import_node_path129.join)(home || (0, import_node_os35.tmpdir)(), "AppData", "Local"),
       "zcode",
       "Cache",
       "sea-assets"
     );
   }
-  return (0, import_node_path128.join)(
-    process.env.XDG_CACHE_HOME ?? (0, import_node_path128.join)(home || (0, import_node_os35.tmpdir)(), ".cache"),
+  return (0, import_node_path129.join)(
+    process.env.XDG_CACHE_HOME ?? (0, import_node_path129.join)(home || (0, import_node_os35.tmpdir)(), ".cache"),
     "zcode",
     "sea-assets"
   );
 }
-var import_node_crypto59, import_node_fs47, import_promises59, import_node_module2, import_node_os35, import_node_path128, ASSET_PREFIX, MANIFEST_ASSET_KEY, MARKER_FILE, PACKAGE_JSON_PATH;
+var import_node_crypto60, import_node_fs48, import_promises59, import_node_module2, import_node_os35, import_node_path129, ASSET_PREFIX, MANIFEST_ASSET_KEY, MARKER_FILE, PACKAGE_JSON_PATH;
 var init_sea_playwright_runtime = __esm({
   "src/sea-playwright-runtime.ts"() {
     "use strict";
-    import_node_crypto59 = require("node:crypto");
-    import_node_fs47 = require("node:fs");
+    import_node_crypto60 = require("node:crypto");
+    import_node_fs48 = require("node:fs");
     import_promises59 = require("node:fs/promises");
     import_node_module2 = require("node:module");
     import_node_os35 = require("node:os");
-    import_node_path128 = require("node:path");
+    import_node_path129 = require("node:path");
     ASSET_PREFIX = "zcode-playwright-runtime/";
     MANIFEST_ASSET_KEY = `${ASSET_PREFIX}manifest.json`;
     MARKER_FILE = "playwright-manifest.json";
@@ -606556,7 +606874,7 @@ ${SKILLS_COMMAND_USAGE}
 
 // src/prompt-command.ts
 function inferAttachmentTypeFromPath(path6) {
-  const extension = (0, import_node_path129.extname)(path6).toLowerCase();
+  const extension = (0, import_node_path130.extname)(path6).toLowerCase();
   if (IMAGE_EXTENSIONS.has(extension)) return "image";
   if (VIDEO_EXTENSIONS.has(extension)) return "video";
   if (extension === ".pdf") return "pdf";
@@ -606700,11 +607018,11 @@ function writeHeadlessWorkspaceHookTrustDiagnostic(ctx, status) {
     ].join("\n") + "\n"
   );
 }
-var import_node_path129, wantsJsonSummary, wantsEventStream, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, EMPTY_PROMPT_ERROR, MEMORY_BENCH_DISABLED_ERROR, TARGET_SELECTION_UNAVAILABLE_ERROR, runPrompt, customCommandNotFoundPattern2, HEADLESS_WORKSPACE_HOOK_BLOCK_REASONS;
+var import_node_path130, wantsJsonSummary, wantsEventStream, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, EMPTY_PROMPT_ERROR, MEMORY_BENCH_DISABLED_ERROR, TARGET_SELECTION_UNAVAILABLE_ERROR, runPrompt, customCommandNotFoundPattern2, HEADLESS_WORKSPACE_HOOK_BLOCK_REASONS;
 var init_prompt_command = __esm({
   "src/prompt-command.ts"() {
     "use strict";
-    import_node_path129 = require("node:path");
+    import_node_path130 = require("node:path");
     init_dist26();
     init_bootstrap_loader();
     init_command_center();
@@ -607686,8 +608004,8 @@ Scopes: user (default), project. \`zcode plugin\` is an alias of \`zcode plugins
 
 // src/clipboard-image.ts
 function resolveDefaultClipboardDirectory(processEnv = process.env) {
-  const storageRoot = processEnv.ZCODE_STORAGE_DIR?.trim() || (0, import_node_path130.join)((0, import_node_os36.homedir)(), ".zcode");
-  return (0, import_node_path130.join)(storageRoot, "clipboard");
+  const storageRoot = processEnv.ZCODE_STORAGE_DIR?.trim() || (0, import_node_path131.join)((0, import_node_os36.homedir)(), ".zcode");
+  return (0, import_node_path131.join)(storageRoot, "clipboard");
 }
 function createNodeClipboardImageReader(options2 = {}) {
   const platform4 = options2.platform ?? process.platform;
@@ -607723,8 +608041,8 @@ function createNodeClipboardImageReader(options2 = {}) {
 }
 async function readMacClipboardImage(options2) {
   await (0, import_promises60.mkdir)(options2.tempDirectory, { recursive: true });
-  const directory = await (0, import_promises60.mkdtemp)((0, import_node_path130.join)(options2.tempDirectory, "zcode-clipboard-"));
-  const imagePath = (0, import_node_path130.join)(directory, "clipboard.png");
+  const directory = await (0, import_promises60.mkdtemp)((0, import_node_path131.join)(options2.tempDirectory, "zcode-clipboard-"));
+  const imagePath = (0, import_node_path131.join)(directory, "clipboard.png");
   try {
     const result = await options2.runCommand(
       "osascript",
@@ -607785,8 +608103,8 @@ async function readLinuxClipboardImage(options2) {
 }
 async function readWindowsClipboardImage(options2) {
   await (0, import_promises60.mkdir)(options2.tempDirectory, { recursive: true });
-  const directory = await (0, import_promises60.mkdtemp)((0, import_node_path130.join)(options2.tempDirectory, "zcode-clipboard-"));
-  const imagePath = (0, import_node_path130.join)(directory, "clipboard.png");
+  const directory = await (0, import_promises60.mkdtemp)((0, import_node_path131.join)(options2.tempDirectory, "zcode-clipboard-"));
+  const imagePath = (0, import_node_path131.join)(directory, "clipboard.png");
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms;",
     "$img = Get-Clipboard -Format Image;",
@@ -607862,14 +608180,14 @@ function appleScriptString(value2) {
 function powershellString(value2) {
   return `'${value2.replace(/'/g, "''")}'`;
 }
-var import_node_child_process16, import_promises60, import_node_os36, import_node_path130, DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES;
+var import_node_child_process16, import_promises60, import_node_os36, import_node_path131, DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES;
 var init_clipboard_image = __esm({
   "src/clipboard-image.ts"() {
     "use strict";
     import_node_child_process16 = require("node:child_process");
     import_promises60 = require("node:fs/promises");
     import_node_os36 = require("node:os");
-    import_node_path130 = require("node:path");
+    import_node_path131 = require("node:path");
     DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES = 20 * 1024 * 1024;
   }
 });
@@ -608624,15 +608942,15 @@ var init_tui_prompt_handler = __esm({
 });
 
 // src/tui-runtime-loader.ts
-var import_node_crypto60, import_node_fs48, import_promises61, import_node_os37, import_node_path131, import_node_url4, assetPrefix2, manifestAssetKey2, packageEntryPath, manifestFileName, loadTuiRuntime, ensureSeaTuiRuntime, readManifest4, isCacheCurrent3, cacheBaseDirectory2, markerPathForDirectory, modeForPath;
+var import_node_crypto61, import_node_fs49, import_promises61, import_node_os37, import_node_path132, import_node_url4, assetPrefix2, manifestAssetKey2, packageEntryPath, manifestFileName, loadTuiRuntime, ensureSeaTuiRuntime, readManifest4, isCacheCurrent3, cacheBaseDirectory2, markerPathForDirectory, modeForPath;
 var init_tui_runtime_loader = __esm({
   "src/tui-runtime-loader.ts"() {
     "use strict";
-    import_node_crypto60 = require("node:crypto");
-    import_node_fs48 = require("node:fs");
+    import_node_crypto61 = require("node:crypto");
+    import_node_fs49 = require("node:fs");
     import_promises61 = require("node:fs/promises");
     import_node_os37 = require("node:os");
-    import_node_path131 = require("node:path");
+    import_node_path132 = require("node:path");
     import_node_url4 = require("node:url");
     assetPrefix2 = "zcode-tui-runtime/";
     manifestAssetKey2 = `${assetPrefix2}manifest.json`;
@@ -608644,17 +608962,17 @@ var init_tui_runtime_loader = __esm({
         return await import("@zcode/tui");
       }
       const runtimeDirectory = await ensureSeaTuiRuntime(sea);
-      return await import((0, import_node_url4.pathToFileURL)((0, import_node_path131.join)(runtimeDirectory, packageEntryPath)).href);
+      return await import((0, import_node_url4.pathToFileURL)((0, import_node_path132.join)(runtimeDirectory, packageEntryPath)).href);
     };
     ensureSeaTuiRuntime = async (sea) => {
       const manifest = readManifest4(sea);
-      const cacheDirectory = (0, import_node_path131.join)(
+      const cacheDirectory = (0, import_node_path132.join)(
         cacheBaseDirectory2(),
         "0.16.9",
         manifest.target,
         manifest.hash
       );
-      const markerPath = (0, import_node_path131.join)(cacheDirectory, manifestFileName);
+      const markerPath = (0, import_node_path132.join)(cacheDirectory, manifestFileName);
       if (await isCacheCurrent3(markerPath, manifest)) {
         return cacheDirectory;
       }
@@ -608669,12 +608987,12 @@ var init_tui_runtime_loader = __esm({
       for (const file3 of manifest.files) {
         const asset = sea.getRawAsset(`${assetPrefix2}${file3.path}`);
         const bytes = Buffer.from(asset);
-        const actualHash = (0, import_node_crypto60.createHash)("sha256").update(bytes).digest("hex");
+        const actualHash = (0, import_node_crypto61.createHash)("sha256").update(bytes).digest("hex");
         if (actualHash !== file3.sha256) {
           throw new Error(`SEA TUI asset hash mismatch for ${file3.path}`);
         }
-        const outputPath = (0, import_node_path131.join)(temporaryDirectory, file3.path);
-        await (0, import_promises61.mkdir)((0, import_node_path131.dirname)(outputPath), {
+        const outputPath = (0, import_node_path132.join)(temporaryDirectory, file3.path);
+        await (0, import_promises61.mkdir)((0, import_node_path132.dirname)(outputPath), {
           recursive: true
         });
         await (0, import_promises61.writeFile)(outputPath, bytes);
@@ -608685,7 +609003,7 @@ var init_tui_runtime_loader = __esm({
         force: true,
         recursive: true
       });
-      await (0, import_promises61.mkdir)((0, import_node_path131.dirname)(cacheDirectory), {
+      await (0, import_promises61.mkdir)((0, import_node_path132.dirname)(cacheDirectory), {
         recursive: true
       });
       await (0, import_promises61.rename)(temporaryDirectory, cacheDirectory);
@@ -608700,7 +609018,7 @@ var init_tui_runtime_loader = __esm({
       return manifest;
     };
     isCacheCurrent3 = async (markerPath, expected) => {
-      if (!(0, import_node_fs48.existsSync)(markerPath)) return false;
+      if (!(0, import_node_fs49.existsSync)(markerPath)) return false;
       try {
         const current = JSON.parse(await (0, import_promises61.readFile)(markerPath, "utf8"));
         return current.hash === expected.hash && current.target === expected.target;
@@ -608711,23 +609029,23 @@ var init_tui_runtime_loader = __esm({
     cacheBaseDirectory2 = () => {
       const home = (0, import_node_os37.homedir)();
       if ((0, import_node_os37.platform)() === "darwin" && home) {
-        return (0, import_node_path131.join)(home, "Library", "Caches", "zcode", "sea-assets");
+        return (0, import_node_path132.join)(home, "Library", "Caches", "zcode", "sea-assets");
       }
       if ((0, import_node_os37.platform)() === "win32") {
-        return (0, import_node_path131.join)(
-          process.env.LOCALAPPDATA ?? (0, import_node_path131.join)(home || (0, import_node_os37.tmpdir)(), "AppData", "Local"),
+        return (0, import_node_path132.join)(
+          process.env.LOCALAPPDATA ?? (0, import_node_path132.join)(home || (0, import_node_os37.tmpdir)(), "AppData", "Local"),
           "zcode",
           "Cache",
           "sea-assets"
         );
       }
-      return (0, import_node_path131.join)(
-        process.env.XDG_CACHE_HOME ?? (0, import_node_path131.join)(home || (0, import_node_os37.tmpdir)(), ".cache"),
+      return (0, import_node_path132.join)(
+        process.env.XDG_CACHE_HOME ?? (0, import_node_path132.join)(home || (0, import_node_os37.tmpdir)(), ".cache"),
         "zcode",
         "sea-assets"
       );
     };
-    markerPathForDirectory = (directory) => (0, import_node_path131.join)(directory, manifestFileName);
+    markerPathForDirectory = (directory) => (0, import_node_path132.join)(directory, manifestFileName);
     modeForPath = (filePath) => /\.(?:dll|dylib|node|so)$/i.test(filePath) ? 493 : 420;
   }
 });
@@ -608765,11 +609083,11 @@ var init_tui_startup_locale = __esm({
 // src/tui-workspace-paths.ts
 function createWorkspacePathSuggestionProvider(options2) {
   const fileSystemPort = options2.fileSystemPort ?? createNodeFileSystemAdapter();
-  const workspaceDirectory = (0, import_node_path132.resolve)(options2.workspaceDirectory);
+  const workspaceDirectory = (0, import_node_path133.resolve)(options2.workspaceDirectory);
   return async (request) => {
     const parsed = parseWorkspacePathToken(request.token);
     if (!parsed) return { items: [], truncated: false };
-    const directory = (0, import_node_path132.resolve)(workspaceDirectory, parsed.directoryToken);
+    const directory = (0, import_node_path133.resolve)(workspaceDirectory, parsed.directoryToken);
     if (!isPathInside(workspaceDirectory, directory)) {
       return { items: [], truncated: false };
     }
@@ -608807,7 +609125,7 @@ function createWorkspacePathSuggestionProvider(options2) {
 }
 function parseWorkspacePathToken(token2) {
   const trimmed = token2.replace(/^@/u, "");
-  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || (0, import_node_path132.isAbsolute)(trimmed) || WINDOWS_ABSOLUTE_PATH_PATTERN.test(trimmed)) {
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || (0, import_node_path133.isAbsolute)(trimmed) || WINDOWS_ABSOLUTE_PATH_PATTERN.test(trimmed)) {
     return void 0;
   }
   const normalized = trimmed.replace(PATH_SEPARATOR_PATTERN, "/");
@@ -608841,22 +609159,22 @@ function basenameFromSuggestion(path6) {
   return slashIndex < 0 ? withoutSlash : withoutSlash.slice(slashIndex + 1);
 }
 function toWorkspaceRelativePath(workspaceDirectory, path6) {
-  const relativePath2 = (0, import_node_path132.relative)(workspaceDirectory, path6);
-  if (!relativePath2 || relativePath2.startsWith("..") || (0, import_node_path132.isAbsolute)(relativePath2)) {
+  const relativePath2 = (0, import_node_path133.relative)(workspaceDirectory, path6);
+  if (!relativePath2 || relativePath2.startsWith("..") || (0, import_node_path133.isAbsolute)(relativePath2)) {
     return void 0;
   }
-  return relativePath2.split(import_node_path132.sep).join("/");
+  return relativePath2.split(import_node_path133.sep).join("/");
 }
 function isPathInside(root3, path6) {
-  const relativePath2 = (0, import_node_path132.relative)(root3, path6);
-  return relativePath2 === "" || !relativePath2.startsWith("..") && !(0, import_node_path132.isAbsolute)(relativePath2);
+  const relativePath2 = (0, import_node_path133.relative)(root3, path6);
+  return relativePath2 === "" || !relativePath2.startsWith("..") && !(0, import_node_path133.isAbsolute)(relativePath2);
 }
-var import_node_path132, DEFAULT_WORKSPACE_PATH_SUGGESTION_LIMIT, PATH_SEPARATOR_PATTERN, WINDOWS_ABSOLUTE_PATH_PATTERN, EXCLUDED_DIRECTORY_NAMES;
+var import_node_path133, DEFAULT_WORKSPACE_PATH_SUGGESTION_LIMIT, PATH_SEPARATOR_PATTERN, WINDOWS_ABSOLUTE_PATH_PATTERN, EXCLUDED_DIRECTORY_NAMES;
 var init_tui_workspace_paths = __esm({
   "src/tui-workspace-paths.ts"() {
     "use strict";
     init_fs();
-    import_node_path132 = require("node:path");
+    import_node_path133 = require("node:path");
     DEFAULT_WORKSPACE_PATH_SUGGESTION_LIMIT = 50;
     PATH_SEPARATOR_PATTERN = /[\\/]+/gu;
     WINDOWS_ABSOLUTE_PATH_PATTERN = /^[a-zA-Z]:[\\/]/u;
@@ -609856,8 +610174,8 @@ function markerFor(manifest, tool2) {
   };
 }
 function runtimeTarget(platform4, arch2) {
-  const releasePlatform = platform4 === "win32" ? "win" : platform4;
-  if (!["darwin", "linux", "win", "android"].includes(releasePlatform) || !["arm64", "x64"].includes(arch2)) {
+  const releasePlatform = platform4 === "win32" ? "win" : platform4 === "android" ? "linux" : platform4;
+  if (!["darwin", "linux", "win"].includes(releasePlatform) || !["arm64", "x64"].includes(arch2)) {
     throw new Error(`Unsupported SEA runtime target ${platform4}-${arch2}.`);
   }
   return `${releasePlatform}-${arch2}`;
