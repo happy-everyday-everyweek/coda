@@ -225,10 +225,26 @@ class UpdateInstallerTest : LifecycleOwner {
     }
 
     @Test
+    fun `cold start expires links from handoff time even for an old cached APK`() {
+        assertTrue(apk.file.setLastModified(1_000L))
+        val before = System.currentTimeMillis()
+        val link = requireNotNull(UpdateInstaller.prepareForInstall(apk) { true })
+        val after = System.currentTimeMillis()
+        assertEquals(1_000L, link.lastModified())
+        assertTrue(apk.file.delete())
+
+        val day = TimeUnit.DAYS.toMillis(1)
+        UpdateInstaller.cleanup(temp.root, keepVersionCode = 2, nowMs = before + day - 1)
+        assertEquals("apk A", link.readText())
+        UpdateInstaller.cleanup(temp.root, keepVersionCode = 2, nowMs = after + day)
+        assertFalse(link.exists())
+    }
+
+    @Test
     fun `cleanup bounds republished copies and preserves active installer handoff`() {
         val active = requireNotNull(UpdateInstaller.prepareForInstall(apk) { true })
         val id = "a".repeat(32)
-        val oldLink = temp.newFile("install-$id-$id.apk")
+        val oldLink = temp.newFile("install-1000-$id.apk")
         val old = temp.newFile("coda-2.apk")
         assertTrue(old.setLastModified(1_000L))
         val current = temp.newFile("coda-2-$id.apk")

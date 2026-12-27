@@ -144,7 +144,7 @@ class SilentUpdaterDeliverGuardTest {
     fun `回调拿到的结果与文件原样透传`() {
         val f = file("payload")
         val expected = result()
-        var got: Pair<UpdateChecker.Result, File>? = null
+        var got: Pair<UpdateChecker.Result, File?>? = null
         SilentUpdater.deliverNow(
             callback = { r, file -> got = r to file },
             result = expected,

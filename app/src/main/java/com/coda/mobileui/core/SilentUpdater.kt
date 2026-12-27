@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 启动时的静默更新：查到新版本就在后台把包下好，不打扰用户。
+ * 启动时的静默更新：有摘要时后台下载；没有摘要时只提示，等用户确认后再下载。
  *
  * 为什么不直接弹卡片问：用户每次启动都会被问一遍「要不要更新」，而多数时候
  * 他正急着用应用。反过来，等用户主动去设置里点检查，又很可能已经过了很久。
@@ -77,11 +77,11 @@ internal object SilentUpdater {
      * 同步执行，必须放后台线程（主线程调用会被直接拒绝并记 error）；
      * 结果通过 [onReady] 回调交出，无结果时不回调。
      *
-     * @param onReady 下载完成（或发现同版本已存在）时回调，**切到主线程**执行，
+     * @param onReady 在主线程提示更新。无摘要时文件为 null，交由用户确认下载。
      */
     fun checkAndFetch(
         ctx: Context,
-        onReady: ((UpdateChecker.Result, File) -> Unit)? = null,
+        onReady: ((UpdateChecker.Result, File?) -> Unit)? = null,
     ) {
         // 契约是同步阻塞、必须后台线程（否则主线程会 ANR / NetworkOnMainThreadException）。
         // 在代码里强制，而不是只靠 KDoc；放在闸门之前：拒绝不算跑过，闸门保持打开。
@@ -176,6 +176,14 @@ internal object SilentUpdater {
                     " sha256=${r.sha256?.take(12) ?: "无"}",
             )
 
+            // 无摘要的包不能被 readyFor 复用，预下载只会让用户再下一次。
+            if (r.sha256.isNullOrBlank()) {
+                lastOutcome = "清单缺少摘要，等待用户确认下载"
+                AppLog.i(TAG, lastOutcome)
+                deliver(onReady, r, file = null)
+                return
+            }
+
             val t1 = System.currentTimeMillis()
             val apk =
                 try {
@@ -247,14 +255,14 @@ internal object SilentUpdater {
      * 期间文件可能被系统清理），保证不会把已消失的 File 交给调用方。
      */
     private fun deliver(
-        onReady: ((UpdateChecker.Result, File) -> Unit)?,
+        onReady: ((UpdateChecker.Result, File?) -> Unit)?,
         result: UpdateChecker.Result,
-        file: File,
+        file: File?,
     ) {
         val callback = onReady ?: return
         // 后台侧廉价预检：已失效的包直接放弃，避免白跑一次主线程 post + stat；
         // 权威判定仍在 deliverNow（回调执行那一刻）完成。
-        if (!usableApk(file)) {
+        if (file != null && !usableApk(file)) {
             AppLog.w(TAG, "投递前包已失效，放弃交付：${file.absolutePath}")
             return
         }
@@ -280,14 +288,14 @@ internal object SilentUpdater {
      */
     @VisibleForTesting
     internal fun deliverNow(
-        callback: (UpdateChecker.Result, File) -> Unit,
+        callback: (UpdateChecker.Result, File?) -> Unit,
         result: UpdateChecker.Result,
-        file: File,
+        file: File?,
     ) {
         check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             "deliverNow 必须在主线程调用"
         }
-        if (!usableApk(file)) {
+        if (file != null && !usableApk(file)) {
             AppLog.w(TAG, "投递时包已失效，放弃交付：${file.absolutePath}")
             return
         }

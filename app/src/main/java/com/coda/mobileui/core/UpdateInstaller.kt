@@ -222,7 +222,8 @@ internal object UpdateInstaller {
         verifyArchive: (Apk) -> Boolean,
     ): File? {
         if (apk.channel != UpdateChecker.channel || !apk.file.isFile || apk.file.length() == 0L) return null
-        val link = File(apk.file.parentFile, "$handoffPrefix${randomId()}.apk")
+        // 硬链接与原包共享 mtime，可能早在几天前就下载好了。把本次交付时间记在链接名里。
+        val link = File(apk.file.parentFile, "install-${System.currentTimeMillis()}-${randomId()}.apk")
         try {
             Files.createLink(link.toPath(), apk.file.toPath())
             if (verifyArchive(apk.copy(file = link)) && apk.sha256.equals(AssetFetcher.sha256(link), ignoreCase = true)) {
@@ -359,6 +360,7 @@ internal object UpdateInstaller {
     internal fun cleanup(
         dir: File,
         keepVersionCode: Int,
+        nowMs: Long = System.currentTimeMillis(),
     ) {
         val files = dir.listFiles() ?: return
         // 同一版本可能有多份重发包或无摘要下载，只保留最后下载的一份。
@@ -375,9 +377,11 @@ internal object UpdateInstaller {
             // Downloader，删掉会毁掉断点与在途传输，它们的生命周期归 sweepStaleParts；
             // 目录等非普通文件也不动。
             if (!f.isFile) return@forEach
-            // 冷启动清掉上次交付的链接，不碰当前进程刚交给安装器的 URI。
-            if (HANDOFF_NAME.matches(f.name) && !f.name.startsWith(handoffPrefix)) {
-                f.delete()
+            // 安装器首次打开 URI 可能触发本应用冷启动，不能按进程更替清理链接。
+            val handoff = HANDOFF_NAME.matchEntire(f.name)
+            if (handoff != null) {
+                val handedOffAt = handoff.groupValues[1].toLongOrNull() ?: return@forEach
+                if (nowMs - handedOffAt >= HANDOFF_GRACE_MS) f.delete()
                 return@forEach
             }
             if (apkVersionOf(f.name) == null || f == current || f == newest) return@forEach
@@ -392,8 +396,8 @@ internal object UpdateInstaller {
 
     private fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
 
-    private val handoffPrefix by lazy { "install-${randomId()}-" }
-    private val HANDOFF_NAME = Regex("install-[0-9a-f]{32}-[0-9a-f]{32}\\.apk")
+    private const val HANDOFF_GRACE_MS = 24L * 60 * 60 * 1000
+    private val HANDOFF_NAME = Regex("install-([0-9]{1,19})-[0-9a-f]{32}\\.apk")
     private val SHA256 = Regex("[0-9a-f]{64}")
 
     /** 同时清理旧版文件、摘要命名的文件和无摘要时的单次下载。 */

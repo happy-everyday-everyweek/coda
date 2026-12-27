@@ -154,6 +154,17 @@ class SilentUpdaterRetryGateTest {
     }
 
     @Test
+    fun `无摘要清单在下载前提示并返回（源码守卫）`() {
+        val body = checkAndFetchBody()
+        assumeTrue("找不到 SilentUpdater.kt，跳过源码守卫", body != null)
+        val norm = requireNotNull(body).replace(Regex("\\s+"), " ")
+        val guard = norm.indexOf("if (r.sha256.isNullOrBlank())")
+        val download = norm.indexOf("UpdateInstaller.download(")
+        assertTrue("无摘要判断应先于预下载", guard >= 0 && guard < download)
+        assertTrue(norm.substring(guard, download).contains("deliver(onReady, r, file = null) return"))
+    }
+
+    @Test
     fun `流程结束无就绪包时按欠账复位闸门（源码守卫）`() {
         val body = checkAndFetchBody()
         assumeTrue("找不到 SilentUpdater.kt，跳过源码守卫", body != null)
