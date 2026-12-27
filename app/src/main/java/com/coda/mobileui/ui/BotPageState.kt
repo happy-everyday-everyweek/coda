@@ -381,8 +381,9 @@ internal class BotPageState(
         toast("正在识别…")
         // 捕获代际：页面关闭或重建后，这段旧录音的结果必须丢弃（#151）。
         val generation = ++asrGeneration
-        Thread {
-            // 裸线程上的未捕获异常会直接杀进程，必须就地归类成识别失败。
+        // 走有界后台池（Bg），不再起裸线程（OCR medium）：线程复用、可观测；
+        // 异常仍就地归类成识别失败。
+        Bg.run {
             val result =
                 runCatching {
                     val provider =
@@ -416,7 +417,7 @@ internal class BotPageState(
                     }
                 }
             }
-        }.start()
+        }
     }
 
     /** 把一段听写拼进输入框：旧内容非空且结尾不是空白时补一个空格（#153）。 */

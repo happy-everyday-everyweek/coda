@@ -164,7 +164,7 @@ class SettingsStore private constructor(
     ): Boolean = if (hasExplicitOverride(key)) readBoolean(key, false) else systemEnabled
 
     /** 模糊/玻璃设置被修改时递增，Compose 读它触发重组（用户手动覆盖后立即生效）。 */
-    private val blurRevisionState = androidx.compose.runtime.mutableStateOf(0)
+    private val blurRevisionState = androidx.compose.runtime.mutableIntStateOf(0)
 
     val blurRevision: Int
         get() = blurRevisionState.value
@@ -174,7 +174,7 @@ class SettingsStore private constructor(
         value: Boolean,
     ) {
         writeBoolean(key, value)
-        blurRevisionState.value = blurRevisionState.value + 1
+        blurRevisionState.intValue = blurRevisionState.intValue + 1
     }
 
     /** 半屏卡片遮罩的模糊。 */

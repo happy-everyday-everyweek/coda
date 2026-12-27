@@ -461,12 +461,21 @@ class TerminalPage(
     }
 
     /**
-     * 把焦点还给输入框。点过输出区（它可以拖动选择文本）或键盘收起之后，
-     * 焦点可能已经跑掉，下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
+     * 把焦点还给输入框（就是 [focusRequester] 的 requestFocus）。
+     *
+     * 点过输出区（它可以拖动选择文本）或键盘收起之后，焦点可能已经跑掉，
+     * 下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
      */
     private fun refocusInput() {
         requestFocus()
     }
+
+    /** 与 [handleHardwareKey] 的按下分支同一判据：这些键才归终端消费。 */
+    private fun isHandledHardwareKey(event: KeyEvent): Boolean =
+        event.keyCode == KeyEvent.KEYCODE_ENTER ||
+            event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+            event.keyCode == KeyEvent.KEYCODE_DEL ||
+            event.unicodeChar != 0
 
     /**
      * 硬件键盘按键：走与旧 InputConnection.sendKeyEvent 同一套语义。
@@ -474,7 +483,9 @@ class TerminalPage(
      * 回车提交、退格删除、其余按 unicodeChar 送字符；Ctrl/Alt 只作用一次。
      */
     private fun handleHardwareKey(event: KeyEvent): Boolean {
-        if (event.action != KeyEvent.ACTION_DOWN) return true
+        // 只吞自己真正处理过的键：BACK 等未处理键必须放行给系统（OCR medium），
+        // 否则终端页拿到焦点后返回键被吞掉。抬起事件与按下同判，保持成对。
+        if (event.action != KeyEvent.ACTION_DOWN) return isHandledHardwareKey(event)
         when (event.keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 submitLine()
@@ -490,29 +501,28 @@ class TerminalPage(
 
             else -> {
                 val code = event.unicodeChar
-                if (code != 0) {
-                    val char = code.toChar()
-                    val ctrl = event.isCtrlPressed || ctrlArmed
-                    val alt = event.isAltPressed || altArmed
-                    val mapped = controlCode(char)
-                    // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
-                    // （OCR r10）：可打印字节进了 shell 却不进回显，
-                    // 退格 DEL 数量错位。按普通字符走 typeText。
-                    val realCtrl = ctrl && mapped != char
-                    var out = if (realCtrl) mapped.toString() else char.toString()
-                    // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
-                    if (alt) out = "\u001b$out"
-                    if (realCtrl || alt) {
-                        // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
-                        // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
-                        // 转录显示原始转义符且退格 DEL 数量错位。
-                        writeRaw(out)
-                    } else {
-                        typeText(out)
-                    }
-                    // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
-                    consumeModifiers()
+                if (code == 0) return false
+                val char = code.toChar()
+                val ctrl = event.isCtrlPressed || ctrlArmed
+                val alt = event.isAltPressed || altArmed
+                val mapped = controlCode(char)
+                // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
+                // （OCR r10）：可打印字节进了 shell 却不进回显，
+                // 退格 DEL 数量错位。按普通字符走 typeText。
+                val realCtrl = ctrl && mapped != char
+                var out = if (realCtrl) mapped.toString() else char.toString()
+                // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
+                if (alt) out = "\u001b$out"
+                if (realCtrl || alt) {
+                    // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
+                    // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
+                    // 转录显示原始转义符且退格 DEL 数量错位。
+                    writeRaw(out)
+                } else {
+                    typeText(out)
                 }
+                // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
+                consumeModifiers()
             }
         }
         return true

@@ -1539,7 +1539,10 @@ class SettingsDetailActivity :
                     value = state.text.value,
                     onValueChange = { state.text.value = it },
                     placeholder = opt.key,
-                    keyboardType = if (opt.type == "number") KeyboardType.Number else KeyboardType.Text,
+                    // 旧 EditText 对 number 型插件项允许小数与负号（TYPE_NUMBER_FLAG_DECIMAL |
+                    // TYPE_NUMBER_FLAG_SIGNED）；KeyboardType.Number 只剩数字，0.5 这类既有配置
+                    // 会打不进去（OCR medium）。Decimal 至少保住小数点。
+                    keyboardType = if (opt.type == "number") KeyboardType.Decimal else KeyboardType.Text,
                     password = opt.sensitive,
                 )
             }

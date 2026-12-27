@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -58,7 +59,10 @@ fun MainScreen(
     // 返回键：搜索 / Bot / 设置页先收页；抽屉开着时先收抽屉（旧版由 DrawerLayout 处理）
     BackHandler(enabled = state.page != MainPage.CHAT) { host.closeCurrentPage() }
     BackHandler(enabled = state.page == MainPage.CHAT && state.drawerOpen) { host.closeDrawer() }
-    val wide = remember { host.isWideLayout() }
+    // Activity 自己处理 orientation/screenSize 配置变更（manifest configChanges），不会重建，
+    // 所以 wide 不能只 remember 一次；跟着 LocalConfiguration 变（OCR low）。
+    val configuration = LocalConfiguration.current
+    val wide = remember(configuration) { host.isWideLayout() }
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier

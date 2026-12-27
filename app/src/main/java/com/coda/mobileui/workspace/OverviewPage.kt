@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -14,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -218,11 +220,14 @@ class OverviewPage(
     @Composable
     override fun Content(backdrop: LayerBackdrop) {
         val scheme = MaterialTheme.colorScheme
+        // 底栏是叠在页面上的，内容要让开它，否则最下面的「打开」卡片组被底栏压住（OCR medium）。
+        val bottom = with(LocalDensity.current) { host.bottomBarHeight().toDp() }
         Column(
             modifier =
                 Modifier
                     .fillMaxSize()
                     .background(scheme.surface)
+                    .padding(bottom = bottom)
                     .verticalScroll(scroll),
         ) {
             LocationCard()

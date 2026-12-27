@@ -103,11 +103,12 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
 /** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
@@ -986,6 +987,9 @@ private fun MainTodoText(
 // AttachmentReader 每次读取都预分配 20 MiB。所有消息共用限额，直到缩略图解码完成才归还。
 private val thumbnailReadSlots = Semaphore(2)
 
+/** 等控制器回调的上限（毫秒）：回调丢失时释放名额，避免缩略图永久停摆（OCR high）。 */
+private const val THUMBNAIL_READ_TIMEOUT_MS = 15_000L
+
 internal suspend fun loadAttachmentThumbnail(
     isImage: Boolean,
     url: String,
@@ -997,9 +1001,16 @@ internal suspend fun loadAttachmentThumbnail(
     return thumbnailReadSlots.withPermit {
         if (!url.startsWith("zcode-artifact://")) return@withPermit decodeFile(url)
         // 控制器的读取不可取消。行离开组合时仍等回调再释放名额，否则快速切换会无限叠加读取。
+        // 但等待必须有上限：回调永远不来（控制器异常/丢应答）时名额会永久泄漏，两次之后
+        // 所有缩略图都拿不到名额（OCR high）。超时后放弃等待、释放名额，回调迟到时
+        // continuation 已取消，isActive 为 false 直接忽略。
         val bytes =
-            suspendCoroutine<ByteArray?> { continuation ->
-                readAttachment(url) { ok, data -> continuation.resume(if (ok) data else null) }
+            withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
+                suspendCancellableCoroutine<ByteArray?> { continuation ->
+                    readAttachment(url) { ok, data ->
+                        if (continuation.isActive) continuation.resume(if (ok) data else null)
+                    }
+                }
             } ?: return@withPermit null
         currentCoroutineContext().ensureActive()
         decodeBytes(bytes)

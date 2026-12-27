@@ -436,13 +436,16 @@ open class FilesPage(
     override fun Content(backdrop: LayerBackdrop) {
         ensurePrepared()
         val scheme = MaterialTheme.colorScheme
+        // 底栏是盖在页面上的（WorkspaceActivity 用 Box 叠放），内容底部必须让开它，
+        // 否则最后几行会藏在底栏下面点不到（OCR high；GitPage/TerminalPage 同口径）。
+        val bottom = with(LocalDensity.current) { host.bottomBarHeight().toDp() }
         if (editorOnly) {
-            Box(Modifier.fillMaxSize().background(scheme.surface)) {
+            Box(Modifier.fillMaxSize().background(scheme.surface).padding(bottom = bottom)) {
                 EditorPane()
             }
             return
         }
-        Box(Modifier.fillMaxSize().background(scheme.surface)) {
+        Box(Modifier.fillMaxSize().background(scheme.surface).padding(bottom = bottom)) {
             Row(Modifier.fillMaxSize()) {
                 Pane(Side.LEFT, Modifier.weight(1f).fillMaxHeight())
                 if (dualPane) {
@@ -1253,8 +1256,6 @@ open class FilesPage(
     }
 
     private fun operationDir(): File = if (dualPane && activeSide == Side.RIGHT) rightDir ?: current else current
-
-    private fun rightPath(): String = rightDir?.absolutePath ?: current.absolutePath
 
     // ------------------------------------------------------------ 编辑器逻辑（续）
 
