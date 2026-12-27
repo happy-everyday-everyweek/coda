@@ -2954,7 +2954,7 @@ class SettingsDetailActivity :
             panel.append("开始下载：版本 ${r.versionCode}（${r.versionName}）", emphasis = true)
         }
         Bg.run {
-            val file =
+            val apk =
                 UpdateInstaller.download(
                     activity,
                     r,
@@ -2992,19 +2992,17 @@ class SettingsDetailActivity :
                 )
             runOnUiThread {
                 if (isFinishing || isDestroyed || cancel.isCancelled || !sheet.isShowing) return@runOnUiThread
-                if (file == null) {
+                if (apk == null) {
                     panel?.finish()
                     panel?.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                     return@runOnUiThread
                 }
-                panel?.append("已下载 ${file.name}，正在校验更新包签名…", emphasis = true)
-                UpdateInstaller.install(activity, file, isCurrent = { sheet.isShowing && !cancel.isCancelled }) { ok ->
+                panel?.append("已下载 ${apk.file.name}，正在校验更新包签名…", emphasis = true)
+                UpdateInstaller.install(activity, apk, isCurrent = { sheet.isShowing && !cancel.isCancelled }) { result ->
                     panel?.finish()
-                    if (ok) {
-                        panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
+                    panel?.append(result.message, emphasis = true)
+                    if (result == UpdateInstaller.InstallResult.LAUNCHED) {
                         panel?.append("安装完成后旧版本的下载包会自动清理。")
-                    } else {
-                        panel?.append("校验或启动安装器失败，请重新检查更新并确认安装权限。", emphasis = true)
                     }
                 }
             }

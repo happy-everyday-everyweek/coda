@@ -19,8 +19,7 @@ import java.util.concurrent.atomic.AtomicReference
  *    没有这道闸门就会出现多个下载线程抢同一个 .part 文件。
  * 2. **失败不重试、不提示**。静默路径的失败对用户没有意义（多半是弱网），
  *    下个版本再查即可；把错误弹出来反而制造焦虑。
- * 3. **不覆盖用户在下载的东西**。走的是 UpdateInstaller.download，它按
- *    `coda-<versionCode>.apk` 命名，与手动下载同版本时天然复用同一个文件。
+ * 3. **不覆盖用户在下载的东西**。UpdateInstaller.download 只复用相同版本、相同摘要的文件。
  */
 internal object SilentUpdater {
     private const val TAG = "SilentUpdater"
@@ -59,11 +58,12 @@ internal object SilentUpdater {
     private val readyRef = AtomicReference<Ready?>()
 
     /** 标题和安装按钮共用一次快照。缺少摘要时无法确认是同一个包，交回常规下载流程。 */
-    fun readyFor(candidate: UpdateChecker.Result): File? {
+    fun readyFor(candidate: UpdateChecker.Result): UpdateInstaller.Apk? {
         val (cached, file) = takeReady() ?: return null
         if (cached.versionCode != candidate.versionCode || cached.channel != candidate.channel) return null
         val digest = candidate.sha256?.takeIf { it.isNotBlank() } ?: return null
-        return file.takeIf { digest.equals(cached.sha256, ignoreCase = true) }
+        if (!digest.equals(cached.sha256, ignoreCase = true)) return null
+        return UpdateInstaller.Apk(file, candidate.versionCode, candidate.channel, digest)
     }
 
     /** 上一次静默流程的结论，用于排查（不上界面）。 */
@@ -176,10 +176,8 @@ internal object SilentUpdater {
                     " sha256=${r.sha256?.take(12) ?: "无"}",
             )
 
-            // 同版本已经下好时 download() 会直接复用，这里先探一下，
-            // 免得日志里出现一段没有意义的「再下一次」。
             val t1 = System.currentTimeMillis()
-            val file =
+            val apk =
                 try {
                     UpdateInstaller.download(
                         ctx,
@@ -204,6 +202,7 @@ internal object SilentUpdater {
                     AppLog.e(TAG, "下载抛异常：$lastOutcome", t)
                     return
                 }
+            val file = apk?.file
             val dlMs = System.currentTimeMillis() - t1
             if (file == null) {
                 // 静默路径不提示失败：弱网下很常见，下个版本再查即可。
@@ -323,7 +322,7 @@ internal object SilentUpdater {
         }
         // OCR #819：只清 ready 不复位 started，下次 checkAndFetch 会被闸门
         // 挡住又发现 ready==null，本进程再也无法重新下载。系统清缓存是
-        // 瞬态原因，必须放行完整流程（下载按版本号命名，天然幂等）。
+        // 瞬态原因，必须放行完整流程。
         // 但有流程正在跑时不能复位闸门：那等于下载中途重新开门，第二个线程
         // 会跟着抢同一个 .part 文件；跑着的那条结束时自然会发布新包或锁住闸门。
         if (!inFlight.get()) {

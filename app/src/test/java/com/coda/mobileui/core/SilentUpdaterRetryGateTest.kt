@@ -109,13 +109,48 @@ class SilentUpdaterRetryGateTest {
         val ready = SilentUpdater.Ready(cached, file)
         setGate(started = true, inFlight = false, retryPending = false, ready = ready)
 
-        assertEquals(file, SilentUpdater.readyFor(cached))
+        assertEquals(file, SilentUpdater.readyFor(cached)?.file)
         assertNull(SilentUpdater.readyFor(cached.copy(versionCode = 3)))
         assertNull(SilentUpdater.readyFor(cached.copy(channel = "dev")))
         assertNull(SilentUpdater.readyFor(cached.copy(sha256 = "cd".repeat(32))))
         assertNull(SilentUpdater.readyFor(cached.copy(sha256 = null)))
         assertEquals(ready, readyRef().get())
-        assertEquals(file, SilentUpdater.readyFor(cached.copy(sha256 = "AB".repeat(32))))
+        assertEquals(file, SilentUpdater.readyFor(cached.copy(sha256 = "AB".repeat(32)))?.file)
+    }
+
+    @Test
+    fun `同版本重发不覆盖旧卡片且同路径换包过不了交付前校验`() {
+        val dir = tempDir()
+        val source = File(dir, "source.apk")
+
+        fun publish(content: String): Pair<UpdateChecker.Result, UpdateInstaller.Apk> {
+            source.writeText(content)
+            val candidate = result().copy(channel = UpdateChecker.channel, sha256 = AssetFetcher.sha256(source))
+            val apk =
+                UpdateInstaller.fetchApk(dir, candidate) { target, spec ->
+                    source.copyTo(target, overwrite = true)
+                    AssetFetcher.verify(target, spec)
+                }
+            return candidate to requireNotNull(apk)
+        }
+
+        val (first, a) = publish("apk A")
+        readyRef().set(SilentUpdater.Ready(first, a.file))
+        val snapshot = requireNotNull(SilentUpdater.readyFor(first))
+        val (second, b) = publish("apk B")
+        assertNull(SilentUpdater.readyFor(second))
+        assertEquals(a, snapshot)
+        assertTrue(a.file != b.file)
+        assertTrue(a.file.name.contains(a.sha256))
+        assertTrue(UpdateInstaller.shouldKeepApk(a.file.name, first.versionCode))
+        assertEquals("apk A", a.file.readText())
+
+        // 元数据与文件名都没变，甚至长度相同；不能只靠签名者决定是否交付。
+        assertTrue(a.file.delete())
+        b.file.copyTo(a.file)
+        assertNull(UpdateInstaller.prepareForInstall(snapshot) { true })
+        assertNull(SilentUpdater.readyFor(first))
+        dir.deleteRecursively()
     }
 
     @Test
