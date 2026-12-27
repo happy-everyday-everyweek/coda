@@ -470,7 +470,9 @@ fun PetSprite(
     // id 不变，会一直留着空调色板的缓存，宠物永远画不出来（OCR high）。直接用 skin 作键：
     // 数据类 equals 先比引用（同一实例 O(1)），内容不同的新皮肤自然重建。
     val cache = remember(skin) { PetDrawCache(skin) }
-    var snapshot by remember(skinKey) { mutableStateOf(actor.snapshot()) }
+    // 键用 actor 而不是 skinKey（id）：占位皮肤与真实 Clawd 同 id，且 setSkin 会重建 actor，
+    // 用 id 作键会留着旧 actor 的快照（OCR low）。
+    var snapshot by remember(actor) { mutableStateOf(actor.snapshot()) }
     // 每 tick 推进一次：快照不变就不触发重组（旧 PetView 的「快照相同跳过重绘」同口径）。
     val tickMs = skin.tickMs.coerceAtLeast(16).toLong()
     // tickMs 也作键：占位皮肤与真实皮肤同 id 时 skinKey 不变，但步进间隔可能不同。

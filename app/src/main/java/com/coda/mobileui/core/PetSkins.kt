@@ -65,10 +65,13 @@ object PetSkins {
     /**
      * 上次「全部内置资产加载失败」的时间（elapsedRealtime）；0 表示没有失败记录。
      *
-     * 只在 [load] 的 loadLock 下读写。内置全失败但自定义皮肤解析成功时 published
-     * 非空，若不限频，每次后台 load() 都会把 7 份内置资产重新打开一遍再合并
-     * （OCR #922 medium）。与 [EMPTY_RELOAD_INTERVAL_MS] 同一窗口限频。
+     * 写都在 [load] 的 loadLock 下；主线程的 [maybeReloadEmpty] 也会读它来决定
+     * 等过失败窗口再重载，所以必须 @Volatile（OCR medium）。
+     * 内置全失败但自定义皮肤解析成功时 published 非空，若不限频，每次后台 load()
+     * 都会把 7 份内置资产重新打开一遍再合并（OCR #922 medium）。
+     * 与 [EMPTY_RELOAD_INTERVAL_MS] 同一窗口限频。
      */
+    @Volatile
     private var builtinFailedAt = 0L
 
     /** 最近一次后台加载完成的结果：主线程 [all]/[resolve] 只读这一份（#922）。 */
