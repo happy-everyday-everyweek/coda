@@ -58,22 +58,13 @@ internal object SilentUpdater {
     /** 最近一次后台下载完成的包；单个引用发布，保证成对可见。 */
     private val readyRef = AtomicReference<Ready?>()
 
-    /**
-     * 一次读取取回成对的（结果，文件），避免两个 getter 各读一次 volatile
-     * 期间被新流程覆盖或被 [takeReady] 清空，拿到不成对的组合。
-     */
-    fun readyPair(): Pair<UpdateChecker.Result, File>? {
-        val snapshot = readyRef.get() ?: return null
-        return if (snapshot.usable()) snapshot.result to snapshot.file else null
+    /** 标题和安装按钮共用一次快照。缺少摘要时无法确认是同一个包，交回常规下载流程。 */
+    fun readyFor(candidate: UpdateChecker.Result): File? {
+        val (cached, file) = takeReady() ?: return null
+        if (cached.versionCode != candidate.versionCode || cached.channel != candidate.channel) return null
+        val digest = candidate.sha256?.takeIf { it.isNotBlank() } ?: return null
+        return file.takeIf { digest.equals(cached.sha256, ignoreCase = true) }
     }
-
-    /** 已就绪的包（可能已被系统清理，用 [Ready.usable] 判断）。 */
-    val readyFile: File?
-        get() = readyPair()?.second
-
-    /** 已就绪包对应的更新信息。 */
-    val readyResult: UpdateChecker.Result?
-        get() = readyPair()?.first
 
     /** 上一次静默流程的结论，用于排查（不上界面）。 */
     @Volatile
@@ -317,12 +308,7 @@ internal object SilentUpdater {
             else -> "$bytes B"
         }
 
-    /**
-     * 取出已经下好的包。
-     *
-     * 界面在「点版本号检查更新」时会先问这里：如果启动时已经悄悄下好了，
-     * 就不必再走一遍查询与下载，直接给用户「立即安装」。
-     */
+    /** 一次读取取回成对的（结果，文件），失效时复位下载闸门。界面应使用 [readyFor]。 */
     fun takeReady(): Pair<UpdateChecker.Result, File>? {
         val snapshot = readyRef.get() ?: return null
         if (snapshot.usable()) {

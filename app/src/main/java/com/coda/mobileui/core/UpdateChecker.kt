@@ -23,9 +23,6 @@ import org.json.JSONObject
  *  2. 下载完整性有 sha256 可校验
  *  3. 走 releases/.../download/ 是静态下载，不消耗 API 的 60 次/小时限额
  *
- * 清单缺失时提供 API 兜底，但**兜底不猜版本号**：tag 里没有显式的 `vcNNN` 就判为
- * 「无法确定版本」，宁可这次不提示，也不给出一个可能永远为真的「有新版本」。
- *
  * ## 版本比较
  * 一律用 versionCode。versionName 有过 `0.8.4-core` 这种带后缀形态，语义比较不可靠；
  * versionCode 单调递增，是覆盖安装的硬依据。
@@ -71,8 +68,7 @@ internal object UpdateChecker {
     /**
      * 一次查询的结论。查询失败不是异常，一律 ok=false 并带原因。
      *
-     * [channel] 是**候选版本**所属的渠道，不一定等于当前构建的渠道：
-     * 正式版用户被提示升级到 dev 时，这里是 `dev`。
+     * 成功时 [Result.channel] 与当前构建渠道一致。
      */
     data class Result(
         val ok: Boolean,
@@ -88,22 +84,9 @@ internal object UpdateChecker {
         val sha256: String? = null,
         val publishedAt: String = "",
         val error: String? = null,
-    ) {
-        /** 候选版本是否跨渠道——跨渠道时要提醒用户这是换构建线。 */
-        val crossesChannel: Boolean
-            get() = channel.isNotEmpty() && channel != UpdateChecker.channel
+    )
 
-        val candidateChannelLabel: String
-            get() = if (channel.isEmpty()) "" else labelOf(channel)
-    }
-
-    /**
-     * 查询可用的最新版本。同步执行，须在后台线程调用。
-     *
-     * 两个渠道都查、取版本号更大的那个。这是「渠道互更」的实现：
-     * 正式版用户能看到 dev 的新构建，dev 用户也能在下一个正式版发布后回到正式版。
-     * 只有各看各的，装过 dev 就永远回不去。
-     */
+    /** 查询当前渠道的最新版本。同步执行，须在后台线程调用。 */
     fun check(
         ctx: Context,
         onLog: (String) -> Unit = {},
@@ -120,59 +103,45 @@ internal object UpdateChecker {
         // OCR #819：清单只信官方域名（UpdateTrust），排名里最多只有 github 直连
         // 一条能过 trustedManifestUrl——为一份注定被丢弃的顺序去 TCP-ping 全部
         // ~26 个镜像纯属每次检查白付几秒延迟。这里不再 rank，官方 URL 直取。
-        val net = ctx?.let { MirrorScoreboard.currentNet(it) } ?: MirrorScoreboard.Net.OTHER
+        val net = MirrorScoreboard.currentNet(ctx)
+        return checkChannel(channel, currentVersionCode, onLog, cancel) { url ->
+            httpGet(ctx, url, headers, net, cancel)
+        }
+    }
 
-        // 两个渠道都取。任一拿不到都不影响另一个——单渠道坏掉时仍能更新。
-        onLog("查询版本清单（dev 与 release 两个渠道）")
-        // 取消是正常退出（OCR r9 medium）：归一成失败结果，不让异常炸掉调用方 Bg 块。
-        // OCR r1 medium：吞掉 CancellationException 后只靠事后观察 Cancel 标志位，
-        // 无法区分「用户取消」和「网络失败」——标志位之外的取消（协程域取消、
-        // 别处重抛、标志位复位竞态）会被误报成网络受限。捕获点直接记下取消事实，
-        // 结论层据此归一成取消结果，不再依赖标志位还原这次失败的原因。
-        var cancelledByException = false
-        fun fetchCancellable(
-            url: String,
-            channel: String,
-        ): Result? =
-            try {
-                httpGet(ctx, url, headers, net, onLog, cancel)?.let { parseManifest(it, channel) }
-            } catch (e: java.util.concurrent.CancellationException) {
-                onLog("清单获取被取消（$url）")
-                cancelledByException = true
-                null
+    /** 每个渠道只发布一份最新清单。两条构建线签名不同，不能按全局最大版本号选包或跨渠道兜底。 */
+    internal fun checkChannel(
+        channel: String,
+        currentVersionCode: Int,
+        onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
+        fetch: (String) -> JSONObject?,
+    ): Result {
+        val url =
+            when (channel) {
+                "dev" -> DEV_MANIFEST_URL
+                "release" -> RELEASE_MANIFEST_URL
+                else -> return Result(false, error = "未知更新渠道")
             }
-        val dev = fetchCancellable(DEV_MANIFEST_URL, "dev")
-        onLog(if (dev != null) "dev 清单：${dev.versionCode}" else "dev 清单不可用")
-        val rel = fetchCancellable(RELEASE_MANIFEST_URL, "release")
-        onLog(if (rel != null) "release 清单：${rel.versionCode}" else "release 清单不可用")
-        // OCR r1 medium：取消归一要对称——Exception 型取消不能只在「两条渠道都失败」
-        // 时才被看见。任一渠道被取消、另一条成功时，同样归一成取消结果；
-        // 否则用户/协程域取消的检查会继续产出成功结论，弹出「有更新」提示，
-        // 与上方 Cancel 标志位分支（同样可能只取消了一条渠道）的行为保持一致。
-        if (cancel?.isCancelled == true || cancelledByException) {
-            return Result(false, error = "检查已取消")
-        }
-        val candidates = listOfNotNull(dev, rel)
-        if (candidates.isEmpty()) {
-            onLog("两个渠道都没取到清单")
-            return Result(
-                false,
-                error = "无法获取版本信息（网络受限，或两个渠道都还没有发布过版本）",
-            )
-        }
-
-        // 两个渠道共用一条时间序列，所以「版本号最大」就是「最新」。
-        // OCR low #407：不用 !! 强解包；候选为空时按失败返回而不是崩。
-        val best = candidates.maxByOrNull { it.versionCode } ?: return Result(false, error = "版本清单为空")
-        val hasUpdate = best.versionCode > currentVersionCode
-        // 一行结论：排查时先看这句，再决定要不要翻上面的选源细节。
+        onLog("查询${labelOf(channel)}版本清单")
+        val manifest =
+            try {
+                fetch(url)
+            } catch (e: java.util.concurrent.CancellationException) {
+                onLog("清单获取已取消：${e.message ?: channel}")
+                return Result(false, error = "检查已取消")
+            }
+        if (cancel?.isCancelled == true) return Result(false, error = "检查已取消")
+        val latest =
+            manifest?.let { parseManifest(it, channel) }
+                ?: return Result(false, error = "无法获取${labelOf(channel)}版本信息，请稍后重试")
+        val hasUpdate = latest.versionCode > currentVersionCode
         AppLog.i(
             TAG,
-            "清单汇总：dev=${dev?.versionCode ?: "-"} release=${rel?.versionCode ?: "-"} " +
-                "取=${best.versionCode}(${best.versionName}) 本地=$currentVersionCode" +
+            "$channel 清单：${latest.versionCode}(${latest.versionName}) 本地=$currentVersionCode" +
                 " => ${if (hasUpdate) "有更新" else "已最新"}",
         )
-        return best.copy(ok = true, hasUpdate = hasUpdate)
+        return latest.copy(hasUpdate = hasUpdate)
     }
 
     /**
@@ -258,11 +227,6 @@ internal object UpdateChecker {
     /**
      * 取一份清单 JSON。
      *
-     * 【必须走镜像】这里以前是直接 `URL(url).openConnection()` 打 github.com，
-     * 在多数网络环境下 releases/download 的直连会被重置或超时，表现就是
-     * 「检查更新永远失败」。项目里本来就有镜像清单（GhMirrors），
-     * 资产下载一直用着，只有这个类漏了。
-     *
      * OCR #819：信任策略收紧后清单只能来自官方域名，镜像候选永远过不了
      * trustedManifestUrl——rank 的 ping/测速对这条路径是纯开销，已整个去掉。
      * 这里只打官方 URL，仍在总时限内；镜像只用于搬 APK 大文件。
@@ -274,7 +238,6 @@ internal object UpdateChecker {
         url: String,
         headers: Map<String, String>,
         net: MirrorScoreboard.Net,
-        onLog: (String) -> Unit = {},
         cancel: Downloader.Cancel? = null,
     ): JSONObject? {
         if (cancel?.isCancelled == true) throw java.util.concurrent.CancellationException("取清单已取消")

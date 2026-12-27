@@ -103,6 +103,22 @@ class SilentUpdaterRetryGateTest {
     }
 
     @Test
+    fun `应用未重启时新清单不能复用旧版本或同版本不同渠道和摘要的包`() {
+        val file = File(tempDir(), "coda-2.apk").apply { writeText("apk") }
+        val cached = result().copy(channel = "release", sha256 = "ab".repeat(32))
+        val ready = SilentUpdater.Ready(cached, file)
+        setGate(started = true, inFlight = false, retryPending = false, ready = ready)
+
+        assertEquals(file, SilentUpdater.readyFor(cached))
+        assertNull(SilentUpdater.readyFor(cached.copy(versionCode = 3)))
+        assertNull(SilentUpdater.readyFor(cached.copy(channel = "dev")))
+        assertNull(SilentUpdater.readyFor(cached.copy(sha256 = "cd".repeat(32))))
+        assertNull(SilentUpdater.readyFor(cached.copy(sha256 = null)))
+        assertEquals(ready, readyRef().get())
+        assertEquals(file, SilentUpdater.readyFor(cached.copy(sha256 = "AB".repeat(32))))
+    }
+
+    @Test
     fun `流程结束无就绪包时按欠账复位闸门（源码守卫）`() {
         val body = checkAndFetchBody()
         assumeTrue("找不到 SilentUpdater.kt，跳过源码守卫", body != null)

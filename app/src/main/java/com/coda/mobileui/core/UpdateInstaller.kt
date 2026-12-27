@@ -2,9 +2,12 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
+import androidx.activity.ComponentActivity
+import androidx.annotation.MainThread
+import androidx.annotation.WorkerThread
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import com.coda.mobileui.BuildConfig
 import java.io.File
 
@@ -43,6 +46,10 @@ internal object UpdateInstaller {
         onLog: (String) -> Unit = {},
         cancel: Downloader.Cancel? = null,
     ): File? {
+        if (result.channel != UpdateChecker.channel) {
+            onLog("更新渠道不匹配，已拒绝下载")
+            return null
+        }
         if (result.apkUrl.isEmpty() || result.versionCode <= 0) {
             onLog("更新信息不完整，无法下载")
             return null
@@ -145,25 +152,55 @@ internal object UpdateInstaller {
         size = result.apkSize,
     )
 
-    /**
-     * 交给系统安装器。
-     *
-     * REQUEST_INSTALL_PACKAGES 权限在 Android 8+ 需要用户先允许「安装未知应用」，
-     * 没允许时系统会弹自己的引导页，这里不用额外判断——判断了也拦不住，系统
-     * 自己的流程更准确。
-     *
-     * 同步阻塞（OCR r10 medium）：签名校验要先由 PackageManager 解析整个 APK
-     * （getPackageArchiveInfo）并计算证书指纹，几十 MB 的更新包会明显卡住调用线程。
-     * 调用方必须在后台线程执行，只有最后的 startActivity 该回主线程。
-     */
+    /** 后台校验安装包。只有页面和发起安装的卡片仍有效时，才在主线程启动安装器并通知界面。 */
+    @MainThread
     fun install(
+        activity: ComponentActivity,
+        apk: File,
+        isCurrent: () -> Boolean,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val app = activity.applicationContext
+        verifyAndLaunch(
+            verify = { verifyApk(app, apk) },
+            postToMain = activity::runOnUiThread,
+            isActive = {
+                !activity.isFinishing && !activity.isDestroyed &&
+                    activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && isCurrent()
+            },
+            launch = { launchInstaller(activity, apk) },
+            onResult = onResult,
+        )
+    }
+
+    /** 解析可能很慢，必须在主线程真正执行回调时再判断页面是否仍有效。 */
+    @MainThread
+    internal fun verifyAndLaunch(
+        verify: () -> Boolean,
+        postToMain: (Runnable) -> Unit,
+        isActive: () -> Boolean,
+        launch: () -> Boolean,
+        onResult: (Boolean) -> Unit,
+    ) {
+        fun finish(verified: Boolean) {
+            if (isActive()) onResult(verified && launch())
+        }
+        val accepted =
+            Bg.tryRun {
+                val verified = verify()
+                postToMain { finish(verified) }
+            }
+        if (!accepted) finish(false)
+    }
+
+    @WorkerThread
+    private fun verifyApk(
         ctx: Context,
         apk: File,
     ): Boolean {
         if (!apk.isFile || apk.length() == 0L) return false
         // 安装前比对签名者：清单里的 sha256 与 apkUrl 同源，被劫持的镜像能一起改写，
         // 只有「签名证书与本应用一致」这条不来自网络的约束能挡住伪造更新。
-        // 下面两步都是同步解析 APK 的重活（见 KDoc，OCR r10 medium），必须在后台线程。
         val mine = ownSigner(ctx)
         val theirs = archiveSigner(ctx, apk)
         if (!UpdateTrust.signerMatches(mine, theirs)) {
@@ -171,10 +208,18 @@ internal object UpdateInstaller {
             runCatching { apk.delete() }
             return false
         }
-        return try {
+        return true
+    }
+
+    @MainThread
+    private fun launchInstaller(
+        activity: ComponentActivity,
+        apk: File,
+    ): Boolean =
+        try {
             val uri =
                 FileProvider.getUriForFile(
-                    ctx,
+                    activity,
                     "${BuildConfig.APPLICATION_ID}.workspacefiles",
                     apk,
                 )
@@ -184,7 +229,7 @@ internal object UpdateInstaller {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            ctx.startActivity(intent)
+            activity.startActivity(intent)
             true
         } catch (e: Exception) {
             // 不能静默：无安装器（ActivityNotFound）、FileProvider 配置错
@@ -193,7 +238,6 @@ internal object UpdateInstaller {
             AppLog.w("Update", "启动安装器失败：${e.javaClass.simpleName}: ${e.message}")
             false
         }
-    }
 
     /**
      * 本应用当前的签名证书 SHA-256。

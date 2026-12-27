@@ -41,6 +41,7 @@ import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
+import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.ui.DownloadProgress
@@ -2819,13 +2820,12 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 检查应用更新：两个渠道都查，取更新的那个；下载后交给系统安装器。 */
+    /** 检查应用更新：只查当前构建渠道；下载后交给系统安装器。 */
     private fun checkUpdate(silent: Boolean = false) {
         val checker = com.coda.mobileui.core.UpdateChecker
-        val installer = com.coda.mobileui.core.UpdateInstaller
 
         // 架构先拦一道：目前只出 arm64 包，装在别的架构上会得到一次无意义的下载。
-        if (!installer.isSupportedAbi()) {
+        if (!UpdateInstaller.isSupportedAbi()) {
             if (!silent) snack("当前设备架构不受支持（仅提供 arm64 安装包）")
             return
         }
@@ -2895,53 +2895,25 @@ class SettingsDetailActivity :
         }
     }
 
-    /**
-     * 展示「发现新版本」并给下载按钮。
-     *
-     * 跨渠道时明确写清方向：用户的实际流程是 正式版 → dev → 下一个正式版，
-     * 不说清楚的话，dev 用户看到「正式发行版」会以为是降级。
-     */
+    /** 只有缓存与本次检查的候选一致时才展示立即安装。 */
     private fun showUpdateSheet(r: com.coda.mobileui.core.UpdateChecker.Result) {
         val checker = com.coda.mobileui.core.UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
 
+        val ready = SilentUpdater.readyFor(r)
         val sheet =
             CodaSheet(this)
-                .title(if (SilentUpdater.takeReady() != null) "新版本已就绪" else "发现新版本")
-                .subtitle("${r.versionName} · $sizeMb")
+                .title(if (ready != null) "新版本已就绪" else "发现新版本")
+                .subtitle("${checker.channelLabel} · ${r.versionName} · $sizeMb")
 
-        // 启动时很可能已经后台下好了，那就只差一次点击，不必再下一次。
-        val ready = SilentUpdater.takeReady()
         if (ready != null) {
-            // 必须先设按钮再 refresh：refreshContent 才会按当前字段重建底栏。
-            // 反过来写按钮永远不会出现（CodaSheet 的页脚只在 show/refresh 时构建）。
-            sheet.primaryAction("立即安装") { s ->
-                val ok =
-                    com.coda.mobileui.core.UpdateInstaller
-                        .install(this, ready.second)
-                s.refreshContent { col ->
-                    col.addView(
-                        sheetBodyText(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        ),
-                    )
-                }
-            }
+            sheet.bindReadyInstall(this, ready, ::sheetBodyText)
         } else {
             sheet.primaryAction("下载并安装") { startUpdateDownload(it, r) }
         }
         sheet.content { col ->
-            if (r.crossesChannel) {
-                col.addView(
-                    sheetBodyText(
-                        "这是${r.candidateChannelLabel}，当前安装的是${checker.channelLabel}。" +
-                            "两个渠道的版本可以互相覆盖，装完不会丢数据。",
-                    ),
-                )
+            if (checker.isDevBuild) {
+                col.addView(sheetBodyText(getString(R.string.dev_signature_warning)))
             }
             col.addView(sheetBodyText("版本号 ${r.versionCode}（当前 ${checker.currentVersionCode}）"))
             if (r.notes.isNotBlank()) {
@@ -2983,7 +2955,7 @@ class SettingsDetailActivity :
         }
         Bg.run {
             val file =
-                com.coda.mobileui.core.UpdateInstaller.download(
+                UpdateInstaller.download(
                     activity,
                     r,
                     cancel = cancel,
@@ -3019,22 +2991,21 @@ class SettingsDetailActivity :
                     },
                 )
             runOnUiThread {
+                if (isFinishing || isDestroyed || cancel.isCancelled || !sheet.isShowing) return@runOnUiThread
                 if (file == null) {
                     panel?.finish()
                     panel?.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                     return@runOnUiThread
                 }
-                panel?.append("已下载并通过校验：${file.name}", emphasis = true)
-                panel?.finish()
-                val ok =
-                    com.coda.mobileui.core.UpdateInstaller
-                        .install(activity, file)
-                if (ok) {
-                    panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
-                    panel?.append("安装完成后旧版本的下载包会自动清理。")
-                } else {
-                    panel?.append("无法拉起安装器：请确认已允许本应用「安装未知应用」。", emphasis = true)
-                    panel?.append("文件位置：${file.absolutePath}")
+                panel?.append("已下载 ${file.name}，正在校验更新包签名…", emphasis = true)
+                UpdateInstaller.install(activity, file, isCurrent = { sheet.isShowing && !cancel.isCancelled }) { ok ->
+                    panel?.finish()
+                    if (ok) {
+                        panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
+                        panel?.append("安装完成后旧版本的下载包会自动清理。")
+                    } else {
+                        panel?.append("校验或启动安装器失败，请重新检查更新并确认安装权限。", emphasis = true)
+                    }
                 }
             }
         }

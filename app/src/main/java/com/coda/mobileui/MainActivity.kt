@@ -701,8 +701,8 @@ class MainActivity : BaseActivity() {
      * 延迟 3 秒是让首屏先稳定下来（内核启动、会话恢复都在抢 IO），
      * 别和「首启解包 200MB」那种重活撞在一起。
      *
-     * 每次启动都查，不做「每天只查一次」的节流：两个渠道的清单都是静态文件，
-     * 一次查询只有两个很小的 GET，代价远低于让用户错过一个修复版本。
+     * 每次启动都查，不做「每天只查一次」的节流：当前渠道的清单是静态文件，
+     * 一次查询只有一个很小的 GET，代价远低于让用户错过一个修复版本。
      */
     private fun checkUpdateOnLaunch() {
         inputMessage.postDelayed({
@@ -725,34 +725,19 @@ class MainActivity : BaseActivity() {
      *
      * 走到这里时包通常已经下好了（SilentUpdater 在后台下的），
      * 所以按钮直接是「立即安装」。万一没下好（弱网失败、或用户点了设置里的检查），
-     * 就退回「下载并安装」——两种情况共用一个函数，靠 [readyFile] 区分。
+     * 就退回「下载并安装」——两种情况共用一个函数，靠 [SilentUpdater.readyFor] 区分。
      */
     private fun showUpdatePrompt(r: UpdateChecker.Result) {
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
-        // readyFile 已经按 Ready.usable() 过滤过（存在且非空），这里不必再判一遍。
-        val ready = SilentUpdater.readyFile
+        val ready = SilentUpdater.readyFor(r)
         val sheet =
             CodaSheet(this)
                 .title(if (ready != null) "新版本已就绪" else "发现新版本")
-                .subtitle("${r.versionName} · $sizeMb")
+                .subtitle("${UpdateChecker.channelLabel} · ${r.versionName} · $sizeMb")
 
         // 先设按钮再 refresh：CodaSheet 的页脚只在 show/refresh 时构建。
         if (ready != null) {
-            sheet.primaryAction("立即安装") { s ->
-                // 已经下好了，直接交给安装器，不必再走一遍下载与校验。
-                val ok = UpdateInstaller.install(this, ready)
-                s.refreshContent { col ->
-                    col.addView(
-                        updateBodyText(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        ),
-                    )
-                }
-            }
+            sheet.bindReadyInstall(this, ready, ::updateBodyText)
         } else {
             sheet.primaryAction("下载并安装") { startUpdate(r, it) }
         }
@@ -765,14 +750,6 @@ class MainActivity : BaseActivity() {
                 // dev 包由仓库内公开口令的密钥签名，签名本身不构成防线，必须让用户知道。
                 col.addView(
                     updateBodyText(getString(R.string.dev_signature_warning)),
-                )
-            }
-            if (r.crossesChannel) {
-                col.addView(
-                    updateBodyText(
-                        "这是${r.candidateChannelLabel}，当前安装的是${UpdateChecker.channelLabel}。" +
-                            "两个渠道可以互相覆盖，装完不会丢数据。",
-                    ),
                 )
             }
             if (r.notes.isNotBlank()) {
@@ -864,13 +841,20 @@ class MainActivity : BaseActivity() {
                     },
                 )
             runOnUiThread {
-                panel?.finish()
+                if (isFinishing || isDestroyed || cancel.isCancelled || !sheet.isShowing) return@runOnUiThread
                 if (file == null) {
+                    panel?.finish()
                     panel?.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
-                } else if (UpdateInstaller.install(activity, file)) {
-                    panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
-                } else {
-                    panel?.append("无法拉起安装器：请允许本应用「安装未知应用」。", emphasis = true)
+                    return@runOnUiThread
+                }
+                panel?.append("正在校验更新包签名…")
+                UpdateInstaller.install(activity, file, isCurrent = { sheet.isShowing && !cancel.isCancelled }) { ok ->
+                    panel?.finish()
+                    if (ok) {
+                        panel?.append("已交给系统安装器，按提示完成安装。", emphasis = true)
+                    } else {
+                        panel?.append("校验或启动安装器失败，请重新检查更新并确认安装权限。", emphasis = true)
+                    }
                 }
             }
         }
