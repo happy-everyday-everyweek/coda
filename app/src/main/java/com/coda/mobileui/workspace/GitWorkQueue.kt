@@ -21,11 +21,13 @@ internal class GitWorkQueue<T : Any>(
     private var refreshPending = false
     val busy: Boolean get() = reading || writing
 
-    // git status 也会拿 index.lock：读写互斥，写期间要求的刷新在排空后补一次。
+    // git status 也会拿 index.lock：读写互斥。读期间切走再切回，旧结果会被丢弃，也要补一次刷新。
     fun beginRead(): Boolean {
         if (closed) return false
-        if (writing || pending.isNotEmpty()) refreshPending = true
-        if (busy) return false
+        if (busy) {
+            refreshPending = true
+            return false
+        }
         reading = true
         return true
     }
