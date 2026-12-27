@@ -5,7 +5,7 @@ import android.graphics.Color
 import android.view.View
 import android.widget.LinearLayout
 import com.coda.mobileui.core.PetMood
-import com.coda.mobileui.core.PetSkins
+import com.coda.mobileui.core.SkinRequest
 
 /**
  * 设置页顶部的"宠物站台"。
@@ -17,6 +17,12 @@ class PetStageView(
     context: Context,
 ) : LinearLayout(context) {
     private val pet = PetView(context)
+
+    /**
+     * 皮肤请求令牌：每次 bind 自增，只有最新一次的结果会被应用（OCR #922 high）。
+     * 后台解析可能乱序完成，没有令牌时快速切页/切形象会显示过期皮肤。
+     */
+    private val skinRequest = SkinRequest()
     private val hint = android.widget.TextView(context)
 
     init {
@@ -57,10 +63,21 @@ class PetStageView(
         if (!store.petSettingsVisible(pageKey)) {
             // GONE 本身已让本视图不占高度，再改 layoutParams 会在下次可见时留下高度 0 的残留
             visibility = View.GONE
+            // 作废在途请求：视图已经隐藏，上一次「可见」时发起的回调不能再把皮肤写进来，
+            // 否则再次可见若没重新 bind，会停留在旧的 skinId 上（OCR #922 medium）。
+            skinRequest.invalidate()
             return
         }
         visibility = View.VISIBLE
-        pet.skin = PetSkins.resolve(ctx, store.petSkinId)
+        // 皮肤解析要读皮肤目录，放后台做（#922）：先按当前皮肤渲染，
+        // 结果回到主线程再换，设置页打开时不再卡一下。
+        skinRequest.request(ctx, store.petSkinId, current = { pet.skin }) { skin ->
+            // 迟到的旧请求与占位皮肤由 SkinRequest 统一过滤（OCR #922 high）。
+            // 不按 isAttachedToWindow 过滤（OCR #922 medium）：bind 常在视图挂载前调用
+            // （设置页在 apply{} 里构建），过滤掉会让解析结果永远落不到视图上；
+            // 往视图写皮肤是幂等的，挂载后照常显示。
+            pet.skin = skin
+        }
         pet.reduceMotion = store.petReduceMotionEffective(ctx)
 
         hint.text = hintFor()

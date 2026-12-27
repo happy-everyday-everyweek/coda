@@ -90,6 +90,9 @@ class SnapshotKeyParityTest {
                 SettingsDetailActivity.PAGE_AUTOMATIONS to SnapshotKeys.AUTOMATIONS,
                 SettingsDetailActivity.PAGE_HOOKS to SnapshotKeys.HOOKS,
                 SettingsDetailActivity.PAGE_SYSTEM_PROMPT to SnapshotKeys.SYSPROMPTS,
+                SettingsDetailActivity.PAGE_PET to SnapshotKeys.PETS,
+                SettingsDetailActivity.PAGE_PET_APPEARANCE to SnapshotKeys.PETS,
+                SettingsDetailActivity.PAGE_CODA_BOT_APPEARANCE to SnapshotKeys.PETS,
             )
         cases.forEach { (page, expected) ->
             assertEquals("#902：$page 页的快照键应与预热用的一致", expected, SettingsData.snapshotKeyFor(page))
