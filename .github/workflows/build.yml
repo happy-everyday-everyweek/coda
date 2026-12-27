@@ -72,6 +72,8 @@ jobs:
           node-version: "24.18.0"
       - name: 测试 Web 前端逻辑
         run: node --test tools/test_webui_client.mjs
+      - name: 测试定时任务派发与内核对账
+        run: node --test tools/test_automation_dispatch.cjs
 
       # OCR #819：构建脚本测试是纯文本级断言（bash -n、脚本内容检查、纯 Python
       # 模块加载），不需要重建 payload。放在 compile 前段：常规 push/PR 也能拦住
@@ -179,6 +181,8 @@ jobs:
 
       - name: 重建内核二进制载荷
         run: tools/build-core-payload.sh
+      - name: 用重建的内核验证定时任务派发
+        run: node --test tools/test_automation_dispatch.cjs
 
       - name: 核对内核载荷结构
         run: python3 tools/verify-sea-payload.py app/src/main/assets/core/zcode

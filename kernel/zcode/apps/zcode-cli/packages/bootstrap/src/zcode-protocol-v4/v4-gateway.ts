@@ -25,6 +25,7 @@ import type {
   MessageWithParts,
   SessionEvent,
   TargetChangedPayload,
+  TurnSteerDiscardedPayload,
   TurnId,
   FileSystemErrorCode,
 } from "@zcode/contracts";
@@ -910,9 +911,10 @@ export class ConversationV4Gateway {
 
   private ingestNormalizedEvent(sessionId: string, event: SessionEvent): void {
     const publisher = this.ensurePublisher(sessionId);
-    const promotedQueueRemoval =
-      event.type === SessionEventType.TurnSteerDiscarded &&
-      (event.payload as { reason?: string }).reason === "promoted";
+    const discardReason =
+      event.type === SessionEventType.TurnSteerDiscarded
+        ? (event.payload as TurnSteerDiscardedPayload).reason
+        : undefined;
     const removedQueueItems =
       event.type === SessionEventType.TurnSteerDrained ||
       event.type === SessionEventType.TurnSteerDiscarded
@@ -972,7 +974,7 @@ export class ConversationV4Gateway {
         : undefined;
       if (item) this.inbox.pinLiveInput(sessionId, item);
     }
-    if (!promotedQueueRemoval) {
+    if (discardReason !== "promoted") {
       if (removedQueueItems.length > 0) {
         // delete/clear 已先把 durable session_input 写成 cancelled，但本 session
         // 的 persistent command index 可能缓存过旧空结果。必须先失效再解除 live pin，
@@ -980,10 +982,21 @@ export class ConversationV4Gateway {
         this.host.invalidatePersistentCommandFacts?.(sessionId);
       }
       for (const item of removedQueueItems) {
-        this.inbox.releaseLiveInput({
-          sessionId,
-          commandId: item.sourceCommandId,
-        });
+        // 用户删除后若沿用 live 的 accepted，重启前 LRU 会把取消伪装成成功的 duplicate。
+        // 仅 user_removed 对齐持久化 cancelled；正常 drain 仍保留原 ACK。
+        const commandId = item.sourceCommandId;
+        this.inbox.releaseLiveInput(
+          { sessionId, commandId },
+          discardReason === "user_removed"
+            ? {
+                commandId,
+                status: "failed",
+                reasonCode: "fault.command.inputCancelled",
+                message: "Input was cancelled before it entered the transcript.",
+                revisionAtDecision: 0,
+              }
+            : undefined,
+        );
       }
     }
     if (event.type === SessionEventType.SessionInputPromoted) {

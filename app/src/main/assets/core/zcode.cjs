@@ -586597,7 +586597,7 @@ var init_v4_gateway = __esm({
       }
       ingestNormalizedEvent(sessionId, event) {
         const publisher = this.ensurePublisher(sessionId);
-        const promotedQueueRemoval = event.type === SessionEventType.TurnSteerDiscarded && event.payload.reason === "promoted";
+        const discardReason = event.type === SessionEventType.TurnSteerDiscarded ? event.payload.reason : void 0;
         const removedQueueItems = event.type === SessionEventType.TurnSteerDrained || event.type === SessionEventType.TurnSteerDiscarded ? (event.payload.pendingInputIds ?? []).flatMap((queueItemId) => {
           const item = publisher.getSnapshot().queue.items.find((candidate) => candidate.queueItemId === queueItemId);
           return item ? [item] : [];
@@ -586635,15 +586635,22 @@ var init_v4_gateway = __esm({
           if (item)
             this.inbox.pinLiveInput(sessionId, item);
         }
-        if (!promotedQueueRemoval) {
+        if (discardReason !== "promoted") {
           if (removedQueueItems.length > 0) {
             this.host.invalidatePersistentCommandFacts?.(sessionId);
           }
           for (const item of removedQueueItems) {
-            this.inbox.releaseLiveInput({
-              sessionId,
-              commandId: item.sourceCommandId
-            });
+            const commandId = item.sourceCommandId;
+            this.inbox.releaseLiveInput(
+              { sessionId, commandId },
+              discardReason === "user_removed" ? {
+                commandId,
+                status: "failed",
+                reasonCode: "fault.command.inputCancelled",
+                message: "Input was cancelled before it entered the transcript.",
+                revisionAtDecision: 0
+              } : void 0
+            );
           }
         }
         if (event.type === SessionEventType.SessionInputPromoted) {
