@@ -3376,7 +3376,9 @@ open class FilesPage(
             }
 
             // 确认也要排队：前一笔保存可能刚好已经处理了这次冲突。
-            EditorSavePolicy.Verdict.CONFIRM_OVERWRITE, EditorSavePolicy.Verdict.SAVE -> Unit
+            EditorSavePolicy.Verdict.CONFIRM_OVERWRITE, EditorSavePolicy.Verdict.SAVE -> {
+                Unit
+            }
         }
         val text = editorInput.text.toString()
         val encoded = EditorSavePolicy.encode(text, editorCharset)

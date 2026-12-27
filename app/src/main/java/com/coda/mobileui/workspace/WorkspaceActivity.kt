@@ -1060,7 +1060,8 @@ class WorkspaceActivity : BaseActivity() {
 
         fun next() {
             val page =
-                tabs.asSequence()
+                tabs
+                    .asSequence()
                     .filter { it.data.id != exceptId }
                     .mapNotNull { it.page as? FilesPage }
                     .firstOrNull { approved[it] != it.editorEditRevision && it.hasUnsavedEditor() }
@@ -1417,8 +1418,7 @@ class WorkspaceActivity : BaseActivity() {
                                             fillGrid()
                                             closeTab(entry.data.id)
                                         }
-                                    }
-                                    .start()
+                                    }.start()
                             }
                         }
                         return@setOnClickListener
