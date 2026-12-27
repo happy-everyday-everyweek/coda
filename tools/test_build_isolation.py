@@ -1,5 +1,6 @@
 """构建之后再运行工具测试，不得覆盖或清理已经可以打包的产物。"""
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -33,9 +34,13 @@ class BuildIsolationTest(unittest.TestCase):
                 (app / name).parent.mkdir(parents=True, exist_ok=True)
                 (app / name).write_bytes(data)
 
+            # 脚本会解析符号链接；覆盖 macOS 等平台上 TMPDIR 和真实路径不同的情况。
+            (repo / "tmp").mkdir()
+            alias = repo / "tmp-link"
+            alias.symlink_to(repo / "tmp", target_is_directory=True)
             result = subprocess.run(
                 [sys.executable, "-m", "unittest", "discover", "-s", "tools"],
-                cwd=repo, capture_output=True, text=True,
+                cwd=repo, env={**os.environ, "TMPDIR": str(alias)}, capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({

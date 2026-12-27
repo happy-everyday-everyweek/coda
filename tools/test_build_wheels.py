@@ -39,7 +39,7 @@ class WheelTestCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="wheel-test-")
         self.addCleanup(tmp.cleanup)
-        self.tmp = pathlib.Path(tmp.name)
+        self.tmp = pathlib.Path(tmp.name).resolve()
 
     def run_script(self, src, cwd=None):
         # 组装脚本以 __file__ 为锚点，单独切换 cwd 不能隔离 app/wheels。
