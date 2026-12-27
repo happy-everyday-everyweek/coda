@@ -3,8 +3,6 @@ package com.coda.mobileui.workspace
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
 import com.coda.mobileui.R
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZParse
@@ -129,16 +127,6 @@ class OverviewPage(
     override fun onShown() {
         controller.addListener(stateListener)
         refresh()
-        // 兜底：WorkspaceActivity.onDestroy 不会调 onClosed()，而 ZController 是应用级
-        // 单例，不注销会让本页与 Activity 在退出后仍被控制器持有（泄漏 + 离屏重渲染）。
-        host.lifecycle.addObserver(
-            object : DefaultLifecycleObserver {
-                override fun onDestroy(owner: LifecycleOwner) {
-                    controller.removeListener(stateListener)
-                    owner.lifecycle.removeObserver(this)
-                }
-            },
-        )
     }
 
     override fun onHidden() {

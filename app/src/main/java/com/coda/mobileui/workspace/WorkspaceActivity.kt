@@ -221,6 +221,8 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        closeAllTabs()
+        envWaiters.clear()
         super.onDestroy()
         // shutdown 而不是 shutdownNow：后者会中断在途的 ensureReady/background，
         // 并与仍在提交的 worker.execute 抢出 RejectedExecutionException（#556）。
@@ -344,6 +346,14 @@ class WorkspaceActivity : BaseActivity() {
         }
         persist()
         Workspaces.select(this, target)
+        closeAllTabs()
+        root = file
+        restoreTabs()
+        activePage()?.onShown()
+        updateBar()
+    }
+
+    private fun closeAllTabs() {
         for (entry in tabs) {
             pageHost.removeView(entry.page.view)
             entry.page.onClosed()
@@ -353,10 +363,6 @@ class WorkspaceActivity : BaseActivity() {
         activeId = null
         history.clear()
         ahead.clear()
-        root = file
-        restoreTabs()
-        activePage()?.onShown()
-        updateBar()
     }
 
     // ---------------------------------------------------------------- 装配
