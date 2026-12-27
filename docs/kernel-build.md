@@ -76,3 +76,14 @@ bionic 构建，连同 `lib/*.so` 一起固定在仓库中。它们与内核源�
 - `.github/workflows/release.yml`：打 `v*` Tag 时重建载荷，然后 `assembleRelease`，产出正式发行版本。
 - `.github/workflows/dev-prerelease.yml`：`dev` 分支变更时重建载荷，然后 `assembleDebug`，
   更新那一个固定的预发行版本 `dev-latest`。
+
+### `dev-latest` 上线核对
+
+1. 另开 PR 将 `.github/workflows/dev-prerelease.yml` 和 `tools/publish_dev_prerelease.py`
+   一起同步到 `main`。同步前不要从 `main` 手动触发或重跑旧工作流：旧版可能取消同组的
+   `dev` 发布并直接覆盖附件。同步后确认只有 `dev` 能运行发布任务，后续推送排队而不打断发布。
+2. 首次 `dev` 发布时确认令牌能移动标签；若因工作流差异被拒绝，由维护者检查权限，必要时
+   在本仓库配置 `CODA_DEV_RELEASE_TOKEN`。确认 `dev-latest` 标签、Release 的 `target_commitish`
+   和 `update-dev.json` 的 `sourceCommit` 都等于该次发布的完整提交 SHA。
+3. 核对四个附件的标签均为 `文件名 @ 完整提交 SHA`，下载后比对各自的 SHA-256。
+   从清单的固定 `releases/download/dev-latest/coda-dev.apk` 地址下载 APK，确认大小及摘要与清单相符。

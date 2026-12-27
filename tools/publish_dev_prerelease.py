@@ -11,6 +11,8 @@ import uuid
 TAG = "dev-latest"
 REF = f"refs/tags/{TAG}"
 MANIFEST = "update-dev.json"
+# 明确拒绝写入的状态。超时、5xx 或丢失响应都不能说明写入未生效。
+REJECTED = {400, 401, 403, 404, 409, 422}
 # 先换其他附件，再换 APK，最后才让客户端看到新清单。
 ASSETS = {
     "coda-webui.zip": "application/zip",
@@ -29,6 +31,13 @@ def gh(*args, **fields):
     )
 
 
+def api_status(exc):
+    try:
+        return int(json.loads(exc.output)["status"])
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def digest(name):
     sha = hashlib.sha256()
     with open(name, "rb") as f:
@@ -42,13 +51,22 @@ def read_tag(api):
     return next((r["object"]["sha"] for r in refs if r["ref"] == REF), None)
 
 
-def move_tag(api, old, new):
-    if new is None:
-        api(f"git/{REF}", "DELETE")
-    elif old is None:
-        api("git/refs", "POST", ref=REF, sha=new)
-    elif old != new:
-        api(f"git/{REF}", "PATCH", sha=new, force=True)
+def move_tag(api, old, new, rollback=None):
+    try:
+        if new is None:
+            api(f"git/{REF}", "DELETE")
+        elif old is None:
+            api("git/refs", "POST", ref=REF, sha=new)
+        elif old != new:
+            api(f"git/{REF}", "PATCH", sha=new, force=True)
+    except subprocess.CalledProcessError as exc:
+        if old is None and api_status(exc) in REJECTED:
+            # POST 被拒绝时，即使标签恰好指向 new，也不是本次创建的。
+            rollback = None
+        raise
+    finally:
+        if rollback is not None and old != new:
+            rollback.callback(restore_tag, api, new, old)
     if read_tag(api) != new:
         raise SystemExit(f"{TAG} 标签未指向 {new}")
 
@@ -81,24 +99,32 @@ def patch_release(api, release, rollback, **fields):
             if "target_commitish" in previous:
                 verify_target(api(path), previous["target_commitish"])
 
-    if not release["draft"]:  # 首次发布失败时直接清理本次新建的草稿。
+    if not release["draft"]:  # 首次发布的清理由创建草稿时登记的回调负责。
         rollback.callback(restore)
     api(path, "PATCH", tag_name=TAG, **fields)
 
 
+def matches(release, fields):
+    return all(release.get(k) == v for k, v in fields.items())
+
+
+def remove_created_release(api, release_id, draft, publication=None):
+    path = f"releases/{release_id}"
+    current = api(path)
+    if current["id"] != release_id:
+        return
+    if matches(current, draft) or (publication and matches(current, {**draft, **publication})):
+        api(path, "DELETE")
+
+
 def remove_unconfirmed_draft(api, draft):
     # 草稿不能按标签查找。按本次唯一名称和创建参数匹配，删除前再按 ID 复核。
-    def matches(release):
-        return all(release.get(k) == v for k, v in draft.items())
-
     page = 1
     while True:
         releases = api(f"releases?per_page=100&page={page}")
         for release in releases:
-            if matches(release):
-                path = f"releases/{release['id']}"
-                if matches(api(path)):
-                    api(path, "DELETE")
+            if matches(release, draft):
+                remove_created_release(api, release["id"], draft)
                 return
         if len(releases) < 100:
             return
@@ -168,33 +194,39 @@ def publish(repo, sha):
     try:
         release = api(release_path)
     except subprocess.CalledProcessError as exc:
-        if not exc.output or json.loads(exc.output).get("status") != "404":
+        if api_status(exc) != 404:
             raise
         release = None
 
     with ExitStack() as rollback:
+        publication = None
         if release is None:
             draft = dict(
                 tag_name=TAG, target_commitish=sha, draft=True, prerelease=True,
                 name=f"staged-{TAG}-{uuid.uuid4().hex}",
             )
-            # POST 响应丢失时才按标记查找；拿到 ID 后只按 ID 清理。
+            # POST 响应丢失时才遍历草稿；拿到 ID 后也要复核标记，避免误删别人接手的发布。
             with ExitStack() as pending:
                 pending.callback(remove_unconfirmed_draft, api, draft)
                 release = api("releases", "POST", **draft)
-                rollback.callback(api, f"releases/{release['id']}", "DELETE")
+                release_id = release["id"]
+                rollback.callback(lambda: remove_created_release(api, release_id, draft, publication))
                 pending.pop_all()
         elif release["target_commitish"] != sha:
             patch_release(api, release, rollback, target_commitish=sha)
         # 已有标签时 GitHub 可能忽略 target_commitish。先回读确认，再移动标签。
         release = api(f"releases/{release['id']}")
         verify_target(release, sha)
-        previous_tag = read_tag(api)
-        if previous_tag != sha:
-            rollback.callback(restore_tag, api, sha, previous_tag)
-        move_tag(api, previous_tag, sha)
+        move_tag(api, read_tag(api), sha, rollback)
         backups = replace_assets(api, release, expected, rollback)
-        patch_release(api, release, rollback, name="开发预览版", body=notes, prerelease=True, draft=False)
+        # 仅当本次确实尝试公开草稿且写入可能生效时，才允许按发布后的字段清理。
+        publication = dict(name="开发预览版", body=notes, prerelease=True, draft=False)
+        try:
+            patch_release(api, release, rollback, **publication)
+        except subprocess.CalledProcessError as exc:
+            if api_status(exc) in REJECTED:
+                publication = None
+            raise
 
         published = api(release_path)
         if published["id"] != release["id"] or read_tag(api) != sha:

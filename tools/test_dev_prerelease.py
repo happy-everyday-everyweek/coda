@@ -218,11 +218,32 @@ class DevPrereleaseTest(unittest.TestCase):
         self.assert_restored()
 
     def test_lost_tag_response_restores_previous_ref_before_upload(self):
-        self.fail_after = "tag"
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.publish()
-        self.assertFalse(any(op.startswith("upload") for op in self.writes))
-        self.assert_restored()
+        for tag in (None, OLD):
+            with self.subTest(tag=tag):
+                self.tag = tag
+                self.fail_after = "tag"
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.publish()
+                self.assertFalse(any(op.startswith("upload") for op in self.writes))
+                self.assertEqual(self.tag, tag)
+                self.assertEqual(self.release, self.original)
+
+    def test_rejected_tag_creation_keeps_concurrent_ref_at_same_sha(self):
+        self.tag = None
+        write = self.write
+
+        def conflict(method, path, fields):
+            if method == "POST" and path == "git/refs":
+                self.tag = SHA  # 另一个发布者先创建了同一标签。
+                raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": "422"}))
+            return write(method, path, fields)
+
+        with mock.patch.object(self, "write", conflict):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.publish()
+        self.assertEqual(self.tag, SHA)
+        self.assertEqual(self.writes, ["target", "target"])
+        self.assertEqual(self.release, self.original)
 
     def test_rollback_leaves_concurrent_tag_move_alone(self):
         def moved_elsewhere(*args):
@@ -252,6 +273,46 @@ class DevPrereleaseTest(unittest.TestCase):
                     self.publish()
                 self.assertIsNone(self.release)
                 self.assertEqual(self.tag, tag)
+
+    def test_failed_first_upload_keeps_draft_taken_over_by_another_writer(self):
+        # 即使并发发布的内容恰好和计划相同，本次也还没尝试公开草稿。
+        published = {"draft": False, "name": "开发预览版", "body": "新构建"}
+        for edits in (published, {"name": "其他草稿"}, {"id": 2}):
+            with self.subTest(edits=edits):
+                self.writes.clear()
+                self.release = None
+                self.fail_after = "upload coda-dev.apk"
+                self.after_write[self.fail_after] = lambda edits=edits: self.release.update(edits)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.publish()
+                self.assertNotIn("delete draft", self.writes)
+                self.assertEqual({k: self.release[k] for k in edits}, edits)
+
+    def test_lost_first_publish_response_removes_only_unchanged_publication(self):
+        for edits in ({}, {"body": "并发修改"}):
+            with self.subTest(edits=edits):
+                self.release = None
+                self.fail_after = "notes"
+                self.after_write["notes"] = lambda edits=edits: self.release.update(edits)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.publish()
+                if edits:
+                    self.assertIsNotNone(self.release)
+                    self.assertEqual(self.release["body"], edits["body"])
+                else:
+                    self.assertIsNone(self.release)
+
+    def test_rejected_first_publish_keeps_concurrent_publication(self):
+        def conflict():
+            # 服务端已有同样内容，但本次 PATCH 明确被拒绝。
+            raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": 422}))
+
+        self.release = None
+        self.after_write["notes"] = conflict
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertNotIn("delete draft", self.writes)
+        self.assertFalse(self.release["draft"])
 
     def test_lost_draft_response_removes_only_matching_draft(self):
         def other_releases():
