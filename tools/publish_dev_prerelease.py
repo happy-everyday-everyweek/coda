@@ -64,13 +64,45 @@ def verify_target(release, sha):
         raise SystemExit(f"{TAG} Release 目标未更新到 {sha}")
 
 
-def restore_release(api, path, sha, previous):
-    current = api(path)
-    if current["target_commitish"] not in (sha, previous["target_commitish"]):
-        return
-    if any(current[k] != v for k, v in previous.items()):
-        api(path, "PATCH", tag_name=TAG, **previous)
-        verify_target(api(path), previous["target_commitish"])
+def patch_release(api, release, rollback, **fields):
+    path = f"releases/{release['id']}"
+
+    def restore():
+        current = api(path)
+        target = fields.get("target_commitish", release["target_commitish"])
+        if current["tag_name"] != TAG or current["target_commitish"] != target:
+            return
+        # 只还原这次 PATCH 尝试修改、且此后未被别人改写的字段。
+        previous = {
+            k: release[k] for k, v in fields.items() if current[k] == v and release[k] != v
+        }
+        if previous:
+            api(path, "PATCH", **previous)
+            if "target_commitish" in previous:
+                verify_target(api(path), previous["target_commitish"])
+
+    if not release["draft"]:  # 首次发布失败时直接清理本次新建的草稿。
+        rollback.callback(restore)
+    api(path, "PATCH", tag_name=TAG, **fields)
+
+
+def remove_unconfirmed_draft(api, draft):
+    # 草稿不能按标签查找。按本次唯一名称和创建参数匹配，删除前再按 ID 复核。
+    def matches(release):
+        return all(release.get(k) == v for k, v in draft.items())
+
+    page = 1
+    while True:
+        releases = api(f"releases?per_page=100&page={page}")
+        for release in releases:
+            if matches(release):
+                path = f"releases/{release['id']}"
+                if matches(api(path)):
+                    api(path, "DELETE")
+                return
+        if len(releases) < 100:
+            return
+        page += 1
 
 
 def verify_assets(release, expected, prefix=""):
@@ -140,28 +172,29 @@ def publish(repo, sha):
             raise
         release = None
 
-    previous_tag = read_tag(api)
     with ExitStack() as rollback:
+        if release is None:
+            draft = dict(
+                tag_name=TAG, target_commitish=sha, draft=True, prerelease=True,
+                name=f"staged-{TAG}-{uuid.uuid4().hex}",
+            )
+            # POST 响应丢失时才按标记查找；拿到 ID 后只按 ID 清理。
+            with ExitStack() as pending:
+                pending.callback(remove_unconfirmed_draft, api, draft)
+                release = api("releases", "POST", **draft)
+                rollback.callback(api, f"releases/{release['id']}", "DELETE")
+                pending.pop_all()
+        elif release["target_commitish"] != sha:
+            patch_release(api, release, rollback, target_commitish=sha)
+        # 已有标签时 GitHub 可能忽略 target_commitish。先回读确认，再移动标签。
+        release = api(f"releases/{release['id']}")
+        verify_target(release, sha)
+        previous_tag = read_tag(api)
         if previous_tag != sha:
             rollback.callback(restore_tag, api, sha, previous_tag)
-        if release is None:
-            # 首次发布先建草稿；失败只清理本次创建的 Release，不删已有 Release。
-            release = api(
-                "releases", "POST", tag_name=TAG, target_commitish=sha, draft=True, prerelease=True,
-            )
-            path = f"releases/{release['id']}"
-            rollback.callback(api, path, "DELETE")
-        else:
-            path = f"releases/{release['id']}"
-            previous = {k: release[k] for k in ("name", "body", "prerelease", "target_commitish")}
-            rollback.callback(restore_release, api, path, sha, previous)
-            if release["target_commitish"] != sha:
-                api(path, "PATCH", tag_name=TAG, target_commitish=sha)
-        # 已有标签时 GitHub 可能忽略 target_commitish。先回读确认，再移动标签。
-        verify_target(api(path), sha)
         move_tag(api, previous_tag, sha)
         backups = replace_assets(api, release, expected, rollback)
-        api(path, "PATCH", tag_name=TAG, name="开发预览版", body=notes, prerelease=True, draft=False)
+        patch_release(api, release, rollback, name="开发预览版", body=notes, prerelease=True, draft=False)
 
         published = api(release_path)
         if published["id"] != release["id"] or read_tag(api) != sha:

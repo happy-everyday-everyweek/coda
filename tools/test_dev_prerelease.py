@@ -44,7 +44,9 @@ class DevPrereleaseTest(unittest.TestCase):
             ],
         }
         self.original = copy.deepcopy(self.release)
+        self.other_releases = []
         self.writes = []
+        self.after_write = {}
         self.ignore_write = self.fail_after = self.corrupt_staged = None
 
     def gh(self, command, path, *args, **fields):
@@ -75,6 +77,8 @@ class DevPrereleaseTest(unittest.TestCase):
                 return json.dumps(self.read(path))
             operation, result = self.write(method, path, fields)
         self.writes.append(operation)
+        if operation in self.after_write:
+            self.after_write.pop(operation)()
         if self.fail_after == operation:
             self.fail_after = None  # 写入后丢失响应，回滚请求仍可成功。
             raise subprocess.CalledProcessError(1, operation)
@@ -89,6 +93,10 @@ class DevPrereleaseTest(unittest.TestCase):
             if not self.release or self.release["draft"]:
                 raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": "404"}))
             return self.release
+        if path.startswith("releases?per_page=100&page="):
+            start = (int(path.rsplit("=", 1)[1]) - 1) * 100
+            releases = self.other_releases + ([self.release] if self.release else [])
+            return releases[start:start + 100]
         if path == "releases/1":
             return self.release
         self.fail(path)
@@ -114,8 +122,8 @@ class DevPrereleaseTest(unittest.TestCase):
                 self.release = None
                 return "delete draft", None
             self.assertEqual(method, "PATCH")
-            self.assertEqual(fields["tag_name"], TAG)
-            op = "notes" if "body" in fields else "target"
+            self.assertEqual(fields.get("tag_name", TAG), TAG)
+            op = "target" if "target_commitish" in fields else "notes"
             if self.ignore_write != op:
                 self.release.update(fields)
             return op, self.release
@@ -173,6 +181,35 @@ class DevPrereleaseTest(unittest.TestCase):
         self.assertEqual(self.writes, ["target"])
         self.assert_restored()
 
+    def test_ignored_target_does_not_undo_concurrent_move_to_requested_sha(self):
+        def other_writer():
+            self.tag = SHA
+
+        self.ignore_write = "target"
+        self.after_write["target"] = other_writer
+        with self.assertRaisesRegex(SystemExit, TAG):
+            self.publish()
+        self.assertEqual(self.tag, SHA)
+        self.assertEqual(self.writes, ["target"])
+
+    def test_ignored_target_does_not_revert_unattempted_notes(self):
+        self.ignore_write = "target"
+        edits = {"name": "其他标题", "body": "新构建", "prerelease": False}
+        self.after_write["target"] = lambda: self.release.update(edits)
+        with self.assertRaisesRegex(SystemExit, TAG):
+            self.publish()
+        self.assertEqual(self.release, {**self.original, **edits})
+        self.assertEqual(self.writes, ["target"])
+
+    def test_lost_notes_response_restores_only_fields_still_matching_our_write(self):
+        self.release["prerelease"] = self.original["prerelease"] = False
+        self.fail_after = "notes"
+        self.after_write["notes"] = lambda: self.release.update(body="并发修改")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(self.tag, OLD)
+        self.assertEqual(self.release, {**self.original, "body": "并发修改"})
+
     def test_ignored_tag_edit_restores_target_before_upload(self):
         self.ignore_write = "tag"
         with self.assertRaisesRegex(SystemExit, TAG):
@@ -215,6 +252,41 @@ class DevPrereleaseTest(unittest.TestCase):
                     self.publish()
                 self.assertIsNone(self.release)
                 self.assertEqual(self.tag, tag)
+
+    def test_lost_draft_response_removes_only_matching_draft(self):
+        def other_releases():
+            # 首页放满其他发布，只有第二页的本次草稿可删除。
+            self.other_releases = [
+                {**self.release, "id": 2, "draft": False},
+                {**self.release, "id": 3, "tag_name": "other"},
+                {**self.release, "id": 4, "target_commitish": OLD},
+            ] + [{**self.release, "id": i, "name": "其他草稿"} for i in range(5, 102)]
+
+        self.release = None
+        self.fail_after = "draft"
+        self.after_write["draft"] = other_releases
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertIsNone(self.release)
+        self.assertRegex(self.other_releases[0]["name"], rf"^staged-{TAG}-[0-9a-f]{{32}}$")
+        self.assertEqual(self.tag, OLD)
+        self.assertEqual(self.writes, ["draft", "delete draft"])
+
+    def test_lost_draft_response_keeps_draft_published_after_listing(self):
+        self.release = None
+        self.fail_after = "draft"
+        read = self.read
+
+        def published(path):
+            if path == "releases/1":
+                self.release["draft"] = False
+            return read(path)
+
+        with mock.patch.object(self, "read", published):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.publish()
+        self.assertFalse(self.release["draft"])
+        self.assertEqual(self.writes, ["draft"])
 
     def test_invalid_staged_asset_does_not_replace_live_assets(self):
         for field in ("label", "digest", "state"):
