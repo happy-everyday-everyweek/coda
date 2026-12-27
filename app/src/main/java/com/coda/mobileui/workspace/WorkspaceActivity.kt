@@ -1581,6 +1581,11 @@ class WorkspaceActivity : BaseActivity() {
             for (item in items) {
                 column.addView(
                     sheetRow(null, item, null) {
+                        // 异步切根可能在菜单打开后才完成，不能把旧菜单的操作发给新工作区。
+                        if (page !== activePage()) {
+                            sheet.dismiss()
+                            return@sheetRow
+                        }
                         when (item) {
                             // 这两项原本"关掉菜单再开新卡"，改成同一张卡就地换页
                             "新建标签页" -> {
@@ -1623,7 +1628,7 @@ class WorkspaceActivity : BaseActivity() {
             .setDuration(Motion.TAP_MS)
             .setInterpolator(Motion.standard)
             .withEndAction {
-                page.onMenuItem("刷新")
+                if (page === activePage()) page.onMenuItem("刷新")
                 view
                     .animate()
                     .alpha(1f)

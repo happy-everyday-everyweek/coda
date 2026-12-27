@@ -25,8 +25,6 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -57,17 +55,12 @@ class TerminalPage(
     private val main = Handler(Looper.getMainLooper())
     private val lines = StringBuilder()
     private val pending = StringBuilder()
-
-    /** reader 线程先攒到这里，主线程一次取走：避免每个读块都 post 一个任务。 */
-    private val incoming = StringBuilder()
-    private val incomingLock = Any()
-    private val pumpScheduled = AtomicBoolean(false)
     private val echo = StringBuilder()
     private val modifierKeys = mutableListOf<Pair<TextView, String>>()
 
     // 每次启动用独立的所有者，异步回调只认当前这一个。
-    private var session: TerminalSession? = null
-    private var writer: OutputStream? = null
+    private val lifecycle = TerminalLifecycle()
+    private var attached: TerminalSession? = null
     private var refreshScheduled = false
     private var follow = true
     private var ctrlArmed = false
@@ -110,10 +103,12 @@ class TerminalPage(
     }
 
     override fun onShown() {
+        if (lifecycle.closed) return
         syncBottomInset()
         start()
         // 打开终端就直接把焦点与键盘备好，不必先点一下屏幕才开始能打字。
         input.post {
+            if (lifecycle.closed) return@post
             refocusInput()
             val manager = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             manager?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
@@ -127,7 +122,8 @@ class TerminalPage(
     }
 
     override fun onClosed() {
-        stop()
+        lifecycle.close()
+        attached = null
         // 本页独有的 Handler：同时清理闪烁、输出泵和延迟渲染。
         main.removeCallbacksAndMessages(null)
     }
@@ -141,9 +137,11 @@ class TerminalPage(
     override fun menuItems(): List<String> = listOf("清屏", "重开会话", "发送中断")
 
     override fun onMenuItem(label: String) {
+        // 切根后旧菜单和刷新动画的回调仍可能到达。
+        if (lifecycle.closed) return
         when (label) {
             "清屏" -> clear()
-            "重开会话", "刷新" -> restart()
+            "重开会话", "刷新" -> start(restart = true)
             "发送中断" -> writeRaw("\u0003")
         }
     }
@@ -561,7 +559,7 @@ class TerminalPage(
 
     private fun submitLine() {
         val command = echo.toString()
-        // 先确认能送达再提交转录（OCR #821）：writer 为 null 时旧实现
+        // 先确认能送达再提交转录（OCR #821）：会话未就绪时旧实现
         // 已把 PROMPT+echo 写进 lines 并清空 echo，幻影命令行留在转录里，
         // 用户输入不可恢复也无法重试。
         if (!writeRaw("\n")) {
@@ -584,14 +582,16 @@ class TerminalPage(
 
     // ---------------------------------------------------------------- 会话
 
-    private fun start() {
-        if (session != null) return
-        val owner = TerminalSession()
-        session = owner
+    private fun start(restart: Boolean = false) {
+        val owner = lifecycle.open(restart) ?: return
+        if (restart) {
+            attached = null
+            clear()
+        }
         status.text = "正在启动会话"
         status.visibility = View.VISIBLE
         host.ensureEnv { ready ->
-            if (session !== owner) return@ensureEnv
+            if (lifecycle.current !== owner) return@ensureEnv
             if (!ready) {
                 status.text = "环境未就绪"
                 appendNote("环境未就绪，无法启动会话。")
@@ -612,9 +612,9 @@ class TerminalPage(
                     // 在工作线程就交给 owner；Activity 结束时 background 可能不再投递 then。
                     owner.start { builder.start() }
                 },
-                then = { if (session === owner) attach(owner) },
+                then = { if (lifecycle.current === owner) attach(owner) },
                 onError = {
-                    if (session !== owner) return@background
+                    if (lifecycle.current !== owner) return@background
                     status.text = "会话启动失败"
                     appendNote("会话启动失败。")
                 },
@@ -624,21 +624,20 @@ class TerminalPage(
 
     private fun attach(owner: TerminalSession) {
         val shell = owner.process ?: return
-        writer = shell.outputStream
+        attached = owner
         status.visibility = View.GONE
         appendNote("会话已启动：" + host.root.absolutePath)
         primeDirectory()
         thread(name = "coda-terminal-reader", isDaemon = true) {
             readOutput(owner, shell)
             main.post {
-                // restart() 会先建立新会话；旧 reader 的 EOF 回调如果无条件清空
-                // process/writer，会把刚启动的新会话引用抹掉。只处理自己那一个。
+                // 重开后旧 reader 的 EOF 回调不能清空新会话。
                 if (owner.process !== shell) return@post
                 appendNote("会话已结束。")
                 status.text = "会话已结束"
                 status.visibility = View.VISIBLE
                 owner.close()
-                writer = null
+                attached = null
             }
         }
     }
@@ -655,41 +654,11 @@ class TerminalPage(
                 while (true) {
                     val read = reader.read(buffer)
                     if (read <= 0) break
-                    val chunk = String(buffer, 0, read)
-                    // OCR r12：stop()/attach() 换会话后，旧 reader 已读到的块
-                    // 仍可能迟到——共享缓冲被它污染后，新会话的 pump（守卫通过）
-                    // 会把旧输出渲染进新终端。追加前核对会话身份，不是当前
-                    // 会话就丢弃并退出读循环。
                     if (owner.process !== shell) break
-                    // 背压：只标记一次「待取」，主线程取走之前不再重复排队；
-                    // 否则 cat 大文件或 yes 时会把主线程消息队列堆满。
-                    synchronized(incomingLock) {
-                        if (owner.process !== shell) break
-                        incoming.append(chunk)
-                        // 缓冲限长（OCR #821）：主线程忙时 yes/大 cat 会把
-                        // StringBuilder 灌到几 MB。丢最旧内容，保最新输出。
-                        if (incoming.length > MAX_PENDING * 2) {
-                            var cut = incoming.length - MAX_PENDING * 2
-                            // 不切代理对（OCR r10）：截断点落在高代理后会让
-                            // 保留区以孤儿低代理开头，emoji/CJK 扩展渲染损坏。
-                            if (cut > 0 && cut < incoming.length && Character.isHighSurrogate(incoming[cut - 1])) cut++
-                            incoming.delete(0, cut)
-                        }
-                    }
-                    if (pumpScheduled.compareAndSet(false, true)) {
+                    if (owner.bufferOutput(String(buffer, 0, read))) {
                         main.post {
-                            pumpScheduled.set(false)
-                            // 守卫必须在排空之前（OCR r10 high）：旧 reader 的
-                            // 迟到 pump 若先 drain 再判会话，会把新会话刚缓冲的
-                            // 首批输出吞掉。不是自己的会话就一个字节都不动。
                             if (owner.process !== shell) return@post
-                            val text =
-                                synchronized(incomingLock) {
-                                    val buffered = incoming.toString()
-                                    incoming.setLength(0)
-                                    buffered
-                                }
-                            if (text.isNotEmpty()) appendChunk(text)
+                            appendChunk(owner.takeOutput())
                         }
                     }
                 }
@@ -704,23 +673,6 @@ class TerminalPage(
         writeRaw("cd '" + guest.replace("'", "'\\''") + "'\n")
     }
 
-    private fun stop() {
-        // 先撤销旧 reader 的身份，再加锁清空缓冲，避免迟到输出混入新会话。
-        session?.close()
-        session = null
-        writer = null
-        synchronized(incomingLock) { incoming.setLength(0) }
-        // 复位调度旗标（OCR r10 high）：旧 pump 还占着 true 时，新 reader 的
-        // compareAndSet 会失败，新会话的首批输出永远没人排泵。
-        pumpScheduled.set(false)
-    }
-
-    private fun restart() {
-        stop()
-        clear()
-        start()
-    }
-
     private fun clear() {
         lines.setLength(0)
         bodyDirty = true
@@ -731,20 +683,15 @@ class TerminalPage(
 
     /** 写入会话；返回是否真正送达（OCR #821）：调用方据此决定要不要提交回显。 */
     private fun writeRaw(text: String): Boolean {
-        val stream = writer
-        if (stream == null) {
+        val owner = attached
+        if (owner == null) {
             // 会话没起来或已结束时，输入仍会回显但根本没人收，用户以为命令发出去了（#568）。
             appendNote("会话尚未就绪或已结束，这次输入没有发送。")
             return false
         }
-        return try {
-            stream.write(text.toByteArray(Charsets.UTF_8))
-            stream.flush()
-            true
-        } catch (_: Throwable) {
-            appendNote("写入失败，会话可能已经结束。")
-            false
-        }
+        if (owner.write(text)) return true
+        appendNote("写入失败，会话可能已经结束。")
+        return false
     }
 
     // ---------------------------------------------------------------- 输出
