@@ -11,8 +11,6 @@ import tempfile
 import unittest
 
 SCRIPT = pathlib.Path(__file__).with_name("sync-maibot-core.sh")
-ROOT = SCRIPT.parent.parent
-OUT = ROOT / "app" / "build" / "maibot-core"
 
 MODULES = (
     "chat common config core emoji_system learners llm_models manager maisaka "
@@ -43,62 +41,67 @@ def make_fake_source(base: pathlib.Path) -> pathlib.Path:
     return src
 
 
-def run_sync(source: pathlib.Path):
-    return subprocess.run(
-        ["bash", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-        env={"MAIBOT_CORE_SOURCE": str(source), "PATH": "/usr/bin:/bin:/usr/local/bin"},
-    )
-
-
 class SyncGuardTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="maibot-sync-test-"))
+        tmp = tempfile.TemporaryDirectory(prefix="maibot-sync-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name).resolve()
+        self.out = self.tmp / "maibot-core"
+
+    def run_sync(self, source: pathlib.Path):
+        return subprocess.run(
+            ["bash", str(SCRIPT)],
+            capture_output=True,
+            text=True,
+            env={
+                "MAIBOT_CORE_SOURCE": str(source),
+                "MAIBOT_CORE_OUTPUT": str(self.out),
+                "PATH": "/usr/bin:/bin:/usr/local/bin",
+            },
+        )
 
     def test_syntax_is_valid(self):
         result = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_source_fails_before_destroying_staging(self):
-        OUT.mkdir(parents=True, exist_ok=True)
-        sentinel = OUT / "sentinel.txt"
+        self.out.mkdir()
+        sentinel = self.out / "sentinel.txt"
         sentinel.write_text("keep me", encoding="utf-8")
-        self.addCleanup(sentinel.unlink, missing_ok=True)
         missing = self.tmp / "not-checked-out"
-        result = run_sync(missing)
+        result = self.run_sync(missing)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(missing), result.stderr)
-        self.assertTrue(sentinel.exists(), "staging 目录在校验前被毁掉了")
+        self.assertEqual(sentinel.read_bytes(), b"keep me")
 
     def test_missing_allow_list_module_names_the_module(self):
         src = make_fake_source(self.tmp)
         import shutil
 
         shutil.rmtree(src / "src" / "maisaka")
-        result = run_sync(src)
+        result = self.run_sync(src)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("maisaka", result.stderr)
 
     def test_msgpack_shim_copies_whole_directory(self):
         src = make_fake_source(self.tmp)
         (src / "msgpack" / "fallback.py").write_text("# shim module\n", encoding="utf-8")
-        result = run_sync(src)
+        result = self.run_sync(src)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((OUT / "msgpack" / "__init__.py").is_file())
+        self.assertTrue((self.out / "msgpack" / "__init__.py").is_file())
         self.assertTrue(
-            (OUT / "msgpack" / "fallback.py").is_file(),
+            (self.out / "msgpack" / "fallback.py").is_file(),
             "msgpack 垫片的附加模块被静默丢弃",
         )
 
     def test_full_fake_source_stages_successfully(self):
         src = make_fake_source(self.tmp)
-        result = run_sync(src)
+        result = self.run_sync(src)
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in MODULES:
-            self.assertTrue((OUT / "src" / name).is_dir(), name)
-        self.assertTrue((OUT / "src" / "agent" / "config.py").is_file())
-        self.assertFalse((OUT / "src" / "agent" / "tools").exists())
+            self.assertTrue((self.out / "src" / name).is_dir(), name)
+        self.assertTrue((self.out / "src" / "agent" / "config.py").is_file())
+        self.assertFalse((self.out / "src" / "agent" / "tools").exists())
 
 
 class AndroidWheelsScriptTest(unittest.TestCase):
