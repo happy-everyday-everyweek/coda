@@ -51,11 +51,9 @@ class OcrRound4GuardTest {
     @Test
     fun imeBackspaceConsumesModifiers() {
         val code = require("app/src/main/java/com/coda/mobileui/workspace/TerminalPage.kt")
-        val start = code.indexOf("val text = next.text")
-        assertTrue(start >= 0)
-        val block = code.substring(start, minOf(code.length, start + 1800))
-        val count = Regex("typeText\\(BACKSPACE\\)\\s*\\n\\s*consumeModifiers\\(\\)").findAll(block).count()
-        assertTrue("两条退格分支都要消费修饰键：$count", count >= 2)
+        // 组词缩短不再是退格；唯一的退格路径仍必须消费 Ctrl/Alt。
+        val backspace = Regex("""onBackspace = \{\s*typeText\(BACKSPACE\)\s*consumeModifiers\(\)\s*\}""")
+        assertTrue("退格要消费修饰键", backspace.containsMatchIn(code))
     }
 
     @Test

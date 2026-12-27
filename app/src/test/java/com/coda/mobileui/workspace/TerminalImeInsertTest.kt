@@ -1,5 +1,10 @@
 package com.coda.mobileui.workspace
 
+import androidx.compose.ui.text.input.CommitTextCommand
+import androidx.compose.ui.text.input.DeleteSurroundingTextCommand
+import androidx.compose.ui.text.input.EditCommand
+import androidx.compose.ui.text.input.EditProcessor
+import androidx.compose.ui.text.input.SetComposingTextCommand
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -64,5 +69,32 @@ class TerminalImeInsertTest {
         val code = src.lines().filterNot { it.trim().startsWith("//") || it.trim().startsWith("*") }.joinToString("\n")
         assertFalse(code.contains("replaceFirst("))
         assertTrue(code.contains("imeInserted("))
+    }
+
+    @Test
+    fun pasteBackspaceAndCompositionUseTheResetCaret() {
+        var value = imeSentinelValue()
+        val commits = mutableListOf<String>()
+        var backspaces = 0
+        val processor = EditProcessor()
+
+        fun edit(command: EditCommand) {
+            processor.reset(value, null)
+            val next = processor.apply(listOf(command))
+            value = handleTerminalImeEdit(value, next, { backspaces++ }, { commits += it })
+        }
+
+        edit(CommitTextCommand("echo hi", 1))
+        assertEquals(listOf("echo hi"), commits)
+        edit(DeleteSurroundingTextCommand(1, 0))
+        assertEquals(1, backspaces)
+        edit(SetComposingTextCommand("nihao", 1))
+        assertEquals(listOf("echo hi"), commits)
+        edit(CommitTextCommand("你好", 1))
+        assertEquals(listOf("echo hi", "你好"), commits)
+        assertEquals(1, backspaces)
+        assertEquals(sentinel, value.text)
+        assertEquals(1, value.selection.start)
+        assertEquals(1, value.selection.end)
     }
 }

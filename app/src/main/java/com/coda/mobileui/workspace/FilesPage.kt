@@ -158,8 +158,8 @@ open class FilesPage(
 
     private val leftScroll = ScrollState(0)
     private val rightScroll = ScrollState(0)
-    private val editorVScroll = ScrollState(0)
-    private val editorHScroll = ScrollState(0)
+    private var editorVScroll by mutableStateOf(ScrollState(0))
+    private var editorHScroll by mutableStateOf(ScrollState(0))
 
     private enum class Side { LEFT, RIGHT }
 
@@ -317,6 +317,9 @@ open class FilesPage(
     }
 
     override fun saveState(): JSONObject {
+        // 未显示过的标签尚未读取目录/布局，编辑器首次显示时也可能还在异步读文件。
+        // 直接返回原对象，persist 会跳过原地更新并在写盘前统一深拷贝；不能用根目录覆盖它。
+        if (!prepared || (editorOnly && editing == null && !detachedFile)) return saved
         val state =
             JSONObject()
                 .put("path", current.absolutePath)
@@ -342,12 +345,6 @@ open class FilesPage(
                 .put("markdown", markdownEditing)
         } else if (file != null && (editorOnly || editorVisible)) {
             state.put("path", file.absolutePath).put("markdown", markdownEditing)
-        } else if (editorOnly && saved.optBoolean("readonly")) {
-            // 只读预览没有磁盘路径，沿用原来的 bufferKey，别把状态覆盖成根目录。
-            state
-                .put("readonly", true)
-                .put("name", saved.optString("name"))
-                .put("bufferKey", saved.optString("bufferKey"))
         }
         return state
     }
@@ -698,10 +695,6 @@ open class FilesPage(
                     highlightText(highlightSource, rules, palette)
                 }
             }
-        LaunchedEffect(editorResetTick) {
-            editorVScroll.scrollTo(0)
-            editorHScroll.scrollTo(0)
-        }
         Column(Modifier.fillMaxSize().background(scheme.surface)) {
             Row(
                 modifier =
@@ -1315,7 +1308,7 @@ open class FilesPage(
                 editorLossyDecode = lossy
                 loadedMtime = mtime
                 setEditorText(text, 0)
-                editorResetTick++
+                markEditorLoaded()
                 refreshEditorTitle()
                 refreshCursorStatus()
                 toast(if (lossy) "已重新载入磁盘内容（编码无法识别，保存已禁用）" else "已重新载入磁盘内容")
@@ -1803,7 +1796,7 @@ open class FilesPage(
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
         refreshEditorTitle()
         setEditorText(content, 0)
-        editorResetTick++
+        markEditorLoaded()
         editorVisible = true
         previewVisible = false
         refreshCursorStatus()
@@ -3081,6 +3074,13 @@ open class FilesPage(
                 .toString()
         }.getOrNull()
 
+    /** 只有真正载入/刷新正文才重置滚动和高亮；切回标签会重新组合，但应保留两个滚动位置。 */
+    private fun markEditorLoaded() {
+        editorResetTick++
+        editorVScroll = ScrollState(0)
+        editorHScroll = ScrollState(0)
+    }
+
     private fun showEditor(
         file: File,
         content: String,
@@ -3105,7 +3105,7 @@ open class FilesPage(
         editorRules = rulesFor(file)
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
         setEditorText(content, 0)
-        editorResetTick++
+        markEditorLoaded()
         editorVisible = true
         previewVisible = false
         // 统一由标题函数拼装，避免覆盖 Markdown 标识或脏点。

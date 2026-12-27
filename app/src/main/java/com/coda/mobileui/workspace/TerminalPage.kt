@@ -3,6 +3,7 @@ package com.coda.mobileui.workspace
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -38,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -50,9 +52,12 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
 import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -172,7 +177,7 @@ class TerminalPage(
 
     // ---------------------------------------------------------------- 界面（Compose）
 
-    @OptIn(ExperimentalLayoutApi::class)
+    @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
     @Composable
     override fun Content(backdrop: LayerBackdrop) {
         val density = LocalDensity.current
@@ -282,58 +287,42 @@ class TerminalPage(
                 }
                 // 1×1 的可见输入框：完全不可见的节点拿不到输入法焦点。
                 // 里面始终留一个哨兵空格，输入法插入/删除都能从文本变化里看出来。
-                var imeValue by remember { mutableStateOf(TextFieldValue(IME_SENTINEL)) }
-                BasicTextField(
-                    value = imeValue,
-                    onValueChange = { next ->
-                        if (next.composition != null) {
-                            // 输入法组词中（拼音等）：候选串只是中间态，留在输入框里保留 composing 区，
-                            // 不发给 shell；等 commit（composition 结束）再统一送进会话（旧
-                            // TerminalInput 忽略 setComposingText 的口径）。
-                            imeValue = next
-                            return@BasicTextField
-                        }
-                        val old = imeValue.text
-                        imeValue = TextFieldValue(IME_SENTINEL)
-                        val text = next.text
-                        if (text.isEmpty()) {
-                            // 哨兵被删掉：对应一次退格（结束后哨兵复位）。
-                            typeText(BACKSPACE)
-                            consumeModifiers()
-                            return@BasicTextField
-                        }
-                        if (text.length < old.length && !text.startsWith(IME_SENTINEL)) {
-                            // 删除局部字符：文本变短，对应一次退格。
-                            typeText(BACKSPACE)
-                            consumeModifiers()
-                            return@BasicTextField
-                        }
-                        val inserted = imeInserted(old, text)
-                        if (inserted.isNotEmpty()) {
-                            // 输入法提交（含粘贴多字符）：按旧 InputConnection.commitText 的
-                            // 修饰键语义处理，不能把 Ctrl/Alt 组合当普通字符输入。
-                            commitImeText(inserted)
-                        }
-                    },
-                    modifier =
-                        Modifier
-                            .size(1.dp)
-                            .align(Alignment.TopStart)
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { inputFocused = it.isFocused }
-                            .onPreviewKeyEvent { event ->
-                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                handleHardwareKey(event.nativeKeyEvent)
-                            },
-                    textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
-                    cursorBrush = SolidColor(Color.Transparent),
-                    keyboardOptions =
-                        KeyboardOptions(
-                            keyboardType = KeyboardType.Text,
-                            imeAction = ImeAction.None,
-                            autoCorrectEnabled = false,
-                        ),
-                )
+                var imeValue by remember { mutableStateOf(imeSentinelValue()) }
+                InterceptPlatformTextInput(terminalImeInterceptor) {
+                    BasicTextField(
+                        value = imeValue,
+                        onValueChange = { next ->
+                            imeValue =
+                                handleTerminalImeEdit(
+                                    imeValue,
+                                    next,
+                                    onBackspace = {
+                                        typeText(BACKSPACE)
+                                        consumeModifiers()
+                                    },
+                                    onCommit = { inserted -> commitImeText(inserted) },
+                                )
+                        },
+                        modifier =
+                            Modifier
+                                .size(1.dp)
+                                .align(Alignment.TopStart)
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { inputFocused = it.isFocused }
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    handleHardwareKey(event.nativeKeyEvent)
+                                },
+                        textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                        cursorBrush = SolidColor(Color.Transparent),
+                        keyboardOptions =
+                            KeyboardOptions(
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.None,
+                                autoCorrectEnabled = false,
+                            ),
+                    )
+                }
                 val status = statusText
                 if (status != null) {
                     Box(
@@ -1014,6 +1003,20 @@ class TerminalPage(
 /** IME 隐藏输入框里的哨兵空格（完全不可见节点拿不到输入法焦点，靠它感知插入/删除）。 */
 private const val IME_SENTINEL = " "
 
+// 只拦截终端的输入连接，保留 Compose 填入的属性，同时像旧 TerminalInput 一样禁止个性化学习。
+@OptIn(ExperimentalComposeUiApi::class)
+private val terminalImeInterceptor =
+    PlatformTextInputInterceptor { request, session ->
+        session.startInputMethod { info ->
+            request.createInputConnection(info).also {
+                info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            }
+        }
+    }
+
+/** 每次复位都把光标放在哨兵之后，否则粘贴的内部空格会被当作哨兵。 */
+internal fun imeSentinelValue(): TextFieldValue = TextFieldValue(IME_SENTINEL, TextRange(1))
+
 /**
  * IME 提交后文本里「真正插入的部分」：哨兵空格还在头部就取其后；否则把旧串从新文本里
  * 字面量移除（实测删除/替换中间字符的输入法会这样回报）。
@@ -1028,4 +1031,21 @@ internal fun imeInserted(
     if (text.startsWith(IME_SENTINEL)) return text.substring(IME_SENTINEL.length)
     val at = if (old.isEmpty()) -1 else text.indexOf(old)
     return if (at >= 0) text.removeRange(at, at + old.length) else text
+}
+
+/** 组词中的候选串从未发给终端，提交串比它短并不表示退格。 */
+internal fun handleTerminalImeEdit(
+    previous: TextFieldValue,
+    next: TextFieldValue,
+    onBackspace: () -> Unit,
+    onCommit: (String) -> Unit,
+): TextFieldValue {
+    if (next.composition != null) return next
+    if (next.text.isEmpty()) {
+        onBackspace()
+    } else {
+        val inserted = imeInserted(previous.text, next.text)
+        if (inserted.isNotEmpty()) onCommit(inserted)
+    }
+    return imeSentinelValue()
 }
