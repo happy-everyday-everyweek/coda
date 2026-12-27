@@ -76,13 +76,15 @@ class DevPrereleaseTest(unittest.TestCase):
             if method == "GET":
                 return json.dumps(self.read(path))
             operation, result = self.write(method, path, fields)
+        # 并发修改只影响后续读到的状态，不改变服务端已经生成的响应。
+        response = json.dumps(result) if result is not None else ""
         self.writes.append(operation)
         if operation in self.after_write:
             self.after_write.pop(operation)()
         if self.fail_after == operation:
             self.fail_after = None  # 写入后丢失响应，回滚请求仍可成功。
             raise subprocess.CalledProcessError(1, operation)
-        return json.dumps(result) if result is not None else ""
+        return response
 
     def read(self, path):
         if path == "git/ref/heads/dev":
@@ -274,44 +276,73 @@ class DevPrereleaseTest(unittest.TestCase):
                 self.assertIsNone(self.release)
                 self.assertEqual(self.tag, tag)
 
+    def assert_takeover_untouched(self, operation, take_over, rejected=False):
+        self.tag = self.release = None
+        self.writes.clear()
+        self.fail_after = operation
+        snapshot = {}
+
+        def other_writer():
+            take_over()
+            snapshot.update(release=copy.deepcopy(self.release), writes=self.writes.copy())
+            if rejected:
+                raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": 422}))
+
+        self.after_write[operation] = other_writer
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(self.tag, SHA)
+        self.assertEqual(self.release, snapshot["release"])
+        self.assertEqual(self.writes, snapshot["writes"])
+
     def test_failed_first_upload_keeps_draft_taken_over_by_another_writer(self):
         # 即使并发发布的内容恰好和计划相同，本次也还没尝试公开草稿。
         published = {"draft": False, "name": "开发预览版", "body": "新构建"}
-        for edits in (published, {"name": "其他草稿"}, {"id": 2}):
+        for edits in (published, {"name": "其他草稿"}, {"body": "他人说明"}, {"id": 2}):
             with self.subTest(edits=edits):
-                self.writes.clear()
-                self.release = None
-                self.fail_after = "upload coda-dev.apk"
-                self.after_write[self.fail_after] = lambda edits=edits: self.release.update(edits)
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self.publish()
-                self.assertNotIn("delete draft", self.writes)
-                self.assertEqual({k: self.release[k] for k in edits}, edits)
+                self.assert_takeover_untouched("upload coda-dev.apk", lambda: self.release.update(edits))
 
-    def test_lost_first_publish_response_removes_only_unchanged_publication(self):
-        for edits in ({}, {"body": "并发修改"}):
-            with self.subTest(edits=edits):
-                self.release = None
-                self.fail_after = "notes"
-                self.after_write["notes"] = lambda edits=edits: self.release.update(edits)
+    def test_first_upload_keeps_peer_asset_with_same_staged_name(self):
+        def relabel():
+            self.release["assets"][-1]["label"] = "其他上传"
+
+        self.assert_takeover_untouched("upload coda-dev.apk", relabel)
+        self.assert_takeover_untouched("upload coda-dev.apk", lambda: None, rejected=True)
+
+    def test_replaced_staged_asset_stops_first_swap(self):
+        self.release = None
+        self.after_write["upload update-dev.json"] = lambda: self.release["assets"][-1].update(id=200)
+        with self.assertRaisesRegex(SystemExit, TAG):
+            self.publish()
+        self.assertEqual(self.tag, SHA)
+        self.assertEqual(self.release["assets"][-1]["id"], 200)
+        self.assertEqual(self.writes[-1], "upload update-dev.json")
+
+    def test_lost_first_publish_response_keeps_peer_edits_and_assets(self):
+        changes = {
+            "body": lambda: self.release.update(body="并发修改"),
+            "add": lambda: self.release["assets"].append({"id": 200, "name": "peer.zip"}),
+            "replace": lambda: self.release["assets"][0].update(id=200),
+            "relabel": lambda: self.release["assets"][0].update(label="并发修改"),
+            "remove": lambda: self.release["assets"].pop(),
+        }
+        for change, take_over in changes.items():
+            with self.subTest(change=change):
+                self.assert_takeover_untouched("notes", take_over)
+
+    def test_failed_first_rename_or_publication_removes_unchanged_release(self):
+        for operation in ("rename coda-dev.apk", "notes"):
+            with self.subTest(operation=operation):
+                self.tag = self.release = None
+                self.fail_after = operation
                 with self.assertRaises(subprocess.CalledProcessError):
                     self.publish()
-                if edits:
-                    self.assertIsNotNone(self.release)
-                    self.assertEqual(self.release["body"], edits["body"])
-                else:
-                    self.assertIsNone(self.release)
+                self.assertIsNone(self.release)
+                self.assertIsNone(self.tag)
 
     def test_rejected_first_publish_keeps_concurrent_publication(self):
-        def conflict():
-            # 服务端已有同样内容，但本次 PATCH 明确被拒绝。
-            raise subprocess.CalledProcessError(1, "gh", output=json.dumps({"status": 422}))
-
-        self.release = None
-        self.after_write["notes"] = conflict
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.publish()
-        self.assertNotIn("delete draft", self.writes)
+        # 服务端已有同样内容，但本次 PATCH 明确被拒绝。
+        self.assert_takeover_untouched("notes", lambda: None, rejected=True)
         self.assertFalse(self.release["draft"])
 
     def test_lost_draft_response_removes_only_matching_draft(self):
@@ -348,6 +379,16 @@ class DevPrereleaseTest(unittest.TestCase):
                 self.publish()
         self.assertFalse(self.release["draft"])
         self.assertEqual(self.writes, ["draft"])
+
+    def test_lost_draft_response_keeps_draft_with_peer_asset(self):
+        self.release = None
+        self.fail_after = "draft"
+        peer = {"id": 200, "name": "peer.zip"}
+        self.after_write["draft"] = lambda: self.release["assets"].append(peer)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(self.writes, ["draft"])
+        self.assertEqual(self.release["assets"], [peer])
 
     def test_invalid_staged_asset_does_not_replace_live_assets(self):
         for field in ("label", "digest", "state"):

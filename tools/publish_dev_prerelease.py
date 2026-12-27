@@ -104,17 +104,55 @@ def patch_release(api, release, rollback, **fields):
     api(path, "PATCH", tag_name=TAG, **fields)
 
 
-def matches(release, fields):
-    return all(release.get(k) == v for k, v in fields.items())
+def matches(record, fields):
+    return all(record.get(k) == v for k, v in fields.items())
 
 
-def remove_created_release(api, release_id, draft, publication=None):
-    path = f"releases/{release_id}"
-    current = api(path)
-    if current["id"] != release_id:
-        return
-    if matches(current, draft) or (publication and matches(current, {**draft, **publication})):
-        api(path, "DELETE")
+class CreatedRelease:
+    """首次发布时，草稿、附件和标签只能一起回滚。"""
+
+    def __init__(self, release_id, draft):
+        self.id = release_id
+        self.draft = draft
+        self.publication = None
+        self.assets = {}
+        self.unconfirmed_upload = self.renaming = None
+        self.tag_rollback = ExitStack()
+
+    def owns(self, current):
+        if current["id"] != self.id:
+            return False
+        if current["draft"]:
+            if not matches(current, self.draft) or current.get("body"):
+                return False
+        elif not self.publication or not matches(current, {**self.draft, **self.publication}):
+            return False
+
+        remaining = self.assets.copy()
+        pending = self.unconfirmed_upload
+        for asset in current["assets"]:
+            # 丢失响应的上传没有已知 ID；只接受该次唯一暂存名，starter 可能还没有摘要。
+            if pending and asset["name"] == pending["name"]:
+                if asset["state"] == "starter" and asset.get("label") in (None, pending["label"]):
+                    continue
+                if matches(asset, pending):
+                    continue
+            fields = remaining.pop(asset["id"], None)
+            if fields is None:
+                return False
+            # 改名响应丢失时，同一 ID 可能仍用暂存名，也可能已换成正式名。
+            if self.renaming == (asset["id"], asset["name"]):
+                fields = {**fields, "name": asset["name"]}
+            if not matches(asset, fields):
+                return False
+        return not remaining
+
+    def rollback(self, api):
+        path = f"releases/{self.id}"
+        if self.owns(api(path)):
+            # 删除 Release 会一并清理附件，不单独改名或删除；接手后也不能撤销标签。
+            api(path, "DELETE")
+            self.tag_rollback.close()
 
 
 def remove_unconfirmed_draft(api, draft):
@@ -124,7 +162,7 @@ def remove_unconfirmed_draft(api, draft):
         releases = api(f"releases?per_page=100&page={page}")
         for release in releases:
             if matches(release, draft):
-                remove_created_release(api, release["id"], draft)
+                CreatedRelease(release["id"], draft).rollback(api)
                 return
         if len(releases) < 100:
             return
@@ -140,7 +178,14 @@ def verify_assets(release, expected, prefix=""):
     return {name: assets[prefix + name]["id"] for name in expected}
 
 
-def replace_assets(api, release, expected, rollback):
+def read_release(api, path, created):
+    current = api(path)
+    if created and not created.owns(current):
+        raise SystemExit(f"{TAG} 草稿或附件已变化")
+    return current
+
+
+def replace_assets(api, release, expected, rollback, created):
     path = f"releases/{release['id']}"
     upload_url = release["upload_url"].split("{")[0]
     previous = {a["name"]: a["id"] for a in release["assets"] if a["name"] in expected}
@@ -158,24 +203,43 @@ def replace_assets(api, release, expected, rollback):
             if asset["name"].startswith(prefix):
                 api(f"releases/assets/{asset['id']}", "DELETE")
 
-    rollback.callback(remove_staged)
+    if not created:
+        rollback.callback(remove_staged)
     for name, content_type in ASSETS.items():
         # --input 读取原始文件，-f 字段作为上传 URL 的查询参数。
-        gh(
-            "api", upload_url, "--input", name, "-H", f"Content-Type: {content_type}",
-            "-f", f"name={prefix}{name}", "-f", f"label={expected[name][0]}",
-        )
-    staged = verify_assets(api(path), expected, prefix)
+        label, sha256 = expected[name]
+        try:
+            response = gh(
+                "api", upload_url, "--input", name, "-H", f"Content-Type: {content_type}",
+                "-f", f"name={prefix}{name}", "-f", f"label={label}",
+            )
+        except subprocess.CalledProcessError as exc:
+            if created and api_status(exc) not in REJECTED:
+                created.unconfirmed_upload = dict(
+                    name=prefix + name, label=label, digest=sha256, state="uploaded",
+                )
+            raise
+        if created:
+            asset = json.loads(response)
+            created.assets[asset["id"]] = {k: asset[k] for k in ("name", "label", "digest", "state")}
+    staged = verify_assets(read_release(api, path, created), expected, prefix)
 
     # 固定链接仅在两次改名之间短暂不可用。先登记逆操作，覆盖写入成功但响应丢失的情况。
     for name, asset_id in staged.items():
         if name == MANIFEST:
-            verify_assets(api(path), {k: v for k, v in expected.items() if k != MANIFEST})
+            current = read_release(api, path, created)
+            verify_assets(current, {k: v for k, v in expected.items() if k != MANIFEST})
         if name in previous:
             rollback.callback(rename, previous[name], name)
             rename(previous[name], f"backup-{batch}-{name}")
-        rollback.callback(rename, asset_id, prefix + name)
+        if created:
+            created.renaming = (asset_id, name)
+        else:
+            rollback.callback(rename, asset_id, prefix + name)
         rename(asset_id, name)
+        if created:
+            created.assets[asset_id]["name"] = name
+            created.renaming = None
     return previous
 
 
@@ -199,7 +263,7 @@ def publish(repo, sha):
         release = None
 
     with ExitStack() as rollback:
-        publication = None
+        created = None
         if release is None:
             draft = dict(
                 tag_name=TAG, target_commitish=sha, draft=True, prerelease=True,
@@ -209,26 +273,28 @@ def publish(repo, sha):
             with ExitStack() as pending:
                 pending.callback(remove_unconfirmed_draft, api, draft)
                 release = api("releases", "POST", **draft)
-                release_id = release["id"]
-                rollback.callback(lambda: remove_created_release(api, release_id, draft, publication))
+                created = CreatedRelease(release["id"], draft)
+                rollback.callback(created.rollback, api)
                 pending.pop_all()
         elif release["target_commitish"] != sha:
             patch_release(api, release, rollback, target_commitish=sha)
         # 已有标签时 GitHub 可能忽略 target_commitish。先回读确认，再移动标签。
-        release = api(f"releases/{release['id']}")
+        release = read_release(api, f"releases/{release['id']}", created)
         verify_target(release, sha)
-        move_tag(api, read_tag(api), sha, rollback)
-        backups = replace_assets(api, release, expected, rollback)
+        move_tag(api, read_tag(api), sha, created.tag_rollback if created else rollback)
+        backups = replace_assets(api, release, expected, rollback, created)
         # 仅当本次确实尝试公开草稿且写入可能生效时，才允许按发布后的字段清理。
         publication = dict(name="开发预览版", body=notes, prerelease=True, draft=False)
+        if created:
+            created.publication = publication
         try:
             patch_release(api, release, rollback, **publication)
         except subprocess.CalledProcessError as exc:
-            if api_status(exc) in REJECTED:
-                publication = None
+            if created and api_status(exc) in REJECTED:
+                created.publication = None
             raise
 
-        published = api(release_path)
+        published = read_release(api, release_path, created)
         if published["id"] != release["id"] or read_tag(api) != sha:
             raise SystemExit(f"{TAG} 标签或 Release 已变化")
         verify_target(published, sha)
