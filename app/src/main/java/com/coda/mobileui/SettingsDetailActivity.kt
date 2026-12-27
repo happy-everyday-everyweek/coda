@@ -2493,8 +2493,16 @@ class SettingsDetailActivity :
                             when {
                                 succeeded -> "已导入，应用将重启以完全生效"
                                 wroteNothing -> "包里没有需要恢复的数据，本机数据未改动"
-                                rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已恢复导入前已存在的文件（导入新建的文件会保留），应用将重启"
-                                else -> "导入失败：${err ?: "文件里没有可恢复的数据"}，应用将重启以恢复一致状态"
+                                rolledBack -> "导入失败：${err ?: "文件里没有可恢复的数据"}；已回滚到导入前的状态，应用将重启"
+                                else -> {
+                                    val recoveryHint =
+                                        when {
+                                            rollback is BackupRollback.Outcome.Skipped -> "；${rollback.reason}"
+                                            rollbackAvailable -> "；回滚未完成，应用重启后将继续尝试恢复"
+                                            else -> ""
+                                        }
+                                    "导入失败：${err ?: "文件里没有可恢复的数据"}$recoveryHint，应用将重启以恢复一致状态"
+                                }
                             }
                         // 用户中途关掉进度卡片，就是不想再盯着了；结果仍要下结论，
                         // 所以重启照做、异常写日志，只是不再弹 Toast 打断他正在做的事。

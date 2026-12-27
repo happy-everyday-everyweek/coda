@@ -2,7 +2,9 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import org.json.JSONObject
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * 导入前的回滚点（#1107）。
@@ -89,6 +91,13 @@ internal object BackupRollback {
     private fun pointFile(ctx: Context): File = File(pointDir(ctx), FILE_NAME)
 
     private fun metaFile(ctx: Context): File = File(pointDir(ctx), META_NAME)
+
+    private fun journalFile(ctx: Context): File = File(pointDir(ctx), "rollback-created.bin")
+
+    /** 仅普通导入记账，回滚包自身的写入绝不能再记入日志。 */
+    @Synchronized
+    fun openJournal(ctx: Context): DataOutputStream? =
+        if (isPendingRetryable(ctx)) DataOutputStream(FileOutputStream(journalFile(ctx), true)) else null
 
     /**
      * 导入前建点：把 [willRestore] 里的分类打成回滚包。
@@ -189,6 +198,13 @@ internal object BackupRollback {
                 runCatching { tmp.delete() }
                 return Outcome.Skipped("旧回滚点元信息无法清除；本次导入失败将无法自动回滚")
             }
+            // 发布新点前清掉前一次的删除清单和完成标记，不能把旧记录套在新点上。
+            for (stale in listOf(journalFile(ctx), commitFile(ctx))) {
+                if (stale.exists() && !stale.delete()) {
+                    runCatching { tmp.delete() }
+                    return Outcome.Skipped("旧回滚记录无法清除；本次导入失败将无法自动回滚")
+                }
+            }
             // 先写临时文件再改名：写到一半失败时不能留下一个看起来可用的回滚点，
             // 否则失败路径会拿一个截断的包去恢复，把半截状态变成更糟的状态。
             if (!tmp.renameTo(target)) {
@@ -228,14 +244,6 @@ internal object BackupRollback {
                 runCatching { metaFile(ctx).delete() }
                 return Outcome.Skipped("回滚点元信息写入失败；本次导入失败将无法自动回滚")
             }
-            // 新点已就位：上一次导入周期的完成标记就此作废。
-            //
-            // 标记平时由 discard 删除，而 discard 里每个 delete 都被 runCatching 吞掉；
-            // 残留的旧标记会让 [recoverPending] 把「本次失败的导入」误判成「已完成的
-            // 导入」，于是只丢掉新点、不回滚——半截的 shared_prefs/databases/rootfs 就
-            // 再也回不去了，恰好是这个特性要防的场景。所以建点成功即清标记，
-            // 不依赖清理路径是否成功。
-            runCatching { commitFile(ctx).delete() }
             Outcome.Created(willRestore, bytes)
         } catch (t: Throwable) {
             // 只清临时文件，**不动 target**。
@@ -333,7 +341,7 @@ internal object BackupRollback {
             // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
             if (!isUsable(ctx)) throw IllegalStateException("回滚点不可用（包缺失或元信息不完整）")
             val file = pointFile(ctx)
-            DataBackup.importLocal(ctx, file, onProgress)
+            DataBackup.importLocal(ctx, file, onProgress, journalFile(ctx))
         }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }
 
     /** 删除回滚点（导入成功、或回滚完成后调用）。 */
@@ -341,6 +349,7 @@ internal object BackupRollback {
     fun discard(ctx: Context) {
         runCatching { pointFile(ctx).delete() }
         runCatching { metaFile(ctx).delete() }
+        runCatching { journalFile(ctx).delete() }
         runCatching { commitFile(ctx).delete() }
         runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
         // 包临时文件也要清：进程死在写一半时 create 的 catch 路径不会执行，

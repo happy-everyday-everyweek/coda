@@ -8,9 +8,14 @@ import android.system.OsConstants
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -521,10 +526,13 @@ object DataBackup {
         ctx: Context,
         file: File,
         onProgress: ProgressListener = NO_PROGRESS,
+        journal: File? = null,
     ): Int {
         if (!file.isFile) throw IllegalStateException("无法读取备份文件")
         if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
         validatePackage(ctx, file)
+        // 先确认快照有效，再清除新文件腾出空间。清理失败与覆盖失败一样，保留点供下次重试。
+        if (journal != null && journal.exists()) removeCreatedFiles(ctx, journal)
         return importPackage(ctx, file, onProgress)
     }
 
@@ -635,7 +643,9 @@ object DataBackup {
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int {
         validatePackage(ctx, staged.file)
-        return importPackage(ctx, staged.file, onProgress)
+        return BackupRollback.openJournal(ctx).use { journal ->
+            importPackage(ctx, staged.file, onProgress, journal)
+        }
     }
 
     /** 预检整个包；所有检查都在覆盖用户数据之前完成。 */
@@ -839,6 +849,7 @@ object DataBackup {
         ctx: Context,
         packageFile: File,
         onProgress: ProgressListener = NO_PROGRESS,
+        journal: DataOutputStream? = null,
     ): Int {
         var count = 0
         var total = 0L
@@ -937,44 +948,12 @@ object DataBackup {
                 val input = zip.getInputStream(entry)
                 input.use { stream ->
                     when {
-                        name.startsWith(BackupCategory.FILES_PREFIX) -> {
-                            total +=
-                                restoreEntry(
-                                    ctx.filesDir,
-                                    name.removePrefix(BackupCategory.FILES_PREFIX),
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
-                            count++
-                        }
-
-                        // 旧格式残留的 linux-coda/ 分支已删除：导出侧从未产生该前缀
-                        // （linux rootfs 走 files/ 树），且其基准路径 root/.coda 与前缀语义不符。
-                        name.startsWith(BackupCategory.DATABASES_PREFIX) -> {
-                            total +=
-                                restoreEntry(
-                                    File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR),
-                                    name.removePrefix(BackupCategory.DATABASES_PREFIX),
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
-                            count++
-                        }
-
+                        name.startsWith(BackupCategory.FILES_PREFIX) ||
+                            name.startsWith(BackupCategory.DATABASES_PREFIX) ||
                         name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
-                            // 导入循环不走 destinationFor，所以这条分支要自己拦回滚点目录：
-                            // 预检已拦，这里是第二道，防未来绕过 validatePackage 的调用。
-                            val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
-                            if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
-                                throw IllegalStateException("备份包含回滚点目录")
-                            }
-                            total +=
-                                restoreEntry(
-                                    ctx.noBackupFilesDir,
-                                    rel,
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
+                            val target = restoreTarget(ctx, name)
+                            journal?.recordNew(name, target)
+                            total += restoreEntry(target, stream, MAX_FILE_BYTES)
                             count++
                         }
 
@@ -988,7 +967,12 @@ object DataBackup {
                             when {
                                 name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json") -> {
                                     val pref = name.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
-                                    applyPrefs(ctx, pref, JSONObject(String(bytes, Charsets.UTF_8)))
+                                    val obj = JSONObject(String(bytes, Charsets.UTF_8))
+                                    if (journal != null && pref !in PREFS) {
+                                        val xml = File(ctx.filesDir.parentFile, "shared_prefs/$pref.xml")
+                                        if (!File("${xml.path}.bak").exists()) journal.recordNew(name, xml)
+                                    }
+                                    applyPrefs(ctx, pref, obj)
                                     count++
                                 }
 
@@ -1020,11 +1004,15 @@ object DataBackup {
                                 }
 
                                 name == ENTRY_GLOBAL_PROMPT -> {
-                                    AgentPrompt.save(AgentPrompt.globalFile(ctx), String(bytes, Charsets.UTF_8)).also { count++ }
+                                    val file = AgentPrompt.globalFile(ctx)
+                                    journal?.recordPrivateFile(ctx, file)
+                                    AgentPrompt.save(file, String(bytes, Charsets.UTF_8)).also { count++ }
                                 }
 
                                 name == ENTRY_WORKSPACE_PROMPT -> {
-                                    AgentPrompt.save(AgentPrompt.workspaceFile(ctx), String(bytes, Charsets.UTF_8)).also { count++ }
+                                    val file = AgentPrompt.workspaceFile(ctx)
+                                    journal?.recordNew("$name\u0000${file.canonicalPath}", file)
+                                    AgentPrompt.save(file, String(bytes, Charsets.UTF_8)).also { count++ }
                                 }
                             }
                         }
@@ -1042,7 +1030,7 @@ object DataBackup {
             count++
         }
         linksText?.let {
-            restoreSymlinks(ctx, it)
+            restoreSymlinks(ctx, it, journal)
             count++
         }
         // 收尾一次 100%：放在清单/链接应用之后，让 100% 代表真正收尾。
@@ -1064,15 +1052,13 @@ object DataBackup {
         // 内核进程也不会读到截断 JSON。
         if (providerPayloads.isNotEmpty()) {
             ProviderStore.withWriteLock {
-                providerPayloads[ENTRY_PROVIDERS]?.let {
-                    ProviderStore.writeRestoredAtomic(ProviderStore.fileFor(ctx), it)
+                fun write(file: File, text: String) {
+                    journal?.recordPrivateFile(ctx, file)
+                    ProviderStore.writeRestoredAtomic(file, text)
                 }
-                providerPayloads[ENTRY_PROVIDER_META]?.let {
-                    ProviderStore.writeRestoredAtomic(ProviderStore.metaFileFor(ctx), it)
-                }
-                providerPayloads[ENTRY_ASR_PROVIDERS]?.let {
-                    ProviderStore.writeRestoredAtomic(ProviderStore.asrFileFor(ctx), it)
-                }
+                providerPayloads[ENTRY_PROVIDERS]?.let { write(ProviderStore.fileFor(ctx), it) }
+                providerPayloads[ENTRY_PROVIDER_META]?.let { write(ProviderStore.metaFileFor(ctx), it) }
+                providerPayloads[ENTRY_ASR_PROVIDERS]?.let { write(ProviderStore.asrFileFor(ctx), it) }
                 ProviderStore.invalidateReadCache()
             }
         }
@@ -1127,6 +1113,7 @@ object DataBackup {
     private fun restoreSymlinks(
         ctx: Context,
         text: String,
+        journal: DataOutputStream?,
     ) {
         text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
             val parts = line.split('\t', limit = 2)
@@ -1153,6 +1140,7 @@ object DataBackup {
             if (link.startsWith("/") && isHostAbsoluteLink(ctx, link)) {
                 throw IllegalStateException("链接目标指向宿主路径")
             }
+            journal?.recordNew(entry, raw)
             raw.parentFile?.mkdirs()
             if (raw.exists() || isSymlink(raw)) {
                 if (!raw.delete()) throw IllegalStateException("无法替换已有链接：$entry")
@@ -1171,7 +1159,14 @@ object DataBackup {
         rel: String,
         input: InputStream,
         limit: Long,
-    ): Long {
+    ): Long = restoreEntry(restoreTarget(base, rel), input, limit)
+
+    private fun restoreTarget(ctx: Context, entry: String): File {
+        val (base, rel) = destinationFor(ctx, entry) ?: throw IllegalStateException("备份条目路径非法")
+        return restoreTarget(base, rel)
+    }
+
+    private fun restoreTarget(base: File, rel: String): File {
         if (safeRelative(rel) == null) throw IllegalStateException("备份条目路径非法")
         val root = base.canonicalFile
         // raw 必须从 canonical 根拼（#803）：base 是 /data/user/0/…，
@@ -1187,6 +1182,14 @@ object DataBackup {
             cursor = cursor.parentFile
         }
         if (cursor != root) throw IllegalStateException("备份条目越界")
+        return raw
+    }
+
+    private fun restoreEntry(
+        raw: File,
+        input: InputStream,
+        limit: Long,
+    ): Long {
         raw.parentFile?.mkdirs()
         if (isSymlink(raw) && !raw.delete()) throw IllegalStateException("无法替换符号链接")
         var total = 0L
@@ -1201,6 +1204,60 @@ object DataBackup {
             }
         }
         return total
+    }
+
+    /**
+     * 仅记录真正走到写入且原来不存在的目标，不能将当前目录与快照做差集（会误删其他线程的文件）。
+     * 直接写无缓冲文件流，写完一条才允许创建对应文件；进程中断时末尾半条必定还没动目标。
+     * 用带长度的 UTF 而非按行拆分，文件名可以含换行。断链也算已存在，不得清理。
+     */
+    private fun DataOutputStream.recordNew(entry: String, target: File) {
+        if (Files.notExists(target.toPath(), NOFOLLOW_LINKS)) {
+            // 先把「要清理的目标」落到文件，再开始写目标本身。DataOutputStream
+            // 目前直接包 FileOutputStream，但显式 flush 仍保留这个顺序不变量，避免
+            // 将来换成带缓冲的流后进程被杀时 journal 还停在用户态缓冲区。
+            writeUTF(entry)
+            flush()
+        }
+    }
+
+    private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
+        recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
+
+    private fun removeCreatedFiles(ctx: Context, journal: File) {
+        DataInputStream(journal.inputStream().buffered()).use { input ->
+            while (true) {
+                val entry = try {
+                    input.readUTF()
+                } catch (_: EOFException) {
+                    break
+                }
+                if (entry.startsWith(BackupCategory.PREFS_PREFIX) && entry.endsWith(".json")) {
+                    val pref = entry.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
+                    check(PREFS_NAME.matches(pref) && pref !in PREFS) { "回滚清单包含非法设置名" }
+                    // 清理必须幂等：进程可能正好死在 SharedPreferences.commit
+                    // 写入与 journal 记录之间，或上一次恢复已经删掉了 xml 而在后面失败。
+                    // 没有目标时视为清理完成；有目标但删除失败才保留回滚点重试。
+                    val xml = File(ctx.filesDir.parentFile, "shared_prefs/$pref.xml")
+                    val bak = File("${xml.path}.bak")
+                    if (Files.exists(xml.toPath(), NOFOLLOW_LINKS) || Files.exists(bak.toPath(), NOFOLLOW_LINKS)) {
+                        check(ctx.deleteSharedPreferences(pref)) { "清理新设置失败" }
+                    }
+                    continue
+                }
+                val target =
+                    if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) {
+                        // 工作区可能在应用目录外，重启后也可能已切换：只认当时的那个提示词文件。
+                        AgentPrompt.workspaceFile(ctx).also {
+                            check(it.canonicalPath == entry.substringAfter('\u0000')) { "工作区路径已改变" }
+                        }
+                    } else {
+                        restoreTarget(ctx, entry)
+                    }
+                check(!Files.isDirectory(target.toPath(), NOFOLLOW_LINKS)) { "回滚目标已变成目录" }
+                Files.deleteIfExists(target.toPath())
+            }
+        }
     }
 
     /**
@@ -1240,6 +1297,11 @@ object DataBackup {
         ZipFile(file).use { zip ->
             zip.entries().asSequence().forEach { e ->
                 if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
+                // 纯链接的分类没有普通 zip 条目，但同样需要建点。
+                if (e.name == ENTRY_SYMLINKS) {
+                    val text = String(zip.getInputStream(e).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
+                    text.lineSequence().forEach { line -> BackupCategory.of(line.substringBefore('\t'))?.let { present.add(it) } }
+                }
             }
         }
         return present

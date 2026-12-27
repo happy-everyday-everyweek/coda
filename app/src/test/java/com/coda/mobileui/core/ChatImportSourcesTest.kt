@@ -232,6 +232,21 @@ class ChatImportSourcesTest {
     }
 
     @Test
+    fun `通用入口按内容识别暂存的 ChatGPT 裸 JSON 并沿用确认页的来源导入`() {
+        // prepare 时 conversations.json 会被复制为 chat-import-*.zip，不能依赖扩展名。
+        val file = write("chat-import-123.zip", conversationsJson(2).toString())
+        val probe = ChatImportRunner.probePrepared(file)
+        assertEquals(ChatImportRunner.Source.CHATGPT, probe.source)
+        assertEquals("chatgpt", probe.adapterId)
+        assertEquals(2, probe.count)
+        val created = mutableListOf<JSONObject>()
+        val report = ChatImportRunner.importPrepared(file, adapterId = probe.adapterId) { created.add(it) }
+        assertEquals(probe.count, report.imported)
+        assertEquals(listOf("会话 1", "会话 2"), created.map { it.getString("title") })
+        assertEquals("答 2", created.last().getJSONArray("messages").getJSONObject(1).getString("content"))
+    }
+
+    @Test
     fun `裸 conversations_json 的条数也受上限约束`() {
         val file = write("conversations.json", conversationsJson(4).toString())
         val detected = ChatImportSources.detect(file, limit = 2)

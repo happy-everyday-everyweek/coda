@@ -13,6 +13,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * 导入前回滚点（#1107）的回归测试。
@@ -43,6 +45,93 @@ class BackupRollbackTest {
         val edit = ctx.getSharedPreferences(name, Context.MODE_PRIVATE).edit()
         if (value == null) edit.remove(key) else edit.putString(key, value)
         edit.commit()
+    }
+
+    private fun staged(vararg entries: Pair<String, String>): DataBackup.StagedPackage {
+        val file = File.createTempFile("backup-import-", ".zip", ctx.cacheDir)
+        ZipOutputStream(file.outputStream()).use { zip ->
+            for ((name, contents) in entries.toList() + ("manifest.json" to """{"app":"coda","schema":3}""")) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(contents.toByteArray())
+                zip.closeEntry()
+            }
+        }
+        return DataBackup.StagedPackage(file)
+    }
+
+    @Test
+    fun `中途退出后仅清理本次导入新建的文件并恢复原有文件`() {
+        val original = File(ctx.filesDir, "existing.txt").apply { writeText("before") }
+        val created =
+            listOf(
+                File(ctx.filesDir, "nested/new.txt"),
+                File(ctx.filesDir, "linux/rootfs/new.txt"),
+                File(ctx.filesDir.parentFile, "databases/new.db"),
+                File(ctx.noBackupFilesDir, "new.txt"),
+            )
+        staged(
+            "files/existing.txt" to "after",
+            "files/nested/new.txt" to "new",
+            "files/linux/rootfs/new.txt" to "new",
+            "databases/new.db" to "new",
+            "no-backup/new.txt" to "new",
+            "prefs/new_pref.json" to """{"k":{"t":"s","v":"new"}}""",
+            // 末尾的偏好内容无法解析，模拟写了一半就退出；不执行即时回滚或 commit。
+            "prefs/broken.json" to "{",
+            "files/not-reached.txt" to "unread",
+        ).use { staged ->
+            assertNull(DataBackup.validateStaged(ctx, staged))
+            val point = BackupRollback.create(ctx, DataBackup.categoriesInStaged(staged))
+            assertTrue(point is BackupRollback.Outcome.Created)
+            assertTrue(runCatching { DataBackup.importStaged(ctx, staged) }.isFailure)
+        }
+        assertEquals("after", original.readText())
+        assertTrue(created.all { it.isFile })
+        // 同分类但不是本次导入写的文件不能被误删，哪怕条目在包中。
+        val unrelated = File(ctx.filesDir, "not-reached.txt").apply { writeText("keep") }
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("before", original.readText())
+        created.forEach { assertFalse("应清理 $it", it.exists()) }
+        assertFalse("应清理本次导入新建的偏好", ctx.getSharedPreferences("new_pref", Context.MODE_PRIVATE).contains("k"))
+        assertEquals("keep", unrelated.readText())
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `即时回滚也会清理新建的偏好与提示词`() {
+        staged(
+            "prefs/new_pref.json" to """{"k":{"t":"s","v":"new"}}""",
+            BackupCategory.ENTRY_GLOBAL_PROMPT to "new prompt",
+        ).use { staged ->
+            val point = BackupRollback.create(ctx, DataBackup.categoriesInStaged(staged))
+            assertTrue(point is BackupRollback.Outcome.Created)
+            DataBackup.importStaged(ctx, staged)
+        }
+        assertTrue(ctx.getSharedPreferences("new_pref", Context.MODE_PRIVATE).contains("k"))
+        assertTrue(AgentPrompt.globalFile(ctx).isFile)
+        BackupRollback.restore(ctx).getOrThrow()
+        assertFalse(ctx.getSharedPreferences("new_pref", Context.MODE_PRIVATE).contains("k"))
+        assertFalse(AgentPrompt.globalFile(ctx).exists())
+    }
+
+    @Test
+    fun `空间不足时跳过建点且导入仍可继续`() {
+        staged("files/new.txt" to "new").use { staged ->
+            val point =
+                BackupRollback.create(
+                    ctx,
+                    DataBackup.categoriesInStaged(staged),
+                    importBytes = ctx.noBackupFilesDir.usableSpace + 1024L * 1024 * 1024,
+                )
+            assertTrue(point is BackupRollback.Outcome.Skipped)
+            assertEquals(BackupRollback.SkipCause.OTHER, (point as BackupRollback.Outcome.Skipped).cause)
+            assertTrue(point.reason.contains("可用空间"))
+            assertTrue(point.reason.contains("无法自动回滚"))
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+            assertEquals(1, DataBackup.importStaged(ctx, staged))
+        }
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertEquals("new", File(ctx.filesDir, "new.txt").readText())
     }
 
     @Test
