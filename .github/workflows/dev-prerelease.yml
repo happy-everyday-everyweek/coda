@@ -11,12 +11,15 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: dev-prerelease
-  cancel-in-progress: true
-
 jobs:
   prerelease:
+    if: github.ref == 'refs/heads/dev'
+    # 保留待运行的推送，避免旧构建重跑时挤掉唯一的新提交；发布前仍须复核 dev。
+    # 上线时还需同步 main 的手动入口，旧版 cancel-in-progress 会打断同组发布。
+    concurrency:
+      group: dev-prerelease
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -119,6 +122,7 @@ jobs:
               "schemaVersion": 1,
               "channel": "dev",
               "tag": "dev-latest",
+              "sourceCommit": os.environ["GITHUB_SHA"],
               "versionCode": int(os.environ["CODA_VERSION_CODE"]),
               "versionName": os.environ["CODA_VERSION_NAME"],
               "apkUrl": url,
@@ -151,9 +155,10 @@ jobs:
 
       - name: 更新唯一的预发行版本
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # dev 与默认分支的工作流不同时，GitHub 可能要求额外的 Workflows 写权限。
+          GH_TOKEN: ${{ secrets.CODA_DEV_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          TAG="dev-latest"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           HEAD_SHORT="$(git rev-parse --short "$GITHUB_SHA")"
           HEAD_SUBJECT="$(git log -1 --format=%s "$GITHUB_SHA")"
           SINCE="$(date -u +%F)T00:00:00Z"
@@ -184,19 +189,7 @@ jobs:
             fi
           } > notes.md
 
-          # 原地覆盖 assets，不删了重建（OCR low #26）：delete --cleanup-tag 到
-          # create 之间 release 是不存在的，叠加 cancel-in-progress 后，取消若落在
-          # 这段窗口里，更新清单与 APK 链接会持续 404 直到下次构建成功。
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" coda-dev.apk coda-webui.zip sha256.txt update-dev.json --clobber
-            gh release edit "$TAG" --title "开发预览版" --notes-file notes.md --prerelease
-          else
-            gh release create "$TAG" coda-dev.apk coda-webui.zip sha256.txt update-dev.json \
-              --prerelease \
-              --target "$GITHUB_SHA" \
-              --title "开发预览版" \
-              --notes-file notes.md
-          fi
+          python3 tools/publish_dev_prerelease.py
 
           echo "---" >> "$GITHUB_STEP_SUMMARY"
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
