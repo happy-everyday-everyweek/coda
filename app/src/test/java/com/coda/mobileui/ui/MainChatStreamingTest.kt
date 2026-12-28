@@ -5,13 +5,15 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import com.coda.mobileui.MainActivity
 import com.coda.mobileui.core.ZMessage
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -59,10 +61,11 @@ class MainChatStreamingTest {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AttachmentThumbnailTest {
     @Test
     fun nonImagesAndEmptyUrlsSkipAllThumbnailIo() =
-        runBlocking {
+        runTest {
             for ((image, url) in listOf(false to "zcode-artifact://text", false to "/local/text", true to "")) {
                 val result =
                     loadAttachmentThumbnail(
@@ -76,43 +79,117 @@ class AttachmentThumbnailTest {
             }
         }
 
+    private val reads = mutableMapOf<Int, (Boolean, ByteArray?) -> Unit>()
+    private val decoded = mutableListOf<Int>()
+    private val completed = mutableListOf<Int>()
+
+    private suspend fun load(index: Int) {
+        loadAttachmentThumbnail(
+            isImage = true,
+            url = "zcode-artifact://$index",
+            readAttachment = { _, callback -> reads[index] = callback },
+            decodeFile = { error("unexpected file decode") },
+            decodeBytes = {
+                decoded += it.single().toInt()
+                null
+            },
+        )
+        completed += index
+    }
+
     @Test
-    fun cancelledRowKeepsItsSlotUntilTheReadFinishes() =
-        runBlocking {
-            val pending = ArrayDeque<(Boolean, ByteArray?) -> Unit>()
-            var decoded = 0
-            val jobs =
-                List(3) { index ->
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        loadAttachmentThumbnail(
-                            isImage = true,
-                            url = "zcode-artifact://$index",
-                            readAttachment = { _, callback -> pending.addLast(callback) },
-                            decodeFile = { error("unexpected file decode") },
-                            decodeBytes = {
-                                decoded++
-                                null
-                            },
-                        )
-                    }
-                }
-            try {
-                assertEquals(2, pending.size)
-                jobs.first().cancel()
-                yield()
-                assertEquals(2, pending.size)
-                pending.removeFirst()(true, byteArrayOf(1))
-                jobs.first().join()
-                yield()
-                assertEquals(0, decoded)
-                assertEquals(2, pending.size)
-                pending.removeFirst()(true, byteArrayOf(2))
-                pending.removeFirst()(false, null)
-                jobs.joinAll()
-                assertEquals(1, decoded)
-            } finally {
-                jobs.forEach { it.cancel() }
-                while (pending.isNotEmpty()) pending.removeFirst()(false, null)
+    fun cancelledRowsKeepBothSlotsButCancelledWaitersNeverRead() =
+        runTest {
+            val jobs = List(5) { index -> launch { load(index) } }
+            runCurrent()
+            assertEquals(listOf(0, 1), reads.keys.toList())
+            jobs.take(3).forEach { it.cancel() }
+            // 排空当前时刻的任务（一次 yield 可能只跑到释放名额，没跑到唤醒下个读取）。
+            runCurrent()
+            assertEquals(listOf(0, 1), reads.keys.toList())
+
+            reads.getValue(0)(true, byteArrayOf(0))
+            runCurrent()
+            assertEquals(listOf(0, 1, 3), reads.keys.toList())
+            reads.getValue(1)(false, null)
+            runCurrent()
+            assertEquals(listOf(0, 1, 3, 4), reads.keys.toList())
+            reads.getValue(3)(true, byteArrayOf(3))
+            reads.getValue(3)(true, byteArrayOf(99))
+            reads.getValue(4)(false, null)
+            runCurrent()
+            assertEquals(listOf(3), decoded)
+            assertEquals(listOf(3, 4), completed)
+        }
+
+    @Test
+    fun timeoutRecoversBothSlotsAndLateCallbacksCannotReleaseAgain() =
+        runTest {
+            val jobs = List(5) { index -> launch { load(index) } }
+            runCurrent()
+            jobs.first().cancel()
+            advanceTimeBy(14_999)
+            runCurrent()
+            assertEquals(2, reads.size)
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(listOf(1), completed)
+            assertEquals(listOf(0, 1, 2, 3), reads.keys.toList())
+            reads.getValue(0)(true, byteArrayOf(0))
+            reads.getValue(1)(true, byteArrayOf(1))
+            runCurrent()
+            assertEquals(4, reads.size)
+            reads.getValue(2)(true, byteArrayOf(2))
+            runCurrent()
+            assertEquals(5, reads.size)
+            reads.getValue(3)(false, null)
+            reads.getValue(4)(false, null)
+            runCurrent()
+            assertEquals(listOf(2), decoded)
+            assertEquals(listOf(1, 2, 3, 4), completed)
+        }
+
+    @Test
+    fun alreadyCancelledRowDoesNotStartEvenWithAFreeSlot() =
+        runTest {
+            launch {
+                cancel()
+                load(0)
             }
+            runCurrent()
+            assertEquals(0, reads.size)
+        }
+
+    @Test
+    fun synchronousFailureReturnsSlotAndLocalFilesUseOnlyFileDecoder() =
+        runTest {
+            val failure = IllegalStateException("read failed")
+            val result =
+                runCatching {
+                    loadAttachmentThumbnail(
+                        isImage = true,
+                        url = "zcode-artifact://broken",
+                        readAttachment = { _, _ -> throw failure },
+                        decodeFile = { error("unexpected file decode") },
+                        decodeBytes = { error("unexpected artifact decode") },
+                    )
+                }
+            assertEquals(failure.message, result.exceptionOrNull()?.message)
+            launch { load(0) }
+            runCurrent()
+            var decodedFile: String? = null
+            loadAttachmentThumbnail(
+                isImage = true,
+                url = "/local/image",
+                readAttachment = { _, _ -> error("unexpected read") },
+                decodeFile = {
+                    decodedFile = it
+                    null
+                },
+                decodeBytes = { error("unexpected artifact decode") },
+            )
+            assertEquals("/local/image", decodedFile)
+            assertEquals(0L, testScheduler.currentTime)
+            reads.getValue(0)(false, null)
         }
 }
