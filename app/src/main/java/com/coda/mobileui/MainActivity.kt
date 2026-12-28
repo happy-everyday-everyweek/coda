@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
@@ -1091,9 +1092,8 @@ class MainActivity : BaseActivity() {
         // 在途更新下载随 Activity 终止（#776）。
         updateDownloadCancel?.cancel()
         updateDownloadCancel = null
-        // 暂缓的审批/输入请求只活在本实例里：销毁前必须给内核一个结论，
-        // 否则它会一直等下去（#673）。
-        denyDeferredRequests()
+        // 包括可见、退出动画中和暂缓的请求；不能假设 onDismiss 已先于 onDestroy 执行。
+        sheetRequests.destroy()
         indexHandler.removeCallbacks(indexFlush)
         // 只移除会把最后 800ms 的索引丢掉（OCR low #830）：indexFlush 自己会
         // 快照并转投 Bg，这里直接跑一次不碰 UI，尾部内容才不会漏。
@@ -1254,7 +1254,7 @@ class MainActivity : BaseActivity() {
                 ) {
                     // 记下这一次等待，用于「稍后处理」后的状态恢复
                     pendingPermissionName = params.optString("toolName").ifEmpty { "权限" }
-                    showPermissionDialog(requestId, params)
+                    showRequest(sheetRequests.receive(requestId, params, question = false))
                 }
 
                 override fun onUserInputRequest(
@@ -1262,7 +1262,7 @@ class MainActivity : BaseActivity() {
                     params: org.json.JSONObject,
                 ) {
                     pendingPermissionName = "询问"
-                    showUserInputDialog(requestId, params)
+                    showRequest(sheetRequests.receive(requestId, params, question = true))
                 }
 
                 override fun onSessionOpened(sessionId: String) {
@@ -1886,56 +1886,24 @@ class MainActivity : BaseActivity() {
 
     // ------------------------------------------------------------ 权限 / 输入请求
 
-    /** 权限请求 / 输入请求的暂缓条目。 */
-    private data class DeferredRequest(
-        val id: Any,
-        val params: org.json.JSONObject,
-        val question: Boolean,
-    )
+    private val sheetRequests =
+        SheetRequests(
+            denyPermission = { id, params -> zc.respondPermission(id, params, false) },
+            respond = { id, response -> zc.runtime.respond(id, response) },
+        )
 
-    /** 用户选择「稍后处理」的请求：按顺序排队，不自动拒绝。 */
-    private val deferredRequests = ArrayDeque<DeferredRequest>()
-
-    /**
-     * Activity 销毁时把仍在排队的请求全部拒绝。
-     *
-     * 队列只活在 Activity 实例里，旋转或进程死亡后就没了，而内核还在等应答；
-     * 不显式拒绝就会让它无限期阻塞（#673）。拒绝比静默丢弃安全：调用方能立刻拿到结论。
-     */
-    private fun denyDeferredRequests() {
-        if (deferredRequests.isEmpty()) return
-        val pending = deferredRequests.toList()
-        deferredRequests.clear()
-        pending.forEach { req ->
-            runCatching {
-                // 协议形状按请求类型分叉（#744）：elicitation 用 action=decline，
-                // 权限请求必须走 respondPermission 的 decision/findDenyResponse，
-                // 回错形状内核解不了，照样阻塞在死 Activity 上。
-                if (req.question) {
-                    zc.runtime.respond(req.id, org.json.JSONObject().put("action", "decline"))
-                } else {
-                    // 用队列自存的 params（OCR r8 medium）：控制器缓存只留
-                    // 最近 10 条，排队久了会退化成裸 deny，丢选项专属形状。
-                    zc.respondPermission(req.id, req.params, false)
-                }
-            }.onFailure {
-                AppLog
-                    .w("Chat", "销毁时拒绝暂缓请求失败：${it.message}")
-            }
-        }
-        AppLog
-            .i("Chat", "页面销毁，已拒绝 ${pending.size} 个未应答请求")
-    }
+    private val requestHostGone: Boolean
+        get() = isFinishing || isDestroyed || lifecycle.currentState == Lifecycle.State.DESTROYED
 
     /** 暂缓队列变化：同步底部提示条与顶栏胶囊的待处理数。 */
     private fun syncDeferredUi() {
-        ui.deferredCount = deferredRequests.size
+        ui.deferredCount = sheetRequests.deferredCount
         syncHeaderPill()
     }
 
     /** 顶栏胶囊点击：有暂缓请求时先当「继续处理」入口（#745），否则走模型选择。 */
     internal fun headerPillClick() {
-        if (deferredRequests.isNotEmpty()) {
+        if (sheetRequests.deferredCount > 0) {
             // 有暂缓请求时胶囊就是「继续处理」入口（#745）：重新弹出队首请求，而不是只刷新计数。
             continueDeferred()
         } else {
@@ -1946,44 +1914,65 @@ class MainActivity : BaseActivity() {
 
     /** 「继续处理」：取出队首请求重新弹出，处理完自动弹出下一个。 */
     internal fun continueDeferred() {
-        val pending = deferredRequests.removeFirstOrNull() ?: return
-        if (pending.question) {
-            showUserInputDialog(pending.id, pending.params)
-        } else {
-            showPermissionDialog(pending.id, pending.params)
+        showRequest(sheetRequests.resumeNext() ?: return)
+        syncDeferredUi()
+    }
+
+    private fun showRequest(request: SheetRequests.Request?) {
+        if (request == null) return
+        if (requestHostGone) {
+            sheetRequests.destroy()
+            return
         }
+        val sheet = ComposeCodaSheet(this).compact()
+        // 下拉 / 点遮罩 / 返回不等于拒绝（#52）。销毁时由 onDestroy 统一拒绝，不再入队。
+        sheet.onDismiss { if (!requestHostGone) deferRequest(request) }
+        if (request.question) {
+            bindUserInputDialog(request, sheet)
+        } else {
+            bindPermissionDialog(request, sheet)
+        }
+        sheet.show()
+    }
+
+    private fun deferRequest(request: SheetRequests.Request) {
+        if (!sheetRequests.defer(request)) return
+        clearPendingPermission()
         syncDeferredUi()
     }
 
     /** 「稍后处理」行：不自动拒绝，改由底部提示条提供继续入口。 */
     @androidx.compose.runtime.Composable
     private fun ColumnScope.addDeferRow(
-        request: DeferredRequest,
+        request: SheetRequests.Request,
         sheet: ComposeCodaSheet,
-        markResponded: () -> Unit,
     ) {
         MainSheetAction(
             text = "稍后处理",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontSize = 14.sp,
         ) {
-            markResponded()
-            deferredRequests.addLast(request)
-            clearPendingPermission()
+            if (!sheet.canReceiveResults) return@MainSheetAction
+            deferRequest(request)
             sheet.dismiss()
-            syncDeferredUi()
         }
     }
 
-    private fun showPermissionDialog(
-        requestId: Any,
-        params: org.json.JSONObject,
+    private fun answerRequest(
+        request: SheetRequests.Request,
+        sheet: ComposeCodaSheet,
+        response: org.json.JSONObject,
     ) {
-        // 页面正在销毁：不能静默 return 把内核晾着，先给一个拒绝（#673）。
-        if (isFinishing || isDestroyed) {
-            runCatching { zc.respondPermission(requestId, false) }
-            return
-        }
+        if (!sheet.canReceiveResults || !sheetRequests.answer(request, response)) return
+        clearPendingPermission()
+        sheet.dismiss()
+    }
+
+    private fun bindPermissionDialog(
+        request: SheetRequests.Request,
+        sheet: ComposeCodaSheet,
+    ) {
+        val params = request.params
         val toolName = params.optString("toolName")
         val reason = params.optString("reason")
         val options = params.optJSONArray("options")
@@ -1994,51 +1983,26 @@ class MainActivity : BaseActivity() {
             }
         }
         if (labels.isEmpty()) labels += "拒绝"
-        var responded = false
-        val request = DeferredRequest(requestId, params, question = false)
-        val sheet =
-            ComposeCodaSheet(this)
-                .compact()
-                .title("权限请求：$toolName")
-                .subtitle(reason.ifEmpty { "该操作需要你的确认。" })
-        sheet.onDismiss {
-            if (!responded) {
-                // 下拉 / 点遮罩 / 返回键关闭不等于拒绝（#52）：
-                // 用户可能只是想看后面的对话，误触就把工具授权永久拒了、
-                // 那一轮直接中断。改成入暂缓队列，由提示条提供继续入口。
-                responded = true
-                deferredRequests.addLast(request)
-                clearPendingPermission()
-                syncDeferredUi()
-            }
-        }
+        sheet.title("权限请求：$toolName").subtitle(reason.ifEmpty { "该操作需要你的确认。" })
         sheet.content {
             labels.forEachIndexed { index, label ->
                 MainSheetAction(label) {
-                    responded = true
                     val resp =
                         options?.optJSONObject(index)?.optJSONObject("response")
                             ?: org.json.JSONObject().put("decision", "deny")
-                    zc.runtime.respond(requestId, resp)
-                    clearPendingPermission()
-                    sheet.dismiss()
+                    answerRequest(request, sheet, resp)
                 }
             }
-            addDeferRow(request, sheet) { responded = true }
+            addDeferRow(request, sheet)
         }
-        sheet.show()
     }
 
     /** 用户提问对话框（AskUserQuestion）。 */
-    private fun showUserInputDialog(
-        requestId: Any,
-        params: org.json.JSONObject,
+    private fun bindUserInputDialog(
+        request: SheetRequests.Request,
+        sheet: ComposeCodaSheet,
     ) {
-        // 同 showPermissionDialog：销毁中也要给内核一个 decline，不能静默丢弃（#673）。
-        if (isFinishing || isDestroyed) {
-            runCatching { zc.runtime.respond(requestId, org.json.JSONObject().put("action", "decline")) }
-            return
-        }
+        val params = request.params
         val prompt = params.optString("prompt")
         val questions = params.optJSONArray("questions")
         val q = if (questions != null && questions.length() > 0) questions.optJSONObject(0) else null
@@ -2053,41 +2017,31 @@ class MainActivity : BaseActivity() {
                 values += o.optString("value", o.optString("label"))
             }
         }
-        var responded = false
-        val request = DeferredRequest(requestId, params, question = true)
-        val sheet =
-            ComposeCodaSheet(this)
-                .compact()
-                .title(questionText)
-        sheet.onDismiss {
-            if (!responded) {
-                // 与权限弹窗一致：关闭不等于拒绝，入暂缓队列（#52）。
-                responded = true
-                deferredRequests.addLast(request)
-                clearPendingPermission()
-                syncDeferredUi()
-            }
+
+        fun submit(answer: String) {
+            val content = org.json.JSONObject().put("answers", org.json.JSONObject().put(questionText, answer))
+            answerRequest(
+                request,
+                sheet,
+                org.json
+                    .JSONObject()
+                    .put("action", "accept")
+                    .put("content", content),
+            )
         }
+
+        sheet.title(questionText)
         if (labels.isNotEmpty()) {
             sheet.content {
                 labels.forEachIndexed { index, label ->
-                    MainSheetAction(label) {
-                        responded = true
-                        respondUserInput(
-                            requestId,
-                            questionText,
-                            values.getOrElse(index) { labels[index] },
-                        )
-                        sheet.dismiss()
-                    }
+                    MainSheetAction(label) { submit(values.getOrElse(index) { labels[index] }) }
                 }
-                addDeferRow(request, sheet) { responded = true }
+                addDeferRow(request, sheet)
             }
-            sheet.show()
         } else {
             var answer by mutableStateOf("")
             sheet.content {
-                addDeferRow(request, sheet) { responded = true }
+                addDeferRow(request, sheet)
                 MainSheetTextField(
                     value = answer,
                     onValueChange = { answer = it },
@@ -2098,38 +2052,10 @@ class MainActivity : BaseActivity() {
                 )
             }
             sheet.secondaryAction("拒绝") { s ->
-                responded = true
-                zc.runtime.respond(requestId, org.json.JSONObject().put("action", "decline"))
-                clearPendingPermission()
-                s.dismiss()
+                answerRequest(request, s, org.json.JSONObject().put("action", "decline"))
             }
-            sheet.primaryAction("提交") { s ->
-                responded = true
-                respondUserInput(requestId, questionText, answer)
-                s.dismiss()
-            }
-            sheet.show()
+            sheet.primaryAction("提交") { submit(answer) }
         }
-    }
-
-    private fun respondUserInput(
-        requestId: Any,
-        question: String,
-        answer: String,
-    ) {
-        val content =
-            org.json.JSONObject().put(
-                "answers",
-                org.json.JSONObject().put(question, answer),
-            )
-        zc.runtime.respond(
-            requestId,
-            org.json
-                .JSONObject()
-                .put("action", "accept")
-                .put("content", content),
-        )
-        clearPendingPermission()
     }
 
     /** 用户处理完一次等待后，清掉标记。 */
@@ -2399,7 +2325,7 @@ class MainActivity : BaseActivity() {
             .hostResumed()
         // 暂缓队列非空时重挂提示（#745）：提示条可被顶掉，消失后队列没有任何 UI 入口，
         // 内核无限等待。回前台就重新同步。
-        if (deferredRequests.isNotEmpty()) syncDeferredUi()
+        if (sheetRequests.deferredCount > 0) syncDeferredUi()
         // 浏览器控制引擎需要 Activity 承载隐藏 WebView。
         BrowserControl.attachActivity(this)
         // 设置页里可能改过输入框 Markdown 渲染开关（主区域内换页、不触发 onResume 之外的刷新）
@@ -3103,8 +3029,8 @@ class MainActivity : BaseActivity() {
     internal fun syncHeaderPill() {
         // 有暂缓请求时胶囊显示待处理数（#745）：这是提示条之外的持久可见
         // 指示，点它就重新弹出继续处理入口。
-        if (deferredRequests.isNotEmpty()) {
-            ui.headerPill = "待确认 ${deferredRequests.size} 个请求"
+        if (sheetRequests.deferredCount > 0) {
+            ui.headerPill = "待确认 ${sheetRequests.deferredCount} 个请求"
             return
         }
         ui.headerPill = modelPillLabel.ifEmpty { getString(R.string.default_model) }
