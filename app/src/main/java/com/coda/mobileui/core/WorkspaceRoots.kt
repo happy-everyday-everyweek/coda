@@ -121,28 +121,36 @@ internal object WorkspaceRoots {
         stage: ArchiveDirectory,
     ): Boolean =
         runCatching {
-            deleteTree(parent.stream, stage.path.fileName, stage.key, stage.createdDirectories)
+            deleteTree(parent.stream, stage.path.fileName, stage)
         }.isSuccess
 
     // 逐层相对目录描述符打开和删除；即使检查后被换成链接，也不会进入链接目标。
     private fun deleteTree(
         parent: SecureDirectoryStream<Path>,
         name: Path,
-        expectedKey: Any? = null,
-        createdDirectories: Set<Any>? = null,
+        stage: ArchiveDirectory? = null,
+        createdDirectories: Set<Any>? = stage?.createdDirectories,
     ) {
         val view = parent.getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS)
         val attrs = view.readAttributes()
         val key = checkNotNull(attrs.fileKey())
-        check(expectedKey == null || key == expectedKey) { "待清理的目录已被替换" }
+        check(stage == null || key == stage.key) { "待清理的目录已被替换" }
         if (!attrs.isDirectory) {
             parent.deleteFile(name)
             return
         }
         check(createdDirectories == null || key in createdDirectories) { "待清理的子目录已被替换" }
-        parent.newDirectoryStream(name, NOFOLLOW_LINKS).use { child ->
+
+        fun deleteContents(child: SecureDirectoryStream<Path>) {
             check(child.directoryKey() == key) { "待清理的目录已被替换" }
             for (entry in child) deleteTree(child, entry.fileName, createdDirectories = createdDirectories)
+        }
+
+        // 占位目录可能因描述符耗尽而打开失败，回滚时直接使用仍固定着的暂存目录。
+        if (stage != null) {
+            deleteContents(stage.stream)
+        } else {
+            parent.newDirectoryStream(name, NOFOLLOW_LINKS).use(::deleteContents)
         }
         check(view.readAttributes().fileKey() == key) { "待清理的目录已被替换" }
         parent.deleteDirectory(name)

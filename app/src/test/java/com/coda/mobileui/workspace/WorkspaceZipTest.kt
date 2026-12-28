@@ -8,7 +8,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -104,7 +106,7 @@ class WorkspaceZipTest {
         val pack = zipOf("first" to "a", "nested/second" to body)
 
         assertFalse(WorkspaceZip.extract(pack, root, maxBytes = body.length.toLong()))
-        assertFalse(root.exists())
+        assertEquals(setOf(pack.name), temp.root.list()!!.toSet())
         assertTrue(WorkspaceZip.extract(pack, root, maxBytes = body.length + 1L))
         assertEquals("a", File(root, "first").readText())
         assertEquals(body, File(root, "nested/second").readText())
@@ -115,7 +117,52 @@ class WorkspaceZipTest {
         val root = File(temp.root, "out")
         val pack = zipOf("file" to "first", "file/child" to "second")
         assertFalse(WorkspaceZip.extract(pack, root))
-        assertFalse(root.exists())
+        assertEquals(setOf(pack.name), temp.root.list()!!.toSet())
+    }
+
+    @Test
+    fun `failure opening the stage allows retry`() = assertOpenFailureAllowsRetry(reservation = false)
+
+    @Test
+    fun `failure opening the reservation allows retry`() = assertOpenFailureAllowsRetry(reservation = true)
+
+    private fun assertOpenFailureAllowsRetry(reservation: Boolean) {
+        val root = File(temp.root, "out")
+        val pack = zipOf("file" to "ok")
+        var failedOpen = false
+        val beforeOpen: (Path) -> Unit = { path ->
+            val isReservation = path.fileName.toString() == root.name
+            if (isReservation == reservation) {
+                failedOpen = true
+                throw IOException("Too many open files")
+            }
+        }
+
+        val ok =
+            WorkspaceZip.extractToNewDirectory(root, beforeOpen) { stage ->
+                stage.writeAtomically(stage.path.resolve("file")) { it.write(1) }
+                true
+            }
+        assertTrue(failedOpen)
+        assertFalse(ok)
+        assertEquals(setOf(pack.name), temp.root.list()!!.toSet())
+        assertTrue(WorkspaceZip.extract(pack, root))
+        assertEquals("ok", File(root, "file").readText())
+    }
+
+    @Test
+    fun `opening a replaced reservation never removes the empty replacement`() {
+        val root = File(temp.root, "out")
+        val saved = File(temp.root, "saved")
+        val beforeOpen: (Path) -> Unit = { path ->
+            if (path.fileName.toString() == root.name) {
+                Files.move(path, saved.toPath())
+                Files.createDirectory(path)
+            }
+        }
+        assertFalse(WorkspaceZip.extractToNewDirectory(root, beforeOpen) { true })
+        assertEquals(setOf("out", "saved"), temp.root.list()!!.toSet())
+        assertTrue(root.isDirectory)
     }
 
     @Test

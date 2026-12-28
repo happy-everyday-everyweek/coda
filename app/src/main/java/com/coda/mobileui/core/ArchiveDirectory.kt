@@ -47,16 +47,30 @@ internal class ArchiveDirectory private constructor(
         check(path.directoryKey() == key) { "目录已被替换" }
     }
 
-    fun <T> withChild(
+    /** 只用于刚创建的空目录。回调接管之前打开失败，也要撤销本次创建。 */
+    fun <T> withNewChild(
         name: Path,
+        beforeOpen: (Path) -> Unit,
         action: (ArchiveDirectory) -> T,
     ): T {
         require(!name.isAbsolute && name.nameCount == 1 && name.toString() !in setOf("", ".", ".."))
+        checkCurrent()
         val expected = stream.entryKey(name)
-        return stream.newDirectoryStream(name, NOFOLLOW_LINKS).use { child ->
-            val directory = ArchiveDirectory(path.resolve(name), child, this)
-            check(directory.key == expected) { "子目录已被替换" }
-            action(directory)
+        var acquired = false
+        try {
+            val childPath = path.resolve(name)
+            beforeOpen(childPath)
+            return stream.newDirectoryStream(name, NOFOLLOW_LINKS).use { child ->
+                val directory = ArchiveDirectory(childPath, child, this)
+                check(directory.key == expected) { "子目录已被替换" }
+                acquired = true
+                action(directory)
+            }
+        } finally {
+            if (!acquired) {
+                // 不再打开目录（可能已耗尽描述符），只相对父句柄删除身份未变的空目录。
+                runCatching { if (stream.entryKey(name) == expected) stream.deleteDirectory(name) }
+            }
         }
     }
 

@@ -25,6 +25,7 @@ internal object WorkspaceZip {
     /** 暂存目录与目标同级；发布前原子占用目标名，绝不复用或清理已有目录。 */
     internal fun extractToNewDirectory(
         target: File,
+        beforeOpen: (Path) -> Unit = {},
         extract: (ArchiveDirectory) -> Boolean,
     ): Boolean =
         runCatching {
@@ -33,11 +34,11 @@ internal object WorkspaceZip {
             if (Files.exists(destination, NOFOLLOW_LINKS)) return false
             ArchiveDirectory.open(parent.toPath()) { root ->
                 val temp = Files.createTempDirectory(root.path, ".coda-zip-")
-                root.withChild(temp.fileName) { stage ->
+                root.withNewChild(temp.fileName, beforeOpen) { stage ->
                     var published = false
                     try {
                         if (extract(stage)) {
-                            publish(root, stage, destination)
+                            publish(root, stage, destination, beforeOpen)
                             published = true
                         }
                         published
@@ -52,12 +53,13 @@ internal object WorkspaceZip {
         root: ArchiveDirectory,
         stage: ArchiveDirectory,
         destination: Path,
+        beforeOpen: (Path) -> Unit,
     ) {
         root.checkCurrent()
         stage.checkCurrent()
         Files.createDirectory(destination)
         // move 可以覆盖空目录，所以必须先独占目标名。失败时只撤销本次空目录占位。
-        root.withChild(destination.fileName) { reservation ->
+        root.withNewChild(destination.fileName, beforeOpen) { reservation ->
             try {
                 stage.checkCurrent()
                 reservation.checkCurrent()
