@@ -21,18 +21,29 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -79,6 +90,49 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /**
+ * 整个工作区只在这里避让一次底部系统栏和输入法。两者重叠取并集，输入法隐藏时
+ * 丢弃个别设备残留的高度。页面占用底栏之外的剩余空间，不用各自估算或叠加留白。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+@Suppress("FunctionName")
+internal fun WorkspaceLayout(
+    barBackground: Color,
+    barDivider: Color,
+    page: @Composable () -> Unit,
+    tools: @Composable RowScope.() -> Unit,
+    modifier: Modifier = Modifier,
+    overlay: @Composable BoxScope.() -> Unit = {},
+) {
+    val bars = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+    val nav =
+        if (bars.getBottom(LocalDensity.current) > 0) {
+            bars
+        } else {
+            WindowInsets(bottom = LocalContext.current.bottomSafeInsetPx())
+        }
+    val safe = if (WindowInsets.isImeVisible) nav.union(WindowInsets.ime) else nav
+    Box(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .background(barBackground)
+                .windowInsetsPadding(safe.only(WindowInsetsSides.Bottom)),
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().weight(1f)) { page() }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(barDivider))
+            Row(
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = tools,
+            )
+        }
+        overlay()
+    }
+}
+
+/**
  * 标签页容器。
  *
  * 页面内容由各标签自行渲染（#1136 起是 Compose），容器负责装配、切换、历史前进后退与
@@ -89,12 +143,6 @@ class WorkspaceActivity : BaseActivity() {
     private val tag = "WorkspaceActivity"
 
     companion object {
-        /** 底栏内容高度；构建与名义回退共用，避免两处数字漂移（OCR low #828）。 */
-        private const val BOTTOM_BAR_DP = 52f
-
-        /** 底栏上方的分隔线高度：名义高度要把这条算进去。 */
-        private const val BOTTOM_BAR_DIVIDER_DP = 1f
-
         // 编辑器上限：与文件页保持一致，入口统一把关。
         // 与文件页同一常量（OCR #821）：2_000_000 与 2MiB 不一致，
         // 两层闸门之间的文件列表放行、打开被拒。
@@ -167,14 +215,6 @@ class WorkspaceActivity : BaseActivity() {
 
     /** 进入时的跟手比例（0 = 没拖过，走完整展开）。 */
     private val startFraction by lazy { intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f) }
-
-    /**
-     * 底栏名义高度（含分隔线与底部系统栏避让）。
-     *
-     * 页面在 onShown 里就要拿它算底部留白；Compose 下底栏高度由常量与系统栏高度直接得出，
-     * 不再等一次布局测量。
-     */
-    fun bottomBarHeight(): Int = dp(BOTTOM_BAR_DP + BOTTOM_BAR_DIVIDER_DP) + bottomSafeInsetPx()
 
     private var envState = 0
     private val envWaiters = mutableListOf<(Boolean) -> Unit>()
@@ -1184,7 +1224,6 @@ class WorkspaceActivity : BaseActivity() {
         val density = LocalDensity.current
         val scheme = MaterialTheme.colorScheme
         val topInset = with(density) { context.topSafeInsetPx().toDp() }
-        val bottomInset = with(density) { context.bottomSafeInsetPx().toDp() }
         val screenWidth =
             with(density) {
                 context.resources.displayMetrics.widthPixels
@@ -1250,71 +1289,55 @@ class WorkspaceActivity : BaseActivity() {
         val canBack = history.isNotEmpty()
         val canAhead = ahead.isNotEmpty()
 
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { translationX = offsetX * density.density }
-                    .background(pageBackground),
-        ) {
-            // 页面内容：顶部让开状态栏与挖孔（固定高度，沉浸式下 WindowInsets 会返回 0）。
-            Box(
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .padding(top = topInset)
-                        .graphicsLayer { alpha = pageAlpha },
-            ) {
-                if (active != null) {
-                    key(active.data.id) { active.page.Content(backdrop) }
-                }
-            }
-
-            // 底栏：分隔线 + 工具行；底部让开系统导航栏。
-            Column(
-                modifier =
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(barBackground)
-                        .padding(bottom = bottomInset),
-            ) {
-                Box(Modifier.fillMaxWidth().height(BOTTOM_BAR_DIVIDER_DP.dp).background(barDivider))
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(BOTTOM_BAR_DP.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+        WorkspaceLayout(
+            modifier = Modifier.graphicsLayer { translationX = offsetX * density.density },
+            barBackground = barBackground,
+            barDivider = barDivider,
+            page = {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .background(pageBackground)
+                            .padding(top = topInset)
+                            .graphicsLayer { alpha = pageAlpha },
                 ) {
-                    ToolSlot {
-                        ToolIcon(R.drawable.ic_arrow_back, "返回", barForeground, enabled = canBack) { handleBack() }
-                    }
-                    ToolSlot {
-                        ToolIcon(R.drawable.ic_arrow_forward, "前进", barForeground, enabled = canAhead) {
-                            if (ahead.isNotEmpty()) stepAhead()
-                        }
-                    }
-                    ToolSlot {
-                        ToolIcon(R.drawable.ic_add, "新建标签页", barForeground) { showNewTabSheet() }
-                    }
-                    ToolSlot {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(barPill)
-                                    .combinedClickable(
-                                        onClick = { toggleOverview() },
-                                        onLongClick = { activeId?.let { showTabActions(it) } },
-                                    ).padding(horizontal = 12.dp, vertical = 4.dp),
-                        ) {
-                            Text(text = tabs.size.toString(), color = barForeground, fontSize = 13.sp)
-                        }
-                    }
-                    ToolSlot {
-                        ToolIcon(R.drawable.ic_more_vert, "更多操作", barForeground) { showMenu() }
+                    if (active != null) {
+                        key(active.data.id) { active.page.Content(backdrop) }
                     }
                 }
-            }
-
+            },
+            tools = {
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_arrow_back, "返回", barForeground, enabled = canBack) { handleBack() }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_arrow_forward, "前进", barForeground, enabled = canAhead) {
+                        if (ahead.isNotEmpty()) stepAhead()
+                    }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_add, "新建标签页", barForeground) { showNewTabSheet() }
+                }
+                ToolSlot {
+                    Box(
+                        modifier =
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(barPill)
+                                .combinedClickable(
+                                    onClick = { toggleOverview() },
+                                    onLongClick = { activeId?.let { showTabActions(it) } },
+                                ).padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text(text = tabs.size.toString(), color = barForeground, fontSize = 13.sp)
+                    }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_more_vert, "更多操作", barForeground) { showMenu() }
+                }
+            },
+        ) {
             // 顶部状态提示：从上方轻轻落下。
             AnimatedVisibility(
                 visible = statusText != null,

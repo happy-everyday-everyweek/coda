@@ -1264,13 +1264,12 @@ class GitPage(
     override fun Content(backdrop: LayerBackdrop) {
         val scheme = MaterialTheme.colorScheme
         val density = LocalDensity.current
-        val bottom = with(density) { host.bottomBarHeight().toDp() }
         var controlHeight by remember { mutableIntStateOf(0) }
         LaunchedEffect(controlHeight) {
             // 卡片会挡住画布底部，把遮挡高度告诉画布，它才知道视口下边界在哪。
             canvas.bottomInset = controlHeight + with(density) { 22.dp.toPx() }
         }
-        Box(Modifier.fillMaxSize().background(scheme.surface).padding(bottom = bottom)) {
+        Box(Modifier.fillMaxSize().background(scheme.surface)) {
             if (detailOpen) {
                 GitDetailPane(
                     state = detail,

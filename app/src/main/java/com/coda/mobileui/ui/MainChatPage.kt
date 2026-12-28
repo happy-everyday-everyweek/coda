@@ -98,17 +98,18 @@ import com.coda.mobileui.core.ZWorkflowKit
 import com.coda.mobileui.core.ZWorkflowPhase
 import com.coda.mobileui.formatCharCount
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
 
 /** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
@@ -999,21 +1000,22 @@ internal suspend fun loadAttachmentThumbnail(
 ): Bitmap? {
     if (!isImage || url.isEmpty()) return null
     return thumbnailReadSlots.withPermit {
+        val row = currentCoroutineContext()
+        row.ensureActive()
         if (!url.startsWith("zcode-artifact://")) return@withPermit decodeFile(url)
-        // 控制器的读取不可取消。行离开组合时仍等回调再释放名额，否则快速切换会无限叠加读取。
-        // 但等待必须有上限：回调永远不来（控制器异常/丢应答）时名额会永久泄漏，两次之后
-        // 所有缩略图都拿不到名额（OCR high）。超时后放弃等待、释放名额，回调迟到时
-        // continuation 已取消，isActive 为 false 直接忽略。
+        // 排队和解码仍跟随行的生命周期。控制器一旦开始读取就不能取消，只有回调或超时
+        // 才能归还名额；把一次性结果挂在超时任务下，重复或迟到的 complete 不会生效。
         val bytes =
-            withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
-                suspendCancellableCoroutine<ByteArray?> { continuation ->
-                    readAttachment(url) { ok, data ->
-                        if (continuation.isActive) continuation.resume(if (ok) data else null)
-                    }
+            withContext(NonCancellable) {
+                withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
+                    val result = CompletableDeferred<ByteArray?>(coroutineContext.job)
+                    row.ensureActive()
+                    readAttachment(url) { ok, data -> result.complete(if (ok) data else null) }
+                    result.await()
                 }
-            } ?: return@withPermit null
-        currentCoroutineContext().ensureActive()
-        decodeBytes(bytes)
+            }
+        row.ensureActive()
+        bytes?.let { decodeBytes(it) }
     }
 }
 
