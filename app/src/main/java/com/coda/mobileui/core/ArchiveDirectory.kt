@@ -26,7 +26,6 @@ internal class ArchiveDirectory private constructor(
 
     // 暂存树中只允许进入我们建的目录，包括回滚时。备份根则允许原有的真实目录。
     private val owned = if (anchor == null) null else hashSetOf(key)
-    val createdDirectories: Set<Any>? get() = owned
 
     companion object {
         fun <T> open(
@@ -104,8 +103,50 @@ internal class ArchiveDirectory private constructor(
         }
     }
 
+    // 暂存根的流只能迭代一次。逐层扫描并逆序删目录，重新进入时仍逐段检查身份，
+    // 不补建消失的目录。withDirectory 前进时关闭上一层，任意深度最多另用两个目录流。
+    fun deleteStageContents(root: SecureDirectoryStream<Path>) {
+        val created = checkNotNull(owned)
+        check(root.directoryKey() == key) { "暂存目录已被替换" }
+        val directories = mutableListOf<Pair<Path, Any>>()
+
+        fun scan(
+            path: Path,
+            dir: SecureDirectoryStream<Path>,
+        ) {
+            for (entry in dir) {
+                val name = entry.fileName
+                val attrs = dir.getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
+                if (attrs.isDirectory) {
+                    val key = checkNotNull(attrs.fileKey())
+                    check(key in created) { "待清理的子目录已被替换" }
+                    directories.add(path.resolve(name) to key)
+                } else {
+                    dir.deleteFile(name)
+                }
+            }
+        }
+
+        scan(path, root)
+        var index = 0
+        while (index < directories.size) {
+            val (path, key) = directories[index++]
+            withDirectory(path, create = false) { dir ->
+                check(dir.directoryKey() == key)
+                scan(path, dir)
+            }
+        }
+        for ((path, key) in directories.asReversed()) {
+            withDirectory(path.parent, create = false) { dir ->
+                check(dir.entryKey(path.fileName) == key)
+                dir.deleteDirectory(path.fileName)
+            }
+        }
+    }
+
     private fun <T> withDirectory(
         directory: Path,
+        create: Boolean = true,
         action: (SecureDirectoryStream<Path>) -> T,
     ): T {
         require(directory.startsWith(path) && directory == directory.normalize())
@@ -117,7 +158,8 @@ internal class ArchiveDirectory private constructor(
                     val next =
                         try {
                             current.newDirectoryStream(name, NOFOLLOW_LINKS)
-                        } catch (_: NoSuchFileException) {
+                        } catch (missing: NoSuchFileException) {
+                            if (!create) throw missing
                             createChild(current, name)
                             current.newDirectoryStream(name, NOFOLLOW_LINKS)
                         }
@@ -157,7 +199,7 @@ internal class ArchiveDirectory private constructor(
 internal fun SecureDirectoryStream<Path>.directoryKey(): Any =
     checkNotNull(getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey())
 
-private fun SecureDirectoryStream<Path>.entryKey(name: Path): Any {
+internal fun SecureDirectoryStream<Path>.entryKey(name: Path): Any {
     val view = getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS)
     return checkNotNull(view.readAttributes().fileKey())
 }

@@ -119,38 +119,31 @@ internal object WorkspaceRoots {
     fun discardPartial(
         parent: ArchiveDirectory,
         stage: ArchiveDirectory,
+        iterator: SecureDirectoryStream<Path> = stage.stream,
     ): Boolean =
         runCatching {
-            deleteTree(parent.stream, stage.path.fileName, stage)
+            val name = stage.path.fileName
+            check(parent.stream.entryKey(name) == stage.key)
+            stage.deleteStageContents(iterator)
+            check(parent.stream.entryKey(name) == stage.key)
+            parent.stream.deleteDirectory(name)
         }.isSuccess
 
     // 逐层相对目录描述符打开和删除；即使检查后被换成链接，也不会进入链接目标。
     private fun deleteTree(
         parent: SecureDirectoryStream<Path>,
         name: Path,
-        stage: ArchiveDirectory? = null,
-        createdDirectories: Set<Any>? = stage?.createdDirectories,
     ) {
         val view = parent.getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS)
         val attrs = view.readAttributes()
         val key = checkNotNull(attrs.fileKey())
-        check(stage == null || key == stage.key) { "待清理的目录已被替换" }
         if (!attrs.isDirectory) {
             parent.deleteFile(name)
             return
         }
-        check(createdDirectories == null || key in createdDirectories) { "待清理的子目录已被替换" }
-
-        fun deleteContents(child: SecureDirectoryStream<Path>) {
+        parent.newDirectoryStream(name, NOFOLLOW_LINKS).use { child ->
             check(child.directoryKey() == key) { "待清理的目录已被替换" }
-            for (entry in child) deleteTree(child, entry.fileName, createdDirectories = createdDirectories)
-        }
-
-        // 占位目录可能因描述符耗尽而打开失败，回滚时直接使用仍固定着的暂存目录。
-        if (stage != null) {
-            deleteContents(stage.stream)
-        } else {
-            parent.newDirectoryStream(name, NOFOLLOW_LINKS).use(::deleteContents)
+            for (entry in child) deleteTree(child, entry.fileName)
         }
         check(view.readAttributes().fileKey() == key) { "待清理的目录已被替换" }
         parent.deleteDirectory(name)

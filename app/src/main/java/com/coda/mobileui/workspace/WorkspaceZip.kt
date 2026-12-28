@@ -35,19 +35,40 @@ internal object WorkspaceZip {
             ArchiveDirectory.open(parent.toPath()) { root ->
                 val temp = Files.createTempDirectory(root.path, ".coda-zip-")
                 root.withNewChild(temp.fileName, beforeOpen) { stage ->
-                    var published = false
-                    try {
-                        if (extract(stage)) {
-                            publish(root, stage, destination, beforeOpen)
-                            published = true
-                        }
-                        published
-                    } finally {
-                        if (!published) WorkspaceRoots.discardPartial(root, stage)
+                    withRollback(root, stage) {
+                        if (!extract(stage)) return@withRollback false
+                        publish(root, stage, destination, beforeOpen)
+                        true
                     }
                 }
             }
         }.getOrDefault(false)
+
+    // 预留两个目录流，覆盖回滚逐层打开子目录时的峰值。第一次清理用独立的迭代器；
+    // 若描述符耗尽，释放预留后仍能在原有的父目录和暂存目录句柄上重新核验并重试。
+    private fun withRollback(
+        parent: ArchiveDirectory,
+        stage: ArchiveDirectory,
+        action: () -> Boolean,
+    ): Boolean {
+        var published = false
+        var discarded = false
+        val dot = stage.path.fileSystem.getPath(".")
+        try {
+            stage.stream.newDirectoryStream(dot, NOFOLLOW_LINKS).use { iterator ->
+                try {
+                    stage.stream.newDirectoryStream(dot, NOFOLLOW_LINKS).use { published = action() }
+                } finally {
+                    if (!published) discarded = WorkspaceRoots.discardPartial(parent, stage, iterator)
+                }
+            }
+            return published
+        } finally {
+            if (!published && !discarded && !WorkspaceRoots.discardPartial(parent, stage)) {
+                AppLog.w("WorkspaceFiles", "解压失败：无法安全清理暂存目录")
+            }
+        }
+    }
 
     private fun publish(
         root: ArchiveDirectory,
