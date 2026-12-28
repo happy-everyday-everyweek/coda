@@ -70,6 +70,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.coda.mobileui.Motion
 import com.coda.mobileui.R
 import com.coda.mobileui.core.AppLog
@@ -263,6 +266,16 @@ class ComposeCodaSheet(
     private var backCallback: OnBackPressedCallback? = null
     private val handler = Handler(Looper.getMainLooper())
 
+    private val hostLifecycle get() = (activity as? LifecycleOwner)?.lifecycle
+    private val hostDestroyed: Boolean
+        get() = activity.isDestroyed || hostLifecycle?.currentState == Lifecycle.State.DESTROYED
+
+    // DisposeOnDetachedFromWindow 只释放组合，不会派发业务清理。观察到退出动画真正结束为止。
+    private val destroyObserver =
+        LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) finishDismiss(destroyed = true)
+        }
+
     /** 已关闭、退出收尾尚未执行的 onDismiss 链（对应窗口上那一代浮层）。 */
     private var pendingDismissBlock: (() -> Unit)? = null
 
@@ -271,7 +284,7 @@ class ComposeCodaSheet(
 
     /** dismiss 时立即失效，不能等退出动画后的 onDismiss。调用方仍需核对异步任务的身份。 */
     internal val canReceiveResults: Boolean
-        get() = isShowing && !activity.isFinishing && !activity.isDestroyed
+        get() = isShowing && !activity.isFinishing && !hostDestroyed
 
     private fun commitPage(navKey: Int = pageState.value.navKey) {
         pageState.value =
@@ -347,6 +360,7 @@ class ComposeCodaSheet(
      */
     fun onDismiss(block: () -> Unit): ComposeCodaSheet =
         apply {
+            if (hostDestroyed) return@apply
             val guarded = {
                 try {
                     block()
@@ -380,40 +394,44 @@ class ComposeCodaSheet(
      */
     fun onCloseRequest(block: () -> Unit): ComposeCodaSheet =
         apply {
-            onCloseRequestBlock = block
+            if (!hostDestroyed) onCloseRequestBlock = block
         }
 
-    /**
-     * 摘掉正在收尾的上一代浮层并派发它的 onDismiss 链。
-     *
-     * 退出过渡结束前又 show 一次时，旧浮层还在窗口上；先把它拿掉、补一次关闭回调，
-     * 让调用方有机会复位自己的状态，然后旧代的收尾会因代际不符而跳过。
-     */
-    private fun abandonClosingSheet() {
-        val old = overlay ?: return
-        val decor = activity.window?.decorView as? ViewGroup
-        decor?.removeView(old)
-        overlay = null
+    /** 普通退出、退出被新一代抢先、宿主销毁三条路径共用收尾。先摘引用，再允许回调重入。 */
+    private fun finishDismiss(destroyed: Boolean = false) {
+        handler.removeCallbacksAndMessages(null)
+        hostLifecycle?.removeObserver(destroyObserver)
         detachBackCallback()
-        val block = pendingDismissBlock
+        val old = overlay
+        overlay = null
+        dockState = null
+        val block = if (isShowing) onDismissBlock else pendingDismissBlock
         pendingDismissBlock = null
-        // 先废弃旧代再派发：回调可以同步 show()，甚至马上关闭新一代。
-        generationState.value += 1
-        block?.invoke()
+        if (destroyed) {
+            // 销毁不走子页的 onCloseRequest，也不派发退出期间为「下一次展示」注册的回调。
+            generationState.value += 1
+            isShowing = false
+            visibleState.value = false
+            onDismissBlock = null
+            onCloseRequestBlock = null
+            clearPageFields()
+            pageState.value = PageSpec()
+        }
+        try {
+            if (old != null) (old.parent as? ViewGroup)?.removeView(old)
+        } finally {
+            block?.invoke()
+        }
     }
 
     /** 显示半屏卡片（常规模式默认停靠卡片态；紧凑模式自适应内容高度）。 */
     fun show() {
-        if (isShowing) return
-        // dismiss 回调链跨 show 保留：调用方普遍是 `.onDismiss { … }.show()` 的流式写法，
-        // 回调注册在 show 之前、属于新生命周期，show 里清链会把它们全丢掉。
-        abandonClosingSheet()
-        // 旧链的关闭回调里可能又调用了一次 show()：那次已经建好新浮层并把 isShowing
-        // 置回 true，这里必须收手，否则会再建一个浮层覆盖引用。
-        if (isShowing) return
+        if (isShowing || hostDestroyed || activity.isFinishing) return
+        // 先占代际：旧链可能同步 show() 甚至马上 dismiss()，只检查 isShowing 会遗留浮层。
+        val myGen = ++generationState.value
+        if (overlay != null) finishDismiss()
+        if (myGen != generationState.value || hostDestroyed || activity.isFinishing) return
         val decor = activity.window?.decorView as? ViewGroup ?: return
-        generationState.value += 1
-        pendingDismissBlock = null
         // 新一轮展示从干净状态开始：上一轮页面注册的关闭拦截不能带到新卡片上（OCR medium）。
         onCloseRequestBlock = null
         commitPage(navKey = pageState.value.navKey + 1)
@@ -437,6 +455,7 @@ class ComposeCodaSheet(
         overlay = view
         visibleState.value = true
         isShowing = true
+        hostLifecycle?.addObserver(destroyObserver)
         installBackCallback()
     }
 
@@ -452,17 +471,7 @@ class ComposeCodaSheet(
         commitPage()
     }
 
-    /**
-     * 在同一个卡片里换到下一页，不关闭卡片。
-     *
-     * 保留卡片容器，只把标题、内容与底部按钮整块换掉，做一次淡出 + 轻微位移的交叉过渡，
-     * 看起来就是同一张卡片换了内容。dismiss 回调**不**随翻页清空：它是卡片级清理，
-     * 多步 navigate 的流程只在开头注册一次。
-     */
-    fun navigate(block: ComposeCodaSheet.() -> Unit) {
-        if (!isShowing) return
-        val old = pageState.value
-        // 换页前清空当前页描述，让 block 重新填写（block 只描述新页的字段）。
+    private fun clearPageFields() {
         titleText = null
         subtitleText = null
         headerActionText = null
@@ -472,9 +481,26 @@ class ComposeCodaSheet(
         secondaryText = null
         secondaryBlock = null
         contentBlock = null
+    }
+
+    /**
+     * 在同一个卡片里换到下一页，不关闭卡片。
+     *
+     * 保留卡片容器，只把标题、内容与底部按钮整块换掉，做一次淡出 + 轻微位移的交叉过渡，
+     * 看起来就是同一张卡片换了内容。dismiss 回调**不**随翻页清空：它是卡片级清理，
+     * 多步 navigate 的流程只在开头注册一次。
+     */
+    fun navigate(block: ComposeCodaSheet.() -> Unit) {
+        if (!isShowing) return
+        val myGen = generationState.value
+        val old = pageState.value
+        // 换页前清空当前页描述，让 block 重新填写（block 只描述新页的字段）。
+        clearPageFields()
         val oldCloseRequest = onCloseRequestBlock
         onCloseRequestBlock = null
         block()
+        // 换页回调也可能同步关闭或重开；不能把旧页的回调回滚到已销毁或新一代卡片。
+        if (!isShowing || myGen != generationState.value) return
         val fresh =
             PageSpec(
                 title = titleText,
@@ -532,35 +558,20 @@ class ComposeCodaSheet(
         // 真正关闭（含 force）：当前页的关闭拦截随之作废，别留给下一次 show() 复用（OCR medium）。
         onCloseRequestBlock = null
         isShowing = false
-        // 记下这次关闭的代际与回调：退出收尾前可能又 show 一次，
-        // 那时清理与回调都由 show 侧的 abandonClosingSheet 负责。
+        // 退出收尾前可能又 show 一次，那时由 show 同步收尾。
         val myGen = ++generationState.value
         pendingDismissBlock = onDismissBlock
         // 关闭时转移回调所有权：退出期间注册的回调只属于下一次展示。
         onDismissBlock = null
-        val view = overlay
-        if (view == null) {
-            // 没有浮层可关也要派发回调：权限/输入对话框靠 onDismiss 复位 responded/pending，
-            // 静默丢链会让调用方永久以为卡片还开着。
-            // 返回键回调也必须先摘掉：否则它留在 Activity 上一直吞返回键（OCR medium）。
-            detachBackCallback()
-            val block = pendingDismissBlock
-            pendingDismissBlock = null
-            block?.invoke()
-            return
-        }
         detachBackCallback()
         visibleState.value = false
-        // 退出过渡结束后收尾：移除浮层、清引用、派发回调。收尾只跑一次。
+        if (overlay == null) {
+            finishDismiss()
+            return
+        }
         handler.postDelayed(
             {
-                if (shouldApplyDismiss(myGen, generationState.value)) {
-                    (view.parent as? ViewGroup)?.removeView(view)
-                    if (overlay === view) overlay = null
-                    val block = pendingDismissBlock
-                    pendingDismissBlock = null
-                    block?.invoke()
-                }
+                if (shouldApplyDismiss(myGen, generationState.value)) finishDismiss()
             },
             Motion.STANDARD,
         )
