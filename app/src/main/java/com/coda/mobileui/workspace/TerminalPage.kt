@@ -48,9 +48,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalDensity
@@ -312,10 +310,7 @@ class TerminalPage(
                                 .align(Alignment.TopStart)
                                 .focusRequester(focusRequester)
                                 .onFocusChanged { inputFocused = it.isFocused }
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                    handleHardwareKey(event.nativeKeyEvent)
-                                },
+                                .onPreviewKeyEvent { handleHardwareKey(it.nativeKeyEvent) },
                         textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
                         cursorBrush = SolidColor(Color.Transparent),
                         keyboardOptions =
@@ -488,7 +483,9 @@ class TerminalPage(
     private fun handleHardwareKey(event: KeyEvent): Boolean {
         // 只吞自己真正处理过的键：BACK 等未处理键必须放行给系统（OCR medium），
         // 否则终端页拿到焦点后返回键被吞掉。抬起事件与按下同判，保持成对。
-        if (event.action != KeyEvent.ACTION_DOWN) return isHandledHardwareKey(event)
+        if (event.action != KeyEvent.ACTION_DOWN) {
+            return event.action == KeyEvent.ACTION_UP && isHandledHardwareKey(event)
+        }
         when (event.keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                 submitLine()

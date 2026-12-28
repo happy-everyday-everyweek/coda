@@ -7,14 +7,6 @@ import com.kyant.backdrop.backdrops.LayerBackdrop
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
-/** Bottom clearance is the maximum of navigation and visible IME, with a resource fallback. */
-internal fun workspaceBottomInset(
-    navigationPx: Int,
-    imePx: Int,
-    imeVisible: Boolean,
-    fallbackPx: Int = 0,
-): Int = maxOf(navigationPx, fallbackPx, if (imeVisible) imePx else 0)
-
 /**
  * 操作区是否改成竖排（#1005）。
  *
