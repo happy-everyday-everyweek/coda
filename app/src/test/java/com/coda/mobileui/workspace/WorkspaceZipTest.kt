@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import com.coda.mobileui.core.ArchiveDirectory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -70,7 +71,9 @@ class WorkspaceZipTest {
                 "good" to "ok",
             )
 
-        ZipFile(pack).use { assertTrue(WorkspaceZip.extractEntries(it, root.toPath(), 1024)) }
+        ArchiveDirectory.open(root.toPath()) { stage ->
+            ZipFile(pack).use { assertTrue(WorkspaceZip.extractEntries(it, stage, 1024)) }
+        }
         assertEquals("ok", File(root, "good").readText())
         assertEquals("old", outside.readText())
         assertFalse(File(sibling, "sub").exists())
@@ -113,5 +116,78 @@ class WorkspaceZipTest {
         val pack = zipOf("file" to "first", "file/child" to "second")
         assertFalse(WorkspaceZip.extract(pack, root))
         assertFalse(root.exists())
+    }
+
+    @Test
+    fun `failed extraction never cleans up a replacement staging tree`() {
+        val root = File(temp.root, "out")
+        val replacement = temp.newFolder("replacement")
+        File(replacement, "keep").writeText("old")
+        val moved = File(temp.root, "moved")
+        val ok =
+            WorkspaceZip.extractToNewDirectory(root) { stage ->
+                Files.move(stage.path, moved.toPath())
+                Files.move(replacement.toPath(), stage.path)
+                true
+            }
+        assertFalse(ok)
+        assertFalse(root.exists())
+        val stage = temp.root.listFiles()!!.single { it.name.startsWith(".coda-zip-") }
+        assertEquals("old", File(stage, "keep").readText())
+    }
+
+    @Test
+    fun `rollback does not enter a replaced real subdirectory`() {
+        val root = File(temp.root, "out")
+        val replacement = temp.newFolder("replacement")
+        File(replacement, "keep").writeText("old")
+        val ok =
+            WorkspaceZip.extractToNewDirectory(root) { stage ->
+                val sub = stage.path.resolve("sub")
+                stage.ensureDirectory(sub)
+                Files.move(sub, temp.root.toPath().resolve("saved"))
+                Files.move(replacement.toPath(), sub)
+                false
+            }
+        assertFalse(ok)
+        assertFalse(root.exists())
+        val stage = temp.root.listFiles()!!.single { it.name.startsWith(".coda-zip-") }
+        assertEquals("old", File(stage, "sub/keep").readText())
+    }
+
+    @Test
+    fun `a target created during extraction wins and staging is discarded`() {
+        val root = File(temp.root, "out")
+        val ok =
+            WorkspaceZip.extractToNewDirectory(root) { stage ->
+                stage.ensureDirectory(stage.path.resolve("nested"))
+                assertTrue(root.mkdir())
+                File(root, "keep").writeText("old")
+                true
+            }
+        assertFalse(ok)
+        assertEquals(setOf("out"), temp.root.list()!!.toSet())
+        assertEquals("old", File(root, "keep").readText())
+    }
+
+    @Test
+    fun `swapped directory cannot redirect writes or cleanup through a link`() {
+        val root = File(temp.root, "out")
+        val outside = temp.newFolder("outside")
+        val keep = File(outside, "keep").apply { writeText("old") }
+        val ok =
+            WorkspaceZip.extractToNewDirectory(root) { stage ->
+                val sub = stage.path.resolve("sub")
+                stage.ensureDirectory(sub)
+                stage.writeAtomically(sub.resolve("keep")) { output ->
+                    Files.move(sub, stage.path.resolve("moved"))
+                    Files.createSymbolicLink(sub, outside.toPath())
+                    output.write(1)
+                }
+                true
+            }
+        assertFalse(ok)
+        assertEquals(setOf("outside"), temp.root.list()!!.toSet())
+        assertEquals("old", keep.readText())
     }
 }

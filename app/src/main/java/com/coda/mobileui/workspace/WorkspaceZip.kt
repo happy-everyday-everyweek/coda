@@ -1,13 +1,12 @@
 package com.coda.mobileui.workspace
 
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.ArchiveDirectory
 import com.coda.mobileui.core.WorkspaceRoots
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.util.zip.ZipFile
 
 /** 文件页 ZIP 解压。只清理本次解压创建的目录，不跟随其中的符号链接。 */
@@ -18,24 +17,68 @@ internal object WorkspaceZip {
         pack: File,
         target: File,
         maxBytes: Long = MAX_EXTRACT_BYTES,
-    ): Boolean {
-        // 从界面查重到后台开始解压有时间差；必须原子地取得新目录，不能复用已有目录或链接。
-        val parent = target.absoluteFile.parentFile ?: return false
-        val root =
-            runCatching {
-                Files.createDirectory(parent.canonicalFile.toPath().resolve(target.name))
-            }.getOrElse { return false }
-        val ok = runCatching { ZipFile(pack).use { extractEntries(it, root, maxBytes) } }.getOrDefault(false)
-        if (!ok) WorkspaceRoots.discardPartial(root.toFile())
-        return ok
+    ): Boolean =
+        extractToNewDirectory(target) { stage ->
+            ZipFile(pack).use { extractEntries(it, stage, maxBytes) }
+        }
+
+    /** 暂存目录与目标同级；发布前原子占用目标名，绝不复用或清理已有目录。 */
+    internal fun extractToNewDirectory(
+        target: File,
+        extract: (ArchiveDirectory) -> Boolean,
+    ): Boolean =
+        runCatching {
+            val parent = target.absoluteFile.parentFile?.canonicalFile ?: return false
+            val destination = parent.toPath().resolve(target.name)
+            if (Files.exists(destination, NOFOLLOW_LINKS)) return false
+            ArchiveDirectory.open(parent.toPath()) { root ->
+                val temp = Files.createTempDirectory(root.path, ".coda-zip-")
+                root.withChild(temp.fileName) { stage ->
+                    var published = false
+                    try {
+                        if (extract(stage)) {
+                            publish(root, stage, destination)
+                            published = true
+                        }
+                        published
+                    } finally {
+                        if (!published) WorkspaceRoots.discardPartial(root, stage)
+                    }
+                }
+            }
+        }.getOrDefault(false)
+
+    private fun publish(
+        root: ArchiveDirectory,
+        stage: ArchiveDirectory,
+        destination: Path,
+    ) {
+        root.checkCurrent()
+        stage.checkCurrent()
+        Files.createDirectory(destination)
+        // move 可以覆盖空目录，所以必须先独占目标名。失败时只撤销本次空目录占位。
+        root.withChild(destination.fileName) { reservation ->
+            try {
+                stage.checkCurrent()
+                reservation.checkCurrent()
+                root.stream.move(stage.path.fileName, root.stream, destination.fileName)
+            } catch (e: Exception) {
+                runCatching {
+                    reservation.checkCurrent()
+                    root.stream.deleteDirectory(destination.fileName)
+                }
+                throw e
+            }
+        }
     }
 
     /** 在已创建的规范根目录下流式解压；越界或经过符号链接的条目跳过，其余条目继续。 */
     fun extractEntries(
         zip: ZipFile,
-        root: Path,
+        stage: ArchiveDirectory,
         maxBytes: Long,
     ): Boolean {
+        val root = stage.path
         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         var extracted = 0L
         for (entry in zip.entries()) {
@@ -47,22 +90,21 @@ internal object WorkspaceZip {
             if (".." in name.split("/") || hasSymlink(root, out)) continue
             if (out.toFile().canonicalFile.toPath() != out) continue
             if (entry.isDirectory) {
-                Files.createDirectories(out)
+                stage.ensureDirectory(out)
                 continue
             }
-            Files.createDirectories(out.parent)
             zip.getInputStream(entry).use { input ->
-                Files.newOutputStream(out, CREATE, TRUNCATE_EXISTING, NOFOLLOW_LINKS).use { output ->
+                stage.writeAtomically(out) { output ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
                         // 按实际解压字节数累计，不信任 ZIP 自报大小（#65）。
-                        extracted += read
-                        if (extracted > maxBytes) {
+                        if (read > maxBytes - extracted) {
                             AppLog.w("WorkspaceFiles", "解压中断：累计超过上限 $maxBytes 字节")
-                            return false
+                            throw IllegalStateException("解压超过上限")
                         }
                         output.write(buffer, 0, read)
+                        extracted += read
                     }
                 }
             }

@@ -12,8 +12,6 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -530,6 +528,12 @@ object DataBackup {
         return out.toByteArray()
     }
 
+    /** 按已解压的实际字节给下一条目分配预算，写入前同时受单文件与整包上限约束。 */
+    internal fun remainingEntryLimit(total: Long): Long {
+        check(total in 0..MAX_TOTAL_BYTES) { "备份解压总量超过上限" }
+        return minOf(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total)
+    }
+
     private fun importPackage(
         ctx: Context,
         packageFile: File,
@@ -554,41 +558,12 @@ object DataBackup {
                 if (entry.isDirectory) continue
                 val name = entry.name
                 if (!BackupCategory.shouldRestore(name, present)) continue
-                val input = zip.getInputStream(entry)
-                input.use { stream ->
+                val limit = remainingEntryLimit(total)
+                val destination = destinationFor(ctx, name)
+                zip.getInputStream(entry).use { stream ->
                     when {
-                        name.startsWith(BackupCategory.FILES_PREFIX) -> {
-                            total +=
-                                restoreEntry(
-                                    ctx.filesDir,
-                                    name.removePrefix(BackupCategory.FILES_PREFIX),
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
-                            count++
-                        }
-
-                        // 旧格式残留的 linux-coda/ 分支已删除：导出侧从未产生该前缀
-                        // （linux rootfs 走 files/ 树），且其基准路径 root/.coda 与前缀语义不符。
-                        name.startsWith(BackupCategory.DATABASES_PREFIX) -> {
-                            total +=
-                                restoreEntry(
-                                    File(ctx.filesDir.parentFile, BackupCategory.DATABASES_DIR),
-                                    name.removePrefix(BackupCategory.DATABASES_PREFIX),
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
-                            count++
-                        }
-
-                        name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
-                            total +=
-                                restoreEntry(
-                                    ctx.noBackupFilesDir,
-                                    name.removePrefix(BackupCategory.NO_BACKUP_PREFIX),
-                                    stream,
-                                    MAX_FILE_BYTES,
-                                )
+                        destination != null -> {
+                            total += restoreEntry(destination.first, destination.second, stream, limit)
                             count++
                         }
 
@@ -597,7 +572,7 @@ object DataBackup {
                         }
 
                         else -> {
-                            val bytes = stream.readLimited(MAX_TEXT_BYTES)
+                            val bytes = stream.readLimited(minOf(MAX_TEXT_BYTES.toLong(), limit).toInt())
                             total += bytes.size
                             when {
                                 name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json") -> {
@@ -644,7 +619,6 @@ object DataBackup {
                         }
                     }
                 }
-                if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份解压总量超过上限")
             }
         }
         // 清单在全部文件条目之后应用（OCR #823）：手工包可能把清单排在前面，
@@ -790,20 +764,22 @@ object DataBackup {
             cursor = cursor.parentFile
         }
         if (cursor != root) throw IllegalStateException("备份条目越界")
-        raw.parentFile?.mkdirs()
-        if (isSymlink(raw) && !raw.delete()) throw IllegalStateException("无法替换符号链接")
-        var total = 0L
-        Files.newOutputStream(path, CREATE, TRUNCATE_EXISTING, NOFOLLOW_LINKS).use { out ->
-            val buffer = ByteArray(32 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                total += read
-                if (total > limit) throw IllegalStateException("备份文件过大")
-                out.write(buffer, 0, read)
+        // databases 等恢复根可能尚未创建。根以下的每一级都相对固定的目录描述符打开。
+        if (Files.notExists(rootPath, NOFOLLOW_LINKS)) Files.createDirectory(rootPath)
+        return ArchiveDirectory.open(rootPath) { directory ->
+            directory.writeAtomically(path) { out ->
+                var total = 0L
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > limit - total) throw IllegalStateException("备份文件过大")
+                    out.write(buffer, 0, read)
+                    total += read
+                }
+                total
             }
         }
-        return total
     }
 
     /**
