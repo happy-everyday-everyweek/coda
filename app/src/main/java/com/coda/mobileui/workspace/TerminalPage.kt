@@ -177,9 +177,13 @@ class TerminalPage(
 
     // ---------------------------------------------------------------- 界面（Compose）
 
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) = TerminalContent()
+
     @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
     @Composable
-    override fun Content(backdrop: LayerBackdrop) {
+    @Suppress("FunctionName")
+    internal fun TerminalContent() {
         val density = LocalDensity.current
         val focusRequester = remember { FocusRequester() }
         val keyboard = LocalSoftwareKeyboardController.current
@@ -234,8 +238,7 @@ class TerminalPage(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .background(Color(terminalBackground))
-                    .padding(bottom = with(density) { host.bottomBarHeight().toDp() }),
+                    .background(Color(terminalBackground)),
         ) {
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 Box(
