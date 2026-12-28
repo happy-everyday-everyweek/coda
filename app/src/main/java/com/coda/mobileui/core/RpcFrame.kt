@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -14,6 +15,13 @@ import org.json.JSONObject
  * 分支必须按「字段存在且非 null」决定，而不是「能否解析成 JSONObject」。
  */
 internal object RpcFrame {
+    fun parse(line: String): JSONObject? =
+        try {
+            JSONObject(line)
+        } catch (_: JSONException) {
+            null
+        }
+
     /** pending 的 key：数字与字符串 id 都归一到同一形式。 */
     fun idKey(raw: Any?): String? {
         if (raw == null || raw == JSONObject.NULL) return null

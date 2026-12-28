@@ -15,7 +15,6 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -74,8 +73,8 @@ class CoreRuntime(
     private val startSeq = AtomicInteger(0)
 
     private val nextId = AtomicInteger(1)
-    private val pending = ConcurrentHashMap<String, (Boolean, JSONObject) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pending = PendingRpc(mainHandler::postDelayed, mainHandler::removeCallbacks)
 
     lateinit var coreDir: File
         private set
@@ -659,13 +658,11 @@ class CoreRuntime(
                 while (true) {
                     val line = br.readLine() ?: break
                     if (line.isBlank()) continue
-                    val obj =
-                        try {
-                            JSONObject(line)
-                        } catch (_: Throwable) {
-                            log("[proto] 非法帧: ${line.take(200)}")
-                            continue
-                        }
+                    val obj = RpcFrame.parse(line)
+                    if (obj == null) {
+                        log("[proto] 非法帧: ${line.take(200)}")
+                        continue
+                    }
                     try {
                         handleFrame(obj)
                     } catch (t: Throwable) {
@@ -903,24 +900,37 @@ class CoreRuntime(
     fun call(
         method: String,
         params: JSONObject,
+        timeoutMs: Long? = null,
         cb: ((Boolean, JSONObject) -> Unit)? = null,
     ) {
-        val id = nextId.getAndIncrement()
-        if (writer == null) {
+        if (tryCall(method, params, timeoutMs, cb) == RpcSubmission.NOT_SENT && cb != null) {
             // 内核没起或刚退出：请求写不出去，必须立即失败回调，
             // 否则调用方的 refreshing/loading 标志会永久卡住。
             val error = JSONObject().put("error", JSONObject().put("message", "核心未运行"))
-            if (cb != null) mainHandler.post { cb(false, error) }
-            return
+            mainHandler.post { cb(false, error) }
         }
-        // id 就是本地自增的 Int（OCR low #827）：直接用它做键，不必再走 idKey 的
-        // Number 归一化，也就不需要非空断言。
-        if (cb != null) pending[id.toString()] = cb
-        writeFrame(JSONObject().put("id", id).put("method", method).put("params", params))
     }
 
-    private fun writeFrame(obj: JSONObject) {
-        val w = writer
+    /** NOT_SENT 同步返回且不再回调。固定本次 writer，避免登记后改写到重启的新进程。 */
+    internal fun tryCall(
+        method: String,
+        params: JSONObject,
+        timeoutMs: Long?,
+        cb: ((Boolean, JSONObject) -> Unit)?,
+    ): RpcSubmission {
+        val w = writer ?: return RpcSubmission.NOT_SENT
+        val id = nextId.getAndIncrement()
+        // id 就是本地自增的 Int（OCR low #827）：直接用它做键，不必再走 idKey 的
+        // Number 归一化，也就不需要非空断言。
+        if (cb != null) pending.register(id.toString(), timeoutMs, cb)
+        writeFrame(JSONObject().put("id", id).put("method", method).put("params", params), w)
+        return RpcSubmission.ATTEMPTED
+    }
+
+    private fun writeFrame(
+        obj: JSONObject,
+        w: OutputStreamWriter? = writer,
+    ) {
         if (w == null) {
             failAllPending("核心未运行，请求未发送")
             return

@@ -129,7 +129,8 @@ export function createProtocolAutomationPort(
             // workspace 仍由 protocol server 从当前 session 注入。
             ...(runtimeModelSelection ? { modelSelection: runtimeModelSelection } : {}),
             ...(runtimeMode ? { mode: runtimeMode === "auto" ? "build" : runtimeMode } : {}),
-            ...(createContext?.sessionId ? { targetTaskId: createContext.sessionId } : {}),
+            // 工具上下文缺省 sessionId 时，沿用绑定校验的归属会话，避免任务丢失目标。
+            ...(ownSessionId ? { targetTaskId: ownSessionId } : {}),
             ...(activeSession?.activeBotDeliveryTarget
               ? { botDeliveryTarget: activeSession.activeBotDeliveryTarget }
               : {}),

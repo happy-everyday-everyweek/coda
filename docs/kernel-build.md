@@ -39,6 +39,12 @@ tools/build-core-payload.sh
 就重新解包，因此换了载荷不会继续沿用上一版解出来的内核二进制，半截文件也会在启动前被发现。
 清单本身是构建产物，不入库。
 
+仓库跟踪的 Android 版 `zcode` 只用于 `app-server --stdio`。完整 SEA 超出 GitHub 单文件
+限制，入库时从 `dist/sea-config-linux-arm64.json` 的 `assets` 中去掉 `zcode-tui-runtime/`
+前缀的桌面 TUI 资源，再用同一份 `dist/zcode.cjs` 生成 blob、注入基础镜像并应用 bionic 修复。
+正式 APK 工作流仍重建完整载荷，不做这个裁剪。`node --test tools/test_automation_dispatch.cjs`
+从 SEA 中直接读取主脚本，逐字节比对旁边的 CJS，并在主脚本上验证定时任务协议。
+
 ## 安卓 bionic 兼容修复
 
 postject 的 ELF 查找回调假定 `dl_iterate_phdr` 遍历到的第一个对象就是主程序，取到它的

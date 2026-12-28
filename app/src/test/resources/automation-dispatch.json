@@ -1,0 +1,16 @@
+{
+  "session/resume": { "sessionId": "bound" },
+  "v4/commands/query": { "commands": [{ "sessionId": "bound", "commandId": "command" }] },
+  "v4/command": {
+    "sessionId": "bound",
+    "commandId": "command",
+    "clientId": "android-automation",
+    "issuedAt": 1710000000000,
+    "type": "sendText",
+    "payload": {
+      "text": "report",
+      "automationId": "alarm",
+      "modelSelection": { "providerId": "example", "modelId": "test" }
+    }
+  }
+}
