@@ -1,6 +1,6 @@
 """单用户 Android 嵌入入口，不创建网络服务或插件子进程。"""
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, List, Optional, Set
@@ -72,7 +72,7 @@ _ACTIVE_RUNTIME: "LiteRuntime | None" = None
 
 
 def _begin_retirement(thread: threading.Thread) -> bool:
-    # 每个线程只请求一次 stop，尤其不能在 Runner 清理默认执行器时再次停循环。
+    # 每个线程只请求一次 stop，尤其不能在清理默认执行器时再次停循环。
     with _LIFECYCLE_GUARD:
         if thread in _RETIRING_THREADS:
             return False
@@ -81,7 +81,7 @@ def _begin_retirement(thread: threading.Thread) -> bool:
 
 
 def _check_retired_threads() -> None:
-    # Runner 退出时还会等默认执行器；stop 完成不等于线程已经退出。
+    # 守护线程退出前还会等默认执行器；stop 完成不等于线程已经退出。
     with _LIFECYCLE_GUARD:
         _RETIRING_THREADS.difference_update([t for t in _RETIRING_THREADS if not t.is_alive()])
         if _RETIRING_THREADS:
@@ -396,13 +396,18 @@ class LiteRuntime:
         # 拖延响应取消的步骤不能拦住后续清理，也不能越过交接屏障去动新实例。
         try:
             if draining:
-                # 仅即将退出的桥有线程退出屏障。给取消处理留最后一份预算，超时后
-                # 让 Runner 再次取消仍挂起的任务；外部循环则必须等任务真正结束。
+                # 仅即将退出的桥有线程退出屏障。给取消处理留最后一份预算；
+                # 外部循环则必须等任务真正结束。
                 with _LIFECYCLE_GUARD:
                     retiring = self._bridge_thread in _RETIRING_THREADS
                 drain = asyncio.gather(*draining, return_exceptions=True)
                 if retiring:
                     await asyncio.wait([drain], timeout=step_timeout)
+                    # Runner 和启动回滚的取消可能在任务恢复前合并，只收到一次
+                    # CancelledError。宽限期后再取消仍然挂起的步骤。
+                    for task in draining:
+                        if not task.done():
+                            task.cancel()
                 else:
                     await drain
         finally:
@@ -451,8 +456,11 @@ class LiteRuntimeBridge:
     def _run(self) -> None:
         try:
             # 超时后仍需让在途协程执行取消清理（包括释放交接锁），不能直接丢弃任务。
-            with asyncio.Runner() as runner:
+            # Runner 等待默认执行器有时限。由守护线程在 Runner 退出后等到所有
+            # to_thread 工作真正结束，再开放交接；调用方的 join 仍然有超时。
+            with ThreadPoolExecutor(thread_name_prefix="asyncio") as executor, asyncio.Runner() as runner:
                 self._loop = runner.get_loop()
+                self._loop.set_default_executor(executor)
                 self._loop.call_soon(self._ready.set)
                 self._loop.run_forever()
         except BaseException as exc:

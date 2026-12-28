@@ -3,7 +3,7 @@
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock
 
 import asyncio
@@ -172,17 +172,38 @@ def _active_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown: An
     return bridge
 
 
+async def _wait_for_second_cancel(release: asyncio.Event, escalated: threading.Event) -> None:
+    try:
+        await asyncio.Future()
+    except asyncio.CancelledError:
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            escalated.set()
+            raise
+
+
+@pytest.mark.parametrize("stuck_shutdown", [False, True])
 def test_start_finishing_at_close_deadline_rolls_back_on_owner_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck_shutdown: bool
 ) -> None:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
 
     entered = threading.Event()
     finish_start = asyncio.Event()
+    release = asyncio.Event()
+    escalated = threading.Event()
+    startup_task: Optional[asyncio.Task[Any]] = None
     cleanup_loops: List[asyncio.AbstractEventLoop] = []
 
     async def shutdown() -> None:
         cleanup_loops.append(asyncio.get_running_loop())
+        if stuck_shutdown:
+            # Queue rollback first so its cancellation and Runner cancellation
+            # both reach this child before it resumes, regardless of task order.
+            assert startup_task is not None
+            startup_task.cancel()
+            await _wait_for_second_cancel(release, escalated)
 
     manager = SimpleNamespace(remove_driver=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(heartflow_manager, "shutdown", shutdown)
@@ -195,6 +216,8 @@ def test_start_finishing_at_close_deadline_rolls_back_on_owner_loop(
     stop = owner.stop
 
     async def start_locked() -> None:
+        nonlocal startup_task
+        startup_task = asyncio.current_task()
         entered.set()
         await finish_start.wait()
         owner._driver = AndroidLiteDriver(owner._on_message)
@@ -210,12 +233,18 @@ def test_start_finishing_at_close_deadline_rolls_back_on_owner_loop(
     monkeypatch.setattr(owner, "_start_locked", start_locked)
     monkeypatch.setattr(owner, "stop", stop_at_deadline)
     startup = asyncio.run_coroutine_threadsafe(owner.start(), bridge._loop)
-    assert entered.wait(2)
-    with pytest.raises(TimeoutError):
-        bridge.close()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError):
+            bridge.close()
 
-    bridge._thread.join(2)
-    assert bridge.is_terminated()
+        bridge._thread.join(2)
+        assert bridge.is_terminated()
+        assert escalated.is_set() == stuck_shutdown
+    finally:
+        if not bridge.is_terminated():
+            bridge._loop.call_soon_threadsafe(release.set)
+            bridge._thread.join(2)
     assert startup.cancelled()
     assert lite_runtime._ACTIVE_RUNTIME is None
     assert not owner.is_started
@@ -237,14 +266,7 @@ async def test_cross_loop_handoff_escalates_stuck_cleanup_on_retiring_loop(
     escalated = threading.Event()
 
     async def shutdown() -> None:
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                escalated.set()
-                raise
+        await _wait_for_second_cancel(release, escalated)
 
     manager = SimpleNamespace(remove_driver=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr("src.platform_io.get_platform_io_manager", lambda: manager)
@@ -370,8 +392,10 @@ def test_real_stop_runs_remaining_steps_after_shutdown_failure(
     assert lite_runtime._ACTIVE_RUNTIME is None
 
 
+@pytest.mark.parametrize("expire_runner_timeout", [False, True])
+@pytest.mark.filterwarnings("ignore:.*executor.*joining.*:RuntimeWarning")
 def test_live_executor_after_join_timeout_blocks_bridge_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire_runner_timeout: bool
 ) -> None:
     entered = threading.Event()
     release = threading.Event()
@@ -382,6 +406,9 @@ def test_live_executor_after_join_timeout_blocks_bridge_creation(
 
     bridge = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
     monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.2)
+    if expire_runner_timeout:
+        # Make Runner give up on the worker before the caller finishes joining.
+        monkeypatch.setattr(asyncio.constants, "THREAD_JOIN_TIMEOUT", 0.05)
     try:
         asyncio.run_coroutine_threadsafe(asyncio.to_thread(block), bridge._loop)
         assert entered.wait(2)
