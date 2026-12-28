@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,6 +50,26 @@ class PetSkinsThreadPolicyTest {
             "all() 的后台路径必须调用 load(ctx) 做真正的磁盘加载",
             "return load(ctx)" in allBody,
         )
+    }
+
+    @Test
+    fun emptyReloadWaitsForBothThrottleWindows() {
+        assertEquals(0L, PetSkins.emptyReloadWaitMs(now = 100L, lastReloadAt = 0L, failedAt = 0L))
+        assertEquals(4_900L, PetSkins.emptyReloadWaitMs(now = 12_100L, lastReloadAt = 0L, failedAt = 12_000L))
+        assertEquals(4_500L, PetSkins.emptyReloadWaitMs(now = 13_000L, lastReloadAt = 12_500L, failedAt = 12_000L))
+        assertEquals(4_500L, PetSkins.emptyReloadWaitMs(now = 13_000L, lastReloadAt = 12_000L, failedAt = 12_500L))
+        assertEquals(0L, PetSkins.emptyReloadWaitMs(now = 17_500L, lastReloadAt = 12_000L, failedAt = 12_500L))
+    }
+
+    @Test
+    fun unchangedCustomSkinsDoNotHideRecoveredBuiltins() {
+        val custom = realSkin().copy(title = "custom")
+        val failed = PetSkins.CustomEntry("same", listOf(custom), emptyList())
+        val sprig = realSkin().copy(id = "sprig")
+        val builtins = listOf(realSkin(), sprig)
+        val recovered = failed.withBase(builtins)
+        assertEquals(listOf(custom, sprig), recovered.merged)
+        assertSame(recovered, recovered.withBase(builtins))
     }
 
     @Test
@@ -112,18 +133,16 @@ class PetSkinsThreadPolicyTest {
 
     @Test
     fun slowPathParsesOffTheMainThread() {
-        // OCR #922 high：慢路径若只把解析 post 回主线程，resolve() 在主线程会按策略
-        // 直接返回占位，永远解析不出真实皮肤，首次挂载的宠物就永久不可见。
-        // 这里钉住源码形态：耗时解析必须在 Bg 的任务体里，而不是在 post 的 runnable 里。
         val source = sourceOf("core/PetSkins.kt")
-        assertTrue(
-            "resolveCooperatively 的慢路径必须把 safeResolve 交给 Bg，不能只 post 到主线程",
-            Regex("""Bg\.tryRun\s*\{\s*val skin = safeResolve\(\s*app,\s*id\s*\)""").containsMatchIn(source),
-        )
-        assertFalse(
-            "慢路径不能出现「只 post、解析仍在主线程」的写法",
-            Regex("""mainHandler\.post\s*\{\s*onReady\(\s*safeResolve""").containsMatchIn(source),
-        )
+        val cold = source.substringAfter("private fun resolveCooperativelyRetry(").substringBefore("private fun scheduleResolveRetry(")
+        val shared = source.substringAfter("internal class Reload(").substringBefore("private val mainHandler:")
+        // 真机外没有 Looper：冷启动与补载都必须在后台任务内读取，不能只把 IO post 到主线程。
+        assertTrue(Regex("Bg\\.tryRun\\s*\\{\\s*try\\s*\\{\\s*load\\(app\\)").containsMatchIn(cold))
+        assertTrue(Regex("submit\\s*\\{\\s*try\\s*\\{\\s*load\\(\\)").containsMatchIn(shared))
+        assertTrue("submit = Bg::tryRun" in source)
+        assertTrue("if (isMainThread()) bind() else mainHandler.post(bind)" in source)
+        assertTrue("mainHandler.postDelayed(block, delay)" in source)
+        assertTrue("post(0L, ::finish)" in shared)
     }
 
     @Test

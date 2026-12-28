@@ -98,7 +98,6 @@ import com.coda.mobileui.PaletteSwatchGeometry
 import com.coda.mobileui.UsageHeatmapView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.CodaExtras
-import com.coda.mobileui.core.PetSkin
 import com.coda.mobileui.core.PixelGrid
 import com.coda.mobileui.heatCellFor
 import com.coda.mobileui.hitCell
@@ -1857,11 +1856,6 @@ fun CodaBotAvatar(
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
-    // 像素形象的皮肤：按 profile.avatarSkinId 解析（资产缺失时回落默认皮肤）。
-    val skin = rememberPetSkin(profile.avatarSkinId)
-    // 网格随皮肤实例缓存：占位皮肤与真实内置 Clawd 同 id，按 id 缓存会把占位时的 null
-    // 留给真实皮肤（OCR high），头像的像素兜底就永远画不出来。
-    val avatarGrid = remember(skin) { skin.gridOf("base") }
     // 解码目标尺寸（px）：由布局尺寸决定；未布局前按 36dp 兜底（与旧实现一致）。
     val fallbackPx = with(LocalDensity.current) { 36.dp.roundToPx() }
     val targetPx = remember { mutableIntStateOf(fallbackPx) }
@@ -1894,6 +1888,10 @@ fun CodaBotAvatar(
         )
         return
     }
+    // 图片加载成功时离开像素兜底的组合，同时作废在途的皮肤请求。
+    val skin = rememberPetSkin(profile.avatarSkinId)
+    // 网格随皮肤实例缓存：占位皮肤与真实内置 Clawd 同 id，不能用 id 缓存空网格。
+    val avatarGrid = remember(skin) { skin.gridOf("base") }
     // 没有图片：primaryContainer 底 + 该皮肤的 base 姿态像素网格（圆角裁切）。
     Canvas(
         modifier
