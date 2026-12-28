@@ -1319,7 +1319,7 @@ open class FilesPage(
                         ?: ArchiveKit.kindOf(pack).takeIf { it != ArchiveKit.Kind.UNKNOWN }
                         ?: if (ArchiveKit.looksLikeZip(pack)) ArchiveKit.Kind.ZIP else ArchiveKit.Kind.UNKNOWN
                 if (kind == ArchiveKit.Kind.ZIP) {
-                    extractZip(pack, target)
+                    WorkspaceZip.extract(pack, target)
                 } else {
                     target.mkdirs()
                     // tar 条目名与链接目标都要预检：绝对路径、.. 或指向目录外的链接
@@ -1434,71 +1434,6 @@ open class FilesPage(
         }
         return true
     }
-
-    /**
-     * 解 zip。
-     *
-     * 只按条目名拼接目标路径，并对结果做一次"必须落在目标目录内"的校验：
-     * 压缩包里可以写 `../../etc/x` 这种名字，不校验就等于允许写到任意位置。
-     */
-    private fun extractZip(
-        pack: File,
-        target: File,
-    ): Boolean =
-        runCatching {
-            java.util.zip.ZipFile(pack).use { zf ->
-                val root = target.canonicalFile
-                var extracted = 0L
-                val entries = zf.entries()
-                while (entries.hasMoreElements()) {
-                    val e = entries.nextElement()
-                    val out = File(root, e.name).canonicalFile
-                    if (!out.path.startsWith(root.path + File.separator) && out.path != root.path) {
-                        // 越界条目直接跳过，不中断整个解压
-                        continue
-                    }
-                    if (e.isDirectory) {
-                        out.mkdirs()
-                        continue
-                    }
-                    out.parentFile?.mkdirs()
-                    // 边写边计数（#65）：原来是整条 copyTo 完再看 out.length()，
-                    // 单个超大条目可以一口气写满磁盘，上限形同虚设。
-                    // 而且超限时只 return@use 跳出当前条目、循环继续，最后仍返回 true，
-                    // 界面照样提示「已解压」。现在超限即删半成品、整体判失败。
-                    val ok =
-                        zf.getInputStream(e).use { input ->
-                            out.outputStream().use { output ->
-                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                                var over = false
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read <= 0) break
-                                    extracted += read
-                                    if (extracted > MAX_EXTRACT_BYTES) {
-                                        over = true
-                                        break
-                                    }
-                                    output.write(buffer, 0, read)
-                                }
-                                !over
-                            }
-                        }
-                    if (!ok) {
-                        // 只删当前条目不够：先前解出的文件全部留在 target，
-                        // 重试永远被「同名目录已存在」挡住。整棵半成品一起清。
-                        runCatching { target.deleteRecursively() }
-                        AppLog.w(TAG, "解压中断：累计超过上限 $MAX_EXTRACT_BYTES 字节")
-                        return@use false
-                    }
-                }
-                true
-            }
-        }.getOrElse {
-            // 中途抛异常同样要清残树，与 move/copy 的清理契约一致。
-            runCatching { target.deleteRecursively() }
-            false
-        }
 
     private fun pathCard(): View {
         // 不在这里同步 list()：目录项数由后台读完后补（#64）。
@@ -3709,10 +3644,5 @@ open class FilesPage(
         const val OPEN_EDITOR = "editor"
         const val OPEN_SYSTEM = "system"
         const val OPEN_ARCHIVE = "archive"
-
-        /** 单次解压的累计写出上限。防止解压炸弹把磁盘写满。 */
-        const val MAX_EXTRACT_BYTES = 2L * 1024 * 1024 * 1024
-
-        const val TAG = "WorkspaceFiles"
     }
 }

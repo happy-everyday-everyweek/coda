@@ -10,6 +10,10 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.TRUNCATE_EXISTING
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -772,9 +776,13 @@ object DataBackup {
         // raw 必须从 canonical 根拼（#803）：base 是 /data/user/0/…，
         // root 解析成 /data/data/…，用 base 拼出来的父链永远走不到 root，
         // 循环一路走到 /data/user/0（本身是符号链接 → 抛错）或 /（越界），
-        // 常规设备上所有备份条目全部失败。根以下的组件保持未规范化，
-        // 符号链接检查才能逐层看到真实路径。
-        val raw = File(root, rel)
+        // 常规设备上所有备份条目全部失败。根以下不调用 canonicalFile，
+        // 保留符号链接本身供逐层检查。
+        val rootPath = root.toPath()
+        val path = rootPath.resolve(rel).normalize()
+        if (!path.startsWith(rootPath) || path == rootPath) throw IllegalStateException("备份条目越界")
+        // normalize 只整理路径组件，不跟随符号链接。后面的检查和写入都使用同一条路径。
+        val raw = path.toFile()
         // 父目录也要逐层确认，避免某一级已有符号链接把写入带离恢复根。
         var cursor = raw.parentFile
         while (cursor != null && cursor != root) {
@@ -785,7 +793,7 @@ object DataBackup {
         raw.parentFile?.mkdirs()
         if (isSymlink(raw) && !raw.delete()) throw IllegalStateException("无法替换符号链接")
         var total = 0L
-        FileOutputStream(raw).use { out ->
+        Files.newOutputStream(path, CREATE, TRUNCATE_EXISTING, NOFOLLOW_LINKS).use { out ->
             val buffer = ByteArray(32 * 1024)
             while (true) {
                 val read = input.read(buffer)

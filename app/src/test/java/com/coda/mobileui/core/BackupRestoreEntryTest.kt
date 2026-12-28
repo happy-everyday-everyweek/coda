@@ -1,5 +1,8 @@
 package com.coda.mobileui.core
+
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -42,6 +45,41 @@ class BackupRestoreEntryTest {
             assertTrue(e.message!!.contains("符号链接"))
         }
         assertEquals(0, outside.listFiles()!!.size)
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `拒绝绝对路径和越界路径包括同前缀的兄弟目录`() {
+        val dir = tmpDir()
+        val root = File(dir, "out").apply { mkdir() }
+        val sibling = File(dir, "out-other").apply { mkdir() }
+        val absolute = File(sibling, "absolute.txt").absolutePath
+        for (name in listOf("../escape", "a/../../out-other/file", absolute, "a/../file", "./file", "a//file")) {
+            assertThrows(name, IllegalStateException::class.java) {
+                DataBackup.restoreEntry(root, name, "x".byteInputStream(), 1)
+            }
+        }
+        assertFalse(File(dir, "escape").exists())
+        assertTrue(sibling.listFiles()!!.isEmpty())
+        assertTrue(root.listFiles()!!.isEmpty())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `只替换末端链接本身不覆盖或创建其目标`() {
+        val dir = tmpDir()
+        val root = File(dir, "out").apply { mkdir() }
+        val outside = File(dir, "outside").apply { writeText("old") }
+        val missing = File(dir, "missing")
+        for (target in listOf(outside, missing)) {
+            val leaf = File(root, target.name)
+            Files.createSymbolicLink(leaf.toPath(), target.toPath())
+            assertEquals(3L, DataBackup.restoreEntry(root, leaf.name, "new".byteInputStream(), 3))
+            assertFalse(Files.isSymbolicLink(leaf.toPath()))
+            assertEquals("new", leaf.readText())
+        }
+        assertEquals("old", outside.readText())
+        assertFalse(missing.exists())
         dir.deleteRecursively()
     }
 
