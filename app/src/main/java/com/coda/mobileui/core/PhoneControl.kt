@@ -297,7 +297,7 @@ class PhoneControlServer(
                     // 满员：回 503 让客户端拿到明确可重试的信号，而不是裸 EOF
                     // （裸 EOF 会被当成服务崩溃而非背压）。
                     runCatching {
-                        writeEmpty(socket.getOutputStream(), 503)
+                        Response(socket.getOutputStream()).writeEmpty(503)
                     }
                     runCatching { socket.close() }
                 }
@@ -314,16 +314,15 @@ class PhoneControlServer(
         }
     }
 
-    private fun handleConnection(socket: Socket) {
+    internal fun handleConnection(socket: Socket) {
         // 诊断需要的字段必须在 try 之外声明：catch 里看不到 try 内的局部变量。
-        var errOutput: OutputStream? = null
+        var reply: Response? = null
         var method = "?"
         var path = "?"
         try {
             socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream())
-            val output = BufferedOutputStream(socket.getOutputStream())
-            errOutput = output
+            reply = Response(BufferedOutputStream(socket.getOutputStream()))
             val requestLine = readLine(input) ?: return
             val parts = requestLine.trim().split(" ")
             if (parts.size < 2) return
@@ -341,7 +340,7 @@ class PhoneControlServer(
                 headerCount++
                 headerBytes += line.length
                 if (headerCount > MAX_HEADER_COUNT || headerBytes > MAX_HEADER_TOTAL) {
-                    writeEmpty(output, 431)
+                    reply.writeEmpty(431)
                     return
                 }
                 val idx = line.indexOf(':')
@@ -354,7 +353,7 @@ class PhoneControlServer(
                         // 非法或重复的 Content-Length 是畸形帧头：明确回 400，
                         // 不能静默当成 0（等于把坏请求当作无 body 接受）。
                         if (parsed == null || sawContentLength) {
-                            writeEmpty(output, 400)
+                            reply.writeEmpty(400)
                             return
                         }
                         sawContentLength = true
@@ -366,25 +365,23 @@ class PhoneControlServer(
             }
             // 不实现 chunked：明确回 411，而不是把空 body 当完整请求解析。
             if (chunked) {
-                writeEmpty(output, 411)
+                reply.writeEmpty(411)
                 return
             }
             if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
-                writeEmpty(output, 413)
+                reply.writeEmpty(413)
                 return
             }
             val body = if (contentLength > 0) readExactly(input, contentLength) else ByteArray(0)
             if (body == null) {
-                writeEmpty(output, 400)
+                reply.writeEmpty(400)
                 return
             }
-            route(output, method, path, auth, body)
+            route(reply, method, path, auth, body)
         } catch (e: Exception) {
             // 空 catch 会把任何异常都变成「连接被静默丢弃」，客户端只看到空响应（#369）。
             AppLog.w("PhoneControl", "处理请求失败 $method $path：${e.javaClass.simpleName}: ${e.message}")
-            errOutput?.let { out ->
-                runCatching { writeEmpty(out, 500) }
-            }
+            runCatching { reply?.writeEmpty(500) }
         } finally {
             try {
                 socket.close()
@@ -394,7 +391,7 @@ class PhoneControlServer(
     }
 
     private fun route(
-        output: OutputStream,
+        reply: Response,
         method: String,
         path: String,
         auth: String?,
@@ -404,7 +401,7 @@ class PhoneControlServer(
             method == "POST" && path == "/mcp" -> {
                 // OCR low #364：Bearer 令牌用恒定时间比较，避免逐字节比较的时序侧信道。
                 if (!PhoneControl.constantTimeEquals(auth.orEmpty(), "Bearer $token")) {
-                    writeEmpty(output, 401)
+                    reply.writeEmpty(401)
                     return
                 }
                 val text = String(body, Charsets.UTF_8)
@@ -415,49 +412,60 @@ class PhoneControlServer(
                         PhoneMcp.protocolError(text, e)
                     }
                 if (response == null) {
-                    writeEmpty(output, 202)
+                    reply.writeEmpty(202)
                 } else {
-                    writeJson(output, 200, response)
+                    reply.writeJson(200, response)
                 }
             }
 
             method == "GET" && path == "/mcp" -> {
-                writeEmpty(output, 405)
+                reply.writeEmpty(405)
             }
 
             method == "GET" && path == "/ping" -> {
-                writeJson(output, 200, """{"ok":true,"name":"coda-mobile"}""")
+                reply.writeJson(200, """{"ok":true,"name":"coda-mobile"}""")
             }
 
             else -> {
-                writeEmpty(output, 404)
+                reply.writeEmpty(404)
             }
         }
     }
 
-    private fun writeJson(
-        output: OutputStream,
-        code: Int,
-        body: String,
+    private class Response(
+        private val output: OutputStream,
     ) {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val head =
-            "HTTP/1.1 $code OK\r\n" +
-                "Content-Type: application/json; charset=utf-8\r\n" +
-                "Content-Length: ${bytes.size}\r\n" +
-                "Connection: close\r\n\r\n"
-        output.write(head.toByteArray(Charsets.US_ASCII))
-        output.write(bytes)
-        output.flush()
-    }
+        private var committed = false
 
-    private fun writeEmpty(
-        output: OutputStream,
-        code: Int,
-    ) {
-        val head = "HTTP/1.1 $code\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        output.write(head.toByteArray(Charsets.US_ASCII))
-        output.flush()
+        fun writeJson(
+            code: Int,
+            body: String,
+        ) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val head =
+                "HTTP/1.1 $code OK\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Content-Length: ${bytes.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+            write(head, bytes)
+        }
+
+        fun writeEmpty(code: Int) {
+            write("HTTP/1.1 $code\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+
+        private fun write(
+            head: String,
+            body: ByteArray? = null,
+        ) {
+            if (committed) return
+            val header = head.toByteArray(Charsets.US_ASCII)
+            // write 或 flush 抛错时可能已发送部分数据，首次写入前就要标记提交，禁止再补 500（#871）。
+            committed = true
+            output.write(header)
+            if (body != null) output.write(body)
+            output.flush()
+        }
     }
 
     private fun readLine(input: InputStream): String? {
