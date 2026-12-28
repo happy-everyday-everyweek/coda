@@ -53,9 +53,7 @@ import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PetSkinsThreadPolicy
 import com.coda.mobileui.core.PixelGrid
 import com.coda.mobileui.core.SkinRequest
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlin.math.min
 
 /*
@@ -70,7 +68,7 @@ import kotlin.math.min
  * - 长按拎起 / 松手放下（held/drop 片段）、点一下逗它（pet 片段）。
  *
  * 与 View 版的差异：表演用的「渲染循环」是组合里的 LaunchedEffect（离开组合自动停），
- * 皮肤解析放到后台线程（PetSkins.resolve 含阻塞 IO）。
+ * 皮肤请求由 [SkinRequest] 负责后台读取和过期回调过滤。
  */
 
 /** 宠物条气泡的提示色（与旧 PetBar 一致）：等待黄 / 完成绿 / 出错红。 */
@@ -95,8 +93,8 @@ private const val BUBBLE_CORNER_DP = 14f
  * 文字的生灭（done/error 几秒后清掉）由内部的 Handler 延迟任务负责；[PetBar] 离开组合时
  * 取消未到点的任务（对应旧 PetBar.onDetachedFromWindow）。
  */
-class PetBarState(
-    context: Context,
+class PetBarState internal constructor(
+    initialSkin: PetSkin,
 ) {
     /**
      * 当前皮肤（默认取设置里选的形象，资产缺失时回落默认）。
@@ -104,7 +102,7 @@ class PetBarState(
      * 初始值是 [PetSkins.placeholder]（空调色板，不读盘）；真实皮肤由 [SkinRequest]
      * 经 [PetSkins.resolveCooperatively] 解析后换上（#922 线程契约）。
      */
-    var skin: PetSkin by mutableStateOf(PetSkins.placeholder)
+    var skin: PetSkin by mutableStateOf(initialSkin)
         private set
 
     /** 减少动态效果（[PetBar] 组合时从 SettingsStore.petReduceMotionEffective 同步）。 */
@@ -142,16 +140,14 @@ class PetBarState(
      */
     private val skinRequest = SkinRequest()
 
-    /**
-     * 清字任务用的主线程 Handler。必须声明在 init 之前：init 里会发起皮肤请求，
-     * 后台线程解析完成后通过它回主线程（OCR high：构造期初始化顺序竞态）。
-     */
+    /** 清字任务用的主线程 Handler。 */
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 未到点的清字任务；[PetBar] 离开组合时调用它取消。 */
     internal var cancelPendingDismiss: (() -> Unit)? = null
 
-    init {
+    /** 宠物条自己请求皮肤；站台由组合注入，不再额外发起一次请求。 */
+    constructor(context: Context) : this(PetSkins.placeholder) {
         // 构造期不读盘：命中内存缓存时才同步交付，否则交给后台线程解析。
         applySkin(context, SettingsStore.get(context).petSkinId)
     }
@@ -412,9 +408,9 @@ fun PetStage(
     val reduceMotion = store.petReduceMotionEffective(context)
     val state =
         remember(skin, reduceMotion) {
-            PetBarState(context).apply {
-                setSkin(skin)
+            PetBarState(skin).apply {
                 this.reduceMotion = reduceMotion
+                actor.reduceMotion = reduceMotion
             }
         }
     // 与 PetBar 一致：离开组合时取消可能挂着的延迟清字任务。
@@ -645,20 +641,17 @@ private fun DrawScope.drawPetGlyph(
 /**
  * 组合里按设置里的皮肤 id 取皮肤（#922 线程契约）。
  *
- * 初值只读 [PetSkins] 的内存结果（主线程不读盘：命中缓存就用命中项，未就绪时是
- * [PetSkins.placeholder]）；后台线程解析后经 [PetSkinsThreadPolicy.shouldApply]
- * 过滤再换——占位（空调色板）不能盖掉已渲染的真实皮肤。
+ * 同一个站台/头像换 id 时保留已画出的真实皮肤；[SkinRequest] 拦截迟到的旧请求和
+ * 空白占位。降级时会先收到兜底，恢复后即便 id 与占位相同也要更新整份皮肤。
  */
 @Composable
 fun rememberPetSkin(skinId: String): PetSkin {
-    val context = LocalContext.current
-    val app = context.applicationContext
-    var skin by remember(skinId) { mutableStateOf(PetSkins.resolve(app, skinId)) }
-    LaunchedEffect(skinId) {
-        val resolved =
-            runCatching { withContext(Dispatchers.IO) { PetSkins.resolve(app, skinId) } }
-                .getOrNull() ?: return@LaunchedEffect
-        if (PetSkinsThreadPolicy.shouldApply(skin, resolved)) skin = resolved
+    val app = LocalContext.current.applicationContext
+    var skin by remember(app) { mutableStateOf(PetSkins.placeholder) }
+    DisposableEffect(app, skinId) {
+        val request = SkinRequest()
+        request.request(app, skinId, current = { skin }) { skin = it }
+        onDispose { request.invalidate() }
     }
     return skin
 }

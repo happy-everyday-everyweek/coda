@@ -117,6 +117,10 @@ object Bg {
                     AppLog.e(TAG, "后台任务失败", e)
                 } catch (e: Error) {
                     AppLog.e(TAG, "后台任务发生 Error", e)
+                } catch (t: Throwable) {
+                    // 兜底：既非 Exception 也非 Error 的平台 Throwable 同样记日志，
+                    // 不让它从工作线程逃逸到默认处理器杀掉进程（OCR #922 low）。
+                    AppLog.e(TAG, "后台任务抛出未知 Throwable", t)
                 }
             }
             true

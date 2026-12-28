@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.coda.mobileui.core.AgentAssets
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.AsrClient
@@ -717,9 +718,10 @@ class SettingsDetailActivity :
         if (SettingsData.hasSnapshot(this, key, wp)) return
         if (!snapshotLoading.add(key)) return
         SettingsData.prewarm(this, key, wp) {
-            runOnUiThread {
+            // 拒绝时 onDone 在主线程同步执行；仍要 post，避免在 renderPage 内重入。
+            ContextCompat.getMainExecutor(this).execute {
                 snapshotLoading.remove(key)
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed) return@execute
                 renderPage()
             }
         }

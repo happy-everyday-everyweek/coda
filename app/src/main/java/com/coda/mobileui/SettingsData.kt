@@ -3,6 +3,7 @@ package com.coda.mobileui
 import android.content.Context
 import com.coda.mobileui.core.AgentAssets
 import com.coda.mobileui.core.AsrTester
+import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
 import com.coda.mobileui.core.CodaExtras
@@ -116,10 +117,7 @@ object SettingsData {
             SettingRow.Category(
                 "coda_bot_appearance",
                 "形象与名称",
-                // 副标题只读内存快照（不阻塞首页渲染）：皮肤库未就绪时先显示「自定义图片」
-                // 兜底，等快照就绪后的下一次渲染再改成真实标题——是有一次性的「先兜底
-                // 再修正」，不是永久的错误（OCR #922）。
-                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId)}",
+                "${profile.name} · ${codaBotSkinTitle(profile.avatarSkinId, profile.avatarUri)}",
                 R.drawable.ic_person,
             ),
             // 人设与系统提示词并成一页（#1106「顺手检查」）：删掉说明行之后，
@@ -375,7 +373,7 @@ object SettingsData {
         onDone: () -> Unit,
     ) {
         val app = ctx.applicationContext
-        com.coda.mobileui.core.Bg.run {
+        submitPrewarm(key, workspacePath, onDone) {
             runCatching {
                 // 成功读到就清掉上次的失败记录，错误行不再挂着。
                 SnapshotFallback.clearReason(key)
@@ -461,14 +459,43 @@ object SettingsData {
                     } else {
                         workspacePath
                     }
-                SnapshotFallback.emptyFor(key, wpForFallback, it.message ?: SNAPSHOT_READ_FAILED_REASON)?.let { (k, v) ->
-                    // 失败路径落的是裸 Snapshot：与成功路径统一成 HooksSnapshot，
-                    // 否则 cachedHooks 取到后类型不符，渲染时抛 ClassCastException。
-                    val value = if (v is HooksCore.Snapshot) HooksSnapshot(v, emptySet()) else v
-                    snapshots.put(k, value, now())
+                publishSnapshotFailure(key, wpForFallback, it.message ?: SNAPSHOT_READ_FAILED_REASON)
+            }
+        }
+    }
+
+    /** 拒绝时任务体根本不会执行：先发布可重试的失败，再让页面释放加载标记。 */
+    internal fun submitPrewarm(
+        key: String,
+        workspacePath: String?,
+        onDone: () -> Unit,
+        submit: (() -> Unit) -> Boolean = Bg::tryRun,
+        read: () -> Unit,
+    ) {
+        val queued =
+            submit {
+                try {
+                    read()
+                } finally {
+                    onDone()
                 }
             }
+        if (!queued) {
+            // 当前可能是主线程，只用调用方给的路径，不在这里重新解析工作区。
+            publishSnapshotFailure(key, workspacePath, "后台队列繁忙，请点击重试")
             onDone()
+        }
+    }
+
+    private fun publishSnapshotFailure(
+        key: String,
+        workspacePath: String?,
+        reason: String,
+    ) {
+        SnapshotFallback.emptyFor(key, workspacePath, reason)?.let { (k, v) ->
+            // hooks 必须与成功路径统一成 HooksSnapshot，否则渲染时类型不符。
+            val value = if (v is HooksCore.Snapshot) HooksSnapshot(v, emptySet()) else v
+            snapshots.put(k, value, now())
         }
     }
 
@@ -1541,17 +1568,15 @@ object SettingsData {
         com.coda.mobileui.personal.CodaBotStore
             .profile(ctx)
 
-    /**
-     * Coda Bot 形象的标题（#922）。
-     *
-     * 以前直接调 PetSkins.all() 读盘；现在只读皮肤快照，不触碰磁盘。
-     * 皮肤库还没就绪时退回自定义图片这个文案：设置首页只是给分类做副标题，
-     * 不该为它阻塞渲染；快照就绪后下一次渲染会变成真实标题（一次性修正）。
-     */
-    private fun codaBotSkinTitle(skinId: String): String = cachedPets()?.firstOrNull { it.id == skinId }?.title ?: CUSTOM_SKIN_TITLE
-
-    /** 自定义图片形象没有对应皮肤条目时的显示名。 */
-    private const val CUSTOM_SKIN_TITLE = "自定义图片"
+    /** 首页只读内存，且预热完成不会主动重绘。不能把未就绪的动画形象误报为本地图片。 */
+    internal fun codaBotSkinTitle(
+        skinId: String,
+        avatarUri: String,
+    ): String {
+        if (avatarUri.isNotBlank()) return "自定义图片"
+        val skins = cachedPets() ?: return "形象待加载"
+        return skins.firstOrNull { it.id == skinId }?.title ?: "动画形象"
+    }
 
     private fun codaBotBrief(
         value: String,
