@@ -20,6 +20,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The local diff fallback needs both exact PR endpoints; shallow
+          # checkout cannot reliably resolve the base SHA for large PRs.
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - uses: actions/setup-java@v4
         with:
@@ -66,6 +71,17 @@ jobs:
           fi
           exit 0
 
+      - name: 生成 PR 本地 diff
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Do not ask GitHub to materialise the PR patch: very large PRs can
+          # make that API return 422.  The checkout contains both exact SHAs.
+          git diff --no-ext-diff --find-renames --unified=0 \
+            "$PR_BASE_SHA" "$PR_HEAD_SHA" > build/lint/pr.diff
+
       - uses: reviewdog/action-setup@v1
         with:
           reviewdog_version: latest
@@ -75,18 +91,44 @@ jobs:
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
           reviewdog -f=checkstyle -name=ktlint \
             -reporter=github-pr-review -filter-mode=added \
             -level=warning -fail-level=none < build/lint/ktlint.xml
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          echo "::warning::reviewdog PR diff API failed (exit=$status); using local changed-line annotations"
+          python3 tools/filter_checkstyle_diff.py \
+            --diff build/lint/pr.diff \
+            --input build/lint/ktlint.xml \
+            --output build/lint/ktlint-filtered.xml
+          reviewdog -f=checkstyle -name=ktlint \
+            -reporter=github-pr-annotations -filter-mode=nofilter \
+            -level=warning -fail-level=none < build/lint/ktlint-filtered.xml
 
       - name: reviewdog 发布 detekt 结果
         if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
           reviewdog -f=checkstyle -name=detekt \
             -reporter=github-pr-review -filter-mode=added \
             -level=warning -fail-level=none < build/lint/detekt.xml
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          echo "::warning::reviewdog PR diff API failed (exit=$status); using local changed-line annotations"
+          python3 tools/filter_checkstyle_diff.py \
+            --diff build/lint/pr.diff \
+            --input build/lint/detekt.xml \
+            --output build/lint/detekt-filtered.xml
+          reviewdog -f=checkstyle -name=detekt \
+            -reporter=github-pr-annotations -filter-mode=nofilter \
+            -level=warning -fail-level=none < build/lint/detekt-filtered.xml
 
       - name: 汇总
         if: always()
