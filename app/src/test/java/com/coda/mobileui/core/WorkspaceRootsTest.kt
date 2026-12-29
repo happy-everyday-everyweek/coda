@@ -113,4 +113,17 @@ class WorkspaceRootsTest {
         )
         dir.deleteRecursively()
     }
+
+    @Test
+    fun `清理残留只删除链接而不进入链接指向的目录`() {
+        val dir = tmpDir()
+        val outside = File(dir, "outside").apply { mkdir() }
+        val keep = File(outside, "keep").apply { writeText("old") }
+        val brand = File(dir, "Coda").apply { mkdir() }
+        Files.createSymbolicLink(File(brand, "link").toPath(), outside.toPath())
+        assertTrue(WorkspaceRoots.discardPartial(brand))
+        assertFalse(brand.exists())
+        assertEquals("old", keep.readText())
+        dir.deleteRecursively()
+    }
 }

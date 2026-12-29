@@ -2,6 +2,10 @@ package com.coda.mobileui.core
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
+import java.nio.file.attribute.BasicFileAttributeView
 
 /**
  * 工作区根目录的选择与旧目录迁移决策（#764、#765、#769）。
@@ -101,25 +105,47 @@ internal object WorkspaceRoots {
      * （TOCTOU），拷贝失败后核对 FileAlreadyExistsException，确认不是并发写入
      * 才允许走到这里。新增调用方时必须复刻同样的前置检查。
      */
-    fun discardPartial(brand: File): Boolean = runCatching { deleteTree(brand) }.getOrDefault(false)
-
-    /**
-     * 不跟随目录符号链接的递归删除（OCR medium）。
-     *
-     * 实测本项目所用 kotlin-stdlib 2.2.20 的 [File.deleteRecursively] 会顺着目录符号
-     * 链接下钻：链接条目经 listFiles 拿到后 isDirectory 为 true，walk 便进入链接目标
-     * 删其内容。brand 里若混入指向工作区之外的链接，会把链接目标里的用户数据一并
-     * 删掉。这里先用 [Files.isSymbolicLink] 挡住链接：链接本体按文件删（delete 只删
-     * 链接、不碰目标），只有真实目录才下钻，删到哪一步都越不出 brand 这棵树。
-     */
-    private fun deleteTree(file: File): Boolean {
-        if (Files.isSymbolicLink(file.toPath())) return file.delete() || !file.exists()
-        var ok = true
-        if (file.isDirectory) {
-            file.listFiles()?.forEach { child ->
-                if (!deleteTree(child)) ok = false
+    fun discardPartial(brand: File): Boolean =
+        runCatching {
+            val path = brand.absoluteFile.toPath()
+            if (Files.notExists(path, NOFOLLOW_LINKS)) return true
+            val base = brand.absoluteFile.parentFile?.canonicalFile ?: return false
+            ArchiveDirectory.open(base.toPath()) { parent ->
+                deleteTree(parent.stream, path.fileName)
             }
+        }.isSuccess
+
+    /** 解压失败时只认本次打开的暂存目录，不能重新按路径认领同名替身。 */
+    fun discardPartial(
+        parent: ArchiveDirectory,
+        stage: ArchiveDirectory,
+        iterator: SecureDirectoryStream<Path> = stage.stream,
+    ): Boolean =
+        runCatching {
+            val name = stage.path.fileName
+            check(parent.stream.entryKey(name) == stage.key)
+            stage.deleteStageContents(iterator)
+            check(parent.stream.entryKey(name) == stage.key)
+            parent.stream.deleteDirectory(name)
+        }.isSuccess
+
+    // 逐层相对目录描述符打开和删除；即使检查后被换成链接，也不会进入链接目标。
+    private fun deleteTree(
+        parent: SecureDirectoryStream<Path>,
+        name: Path,
+    ) {
+        val view = parent.getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS)
+        val attrs = view.readAttributes()
+        val key = checkNotNull(attrs.fileKey())
+        if (!attrs.isDirectory) {
+            parent.deleteFile(name)
+            return
         }
-        return (file.delete() || !file.exists()) && ok
+        parent.newDirectoryStream(name, NOFOLLOW_LINKS).use { child ->
+            check(child.directoryKey() == key) { "待清理的目录已被替换" }
+            for (entry in child) deleteTree(child, entry.fileName)
+        }
+        check(view.readAttributes().fileKey() == key) { "待清理的目录已被替换" }
+        parent.deleteDirectory(name)
     }
 }

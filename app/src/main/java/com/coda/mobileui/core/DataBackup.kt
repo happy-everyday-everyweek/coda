@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -845,6 +846,12 @@ object DataBackup {
         return out.toByteArray()
     }
 
+    /** 按已解压的实际字节给下一条目分配预算，写入前同时受单文件与整包上限约束。 */
+    internal fun remainingEntryLimit(total: Long): Long {
+        check(total in 0..MAX_TOTAL_BYTES) { "备份解压总量超过上限" }
+        return minOf(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total)
+    }
+
     private fun importPackage(
         ctx: Context,
         packageFile: File,
@@ -945,15 +952,15 @@ object DataBackup {
                 if (entry.isDirectory) continue
                 val name = entry.name
                 if (!BackupCategory.shouldRestore(name, present)) continue
-                val input = zip.getInputStream(entry)
-                input.use { stream ->
+                val limit = remainingEntryLimit(total)
+                zip.getInputStream(entry).use { stream ->
                     when {
                         name.startsWith(BackupCategory.FILES_PREFIX) ||
                             name.startsWith(BackupCategory.DATABASES_PREFIX) ||
-                        name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                            name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
                             val target = restoreTarget(ctx, name)
-                            journal?.recordNew(name, target)
-                            total += restoreEntry(target, stream, MAX_FILE_BYTES)
+                            journal?.recordNew(name, target.path.toFile())
+                            total += restoreEntry(target, stream, limit)
                             count++
                         }
 
@@ -962,7 +969,7 @@ object DataBackup {
                         }
 
                         else -> {
-                            val bytes = stream.readLimited(MAX_TEXT_BYTES)
+                            val bytes = stream.readLimited(minOf(MAX_TEXT_BYTES.toLong(), limit).toInt())
                             total += bytes.size
                             when {
                                 name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json") -> {
@@ -1018,7 +1025,6 @@ object DataBackup {
                         }
                     }
                 }
-                if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份解压总量超过上限")
                 report(name)
             }
         }
@@ -1161,20 +1167,29 @@ object DataBackup {
         limit: Long,
     ): Long = restoreEntry(restoreTarget(base, rel), input, limit)
 
-    private fun restoreTarget(ctx: Context, entry: String): File {
+    private data class RestoreTarget(
+        val root: Path,
+        val path: Path,
+    )
+
+    private fun restoreTarget(ctx: Context, entry: String): RestoreTarget {
         val (base, rel) = destinationFor(ctx, entry) ?: throw IllegalStateException("备份条目路径非法")
         return restoreTarget(base, rel)
     }
 
-    private fun restoreTarget(base: File, rel: String): File {
+    private fun restoreTarget(base: File, rel: String): RestoreTarget {
         if (safeRelative(rel) == null) throw IllegalStateException("备份条目路径非法")
         val root = base.canonicalFile
         // raw 必须从 canonical 根拼（#803）：base 是 /data/user/0/…，
         // root 解析成 /data/data/…，用 base 拼出来的父链永远走不到 root，
         // 循环一路走到 /data/user/0（本身是符号链接 → 抛错）或 /（越界），
-        // 常规设备上所有备份条目全部失败。根以下的组件保持未规范化，
-        // 符号链接检查才能逐层看到真实路径。
-        val raw = File(root, rel)
+        // 常规设备上所有备份条目全部失败。根以下不调用 canonicalFile，
+        // 保留符号链接本身供逐层检查。
+        val rootPath = root.toPath()
+        val path = rootPath.resolve(rel).normalize()
+        if (!path.startsWith(rootPath) || path == rootPath) throw IllegalStateException("备份条目越界")
+        // normalize 只整理路径组件，不跟随符号链接。后面的检查和写入都使用同一条路径。
+        val raw = path.toFile()
         // 父目录也要逐层确认，避免某一级已有符号链接把写入带离恢复根。
         var cursor = raw.parentFile
         while (cursor != null && cursor != root) {
@@ -1182,28 +1197,31 @@ object DataBackup {
             cursor = cursor.parentFile
         }
         if (cursor != root) throw IllegalStateException("备份条目越界")
-        return raw
+        return RestoreTarget(rootPath, path)
     }
 
     private fun restoreEntry(
-        raw: File,
+        target: RestoreTarget,
         input: InputStream,
         limit: Long,
     ): Long {
-        raw.parentFile?.mkdirs()
-        if (isSymlink(raw) && !raw.delete()) throw IllegalStateException("无法替换符号链接")
-        var total = 0L
-        FileOutputStream(raw).use { out ->
-            val buffer = ByteArray(32 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                total += read
-                if (total > limit) throw IllegalStateException("备份文件过大")
-                out.write(buffer, 0, read)
+        val (rootPath, path) = target
+        // databases 等恢复根可能尚未创建。根以下的每一级都相对固定的目录描述符打开。
+        if (Files.notExists(rootPath, NOFOLLOW_LINKS)) Files.createDirectory(rootPath)
+        return ArchiveDirectory.open(rootPath) { directory ->
+            directory.writeAtomically(path) { out ->
+                var total = 0L
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > limit - total) throw IllegalStateException("备份文件过大")
+                    out.write(buffer, 0, read)
+                    total += read
+                }
+                total
             }
         }
-        return total
     }
 
     /**
@@ -1252,7 +1270,7 @@ object DataBackup {
                             check(it.canonicalPath == entry.substringAfter('\u0000')) { "工作区路径已改变" }
                         }
                     } else {
-                        restoreTarget(ctx, entry)
+                        restoreTarget(ctx, entry).path.toFile()
                     }
                 check(!Files.isDirectory(target.toPath(), NOFOLLOW_LINKS)) { "回滚目标已变成目录" }
                 Files.deleteIfExists(target.toPath())
