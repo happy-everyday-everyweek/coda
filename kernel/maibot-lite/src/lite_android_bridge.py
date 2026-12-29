@@ -204,6 +204,9 @@ class _AndroidBotBridge:
         """把宿主事件作为一条消息送进内核，触发规划轮次。"""
         return self._bridge.notify_event(text)
 
+    def is_terminated(self) -> bool:
+        return self._bridge.is_terminated()
+
     def close(self) -> None:
         from src.lite_coding_tool import configure_host_controller, get_host_controller
 
@@ -343,8 +346,9 @@ def create_bridge(
     _apply_log_level(global_config, kernel_debug_log)
     if user_about.strip():
         global_config.personality.personality += f"\n你正在和{user_name}相处。关于对方：{user_about.strip()}"
+    bridge = _AndroidBotBridge(str(root), host, nickname, user_name, persona, user_about)
     configure_host_controller(host)
-    return _AndroidBotBridge(str(root), host, nickname, user_name, persona, user_about)
+    return bridge
 
 
 def create_android_bridge(
