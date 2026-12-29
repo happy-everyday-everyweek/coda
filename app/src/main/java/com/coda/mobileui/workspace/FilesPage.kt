@@ -178,7 +178,7 @@ open class FilesPage(
     private var codeSizeSp by mutableStateOf(13f)
     private var editorResetTick by mutableIntStateOf(0)
     private var prepared = false
-    private var initialLoaded = false
+    private var initialLoadStarted = false
 
     /** 目录列举的代际（#64）：切目录后旧结果不再写入列表。 */
     private var listGeneration = 0
@@ -190,7 +190,8 @@ open class FilesPage(
     private var rightListGeneration = 0
 
     /** 两栏、包内预览和按内容识别 ZIP 都会触发导航，只有最后一次打开可以切标签。 */
-    private var openGeneration = 0L
+    internal var openGeneration = 0L
+        private set
 
     private var editing by mutableStateOf<File?>(null)
     private var originalText: String = ""
@@ -290,8 +291,8 @@ open class FilesPage(
         if (editorOnly) {
             // 从设置页返回时同步代码字号、行号、换行与代码主题。
             applyCodeDisplaySettings()
-            if (!initialLoaded) {
-                initialLoaded = true
+            if (!initialLoadStarted) {
+                initialLoadStarted = true
                 loadFileFromState()
             } else {
                 refreshEditorIfChangedOnDisk()
@@ -1171,17 +1172,9 @@ open class FilesPage(
             return
         }
         val file = File(path)
-        if (!file.isFile) {
-            toast("文件已不存在")
-            host.closePage(this)
-            return
-        }
+        if (!file.isFile) return abortInitialLoad("文件已不存在")
         // 恢复持久化标签同样要守 2MB 上限，否则重启后可能把大文件整份读进内存。
-        if (file.length() > MAX_EDIT_BYTES) {
-            toast("文件超过 2 MB，未打开")
-            host.closePage(this)
-            return
-        }
+        if (file.length() > MAX_EDIT_BYTES) return abortInitialLoad("文件超过 2 MB，未打开")
         // 文件页刚读过一遍正文：直接用它，别为了同一个文件再读一次。
         val prefetched = host.takePrefetched(path)
         if (prefetched != null) {
@@ -1192,9 +1185,21 @@ open class FilesPage(
         val token = ++reloadGeneration
         readInto(
             file,
-            onFail = { if (token == reloadGeneration) toast(it) },
-            done = { if (token == reloadGeneration) showEditor(file, it, saved.optBoolean("markdown")) },
+            onFail = { if (token == reloadGeneration) abortInitialLoad(it) },
+            done = {
+                if (token != reloadGeneration) return@readInto
+                // 外部删除没有 onFilesDeleted 通知，交付时再确认目标仍在。
+                if (!file.isFile) return@readInto abortInitialLoad("文件已不存在")
+                showEditor(file, it, saved.optBoolean("markdown"))
+            },
         )
+    }
+
+    /** 首读失败还没有可保留的正文；移除空标签，让重试能重新读取同一路径。 */
+    private fun abortInitialLoad(note: String) {
+        reloadGeneration++
+        toast(note)
+        host.closePage(this)
     }
 
     /** 编辑器页用：显示一段只读文本（压缩包内的文件预览等）。 */
@@ -1233,7 +1238,12 @@ open class FilesPage(
         oldPath: String,
         newFile: File,
     ) {
-        val current = editing ?: return
+        val current = editing
+        if (current == null) {
+            // 宿主已把 saved 改为新路径。首读在途时重新读，未显示过的标签仍延迟加载。
+            if (initialLoadStarted) loadFileFromState()
+            return
+        }
         if (current.absolutePath != oldPath) return
         editing = newFile
         saves = saves?.let { EditorSaveQueue(newFile, it.version, ::startSave) }
@@ -1245,7 +1255,11 @@ open class FilesPage(
 
     /** 文件已被删除：保留正文，但解除保存目标，避免保存时把文件重新创建出来。 */
     fun detachDeletedFile(path: String) {
-        val current = editing ?: return
+        val current = editing
+        if (current == null) {
+            if (initialLoadStarted && saved.optString("path") == path) abortInitialLoad("文件已被删除")
+            return
+        }
         if (current.absolutePath != path) return
         // detach 时就把文件名留下：普通编辑器标签的 state 只有 path/markdown，
         // 构造时的 saved 里没有 name；解除绑定后 path 也没了，不记这一笔

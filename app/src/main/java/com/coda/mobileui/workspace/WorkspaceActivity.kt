@@ -586,8 +586,12 @@ class WorkspaceActivity : BaseActivity() {
             // 标签就从 tabs 里消失了，状态对不上。
             val oldPage = old.page as? FilesPage
             if (oldPage != null && oldPage.hasUnsavedEditor()) {
+                // 保存期间文件页可能已关闭、切走，或开始了尚未交付给宿主的新预读。
+                val source = activePage()
+                val sourceGeneration = (source as? FilesPage)?.openGeneration
                 oldPage.requestLeaveEditor { canLeave ->
-                    if (!canLeave || token != editorOpenGeneration) return@requestLeaveEditor
+                    if (!canLeave || token != editorOpenGeneration || source !== activePage()) return@requestLeaveEditor
+                    if (source is FilesPage && sourceGeneration != source.openGeneration) return@requestLeaveEditor
                     // 重新定位原标签实例，不能沿用旧 slot 或命中恢复后复用的 id。
                     val index = tabs.indexOfFirst { it === old }
                     if (index < 0) return@requestLeaveEditor
