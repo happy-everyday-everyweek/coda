@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.animation.AnimatedContent
@@ -37,7 +38,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -68,6 +72,7 @@ import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
+import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
@@ -1381,18 +1386,9 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 插件配置项的输入状态（旧版按 View 类型取 EditText / MaterialSwitch）。 */
-    private class PluginOptionState(
-        opt: CodaExtras.PluginConfigOption,
-    ) {
-        val text = mutableStateOf(CodaExtras.anyToText(opt.current ?: opt.default))
-        val checked = mutableStateOf((opt.current as? Boolean) ?: (opt.default as? Boolean) ?: false)
-    }
-
     /** 插件详情卡：信息、组件清单、配置编辑与操作按钮。 */
     private fun showPluginDetailSheet(d: CodaExtras.PluginDetail) {
-        val states = LinkedHashMap<String, PluginOptionState>()
-        d.options.forEach { opt -> states[opt.key] = PluginOptionState(opt) }
+        val states = d.options.map(::PluginOptionState)
         val sheet =
             ComposeCodaSheet(this)
                 .title(d.name)
@@ -1435,9 +1431,7 @@ class SettingsDetailActivity :
             if (d.options.isEmpty()) {
                 SettingsSheetBody("此插件没有可配置项")
             } else {
-                d.options.forEach { opt ->
-                    states[opt.key]?.let { state -> PluginOptionRow(opt, state) }
-                }
+                states.forEach { PluginOptionRow(it) }
             }
             SettingsSheetSection("操作")
             if (d.options.isNotEmpty()) {
@@ -1483,23 +1477,8 @@ class SettingsDetailActivity :
             sheet.primaryAction("保存配置") { s ->
                 val options = org.json.JSONObject()
                 val clear = mutableListOf<String>()
-                d.options.forEach { opt ->
-                    val state = states[opt.key] ?: return@forEach
-                    if (opt.type == "boolean") {
-                        options.put(opt.key, state.checked.value)
-                    } else {
-                        val text = state.text.value.trim()
-                        if (text.isNotEmpty()) {
-                            if (opt.type == "number") {
-                                val number: Any? = text.toLongOrNull() ?: text.toDoubleOrNull()
-                                if (number != null) options.put(opt.key, number) else options.put(opt.key, text)
-                            } else {
-                                options.put(opt.key, text)
-                            }
-                        } else if (opt.current != null) {
-                            clear += opt.key
-                        }
-                    }
+                for (state in states) {
+                    if (!state.writeTo(options, clear)) return@primaryAction
                 }
                 ZController.get(this).configurePlugin(d.id, options, clear) { ok, msg ->
                     runOnUiThread {
@@ -1518,13 +1497,23 @@ class SettingsDetailActivity :
         sheet.show()
     }
 
-    /** 插件配置项控件：布尔开关 / 文本输入（敏感项用密码框）。 */
+    // KeyboardType.Decimal 只请求小数点；旧版 number 输入框还允许键入正负号。
+    @OptIn(ExperimentalComposeUiApi::class)
+    private val signedDecimalIme =
+        PlatformTextInputInterceptor { request, session ->
+            session.startInputMethod { info ->
+                request.createInputConnection(info).also {
+                    info.inputType = info.inputType or InputType.TYPE_NUMBER_FLAG_SIGNED
+                }
+            }
+        }
+
+    /** 插件配置项控件：布尔开关 / 数字 / 文本输入（敏感项用密码框）。 */
+    @OptIn(ExperimentalComposeUiApi::class)
     @Composable
     @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
-    private fun PluginOptionRow(
-        opt: CodaExtras.PluginConfigOption,
-        state: PluginOptionState,
-    ) {
+    private fun PluginOptionRow(state: PluginOptionState) {
+        val opt = state.option
         Column(modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp)) {
             Text(
                 text = opt.title ?: opt.key,
@@ -1538,18 +1527,25 @@ class SettingsDetailActivity :
             if (opt.type == "boolean") {
                 SettingsSheetCheckbox(
                     label = "",
-                    checked = state.checked.value,
-                    onCheckedChange = { state.checked.value = it },
+                    checked = state.checked,
+                    onCheckedChange = { state.checked = it },
                 )
+            } else if (opt.type == "number") {
+                InterceptPlatformTextInput(signedDecimalIme) {
+                    SettingsSheetField(
+                        value = state.text,
+                        onValueChange = state::edit,
+                        placeholder = opt.key,
+                        keyboardType = KeyboardType.Decimal,
+                        password = opt.sensitive,
+                    )
+                }
+                if (state.numberError) SettingsSheetError(text = "数字无效，请重新输入")
             } else {
                 SettingsSheetField(
-                    value = state.text.value,
-                    onValueChange = { state.text.value = it },
+                    value = state.text,
+                    onValueChange = state::edit,
                     placeholder = opt.key,
-                    // 旧 EditText 对 number 型插件项允许小数与负号（TYPE_NUMBER_FLAG_DECIMAL |
-                    // TYPE_NUMBER_FLAG_SIGNED）；KeyboardType.Number 只剩数字，0.5 这类既有配置
-                    // 会打不进去（OCR medium）。Decimal 至少保住小数点。
-                    keyboardType = if (opt.type == "number") KeyboardType.Decimal else KeyboardType.Text,
                     password = opt.sensitive,
                 )
             }
@@ -3182,7 +3178,7 @@ class SettingsDetailActivity :
 
     /** 检查应用更新：只查当前构建渠道；下载后交给系统安装器。 */
     private fun checkUpdate(silent: Boolean = false) {
-        val checker = com.coda.mobileui.core.UpdateChecker
+        val checker = UpdateChecker
 
         // 架构先拦一道：目前只出 arm64 包，装在别的架构上会得到一次无意义的下载。
         if (!UpdateInstaller.isSupportedAbi()) {
@@ -3219,7 +3215,7 @@ class SettingsDetailActivity :
                     onLog = { msg ->
                         runOnUiThread {
                             // OCR r12：被取消的旧轮次日志不再刷进面板。
-                            if (!checkCancel.isCancelled) log.append(msg)
+                            if (!checkCancel.isCancelled && sheet?.canReceiveResults == true) log.append(msg)
                         }
                     },
                     cancel = checkCancel,
@@ -3229,43 +3225,36 @@ class SettingsDetailActivity :
                 // 「检查失败：检查已取消」会当成真失败展示，迟到成功还会叠一张
                 // 过期更新卡。捕获令牌复核，被取消的轮次一律不再动 UI。
                 if (checkCancel.isCancelled) return@runOnUiThread
-                // 静默检查（启动时）只在新版本时打扰用户，其余情况一概不出现。
-                if (silent) {
+                if (sheet == null) {
+                    // 静默检查只在新版本时打扰用户。
                     if (r.ok && r.hasUpdate) showUpdateSheet(r)
-                    return@runOnUiThread
-                }
-                log.finish()
-                when {
-                    !r.ok -> {
-                        log.append("检查失败：${r.error ?: "未知原因"}", emphasis = true)
-                    }
-
-                    !r.hasUpdate -> {
-                        log.append("已是最新版本（${checker.currentVersionName}）", emphasis = true)
-                        log.append("渠道：${checker.channelLabel}")
-                    }
-
-                    // 有新版本：把「检查更新」这张卡就地换成「发现新版本」，不关卡片再开一张。
-                    // 原来这里是叠第二张卡（下面那张进度卡留在原地），关掉新卡会露出旧卡，
-                    // 看起来像卡片重建了一次（#1097）。
-                    else -> {
-                        // silent 已在上面的 if (silent) 分支里返回，走到这里 sheet 必然非空。
-                        val target = sheet ?: return@runOnUiThread
-                        if (target.isShowing) {
-                            target.navigate { bindUpdatePage(r) }
-                        } else {
-                            // 卡片在检查期间被用户关掉了：navigate 对已关的卡是空操作，
-                            // 别把「有新版本」这个结果吞掉，照旧弹一张新的（OCR medium）。
-                            showUpdateSheet(r)
-                        }
-                    }
+                } else {
+                    showManualUpdateResult(sheet, log, r)
                 }
             }
         }
     }
 
+    internal fun showManualUpdateResult(
+        sheet: ComposeCodaSheet,
+        log: ProgressLogState,
+        r: UpdateChecker.Result,
+    ) {
+        // onDismiss 要等退出过渡结束才会取消检查；手动检查不能在这段时间重新开卡。
+        if (!sheet.canReceiveResults) return
+        log.finish()
+        when {
+            !r.ok -> log.append("检查失败：${r.error ?: "未知原因"}", emphasis = true)
+            !r.hasUpdate -> {
+                log.append("已是最新版本（${UpdateChecker.currentVersionName}）", emphasis = true)
+                log.append("渠道：${UpdateChecker.channelLabel}")
+            }
+            else -> sheet.navigate { bindUpdatePage(r) }
+        }
+    }
+
     /** 只有缓存与本次检查的候选一致时才展示立即安装。 */
-    private fun showUpdateSheet(r: com.coda.mobileui.core.UpdateChecker.Result) {
+    private fun showUpdateSheet(r: UpdateChecker.Result) {
         val sheet = ComposeCodaSheet(this)
         sheet.bindUpdatePage(r)
         sheet.show()
@@ -3278,8 +3267,8 @@ class SettingsDetailActivity :
      * 用户点「检查更新」时则在原来那张卡里换页（[checkUpdate]）——两种入口共用同一份
      * 标题、内容与按钮，避免改一处漏一处（#1097）。
      */
-    private fun ComposeCodaSheet.bindUpdatePage(r: com.coda.mobileui.core.UpdateChecker.Result) {
-        val checker = com.coda.mobileui.core.UpdateChecker
+    private fun ComposeCodaSheet.bindUpdatePage(r: UpdateChecker.Result) {
+        val checker = UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
 
         val ready = SilentUpdater.readyFor(r)
@@ -3314,7 +3303,7 @@ class SettingsDetailActivity :
 
     private fun startUpdateDownload(
         sheet: ComposeCodaSheet,
-        r: com.coda.mobileui.core.UpdateChecker.Result,
+        r: UpdateChecker.Result,
     ) {
         val activity = this
         // 取消接线（#776）：关卡片/销毁页面都停掉镜像循环。

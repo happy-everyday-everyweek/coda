@@ -10,7 +10,9 @@ import androidx.lifecycle.LifecycleRegistry
 import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.Motion
 import com.coda.mobileui.OAuthSheet
+import com.coda.mobileui.SettingsDetailActivity
 import com.coda.mobileui.core.OAuthProviders
+import com.coda.mobileui.core.UpdateChecker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -85,6 +87,32 @@ class ComposeSheetLifecycleTest {
         assertEquals(listOf("shown"), calls)
         finishAnimation()
         assertEquals(listOf("shown"), calls)
+    }
+
+    @Test
+    fun manualUpdateFoundDuringExitDoesNotReopenSheet() {
+        // 只需要真实窗口和检查回调；不进 onCreate 渲染要求 JDK 21 的 backdrop。
+        val host = Robolectric.buildActivity(SettingsDetailActivity::class.java).get()
+        val decor = host.window.decorView as ViewGroup
+        val before = decor.childCount
+        val found = UpdateChecker.Result(ok = true, hasUpdate = true)
+        var dismissed = false
+        val sheet = ComposeCodaSheet(host).title("检查更新").onDismiss { dismissed = true }
+        sheet.show()
+        val visibleLog = ProgressLogState()
+        host.showManualUpdateResult(sheet, visibleLog, found)
+        assertFalse(visibleLog.running)
+        assertEquals(before + 1, decor.childCount)
+
+        sheet.dismiss()
+        assertFalse(dismissed)
+        val lateLog = ProgressLogState()
+        host.showManualUpdateResult(sheet, lateLog, found)
+        assertTrue(lateLog.running)
+        assertEquals(before + 1, decor.childCount)
+        finishAnimation()
+        assertTrue(dismissed)
+        assertEquals(before, decor.childCount)
     }
 
     @Test
