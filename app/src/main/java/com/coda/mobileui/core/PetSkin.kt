@@ -202,6 +202,40 @@ data class PetInteractions(
             GazeZone.CENTER -> lookCenter
             null -> null
         }
+
+    companion object {
+        /**
+         * 全空交互表：占位皮肤用它，避免把 24 个字段手抄一遍后与真实皮肤漂移
+         * （OCR #922 low）。新增字段时这里会一起更新。
+         */
+        val EMPTY =
+            PetInteractions(
+                notice = "",
+                pet = "",
+                petEnd = "",
+                press = "",
+                boopEnd = "",
+                held = "",
+                heldStill = "",
+                drop = "",
+                blink = "",
+                join = "",
+                leave = "",
+                appear = "",
+                vanish = "",
+                hop = "",
+                land = "",
+                blinkPose = "",
+                landDust = "",
+                walkLeft = emptyList(),
+                walkRight = emptyList(),
+                lookLeft = "",
+                lookRight = "",
+                lookUp = "",
+                lookDown = "",
+                lookCenter = "",
+            )
+    }
 }
 
 /** 道具（抛接的球）。 */

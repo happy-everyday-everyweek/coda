@@ -1,0 +1,8 @@
+text: 关于
+text: 应用
+text: 版本0.0.0（开发预览版）
+text: 开源许可
+text: Coda 许可AGPL-3.0
+text: 内置内核许可来自 zCode 开源项目，Apache-2.0
+text: 项目
+text: 项目主页github.com/happy-everyday-everyweek/coda
