@@ -2,11 +2,17 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
+import androidx.activity.ComponentActivity
+import androidx.annotation.MainThread
+import androidx.annotation.WorkerThread
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
+import androidx.lifecycle.Lifecycle
 import com.coda.mobileui.BuildConfig
 import java.io.File
+import java.nio.file.Files
+import java.util.UUID
 
 /**
  * 应用内更新的「取」这一半：下载 APK 并交给系统安装器。
@@ -19,6 +25,14 @@ import java.io.File
  * 「没有签名」），更新通道比普通资产更该守住这条线。
  */
 internal object UpdateInstaller {
+    /** 一次下载绑定的内容身份。无清单摘要时，sha256 仅用于锁定本次新下载的字节，不能跨请求复用。 */
+    data class Apk(
+        val file: File,
+        val versionCode: Int,
+        val channel: String,
+        val sha256: String,
+    )
+
     /** 下载进度。 */
     fun interface Progress {
         fun onBytes(
@@ -42,7 +56,11 @@ internal object UpdateInstaller {
         onProgress: Progress? = null,
         onLog: (String) -> Unit = {},
         cancel: Downloader.Cancel? = null,
-    ): File? {
+    ): Apk? {
+        if (result.channel != UpdateChecker.channel) {
+            onLog("更新渠道不匹配，已拒绝下载")
+            return null
+        }
         if (result.apkUrl.isEmpty() || result.versionCode <= 0) {
             onLog("更新信息不完整，无法下载")
             return null
@@ -54,24 +72,9 @@ internal object UpdateInstaller {
             return null
         }
 
-        val dir = File(ctx.filesDir, "updates").apply { mkdirs() }
-        // 文件名带版本号，避免上一版的半成品被当成这一版。
-        val target = File(dir, "coda-${result.versionCode}.apk")
-        // 与 AssetFetcher/Downloader 保持一致：空串等同「没有哈希」（OCR r10 medium）。
-        // parseManifest 会把空 sha256 归一成 null，但 Result 也可能在别处构造；
-        // 这里统一归一一次，下面的判断与 spec 都用这个值，避免「空串」被当成有哈希。
-        val sha = result.sha256?.takeIf { it.isNotBlank() }
-        // 「已就位先校验、坏了删掉重下」是 AssetFetcher.ensure 的第 1 步，
-        // 这里不再重复实现一遍缓存判断（两处各写一份必然漂移），spec 也只构造一次。
-        // OCR #819：无哈希且大小未知时，ensure 的复用校验退化成「文件非空」，
-        // 上次中断留下的截断包会直接混过复用。先删掉既有文件，强制走完整下载。
-        if (sha == null && result.apkSize <= 0L && target.exists()) {
-            onLog("既有更新包缺少哈希与大小凭据，删除后重新下载")
-            runCatching { target.delete() }
-        }
-        val spec = specFor(result, sha)
-        val ok =
-            try {
+        return try {
+            val dir = File(ctx.filesDir, "updates").apply { mkdirs() }
+            fetchApk(dir, result, onLog, cancel) { target, spec ->
                 AssetFetcher.ensure(
                     ctx = ctx,
                     target = target,
@@ -80,44 +83,50 @@ internal object UpdateInstaller {
                     onLog = onLog,
                     cancel = cancel,
                 )
-            } catch (e: java.util.concurrent.CancellationException) {
-                // 取消是正常退出路径（OCR r9 medium）：不能让异常炸掉整个
-                // Bg.run 块，否则 UI 完成回调被跳过，面板永远停在「下载中」。
-                onLog("下载已取消")
-                return null
-            } catch (e: Exception) {
-                // 其余异常同样必须收敛成 null（OCR r10 medium）：I/O、加锁、镜像排序
-                // 等意外失败若逃出去，Bg.run 只记日志、不补完成回调，面板同样卡住。
-                onLog("下载失败：${e.javaClass.simpleName}: ${e.message}")
-                return null
             }
-        if (!ok) return null
+        } catch (e: java.util.concurrent.CancellationException) {
+            // 取消或异常都要补完 UI 回调，不能让面板一直停在「下载中」。
+            onLog("下载已取消：${e.message.orEmpty()}")
+            null
+        } catch (e: Exception) {
+            onLog("下载失败：${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
 
-        // 从清单拿到的更新包一定带哈希；没有哈希说明走的是 API 兜底。
-        // OCR #819：无哈希时 AssetFetcher 的缓存复用会退化成「文件非空」，
-        // 上一次中断留下的截断包能混过复用与这里的大小检查（apkSize<=0 时
-        // sizeOk 恒真）。无哈希 + 大小未知的组合下先删掉既有文件强制重下，
-        // 再核对大小与完整 zip 结构（中央目录可遍历且含 AndroidManifest）。
+    @WorkerThread
+    internal fun fetchApk(
+        dir: File,
+        result: UpdateChecker.Result,
+        onLog: (String) -> Unit = {},
+        cancel: Downloader.Cancel? = null,
+        ensure: (File, AssetFetcher.Spec) -> Boolean,
+    ): Apk? {
+        val sha = result.sha256?.takeIf { it.isNotBlank() }?.lowercase()
+        if (sha != null && !SHA256.matches(sha)) return null
+        // 同版本重发不能改写已交给卡片或 FileProvider 的路径。没有摘要时每次使用新路径，
+        // 连同 Downloader 按目标名派生的分片一起隔离，绝不按大小复用。
+        val id = sha ?: randomId()
+        val target = File(dir, "coda-${result.versionCode}-$id.apk")
+        if (!ensure(target, specFor(result, sha))) return null
         if (sha == null) {
             val sizeOk = result.apkSize <= 0L || target.length() == result.apkSize
             val zipOk =
                 runCatching {
-                    java.util.zip
-                        .ZipFile(target)
-                        .use { z ->
-                            // 只查单个 entry 不够：截断 zip 可能仍暴露 Manifest 条目。
-                            // 遍历中央目录确认条目数非零且能完整读出。
-                            z.getEntry("AndroidManifest.xml") != null && z.size() > 0
-                        }
+                    java.util.zip.ZipFile(target).use { z ->
+                        z.getEntry("AndroidManifest.xml") != null && z.size() > 0
+                    }
                 }.getOrDefault(false)
             if (!sizeOk || !zipOk) {
                 onLog("更新包校验失败：缺少哈希，且大小或包结构不符")
-                runCatching { target.delete() }
+                target.delete()
                 return null
             }
-            onLog("注意：本次更新包没有哈希，已按大小与包结构校验，安装签名仍由系统校验")
+            onLog("注意：本次更新包没有哈希，已按大小与包结构校验，安装前仍会核对签名")
         }
-        return target
+        if (!target.setReadOnly()) return null
+        val digest = sha ?: AssetFetcher.sha256(target, cancel) ?: return null
+        return Apk(target, result.versionCode, result.channel, digest)
     }
 
     /**
@@ -145,36 +154,100 @@ internal object UpdateInstaller {
         size = result.apkSize,
     )
 
-    /**
-     * 交给系统安装器。
-     *
-     * REQUEST_INSTALL_PACKAGES 权限在 Android 8+ 需要用户先允许「安装未知应用」，
-     * 没允许时系统会弹自己的引导页，这里不用额外判断——判断了也拦不住，系统
-     * 自己的流程更准确。
-     *
-     * 同步阻塞（OCR r10 medium）：签名校验要先由 PackageManager 解析整个 APK
-     * （getPackageArchiveInfo）并计算证书指纹，几十 MB 的更新包会明显卡住调用线程。
-     * 调用方必须在后台线程执行，只有最后的 startActivity 该回主线程。
-     */
+    enum class InstallResult {
+        LAUNCHED,
+        FAILED,
+        PAUSED,
+    }
+
+    /** 后台校验安装包，只有页面和发起安装的卡片仍有效时才启动安装器。 */
+    @MainThread
     fun install(
-        ctx: Context,
-        apk: File,
-    ): Boolean {
-        if (!apk.isFile || apk.length() == 0L) return false
-        // 安装前比对签名者：清单里的 sha256 与 apkUrl 同源，被劫持的镜像能一起改写，
-        // 只有「签名证书与本应用一致」这条不来自网络的约束能挡住伪造更新。
-        // 下面两步都是同步解析 APK 的重活（见 KDoc，OCR r10 medium），必须在后台线程。
-        val mine = ownSigner(ctx)
-        val theirs = archiveSigner(ctx, apk)
-        if (!UpdateTrust.signerMatches(mine, theirs)) {
-            AppLog.w("Update", "更新包签名与本应用不一致，已拒绝安装")
-            runCatching { apk.delete() }
-            return false
+        activity: ComponentActivity,
+        apk: Apk,
+        isCurrent: () -> Boolean,
+        onResult: (InstallResult) -> Unit,
+    ) {
+        val app = activity.applicationContext
+        verifyAndLaunch(
+            apk = apk,
+            verifyArchive = { UpdateTrust.signerMatches(ownSigner(app), archiveSigner(app, it)) },
+            postToMain = activity::runOnUiThread,
+            lifecycle = activity.lifecycle,
+            isCurrent = { !activity.isFinishing && !activity.isDestroyed && isCurrent() },
+            launch = { launchInstaller(activity, it) },
+            onResult = onResult,
+        )
+    }
+
+    /** 解析可能很慢，必须在主线程真正执行回调时再判断页面是否仍有效。 */
+    @MainThread
+    internal fun verifyAndLaunch(
+        apk: Apk,
+        verifyArchive: (Apk) -> Boolean,
+        postToMain: (Runnable) -> Unit,
+        lifecycle: Lifecycle,
+        isCurrent: () -> Boolean,
+        launch: (File) -> Boolean,
+        onResult: (InstallResult) -> Unit,
+    ) {
+        fun finish(verified: File?) {
+            val state = lifecycle.currentState
+            if (state == Lifecycle.State.DESTROYED || !isCurrent()) return
+            // 停止的页面仍保留卡片：结束「校验中」并允许重试，恢复前台时不自动启动安装器。
+            val result =
+                when {
+                    verified == null -> InstallResult.FAILED
+                    !state.isAtLeast(Lifecycle.State.STARTED) -> InstallResult.PAUSED
+                    launch(verified) -> InstallResult.LAUNCHED
+                    else -> InstallResult.FAILED
+                }
+            onResult(result)
         }
-        return try {
+        val accepted =
+            Bg.tryRun {
+                val verified = prepareForInstall(apk, verifyArchive)
+                postToMain { finish(verified) }
+            }
+        if (!accepted) finish(null)
+    }
+
+    /**
+     * FileProvider 在安装器读取 URI 时才打开文件。先给只读包建独占硬链接，再对该链接验签、
+     * 验版本和摘要；即使主线程排队期间下载路径被替换，安装器打开的仍是校验过的那份字节。
+     */
+    @WorkerThread
+    internal fun prepareForInstall(
+        apk: Apk,
+        verifyArchive: (Apk) -> Boolean,
+    ): File? {
+        if (apk.channel != UpdateChecker.channel || !apk.file.isFile || apk.file.length() == 0L) return null
+        // 硬链接与原包共享 mtime，可能早在几天前就下载好了。把本次交付时间记在链接名里。
+        val link = File(apk.file.parentFile, "install-${System.currentTimeMillis()}-${randomId()}.apk")
+        try {
+            Files.createLink(link.toPath(), apk.file.toPath())
+            if (verifyArchive(apk.copy(file = link)) && apk.sha256.equals(AssetFetcher.sha256(link), ignoreCase = true)) {
+                return link
+            }
+            AppLog.w("Update", "更新包身份、签名或摘要与预期不一致，已拒绝安装")
+            // 损坏的缓存不能一直让静默卡片显示「已就绪」。不删除已经被替换的新文件。
+            if (Files.isSameFile(apk.file.toPath(), link.toPath())) apk.file.delete()
+        } catch (e: Exception) {
+            AppLog.w("Update", "准备安装包失败：${e.javaClass.simpleName}: ${e.message}")
+        }
+        link.delete()
+        return null
+    }
+
+    @MainThread
+    private fun launchInstaller(
+        activity: ComponentActivity,
+        apk: File,
+    ): Boolean =
+        try {
             val uri =
                 FileProvider.getUriForFile(
-                    ctx,
+                    activity,
                     "${BuildConfig.APPLICATION_ID}.workspacefiles",
                     apk,
                 )
@@ -184,7 +257,7 @@ internal object UpdateInstaller {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-            ctx.startActivity(intent)
+            activity.startActivity(intent)
             true
         } catch (e: Exception) {
             // 不能静默：无安装器（ActivityNotFound）、FileProvider 配置错
@@ -193,7 +266,6 @@ internal object UpdateInstaller {
             AppLog.w("Update", "启动安装器失败：${e.javaClass.simpleName}: ${e.message}")
             false
         }
-    }
 
     /**
      * 本应用当前的签名证书 SHA-256。
@@ -226,32 +298,23 @@ internal object UpdateInstaller {
         }.getOrNull()
 
     /** 待安装 APK 的签名证书 SHA-256。 */
+    @Suppress("DEPRECATION")
     private fun archiveSigner(
         ctx: Context,
-        apk: File,
+        apk: Apk,
     ): String? =
         runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= 28) {
-                val info =
-                    ctx.packageManager.getPackageArchiveInfo(
-                        apk.absolutePath,
-                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES,
-                    ) ?: return null
-                // 包名必须与本应用一致（OCR low #827）：只看签名时，一个用同一把
-                // （公开口令的）调试密钥签出的**别的包**也能通过这道门被当成「更新」。
-                if (info.packageName != ctx.packageName) return null
-                signerOf(info.signingInfo)
-            } else {
-                @Suppress("DEPRECATION")
-                val info =
-                    ctx.packageManager.getPackageArchiveInfo(
-                        apk.absolutePath,
-                        android.content.pm.PackageManager.GET_SIGNATURES,
-                    ) ?: return null
-                if (info.packageName != ctx.packageName) return null
-                @Suppress("DEPRECATION")
-                fingerprintOf(info.signatures)
+            val flags =
+                if (Build.VERSION.SDK_INT >= 28) {
+                    android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                } else {
+                    android.content.pm.PackageManager.GET_SIGNATURES
+                }
+            val info = ctx.packageManager.getPackageArchiveInfo(apk.file.absolutePath, flags) ?: return null
+            if (info.packageName != ctx.packageName || PackageInfoCompat.getLongVersionCode(info) != apk.versionCode.toLong()) {
+                return null
             }
+            if (Build.VERSION.SDK_INT >= 28) signerOf(info.signingInfo) else fingerprintOf(info.signatures)
         }.getOrNull()
 
     private val hexDigits = "0123456789ABCDEF".toCharArray()
@@ -292,43 +355,59 @@ internal object UpdateInstaller {
     fun cleanup(
         ctx: Context,
         keepVersionCode: Int,
+    ) = cleanup(File(ctx.filesDir, "updates"), keepVersionCode)
+
+    internal fun cleanup(
+        dir: File,
+        keepVersionCode: Int,
+        nowMs: Long = System.currentTimeMillis(),
     ) {
-        val dir = File(ctx.filesDir, "updates")
-        if (!dir.isDirectory) return
         val files = dir.listFiles() ?: return
-        val newest =
+        // 同一版本可能有多份重发包或无摘要下载，只保留最后下载的一份。
+        val candidates =
             files
                 .filter { it.isFile }
-                .mapNotNull { f -> APK_NAME.matchEntire(f.name)?.groupValues?.get(1)?.toIntOrNull()?.let { it to f } }
+                .mapNotNull { f -> apkVersionOf(f.name)?.let { it to f } }
                 .filter { it.first >= keepVersionCode }
-                .maxByOrNull { it.first }
-                ?.second
+                .sortedByDescending { it.second.lastModified() }
+        val current = candidates.firstOrNull { it.first == keepVersionCode }?.second
+        val newest = candidates.maxByOrNull { it.first }?.second
         files.forEach { f ->
             // 只清理本模块产出的 APK（OCR r10 medium）：`.part`/`.dlstate`/`.tmp` 属于
             // Downloader，删掉会毁掉断点与在途传输，它们的生命周期归 sweepStaleParts；
             // 目录等非普通文件也不动。
             if (!f.isFile) return@forEach
-            val version = apkVersionOf(f.name) ?: return@forEach
-            // 保留当前版本，以及高于当前版本里版本号最高的那一个；其余旧包、中间包删。
-            if (version == keepVersionCode || f == newest) return@forEach
+            // 安装器首次打开 URI 可能触发本应用冷启动，不能按进程更替清理链接。
+            val handoff = HANDOFF_NAME.matchEntire(f.name)
+            if (handoff != null) {
+                val handedOffAt = handoff.groupValues[1].toLongOrNull() ?: return@forEach
+                if (nowMs - handedOffAt >= HANDOFF_GRACE_MS) f.delete()
+                return@forEach
+            }
+            if (apkVersionOf(f.name) == null || f == current || f == newest) return@forEach
             runCatching { f.delete() }
         }
     }
 
-    private fun apkVersionOf(name: String): Int? = APK_NAME.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
+    private fun apkVersionOf(name: String): Int? {
+        val match = APK_NAME.matchEntire(name) ?: return null
+        return match.groupValues[1].toIntOrNull()
+    }
 
-    /** 更新包文件名格式；对象级常量只编译一次。 */
-    private val APK_NAME = Regex("^coda-(\\d+)\\.apk$")
+    private fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
+
+    private const val HANDOFF_GRACE_MS = 24L * 60 * 60 * 1000
+    private val HANDOFF_NAME = Regex("install-([0-9]{1,19})-[0-9a-f]{32}\\.apk")
+    private val SHA256 = Regex("[0-9a-f]{64}")
+
+    /** 同时清理旧版文件、摘要命名的文件和无摘要时的单次下载。 */
+    private val APK_NAME = Regex("^coda-(\\d+)(?:-(?:[0-9a-f]{64}|[0-9a-f]{32}))?\\.apk$")
 
     /** 更新包文件是否该保留：命名合规且版本号 >= 当前已安装版本。 */
     internal fun shouldKeepApk(
         name: String,
         keepVersionCode: Int,
-    ): Boolean {
-        val match = APK_NAME.matchEntire(name) ?: return false
-        val version = match.groupValues[1].toIntOrNull() ?: return false
-        return version >= keepVersionCode
-    }
+    ): Boolean = apkVersionOf(name)?.let { it >= keepVersionCode } ?: false
 
     /** 当前设备架构是否受支持。目前只出 arm64 包，这条用于给出准确提示。 */
     // OCR low #415：SUPPORTED_ABIS 不会为 null，空判断是死分支。

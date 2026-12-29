@@ -68,6 +68,7 @@ import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
+import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.ui.BackupProgressSheet
@@ -3179,13 +3180,12 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 检查应用更新：两个渠道都查，取更新的那个；下载后交给系统安装器。 */
+    /** 检查应用更新：只查当前构建渠道；下载后交给系统安装器。 */
     private fun checkUpdate(silent: Boolean = false) {
         val checker = com.coda.mobileui.core.UpdateChecker
-        val installer = com.coda.mobileui.core.UpdateInstaller
 
         // 架构先拦一道：目前只出 arm64 包，装在别的架构上会得到一次无意义的下载。
-        if (!installer.isSupportedAbi()) {
+        if (!UpdateInstaller.isSupportedAbi()) {
             if (!silent) snack("当前设备架构不受支持（仅提供 arm64 安装包）")
             return
         }
@@ -3264,12 +3264,7 @@ class SettingsDetailActivity :
         }
     }
 
-    /**
-     * 展示「发现新版本」并给下载按钮。
-     *
-     * 跨渠道时明确写清方向：用户的实际流程是 正式版 → dev → 下一个正式版，
-     * 不说清楚的话，dev 用户看到「正式发行版」会以为是降级。
-     */
+    /** 只有缓存与本次检查的候选一致时才展示立即安装。 */
     private fun showUpdateSheet(r: com.coda.mobileui.core.UpdateChecker.Result) {
         val sheet = ComposeCodaSheet(this)
         sheet.bindUpdatePage(r)
@@ -3287,41 +3282,20 @@ class SettingsDetailActivity :
         val checker = com.coda.mobileui.core.UpdateChecker
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
 
-        // 启动时很可能已经后台下好了，那就只差一次点击，不必再下一次。
-        // 只取一次：takeReady() 每次都要 stat 一遍包，标题和按钮各取一次会重复两次。
-        val ready = SilentUpdater.takeReady()
+        val ready = SilentUpdater.readyFor(r)
         title(if (ready != null) "新版本已就绪" else "发现新版本")
-        subtitle("${r.versionName} · $sizeMb")
+        subtitle("${checker.channelLabel} · ${r.versionName} · $sizeMb")
 
         if (ready != null) {
-            primaryAction("立即安装") { s ->
-                val ok =
-                    com.coda.mobileui.core.UpdateInstaller
-                        .install(this@SettingsDetailActivity, ready.second)
-                // 整页换掉（标题也要变），走 navigate 而不是 refreshContent（#1097）。
-                s.navigate {
-                    title(if (ok) "已交给系统安装" else "无法拉起安装器")
-                    content {
-                        SettingsSheetBody(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        )
-                    }
-                    secondaryAction("知道了") { it.dismiss() }
-                }
+            bindReadyInstall(this@SettingsDetailActivity, ready, { SettingsSheetBody(it) }) { result ->
+                navigate { bindInstallResult(result) { SettingsSheetBody(it) } }
             }
         } else {
             primaryAction("下载并安装") { startUpdateDownload(it, r) }
         }
         content {
-            if (r.crossesChannel) {
-                SettingsSheetBody(
-                    "这是${r.candidateChannelLabel}，当前安装的是${checker.channelLabel}。" +
-                        "两个渠道的版本可以互相覆盖，装完不会丢数据。",
-                )
+            if (checker.isDevBuild) {
+                SettingsSheetBody(getString(R.string.dev_signature_warning))
             }
             SettingsSheetBody("版本号 ${r.versionCode}（当前 ${checker.currentVersionCode}）")
             if (r.notes.isNotBlank()) {
@@ -3373,8 +3347,8 @@ class SettingsDetailActivity :
         Bg.run {
             // 一个进度行一个 tracker：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃（#1096）。
             var progress: DownloadProgress.ProgressLine? = null
-            val file =
-                com.coda.mobileui.core.UpdateInstaller.download(
+            val apk =
+                UpdateInstaller.download(
                     activity,
                     r,
                     cancel = cancel,
@@ -3405,26 +3379,30 @@ class SettingsDetailActivity :
                     },
                 )
             runOnUiThread {
-                // 下载成功后回调可能还在排队；取消或退出页面后不能再拉起安装器。
-                if (updateDownloadCancel !== cancel) return@runOnUiThread
-                updateDownloadCancel = null
-                if (!sheet.canReceiveResults) return@runOnUiThread
-                if (file == null) {
+                // 校验也可能耗时；保留本次请求的身份，直到安装器回调或卡片关闭。
+                if (updateDownloadCancel !== cancel || cancel.isCancelled || !sheet.canReceiveResults) return@runOnUiThread
+                if (apk == null) {
+                    updateDownloadCancel = null
                     log.finish()
                     log.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
                     return@runOnUiThread
                 }
-                log.append("已下载并通过校验：${file.name}", emphasis = true)
-                log.finish()
-                val ok =
-                    com.coda.mobileui.core.UpdateInstaller
-                        .install(activity, file)
-                if (ok) {
-                    log.append("已交给系统安装器，按提示完成安装。", emphasis = true)
-                    log.append("安装完成后旧版本的下载包会自动清理。")
-                } else {
-                    log.append("无法拉起安装器：请确认已允许本应用「安装未知应用」。", emphasis = true)
-                    log.append("文件位置：${file.absolutePath}")
+                log.append("已下载 ${apk.file.name}，正在校验更新包签名…", emphasis = true)
+                UpdateInstaller.install(
+                    activity,
+                    apk,
+                    isCurrent = { updateDownloadCancel === cancel && !cancel.isCancelled && sheet.canReceiveResults },
+                ) { result ->
+                    updateDownloadCancel = null
+                    log.finish()
+                    log.append(result.message, emphasis = true)
+                    if (result == UpdateInstaller.InstallResult.PAUSED) {
+                        sheet.bindReadyInstall(activity, apk, { SettingsSheetBody(it) }) { retry ->
+                            navigate { bindInstallResult(retry) { SettingsSheetBody(it) } }
+                        }
+                    } else if (result == UpdateInstaller.InstallResult.LAUNCHED) {
+                        log.append("安装完成后旧版本的下载包会自动清理。")
+                    }
                 }
             }
         }

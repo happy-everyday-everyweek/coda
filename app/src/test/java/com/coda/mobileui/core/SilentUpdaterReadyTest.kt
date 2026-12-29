@@ -64,6 +64,24 @@ class SilentUpdaterReadyTest {
     }
 
     @Test
+    fun `hashless update reaches the prompt without a prefetched package`() {
+        for (digest in listOf(null, " ")) {
+            val candidate = result().copy(sha256 = digest)
+            var delivered: UpdateChecker.Result? = null
+            SilentUpdater.deliverNow(
+                callback = { update, file ->
+                    assertNull(file)
+                    delivered = update
+                },
+                result = candidate,
+                file = null,
+            )
+            assertSame(candidate, delivered)
+            assertNull(SilentUpdater.readyFor(candidate))
+        }
+    }
+
+    @Test
     fun `delivery is skipped when the package vanished before the callback ran`() {
         val f = file("apk")
         // 模拟主线程 post 排队期间系统清理缓存：入队时文件还在，执行时已消失。

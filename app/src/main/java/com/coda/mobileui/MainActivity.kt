@@ -563,8 +563,8 @@ class MainActivity : BaseActivity() {
      * 延迟 3 秒是让首屏先稳定下来（内核启动、会话恢复都在抢 IO），
      * 别和「首启解包 200MB」那种重活撞在一起。
      *
-     * 每次启动都查，不做「每天只查一次」的节流：两个渠道的清单都是静态文件，
-     * 一次查询只有两个很小的 GET，代价远低于让用户错过一个修复版本。
+     * 每次启动都查，不做「每天只查一次」的节流：当前渠道的清单是静态文件，
+     * 一次查询只有一个很小的 GET，代价远低于让用户错过一个修复版本。
      */
     private fun checkUpdateOnLaunch() {
         uiHandler.postDelayed({
@@ -587,36 +587,20 @@ class MainActivity : BaseActivity() {
      *
      * 走到这里时包通常已经下好了（SilentUpdater 在后台下的），
      * 所以按钮直接是「立即安装」。万一没下好（弱网失败、或用户点了设置里的检查），
-     * 就退回「下载并安装」——两种情况共用一个函数，靠 [Ready] 区分。
+     * 就退回「下载并安装」——两种情况共用一个函数，靠 [SilentUpdater.readyFor] 区分。
      */
     private fun showUpdatePrompt(r: UpdateChecker.Result) {
         val sizeMb = if (r.apkSize > 0) "%.1f MB".format(r.apkSize / 1024.0 / 1024.0) else "未知大小"
-        // readyFile 已经按 Ready.usable() 过滤过（存在且非空），这里不必再判一遍。
-        val ready = SilentUpdater.readyFile
+        val ready = SilentUpdater.readyFor(r)
         val sheet =
             ComposeCodaSheet(this)
                 .title(if (ready != null) "新版本已就绪" else "发现新版本")
-                .subtitle("${r.versionName} · $sizeMb")
+                .subtitle("${UpdateChecker.channelLabel} · ${r.versionName} · $sizeMb")
 
         // 先设按钮再 refresh：页脚只在 show/refresh 时构建。
         if (ready != null) {
-            sheet.primaryAction("立即安装") { s ->
-                // 已经下好了，直接交给安装器，不必再走一遍下载与校验。
-                val ok = UpdateInstaller.install(this, ready)
-                // 换页而不是 refreshContent：整块内容换掉要有过渡，否则看起来像重建了一次卡片（#1097）。
-                s.navigate {
-                    title(if (ok) "已交给系统安装" else "无法拉起安装器")
-                    content {
-                        MainSheetText(
-                            if (ok) {
-                                "已交给系统安装器，按提示完成安装。"
-                            } else {
-                                "无法拉起安装器：请允许本应用「安装未知应用」。"
-                            },
-                        )
-                    }
-                    secondaryAction("知道了") { it.dismiss() }
-                }
+            sheet.bindReadyInstall(this, ready, { MainSheetText(it) }) { result ->
+                navigate { bindInstallResult(result) { MainSheetText(it) } }
             }
         } else {
             sheet.primaryAction("下载并安装") { startUpdate(r, it) }
@@ -629,12 +613,6 @@ class MainActivity : BaseActivity() {
             if (UpdateChecker.channel == "dev") {
                 // dev 包由仓库内公开口令的密钥签名，签名本身不构成防线，必须让用户知道。
                 MainSheetText(getString(R.string.dev_signature_warning))
-            }
-            if (r.crossesChannel) {
-                MainSheetText(
-                    "这是${r.candidateChannelLabel}，当前安装的是${UpdateChecker.channelLabel}。" +
-                        "两个渠道可以互相覆盖，装完不会丢数据。",
-                )
             }
             if (r.notes.isNotBlank()) {
                 MainSheetText(r.notes.replace("\r", "").take(400))
@@ -690,7 +668,7 @@ class MainActivity : BaseActivity() {
         Bg.run {
             // 一个进度行一个 tracker：换行（换源/重试/新阶段）即新建，乱序旧帧丢弃（#1096）。
             var progress: DownloadProgress.ProgressLine? = null
-            val file =
+            val apk =
                 UpdateInstaller.download(
                     activity,
                     r,
@@ -722,17 +700,28 @@ class MainActivity : BaseActivity() {
                     },
                 )
             runOnUiThread {
-                // 下载成功后回调可能还在排队；取消或退出页面后不能再拉起安装器。
-                if (updateDownloadCancel !== cancel) return@runOnUiThread
-                updateDownloadCancel = null
-                if (!sheet.canReceiveResults) return@runOnUiThread
-                log.finish()
-                if (file == null) {
+                // 校验也可能耗时；保留本次请求的身份，直到安装器回调或卡片关闭。
+                if (updateDownloadCancel !== cancel || cancel.isCancelled || !sheet.canReceiveResults) return@runOnUiThread
+                if (apk == null) {
+                    updateDownloadCancel = null
+                    log.finish()
                     log.append("下载失败：可稍后重试，或到 Release 页面手动下载。", emphasis = true)
-                } else if (UpdateInstaller.install(activity, file)) {
-                    log.append("已交给系统安装器，按提示完成安装。", emphasis = true)
-                } else {
-                    log.append("无法拉起安装器：请允许本应用「安装未知应用」。", emphasis = true)
+                    return@runOnUiThread
+                }
+                log.append("正在校验更新包签名…")
+                UpdateInstaller.install(
+                    activity,
+                    apk,
+                    isCurrent = { updateDownloadCancel === cancel && !cancel.isCancelled && sheet.canReceiveResults },
+                ) { result ->
+                    updateDownloadCancel = null
+                    log.finish()
+                    log.append(result.message, emphasis = true)
+                    if (result == UpdateInstaller.InstallResult.PAUSED) {
+                        sheet.bindReadyInstall(activity, apk, { MainSheetText(it) }) { retry ->
+                            navigate { bindInstallResult(retry) { MainSheetText(it) } }
+                        }
+                    }
                 }
             }
         }

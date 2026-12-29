@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 启动时的静默更新：查到新版本就在后台把包下好，不打扰用户。
+ * 启动时的静默更新：有摘要时后台下载；没有摘要时只提示，等用户确认后再下载。
  *
  * 为什么不直接弹卡片问：用户每次启动都会被问一遍「要不要更新」，而多数时候
  * 他正急着用应用。反过来，等用户主动去设置里点检查，又很可能已经过了很久。
@@ -19,8 +19,7 @@ import java.util.concurrent.atomic.AtomicReference
  *    没有这道闸门就会出现多个下载线程抢同一个 .part 文件。
  * 2. **失败不重试、不提示**。静默路径的失败对用户没有意义（多半是弱网），
  *    下个版本再查即可；把错误弹出来反而制造焦虑。
- * 3. **不覆盖用户在下载的东西**。走的是 UpdateInstaller.download，它按
- *    `coda-<versionCode>.apk` 命名，与手动下载同版本时天然复用同一个文件。
+ * 3. **不覆盖用户在下载的东西**。UpdateInstaller.download 只复用相同版本、相同摘要的文件。
  */
 internal object SilentUpdater {
     private const val TAG = "SilentUpdater"
@@ -58,22 +57,14 @@ internal object SilentUpdater {
     /** 最近一次后台下载完成的包；单个引用发布，保证成对可见。 */
     private val readyRef = AtomicReference<Ready?>()
 
-    /**
-     * 一次读取取回成对的（结果，文件），避免两个 getter 各读一次 volatile
-     * 期间被新流程覆盖或被 [takeReady] 清空，拿到不成对的组合。
-     */
-    fun readyPair(): Pair<UpdateChecker.Result, File>? {
-        val snapshot = readyRef.get() ?: return null
-        return if (snapshot.usable()) snapshot.result to snapshot.file else null
+    /** 标题和安装按钮共用一次快照。缺少摘要时无法确认是同一个包，交回常规下载流程。 */
+    fun readyFor(candidate: UpdateChecker.Result): UpdateInstaller.Apk? {
+        val (cached, file) = takeReady() ?: return null
+        if (cached.versionCode != candidate.versionCode || cached.channel != candidate.channel) return null
+        val digest = candidate.sha256?.takeIf { it.isNotBlank() } ?: return null
+        if (!digest.equals(cached.sha256, ignoreCase = true)) return null
+        return UpdateInstaller.Apk(file, candidate.versionCode, candidate.channel, digest)
     }
-
-    /** 已就绪的包（可能已被系统清理，用 [Ready.usable] 判断）。 */
-    val readyFile: File?
-        get() = readyPair()?.second
-
-    /** 已就绪包对应的更新信息。 */
-    val readyResult: UpdateChecker.Result?
-        get() = readyPair()?.first
 
     /** 上一次静默流程的结论，用于排查（不上界面）。 */
     @Volatile
@@ -86,11 +77,11 @@ internal object SilentUpdater {
      * 同步执行，必须放后台线程（主线程调用会被直接拒绝并记 error）；
      * 结果通过 [onReady] 回调交出，无结果时不回调。
      *
-     * @param onReady 下载完成（或发现同版本已存在）时回调，**切到主线程**执行，
+     * @param onReady 在主线程提示更新。无摘要时文件为 null，交由用户确认下载。
      */
     fun checkAndFetch(
         ctx: Context,
-        onReady: ((UpdateChecker.Result, File) -> Unit)? = null,
+        onReady: ((UpdateChecker.Result, File?) -> Unit)? = null,
     ) {
         // 契约是同步阻塞、必须后台线程（否则主线程会 ANR / NetworkOnMainThreadException）。
         // 在代码里强制，而不是只靠 KDoc；放在闸门之前：拒绝不算跑过，闸门保持打开。
@@ -185,10 +176,16 @@ internal object SilentUpdater {
                     " sha256=${r.sha256?.take(12) ?: "无"}",
             )
 
-            // 同版本已经下好时 download() 会直接复用，这里先探一下，
-            // 免得日志里出现一段没有意义的「再下一次」。
+            // 无摘要的包不能被 readyFor 复用，预下载只会让用户再下一次。
+            if (r.sha256.isNullOrBlank()) {
+                lastOutcome = "清单缺少摘要，等待用户确认下载"
+                AppLog.i(TAG, lastOutcome)
+                deliver(onReady, r, file = null)
+                return
+            }
+
             val t1 = System.currentTimeMillis()
-            val file =
+            val apk =
                 try {
                     UpdateInstaller.download(
                         ctx,
@@ -213,6 +210,7 @@ internal object SilentUpdater {
                     AppLog.e(TAG, "下载抛异常：$lastOutcome", t)
                     return
                 }
+            val file = apk?.file
             val dlMs = System.currentTimeMillis() - t1
             if (file == null) {
                 // 静默路径不提示失败：弱网下很常见，下个版本再查即可。
@@ -257,14 +255,14 @@ internal object SilentUpdater {
      * 期间文件可能被系统清理），保证不会把已消失的 File 交给调用方。
      */
     private fun deliver(
-        onReady: ((UpdateChecker.Result, File) -> Unit)?,
+        onReady: ((UpdateChecker.Result, File?) -> Unit)?,
         result: UpdateChecker.Result,
-        file: File,
+        file: File?,
     ) {
         val callback = onReady ?: return
         // 后台侧廉价预检：已失效的包直接放弃，避免白跑一次主线程 post + stat；
         // 权威判定仍在 deliverNow（回调执行那一刻）完成。
-        if (!usableApk(file)) {
+        if (file != null && !usableApk(file)) {
             AppLog.w(TAG, "投递前包已失效，放弃交付：${file.absolutePath}")
             return
         }
@@ -290,14 +288,14 @@ internal object SilentUpdater {
      */
     @VisibleForTesting
     internal fun deliverNow(
-        callback: (UpdateChecker.Result, File) -> Unit,
+        callback: (UpdateChecker.Result, File?) -> Unit,
         result: UpdateChecker.Result,
-        file: File,
+        file: File?,
     ) {
         check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             "deliverNow 必须在主线程调用"
         }
-        if (!usableApk(file)) {
+        if (file != null && !usableApk(file)) {
             AppLog.w(TAG, "投递时包已失效，放弃交付：${file.absolutePath}")
             return
         }
@@ -317,12 +315,7 @@ internal object SilentUpdater {
             else -> "$bytes B"
         }
 
-    /**
-     * 取出已经下好的包。
-     *
-     * 界面在「点版本号检查更新」时会先问这里：如果启动时已经悄悄下好了，
-     * 就不必再走一遍查询与下载，直接给用户「立即安装」。
-     */
+    /** 一次读取取回成对的（结果，文件），失效时复位下载闸门。界面应使用 [readyFor]。 */
     fun takeReady(): Pair<UpdateChecker.Result, File>? {
         val snapshot = readyRef.get() ?: return null
         if (snapshot.usable()) {
@@ -337,7 +330,7 @@ internal object SilentUpdater {
         }
         // OCR #819：只清 ready 不复位 started，下次 checkAndFetch 会被闸门
         // 挡住又发现 ready==null，本进程再也无法重新下载。系统清缓存是
-        // 瞬态原因，必须放行完整流程（下载按版本号命名，天然幂等）。
+        // 瞬态原因，必须放行完整流程。
         // 但有流程正在跑时不能复位闸门：那等于下载中途重新开门，第二个线程
         // 会跟着抢同一个 .part 文件；跑着的那条结束时自然会发布新包或锁住闸门。
         if (!inFlight.get()) {
