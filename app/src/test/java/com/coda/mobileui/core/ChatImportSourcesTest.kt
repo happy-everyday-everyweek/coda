@@ -119,6 +119,25 @@ class ChatImportSourcesTest {
     }
 
     @Test
+    fun `Codex 压缩包逐会话累计加密推理降级`() {
+        val encrypted = """{"type":"response_item","payload":{"role":"assistant","content":[{"encrypted_content":"AAAA"}]}}"""
+        val rollout = "${codexJsonl()}\n$encrypted"
+        val zip = zipOf("rollout-1.jsonl" to rollout, "rollout-2.jsonl" to rollout)
+        val report = ChatImportSources.import(zip, "codex") { true }
+        assertEquals(2, report.imported)
+        assertEquals("2 段推理为加密内容，已跳过", report.degradations)
+    }
+
+    @Test
+    fun `Claude Code 用户截图降级只计一次并进入报告`() {
+        val screenshot = """{"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"AAAA"}}]}}"""
+        val file = write("session.jsonl", "${claudeJsonl()}\n$screenshot")
+        val report = ChatImportSources.import(file, "claude_code") { true }
+        assertEquals(1, report.imported)
+        assertEquals("1 个图片/附件未能导入，仅保留名称", report.degradations)
+    }
+
+    @Test
     fun `裸 Interchange 文档识别并导入`() {
         val file = write("session.interchange.json", interchangeDoc("Interchange 会话").toString())
         val detected = ChatImportSources.detect(file)
