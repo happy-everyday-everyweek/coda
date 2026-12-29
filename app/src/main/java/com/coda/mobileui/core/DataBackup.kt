@@ -21,7 +21,6 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import kotlin.concurrent.withLock
 
 /**
  * 设置与本地数据的整体备份。
@@ -131,7 +130,7 @@ object DataBackup {
         selected: Set<BackupCategory> = BackupCategory.DEFAULT,
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
-        BackupTransaction.gate.withLock {
+        BackupTransaction.withActiveProcess {
             // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
             // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
             //
@@ -413,7 +412,7 @@ object DataBackup {
         uri: Uri,
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
-        BackupTransaction.gate.withLock {
+        BackupTransaction.withActiveProcess {
             withPackage(ctx, uri) { packageFile ->
                 validatePackage(ctx, packageFile)
                 importPackage(ctx, packageFile, onProgress)
@@ -465,6 +464,7 @@ object DataBackup {
 
     /** 把 Uri 落到私有临时文件（限长）；调用方负责 close。 */
     fun stage(ctx: Context, uri: Uri): StagedPackage {
+        BackupTransaction.checkActive()
         val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
         try {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
@@ -660,7 +660,7 @@ object DataBackup {
         staged: StagedPackage,
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
-        BackupTransaction.gate.withLock {
+        BackupTransaction.withActiveProcess {
             validatePackage(ctx, staged.file)
             BackupRollback.openJournal(ctx).use { journal ->
                 importPackage(ctx, staged.file, onProgress, journal)
@@ -1283,14 +1283,32 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
+    /** 旧点可能只有删除记录（原先没有提示词）。这里只看条目类型，绝不用清单里的路径推断原工作区。 */
+    internal fun rollbackNeedsWorkspace(
+        file: File,
+        journal: File,
+    ): Boolean {
+        if (ZipFile(file).use { it.getEntry(ENTRY_WORKSPACE_PROMPT) != null }) return true
+        if (!journal.exists()) return false
+        DataInputStream(journal.inputStream().buffered()).use { input ->
+            while (true) {
+                val entry = input.nextJournalEntry() ?: return false
+                if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) return true
+            }
+        }
+    }
+
+    private fun DataInputStream.nextJournalEntry(): String? =
+        try {
+            readUTF()
+        } catch (_: EOFException) {
+            null
+        }
+
     private fun removeCreatedFiles(ctx: Context, journal: File) {
         DataInputStream(journal.inputStream().buffered()).use { input ->
             while (true) {
-                val entry = try {
-                    input.readUTF()
-                } catch (_: EOFException) {
-                    break
-                }
+                val entry = input.nextJournalEntry() ?: break
                 if (entry.startsWith(BackupCategory.PREFS_PREFIX) && entry.endsWith(".json")) {
                     val pref = entry.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                     check(PREFS_NAME.matches(pref) && pref !in PREFS) { "回滚清单包含非法设置名" }

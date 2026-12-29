@@ -2,10 +2,13 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.coda.mobileui.SettingsDetailActivity
 import com.coda.mobileui.SettingsStore
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,7 +19,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -24,6 +29,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
@@ -182,6 +188,106 @@ class BackupRollbackTest {
         assertEquals(a.absolutePath, settings.workspaceRoot)
         assertEquals(SettingsStore.MODE_LIGHT, settings.themeMode)
         assertEquals(promptA, AgentPrompt.workspaceFile(ctx))
+    }
+
+    @Test
+    fun `旧点有工作区提示词但无原目录时停止自动恢复且保留整份点`() = legacyWorkspacePoint(hadPrompt = true)
+
+    @Test
+    fun `旧点只有工作区删除记录时也不能猜测路径或让先到的新导入覆盖它`() = legacyWorkspacePoint(hadPrompt = false)
+
+    private fun legacyWorkspacePoint(hadPrompt: Boolean) {
+        val a = File(ctx.cacheDir, "workspace-A").apply { mkdirs() }
+        val b = File(ctx.cacheDir, "workspace-B").apply { mkdirs() }
+        val promptA = File(a, "AGENTS.md")
+        val promptB = File(b, "AGENTS.md").apply { writeText("B unrelated") }
+        if (hadPrompt) promptA.writeText("A original")
+        Workspaces.select(ctx, a.absolutePath)
+        staged("files/new.txt" to "keep", BackupCategory.ENTRY_WORKSPACE_PROMPT to "imported").use {
+            assertTrue(BackupRollback.create(ctx, DataBackup.categoriesInStaged(it)) is BackupRollback.Outcome.Created)
+            DataBackup.importStaged(ctx, it)
+        }
+        // 升级前的元信息没有 workspaceRoot。工作区可能已在中断的导入中切换。
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME)
+        removeWorkspaceRoot(dir)
+        val legacy =
+            listOf("rollback-point.zip", "rollback-point.json", "rollback-created.bin")
+                .associate { File(dir, it).let { file -> file to file.readBytes() } }
+        Workspaces.select(ctx, b.absolutePath)
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(BackupRollback.restore(ctx).isFailure)
+        if (hadPrompt) {
+            assertFalse(BackupRollback.recoverPending(ctx))
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+        }
+
+        // 另一路从未启动核心，第一次 create 就要隔离旧点，而且新点的提交和清理不能影响旧点。
+        staged("files/next.txt" to "next").use {
+            assertTrue(BackupRollback.create(ctx, DataBackup.categoriesInStaged(it)) is BackupRollback.Outcome.Created)
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+            DataBackup.importStaged(ctx, it)
+            assertTrue(BackupRollback.commit(ctx))
+            BackupRollback.discard(ctx)
+        }
+        assertTrue(BackupRollback.takeNotice(ctx)!!.contains("未记录原工作区"))
+        BackupRollback.ackNotice(ctx)
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertNull(BackupRollback.takeNotice(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertEquals("keep", File(ctx.filesDir, "new.txt").readText()) // 删除清单也不得提前执行
+        assertEquals("imported", promptA.readText())
+        assertEquals("B unrelated", promptB.readText())
+        assertEquals("next", File(ctx.filesDir, "next.txt").readText())
+        legacy.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
+
+        val exported = File(ctx.cacheDir, "private.zip")
+        DataBackup.export(ctx, Uri.fromFile(exported), setOf(BackupCategory.NO_BACKUP))
+        ZipFile(exported).use { zip ->
+            assertFalse(zip.entries().asSequence().any { it.name.contains(BackupRollback.DIR_NAME) })
+        }
+        staged("no-backup/${BackupRollback.DIR_NAME}/active/rollback-committed" to "1").use {
+            assertNotNull(DataBackup.validateStaged(ctx, it))
+        }
+    }
+
+    private fun removeWorkspaceRoot(dir: File) {
+        val meta = File(dir, "rollback-point.json")
+        meta.writeText(JSONObject(meta.readText()).apply { remove("workspaceRoot") }.toString())
+    }
+
+    @Test
+    fun `只需恢复全局提示词的旧点继续自动恢复`() {
+        Workspaces.select(ctx, File(ctx.cacheDir, "workspace").apply { mkdirs() }.absolutePath)
+        val global =
+            AgentPrompt.globalFile(ctx).apply {
+                parentFile!!.mkdirs()
+                writeText("original")
+            }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROMPTS)) is BackupRollback.Outcome.Created)
+        removeWorkspaceRoot(File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME))
+        global.writeText("changed")
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("original", global.readText())
+    }
+
+    @Test
+    fun `无法切换回滚目录时旧点不拦启动且不被后续清理误删`() {
+        Workspaces.select(ctx, File(ctx.cacheDir, "workspace").apply { mkdirs() }.absolutePath)
+        AgentPrompt.workspaceFile(ctx).writeText("original")
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME)
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROMPTS)) is BackupRollback.Outcome.Created)
+        removeWorkspaceRoot(dir)
+        File(dir, "active").writeText("blocked")
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        val skipped = BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) as BackupRollback.Outcome.Skipped
+        assertEquals(BackupRollback.SkipCause.OTHER, skipped.cause)
+        assertFalse(BackupRollback.commit(ctx))
+        BackupRollback.discard(ctx)
+        assertTrue(File(dir, "rollback-point.zip").isFile)
+        assertTrue(File(dir, "rollback-point.json").isFile)
+        assertFalse(File(dir, "rollback-committed").exists())
     }
 
     @Test
@@ -345,6 +451,64 @@ class BackupRollbackTest {
             resumeImport.countDown()
             commit.countDown()
             workers.shutdownNow()
+        }
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun `SettingsDetailActivity 导入收尾排队和 900ms 重启延时均拒绝新任务与已排队的核心启动`() {
+        val runtime = CoreRuntime(ctx)
+        val worker = Executors.newSingleThreadExecutor()
+        val main = shadowOf(Looper.getMainLooper())
+        var reported = false
+        var relaunched = false
+        val target = File(ctx.filesDir, "target.txt").apply { writeText("first") }
+        val export = File(ctx.cacheDir, "export.zip").apply { writeText("untouched") }
+        try {
+            staged("files/target.txt" to "second").use { second ->
+                val first =
+                    worker.submit<Boolean> {
+                        BackupTransaction.tryRun {
+                            // 模拟失败后留给新进程的回滚点。核心已在等锁，不能在旧进程里提前消费。
+                            check(BackupRollback.create(ctx, setOf(BackupCategory.USER_FILES)) is BackupRollback.Outcome.Created)
+                            runtime.start { _, _ -> }
+                            awaitWaiters(1)
+                            SettingsDetailActivity.postBackupImportCompletion("导入失败", { relaunched = true }) {
+                                reported = true
+                            }
+                        }
+                    }
+                assertTrue(first.get(30, TimeUnit.SECONDS))
+                // 事务已解锁但主线程还没运行收尾，直接导入也必须在锁内复核。
+                assertFalse(reported)
+                assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, second) }
+                assertTrue(runtime.logSnapshot().contains("应用即将重启"))
+                assertTrue(BackupRollback.isPendingRetryable(ctx))
+                assertFalse(BackupTransaction.tryRun { error("不能停掉第二次运行环境") })
+
+                main.idleFor(899, TimeUnit.MILLISECONDS)
+                assertTrue(reported)
+                assertFalse(relaunched)
+                assertFalse(BackupTransaction.tryRun { DataBackup.importStaged(ctx, second) })
+                assertFalse(BackupTransaction.tryRun { DataBackup.export(ctx, Uri.fromFile(export)) })
+                assertThrows(IllegalStateException::class.java) { DataBackup.stage(ctx, Uri.fromFile(second.file)) }
+                assertThrows(IllegalStateException::class.java) { DataBackup.export(ctx, Uri.fromFile(export)) }
+                assertThrows(IllegalStateException::class.java) { BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) }
+                assertThrows(IllegalStateException::class.java) { BackupRollback.recoverPending(ctx) }
+                assertTrue(BackupRollback.restore(ctx).isFailure)
+                assertEquals("first", target.readText())
+                assertEquals("untouched", export.readText())
+                main.idleFor(1, TimeUnit.MILLISECONDS)
+                assertTrue(relaunched)
+            }
+        } finally {
+            worker.shutdownNow()
+            runtime.stopCore()
+            // 真实进程会被 exit；测试复用同一 JVM，模拟新进程以免污染后续用例。
+            BackupTransaction::class.java
+                .getDeclaredField("relaunchPending")
+                .apply { isAccessible = true }
+                .setBoolean(null, false)
         }
     }
 

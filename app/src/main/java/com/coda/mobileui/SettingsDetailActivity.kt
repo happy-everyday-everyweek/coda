@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
@@ -58,6 +60,7 @@ import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
 import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupImportFlow
 import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.Bg
@@ -2329,10 +2332,8 @@ class SettingsDetailActivity :
                     runCatching { staged.close() }
                     return@runOnUiThread
                 }
-                val precheck =
-                    com.coda.mobileui.core.BackupImportFlow
-                        .precheck(precheckFailure)
-                if (precheck is com.coda.mobileui.core.BackupImportFlow.Precheck.Reject) {
+                val precheck = BackupImportFlow.precheck(precheckFailure)
+                if (precheck is BackupImportFlow.Precheck.Reject) {
                     staged.close()
                     snack("导入失败：${precheck.reason}（未改动任何数据）")
                     return@runOnUiThread
@@ -2394,17 +2395,10 @@ class SettingsDetailActivity :
                                 runCatching { staged.close() }
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
-                                runOnUiThread {
-                                    // 这里 stopCore() 已经跑过了：即使界面已销毁也必须
-                                    // 重启，否则核心会一直停着直到用户手动杀应用。
-                                    // 所以只在有界面时才弹 snack，relaunch 无条件安排；
-                                    // 用主线程 Handler 而不是 decorView.postDelayed：
-                                    // 销毁后 decorView 可能已无消息队列可用。
+                                postBackupImportCompletion(rollback.reason, ::relaunchApp) {
                                     if (!isFinishing && !isDestroyed) {
                                         snack("存在未完成的自动恢复，请先重启应用再导入")
                                     }
-                                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                    mainHandler.postDelayed({ relaunchApp() }, 900)
                                 }
                                 return@launchBackup
                             }
@@ -2481,21 +2475,13 @@ class SettingsDetailActivity :
                     if (succeeded || rolledBack || wroteNothing) {
                         runCatching { BackupRollback.discard(this) }
                     }
-                    runOnUiThread {
+                    postBackupImportCompletion(if (succeeded) null else err, ::relaunchApp) {
                         // 必须先把「用户自己关掉了卡片」快照下来：紧接着的 progress.dismiss()
                         // 在主线程上同步执行，而 dismiss() 会把 dismissedByUser 显式清回
                         // false（调用方主动关闭不算用户退出）。放在 dismiss 之后读，
                         // 这里永远是 false。
                         val userClosedCard = progress.dismissedByUser
                         progress.dismiss()
-                        // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
-                        // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
-                        // 走到这里说明预检已通过、运行环境已经被停过。
-                        val finish =
-                            com.coda.mobileui.core.BackupImportFlow.finish(
-                                runtimeStopped = true,
-                                importError = if (succeeded) null else err,
-                            )
                         val message =
                             when {
                                 succeeded -> "已导入，应用将重启以完全生效"
@@ -2520,14 +2506,6 @@ class SettingsDetailActivity :
                             Toast
                                 .makeText(this, message, Toast.LENGTH_LONG)
                                 .show()
-                        }
-                        if (finish is com.coda.mobileui.core.BackupImportFlow.Finish.Relaunch) {
-                            AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
-                            // 用主线程 Handler 而不是 decorView.postDelayed：导入可能跑几分钟，
-                            // 回到这里时 Activity 可能已销毁/分离，decorView 的 postDelayed
-                            // 会排进 HandlerActionQueue 等下次 attach——永不执行，核心一直停着。
-                            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                            mainHandler.postDelayed({ relaunchApp() }, 900)
                         }
                     }
                 }
@@ -5586,6 +5564,28 @@ class SettingsDetailActivity :
     )
 
     companion object {
+        /**
+         * 导入已停核心，成功、失败和因旧点中止都要重启。必须在后台事务内先封住入口，
+         * 再投递界面收尾；否则回调排队或延时期间，新任务可能写到一半就被 exit 杀掉。
+         * 用主线程 Handler 而非 decorView：进度卡关闭、Activity 销毁也不能取消重启。
+         */
+        internal fun postBackupImportCompletion(
+            importError: String?,
+            relaunch: () -> Unit,
+            report: () -> Unit,
+        ) {
+            val finish = BackupImportFlow.finish(runtimeStopped = true, importError = importError)
+            if (finish is BackupImportFlow.Finish.Relaunch) BackupTransaction.markRelaunchPending()
+            val main = Handler(Looper.getMainLooper())
+            main.post {
+                if (finish is BackupImportFlow.Finish.Relaunch) {
+                    main.postDelayed({ relaunch() }, 900)
+                    AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
+                }
+                report()
+            }
+        }
+
         const val EXTRA_PAGE = "extra_page"
 
         /** 旋转或小窗切换后要回到同一层，不能退回入口页。 */

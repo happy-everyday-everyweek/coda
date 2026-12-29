@@ -350,6 +350,8 @@ class CoreRuntime(
             // 否则可能在刚停好的运行环境里重新拉起写入方。
             BackupTransaction.gate.lock()
             try {
+                // 等锁时导入可能已决定重启：此时连启动回滚也不能在旧进程里跑。
+                BackupTransaction.checkActive()
                 check(stopGen.get() == gen) { "等待备份期间核心已停止" }
                 log(
                     "[core] start #$seq 来源: " +

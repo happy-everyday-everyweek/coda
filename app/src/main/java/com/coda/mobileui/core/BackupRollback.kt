@@ -5,9 +5,9 @@ import org.json.JSONObject
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import kotlin.concurrent.withLock
 
 /**
  * 导入前的回滚点（#1107）。
@@ -90,7 +90,13 @@ internal object BackupRollback {
         OTHER,
     }
 
-    private fun pointDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
+    private fun rollbackDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
+
+    // 只在升级遇到无法定位工作区的旧点时切换槽位。保留原来的 zip、元信息和删除清单，
+    // 不拆开搬运、不复制大文件。新旧槽都在禁止导入、导出的目录内。
+    private fun activeDir(ctx: Context): File = File(rollbackDir(ctx), "active")
+
+    private fun pointDir(ctx: Context): File = activeDir(ctx).takeIf { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) } ?: rollbackDir(ctx)
 
     private fun pointFile(ctx: Context): File = File(pointDir(ctx), FILE_NAME)
 
@@ -107,7 +113,7 @@ internal object BackupRollback {
         check(root.isAbsolute && root.canonicalFile == root && Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) {
             "回滚工作区目录已改变"
         }
-        check(!root.toPath().startsWith(pointDir(ctx).canonicalFile.toPath())) { "工作区不能位于回滚点目录" }
+        check(!root.toPath().startsWith(rollbackDir(ctx).canonicalFile.toPath())) { "工作区不能位于回滚点目录" }
         return AgentPrompt.workspaceFile(root).also {
             check(!Files.isSymbolicLink(it.toPath())) { "工作区提示词是符号链接" }
         }
@@ -143,28 +149,36 @@ internal object BackupRollback {
         importBytes: Long = 0L,
         onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
     ): Outcome {
+        BackupTransaction.checkActive()
         if (willRestore.isEmpty()) return Outcome.Skipped("包里没有可恢复的分类")
         // 上一次导入留下一个尚未消费、且可重试的回滚点（启动回滚失败时我们故意保留它）：
         // 再建新点会把它整个覆盖掉，而它对应的才是真正的导入前状态；被覆盖后
         // 万一本次又失败，回滚只会退回到「上一次的半截状态」，真正的前状态就没了。
         // 这里直接跳过建点，让用户先重启完成恢复。
-        //
-        // 判据必须是「可重试」的 pending（isPendingRetryable）而不是「磁盘上有包」：
-        // 残局（包在、元信息读不出）recoverPending 永不重试、启动路径也不会被它拦停，
-        // 若把它也算作阻塞，残局会永远把每次导入挡成 PENDING_POINT（中止并重启 →
-        // 还是残局），用户再也导不进来。
-        if (isPendingRetryable(ctx)) {
-            return Outcome.Skipped(
-                "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
-                cause = SkipCause.PENDING_POINT,
-            )
-        }
-        // 残局（包在、元信息读不出）没有任何恢复路径：清掉旧包与 meta，回到「没有
-        // 回滚点」的干净状态再建新点。清不掉时下面 rename 会覆盖 target，同样无害。
-        if (hasPoint(ctx) && !isUsable(ctx)) {
-            AppLog.w(TAG, "回滚点残局（元信息不可读），清理后继续建点")
-            runCatching { pointFile(ctx).delete() }
-            runCatching { metaFile(ctx).delete() }
+        when (pointState(ctx)) {
+            PointState.PENDING -> {
+                return Outcome.Skipped(
+                    "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
+                    cause = SkipCause.PENDING_POINT,
+                )
+            }
+
+            // 新导入可能早于首次核心启动。不能把需要人工恢复的旧点当作残局覆盖掉。
+            PointState.UNPINNED -> {
+                if (!preserveUnpinned(ctx)) {
+                    return Outcome.Skipped("无法建立独立回滚目录；已保留旧点，本次导入失败将无法自动回滚")
+                }
+            }
+
+            PointState.INCOMPLETE -> {
+                AppLog.w(TAG, "回滚点残局（元信息不可读），清理后继续建点")
+                runCatching { pointFile(ctx).delete() }
+                runCatching { metaFile(ctx).delete() }
+            }
+
+            PointState.COMMITTED, PointState.NONE -> {
+                Unit
+            }
         }
         // 先按分类估算体积，超上限就不必真的写一遍再删。
         //
@@ -219,12 +233,12 @@ internal object BackupRollback {
             }
             // 先删旧元信息再换包：两者分两次 rename，进程可能死在中间。
             // 死在「包已换新、元信息还是旧的」那一刻，旧元信息写的是上一次导入的分类，
-            // isUsable 会放行并拿错的分类去恢复——比不恢复更糟。先删掉元信息，
-            // 中间态的 isUsable 必然为 false，只会被当成残局处理。
+            // pointState 会放行并拿错的分类去恢复——比不恢复更糟。先删掉元信息，
+            // 中间态必然不是 PENDING，只会被当成残局处理。
             runCatching { metaFile(ctx).delete() }
             // 与体积闸同款 fail-closed：旧 meta 删不掉时不能继续换包。否则 rename
             // 到 target 之后、新 meta 就位之前进程若被杀，「新包 + 旧 meta」共存，
-            // isUsable 会拿旧分类去恢复新包——比不恢复更糟。旧 meta 还在就跳过建点。
+            // pointState 会拿旧分类去恢复新包——比不恢复更糟。旧 meta 还在就跳过建点。
             if (metaFile(ctx).isFile) {
                 runCatching { tmp.delete() }
                 return Outcome.Skipped("旧回滚点元信息无法清除；本次导入失败将无法自动回滚")
@@ -241,7 +255,7 @@ internal object BackupRollback {
             if (!tmp.renameTo(target)) {
                 runCatching { tmp.delete() }
                 // 旧 meta 已经在上面删掉了：target 现在若是旧包，就没有 meta 可用，
-                // isUsable 为 false → recoverPending 当残局保留 → 没有清理路径 → 泄漏。
+                // 状态为 INCOMPLETE → recoverPending 当残局保留 → 没有清理路径 → 泄漏。
                 // 既然 meta 已不在，这份 target 也救不回来；删掉，让状态回到「没有回滚点」。
                 if (!metaFile(ctx).isFile) runCatching { target.delete() }
                 return Outcome.Skipped("回滚点写入失败（无法落盘）；本次导入失败将无法自动回滚")
@@ -269,9 +283,9 @@ internal object BackupRollback {
                 // 可恢复快照；不删就是导入场景下白白占最多 2GB。
                 runCatching { target.delete() }
                 // 包已经是新的、元信息还是旧的：旧元信息写的是上一次导入的分类，
-                // 拿它去恢复会导错分类。[recoverPending] 靠 isUsable 能拦住
+                // 拿它去恢复会导错分类。[recoverPending] 靠 pointState 能拦住
                 // （分类读不出就不自动恢复）。这里再把过期元信息删掉，
-                // 让这份残局连 isUsable 都过不了：宁可当没有回滚点，
+                // 让这份残局不能进入 PENDING：宁可当没有回滚点，
                 // 也不要用错分类去恢复。
                 runCatching { metaFile(ctx).delete() }
                 return Outcome.Skipped("回滚点元信息写入失败；本次导入失败将无法自动回滚")
@@ -290,7 +304,7 @@ internal object BackupRollback {
             // 会留下一个半截的 rollback-point.json.tmp，之后没有别的路径会删它。
             runCatching { File(pointDir(ctx), "$META_NAME.tmp").delete() }
             // 例外：renameTo(target) 已经做完、偏偏 meta 写失败（比如 ENOSPC）。
-            // 这时 target 是新包、meta 却不存在：isUsable 为 false，recoverPending 走
+            // 这时 target 是新包、meta 却不存在：状态为 INCOMPLETE，recoverPending 走
             // 残局分支保留文件，之后没有任何路径会删它——最多 2GB 永久泄漏，而且
             // 「导入前状态」的回滚点也没了（新包本来就不是它）。既然没有可用的 meta，
             // 这份 target 无论新旧都救不回来：删掉，让状态回到「没有回滚点」。
@@ -305,41 +319,49 @@ internal object BackupRollback {
         }
     }
 
-    /**
-     * 包文件是否存在。
-     *
-     * 只说「有个文件」，**不代表这份回滚点可用**：它可能属于更早的一次导入，
-     * 也可能元信息没写全。要判断能不能拿来回滚请用 [create] 的返回值（本次刚建成的）
-     * 或 [isUsable]（启动时接手残留的）。故意不对外暴露，避免又有人拿它当
-     * 「可以回滚」用。
-     */
-    private fun hasPoint(ctx: Context): Boolean = pointFile(ctx).let { it.isFile && it.length() > 0 }
+    private enum class PointState { NONE, COMMITTED, INCOMPLETE, UNPINNED, PENDING }
 
-    /**
-     * 回滚点覆盖的分类；读不出时返回空集。
-     *
-     * 注意「读不出」与「确实没有回滚点」在这里都返回空集：这是面向展示的
-     * 宽松查询（界面要能用空集表示「没得选」）。要判断「有没有一份可重试的
-     * 未消费回滚点」不能用它，得用 [isPendingRetryable]。
-     */
-    fun categories(ctx: Context): Set<BackupCategory> =
-        runCatching {
-            val text = metaFile(ctx).takeIf { it.isFile }?.readText() ?: return@runCatching emptySet()
-            val arr = JSONObject(text).optJSONArray("categories") ?: return@runCatching emptySet()
-            (0 until arr.length())
-                .mapNotNull { i ->
-                    BackupCategory.entries.firstOrNull { it.key == arr.optString(i) }
-                }.toSet()
-        }.getOrDefault(emptySet())
+    private fun metadata(ctx: Context): JSONObject? = runCatching { JSONObject(metaFile(ctx).readText()) }.getOrNull()
 
-    /**
-     * 回滚点是否完整到可以拿来恢复。
-     *
-     * 两道判据缺一不可：包文件本身非空，且元信息能读出分类。少了第二道，
-     * 一个「包还在、元信息半截」的残局会被当成可用回滚点，恢复时才发现
-     * 它覆盖的是哪几类都不知道——那比不恢复更糟。
-     */
-    private fun isUsable(ctx: Context): Boolean = hasPoint(ctx) && categories(ctx).isNotEmpty()
+    private fun categories(meta: JSONObject?): Set<BackupCategory> {
+        val arr = meta?.optJSONArray("categories") ?: return emptySet()
+        return (0 until arr.length())
+            .mapNotNull { i ->
+                BackupCategory.entries.firstOrNull { it.key == arr.optString(i) }
+            }.toSet()
+    }
+
+    fun categories(ctx: Context): Set<BackupCategory> = categories(metadata(ctx))
+
+    /** 先判整份点能否自动恢复，再允许删除清单或导回任一条目，不能在半途才发现缺少工作区。 */
+    private fun pointState(ctx: Context): PointState {
+        val file = pointFile(ctx)
+        if (!file.isFile || file.length() == 0L) return PointState.NONE
+        if (commitFile(ctx).isFile) return PointState.COMMITTED
+        val meta = metadata(ctx) ?: return PointState.INCOMPLETE
+        val covered = categories(meta)
+        if (covered.isEmpty()) return PointState.INCOMPLETE
+        // 旧点的 PROMPTS 也可能只含全局提示词。只隔离实际要重写或删除工作区提示词的点；
+        // 有固定目标但目录暂不可用（或被换成链接）仍是可重试的恢复失败。
+        if (BackupCategory.PROMPTS in covered && meta.isNull(WORKSPACE_ROOT)) {
+            try {
+                if (DataBackup.rollbackNeedsWorkspace(file, journalFile(ctx))) return PointState.UNPINNED
+            } catch (e: IOException) {
+                // 不能排除需要写工作区，按缺少定位信息保留，不让旧点的读取错误中断新导入。
+                AppLog.w(TAG, "无法检查旧点的工作区记录：${e.message}")
+                return PointState.UNPINNED
+            }
+        }
+        return PointState.PENDING
+    }
+
+    private fun preserveUnpinned(ctx: Context): Boolean {
+        val notice = "上次导入未完成，旧回滚点未记录原工作区，无法自动恢复；已保留完整回滚点供人工恢复"
+        AppLog.w(TAG, notice)
+        rememberNotice(ctx, notice)
+        // mkdir 是唯一的切换点。失败时原槽仍不可重试，commit/discard 也不能改它。
+        return activeDir(ctx).mkdir()
+    }
 
     /**
      * 是否有一份**可重试**的未消费回滚点：包与元信息完整、且尚未打完成标记。
@@ -350,7 +372,7 @@ internal object BackupRollback {
      */
     @Synchronized
     fun isPendingRetryable(ctx: Context): Boolean =
-        runCatching { isUsable(ctx) && !commitFile(ctx).isFile }.getOrElse {
+        runCatching { pointState(ctx) == PointState.PENDING }.getOrElse {
             AppLog.w(TAG, "判断可重试回滚点时读不出状态：${it.message}")
             false
         }
@@ -368,10 +390,11 @@ internal object BackupRollback {
         onProgress: DataBackup.ProgressListener = DataBackup.NO_PROGRESS,
     ): Result<Int> =
         runCatching {
+            BackupTransaction.checkActive()
             // 只查 isFile 不够：包在而元信息读不出的「残局」也能通过，那样会拿
             // 一份分类未知的包去覆盖用户数据。recoverPending 目前挡在前面，
             // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
-            if (!isUsable(ctx)) throw IllegalStateException("回滚点不可用（包缺失或元信息不完整）")
+            check(pointState(ctx) == PointState.PENDING) { "回滚点不可用（包缺失、元信息不完整或已提交）" }
             val file = pointFile(ctx)
             DataBackup.importLocal(ctx, file, onProgress, journalFile(ctx))
         }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }
@@ -379,6 +402,7 @@ internal object BackupRollback {
     /** 删除回滚点（导入成功、或回滚完成后调用）。 */
     @Synchronized
     fun discard(ctx: Context) {
+        if (pointState(ctx) == PointState.UNPINNED) return
         runCatching { pointFile(ctx).delete() }
         runCatching { metaFile(ctx).delete() }
         runCatching { journalFile(ctx).delete() }
@@ -402,6 +426,7 @@ internal object BackupRollback {
     @Synchronized
     fun commit(ctx: Context): Boolean =
         runCatching {
+            if (pointState(ctx) == PointState.UNPINNED) return false
             pointDir(ctx).mkdirs()
             commitFile(ctx).writeText("1")
             true
@@ -424,33 +449,37 @@ internal object BackupRollback {
      *
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
-    fun recoverPending(ctx: Context): Boolean = BackupTransaction.gate.withLock { recoverPendingLocked(ctx) }
+    fun recoverPending(ctx: Context): Boolean = BackupTransaction.withActiveProcess { recoverPendingLocked(ctx) }
 
     @Synchronized
     private fun recoverPendingLocked(ctx: Context): Boolean {
-        // 上次导入其实已经写完了，只是没来得及删回滚点：不能再回滚，
-        // 否则等于把一次成功的导入静默撤销。只清掉这份完好的点。
-        if (isUsable(ctx) && commitFile(ctx).isFile) {
-            AppLog.i(TAG, "回滚点对应一次已完成的导入，丢弃而不是回滚")
-            discard(ctx)
-            return false
-        }
-        // 包在、元信息读不出：这不是「没有回滚点」，而是一个残局。不能恢复
-        // （不知道覆盖了哪几类），也不能悄悄丢掉——留下并如实告知。
-        if (hasPoint(ctx) && !isUsable(ctx)) {
-            // 残局若是「上一次导入已完成、只是 discard 没跑成」留下的（元信息先删、
-            // 包后换的窗口，或元信息写失败后的清理），commit 标记还在：这时数据其实
-            // 完好，提示「无法自动恢复」会让用户以为数据丢了。按已完成处理，丢掉而已。
-            if (commitFile(ctx).isFile) {
-                AppLog.i(TAG, "残局对应一次已完成的导入，丢弃而不是告警")
+        when (pointState(ctx)) {
+            PointState.NONE -> {
+                return false
+            }
+
+            PointState.COMMITTED -> {
+                // 即使上次只删掉了元信息，只要已提交就不能回滚成功的导入。
+                AppLog.i(TAG, "回滚点对应一次已完成的导入，丢弃而不是回滚")
                 discard(ctx)
                 return false
             }
-            AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
-            rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
-            return false
+
+            PointState.INCOMPLETE -> {
+                AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
+                rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
+                return false
+            }
+
+            PointState.UNPINNED -> {
+                preserveUnpinned(ctx)
+                return false
+            }
+
+            PointState.PENDING -> {
+                Unit
+            }
         }
-        if (!isUsable(ctx)) return false
         val restoredCategories = categories(ctx)
         AppLog.i(TAG, "检测到未完成的导入（覆盖 ${restoredCategories.size} 类），开始回滚")
         val result = restore(ctx)
@@ -500,10 +529,10 @@ internal object BackupRollback {
     @Synchronized
     fun ackNotice(ctx: Context) {
         runCatching { noticeFile(ctx).delete() }
-        runCatching { File(pointDir(ctx), "$NOTICE_NAME.tmp").delete() }
+        runCatching { File(rollbackDir(ctx), "$NOTICE_NAME.tmp").delete() }
     }
 
-    private fun noticeFile(ctx: Context): File = File(pointDir(ctx), NOTICE_NAME)
+    private fun noticeFile(ctx: Context): File = File(rollbackDir(ctx), NOTICE_NAME)
 
     /** 记结论：内存 + 磁盘各一份，磁盘那份是启动失败时的唯一线索。 */
     @Synchronized
@@ -512,11 +541,11 @@ internal object BackupRollback {
         text: String,
     ) {
         lastNotice = text
-        runCatching { pointDir(ctx).mkdirs() }
+        runCatching { rollbackDir(ctx).mkdirs() }
         // 与其他持久化状态一样先写 tmp 再 rename：writeText 原地截断，进程被杀
         // 或 ENOSPC 时会在盘上留下半截 notice，下次启动原样显示给用户。
         runCatching {
-            val tmp = File(pointDir(ctx), "$NOTICE_NAME.tmp")
+            val tmp = File(rollbackDir(ctx), "$NOTICE_NAME.tmp")
             tmp.writeText(text)
             if (!tmp.renameTo(noticeFile(ctx))) {
                 runCatching { tmp.delete() }
