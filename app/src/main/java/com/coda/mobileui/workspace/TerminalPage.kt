@@ -98,6 +98,8 @@ class TerminalPage(
     private val lines = StringBuilder()
     private val pending = StringBuilder()
     private val echo = StringBuilder()
+    private var queuedLineLength = 0
+    private var clearVersion = 0
 
     // 每次启动用独立的所有者，异步回调只认当前这一个。
     private val lifecycle = TerminalLifecycle()
@@ -476,7 +478,7 @@ class TerminalPage(
         }
         when (event.keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                submitLine()
+                typeText("\n")
                 // 修饰键只作用一次（OCR low #828）：回车也要消费，
                 // 否则键位一直亮着，并且会悄悄改掉下一次输入。
                 consumeModifiers()
@@ -590,47 +592,64 @@ class TerminalPage(
         if (ctrlArmed || altArmed) setModifiers(false, false)
     }
 
-    /** 键入字符：写进会话，同时在本地回显，没有伪终端时才看得到自己打了什么。 */
+    /** 一次 IME 提交只入队一次。按包含待写入内容的行长判断退格，不能等回显才接收下一个键。 */
     private fun typeText(text: String) {
+        if (text.length > TerminalSession.MAX_INPUT_BYTES) {
+            appendNote("输入过长，这次输入没有发送。")
+            return
+        }
+        var lineLength = queuedLineLength
+        val input =
+            buildString(text.length) {
+                var i = 0
+                while (i < text.length) {
+                    val code = text.codePointAt(i)
+                    i += Character.charCount(code)
+                    when (code) {
+                        '\u007f'.code -> {
+                            if (lineLength > 0) {
+                                append(BACKSPACE)
+                                lineLength--
+                            }
+                        }
+
+                        '\n'.code, '\r'.code -> {
+                            append('\n')
+                            lineLength = 0
+                        }
+
+                        else -> {
+                            appendCodePoint(code)
+                            if (code >= ' '.code) lineLength++
+                        }
+                    }
+                }
+            }
+        if (input.isEmpty()) return
+        val version = clearVersion
+        val accepted = writeRaw(input) { if (version == clearVersion) confirmInput(input) }
+        if (accepted) queuedLineLength = lineLength
+    }
+
+    /** 只有写成功才更新回显和转录（OCR #821），控制字符不进回显，退格按完整码点删除。 */
+    private fun confirmInput(text: String) {
         for (char in text) {
             when (char) {
                 '\u007f' -> {
-                    // 送达确认后才缩回显（OCR r10）：写失败时 shell 没收到 DEL，
-                    // 本地先删会让回显与行缓冲错位。
-                    if (echo.isNotEmpty() && writeRaw("\u007f")) {
-                        echo.deleteCharAt(echo.length - 1)
-                    }
+                    if (echo.isNotEmpty()) echo.setLength(Character.offsetByCodePoints(echo, echo.length, -1))
                 }
 
-                '\n', '\r' -> {
-                    submitLine()
+                '\n' -> {
+                    lines.append(PROMPT).append(echo).append('\n')
+                    bodyDirty = true
+                    echo.setLength(0)
                 }
 
                 else -> {
-                    // 送达失败不进回显（OCR #821）：否则转录显示打过的字，
-                    // 实际没人收，退格还会按错误的长度发 DEL。
-                    // 控制字符只送会话、不进回显（OCR r1 high）：typeText 是本地回显
-                    // API，把 TAB/ESC 追进 echo 后，退格 DEL 数量与转录就对不上。
-                    if (writeRaw(char.toString()) && char >= ' ') echo.append(char)
+                    if (char >= ' ') echo.append(char)
                 }
             }
         }
-        cursorOn = true
-        render()
-    }
-
-    private fun submitLine() {
-        val command = echo.toString()
-        // 先确认能送达再提交转录（OCR #821）：会话未就绪时旧实现
-        // 已把 PROMPT+echo 写进 lines 并清空 echo，幻影命令行留在转录里，
-        // 用户输入不可恢复也无法重试。
-        if (!writeRaw("\n")) {
-            // 保留 echo 原样，用户可继续编辑或重发。
-            return
-        }
-        lines.append(PROMPT).append(command).append('\n')
-        bodyDirty = true
-        echo.setLength(0)
         cursorOn = true
         render()
     }
@@ -734,6 +753,8 @@ class TerminalPage(
     }
 
     private fun clear() {
+        clearVersion++
+        queuedLineLength = 0
         lines.setLength(0)
         bodyDirty = true
         pending.setLength(0)
@@ -741,17 +762,31 @@ class TerminalPage(
         render()
     }
 
-    /** 写入会话；返回是否真正送达（OCR #821）：调用方据此决定要不要提交回显。 */
-    private fun writeRaw(text: String): Boolean {
+    /** 所有输入共用同一个 FIFO。返回是否入队，实际写成功后才在主线程提交回显。 */
+    private fun writeRaw(
+        text: String,
+        onSuccess: (() -> Unit)? = null,
+    ): Boolean {
         val owner = attached
         if (owner == null) {
             // 会话没起来或已结束时，输入仍会回显但根本没人收，用户以为命令发出去了（#568）。
             appendNote("会话尚未就绪或已结束，这次输入没有发送。")
             return false
         }
-        if (owner.write(text)) return true
-        appendNote("写入失败，会话可能已经结束。")
-        return false
+        val accepted =
+            owner.enqueue(text) { sent ->
+                if (sent && onSuccess == null) return@enqueue
+                main.post {
+                    if (attached !== owner || owner.process == null) return@post
+                    if (sent) {
+                        onSuccess?.invoke()
+                    } else {
+                        appendNote("写入失败，已取消排队中的输入，请重开会话。")
+                    }
+                }
+            }
+        if (!accepted) appendNote("输入过长、队列已满或会话不可写，这次输入没有发送。")
+        return accepted
     }
 
     // ---------------------------------------------------------------- 输出

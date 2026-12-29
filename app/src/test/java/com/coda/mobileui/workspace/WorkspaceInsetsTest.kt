@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -37,9 +39,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -143,15 +148,73 @@ class WorkspaceInsetsTest {
         assertTrue(node.boundsInRoot.bottom in 1f..bottom)
     }
 
-    @Test
-    @OptIn(ExperimentalTestApi::class)
-    fun terminalHardwareKeyPolicyKeepsBackUnhandledAndPairsHandledActions() {
+    private fun terminalWithShell(shell: TerminalSessionTest.Shell): TerminalPage {
         val terminal = TerminalPage(host(), JSONObject())
-        val shell = TerminalSessionTest.Shell()
         val lifecycle = ReflectionHelpers.getField<TerminalLifecycle>(terminal, "lifecycle")
         val session = checkNotNull(lifecycle.open())
         session.start { shell }
         ReflectionHelpers.setField(terminal, "attached", session)
+        return terminal
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun terminalPasteAndFollowingKeysShareOneOrderedWriterAndEchoOnlyAfterFlush() {
+        val release = CountDownLatch(1)
+        val shell = TerminalSessionTest.Shell(onFlush = { check(release.await(10, TimeUnit.SECONDS)) })
+        val terminal = terminalWithShell(shell)
+        try {
+            compose.setContent { terminal.TerminalContent() }
+            val input = compose.onNode(hasSetTextAction())
+            val paste = "echo 😀𠮷\nx🙂"
+            input.performTextInput(paste)
+            input.performKeyInput {
+                keyDown(Key.Backspace)
+                keyUp(Key.Backspace)
+            }
+            compose.runOnIdle { terminal.onMenuItem("发送中断") }
+            input.performKeyInput {
+                keyDown(Key.Enter)
+                keyUp(Key.Enter)
+            }
+            compose.onNodeWithText("echo 😀𠮷", substring = true).assertDoesNotExist()
+            release.countDown()
+            compose.waitUntil(5_000) {
+                compose.onAllNodesWithText("› echo 😀𠮷\n› x\n").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals("$paste\u007f\u0003\n", shell.getOutputStream().toString("UTF-8"))
+            assertEquals(4, shell.flushes.get())
+        } finally {
+            release.countDown()
+            terminal.onClosed()
+        }
+        shell.assertReleased()
+    }
+
+    @Test
+    fun terminalFailedPasteReportsFailureWithoutCommittingTheCommand() {
+        val shell = TerminalSessionTest.Shell(failFlush = true)
+        val terminal = terminalWithShell(shell)
+        try {
+            compose.setContent { terminal.TerminalContent() }
+            compose.onNode(hasSetTextAction()).performTextInput("echo failed\n")
+            compose.waitUntil(5_000) {
+                // appendNote 的延迟渲染走 Android Handler，而不是 Compose 的帧时钟。
+                shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+                compose.onAllNodesWithText("写入失败", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("echo failed", substring = true).assertDoesNotExist()
+        } finally {
+            terminal.onClosed()
+        }
+        shell.assertReleased()
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun terminalHardwareKeyPolicyKeepsBackUnhandledAndPairsHandledActions() {
+        val shell = TerminalSessionTest.Shell()
+        val terminal = terminalWithShell(shell)
         val passed = mutableListOf<Pair<Int, Int>>()
         compose.setContent {
             Box(
@@ -173,6 +236,7 @@ class WorkspaceInsetsTest {
             listOf(KeyEvent.KEYCODE_BACK to KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK to KeyEvent.ACTION_UP),
             passed,
         )
+        compose.waitUntil(5_000) { shell.flushes.get() == 4 }
         assertEquals("a\u007f\n\n", shell.getOutputStream().toString("UTF-8"))
         terminal.onClosed()
         shell.assertReleased()
