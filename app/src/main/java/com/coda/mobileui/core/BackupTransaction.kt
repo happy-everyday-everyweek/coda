@@ -12,7 +12,7 @@ internal object BackupTransaction {
     val gate = ReentrantLock(true)
 
     // 导入结束后进程内的缓存已过期。只在持锁时置位，直到进程真正退出也不能放行；
-    // volatile 让锁外的暂存也能尽早拒绝，所有实际写入仍须在拿到锁后再检查一次。
+    // volatile 让锁外的状态检查也能尽早拒绝；暂存和实际写入都要先拿锁再检查。
     @Volatile
     private var relaunchPending = false
 

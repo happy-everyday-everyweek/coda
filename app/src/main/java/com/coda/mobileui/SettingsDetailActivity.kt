@@ -1818,7 +1818,7 @@ class SettingsDetailActivity :
      * 选完文件后先展示「这个包会覆盖什么」再确认（#732）。
      *
      * 部分包只含设置或提示词，用户必须明确知道哪些分类会被覆盖、哪些不动。
-     * 读分类要把包落到临时文件，放后台做。
+     * 分类预览只在后台流式读取，确认导入后才在事务内暂存。
      */
     private fun confirmImportCategories(uri: Uri) {
         snack("正在读取包内容…")
@@ -2135,28 +2135,31 @@ class SettingsDetailActivity :
         primaryAction("知道了") { it.dismiss() }
     }
 
-    /** 从停写入方到导出完成 / 导入提交或回滚，全程持有事务锁，关卡片不释放。 */
-    private fun launchBackup(
+    private fun stopBackupWriters(controller: ZController) {
+        runCatching { WorkBuddyGateway.stop() }
+        runCatching { ProxyHost.stop() }
+        runCatching { controller.runtime.stopCore() }
+    }
+
+    private fun backupBusy(progress: BackupProgressSheet) {
+        progress.dismiss()
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) snack("正在备份、恢复或启动核心，请稍后再试")
+        }
+    }
+
+    private fun launchExport(
         progress: BackupProgressSheet,
-        staged: DataBackup.StagedPackage? = null,
         job: (ZController) -> Unit,
     ) {
         val controller = ZController.get(this)
         Thread {
             val ran =
                 BackupTransaction.tryRun {
-                    runCatching { WorkBuddyGateway.stop() }
-                    runCatching { ProxyHost.stop() }
-                    runCatching { controller.runtime.stopCore() }
+                    stopBackupWriters(controller)
                     job(controller)
                 }
-            if (!ran) {
-                staged?.close()
-                progress.dismiss()
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) snack("正在备份、恢复或启动核心，请稍后再试")
-                }
-            }
+            if (!ran) backupBusy(progress)
         }.start()
     }
 
@@ -2180,7 +2183,7 @@ class SettingsDetailActivity :
             }
         val progress = BackupProgressSheet(this, "导出数据", subtitle).show()
         progress.indeterminate("正在统计条目…")
-        launchBackup(progress) { controller ->
+        launchExport(progress) { controller ->
             val result =
                 runCatching {
                     DataBackup.export(this, uri, selected) { p -> reportProgress(progress, p, "正在打包") }
@@ -2301,52 +2304,34 @@ class SettingsDetailActivity :
     }
 
     private fun doImportBackup(uri: Uri) {
-        snack("导入")
-        // 先在后台做预检：一个损坏或不受支持的包，不该先把核心停下来。
+        // 暂存也可能耗时几分钟。先在主线程展示卡片，后台事务就不必为了显示进度交出临时包。
+        val progress =
+            BackupProgressSheet(
+                this,
+                "导入数据",
+                "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
+            ).show()
+        progress.indeterminate("正在读取并校验备份…")
+        val controller = ZController.get(this)
         Thread {
-            // 暂存一次（OCR #823）：validate(uri)+import(uri) 各自落盘会把
-            // 多 GB 的包拷两遍。staged 在导入线程 finally 里 close；预检
-            // 失败路径也要 close，不能让临时文件活过进程。
-            val staged =
-                runCatching {
-                    com.coda.mobileui.core.DataBackup
-                        .stage(this, uri)
-                }.getOrElse {
-                    runOnUiThread {
-                        // stage 可能拷贝几 GB：回到主线程时界面可能已销毁，snack() 会落空。
-                        if (!isFinishing && !isDestroyed) {
-                            snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）")
-                        } else {
-                            AppLog.w("SettingsDetail", "导入暂存失败（界面已销毁）：${it.message}")
+            val ran =
+                BackupImportFlow.tryImport(
+                    this,
+                    uri,
+                    onRejected = { reason ->
+                        progress.dismiss()
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                snack("导入失败：$reason（未改动任何数据）")
+                            } else {
+                                AppLog.w("SettingsDetail", "导入预检失败（界面已销毁）：$reason")
+                            }
                         }
-                    }
-                    return@Thread
-                }
-            val precheckFailure =
-                com.coda.mobileui.core.DataBackup
-                    .validateStaged(this, staged)
-            runOnUiThread {
-                // 后台物化/预检可能耗时很久，回来时 Activity 可能已结束（用户退出了）。
-                // 不守卫的话这里会往已销毁的窗口 show 卡片，或泄漏 staged。
-                if (isFinishing || isDestroyed) {
-                    runCatching { staged.close() }
-                    return@runOnUiThread
-                }
-                val precheck = BackupImportFlow.precheck(precheckFailure)
-                if (precheck is BackupImportFlow.Precheck.Reject) {
-                    staged.close()
-                    snack("导入失败：${precheck.reason}（未改动任何数据）")
-                    return@runOnUiThread
-                }
-                // 进度卡片（#1107）：导入是边解压边覆盖，几百 MB 的包要跑几分钟。
-                // 副标题必须先说清回滚点的代价——它占等量存储，用户有权在开始前知道。
-                val progress =
-                    BackupProgressSheet(
-                        this,
-                        "导入数据",
-                        "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
-                    ).show()
-                launchBackup(progress, staged) {
+                    },
+                ) { staged ->
+                    // 预检未通过或预检期间已退出页面，不停运行环境，不写入数据。
+                    if (isFinishing || isDestroyed) return@tryImport
+                    stopBackupWriters(controller)
                     // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
                     // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
                     //
@@ -2390,9 +2375,8 @@ class SettingsDetailActivity :
                             // 用类型化的 cause 判，不匹配文案：文案改一个字，这里就会
                             // 从「中止」悄悄退化成「照常继续」。
                             if (rollback.cause == BackupRollback.SkipCause.PENDING_POINT) {
-                                // staged 是物化出来的整包副本（可能几个 GB），
-                                // 正常路径靠下面 import 的 finally 关掉；这条早退必须自己关。
-                                runCatching { staged.close() }
+                                // 先释放多 GB 的副本，再投递延时重启。
+                                staged.close()
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
                                 postBackupImportCompletion(rollback.reason, ::relaunchApp) {
@@ -2400,7 +2384,7 @@ class SettingsDetailActivity :
                                         snack("存在未完成的自动恢复，请先重启应用再导入")
                                     }
                                 }
-                                return@launchBackup
+                                return@tryImport
                             }
                             // 没有回滚点也允许继续，但必须在开始前说清后果。
                             progress.log("未建回滚点：${rollback.reason}", emphasis = true)
@@ -2509,7 +2493,7 @@ class SettingsDetailActivity :
                         }
                     }
                 }
-            }
+            if (!ran) backupBusy(progress)
         }.start()
     }
 

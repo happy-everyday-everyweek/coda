@@ -412,11 +412,9 @@ object DataBackup {
         uri: Uri,
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
-        BackupTransaction.withActiveProcess {
-            withPackage(ctx, uri) { packageFile ->
-                validatePackage(ctx, packageFile)
-                importPackage(ctx, packageFile, onProgress)
-            }
+        withPackage(ctx, uri) { packageFile ->
+            validatePackage(ctx, packageFile)
+            importPackage(ctx, packageFile, onProgress)
         }
 
     /** 把 Uri 复制到私有临时文件后交给 [block]，结束时一定删掉临时文件。 */
@@ -424,30 +422,7 @@ object DataBackup {
         ctx: Context,
         uri: Uri,
         block: (File) -> T,
-    ): T {
-        // manifest 可能在包尾，不能在解压流里读到一半才开始写，所以先落盘。
-        val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
-        try {
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(packageFile).use { output ->
-                    // 边拷边判上限（OCR #823）：无上限 copyTo 会把多 GB 的包
-                    // 整个灌进内部存储，恰好耗尽 MAX_TOTAL_BYTES 要保护的空间。
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
-                        output.write(buffer, 0, read)
-                    }
-                }
-            } ?: throw IllegalStateException("无法读取备份文件")
-            return block(packageFile)
-        } finally {
-            packageFile.delete()
-        }
-    }
+    ): T = BackupTransaction.withActiveProcess { stage(ctx, uri).use { block(it.file) } }
 
     /**
      * 暂存一次供预检与导入复用（OCR #823）：validate(uri)+import(uri) 各自
@@ -462,13 +437,18 @@ object DataBackup {
         }
     }
 
-    /** 把 Uri 落到私有临时文件（限长）；调用方负责 close。 */
-    fun stage(ctx: Context, uri: Uri): StagedPackage {
+    /** 只能在事务内暂存并用完后关闭，不能把整个包交给另一个线程等锁。 */
+    internal fun stage(
+        ctx: Context,
+        uri: Uri,
+    ): StagedPackage {
         BackupTransaction.checkActive()
+        check(BackupTransaction.gate.isHeldByCurrentThread) { "暂存备份前须先取得事务锁" }
         val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
         try {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(packageFile).use { output ->
+                    // 边拷边判上限（OCR #823）：不能先把多 GB 的包灌进内部存储。
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
                     while (true) {
@@ -690,7 +670,7 @@ object DataBackup {
                     throw IllegalStateException("备份包含非法路径")
                 }
                 if (entry.size > MAX_FILE_BYTES) throw IllegalStateException("备份条目过大：$name")
-                if (entry.size > MAX_TEXT_BYTES && !isFileEntry(name) && BackupCategory.of(name) != null) {
+                if (isOversizedText(entry)) {
                     throw IllegalStateException("备份文本条目过大：$name")
                 }
                 // 导入侧也不能碰回滚点目录（#1107）：no-backup/ 是允许写入的区域，
@@ -877,6 +857,9 @@ object DataBackup {
         name.startsWith(BackupCategory.FILES_PREFIX) ||
             name.startsWith(BackupCategory.DATABASES_PREFIX) ||
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX)
+
+    private fun isOversizedText(entry: ZipEntry): Boolean =
+        entry.size > MAX_TEXT_BYTES && !isFileEntry(entry.name) && BackupCategory.of(entry.name) != null
 
     private fun importPackage(
         ctx: Context,
@@ -1283,17 +1266,26 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
-    /** 旧点可能只有删除记录（原先没有提示词）。这里只看条目类型，绝不用清单里的路径推断原工作区。 */
-    internal fun rollbackNeedsWorkspace(
+    /** 只读中央目录，不解压超大文本；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
+    internal fun legacyRollbackProblem(
         file: File,
-        journal: File,
-    ): Boolean {
-        if (ZipFile(file).use { it.getEntry(ENTRY_WORKSPACE_PROMPT) != null }) return true
-        if (!journal.exists()) return false
-        DataInputStream(journal.inputStream().buffered()).use { input ->
+        unpinnedJournal: File?,
+    ): String? {
+        val missingWorkspace = "未记录原工作区"
+        ZipFile(file).use { zip ->
+            if (unpinnedJournal != null && zip.getEntry(ENTRY_WORKSPACE_PROMPT) != null) return missingWorkspace
+            for (entry in zip.entries()) {
+                if (entry.isDirectory) continue
+                if (isOversizedText(entry) || (entry.name in BackupCategory.ALWAYS && entry.size > MAX_TEXT_BYTES)) {
+                    return "文本条目过大（超过 ${formatBytes(MAX_TEXT_BYTES.toLong())}）"
+                }
+            }
+        }
+        if (unpinnedJournal == null || !unpinnedJournal.exists()) return null
+        DataInputStream(unpinnedJournal.inputStream().buffered()).use { input ->
             while (true) {
-                val entry = input.nextJournalEntry() ?: return false
-                if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) return true
+                val entry = input.nextJournalEntry() ?: return null
+                if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) return missingWorkspace
             }
         }
     }

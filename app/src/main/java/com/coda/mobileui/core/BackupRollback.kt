@@ -49,6 +49,7 @@ internal object BackupRollback {
      */
     private const val META_NAME = "rollback-point.json"
     private const val WORKSPACE_ROOT = "workspaceRoot"
+    private const val BOUNDED_TEXT = "boundedText"
 
     /**
      * 回滚点体积上限。
@@ -92,7 +93,7 @@ internal object BackupRollback {
 
     private fun rollbackDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
 
-    // 只在升级遇到无法定位工作区的旧点时切换槽位。保留原来的 zip、元信息和删除清单，
+    // 只在升级遇到需要人工恢复的旧点时切换槽位。保留原来的 zip、元信息和删除清单，
     // 不拆开搬运、不复制大文件。新旧槽都在禁止导入、导出的目录内。
     private fun activeDir(ctx: Context): File = File(rollbackDir(ctx), "active")
 
@@ -155,8 +156,8 @@ internal object BackupRollback {
         // 再建新点会把它整个覆盖掉，而它对应的才是真正的导入前状态；被覆盖后
         // 万一本次又失败，回滚只会退回到「上一次的半截状态」，真正的前状态就没了。
         // 这里直接跳过建点，让用户先重启完成恢复。
-        when (pointState(ctx)) {
-            PointState.PENDING -> {
+        when (val state = pointState(ctx)) {
+            PointState.Pending -> {
                 return Outcome.Skipped(
                     "存在上次未完成导入的回滚点，请先重启应用完成自动恢复；本次导入失败将无法自动回滚",
                     cause = SkipCause.PENDING_POINT,
@@ -164,19 +165,19 @@ internal object BackupRollback {
             }
 
             // 新导入可能早于首次核心启动。不能把需要人工恢复的旧点当作残局覆盖掉。
-            PointState.UNPINNED -> {
-                if (!preserveUnpinned(ctx)) {
+            is PointState.Manual -> {
+                if (!preserveLegacy(ctx, state)) {
                     return Outcome.Skipped("无法建立独立回滚目录；已保留旧点，本次导入失败将无法自动回滚")
                 }
             }
 
-            PointState.INCOMPLETE -> {
+            PointState.Incomplete -> {
                 AppLog.w(TAG, "回滚点残局（元信息不可读），清理后继续建点")
                 runCatching { pointFile(ctx).delete() }
                 runCatching { metaFile(ctx).delete() }
             }
 
-            PointState.COMMITTED, PointState.NONE -> {
+            PointState.Committed, PointState.None -> {
                 Unit
             }
         }
@@ -273,6 +274,7 @@ internal object BackupRollback {
                     .put("createdAt", System.currentTimeMillis())
                     .put("bytes", bytes)
                     .put("categories", BackupCategory.toJson(willRestore))
+                    .put(BOUNDED_TEXT, true)
                     .put(WORKSPACE_ROOT, workspacePrompt?.parent)
                     .toString(),
             )
@@ -319,7 +321,19 @@ internal object BackupRollback {
         }
     }
 
-    private enum class PointState { NONE, COMMITTED, INCOMPLETE, UNPINNED, PENDING }
+    private sealed interface PointState {
+        data object None : PointState
+
+        data object Committed : PointState
+
+        data object Incomplete : PointState
+
+        data class Manual(
+            val reason: String,
+        ) : PointState
+
+        data object Pending : PointState
+    }
 
     private fun metadata(ctx: Context): JSONObject? = runCatching { JSONObject(metaFile(ctx).readText()) }.getOrNull()
 
@@ -336,27 +350,33 @@ internal object BackupRollback {
     /** 先判整份点能否自动恢复，再允许删除清单或导回任一条目，不能在半途才发现缺少工作区。 */
     private fun pointState(ctx: Context): PointState {
         val file = pointFile(ctx)
-        if (!file.isFile || file.length() == 0L) return PointState.NONE
-        if (commitFile(ctx).isFile) return PointState.COMMITTED
-        val meta = metadata(ctx) ?: return PointState.INCOMPLETE
+        if (!file.isFile || file.length() == 0L) return PointState.None
+        if (commitFile(ctx).isFile) return PointState.Committed
+        val meta = metadata(ctx) ?: return PointState.Incomplete
         val covered = categories(meta)
-        if (covered.isEmpty()) return PointState.INCOMPLETE
-        // 旧点的 PROMPTS 也可能只含全局提示词。只隔离实际要重写或删除工作区提示词的点；
-        // 有固定目标但目录暂不可用（或被换成链接）仍是可重试的恢复失败。
-        if (BackupCategory.PROMPTS in covered && meta.isNull(WORKSPACE_ROOT)) {
+        if (covered.isEmpty()) return PointState.Incomplete
+        // 旧版 putText 没有限长；即使只恢复全局提示词，也可能永远过不了预检。
+        // 新点已在写出时限长，不必每次查状态都扫描中央目录。缺少工作区的点仍须查删除清单。
+        val unpinned = BackupCategory.PROMPTS in covered && meta.isNull(WORKSPACE_ROOT)
+        if (unpinned || !meta.optBoolean(BOUNDED_TEXT)) {
             try {
-                if (DataBackup.rollbackNeedsWorkspace(file, journalFile(ctx))) return PointState.UNPINNED
+                DataBackup.legacyRollbackProblem(file, if (unpinned) journalFile(ctx) else null)?.let {
+                    return PointState.Manual(it)
+                }
             } catch (e: IOException) {
-                // 不能排除需要写工作区，按缺少定位信息保留，不让旧点的读取错误中断新导入。
-                AppLog.w(TAG, "无法检查旧点的工作区记录：${e.message}")
-                return PointState.UNPINNED
+                // 无法排除写错工作区时保留供人工恢复；其余暂时的 I/O 故障仍可重试。
+                AppLog.w(TAG, "无法检查旧回滚点：${e.message}")
+                if (unpinned) return PointState.Manual("无法核对原工作区")
             }
         }
-        return PointState.PENDING
+        return PointState.Pending
     }
 
-    private fun preserveUnpinned(ctx: Context): Boolean {
-        val notice = "上次导入未完成，旧回滚点未记录原工作区，无法自动恢复；已保留完整回滚点供人工恢复"
+    private fun preserveLegacy(
+        ctx: Context,
+        state: PointState.Manual,
+    ): Boolean {
+        val notice = "上次导入未完成，旧回滚点${state.reason}，无法自动恢复；已保留完整回滚点供人工恢复"
         AppLog.w(TAG, notice)
         rememberNotice(ctx, notice)
         // mkdir 是唯一的切换点。失败时原槽仍不可重试，commit/discard 也不能改它。
@@ -372,7 +392,7 @@ internal object BackupRollback {
      */
     @Synchronized
     fun isPendingRetryable(ctx: Context): Boolean =
-        runCatching { pointState(ctx) == PointState.PENDING }.getOrElse {
+        runCatching { pointState(ctx) == PointState.Pending }.getOrElse {
             AppLog.w(TAG, "判断可重试回滚点时读不出状态：${it.message}")
             false
         }
@@ -394,7 +414,7 @@ internal object BackupRollback {
             // 只查 isFile 不够：包在而元信息读不出的「残局」也能通过，那样会拿
             // 一份分类未知的包去覆盖用户数据。recoverPending 目前挡在前面，
             // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
-            check(pointState(ctx) == PointState.PENDING) { "回滚点不可用（包缺失、元信息不完整或已提交）" }
+            check(pointState(ctx) == PointState.Pending) { "回滚点不可用（包缺失、元信息不完整或已提交）" }
             val file = pointFile(ctx)
             DataBackup.importLocal(ctx, file, onProgress, journalFile(ctx))
         }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }
@@ -402,7 +422,7 @@ internal object BackupRollback {
     /** 删除回滚点（导入成功、或回滚完成后调用）。 */
     @Synchronized
     fun discard(ctx: Context) {
-        if (pointState(ctx) == PointState.UNPINNED) return
+        if (pointState(ctx) is PointState.Manual) return
         runCatching { pointFile(ctx).delete() }
         runCatching { metaFile(ctx).delete() }
         runCatching { journalFile(ctx).delete() }
@@ -426,7 +446,7 @@ internal object BackupRollback {
     @Synchronized
     fun commit(ctx: Context): Boolean =
         runCatching {
-            if (pointState(ctx) == PointState.UNPINNED) return false
+            if (pointState(ctx) is PointState.Manual) return false
             pointDir(ctx).mkdirs()
             commitFile(ctx).writeText("1")
             true
@@ -453,30 +473,30 @@ internal object BackupRollback {
 
     @Synchronized
     private fun recoverPendingLocked(ctx: Context): Boolean {
-        when (pointState(ctx)) {
-            PointState.NONE -> {
+        when (val state = pointState(ctx)) {
+            PointState.None -> {
                 return false
             }
 
-            PointState.COMMITTED -> {
+            PointState.Committed -> {
                 // 即使上次只删掉了元信息，只要已提交就不能回滚成功的导入。
                 AppLog.i(TAG, "回滚点对应一次已完成的导入，丢弃而不是回滚")
                 discard(ctx)
                 return false
             }
 
-            PointState.INCOMPLETE -> {
+            PointState.Incomplete -> {
                 AppLog.w(TAG, "回滚点元信息不可读，保留文件但不自动恢复")
                 rememberNotice(ctx, "上次导入未完成，但回滚点信息不完整，无法自动恢复；已保留文件")
                 return false
             }
 
-            PointState.UNPINNED -> {
-                preserveUnpinned(ctx)
+            is PointState.Manual -> {
+                preserveLegacy(ctx, state)
                 return false
             }
 
-            PointState.PENDING -> {
+            PointState.Pending -> {
                 Unit
             }
         }

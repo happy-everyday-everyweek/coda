@@ -22,6 +22,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import java.io.ByteArrayInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
@@ -58,6 +60,11 @@ class BackupRollbackTest {
     // 冷启动时同样必须丢掉这两个对象，不能调用被测的回滚刷新逻辑来模拟重启。
     @After
     fun resetProcessCaches() {
+        // 真实进程会被 exit；测试复用同一 JVM，模拟新进程以免污染后续用例。
+        BackupTransaction::class.java
+            .getDeclaredField("relaunchPending")
+            .apply { isAccessible = true }
+            .setBoolean(null, false)
         SettingsStore::class.java
             .getDeclaredField("instance")
             .apply { isAccessible = true }
@@ -269,6 +276,67 @@ class BackupRollbackTest {
         assertTrue(BackupRollback.isPendingRetryable(ctx))
         assertTrue(BackupRollback.recoverPending(ctx))
         assertEquals("original", global.readText())
+    }
+
+    @Test
+    fun `旧点只有超限全局提示词时保留整份点但不拦启动和下次导入`() = oversizedLegacyPoint(startFirst = true)
+
+    @Test
+    fun `核心启动前的新导入也不会覆盖超限的旧回滚点`() = oversizedLegacyPoint(startFirst = false)
+
+    @Test
+    fun `旧版非提示词文本条目超限时也保留供人工恢复`() = oversizedLegacyPoint(startFirst = true, entry = BackupCategory.ENTRY_PROVIDER_CONFIG)
+
+    private fun oversizedLegacyPoint(
+        startFirst: Boolean,
+        entry: String = BackupCategory.ENTRY_GLOBAL_PROMPT,
+    ) {
+        val workspace = File(ctx.cacheDir, "workspace").apply { mkdirs() }
+        Workspaces.select(ctx, workspace.absolutePath)
+        val unrelated = AgentPrompt.workspaceFile(ctx).apply { writeText("unrelated") }
+        val global =
+            AgentPrompt.globalFile(ctx).apply {
+                parentFile!!.mkdirs()
+                writeText("interrupted")
+            }
+        // 旧版写点时没有文本上限。直接还原它的磁盘格式，不借用新版建点逻辑。
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val archive = File(dir, "rollback-point.zip")
+        staged(entry to "é".repeat(4 * 1024 * 1024) + "!").use {
+            assertNotNull(DataBackup.validateStaged(ctx, it))
+            it.file.copyTo(archive)
+        }
+        val meta = File(dir, "rollback-point.json")
+        meta.writeText("""{"categories":["${BackupCategory.of(entry)!!.key}"],"bytes":${archive.length()},"createdAt":1}""")
+        val journal = File(dir, "rollback-created.bin")
+        val keep = File(ctx.filesDir, "keep.txt").apply { writeText("keep") }
+        DataOutputStream(journal.outputStream()).use { it.writeUTF("files/keep.txt") }
+        val original = listOf(archive, meta, journal).associateWith { it.readBytes() }
+
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(BackupRollback.restore(ctx).isFailure)
+        assertFalse(BackupRollback.commit(ctx))
+        BackupRollback.discard(ctx)
+        if (startFirst) {
+            assertFalse(BackupRollback.recoverPending(ctx))
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+        }
+        assertEquals("interrupted", global.readText())
+        staged(BackupCategory.ENTRY_GLOBAL_PROMPT to "next").use {
+            assertTrue(BackupRollback.create(ctx, DataBackup.categoriesInStaged(it)) is BackupRollback.Outcome.Created)
+            assertEquals(1, DataBackup.importStaged(ctx, it))
+            assertTrue(BackupRollback.commit(ctx))
+            BackupRollback.discard(ctx)
+        }
+        assertTrue(BackupRollback.takeNotice(ctx)!!.contains("文本条目过大"))
+        BackupRollback.ackNotice(ctx)
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertNull(BackupRollback.takeNotice(ctx))
+        assertEquals("next", global.readText())
+        assertEquals("unrelated", unrelated.readText())
+        assertEquals("keep", keep.readText())
+        original.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
     }
 
     @Test
@@ -504,12 +572,106 @@ class BackupRollbackTest {
         } finally {
             worker.shutdownNow()
             runtime.stopCore()
-            // 真实进程会被 exit；测试复用同一 JVM，模拟新进程以免污染后续用例。
-            BackupTransaction::class.java
-                .getDeclaredField("relaunchPending")
-                .apply { isAccessible = true }
-                .setBoolean(null, false)
         }
+    }
+
+    private fun cachedImports() = ctx.cacheDir.listFiles()!!.filter { it.name.startsWith("backup-import-") && it.extension == "zip" }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    fun `两个慢导入只有第一个能暂存且其重启不会留下半包`() {
+        val main = shadowOf(Looper.getMainLooper())
+        val workers = Executors.newFixedThreadPool(2)
+        val firstPaused = CountDownLatch(1)
+        val secondPaused = CountDownLatch(1)
+        val copy = CountDownLatch(1)
+        val imported = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        var relaunched = false
+
+        // 每个源写了前 32 字节后才阻塞，保证观察到已部分落盘的暂存文件。
+        fun slowSource(
+            name: String,
+            paused: CountDownLatch,
+        ): Uri {
+            val uri = Uri.parse("content://backup/$name")
+            val bytes = staged("files/target.txt" to name).use { it.file.readBytes() }
+            shadowOf(ctx.contentResolver).registerInputStream(
+                uri,
+                object : ByteArrayInputStream(bytes) {
+                    override fun read(
+                        b: ByteArray,
+                        off: Int,
+                        len: Int,
+                    ): Int {
+                        if (pos == 0) return super.read(b, off, minOf(len, 32))
+                        paused.countDown()
+                        check(copy.await(30, TimeUnit.SECONDS))
+                        return super.read(b, off, len)
+                    }
+                },
+            )
+            return uri
+        }
+
+        val first = slowSource("first", firstPaused)
+        val second = slowSource("second", secondPaused)
+
+        fun rejectSecond() {
+            val attempt =
+                workers.submit<Boolean> {
+                    BackupImportFlow.tryImport(ctx, second, { error(it) }) { error("第二次导入不该停核心") }
+                }
+            assertFalse(attempt.get(10, TimeUnit.SECONDS))
+            assertEquals(1L, secondPaused.count)
+        }
+
+        try {
+            val active =
+                workers.submit<Boolean> {
+                    BackupImportFlow.tryImport(ctx, first, { error(it) }) { pkg ->
+                        pkg.use { assertEquals(1, DataBackup.importStaged(ctx, it)) }
+                        imported.countDown()
+                        check(finish.await(30, TimeUnit.SECONDS))
+                        SettingsDetailActivity.postBackupImportCompletion(null, { relaunched = true }) {}
+                    }
+                }
+            assertTrue(firstPaused.await(30, TimeUnit.SECONDS))
+            assertEquals(32L, cachedImports().single().length())
+            rejectSecond()
+            copy.countDown()
+            assertTrue(imported.await(30, TimeUnit.SECONDS))
+            rejectSecond() // 已写完、还没有设置重启标志时也不能开始复制
+            finish.countDown()
+            assertTrue(active.get(30, TimeUnit.SECONDS))
+            main.idleFor(899, TimeUnit.MILLISECONDS)
+            assertFalse(relaunched)
+            rejectSecond()
+            assertTrue(cachedImports().isEmpty())
+            main.idleFor(1, TimeUnit.MILLISECONDS)
+            assertTrue(relaunched)
+            assertEquals("first", File(ctx.filesDir, "target.txt").readText())
+            assertTrue(cachedImports().isEmpty())
+        } finally {
+            copy.countDown()
+            finish.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `预检失败不停核心且预检和导入早退都会清理暂存`() {
+        val invalid = Uri.fromFile(File(ctx.cacheDir, "bad.zip").apply { writeText("invalid") })
+        assertThrows(IllegalStateException::class.java) { DataBackup.stage(ctx, invalid).close() }
+        var rejected = false
+        assertTrue(BackupImportFlow.tryImport(ctx, invalid, { rejected = true }) { error("坏包不能停核心") })
+        assertTrue(rejected)
+        assertTrue(cachedImports().isEmpty())
+        val valid = File(ctx.cacheDir, "valid.zip")
+        staged("files/unused.txt" to "unused").use { it.file.copyTo(valid) }
+        assertTrue(BackupImportFlow.tryImport(ctx, Uri.fromFile(valid), { error(it) }) { assertTrue(it.file.exists()) })
+        assertTrue(cachedImports().isEmpty())
+        assertFalse(File(ctx.filesDir, "unused.txt").exists())
     }
 
     // 等到运行线程确实停在锁上再放行，不用 sleep 猜调度顺序。
