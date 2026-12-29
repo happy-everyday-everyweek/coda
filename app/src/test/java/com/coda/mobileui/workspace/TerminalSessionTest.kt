@@ -216,7 +216,7 @@ class TerminalSessionTest {
         failFlush: Boolean = false,
         onFlush: () -> Unit = {},
         private val onDestroy: () -> Unit = {},
-        output: String? = null,
+        output: InputStream? = null,
     ) : Process() {
         val reading = CountDownLatch(1)
         val flushes = AtomicInteger()
@@ -251,7 +251,7 @@ class TerminalSessionTest {
                 }
             }
 
-        private val stdout = output?.byteInputStream() ?: pipe()
+        private val stdout = output ?: pipe()
         private val stderr = pipe()
 
         override fun getInputStream(): InputStream = stdout

@@ -6,12 +6,16 @@ import android.os.Looper
 import android.os.Parcel
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performTouchInput
 import com.coda.mobileui.core.AutomationScheduler
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.CoreRuntime
 import com.coda.mobileui.core.RpcFrame
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZSessionInfo
+import com.coda.mobileui.ui.CodaTheme
+import com.coda.mobileui.ui.MainSendButton
 import com.coda.mobileui.workspace.WorkspaceActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -178,6 +182,34 @@ class MainSessionTest {
 
     private fun addFile() {
         host.ui.composerDraft.attachments += ComposerDraft.Attachment("id", "/file", "file.txt", "text/plain", 12)
+    }
+
+    @Test
+    fun failedOpenDuringSendGestureCannotStopTheRunningSession() {
+        val started = JSONObject().put("sessionId", "A").put("type", "turn.started")
+        receive(JSONObject().put("method", "session/event").put("params", started))
+        host.openSession(ZSessionInfo("B", "B", "idle", "build", 0, "/workspace/B", null))
+        host.onInputChange("only B")
+        assertEquals("B", host.ui.composerDraft.sessionId)
+        rule.setContent { CodaTheme { MainSendButton(host.ui, host::defaultSendModeIndex, host::sendMessage) } }
+        val button = rule.onNodeWithContentDescription(rule.activity.getString(R.string.send))
+        button.performTouchInput { down(center) }
+        reply("session/subscribe", JSONObject().put("message", "denied"), error = true)
+        assertTrue(host.zc.running)
+        assertEquals("A", host.ui.composerDraft.sessionId)
+        assertEquals("", host.ui.input)
+        button.performTouchInput { up() }
+        rule.waitForIdle()
+        assertTrue(calls("session/stop").isEmpty())
+        assertTrue(calls("session/send").isEmpty())
+
+        // 新手势仍可正常停止 A。
+        button.performTouchInput {
+            down(center)
+            up()
+        }
+        rule.waitForIdle()
+        assertEquals("A", calls("session/stop").single().getJSONObject("params").getString("sessionId"))
     }
 
     @Test

@@ -104,6 +104,10 @@ class TerminalPage(
     // 每次启动用独立的所有者，异步回调只认当前这一个。
     private val lifecycle = TerminalLifecycle()
     private var attached: TerminalSession? = null
+
+    // 只在主线程记账：flush 已成功但回显还在消息队列里的写入也算在内。
+    private var pendingWrites = 0
+    private var readerEnded = false
     private var refreshScheduled = false
 
     /** 是否跟随输出滚动到底部；用户往上翻时关掉。 */
@@ -705,18 +709,17 @@ class TerminalPage(
     private fun attach(owner: TerminalSession) {
         val shell = owner.process ?: return
         attached = owner
+        pendingWrites = 0
+        readerEnded = false
         statusText = null
         appendNote("会话已启动：" + host.root.absolutePath)
         primeDirectory()
         thread(name = "coda-terminal-reader", isDaemon = true) {
             readOutput(owner, shell)
             main.post {
-                // 重开后旧 reader 的 EOF 回调不能清空新会话。
-                if (owner.process !== shell) return@post
-                appendNote("会话已结束。")
-                statusText = "会话已结束"
-                owner.close()
-                attached = null
+                if (attached !== owner || owner.process !== shell) return@post
+                readerEnded = true
+                drainOutput(owner)
             }
         }
     }
@@ -736,14 +739,33 @@ class TerminalPage(
                     if (owner.process !== shell) break
                     if (owner.bufferOutput(String(buffer, 0, read))) {
                         main.post {
-                            if (owner.process !== shell) return@post
-                            appendChunk(owner.takeOutput())
+                            if (attached !== owner || owner.process !== shell) return@post
+                            drainOutput(owner)
                         }
                     }
                 }
             }
         } catch (_: IOException) {
             // 主动关闭管道也会让阻塞中的 read 抛异常，和 EOF 一样按会话身份收尾。
+        }
+    }
+
+    /** 回显或失败提示先于命令输出。等待时沿用会话的有界缓冲，不阻塞 reader。 */
+    private fun drainOutput(owner: TerminalSession) {
+        if (pendingWrites != 0) return
+        val chunk = owner.takeOutput()
+        if (chunk.isNotEmpty()) appendChunk(chunk)
+        // 自然 EOF 要等最后一次写入结算；重开和关页仍由 lifecycle 立即作废旧回调。
+        if (readerEnded) {
+            // 没有换行的最后一段输出也要排在结束提示之前，而不是留在尾部。
+            if (pending.isNotEmpty()) {
+                if (!noise(pending.toString())) lines.append(pending).append('\n')
+                pending.setLength(0)
+            }
+            appendNote("会话已结束。")
+            statusText = "会话已结束"
+            owner.close()
+            attached = null
         }
     }
 
@@ -768,24 +790,27 @@ class TerminalPage(
         onSuccess: (() -> Unit)? = null,
     ): Boolean {
         val owner = attached
-        if (owner == null) {
+        if (owner == null || readerEnded) {
             // 会话没起来或已结束时，输入仍会回显但根本没人收，用户以为命令发出去了（#568）。
             appendNote("会话尚未就绪或已结束，这次输入没有发送。")
             return false
         }
         val accepted =
             owner.enqueue(text) { sent ->
-                if (sent && onSuccess == null) return@enqueue
                 main.post {
                     if (attached !== owner || owner.process == null) return@post
                     if (sent) {
+                        pendingWrites--
                         onSuccess?.invoke()
                     } else {
+                        // 写线程失败时一次清空整个 FIFO，不再逐个回调。
+                        pendingWrites = 0
                         appendNote("写入失败，已取消排队中的输入，请重开会话。")
                     }
+                    drainOutput(owner)
                 }
             }
-        if (!accepted) appendNote("输入过长、队列已满或会话不可写，这次输入没有发送。")
+        if (accepted) pendingWrites++ else appendNote("输入过长、队列已满或会话不可写，这次输入没有发送。")
         return accepted
     }
 

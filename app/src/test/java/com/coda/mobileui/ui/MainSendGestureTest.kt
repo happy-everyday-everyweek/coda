@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -79,6 +80,21 @@ class MainSendGestureTest {
 
     // 标签与圆点在同一行垂直居中，点列与发送按钮对齐。
     private fun dot(label: String) = Offset(button().x, compose.onNodeWithText(label).fetchSemanticsNode().boundsInRoot.center.y)
+
+    @Test
+    fun replacingDraftWhileChoosingModeCancelsTheGestureEvenForTheSameSession() {
+        compose.runOnIdle { state.composerDraft = ComposerDraft("A") }
+        longPress()
+        val chat = dot("Chat")
+        compose.onRoot().performTouchInput { moveTo(chat) }
+        compose.runOnIdle { state.composerDraft = ComposerDraft("A") }
+        compose.onRoot().performTouchInput { up() }
+        compose.runOnIdle {
+            assertTrue(sent.isEmpty())
+            assertFalse(state.sendMode.visible)
+            assertFalse(state.sendCancelling)
+        }
+    }
 
     @Test
     fun sendLabelMatchesEachDisplayedRowFromEveryDefault() {

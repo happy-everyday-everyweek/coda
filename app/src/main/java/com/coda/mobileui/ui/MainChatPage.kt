@@ -1506,6 +1506,7 @@ internal fun MainSendButton(
                 }.alpha(if (state.sendEnabled) 1f else 0.4f)
                 .background(bg, CircleShape)
                 .pointerInputSend(
+                    state = state,
                     button = { button },
                     onDown = { pressed = true },
                     onMove = { point ->
@@ -1540,21 +1541,26 @@ internal fun MainSendButton(
 
 /** 移动、抬手和点列统一用窗口坐标。原指针消失、被消费或按钮已卸载都只取消。 */
 private fun Modifier.pointerInputSend(
+    state: MainUiState,
     button: () -> LayoutCoordinates?,
     onDown: () -> Unit,
     onMove: (Offset) -> Unit,
     onRelease: (point: Offset, insideButton: Boolean) -> Unit,
     onCancel: () -> Unit,
 ): Modifier =
-    pointerInput(Unit) {
+    pointerInput(state) {
         awaitEachGesture {
             val down = awaitFirstDown()
+            val draft = state.composerDraft
+            val sessionId = draft.sessionId
             onDown()
             var cancelled = false
             var completed = false
             var release = down.position
 
             fun onUp() {
+                // 打开会话失败可能换回空草稿，不能把这次发送变成停止旧会话。
+                if (state.composerDraft !== draft || draft.sessionId != sessionId) return onCancel()
                 val coords = button()
                 if (coords == null || !coords.isAttached) return onCancel()
                 val point = coords.localToWindow(release)
