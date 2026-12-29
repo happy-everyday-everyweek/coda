@@ -18,10 +18,13 @@
 
 ## 构建
 
-- JDK 17
+- JDK 17（运行单元测试还需要 JDK 21）
 - Android SDK 36
 - 构建前重建内核二进制载荷：`tools/build-core-payload.sh`，细节见 `docs/kernel-build.md`
-- `./gradlew assembleDebug`
+- `./gradlew assembleDebug` 构建 dev 预览版（`com.coda.dev`），与手动构建的 debug APK、`dev-latest` 使用相同包名。
+- `./gradlew assembleRelease` 构建正式版（`com.coda.mobile`），需要[配置正式签名](docs/build-signing.md)。
+
+两渠道可同时安装，应用私有数据和更新各自独立。它们都不会覆盖旧包 `com.coda.mobileui`；卸载旧包前请先备份需要保留的数据。
 
 ## 许可
 

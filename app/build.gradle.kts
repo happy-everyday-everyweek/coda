@@ -10,7 +10,8 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.coda.mobileui"
+        // 默认是 dev；正式版在下方按变体单独指定，两种任务一起运行也不会串包名。
+        applicationId = providers.gradleProperty("codaDevApplicationId").orElse("com.coda.dev").get()
         minSdk = 26
         targetSdk = 28
         // 版本号遵循语义化版本（SemVer）：MAJOR.MINOR.PATCH。
@@ -129,6 +130,12 @@ android {
     }
 }
 
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.applicationId.set(providers.gradleProperty("codaReleaseApplicationId").orElse("com.coda.mobile"))
+    }
+}
+
 chaquopy {
     defaultConfig {
         version = "3.12"
@@ -174,10 +181,7 @@ tasks.configureEach {
     if (pythonCoreTask.matches(name)) dependsOn(syncMaibotCore)
 }
 
-// 显式声明构建工具链，不再依赖构建机的 JAVA_HOME（#1）。
-// AGP 8.13.2 / Gradle 8.13 的运行 JDK 要求是 17（AGP 9 起才要 21），
-// 与字节码目标 17 一致；实测 JDK 17 下构建通过。堆已由 gradle.properties
-// 提到 -Xmx4096m。这条声明本身就是 #1 要求的修复，保持不变。
+// 生产代码使用 JDK 17，与字节码目标一致；单元测试的 JDK 21 在下方单独配置。
 kotlin {
     jvmToolchain(17)
 }

@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import com.coda.mobileui.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -153,7 +154,7 @@ class CoreRuntimeLibraryPathOrderTest {
     fun `合并会覆盖先设置的值，所以顺序就是修复本身`() {
         // 用 Map 语义重放两种顺序，说明「先设置、后合并」为什么必然丢掉 core/lib：
         // LinuxEnv.env() 里的空字符串会盖掉先前写入的路径。
-        val coreLib = "/data/user/0/com.coda.mobileui/files/core/lib"
+        val coreLib = "/data/user/0/${BuildConfig.APPLICATION_ID}/files/core/lib"
         val terminalPatch = mapOf("LD_LIBRARY_PATH" to "")
 
         val preFix = LinkedHashMap<String, String>()

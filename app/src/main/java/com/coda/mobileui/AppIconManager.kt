@@ -130,11 +130,15 @@ object AppIconManager {
         context: Context,
         slot: Int,
     ) {
-        val packageName = context.packageName
+        // 清单里的 .Launcher… 按 namespace 展开；ComponentName 的包名才是当前渠道的 applicationId。
+        val namespace = BuildConfig::class.java.name.substringBeforeLast('.')
+
+        fun launcher(alias: String) = ComponentName(context, "$namespace.$alias")
+
         val manager = context.packageManager
         val target = slot.coerceIn(0, ALIASES.size - 1)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val targetComponent = ComponentName(packageName, "$packageName.${ALIASES[target]}")
+        val targetComponent = launcher(ALIASES[target])
         // 读取当前状态失败（binder 拒绝、SecurityException 等）时按“未启用”处理，
         // 但必须把根因记进日志：否则与普通的“未启用”无从区分，重跑后现场仍无法定位。
         val targetEnabled =
@@ -145,7 +149,7 @@ object AppIconManager {
 
         val allOk =
             applyWith(target) { alias, state ->
-                val component = ComponentName(packageName, "$packageName.$alias")
+                val component = launcher(alias)
                 manager.setComponentEnabledSetting(component, state, PackageManager.DONT_KILL_APP)
                 // setComponentEnabledSetting 返回 void，对未声明或被策略拦截的组件可能静默失败；
                 // 回读实际状态确认启用真正落地，避免误判成功后把其余别名全禁用（#817）。

@@ -209,6 +209,7 @@ jobs:
       - name: 构建 APK
         run: |
           ./gradlew :app:assembleDebug \
+            -PcodaDevApplicationId=com.coda.dev \
             -Pandroid.aapt2FromMavenOverride="${{ steps.sdk.outputs.aapt2 }}" \
             --stacktrace
 

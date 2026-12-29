@@ -3067,9 +3067,8 @@ class MainActivity : BaseActivity() {
 
     /** 通过 Shizuku 写系统设置，把本应用的无障碍服务挂上。 */
     private fun enableOwnAccessibilityViaShizuku() {
-        val service = "$packageName/com.coda.mobileui.core.PhoneAccessibilityService"
         com.coda.mobileui.core.ShizukuShell
-            .enableAccessibility(service)
+            .enableAccessibility()
     }
 
     /**

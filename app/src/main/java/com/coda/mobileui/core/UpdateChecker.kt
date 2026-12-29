@@ -109,7 +109,7 @@ internal object UpdateChecker {
         }
     }
 
-    /** 每个渠道只发布一份最新清单。两条构建线签名不同，不能按全局最大版本号选包或跨渠道兜底。 */
+    /** 每个渠道只发布一份最新清单。两条构建线包名和签名都不同，不能按全局最大版本号选包或跨渠道兜底。 */
     internal fun checkChannel(
         channel: String,
         currentVersionCode: Int,

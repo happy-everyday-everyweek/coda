@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 要发布的 Tag，例如 v0.8.0-core
+        description: 要发布的 Tag，例如 v0.1.0
         required: true
 
 permissions:
@@ -45,10 +45,7 @@ jobs:
           fi
           echo "CODA_TAG=$TAG" >> "$GITHUB_ENV"
           echo "CODA_VERSION_NAME=${TAG#v}" >> "$GITHUB_ENV"
-          # 与 dev 同一套算法、同一条时间序列，只把渠道位换成 1：
-          #   code = 距基准日的分钟数 * 2 + 1
-          # 这样正式版与 dev 相差 1，且时间越晚号越大，
-          # 用户的「正式版 → dev → 下一个正式版」两个方向都能覆盖安装。
+          # 正式版 versionCode = 距基准日的秒数 * 2 + 1。两渠道独立安装，互不覆盖。
           # 号必须与 Tag 绑定（OCR low #26）：按构建时刻取号时，重跑一条旧 Tag
           # 会生成比之后正式版更大的号，装了重跑版的用户此后再也覆盖不上去。
           # 用该 Tag 的提交时间取号，同一条 Tag 重跑得到完全相同的号。
@@ -76,8 +73,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          # 依赖缓存（OCR low #827）：compile 与 test 各跑一次 Gradle，没有缓存时
-          # 每次 push/PR 都要重新下载整棵 AGP/Kotlin 依赖图。
           cache: gradle
 
       - uses: actions/setup-python@v5
@@ -147,6 +142,7 @@ jobs:
           # GITHUB_ENV 会暴露给后续所有步骤，口令只在 assembleRelease 那一步的 env 里引用。
           echo "CODA_KEYSTORE_PATH=$RUNNER_TEMP/coda-release.jks" >> "$GITHUB_ENV"
       - name: 打包 release APK
+        id: assemble
         env:
           CODA_KEYSTORE_PASSWORD: ${{ secrets.CODA_KEYSTORE_PASSWORD }}
           CODA_KEY_ALIAS: ${{ secrets.CODA_KEY_ALIAS }}
@@ -154,16 +150,24 @@ jobs:
         run: |
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
           [ -x "$AAPT2" ] || AAPT2="$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)"
-          echo "aapt2: $AAPT2"
+          echo "aapt2=$AAPT2" >> "$GITHUB_OUTPUT"
           ./gradlew :app:assembleRelease \
+            -PcodaReleaseApplicationId=com.coda.mobile \
             -PcodaVersionName="$CODA_VERSION_NAME" \
             -PcodaVersionCode="$CODA_VERSION_CODE" \
             -Pandroid.aapt2FromMavenOverride="$AAPT2"
 
-      - name: 收集产物
+      - name: 核对包名并收集产物
+        shell: bash
+        env:
+          AAPT2: ${{ steps.assemble.outputs.aapt2 }}
         run: |
-          APK="$(ls app/build/outputs/apk/release/*.apk | head -1)"
-          cp "$APK" "coda-$CODA_VERSION_NAME.apk"
+          cp app/build/outputs/apk/release/*.apk "coda-$CODA_VERSION_NAME.apk"
+          PACKAGE="$("$AAPT2" dump badging "coda-$CODA_VERSION_NAME.apk" | awk -F"'" '/^package: name=/ {print $2}')"
+          if [ "$PACKAGE" != "com.coda.mobile" ]; then
+            echo "::error::APK 包名应为 com.coda.mobile，实际为 '$PACKAGE'"
+            exit 1
+          fi
           sha256sum "coda-$CODA_VERSION_NAME.apk" | tee sha256.txt
           # 实验性 Web UI 的前端资产：不打进 APK，作为 Release 附件由 App 运行时拉取。
           cd webui && zip -q ../coda-webui.zip index.html client.mjs && cd ..
@@ -203,7 +207,7 @@ jobs:
           fi
 
       # 应用内更新读取的版本清单。走 releases/latest/download/update.json 静态下载，
-# 不消耗 GitHub API 限额，并带 sha256 供下载后校验。
+      # 不消耗 GitHub API 限额，并带 sha256 供下载后校验。
       - name: 生成更新清单
         run: |
           SIZE="$(stat -c%s "coda-$CODA_VERSION_NAME.apk")"
