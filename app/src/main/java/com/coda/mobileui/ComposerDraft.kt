@@ -1,18 +1,85 @@
 package com.coda.mobileui
 
+import android.os.Bundle
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
 import com.coda.mobileui.core.NewSessionRequest
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** 配置变更沿用同一份草稿和在途回调；进程重建才从 Bundle 恢复，不重放发送。 */
+internal class ComposerState : ViewModel() {
+    val current = mutableStateOf(ComposerDraft())
+    private var initialized = false
+
+    /** 只有从存档恢复的旧会话需要补订阅；旋转时可能已有一次打开请求在途。 */
+    fun restore(
+        saved: Bundle?,
+        activeSessionId: String?,
+    ): String? {
+        if (initialized) return null
+        initialized = true
+        current.value = if (saved == null) ComposerDraft(activeSessionId) else ComposerDraft.restore(saved)
+        return current.value.sessionId?.takeIf { it != activeSessionId }
+    }
+}
+
 /** 一个输入框草稿。切换会话时替换整个草稿，迟到的导入与发送回调不能修改新草稿。 */
 internal class ComposerDraft(
     sessionId: String? = null,
+    val origin: String? = null,
 ) {
     var sessionId = sessionId
         private set
+    val pendingNewSession: Boolean get() = sessionId == null
+    var text by mutableStateOf("")
+    var workspace by mutableStateOf<String?>(null)
+    var awaitingPicker = false
     val attachments = mutableStateListOf<Attachment>()
     private var sending: Submission? = null
+
+    // 只存缓存文件的句柄，不存文件本身；与文本一样，限制跨进程传递的元数据大小。
+    fun save(): Bundle =
+        Bundle().apply {
+            putString("session", sessionId)
+            putString("origin", origin)
+            putString("text", boundedMainInputDraft(text))
+            putString("workspace", workspace)
+            putBoolean("picker", awaitingPicker)
+            val handles = arrayListOf<String>()
+            var remaining = MAX_HANDLE_CHARS
+            for (file in attachments) {
+                val encoded = file.toJson().put("id", file.id).toString()
+                remaining -= encoded.length
+                if (remaining < 0) break
+                handles += encoded
+            }
+            putStringArrayList("files", handles)
+        }
+
+    companion object {
+        private const val MAX_HANDLE_CHARS = 64_000
+
+        fun restore(saved: Bundle): ComposerDraft =
+            ComposerDraft(saved.getString("session"), saved.getString("origin")).apply {
+                text = boundedMainInputDraft(saved.getString("text"))
+                workspace = saved.getString("workspace")
+                awaitingPicker = saved.getBoolean("picker")
+                saved.getStringArrayList("files")?.forEach { encoded ->
+                    val file = JSONObject(encoded)
+                    attachments += Attachment(
+                        file.getString("id"),
+                        file.getString("localPath"),
+                        file.getString("filename"),
+                        file.getString("mimeType"),
+                        file.getLong("sizeBytes"),
+                    )
+                }
+            }
+    }
 
     class Attachment(
         val id: String,
@@ -68,14 +135,19 @@ internal class ComposerDraft(
     ): Boolean {
         if (!owns(submission)) return false
         sending = null
-        if (success) attachments.removeAll { it.id in submission.attachmentIds }
+        if (success) {
+            // 等待确认时用户可以继续编辑，只清掉刚发出的那段文本。
+            if (text.trim() == submission.text) text = ""
+            attachments.removeAll { it.id in submission.attachmentIds }
+        }
         return true
     }
 
-    /** 自己的首条消息建好会话时沿用草稿；其它会话不继承附件。 */
+    /** 自己的首条消息建好会话时沿用草稿；其它会话不继承文本、工作区或附件。 */
     fun forSession(id: String): ComposerDraft {
         if (sessionId != id && sending?.newSession?.sessionId != id) return ComposerDraft(id)
         sessionId = id
+        workspace = null
         return this
     }
 }

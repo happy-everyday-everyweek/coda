@@ -694,10 +694,22 @@ class ZController private constructor(
      * 建一条 ZSessionInfo 插到列表头，再通知刷新；消息缓存等用户真正打开
      * 该会话时由 openSession 落。
      */
-    private fun addSessionToList(rawRoot: JSONObject) {
+    private fun addSessionToList(
+        rawRoot: JSONObject,
+        workspacePath: String,
+    ) {
         val root = rawRoot.optJSONObject("snapshot") ?: rawRoot
         val sid = ZParse.parseSessionIdFromSnapshot(root) ?: return
-        if (sessions.any { it.id == sid }) return
+        // create/subscribe 的快照可能都不带 workspace，直接记下本次 create 实际使用的目录。
+        val index = sessions.indexOfFirst { it.id == sid }
+        if (index >= 0) {
+            val existing = sessions[index]
+            if (sid != currentSessionId && existing.workspacePath.isNullOrBlank()) {
+                sessions[index] = existing.copy(workspacePath = workspacePath)
+                notif { onStateChanged() }
+            }
+            return
+        }
         val session = root.optJSONObject("session")
         val title = ZParse.parseTitleFromSnapshot(root) ?: ""
         val status =
@@ -707,7 +719,7 @@ class ZController private constructor(
                 ""
             }
         val m = ZParse.parseModeFromSnapshot(root)
-        sessions.add(0, ZSessionInfo(sid, title, status, m, System.currentTimeMillis(), null, null))
+        sessions.add(0, ZSessionInfo(sid, title, status, m, System.currentTimeMillis(), workspacePath, null))
         notif { onStateChanged() }
     }
 
@@ -1813,7 +1825,7 @@ class ZController private constructor(
         runtime.call("session/create", params) { ok, body ->
             if (ok) {
                 post {
-                    addSessionToList(body)
+                    addSessionToList(body, wp)
                     request.openCreated(body, { if (cacheOnly) null else currentSessionId }, ::openSession, cb)
                 }
             } else {
@@ -1860,7 +1872,7 @@ class ZController private constructor(
                 // 只把新会话插进列表，不动 currentSessionId/mode/running/messages
                 // （#816）：applySnapshot 会无条件切当前会话，批量导入后
                 // 用户的「当前会话」变成最后一个导入项，后续发送/刷新全打错地方。
-                post { addSessionToList(body) }
+                post { addSessionToList(body, wp) }
             } else {
                 AppLog.w("ChatImport", "建导入会话失败：${errMsg(body)}")
             }
@@ -2348,12 +2360,22 @@ class ZController private constructor(
         runtime.call("session/setMode", JSONObject().put("sessionId", sid).put("mode", protocolMode)) { ok, body ->
             if (ok) {
                 post {
+                    // 允许不带快照的确认，但明确返回旧模式或其它会话时不能放行随后的 send。
+                    val snapshot = body.optJSONObject("snapshot") ?: body
+                    val confirmedId = ZParse.parseSessionIdFromSnapshot(snapshot)
+                    val confirmedMode = ZParse.parseModeFromSnapshot(snapshot)
+                    if ((confirmedId != null && confirmedId != sid) || (confirmedMode.isNotEmpty() && confirmedMode != protocolMode)) {
+                        cb?.invoke(false, "返回的会话或发送模式不匹配")
+                        return@post
+                    }
+                    // 即使回包不带快照，切到后台后审批也应使用已经确认的模式。
+                    sessionModes[sid] = protocolMode
                     if (currentSessionId == sid) {
                         mode = protocolMode
                         applySnapshot(body)
                     }
+                    cb?.invoke(true, "ok")
                 }
-                cb?.invoke(true, "ok")
             } else {
                 val msg = errMsg(body)
                 if (!retried && msg.contains("not active", ignoreCase = true)) {
