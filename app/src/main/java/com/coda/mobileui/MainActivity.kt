@@ -426,6 +426,12 @@ class MainActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         // 要先恢复目标和草稿，再注册会话监听、分派聊天/设置等页面。
         restoreComposer(savedInstanceState?.getBundle(KEY_COMPOSER_DRAFT))
+        composer.sendFailure.observe(this) { message ->
+            if (message != null) {
+                composer.sendFailure.value = null
+                snack(message)
+            }
+        }
         setupEdgeToEdge()
         setCodaContent { backdrop ->
             MainScreen(host = this, state = ui, backdrop = backdrop)
@@ -728,12 +734,10 @@ class MainActivity : BaseActivity() {
 
     private var shizukuPermissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
 
-    /** 重建时会话列表可能还没到：记住待恢复的 id，等下一次状态刷新再补上。 */
-    private var pendingRestoreConversationId: String? = null
-
     internal fun restoreComposer(saved: Bundle?) {
         // 进程重建时核心可能尚未启动。只为有归属的草稿补开会话，绝不重开新对话的来源会话。
-        pendingRestoreConversationId = composer.restore(saved, zc.currentSessionId)
+        composer.restore(saved, zc.currentSessionId)
+        syncComposerWorkspace()
         if (ui.input.isNotEmpty()) ui.inputSelectionEndTick++
     }
 
@@ -769,8 +773,8 @@ class MainActivity : BaseActivity() {
             } else {
                 // 抽屉里的会话列表来自内核快照，重建时可能还没到：记下来等状态刷新再补，
                 // 不要拿演示数据去顶替，也不要静默什么都不做。
-                pendingRestoreConversationId = id
-                runCatching { openComposerSession(id) }
+                composer.pendingRestoreId = id
+                restorePendingSession()
             }
         }
     }
@@ -841,15 +845,7 @@ class MainActivity : BaseActivity() {
         zc.setDefaultMode(protocolMode)
         hideSettingsPage()
         if (request == null) {
-            // 只对已打开的目标设模式；新会话的模式直接随 create 下发。
-            zc.setMode(protocolMode) { ok, msg ->
-                // session/send 没有模式字段，切换失败绝不能沿用会话原来的自动审批策略。
-                if (ok) {
-                    deliverMessage(submission)
-                } else if (ui.composerDraft.finish(submission, false)) {
-                    snack("切换发送模式失败，消息未发送: $msg")
-                }
-            }
+            confirmAndSend(submission, protocolMode)
             return
         }
         // 建目录要落盘（mkdirs + 可写探测），放在主线程会在点发送这一帧卡住；
@@ -893,8 +889,7 @@ class MainActivity : BaseActivity() {
             return
         }
         if (dir == null) {
-            ui.composerDraft.finish(submission, false)
-            snack(outcome.error ?: "无法准备会话工作区")
+            composer.fail(submission, outcome.error ?: "无法准备会话工作区")
             return
         }
         val request = requireNotNull(submission.newSession)
@@ -904,10 +899,10 @@ class MainActivity : BaseActivity() {
             if (!ui.composerDraft.owns(submission)) return@newSession
             if (ok) {
                 selectComposerSession(requireNotNull(request.sessionId))
-                deliverMessage(submission)
+                ui.composerDraft.workspace = dir.absolutePath
+                confirmAndSend(submission, request.mode)
             } else {
-                ui.composerDraft.finish(submission, false)
-                snack("新建会话失败: $msg")
+                composer.fail(submission, "新建会话失败: $msg")
             }
         }
     }
@@ -923,18 +918,26 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 把这一条消息交给运行时，成功后就地收拾输入框与附件。 */
-    private fun deliverMessage(submission: ComposerDraft.Submission) {
-        if (!ui.composerDraft.owns(submission)) return
-        // 思考计时从发送那一刻开始
-        lastSendAt = System.currentTimeMillis()
-        maybeAutoScrollToBottom(true)
-        zc.send(submission.text, submission.files, expectedSessionId = submission.sessionId) { ok, msg ->
-            if (!ui.composerDraft.finish(submission, ok)) return@send
-            if (ok) {
-                updateSendAvailability()
-            } else {
-                snack("发送失败: $msg")
+    /** session/send 没有模式字段。包括首条消息在内，只在目标会话已打开并确认模式后发送。 */
+    private fun confirmAndSend(submission: ComposerDraft.Submission, protocolMode: String) {
+        val state = composer
+        val sid = requireNotNull(submission.sessionId)
+        zc.setMode(sid, protocolMode) { revision, msg ->
+            if (!state.current.value.owns(submission)) return@setMode
+            if (revision == null) {
+                state.fail(submission, "切换发送模式失败，消息未发送: $msg")
+                return@setMode
+            }
+            if (!isDestroyed && !isFinishing) {
+                lastSendAt = System.currentTimeMillis()
+                maybeAutoScrollToBottom(true)
+            }
+            zc.send(submission.text, submission.files, expectedSessionId = sid, expectedRevision = revision) { ok, error ->
+                if (!ok) {
+                    state.fail(submission, "发送失败: $error")
+                } else if (state.current.value.finish(submission, true) && !isDestroyed && !isFinishing) {
+                    updateSendAvailability()
+                }
             }
         }
     }
@@ -1158,48 +1161,22 @@ class MainActivity : BaseActivity() {
         if (!streamFlushPending) streamFlushPending = uiHandler.postDelayed(streamFlush, 120L)
     }
 
+    private fun restorePendingSession() {
+        val id = composer.pendingRestoreId ?: return
+        // 缓存不代表内核可订阅；实时列表也可能分页而没有这个 id。按保存的目标打开，
+        // 在发请求前消费意图，避免同步通知或再次旋转重复订阅。
+        if (zc.cacheOnly || !zc.sessionsFresh) return
+        composer.pendingRestoreId = null
+        if (zc.currentSessionId != id) openComposerSession(id, restoring = true)
+    }
+
     private fun attachZController() {
         if (zListener != null) return
         val listener =
             object : ZController.Listener {
                 override fun onStateChanged() {
-                    // 重建时没找到的会话：会话列表一到就补选中，否则页面一直空着。
-                    val pending = pendingRestoreConversationId
-                    if (pending != null) {
-                        // 必须查内核的真实会话列表（#753）：conversations 是一份
-                        // 硬编码演示数据（conv-1…conv-6），从 KEY_CONVERSATION_ID
-                        // 恢复出来的真实 id 永远匹配不上，这段「等状态刷新再补上」
-                        // 对每个真实会话都是死代码。
-                        val live = zc.sessions.firstOrNull { it.id == pending }
-                        if (live != null) {
-                            pendingRestoreConversationId = null
-                            // 会话出现在 zc.sessions 且 currentSessionId 就是它，
-                            // 说明 onRestoreInstanceState 发起的 open 已走到
-                            // applySnapshot（它同步触发本回调）。此时不再补 open：
-                            // 回调先于 openSession 的 cb 执行，restoredSessionId
-                            // 还没置位，拿它当判据会再发一次（OCR r5 high）。
-                            // currentSessionId 由 applySnapshot 在 open 路径上设置，
-                            // session/create 等无关响应设置它时 pending 早已清空，
-                            // 走不到这里。只有当前会话不是它（open 失败/被切走）才补。
-                            if (zc.currentSessionId != live.id) {
-                                runCatching { openComposerSession(live.id) }
-                            }
-                            renderFromController()
-                            return
-                        }
-                        // 兼容旧的演示会话 id（本地草稿等仍可能存在）。
-                        val target = conversations.firstOrNull { it.id == pending }
-                        if (target != null) {
-                            pendingRestoreConversationId = null
-                            showConversation(target)
-                            // 不再早退（OCR #822）：抽屉列表/胶囊/只读横幅也要
-                            // 用新快照刷新，showConversation 只画演示数据。
-                        } else if (zc.sessions.isNotEmpty()) {
-                            // 会话列表已到且没有它（别的设备删了）：清掉 pending，
-                            // 否则每次状态变化都白扫一遍（OCR #822）。
-                            pendingRestoreConversationId = null
-                        }
-                    }
+                    syncComposerWorkspace()
+                    restorePendingSession()
                     renderFromController()
                 }
 
@@ -1263,6 +1240,8 @@ class MainActivity : BaseActivity() {
             }
         zListener = listener
         zc.addListener(listener)
+        // 列表也可能恰好在前一个 Activity 销毁后、当前监听注册前到达。
+        restorePendingSession()
         if (!File(filesDir, "core/.ready").exists()) {
             snack("首次启动：正在解包核心运行时，约 1-2 分钟，完成后自动可用…")
         }
@@ -1765,7 +1744,7 @@ class MainActivity : BaseActivity() {
     /** 新对话的公共收尾：清流式状态、回到空态、刷新胶囊。 */
     private fun startNewChatDraft() {
         zc.beginNewChat()
-        pendingRestoreConversationId = null
+        composer.pendingRestoreId = null
         ui.composerDraft = ComposerDraft(origin = zc.currentSessionId)
         ui.page = MainPage.CHAT
         ui.creatingWorkspace = false
@@ -1786,18 +1765,28 @@ class MainActivity : BaseActivity() {
         ui.runningSince = null
     }
 
-    private fun selectComposerSession(sessionId: String) {
-        ui.composerDraft = ui.composerDraft.forSession(sessionId)
+    /** 只用同一会话的有效路径更新草稿；分页、刷新和冷启动期间保留已知目录。 */
+    private fun syncComposerWorkspace() {
+        val draft = ui.composerDraft
+        val id = draft.sessionId ?: return
+        val path = zc.sessions.firstOrNull { it.id == id }?.workspacePath
+        if (!path.isNullOrBlank()) draft.workspace = path
     }
 
-    private fun openComposerSession(sessionId: String) {
+    private fun selectComposerSession(sessionId: String) {
+        ui.composerDraft = ui.composerDraft.forSession(sessionId)
+        syncComposerWorkspace()
+    }
+
+    private fun openComposerSession(sessionId: String, restoring: Boolean = false) {
         selectComposerSession(sessionId)
         clearSessionStream()
         val selected = ui.composerDraft
         zc.openSession(sessionId) { opened ->
-            if (!opened && ui.composerDraft === selected && sessionId != zc.currentSessionId) {
+            if (!opened && !restoring && ui.composerDraft === selected && sessionId != zc.currentSessionId) {
                 // 切换失败仍停在旧会话；不能把为新目标选的文件带回来。
                 ui.composerDraft = ComposerDraft(zc.currentSessionId)
+                syncComposerWorkspace()
             }
         }
     }
@@ -1826,7 +1815,7 @@ class MainActivity : BaseActivity() {
             liveSessionIds = zc.sessions.map { it.id },
             liveSessionIdsFresh = zc.sessionsFresh,
         )
-        pendingRestoreConversationId = null
+        composer.pendingRestoreId = null
         openComposerSession(session.id)
         runSessionOpen {
             ui.chatVisible = true
@@ -2375,14 +2364,8 @@ class MainActivity : BaseActivity() {
     /** 进入工作台。[startFraction] 是左滑时已经拖出的比例，工具栏按钮进入时为 0。 */
     internal fun openWorkspace(startFraction: Float = 0f) {
         // 新对话仍可能保留着上一次的核心订阅，不能把上一次的目录当作新草稿的工作区。
-        val draft = ui.composerDraft
-        val sessionRoot =
-            if (draft.pendingNewSession) {
-                draft.workspace
-            } else {
-                zc.sessions.firstOrNull { it.id == draft.sessionId }?.workspacePath?.takeIf { it.isNotBlank() }
-            }
-        startActivity(WorkspaceActivity.intent(this, sessionRoot, startFraction))
+        syncComposerWorkspace()
+        startActivity(WorkspaceActivity.intent(this, ui.composerDraft.workspace, startFraction))
     }
 
     /** 当前拖拽预览的代号：延迟移除只对同一轮的预览生效。 */
@@ -2661,7 +2644,7 @@ class MainActivity : BaseActivity() {
             liveSessionIds = zc.sessions.map { it.id },
             liveSessionIdsFresh = zc.sessionsFresh,
         )
-        pendingRestoreConversationId = null
+        composer.pendingRestoreId = null
         openComposerSession(session.id)
         ui.page = MainPage.CHAT
         ui.chatVisible = true
@@ -2896,6 +2879,7 @@ class MainActivity : BaseActivity() {
 
     /** 选定新会话要用的工作区；传 null 表示清掉选择、回到未选状态。 */
     internal fun selectWorkspace(path: String?) {
+        if (!pendingNewSession) return
         // 路径校验放在唯一入口：最近的列表过滤过，但浏览与新建都可能传进一个文件路径。
         if (path != null && !File(path).isDirectory) {
             snack("这个路径不是目录，不能作为工作区")

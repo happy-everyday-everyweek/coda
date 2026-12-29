@@ -637,11 +637,12 @@ class ZController private constructor(
                     ""
                 }
             val m = ZParse.parseModeFromSnapshot(root)
+            val workspace = session?.optJSONObject("workspace")?.opt("workspacePath") as? String
             // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
             // 容器里拿到的旧快照不会被原地改掉。
             val idx = sessions.indexOfFirst { it.id == sid }
             if (idx < 0) {
-                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null))
+                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), workspace, null))
             } else {
                 val info = sessions[idx]
                 sessions[idx] =
@@ -649,6 +650,7 @@ class ZController private constructor(
                         title = title ?: info.title,
                         status = if (status.isNotEmpty()) status else info.status,
                         mode = if (m.isNotEmpty()) m else info.mode,
+                        workspacePath = workspace?.takeIf { it.isNotBlank() } ?: info.workspacePath,
                         updatedAt = System.currentTimeMillis(),
                     )
             }
@@ -1302,10 +1304,8 @@ class ZController private constructor(
     }
 
     fun refreshSessions(cb: ((Boolean) -> Unit)?) {
-        val params =
-            JSONObject()
-                .put("workspace", workspaceRef())
-                .put("includeArchived", false)
+        // session/list 的 workspace 是精确过滤器，传默认目录会排除自选和临时工作区。
+        val params = JSONObject().put("includeArchived", false)
         runtime.call("session/list", params) { ok, body ->
             if (ok) {
                 val list = ZParse.parseSessionInfos(body)
@@ -1711,7 +1711,7 @@ class ZController private constructor(
             cb?.invoke(false, "会话 id 为空")
             return
         }
-        doSend(sessionId, text, null, retried = false, cb = cb)
+        doSend(sessionId, text, null, null, retried = false, cb = cb)
     }
 
     /** 终止指定会话的生成；与 stop 的区别是作用于任意会话。 */
@@ -1990,10 +1990,8 @@ class ZController private constructor(
         sessionId: String,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
-        val params =
-            JSONObject()
-                .put("sessionId", sessionId)
-                .put("workspace", workspaceRef())
+        // 由内核使用该会话持久化的 workspace；传当前默认目录反而会覆盖它。
+        val params = JSONObject().put("sessionId", sessionId)
         runtime.call("session/resume", params) { ok, body ->
             if (ok) {
                 post { cb?.invoke(true, "ok") }
@@ -2064,6 +2062,7 @@ class ZController private constructor(
         text: String,
         attachments: JSONArray? = null,
         expectedSessionId: String? = currentSessionId,
+        expectedRevision: Long? = null,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
         val sid = expectedSessionId
@@ -2087,10 +2086,10 @@ class ZController private constructor(
             }
             // compact 是异步 RPC（可能「无会话」或 RPC 失败），必须把真实结果回传，
             // 不能在请求发出时就回报成功（OCR #854）。
-            compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, cb)
+            compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, expectedRevision, cb)
             return
         }
-        doSend(sid, text, attachments, retried = false, cb = cb)
+        doSend(sid, text, attachments, expectedRevision, retried = false, cb = cb)
     }
 
     /** 发送请求（对齐桌面端：inputId/queryId/modelSelection/attachments）；冷会话失败时自动恢复一次后重试。 */
@@ -2098,10 +2097,12 @@ class ZController private constructor(
         sid: String,
         text: String,
         attachments: JSONArray?,
+        expectedRevision: Long?,
         retried: Boolean,
         cb: ((Boolean, String) -> Unit)?,
     ) {
         val params = JSONObject().put("sessionId", sid).put("content", text)
+        if (expectedRevision != null) params.put("expectedRevision", expectedRevision)
         params.put("inputId", UUID.randomUUID().toString())
         params.put("queryId", UUID.randomUUID().toString())
         if (attachments != null && attachments.length() > 0) {
@@ -2121,11 +2122,11 @@ class ZController private constructor(
                 }
             } else {
                 val msg = errMsg(body)
-                // 冷会话被回收：恢复一次后重试（与桌面端 resume 语义一致）
-                if (!retried && msg.contains("not active", ignoreCase = true)) {
+                // 已确认的模式只对原 runtime 的版本有效；恢复后必须由用户重新确认发送。
+                if (expectedRevision == null && !retried && msg.contains("not active", ignoreCase = true)) {
                     resumeSession(sid) { rok, _ ->
                         if (rok) {
-                            doSend(sid, text, attachments, retried = true, cb = cb)
+                            doSend(sid, text, attachments, null, retried = true, cb = cb)
                         } else {
                             notif { onNotice("发送失败: $msg") }
                             cb?.invoke(false, msg)
@@ -2244,6 +2245,7 @@ class ZController private constructor(
 
     fun compact(
         instructions: String? = null,
+        expectedRevision: Long? = null,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
         val sid = currentSessionId
@@ -2252,6 +2254,7 @@ class ZController private constructor(
             return
         }
         val params = JSONObject().put("sessionId", sid)
+        if (expectedRevision != null) params.put("expectedRevision", expectedRevision)
         params.put("inputId", UUID.randomUUID().toString())
         if (!instructions.isNullOrEmpty()) params.put("instructions", instructions)
         runtime.call("session/compact", params) { ok, body ->
@@ -2337,60 +2340,69 @@ class ZController private constructor(
 
     // ---------------------------------------------------------------- 会话设置
 
-    fun setMode(
+    internal fun setMode(
+        sessionId: String,
         protocolMode: String,
-        cb: ((Boolean, String) -> Unit)? = null,
+        cb: (Long?, String) -> Unit,
     ) {
-        val sid = currentSessionId
-        if (sid == null) {
-            mode = protocolMode
-            cb?.invoke(true, "ok")
-            return
-        }
-        doSetMode(sid, protocolMode, retried = false, cb = cb)
-    }
+        val token = switchGuard.currentToken()
 
-    /** 设置发送模式；冷会话失败时自动恢复一次后重试（与发送同策略）。 */
-    private fun doSetMode(
-        sid: String,
-        protocolMode: String,
-        retried: Boolean,
-        cb: ((Boolean, String) -> Unit)?,
-    ) {
-        runtime.call("session/setMode", JSONObject().put("sessionId", sid).put("mode", protocolMode)) { ok, body ->
-            if (ok) {
-                post {
-                    // 允许不带快照的确认，但明确返回旧模式或其它会话时不能放行随后的 send。
-                    val snapshot = body.optJSONObject("snapshot") ?: body
-                    val confirmedId = ZParse.parseSessionIdFromSnapshot(snapshot)
-                    val confirmedMode = ZParse.parseModeFromSnapshot(snapshot)
-                    if ((confirmedId != null && confirmedId != sid) || (confirmedMode.isNotEmpty() && confirmedMode != protocolMode)) {
-                        cb?.invoke(false, "返回的会话或发送模式不匹配")
-                        return@post
-                    }
-                    // 即使回包不带快照，切到后台后审批也应使用已经确认的模式。
-                    sessionModes[sid] = protocolMode
-                    if (currentSessionId == sid) {
-                        mode = protocolMode
-                        applySnapshot(body)
-                    }
-                    cb?.invoke(true, "ok")
-                }
-            } else {
-                val msg = errMsg(body)
-                if (!retried && msg.contains("not active", ignoreCase = true)) {
-                    resumeSession(sid) { rok, _ ->
-                        if (rok) {
-                            doSetMode(sid, protocolMode, retried = true, cb = cb)
-                        } else {
-                            cb?.invoke(false, msg)
+        // legacy 的 plan 只打开 planEnabled，保留原权限（包括 yolo）。先切换到安全的
+        // build，再按已确认的版本打开 plan。显式选 yolo 时也从 build 切换：刚创建的
+        // yolo 会话直接重设 yolo 不产生变更事件，projection 仍可能是默认的 build。
+        fun request(retried: Boolean, buildRevision: Long? = null) {
+            if (sessionId != currentSessionId || !switchGuard.isCurrent(token)) {
+                cb(null, "已切换会话")
+                return
+            }
+            val prepareBuild = protocolMode != "build" && buildRevision == null
+            val requested = if (prepareBuild) "build" else protocolMode
+            val params = JSONObject().put("sessionId", sessionId).put("mode", requested)
+            if (buildRevision != null) params.put("expectedRevision", buildRevision)
+            runtime.call("session/setMode", params, timeoutMs = 30_000L) { ok, body ->
+                if (!ok) {
+                    val msg = errMsg(body)
+                    if (!retried && msg.contains("not active", ignoreCase = true)) {
+                        resumeSession(sessionId) { resumed, _ ->
+                            if (resumed) request(retried = true) else cb(null, msg)
                         }
+                    } else {
+                        cb(null, msg)
                     }
-                } else {
-                    cb?.invoke(false, msg)
+                    return@call
                 }
+                val revision = confirmedModeRevision(body, sessionId, requested)
+                if (revision == null || (buildRevision != null && revision <= buildRevision) ||
+                    sessionId != currentSessionId || !switchGuard.isCurrent(token)
+                ) {
+                    cb(null, "返回的会话或发送模式不匹配")
+                    return@call
+                }
+                applySnapshot(body)
+                if (prepareBuild) request(retried, revision) else cb(revision, "ok")
             }
         }
+        request(retried = false)
+    }
+
+    /**
+     * session/setMode 直接返回快照，不是 subscribe 的 {snapshot: ...}。协议 v1 没有
+     * planEnabled 回显：plan 成功由该请求的响应确认，快照各处的权限仍必须都是 build。
+     * CoreRuntime 只按 id 分发并判 error；空载荷、标量和不完整的快照都不是确认。
+     */
+    private fun confirmedModeRevision(snapshot: JSONObject, sid: String, requested: String): Long? {
+        val permission = if (requested == "plan") "build" else requested
+        val session = snapshot.optJSONObject("session") ?: return null
+        val projection = snapshot.optJSONObject("projection") ?: return null
+        val settings = snapshot.optJSONObject("settings") ?: return null
+        if (snapshot.has("snapshot") || snapshot.has("sessionId") ||
+            session.opt("sessionId") != sid || projection.opt("sessionId") != sid ||
+            session.opt("mode") != permission || projection.opt("mode") != permission ||
+            settings.optJSONObject("mode")?.opt("current") != permission ||
+            settings.optJSONObject("permission")?.opt("mode") != permission
+        ) return null
+        val revision = snapshot.optJSONObject("runtime")?.opt("stateRevision")
+        return (revision as? Number)?.takeIf { it is Int || it is Long }?.toLong()?.takeIf { it >= 0 }
     }
 
     fun setThoughtLevel(

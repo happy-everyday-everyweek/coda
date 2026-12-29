@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import com.coda.mobileui.core.NewSessionRequest
 import org.json.JSONArray
@@ -13,17 +14,24 @@ import org.json.JSONObject
 /** 配置变更沿用同一份草稿和在途回调；进程重建才从 Bundle 恢复，不重放发送。 */
 internal class ComposerState : ViewModel() {
     val current = mutableStateOf(ComposerDraft())
+    var pendingRestoreId: String? = null
+    val sendFailure = MutableLiveData<String?>()
     private var initialized = false
 
     /** 只有从存档恢复的旧会话需要补订阅；旋转时可能已有一次打开请求在途。 */
     fun restore(
         saved: Bundle?,
         activeSessionId: String?,
-    ): String? {
-        if (initialized) return null
+    ) {
+        if (initialized) return
         initialized = true
         current.value = if (saved == null) ComposerDraft(activeSessionId) else ComposerDraft.restore(saved)
-        return current.value.sessionId?.takeIf { it != activeSessionId }
+        pendingRestoreId = current.value.sessionId?.takeIf { it != activeSessionId }
+    }
+
+    /** 切走的草稿不能顶掉新会话的提示；旋转间隙则等新宿主开始监听后再展示。 */
+    fun fail(submission: ComposerDraft.Submission, message: String) {
+        if (current.value.finish(submission, false)) sendFailure.value = message
     }
 }
 
@@ -147,7 +155,6 @@ internal class ComposerDraft(
     fun forSession(id: String): ComposerDraft {
         if (sessionId != id && sending?.newSession?.sessionId != id) return ComposerDraft(id)
         sessionId = id
-        workspace = null
         return this
     }
 }
