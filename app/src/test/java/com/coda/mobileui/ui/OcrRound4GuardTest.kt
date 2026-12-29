@@ -1,5 +1,6 @@
 package com.coda.mobileui.ui
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -64,10 +65,37 @@ class OcrRound4GuardTest {
 
     @Test
     fun documentPickerOnlySwallowsMissingActivity() {
-        val code = require("app/src/main/java/com/coda/mobileui/ui/ComposePages.kt")
-        assertFalse(code.contains("runCatching { documentLauncher.launch"))
-        val catches = Regex(Regex.escape("catch (_: ActivityNotFoundException)")).findAll(code).count()
-        assertTrue("语音与文档选择器都只捕 ActivityNotFoundException：$catches", catches >= 2)
+        val composeCode = require("app/src/main/java/com/coda/mobileui/ui/ComposePages.kt")
+        val stateCode = require("app/src/main/java/com/coda/mobileui/ui/BotPageState.kt")
+        val activityCatch = Regex("catch\\s*\\(\\s*_\\s*:\\s*ActivityNotFoundException\\s*\\)")
+        val anyCatch = Regex("catch\\s*\\([^)]*\\)")
+
+        val documentStart = composeCode.indexOf("LaunchedEffect(documentRequest)")
+        val documentEnd = composeCode.indexOf("DisposableEffect(state)", documentStart)
+        assertTrue("文档选择器请求守卫必须存在", documentStart >= 0 && documentEnd > documentStart)
+        val documentBlock = composeCode.substring(documentStart, documentEnd)
+        val documentLaunch = documentBlock.indexOf("documentLauncher.launch(arrayOf(\"*/*\"))")
+        val documentCatch = documentBlock.indexOf("catch (_: ActivityNotFoundException)")
+        assertTrue("文档选择器必须启动 OpenDocument", documentLaunch >= 0)
+        assertTrue("文档选择器只在 launch 后捕获缺失 Activity", documentCatch > documentLaunch)
+        assertEquals("ComposePages.kt 只能有一个 ActivityNotFoundException catch", 1, activityCatch.findAll(composeCode).count())
+        assertEquals("文档启动块只能有一个、且必须是 ActivityNotFoundException catch", 1, anyCatch.findAll(documentBlock).count())
+        assertTrue("文档启动块必须捕获 ActivityNotFoundException", activityCatch.findAll(documentBlock).count() == 1)
+        assertFalse("文档启动不能用 runCatching 吞掉异常", documentBlock.contains("runCatching"))
+
+        val voiceStart = stateCode.indexOf("fun launchPendingRecognizer")
+        val voiceEnd = stateCode.indexOf("fun handleVoiceResult", voiceStart)
+        assertTrue("语音识别启动守卫必须存在", voiceStart >= 0 && voiceEnd > voiceStart)
+        val voiceBlock = stateCode.substring(voiceStart, voiceEnd)
+        val voiceLaunch = voiceBlock.indexOf("launch()")
+        val voiceCatch = voiceBlock.indexOf("catch (_: ActivityNotFoundException)")
+        assertTrue("语音识别器必须启动 launcher", voiceLaunch >= 0)
+        assertTrue("语音识别器只在 launch 后捕获缺失 Activity", voiceCatch > voiceLaunch)
+        assertEquals("BotPageState.kt 只能有一个 ActivityNotFoundException catch", 1, activityCatch.findAll(stateCode).count())
+        assertEquals("语音启动块只能有一个、且必须是 ActivityNotFoundException catch", 1, anyCatch.findAll(voiceBlock).count())
+        assertTrue("语音启动块必须捕获 ActivityNotFoundException", activityCatch.findAll(voiceBlock).count() == 1)
+        assertTrue("语音启动失败必须清理 pending generation", voiceBlock.contains("fallbackAsrGeneration = null"))
+        assertTrue("语音启动失败必须提示无可用识别服务", voiceBlock.contains("toast(\"当前设备没有可用的语音识别服务\")"))
     }
 
     @Test
