@@ -251,6 +251,12 @@ tasks.matching { pythonRequirementsAssets.matches(it.name) }.configureEach {
 }
 
 tasks.withType<Test>().configureEach {
+    // backdrop:1.0.2 ships Java 21 bytecode loaded by Robolectric; keep tests on JDK 21 while production targets 17.
+    javaLauncher.set(
+        javaToolchains.launcherFor {
+            languageVersion = JavaLanguageVersion.of(21)
+        },
+    )
     jvmArgs("--enable-native-access=ALL-UNNAMED")
     maxHeapSize = "3g"
     rootProject.findProperty("robolectricDepsDir")?.toString()?.let { dir ->
