@@ -122,6 +122,7 @@ class TerminalSessionTest {
     // 模拟忽略普通 destroy 的交互式 shell，无需依赖宿主系统安装 bash。
     internal class Shell(
         failFlush: Boolean = false,
+        output: String? = null,
     ) : Process() {
         val reading = CountDownLatch(1)
         private val exited = CountDownLatch(1)
@@ -150,7 +151,7 @@ class TerminalSessionTest {
                 }
             }
 
-        private val stdout = pipe()
+        private val stdout = output?.byteInputStream() ?: pipe()
         private val stderr = pipe()
 
         override fun getInputStream(): InputStream = stdout
