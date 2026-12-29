@@ -97,44 +97,37 @@ fun CodaBotPage(
 ) {
     val scheme = MaterialTheme.colorScheme
     // 语音识别 / 附件选择：用 ActivityResultLauncher 取代旧版 startActivityForResult
-    // 与主界面的 handleActivityResult 转交；请求用计数器触发（状态回调里不能直接 launch）。
-    var voiceRequest by remember { mutableIntStateOf(0) }
+    // 与主界面的 handleActivityResult 转交。
     var documentRequest by remember { mutableIntStateOf(0) }
     val state =
         remember {
             BotPageState(
                 host = host,
-                openRecognizer = { voiceRequest++ },
                 openDocument = { documentRequest++ },
             )
         }
     val voiceLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            if (result.resultCode == Activity.RESULT_OK) {
-                val text =
-                    result.data
-                        ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                        ?.firstOrNull()
-                        .orEmpty()
-                state.handleVoiceResult(text)
-            }
+            val text =
+                if (result.resultCode == Activity.RESULT_OK) {
+                    result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                } else {
+                    null
+                }
+            state.handleVoiceResult(text.orEmpty())
         }
     val documentLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) state.importAttachment(uri)
         }
-    LaunchedEffect(voiceRequest) {
-        if (voiceRequest <= 0) return@LaunchedEffect
-        val intent =
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "说吧，我在听")
-            }
-        // 没有识别器时 launch 会直接抛 ActivityNotFoundException；其他异常不应被吞掉。
-        try {
+    LaunchedEffect(state.recognizerRequest) {
+        state.launchPendingRecognizer {
+            val intent =
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, "说吧，我在听")
+                }
             voiceLauncher.launch(intent)
-        } catch (_: ActivityNotFoundException) {
-            // 没有语音识别器：旧行为是静默忽略，不打断输入。
         }
     }
     LaunchedEffect(documentRequest) {

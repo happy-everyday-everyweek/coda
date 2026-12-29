@@ -1,6 +1,7 @@
 package com.coda.mobileui.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -29,11 +30,21 @@ import java.io.File
  */
 internal class BotPageState(
     private val host: Activity,
-    /** 打开系统语音识别器（Compose 侧用 ActivityResultLauncher 实现）。 */
-    private val openRecognizer: () -> Unit,
-    /** 打开文件选择器（同上）。 */
+    /** 打开文件选择器（Compose 侧用 ActivityResultLauncher 实现）。 */
     private val openDocument: () -> Unit,
+    private val startRecording: () -> Recording? = {
+        val recorder = AsrTester.Recorder(host)
+        if (recorder.start()) Recording(recorder::stop, recorder::cancel) else null
+    },
+    private val submitAsr: (() -> Unit) -> Boolean = Bg::tryRun,
+    private val transcribe: (File) -> AsrTester.Result = ::transcribeRecording,
 ) {
+    /** 已启动的录音：结束时交出 WAV，取消时由录音器自行清理。 */
+    class Recording(
+        val stop: () -> File?,
+        val cancel: () -> Unit,
+    )
+
     /** 输入框上方的宠物条状态（皮肤、气泡、动作）。 */
     val pet = PetBarState(host)
 
@@ -98,10 +109,14 @@ internal class BotPageState(
      */
     private var pageGeneration = 0
 
-    /** 系统识别器启动时捕获的 ASR 代际（#151）：迟到的转写不能写进新输入框。 */
-    private var fallbackAsrGeneration = 0
+    /** 等待 Compose 启动的系统识别请求；真正启动前还需复查代际。 */
+    var recognizerRequest by mutableStateOf<Int?>(null)
+        private set
 
-    private var recorder: AsrTester.Recorder? = null
+    /** 已启动、尚未收到结果的请求。共用一个 launcher，不能被后来的请求覆盖。 */
+    private var fallbackAsrGeneration: Int? = null
+
+    private var recorder: Recording? = null
     private val handler = Handler(Looper.getMainLooper())
 
     /** 录音上限；到点自动结束并转写，不在后台无限占麦克风。 */
@@ -354,9 +369,11 @@ internal class BotPageState(
             finishRecording(auto = false)
             return
         }
-        val r = AsrTester.Recorder(host)
-        if (!r.start()) {
-            fallbackRecognizer()
+        // 从尝试启动就换代（包括麦克风不可用时的系统识别），不能等到停止才作废上一段。
+        asrGeneration++
+        val r = startRecording()
+        if (r == null) {
+            recognizerRequest = asrGeneration
             return
         }
         recorder = r
@@ -371,51 +388,48 @@ internal class BotPageState(
         if (!recording) return
         recording = false
         handler.removeCallbacks(recordingTimeout)
-        val audio = recorder?.stop()
+        val generation = asrGeneration
+        val audio = recorder?.let { it.stop() }
         recorder = null
-        if (auto) toast("已到录音上限，开始识别")
         if (audio == null) {
             toast("没有录到音频")
             return
         }
-        toast("正在识别…")
-        // 捕获代际：页面关闭或重建后，这段旧录音的结果必须丢弃（#151）。
-        val generation = ++asrGeneration
-        // 走有界后台池（Bg），不再起裸线程（OCR medium）：线程复用、可观测；
-        // 异常仍就地归类成识别失败。
-        Bg.run {
-            val result =
-                runCatching {
-                    val provider =
-                        ProviderStore
-                            .builtins()
-                            .firstOrNull { it.id == ProviderStore.BUILTIN_DOUBAO_ASR }
-                    if (provider != null) {
-                        AsrTester.transcribe(provider, audio, "doubao-voice")
-                    } else {
-                        AsrTester.Result.Fail("没有可用的语音识别供应商")
+        val accepted =
+            submitAsr {
+                val result =
+                    try {
+                        transcribe(audio)
+                    } catch (e: Throwable) {
+                        AsrTester.Result.Fail(e.message ?: e.javaClass.simpleName)
+                    } finally {
+                        // 找不到供应商或调用前抛错时，AsrTester 没机会清理 WAV。
+                        runCatching { audio.delete() }
                     }
-                }.getOrElse {
-                    AsrTester.Result.Fail(it.message ?: it.javaClass.simpleName)
+                host.runOnUiThread {
+                    if (generation == asrGeneration) applyTranscription(result)
                 }
-            host.runOnUiThread {
-                // 代际变了（关页/新录音）：不写、不提示、不退回系统识别器。
-                if (generation != asrGeneration) return@runOnUiThread
-                when (result) {
-                    is AsrTester.Result.Ok -> {
-                        val text = result.text.trim()
-                        if (text.isNotEmpty()) {
-                            appendInput(text)
-                        } else {
-                            toast("没听清")
-                        }
-                    }
+            }
+        // Bg.tryRun 拒绝时不会执行任务，文件仍归本次录音所有；不要改动新录音或草稿。
+        if (!accepted) runCatching { audio.delete() }
+        if (generation != asrGeneration) return
+        when {
+            !accepted -> toast("语音识别正忙，请稍后重新录音")
+            auto -> toast("已到录音上限，开始识别")
+            else -> toast("正在识别…")
+        }
+    }
 
-                    is AsrTester.Result.Fail -> {
-                        toast(result.reason.ifBlank { "识别失败" })
-                        fallbackRecognizer()
-                    }
-                }
+    private fun applyTranscription(result: AsrTester.Result) {
+        when (result) {
+            is AsrTester.Result.Ok -> {
+                val text = result.text.trim()
+                if (text.isNotEmpty()) appendInput(text) else toast("没听清")
+            }
+
+            is AsrTester.Result.Fail -> {
+                toast(result.reason.ifBlank { "识别失败" })
+                recognizerRequest = asrGeneration
             }
         }
     }
@@ -448,23 +462,33 @@ internal class BotPageState(
         if (!recording) return
         recording = false
         handler.removeCallbacks(recordingTimeout)
-        runCatching { recorder?.cancel() }
+        runCatching { recorder?.let { it.cancel() } }
         recorder = null
     }
 
-    /** 退回系统识别器（Compose 侧用 ActivityResultLauncher 启动，结果经 [handleVoiceResult] 回来）。 */
-    private fun fallbackRecognizer() {
-        // 启动时捕获 ASR 代际（#151）：系统识别器可能停在别的 Activity 很久，
-        // 结果回来时页面已关闭或重建，迟到的转写必须丢弃，不能写进新的输入框。
-        fallbackAsrGeneration = asrGeneration
-        runCatching { openRecognizer() }
-            .onFailure { toast("当前设备没有可用的语音识别服务") }
+    /** 失败回调与 Compose 实际启动之间可能又开始了录音；此时不能再打开系统识别器。 */
+    fun launchPendingRecognizer(launch: () -> Unit) {
+        val generation = recognizerRequest ?: return
+        recognizerRequest = null
+        if (generation != asrGeneration) return
+        if (fallbackAsrGeneration != null) {
+            toast("语音识别正忙，请稍后重试")
+            return
+        }
+        fallbackAsrGeneration = generation
+        try {
+            launch()
+        } catch (_: ActivityNotFoundException) {
+            fallbackAsrGeneration = null
+            toast("当前设备没有可用的语音识别服务")
+        }
     }
 
-    /** 系统识别器返回的文本（结果由组合里的 ActivityResultLauncher 转交进来）。 */
+    /** 系统识别器返回（含取消）：只消费一次，迟到的转写不能写进新输入框。 */
     fun handleVoiceResult(text: String) {
-        // 代际对不上（页面已关闭/重建、又开了新录音）：迟到转写直接丢弃（#151）。
-        if (text.isNotBlank() && fallbackAsrGeneration == asrGeneration) appendInput(text)
+        val generation = fallbackAsrGeneration ?: return
+        fallbackAsrGeneration = null
+        if (generation == asrGeneration && text.isNotBlank()) appendInput(text)
     }
 
     /** 选附件：结果由组合里的 ActivityResultLauncher 转交进来。 */
@@ -539,6 +563,13 @@ internal class BotPageState(
     private fun toast(value: String) = Toast.makeText(host, value, Toast.LENGTH_SHORT).show()
 
     companion object {
+        private fun transcribeRecording(audio: File): AsrTester.Result {
+            val provider =
+                ProviderStore.builtins().firstOrNull { it.id == ProviderStore.BUILTIN_DOUBAO_ASR }
+                    ?: return AsrTester.Result.Fail("没有可用的语音识别供应商")
+            return AsrTester.transcribe(provider, audio, "doubao-voice")
+        }
+
         /** 首屏渲染的历史条数。 */
         const val HISTORY_FIRST_SCREEN = 60
 
