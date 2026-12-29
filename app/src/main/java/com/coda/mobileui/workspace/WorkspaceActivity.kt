@@ -19,6 +19,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -419,6 +421,7 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun closeAllTabs() {
+        editorOpenGeneration++
         for (entry in tabs.toList()) {
             entry.page.onClosed()
             releaseEditorBuffer(entry.data.state)
@@ -532,6 +535,9 @@ class WorkspaceActivity : BaseActivity() {
         return null
     }
 
+    /** 在途预览替换确认只授权这次打开；切根或新请求都作废旧确认。 */
+    private var editorOpenGeneration = 0L
+
     /**
      * 打开一个文件到编辑器标签页。
      *
@@ -544,6 +550,7 @@ class WorkspaceActivity : BaseActivity() {
         markdown: Boolean = false,
         prefetched: EditorContent? = null,
     ) {
+        val token = ++editorOpenGeneration
         // 入口统一把关：文件页的「以文本打开」也会走到这里，不能只在列表层限制。
         blockedEditorReason(File(path))?.let {
             Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
@@ -566,11 +573,6 @@ class WorkspaceActivity : BaseActivity() {
             hideOverview()
             return
         }
-        // 文件页读过的正文先留给编辑器页：同一文件不再读第二遍。
-        if (prefetched != null) {
-            prefetchedPath = path
-            prefetchedBody = prefetched
-        }
         val state = JSONObject().put("path", path).put("markdown", markdown)
         // 预览标签在原位置替换，标签顺序不跳。
         val slot = if (preview) tabs.indexOfFirst { it.data.preview } else -1
@@ -582,22 +584,26 @@ class WorkspaceActivity : BaseActivity() {
             // 标签就从 tabs 里消失了，状态对不上。
             val oldPage = old.page as? FilesPage
             if (oldPage != null && oldPage.hasUnsavedEditor()) {
+                // 保存期间文件页可能已关闭、切走，或开始了尚未交付给宿主的新预读。
+                val source = activePage()
+                val sourceGeneration = (source as? FilesPage)?.openGeneration
                 oldPage.requestLeaveEditor { canLeave ->
-                    if (!canLeave) return@requestLeaveEditor
-                    // 询问期间标签集合可能已变：按 id 重新定位，不能沿用旧 slot。
-                    val index = tabs.indexOfFirst { it.data.id == old.data.id }
+                    if (!canLeave || token != editorOpenGeneration || source !== activePage()) return@requestLeaveEditor
+                    if (source is FilesPage && sourceGeneration != source.openGeneration) return@requestLeaveEditor
+                    // 重新定位原标签实例，不能沿用旧 slot 或命中恢复后复用的 id。
+                    val index = tabs.indexOfFirst { it === old }
                     if (index < 0) return@requestLeaveEditor
                     tabs.removeAt(index)
-                    replacePreviewSlot(index, old, state, preview, path)
+                    replacePreviewSlot(index, old, state, preview, prefetched)
                 }
                 return
             }
             tabs.removeAt(slot)
-            replacePreviewSlot(slot, old, state, preview, path)
+            replacePreviewSlot(slot, old, state, preview, prefetched)
         } else {
             val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
             tabs += entry
-            selectTab(entry.data.id)
+            selectTab(entry.data.id, prefetched)
             hideOverview()
         }
     }
@@ -608,7 +614,7 @@ class WorkspaceActivity : BaseActivity() {
         old: OpenTab,
         state: JSONObject,
         preview: Boolean,
-        path: String,
+        prefetched: EditorContent?,
     ) {
         old.page.onClosed()
         releaseEditorBuffer(old.data.state)
@@ -616,14 +622,9 @@ class WorkspaceActivity : BaseActivity() {
         ahead.remove(old.data.id)
         // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
         if (activeId == old.data.id) activeId = null
-        // 询问期间用户可能开过别的预读正文：旧的一定要让位，不能让新文件读到旧内容。
-        if (prefetchedPath != null && prefetchedPath != path) {
-            prefetchedPath = null
-            prefetchedBody = null
-        }
         val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
         tabs.add(slot, entry)
-        selectTab(entry.data.id)
+        selectTab(entry.data.id, prefetched)
         updateBar()
         persist()
         hideOverview()
@@ -679,28 +680,12 @@ class WorkspaceActivity : BaseActivity() {
     /** 只读预览的正文不进 JSON 状态，按标签 key 暂存在内存里。 */
     private val editorBuffers = mutableMapOf<String, String>()
 
-    /**
-     * 文件页刚读出来的正文，等编辑器页来取。
-     *
-     * 只留一份：同一时间只会有一次「点开文件」在途，留一份足够，也不会把多个 2 MB 正文攒在内存里。
-     */
-    private var prefetchedPath: String? = null
-    private var prefetchedBody: EditorContent? = null
-
-    /** 取走预读正文：读一次就删，避免下次打开同名旧内容。 */
-    internal fun takePrefetched(path: String): EditorContent? {
-        if (prefetchedPath != path) return null
-        val body = prefetchedBody
-        prefetchedPath = null
-        prefetchedBody = null
-        return body
-    }
-
     /** 打开一段只读文本（压缩包内预览等），同样占一个编辑器标签。 */
     fun openReadOnlyEditor(
         name: String,
         content: String,
     ) {
+        editorOpenGeneration++
         // 键里带上内容指纹：只按「文件名 + 长度」会让不同目录的同名同长文件
         // 命中同一个标签，第二次打开看到的是上一个文件的内容。
         val key = "ro:$name:${content.length}:${content.hashCode()}"
@@ -792,26 +777,33 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     /** 记入历史的一次切换。 */
-    private fun selectTab(id: String) {
+    private fun selectTab(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         if (id == activeId) {
             hideOverview()
             return
         }
         activeId?.let { history.addLast(it) }
         ahead.clear()
-        setActive(id)
+        setActive(id, prefetched)
         persist()
     }
 
     /** 不记历史的切换。 */
-    private fun setActive(id: String) {
+    private fun setActive(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         val next = tabs.firstOrNull { it.data.id == id } ?: return
         if (activeId != id) {
             tabs.firstOrNull { it.data.id == activeId }?.let { previous ->
                 previous.page.onHidden()
             }
             activeId = id
-            next.page.onShown()
+            // 预读正文只随本次激活交给目标编辑器。即使开页失败，也不会留给复用同一路径的标签。
+            if (next.page is EditorPage) next.page.onShown(prefetched) else next.page.onShown()
         }
         updateBar()
     }
@@ -1225,7 +1217,7 @@ class WorkspaceActivity : BaseActivity() {
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
     @Suppress("FunctionName")
-    private fun WorkspaceScreen(backdrop: LayerBackdrop) {
+    internal fun WorkspaceScreen(backdrop: LayerBackdrop) {
         val context = LocalContext.current
         val density = LocalDensity.current
         val scheme = MaterialTheme.colorScheme
@@ -1417,7 +1409,9 @@ class WorkspaceActivity : BaseActivity() {
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0x99000000)),
+                    .background(Color(0x99000000))
+                    // 总览空白处也要拦住点击，不能穿透到下层页面或底栏；卡片和滚动仍由子项处理。
+                    .pointerInput(Unit) { detectTapGestures { } },
         ) {
             Column(
                 modifier = Modifier.fillMaxSize().background(scheme.surface),

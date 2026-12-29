@@ -178,7 +178,7 @@ open class FilesPage(
     private var codeSizeSp by mutableStateOf(13f)
     private var editorResetTick by mutableIntStateOf(0)
     private var prepared = false
-    private var initialLoaded = false
+    private var initialLoadStarted = false
 
     /** 目录列举的代际（#64）：切目录后旧结果不再写入列表。 */
     private var listGeneration = 0
@@ -189,7 +189,11 @@ open class FilesPage(
     /** 右栏目录列举的代际（OCR）：右栏切目录后旧结果作废，不能覆盖新目录。 */
     private var rightListGeneration = 0
 
-    private var editing: File? = null
+    /** 两栏、包内预览和按内容识别 ZIP 都会触发导航，只有最后一次打开可以切标签。 */
+    internal var openGeneration = 0L
+        private set
+
+    private var editing by mutableStateOf<File?>(null)
     private var originalText: String = ""
 
     /** 只统计正文编辑；保存期间改过又改回来也不能沿用之前的关闭许可。 */
@@ -210,7 +214,10 @@ open class FilesPage(
      * 这种正文按任何编码写回都会把替换字符固化到磁盘，原文不可逆丢失；
      * 因此只允许查看，保存入口必须先拦住。
      */
-    private var editorLossyDecode = false
+    private var editorLossyDecode by mutableStateOf(false)
+
+    /** 首读完成才绑定文件；包内预览、已删除文件和有损解码只允许选择、复制。 */
+    private val editorWritable: Boolean get() = editing != null && !editorLossyDecode
 
     /** 逻辑总行数（OCR #821）：文本变化时增量维护，光标移动不再全文扫。 */
     private var editorTotalLines = 1
@@ -279,14 +286,16 @@ open class FilesPage(
         current = resolveInitial()
     }
 
-    override fun onShown() {
+    override fun onShown() = onShown(prefetched = null)
+
+    internal fun onShown(prefetched: EditorContent?) {
         ensurePrepared()
         if (editorOnly) {
             // 从设置页返回时同步代码字号、行号、换行与代码主题。
             applyCodeDisplaySettings()
-            if (!initialLoaded) {
-                initialLoaded = true
-                loadFileFromState()
+            if (!initialLoadStarted) {
+                initialLoadStarted = true
+                loadFileFromState(prefetched)
             } else {
                 refreshEditorIfChangedOnDisk()
             }
@@ -932,6 +941,7 @@ open class FilesPage(
                     BasicTextField(
                         value = editorText,
                         onValueChange = { onEditorValueChange(it) },
+                        readOnly = !editorWritable,
                         modifier = fieldModifier.fillMaxWidth(),
                         textStyle = codeStyle,
                         cursorBrush = SolidColor(scheme.primary),
@@ -948,6 +958,7 @@ open class FilesPage(
                         BasicTextField(
                             value = editorText,
                             onValueChange = { onEditorValueChange(it) },
+                            readOnly = !editorWritable,
                             modifier = fieldModifier,
                             textStyle = codeStyle,
                             cursorBrush = SolidColor(scheme.primary),
@@ -1124,6 +1135,8 @@ open class FilesPage(
     private fun onEditorValueChange(new: TextFieldValue) {
         val oldText = editorText.text
         val newText = new.text
+        // 解绑到重组之间仍可能收到输入法回调；只读时保留选区变化，不收正文。
+        if (!editorWritable && newText != oldText) return
         editorText = new
         if (newText != oldText) {
             editorEditRevision++
@@ -1139,7 +1152,7 @@ open class FilesPage(
     }
 
     /** 编辑器页用：按状态里记录的路径载入文件；文件没了就关掉这个标签。 */
-    protected fun loadFileFromState() {
+    private fun loadFileFromState(prefetched: EditorContent?) {
         // 只读预览（压缩包内的文件）正文不从磁盘读，按标签 key 去宿主取。
         if (saved.optBoolean("readonly")) {
             val content = host.editorBuffer(saved.optString("bufferKey"))
@@ -1161,28 +1174,33 @@ open class FilesPage(
             return
         }
         val file = File(path)
-        if (!file.isFile) {
-            toast("文件已不存在")
-            host.closePage(this)
-            return
-        }
+        if (!file.isFile) return abortInitialLoad("文件已不存在")
         // 恢复持久化标签同样要守 2MB 上限，否则重启后可能把大文件整份读进内存。
-        if (file.length() > MAX_EDIT_BYTES) {
-            toast("文件超过 2 MB，未打开")
-            host.closePage(this)
-            return
-        }
+        if (file.length() > MAX_EDIT_BYTES) return abortInitialLoad("文件超过 2 MB，未打开")
         // 文件页刚读过一遍正文：直接用它，别为了同一个文件再读一次。
-        val prefetched = host.takePrefetched(path)
         if (prefetched != null) {
             showEditor(file, prefetched, saved.optBoolean("markdown"))
             return
         }
+        // 切到别的标签仍要完成首读；关闭、替换或重新绑定则作废，不能重新挂上保存队列。
+        val token = ++reloadGeneration
         readInto(
             file,
-            onFail = { toast(it) },
-            done = { showEditor(file, it, saved.optBoolean("markdown")) },
+            onFail = { if (token == reloadGeneration) abortInitialLoad(it) },
+            done = {
+                if (token != reloadGeneration) return@readInto
+                // 外部删除没有 onFilesDeleted 通知，交付时再确认目标仍在。
+                if (!file.isFile) return@readInto abortInitialLoad("文件已不存在")
+                showEditor(file, it, saved.optBoolean("markdown"))
+            },
         )
+    }
+
+    /** 首读失败还没有可保留的正文；移除空标签，让重试能重新读取同一路径。 */
+    private fun abortInitialLoad(note: String) {
+        reloadGeneration++
+        toast(note)
+        host.closePage(this)
     }
 
     /** 编辑器页用：显示一段只读文本（压缩包内的文件预览等）。 */
@@ -1221,7 +1239,12 @@ open class FilesPage(
         oldPath: String,
         newFile: File,
     ) {
-        val current = editing ?: return
+        val current = editing
+        if (current == null) {
+            // 宿主已把 saved 改为新路径。首读在途时必须从新路径重读，未显示过的标签仍延迟加载。
+            if (initialLoadStarted) loadFileFromState(prefetched = null)
+            return
+        }
         if (current.absolutePath != oldPath) return
         editing = newFile
         saves = saves?.let { EditorSaveQueue(newFile, it.version, ::startSave) }
@@ -1233,7 +1256,11 @@ open class FilesPage(
 
     /** 文件已被删除：保留正文，但解除保存目标，避免保存时把文件重新创建出来。 */
     fun detachDeletedFile(path: String) {
-        val current = editing ?: return
+        val current = editing
+        if (current == null) {
+            if (initialLoadStarted && saved.optString("path") == path) abortInitialLoad("文件已被删除")
+            return
+        }
         if (current.absolutePath != path) return
         // detach 时就把文件名留下：普通编辑器标签的 state 只有 path/markdown，
         // 构造时的 saved 里没有 name；解除绑定后 path 也没了，不记这一笔
@@ -1270,7 +1297,17 @@ open class FilesPage(
 
     // ------------------------------------------------------------ 编辑器逻辑（续）
 
+    override fun onHidden() {
+        openGeneration++
+    }
+
     override fun onClosed() {
+        // 切根和替换标签都直接调用 onClosed，不一定先经过 onHidden。
+        openGeneration++
+        listGeneration++
+        rightListGeneration++
+        archiveGeneration++
+        editing = null
         saves = null
     }
 
@@ -1322,6 +1359,7 @@ open class FilesPage(
 
     private fun renderRightPane() {
         if (!dualPane) return
+        openGeneration++
         val dir = rightDir ?: current
         rightLoading = true
         rightChildren = null
@@ -1583,6 +1621,7 @@ open class FilesPage(
     }
 
     private fun renderList() {
+        openGeneration++
         val pack = archive
         if (pack != null) {
             renderArchiveList(pack)
@@ -1756,14 +1795,17 @@ open class FilesPage(
         pack: File,
         entry: ArchiveKit.Entry,
     ) {
+        val token = ++openGeneration
         if (entry.size > MAX_EDIT_BYTES) {
             toast("文件过大，未打开")
             return
         }
         toast("正在读取…")
+        val kind = archiveKind
         host.background(
-            work = { ArchiveKit.readText(pack, entry.path, host.env, kind = archiveKind) },
-            then = { text ->
+            work = { ArchiveKit.readText(pack, entry.path, host.env, kind = kind) },
+            then = then@{ text ->
+                if (token != openGeneration) return@then
                 if (text == null) {
                     toast("无法读取，可能是二进制文件或超过上限")
                 } else {
@@ -1771,7 +1813,7 @@ open class FilesPage(
                     host.openReadOnlyEditor(entry.name, text)
                 }
             },
-            onError = { toast("读取失败") },
+            onError = { if (token == openGeneration) toast("读取失败") },
         )
     }
 
@@ -2451,7 +2493,7 @@ open class FilesPage(
      */
     private fun handleEditorKey(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        if (editing == null) return false
+        if (!editorWritable) return false
         val value = editorText
         val text = value.text
         val start = value.selection.start
@@ -2639,6 +2681,7 @@ open class FilesPage(
         file: File,
         forceMarkdown: Boolean = false,
     ) {
+        openGeneration++
         if (file.length() > MAX_EDIT_BYTES) {
             showInfo(file, "文件过大，未打开")
             return
@@ -2717,6 +2760,7 @@ open class FilesPage(
         file: File,
         mode: String,
     ) {
+        openGeneration++
         when (mode) {
             OPEN_MARKDOWN -> openFile(file, forceMarkdown = true)
             OPEN_EDITOR -> openFile(file)
@@ -2727,6 +2771,7 @@ open class FilesPage(
     }
 
     private fun openFileSmart(file: File) {
+        val token = ++openGeneration
         when (preferredOpenMode(file)) {
             OPEN_MARKDOWN -> {
                 openFile(file, forceMarkdown = true)
@@ -2754,10 +2799,11 @@ open class FilesPage(
             readInto(
                 file,
                 onFail = { note ->
-                    if (!openWithSystem(file)) tryArchiveByContent(file) { showInfo(file, note) }
+                    if (token == openGeneration && !openWithSystem(file)) tryArchiveByContent(file) { showInfo(file, note) }
                 },
                 // 正文已经读出来了，交给编辑器标签直接用，避免同一文件读两遍。
                 done = { content ->
+                    if (token != openGeneration) return@readInto
                     host.openEditor(
                         file.absolutePath,
                         preview = true,
@@ -2825,10 +2871,12 @@ open class FilesPage(
             return
         }
         toast("正在识别…")
+        val token = openGeneration
         host.background(
             // 先确认真的能列出条目：有些文件只是碰巧以 PK 开头，ZipFile 会抛异常。
             work = { runCatching { ArchiveKit.list(file, "", host.env, ArchiveKit.Kind.ZIP) }.getOrDefault(emptyList()) },
-            then = { entries ->
+            then = then@{ entries ->
+                if (token != openGeneration) return@then
                 if (entries.isEmpty()) {
                     onMiss()
                 } else {
@@ -2836,7 +2884,7 @@ open class FilesPage(
                     enterArchive(file, ArchiveKit.Kind.ZIP)
                 }
             },
-            onError = onMiss,
+            onError = { if (token == openGeneration) onMiss() },
         )
     }
 
