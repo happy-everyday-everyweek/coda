@@ -18,8 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
 import com.coda.mobileui.R
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZParse
@@ -86,25 +84,9 @@ class OverviewPage(
             }
         }
 
-    /** 销毁兜底观察者是否已注册：onShown 每次切到前台都会跑，不能重复加（OCR medium）。 */
-    private var destroyObserverAdded = false
-
     override fun onShown() {
         controller.addListener(stateListener)
         refresh()
-        // 兜底：WorkspaceActivity.onDestroy 不会调 onClosed()，而 ZController 是应用级
-        // 单例，不注销会让本页与 Activity 在退出后仍被控制器持有（泄漏 + 离屏重渲染）。
-        if (!destroyObserverAdded) {
-            destroyObserverAdded = true
-            host.lifecycle.addObserver(
-                object : DefaultLifecycleObserver {
-                    override fun onDestroy(owner: LifecycleOwner) {
-                        controller.removeListener(stateListener)
-                        owner.lifecycle.removeObserver(this)
-                    }
-                },
-            )
-        }
     }
 
     override fun onHidden() {
@@ -133,6 +115,7 @@ class OverviewPage(
     }
 
     private fun refresh() {
+        if (closed) return
         if (loading) {
             // 记录一次挂起刷新：在途请求结束（含结果被丢弃的守卫分支）后再补跑一遍，
             // 避免这次请求静默丢失、页面停在旧数据上。
@@ -141,7 +124,10 @@ class OverviewPage(
         }
         loading = true
         loadError = null
+        // 等待环境就绪期间也可能切根，读取只能针对发起刷新时的目录。
+        val root = host.root
         host.ensureEnv { ready ->
+            if (closed) return@ensureEnv
             if (!ready) {
                 loading = false
                 loadError = "Linux 环境未就绪，无法读取仓库信息"
@@ -150,10 +136,7 @@ class OverviewPage(
                 runPendingRefresh()
                 return@ensureEnv
             }
-            // 在主线程先钉住本次要读的目录：任务执行期间用户可能切换根目录，
-            // 回调里再取 host.root 会把另一个仓库的结果渲染到当前页（#547）。
             val env = host.env
-            val root = host.root
             host.background(
                 work = {
                     if (!Git.isRepo(env, root)) {
@@ -333,6 +316,7 @@ class OverviewPage(
         )
 
     private fun showCommit(commit: Git.Commit) {
+        if (closed) return
         // 同样在主线程钉住目录，并给出失败回调：否则 Git.show 抛异常时
         // 表现为「点了没反应」，既不弹面板也不报错（#547）。
         val env = host.env
@@ -341,7 +325,7 @@ class OverviewPage(
             work = { Git.show(env, root, commit.hash) },
             then = then@{ result ->
                 // 目录已切换：不要把另一个仓库的提交详情弹到当前页。
-                if (root != host.root) return@then
+                if (closed || root != host.root) return@then
                 // Git.run 把 stderr 并进 stdout，非 0 退出时输出是 `fatal: ...`，
                 // 不能当提交内容渲染；未成功就报错，与 diffUncommitted 的 data() 口径一致。
                 if (!result.ok) {
@@ -361,7 +345,7 @@ class OverviewPage(
             },
             onError = {
                 // 与 then 同样的守卫：目录已切换时，过期仓库的失败不该在当前页弹提示。
-                if (root == host.root) {
+                if (!closed && root == host.root) {
                     toast("读取提交详情失败")
                 }
             },

@@ -40,7 +40,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.util.ReflectionHelpers
-import java.io.ByteArrayOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -148,8 +147,11 @@ class WorkspaceInsetsTest {
     @OptIn(ExperimentalTestApi::class)
     fun terminalHardwareKeyPolicyKeepsBackUnhandledAndPairsHandledActions() {
         val terminal = TerminalPage(host(), JSONObject())
-        val output = ByteArrayOutputStream()
-        ReflectionHelpers.setField(terminal, "writer", output)
+        val shell = TerminalSessionTest.Shell()
+        val lifecycle = ReflectionHelpers.getField<TerminalLifecycle>(terminal, "lifecycle")
+        val session = checkNotNull(lifecycle.open())
+        session.start { shell }
+        ReflectionHelpers.setField(terminal, "attached", session)
         val passed = mutableListOf<Pair<Int, Int>>()
         compose.setContent {
             Box(
@@ -171,6 +173,8 @@ class WorkspaceInsetsTest {
             listOf(KeyEvent.KEYCODE_BACK to KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK to KeyEvent.ACTION_UP),
             passed,
         )
-        assertEquals("a\u007f\n\n", output.toString("UTF-8"))
+        assertEquals("a\u007f\n\n", shell.getOutputStream().toString("UTF-8"))
+        terminal.onClosed()
+        shell.assertReleased()
     }
 }

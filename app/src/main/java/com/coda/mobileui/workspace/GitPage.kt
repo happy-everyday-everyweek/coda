@@ -101,23 +101,16 @@ class GitPage(
 
     private var snapshot: Snapshot? = null
     private var picked: Git.Commit? = null
-    private var busy = false
 
     /** 整次读失败（环境未就绪或读抛错）：卡片据此显示失败与「重试」，而不是一直「正在读取」。 */
     private var loadFailed = false
 
-    /** 一次只跑一个 Git 写操作：拉取/提交/切分支同时跑会撞 index.lock。 */
-    private data class WriteOp(
-        val label: String,
-        val action: () -> Git.Result,
-        val done: (Git.Result) -> Unit,
-    )
-
-    private val writeQueue = ArrayDeque<WriteOp>()
-    private var writing = false
-
-    /** 写操作进行期间被挂起的刷新；队列排空后补跑，避免读到写了一半的状态（#533）。 */
-    private var refreshPending = false
+    private val queue =
+        GitWorkQueue<Git.Result>(
+            root = host.root,
+            submit = { work, complete -> host.background(work, complete, onError = { complete(null) }) },
+            refresh = ::refresh,
+        )
 
     /**
      * 页面代际：每次隐藏/关闭/切根都自增。
@@ -171,6 +164,7 @@ class GitPage(
     }
 
     override fun onClosed() {
+        queue.close()
         generation++
     }
 
@@ -207,8 +201,8 @@ class GitPage(
             "刷新" -> refresh()
             "提交变更" -> commitDialog()
             "分支管理" -> showBranches()
-            "拉取" -> operate("拉取") { Git.pull(host.env, host.root) }
-            "推送" -> operate("推送") { Git.push(host.env, host.root) }
+            "拉取" -> operate("拉取") { root -> Git.pull(host.env, root) }
+            "推送" -> operate("推送") { root -> Git.push(host.env, root) }
             else -> if (label.startsWith("忽略")) ignoreStateDir()
         }
     }
@@ -278,22 +272,14 @@ class GitPage(
     // ---------------------------------------------------------------- 刷新
 
     private fun refresh() {
-        // 写队列还没排空时不能读：会读到写了一半的 index/引用，甚至撞 index.lock。
-        // 记一个待刷新标记，等最后一个写操作结束后补跑，而不是静默丢弃（#533）。
-        if (writing || writeQueue.isNotEmpty()) {
-            refreshPending = true
-            return
-        }
-        if (busy) return
-        busy = true
+        if (!queue.beginRead()) return
         // 发起读时记下代际：回调回来时页面已切走/关闭就丢弃这次结果（#534）。
         val token = generation
         loadFailed = false
         host.ensureEnv { ready ->
+            if (queue.closed) return@ensureEnv
             if (!ready) {
-                busy = false
-                // 读期间入队的写不能就此搁死（OCR #825 配套）。
-                if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                queue.endRead()
                 // 环境没就绪也是读失败：卡片要能看出失败并重试，而不是一直「正在读取」。
                 if (token == generation) {
                     loadFailed = true
@@ -304,7 +290,7 @@ class GitPage(
             host.background(
                 work = {
                     val env = host.env
-                    val root = host.root
+                    val root = queue.root
                     if (!Git.isRepo(env, root)) {
                         Snapshot(false, "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), true)
                     } else {
@@ -326,9 +312,7 @@ class GitPage(
                     }
                 },
                 then = then@{ result ->
-                    busy = false
-                    // 读期间入队的写现在可以启动（OCR #825 配套）。
-                    if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    queue.endRead()
                     // 页面已切走/关闭：这次读的结果属于上一个页面，丢弃（#534）。
                     if (token != generation) return@then
                     val firstLoad = snapshot == null
@@ -356,8 +340,7 @@ class GitPage(
                     rebuildControl()
                 },
                 onError = onError@{
-                    busy = false
-                    if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    queue.endRead()
                     if (token != generation) return@onError
                     // 读彻底失败：区分于「正在读取」，卡片给出重试入口。
                     loadFailed = true
@@ -435,7 +418,7 @@ class GitPage(
                     // 读失败不能一直停在「正在读取」：明确告诉用户失败，并给出重试入口。
                     Control("读取仓库失败", "没能读到仓库状态，可以重试", listOf("重试" to { refresh() }))
                 } else {
-                    Control("正在读取仓库", host.root.absolutePath, emptyList())
+                    Control("正在读取仓库", queue.root.absolutePath, emptyList())
                 }
             }
 
@@ -443,7 +426,7 @@ class GitPage(
                 Control(
                     "这个目录还不是 Git 仓库",
                     "初始化之后就能看到提交画布",
-                    listOf("初始化仓库" to { operate("初始化") { Git.init(host.env, host.root) } }),
+                    listOf("初始化仓库" to { operate("初始化") { root -> Git.init(host.env, root) } }),
                 )
             }
 
@@ -465,7 +448,7 @@ class GitPage(
                         // rev-parse 输出的是 guest 路径（/sdcard/...），宿主路径
                         // （/storage/emulated/0/...）必须先映射再比（OCR #825），
                         // 否则非恒等映射下每个仓库都被误报成「父仓库的子目录」。
-                        val workspacePath = host.env.guestPath(host.root.absolutePath).trimEnd('/')
+                        val workspacePath = host.env.guestPath(queue.root.absolutePath).trimEnd('/')
                         if (repoRoot.isNotEmpty() && repoRoot != workspacePath) {
                             append(" · 父仓库的子目录，提交只包含本目录")
                         }
@@ -577,15 +560,14 @@ class GitPage(
         rebuildControl()
         var conflicts: List<String> = emptyList()
         enqueueWrite(
-            "合并",
-            action = {
-                val result = Git.mergeInto(host.env, host.root, target, source)
+            action = { root ->
+                val result = Git.mergeInto(host.env, root, target, source)
                 // 只有真的产生冲突时才进冲突流程；其它失败（切分支失败、钩子失败等）不是冲突。
                 conflicts =
                     if (result.ok) {
                         emptyList()
                     } else {
-                        runCatching { Git.conflicts(host.env, host.root) }.getOrDefault(emptyList())
+                        runCatching { Git.conflicts(host.env, root) }.getOrDefault(emptyList())
                     }
                 result
             },
@@ -644,7 +626,7 @@ class GitPage(
         // 这是 git 的正常结果，不额外切回去（切回去会额外改一次工作区）。
         // 走写队列：git merge --abort 会改写 index，必须与其它写串行，避免撞 index.lock；
         // 队列顺带用入队时的代际判断页面是否已切走（#534）。
-        enqueueWrite("中止合并", { Git.mergeAbort(host.env, host.root) }) { result ->
+        enqueueWrite({ root -> Git.mergeAbort(host.env, root) }) { result ->
             if (!result.ok) {
                 showResult("中止合并", result)
                 return@enqueueWrite
@@ -661,13 +643,13 @@ class GitPage(
         val source = mergeSource ?: return
         val target = mergeTarget ?: return
         val prompt =
-            "工作区仓库 ${host.root.absolutePath} 正在把分支 $source 合并到 $target，" +
+            "工作区仓库 ${queue.root.absolutePath} 正在把分支 $source 合并到 $target，" +
                 "产生了冲突。请先跑 git status 看冲突文件，逐个解决并保留两边的意图，" +
                 "然后 git add 并用原来的合并提交信息完成这次 merge。解决完告诉我结果。"
         val zc = ZController.get(host)
         toast("正在交给 Agent")
         val request = zc.prepareNewSession()
-        zc.newSession(host.root.absolutePath, request) { ok, message ->
+        zc.newSession(queue.root.absolutePath, request) { ok, message ->
             if (!ok) {
                 toast("创建会话失败：$message")
                 return@newSession
@@ -684,7 +666,7 @@ class GitPage(
         view.showLoading("正在计算差异…")
         val token = generation
         host.background(
-            work = { Git.diffRange(host.env, host.root, commit.hash, "HEAD") },
+            work = { Git.diffRange(host.env, queue.root, commit.hash, "HEAD") },
             then = { diff ->
                 // 页面已切走/关闭：结果属于上一个页面，丢弃而不是写进共享 detail（#534）。
                 if (!stale(token)) {
@@ -715,7 +697,7 @@ class GitPage(
         detail.showLoading("正在读取冲突…")
         val token = generation
         host.background(
-            work = { Git.conflicts(host.env, host.root) },
+            work = { Git.conflicts(host.env, queue.root) },
             then = then@{ files ->
                 if (stale(token)) return@then
                 val rows = mutableListOf<SettingRow>()
@@ -731,21 +713,21 @@ class GitPage(
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("标记全部已解决", "不改内容，只把改动放进暂存区", "add"))
                 keys["add"] = {
-                    conflictOp("标记已解决") {
-                        val files = Git.conflicts(host.env, host.root)
+                    conflictOp("标记已解决") { root ->
+                        val files = Git.conflicts(host.env, root)
                         if (files.isEmpty()) {
                             Git.Result(false, "没有冲突文件")
                         } else {
                             // 只 stage 冲突文件：add -A 会把无关改动一起带进这次合并提交。
                             // 批量 pathspec（OCR #825）：逐文件每个起一次 proot+git，
                             // 几十个冲突要跑几分钟。
-                            Git.addFiles(host.env, host.root, files)
+                            Git.addFiles(host.env, root, files)
                         }
                     }
                 }
                 rows.add(SettingRow.Value("完成合并", "用 merge 已经写好的信息提交", "commit"))
                 keys["commit"] = {
-                    conflictOp("完成合并", finish = true) { Git.commitMerge(host.env, host.root) }
+                    conflictOp("完成合并", finish = true) { root -> Git.commitMerge(host.env, root) }
                 }
                 rows.add(SettingRow.Value("查看合并输出", "git merge 的原始输出", "out"))
                 keys["out"] = { showText("合并输出", conflictText) }
@@ -765,7 +747,7 @@ class GitPage(
         val source = mergeSource.orEmpty()
         val token = generation
         host.background(
-            work = { Git.conflictSnippet(host.root, file) },
+            work = { Git.conflictSnippet(queue.root, file) },
             then = then@{ text ->
                 if (stale(token)) return@then
                 val rows =
@@ -781,12 +763,12 @@ class GitPage(
                 val keys =
                     mapOf<String, () -> Unit>(
                         "ours" to {
-                            conflictOp("保留当前分支版本") { Git.takeSide(host.env, host.root, file, true) }
+                            conflictOp("保留当前分支版本") { root -> Git.takeSide(host.env, root, file, true) }
                         },
                         "theirs" to {
-                            conflictOp("保留被合并分支版本") { Git.takeSide(host.env, host.root, file, false) }
+                            conflictOp("保留被合并分支版本") { root -> Git.takeSide(host.env, root, file, false) }
                         },
-                        "add" to { conflictOp("标记已解决") { Git.addFile(host.env, host.root, file) } },
+                        "add" to { conflictOp("标记已解决") { root -> Git.addFile(host.env, root, file) } },
                     )
                 bindRows(rows, keys)
                 detail.showDiff(text, DiffMode.CONFLICT, clear = false)
@@ -799,9 +781,9 @@ class GitPage(
     private fun conflictOp(
         label: String,
         finish: Boolean = false,
-        action: () -> Git.Result,
+        action: (File) -> Git.Result,
     ) {
-        enqueueWrite(label, action) { result ->
+        enqueueWrite(action) { result ->
             if (result.ok) {
                 toast("$label 完成")
                 if (finish) {
@@ -848,8 +830,8 @@ class GitPage(
         val token = generation
         host.background(
             work = {
-                val names = Git.remotes(host.env, host.root)
-                names.map { it to Git.remoteUrl(host.env, host.root, it) }
+                val names = Git.remotes(host.env, queue.root)
+                names.map { it to Git.remoteUrl(host.env, queue.root, it) }
             },
             then = then@{ list ->
                 if (stale(token)) return@then
@@ -880,7 +862,7 @@ class GitPage(
         currentUrl: String,
     ) {
         showInput("远端 $name 的地址", currentUrl.ifEmpty { "https://github.com/" }) { url ->
-            operate("保存远端") { Git.setRemote(host.env, host.root, name, url) }
+            operate("保存远端") { root -> Git.setRemote(host.env, root, name, url) }
         }
     }
 
@@ -894,7 +876,7 @@ class GitPage(
         // 只有刷新真正能开始才推进上限（OCR #825）：busy 时 refresh 静默返回，
         // 先翻倍会让截断提示与「加载更多」按钮凭空消失；无界翻倍还会让
         // git log 解析与泳道重建膨胀到几万条。封顶 6400。
-        if (busy || writing || writeQueue.isNotEmpty()) {
+        if (queue.busy) {
             toast("正在刷新，稍后再试")
             return
         }
@@ -917,7 +899,7 @@ class GitPage(
         view.showLoading("正在读取分支…")
         val token = generation
         host.background(
-            work = { Git.localBranches(host.env, host.root) to Git.remoteBranches(host.env, host.root) },
+            work = { Git.localBranches(host.env, queue.root) to Git.remoteBranches(host.env, queue.root) },
             then = then@{ pair ->
                 if (stale(token)) return@then
                 val (locals, remotes) = pair
@@ -943,13 +925,13 @@ class GitPage(
                 keys["new"] = {
                     showInput("新建分支（不切换）", "feature") { name ->
                         // checkout = false：只建引用，不静默把 HEAD 切走（#88）。
-                        operate("新建分支") { Git.createBranch(host.env, host.root, name, null, checkout = false) }
+                        operate("新建分支") { root -> Git.createBranch(host.env, root, name, null, checkout = false) }
                     }
                 }
                 rows.add(SettingRow.Value("新建并切换", "创建后立即切到新分支", "new_switch"))
                 keys["new_switch"] = {
                     showInput("新建并切换", "feature") { name ->
-                        operate("新建并切换") { Git.createBranch(host.env, host.root, name, null, checkout = true) }
+                        operate("新建并切换") { root -> Git.createBranch(host.env, root, name, null, checkout = true) }
                     }
                 }
                 bindRows(rows, keys)
@@ -988,9 +970,9 @@ class GitPage(
                 rows,
                 mapOf(
                     "checkout" to {
-                        operate("检出 $name") { Git.checkoutTracking(host.env, host.root, name) }
+                        operate("检出 $name") { root -> Git.checkoutTracking(host.env, root, name) }
                     },
-                    "merge" to { operate("合并 $name") { Git.merge(host.env, host.root, name, false) } },
+                    "merge" to { operate("合并 $name") { root -> Git.merge(host.env, root, name, false) } },
                 ),
             )
             return
@@ -1004,8 +986,8 @@ class GitPage(
         bindRows(
             rows,
             mapOf(
-                "checkout" to { operate("切换到 $name") { Git.checkout(host.env, host.root, name) } },
-                "merge" to { operate("合并 $name") { Git.merge(host.env, host.root, name, false) } },
+                "checkout" to { operate("切换到 $name") { root -> Git.checkout(host.env, root, name) } },
+                "merge" to { operate("合并 $name") { root -> Git.merge(host.env, root, name, false) } },
                 "delete" to { showDeleteBranch(name) },
             ),
         )
@@ -1031,17 +1013,17 @@ class GitPage(
         name: String,
         force: Boolean,
     ) {
-        operate(if (force) "强制删除" else "删除分支") { Git.deleteBranch(host.env, host.root, name, force) }
+        operate(if (force) "强制删除" else "删除分支") { root -> Git.deleteBranch(host.env, root, name, force) }
     }
 
     // ---------------------------------------------------------------- 变更
 
     private fun showChanges() {
-        val view = openDetail("未提交改动", host.root.absolutePath)
+        val view = openDetail("未提交改动", queue.root.absolutePath)
         view.showLoading("正在读取改动…")
         val token = generation
         host.background(
-            work = { Git.changes(host.env, host.root) },
+            work = { Git.changes(host.env, queue.root) },
             then = then@{ lines ->
                 if (stale(token)) return@then
                 if (lines.isEmpty()) {
@@ -1068,7 +1050,7 @@ class GitPage(
         view.showLoading("正在读取改动…")
         val token = generation
         host.background(
-            work = { Git.diffUncommitted(host.env, host.root) },
+            work = { Git.diffUncommitted(host.env, queue.root) },
             then = then@{ diff ->
                 if (stale(token)) return@then
                 val text = if (diff.truncated) diff.text + "\n\n（内容过长，已截断）" else diff.text
@@ -1089,7 +1071,7 @@ class GitPage(
             return
         }
         showInput("提交变更", "更新") { message ->
-            operate("提交") { Git.commitAll(host.env, host.root, message) }
+            operate("提交") { root -> Git.commitAll(host.env, root, message) }
         }
     }
 
@@ -1100,7 +1082,7 @@ class GitPage(
         view.showLoading("正在读取提交内容…")
         val token = generation
         host.background(
-            work = { Git.show(host.env, host.root, commit.hash).output to Git.headHash(host.env, host.root) },
+            work = { Git.show(host.env, queue.root, commit.hash).output to Git.headHash(host.env, queue.root) },
             then = then@{ payload ->
                 if (stale(token)) return@then
                 val output = payload.first
@@ -1120,11 +1102,11 @@ class GitPage(
                 rows.add(SettingRow.Value("从此刻建分支", "", "branch"))
                 keys["branch"] = { branchFrom(commit.hash) }
                 rows.add(SettingRow.Value("检出此提交", "", "checkout"))
-                keys["checkout"] = { operate("检出") { Git.checkout(host.env, host.root, commit.hash) } }
+                keys["checkout"] = { operate("检出") { root -> Git.checkout(host.env, root, commit.hash) } }
                 val isHead = head.isNotEmpty() && commit.hash == head
                 if (!isHead) {
                     rows.add(SettingRow.Value("合并到当前分支", "", "merge"))
-                    keys["merge"] = { operate("合并") { Git.merge(host.env, host.root, commit.hash, false) } }
+                    keys["merge"] = { operate("合并") { root -> Git.merge(host.env, root, commit.hash, false) } }
                 }
                 bindRows(rows, keys)
                 view.appendCode(output)
@@ -1136,7 +1118,7 @@ class GitPage(
     private fun branchFrom(start: String) {
         showInput("从此刻建分支（不切换）", "branch-" + start.take(6)) { name ->
             // 从旧提交建分支时尤其不能静默切换：工作区的未提交改动会被带过去（#88）。
-            operate("新建分支") { Git.createBranch(host.env, host.root, name, start, checkout = false) }
+            operate("新建分支") { root -> Git.createBranch(host.env, root, name, start, checkout = false) }
         }
     }
 
@@ -1144,9 +1126,9 @@ class GitPage(
 
     private fun operate(
         label: String,
-        action: () -> Git.Result,
+        action: (File) -> Git.Result,
     ) {
-        enqueueWrite(label, action) { result ->
+        enqueueWrite(action) { result ->
             if (result.ok) {
                 toast("$label 完成")
                 closeDetail()
@@ -1159,61 +1141,20 @@ class GitPage(
 
     /** 所有写操作都从这里排队：同一时刻只有一个 git 进程能改仓库。 */
     private fun enqueueWrite(
-        label: String,
-        action: () -> Git.Result,
+        action: (File) -> Git.Result,
         done: (Git.Result) -> Unit,
     ) {
-        // 代际在入队时捕获（OCR #825）：写完成时页面已切走/关闭的话，
-        // done 里的 closeDetail/showResult/pushPage 不得再动本页详情栈。
         val token = generation
-        writeQueue.addLast(
-            WriteOp(label, action) { result ->
-                if (token == generation) {
-                    done(result)
-                } else {
-                    // 页面已切走：UI 不再更新，但本页的瞬时状态必须复位，
-                    // 否则回来时仍停在「正在合并…」、没有可点的按钮，画布也一直变暗（#534）。
-                    resetMerge()
-                }
-            },
-        )
-        // 读还在途时不启动写（OCR #825）：git status 自己也拿 index.lock，
-        // 单向串行化挡不住读写相撞。读完成后 refreshPending 补跑 drain。
-        if (!writing && !busy) drainWrites()
-    }
-
-    private fun drainWrites() {
-        val op = writeQueue.removeFirstOrNull()
-        if (op == null) {
-            writing = false
-            // 队列排空即代表没有在途写，busy 必须一起清掉：否则之后所有 refresh()
-            // 都会在 `if (busy) return` 处静默返回，写过一次之后页面就永久陈旧（#533）。
-            busy = false
-            // 写期间被挂起的刷新在这里补跑：此时仓库已静止，读到的才是一致状态（#533）。
-            if (refreshPending) {
-                refreshPending = false
-                refresh()
+        queue.enqueue(action) { result ->
+            if (token == generation) {
+                // 失败也必须回调 done，复位正在合并等瞬时状态。
+                done(result ?: Git.Result(false, "执行失败"))
+                if (result == null) rebuildControl()
+            } else {
+                // 隐藏后不再弹出详情，但回来时不能仍停在「正在合并…」（#534）。
+                resetMerge()
             }
-            return
         }
-        writing = true
-        busy = true
-        host.background(
-            work = op.action,
-            then = { result ->
-                // busy 交给 drainWrites 统一管理：这里提前置 false 会让 done 里的
-                // refresh 与下一个写操作并发（#533）。
-                op.done(result)
-                drainWrites()
-            },
-            onError = {
-                // 失败也必须回调 done：调用方靠它复位 merging/busy 这类状态，
-                // 少一次回调界面就永久停在「正在合并…」上，按钮再也点不动。
-                op.done(Git.Result(false, "执行失败"))
-                rebuildControl()
-                drainWrites()
-            },
-        )
     }
 
     private fun showResult(
@@ -1240,14 +1181,10 @@ class GitPage(
     }
 
     private fun ignoreStateDir() {
-        val file = File(host.root, ".gitignore")
-        host.background(
-            work = { runCatching { appendIgnore(file) }.getOrDefault(false) },
-            then = { ok ->
-                toast(if (ok) "已加入忽略" else "写入失败")
-                refresh()
-            },
-        )
+        enqueueWrite({ root -> Git.Result(appendIgnore(File(root, ".gitignore")), "") }) { result ->
+            toast(if (result.ok) "已加入忽略" else "写入失败")
+            refresh()
+        }
     }
 
     private fun appendIgnore(file: File): Boolean {
