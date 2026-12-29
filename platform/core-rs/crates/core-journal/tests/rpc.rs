@@ -212,15 +212,24 @@ fn subscribe_with_from_seq_resumes_like_resume() {
 }
 
 #[test]
-fn subscribe_to_unknown_session_is_not_found() {
-    let journal = journal_with_events("subscribe-missing", 1);
-    let response = rpc::handle(
-        &journal,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": methods::SUBSCRIBE, "params": { "sessionId": "s_missing" } }),
-    )
-    .expect("response");
-    // 订阅不存在的会话必须明确报错，不能给一份空快照让客户端以为订阅成功。
-    assert_eq!(response["error"]["code"], json!(errors::NOT_FOUND));
+fn reconnect_to_unknown_session_is_not_found() {
+    let journal = journal_with_events("reconnect-missing", 1);
+    for (method, params) in [
+        (methods::SUBSCRIBE, json!({"sessionId": "s_missing"})),
+        (
+            methods::SUBSCRIBE,
+            json!({"sessionId": "s_missing", "fromSeq": 1}),
+        ),
+        (
+            methods::RESUME,
+            json!({"sessionId": "s_missing", "fromSeq": 1}),
+        ),
+    ] {
+        let response =
+            rpc::handle(&journal, &rpc::rpc_request(method, params, json!(1))).expect("response");
+        // 不能给不存在的会话一份空快照，让客户端以为重连成功。
+        assert_eq!(response["error"]["code"], json!(errors::NOT_FOUND));
+    }
 }
 
 #[test]

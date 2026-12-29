@@ -232,6 +232,119 @@ fn artifact_content_is_null_when_blob_is_gone() {
 }
 
 #[test]
+fn reconnect_after_trim_restores_attached_services_and_scoped_state() {
+    use core_journal::NewEvent;
+    let dir = temp_dir("reconnect-trim");
+    let mut journal = Journal::open(&dir).expect("journal");
+    for (index, (session, kind, payload)) in [
+        ("s_1", "session", json!({"title": "keep"})),
+        ("s_2", "session", json!({"title": "other"})),
+        (
+            "s_1",
+            "interaction",
+            json!({"request": {"id": "req_1", "sessionId": "s_1", "prompt": "allow?"}}),
+        ),
+        (
+            "s_1",
+            "message",
+            json!({"message": {"id": "m1", "text": "hello"}}),
+        ),
+        (
+            "s_2",
+            "message",
+            json!({"message": {"id": "m2", "text": "other"}}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        journal
+            .append(NewEvent::new(
+                &format!("evt_{index}"),
+                kind,
+                Some(session),
+                NOW,
+                payload,
+            ))
+            .unwrap();
+    }
+    let path = journal.path().to_owned();
+    drop(journal);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM events WHERE seq <= 2", [])
+        .unwrap();
+    let journal = Journal::open(&dir).unwrap();
+    let services = CoreServices::journal_only(&journal).with_adapters(vec![AdapterDeclaration {
+        instance_id: "agent_1".into(),
+        ..Default::default()
+    }]);
+    for method in ["core.resume", "core.subscribe"] {
+        let response = call(&services, method, json!({"sessionId":"s_1", "fromSeq":1}));
+        let result = &response["result"];
+        assert_eq!(result["reason"], "trimmed");
+        assert_eq!(result["gap"], true);
+        assert_eq!(result["seq"], 4);
+        let snapshot = &result["snapshot"];
+        assert_eq!(snapshot["seq"], 4);
+        assert_eq!(snapshot["sessions"][0]["lastSeq"], 4);
+        assert_eq!(
+            snapshot["capabilities"]["instances"][0]["instanceId"],
+            "agent_1"
+        );
+        assert_eq!(snapshot["messages"], json!([{"id":"m1", "text":"hello"}]));
+        assert_eq!(snapshot["interactions"][0]["status"], "pending");
+        assert_eq!(snapshot["session"]["events"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            result.get("resumed"),
+            (method == "core.subscribe").then_some(&json!(false))
+        );
+    }
+    let response = call(
+        &services,
+        "core.resume",
+        json!({"sessionId":"s_1", "fromSeq":4}),
+    );
+    assert_eq!(response["result"]["reason"], "up-to-date");
+    assert_eq!(response["result"]["events"], json!([]));
+}
+
+#[test]
+fn reconnect_bounds_messages_and_scoped_events() {
+    use core_journal::NewEvent;
+    let dir = temp_dir("reconnect-limits");
+    let mut journal = Journal::open(&dir).unwrap();
+    for seq in 1..=501 {
+        journal
+            .append(NewEvent::new(
+                &format!("evt_{seq}"),
+                "message",
+                Some("s_1"),
+                NOW,
+                json!({"message": {"id": format!("msg_{seq}")}}),
+            ))
+            .unwrap();
+    }
+    let services = CoreServices::journal_only(&journal);
+    for (limit, count) in [(1, 50), (100, 200), (i64::MAX, 500)] {
+        let response = call(&services, "core.subscribe", json!({"limit":limit}));
+        let messages = response["result"]["snapshot"]["messages"]
+            .as_array()
+            .unwrap();
+        assert_eq!(messages.len(), count);
+        assert_eq!(messages[0]["order"], 502 - count);
+    }
+    let response = call(
+        &services,
+        "core.resume",
+        json!({"sessionId":"s_1", "fromSeq":600}),
+    );
+    let snapshot = &response["result"]["snapshot"];
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 200);
+    assert_eq!(snapshot["session"]["events"][0]["seq"], 302);
+}
+
+#[test]
 fn snapshot_enriches_sessions_with_display_names() {
     use core_journal::NewEvent;
     let dir = temp_dir("snapshot");

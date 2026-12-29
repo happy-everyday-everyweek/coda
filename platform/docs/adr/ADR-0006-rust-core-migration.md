@@ -52,7 +52,7 @@ SPEC-S2 §3.4 要求把 Node 24 参考核心迁移到 Rust，并给出四条硬�
 | 上述四类的跨端向量 | 已完成 | `fixtures/contract-golden/golden.json` + `test/contracts/golden-contracts.test.mjs` + `crates/core-domain/tests/golden.rs`；CI 用 `--check` 防过期 |
 | 会话/审批向量 | 未开始 | 依赖存储层（S2-0203），随投影一起补 |
 | Rust 命令收据与游标判定 | 已完成 | `crates/core-domain`（状态机/映射/游标，与 Node 同 fixtures） |
-| RPC 富化快照 | 未开始 | Node 的 `core.snapshot` 还会并入 messages/interactions/terminals/artifacts/notifications/capabilities；Rust 侧目前只给日志层快照。terminals 依赖 S2-0205 |
+| RPC 富化快照 | 部分完成 | S2-0203：显式快照、首次订阅和缺口重连共用 `snapshot_result`，包含最近消息、审批/提问、会话投影与已接入的终端/成果/能力；`core-journal/tests/interop.rs` 的 `reconnect_snapshots_match_node` 对拍持久日志读取。通知服务、命令事件完整入库和实际客户端重连仍待补 |
 | 重启退避 | 完成 | `core-journal::restart`：有界指数退避（`min(base·2^n, max)`）、到上限立刻 giveUp 且不再要求等待、稳定运行超过 `stable_after_ms` 清零尝试次数；与 Node `createRestartPolicy`/`createRestartController` 在同一虚拟时钟序列上逐项对拍（CORE-005） |
 | 工作区（CORE-110） | 完成 | 路径规范化（POSIX/Windows/UNC）、越界拒绝、Git 探测只降级不抛错；9 个路径用例 + 6 个包含关系用例与 Node 逐项一致 |
 | 成果（CORE-112） | 完成 | 内容寻址（自实现 SHA-256，FIPS 向量 + 流式切分一致性）、分块/Range/续传、缺失 blob 报 available:false 且拒绝读出；与 Node 双向对拍 |

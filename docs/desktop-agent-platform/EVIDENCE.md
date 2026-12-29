@@ -60,3 +60,20 @@ CI 产物沿用既有 artifact 名并加前缀，便于和本地证据对齐：
 
 第二阶段尚未有任何 Gate 通过。已实现但未真机/真实服务验收的项目（例如 S2-0401）只有
 JVM 证据，按 ACCEPTANCE-S2 §8 不能计入 Gate。
+
+## 5. 本地契约测试索引（不判定 Gate）
+
+### S2-0203 reconnect
+
+- **范围**：S2-RUST-001 / CORE-003 的已持久化事件读取。2026-12-29，Ubuntu 22.04.5 aarch64，Rust/Cargo 1.75.0、Node 24.18.1、rusqlite 0.31.0（bundled）。提交可用 `git log -1 --format=%H -S reconnect_snapshots_match_node -- platform/core-rs/crates/core-journal/tests/interop.rs` 定位。
+- **复现**：在 `platform/core-rs` 执行 `cargo test -p core-journal --test interop --test rpc --test services reconnect`。须安装 Node 24；未安装时互操作用例跳过，不能作为对拍证据。全量日志入口为该提交的 Platform → rust → cargo test 步骤。
+- **先失败后修复**：原 `core.resume` 在缺口仅返回游标，订阅快照没有消息，未知会话重连未报错。修复后下列 4 例通过，其中 Node 先写临时库并关闭，Rust 再打开；9 个请求逐字段对比 `result`（仅略过 `generatedAt`）。
+
+```text
+test reconnect_snapshots_match_node ... ok
+test reconnect_to_unknown_session_is_not_found ... ok
+test reconnect_after_trim_restores_attached_services_and_scoped_state ... ok
+test reconnect_bounds_messages_and_scoped_events ... ok
+```
+
+- **边界**：全局消息按最近 50~500 条消息事件截窗后去重；会话快照只读本会话游标前的 200 个序号窗口（含当前序号）；交互按投影取至多 200 条。测试不涵盖适配器事件完整落库、通知服务、真实 UI/设备重连或切换回滚，S2-G2 不据此通过。

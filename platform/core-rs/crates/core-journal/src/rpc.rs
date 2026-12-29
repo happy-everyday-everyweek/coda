@@ -57,7 +57,10 @@ pub fn rpc_request(method: &str, params: Value, id: Value) -> Value {
 
 /// 成功响应信封（与 Node `rpcResult` 同形）。
 pub fn rpc_result(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    // result 可能包含整份重连快照；直接移入信封，避免 json! 再复制一遍。
+    let mut response = json!({ "jsonrpc": "2.0", "id": id });
+    response["result"] = result;
+    response
 }
 
 /// 错误响应信封（与 Node `rpcError` 同形）；`data` 为 `None` 时不带该字段。
@@ -225,9 +228,9 @@ fn dispatch(
 
     Some(match method {
         methods::HELLO => hello(id, &params),
-        methods::RESUME => resume(journal, id, &params),
+        methods::RESUME => reconnect(services, id, &params, false),
         methods::SNAPSHOT => snapshot_response(services, id, &params),
-        methods::SUBSCRIBE => subscribe(journal, id, &params),
+        methods::SUBSCRIBE => reconnect(services, id, &params, true),
         methods::DIAGNOSTICS => diagnostics(journal, id),
         methods::COMMAND => match mutable {
             Some(mutable) => command(mutable, artifacts, host, id, &params),
@@ -297,87 +300,93 @@ fn hello(id: Value, params: &Value) -> Value {
     )
 }
 
-/// `core.resume`：连续则回放事件，否则让客户端重取快照。
-///
-/// 响应形状逐项对齐 Node（`type/reason/fromSeq/seq/latestSeq/nextSeq/events/hasMore`）。
-/// 特别注意：**events 分支没有 `gap` 字段**，只有 snapshot 分支才有——多写一个
-/// `gap: false` 就会让客户端按 snapshot 语义解析回放响应。
-fn resume(journal: &Journal, id: Value, params: &Value) -> Value {
-    let Some(from_seq) = params.get("fromSeq").and_then(Value::as_i64) else {
-        return invalid_params(id, "resume requires a non-negative integer params.fromSeq");
+/// `core.subscribe` 和 `core.resume` 共用游标、事件分页与缺口快照（C-01）。
+/// 区别是订阅从 0 开始要给基线，而 resume 从 0 开始可以回放第一条事件。
+fn reconnect(
+    services: &crate::services::CoreServices<'_>,
+    id: Value,
+    params: &Value,
+    subscribe: bool,
+) -> Value {
+    let journal = services.journal;
+    let from_seq = match params.get("fromSeq").and_then(Value::as_i64) {
+        Some(seq) if seq >= 0 => seq,
+        None if subscribe => 0,
+        _ if subscribe => return invalid_params(id, "fromSeq must be a non-negative integer"),
+        _ => return invalid_params(id, "resume requires a non-negative integer params.fromSeq"),
     };
-    if from_seq < 0 {
-        return invalid_params(id, "resume requires a non-negative integer params.fromSeq");
-    }
     let session_id = params.get("sessionId").and_then(Value::as_str);
+    if let Some(session_id) = session_id {
+        match journal.session_last_seq(session_id) {
+            Ok(None) => {
+                return rpc_error_core(
+                    id,
+                    errors::NOT_FOUND,
+                    &format!("unknown session: {session_id}"),
+                    Some("NOT_FOUND"),
+                )
+            }
+            Ok(Some(_)) => {}
+            Err(error) => return journal_error(id, error),
+        }
+    }
     let limit = params
         .get("limit")
         .and_then(Value::as_i64)
-        .unwrap_or(1000)
-        .max(1);
-
-    let decision = match journal.check_resume(from_seq, session_id) {
-        Ok(decision) => decision,
-        Err(error) => return journal_error(id, error),
-    };
-
-    if decision.needs_snapshot() {
-        let (from_seq, latest_seq) = match decision {
-            ResumeDecision::Snapshot {
-                from_seq,
-                latest_seq,
-                ..
-            } => (from_seq, latest_seq),
-            ResumeDecision::Replay {
-                from_seq,
-                latest_seq,
-                ..
-            } => (from_seq, latest_seq),
-        };
-        // 快照内容由上层组装；这里给出决策与游标，客户端据此重建基线。
-        return rpc_result(
-            id,
-            json!({
-                "type": "snapshot",
-                "reason": decision.reason().as_str(),
-                "fromSeq": from_seq,
-                "seq": latest_seq,
-                "gap": true,
-            }),
-        );
-    }
-
-    let events = match session_id {
-        Some(session_id) => journal.read_session_since(session_id, from_seq, limit),
-        None => journal.read_since(from_seq, limit),
-    };
-    let events = match events {
-        Ok(events) => events,
-        Err(error) => return journal_error(id, error),
-    };
-    let latest_seq = match decision {
-        ResumeDecision::Replay { latest_seq, .. } | ResumeDecision::Snapshot { latest_seq, .. } => {
-            latest_seq
+        .map(|n| n.max(1));
+    let gap = if subscribe && from_seq == 0 {
+        None
+    } else {
+        match journal.check_resume(from_seq, session_id) {
+            Ok(ResumeDecision::Snapshot { reason, .. }) => Some(reason),
+            Ok(ResumeDecision::Replay {
+                reason, latest_seq, ..
+            }) => {
+                let limit = limit.unwrap_or(1000);
+                let events = match session_id {
+                    Some(session_id) => journal.read_session_since(session_id, from_seq, limit),
+                    None => journal.read_since(from_seq, limit),
+                };
+                let events = match events {
+                    Ok(events) => events,
+                    Err(error) => return journal_error(id, error),
+                };
+                let next_seq = events.last().map(|event| event.seq).unwrap_or(latest_seq);
+                // 不能给连续回放添加 gap:false：客户端按字段是否存在区分快照。
+                let mut result = json!({
+                    "type": "events",
+                    "reason": reason.as_str(),
+                    "fromSeq": from_seq,
+                    "seq": next_seq,
+                    "latestSeq": latest_seq,
+                    "nextSeq": next_seq,
+                    "events": events.iter().map(event_json).collect::<Vec<_>>(),
+                    "hasMore": next_seq < latest_seq,
+                });
+                if subscribe {
+                    result["resumed"] = json!(true);
+                }
+                return rpc_result(id, result);
+            }
+            Err(error) => return journal_error(id, error),
         }
     };
-    let next_seq = events
-        .last()
-        .map(|event| event.seq)
-        .unwrap_or_else(|| from_seq.max(latest_seq));
-
-    rpc_result(
-        id,
-        json!({
-            "type": "events",
-            "reason": decision.reason().as_str(),
-            "fromSeq": from_seq,
-            "seq": next_seq,
-            "latestSeq": latest_seq,
-            "nextSeq": next_seq,
-            "events": events.iter().map(event_json).collect::<Vec<_>>(),
-            "hasMore": next_seq < latest_seq,
-        }),
-    )
+    let mut result = match snapshot_result(services, limit.unwrap_or(200), session_id) {
+        Ok(result) => result,
+        Err(error) => return journal_error(id, error),
+    };
+    if let Some(reason) = gap {
+        result["reason"] = json!(reason.as_str());
+        result["fromSeq"] = json!(from_seq);
+        result["gap"] = json!(true);
+        if subscribe {
+            result["resumed"] = json!(false);
+        }
+    } else {
+        result["subscribed"] = json!(true);
+        result["push"] = json!("events");
+    }
+    rpc_result(id, result)
 }
 
 /// `core.diagnostics`：运维/排障用的核心自述。
@@ -438,137 +447,38 @@ fn diagnostics(journal: &Journal, id: Value) -> Value {
     )
 }
 
-/// `core.subscribe`：建立订阅基线。
-///
-/// 与 `core.resume` 共享同一套断点语义（C-01）：带 `fromSeq` 时连续回放、有缺口给快照；
-/// 不带 `fromSeq` 时给一份快照并声明后续事件走推送。
-fn subscribe(journal: &Journal, id: Value, params: &Value) -> Value {
-    let session_id = params.get("sessionId").and_then(Value::as_str);
-    if let Some(session_id) = session_id {
-        // 订阅一个不存在的会话是客户端错误，必须明确报 NOT_FOUND，
-        // 不能悄悄返回一份空快照让客户端以为订阅成功。
-        match journal.session_json(session_id) {
-            Ok(None) => {
-                return rpc_error_core(
-                    id,
-                    errors::NOT_FOUND,
-                    &format!("unknown session: {session_id}"),
-                    Some("NOT_FOUND"),
-                )
-            }
-            Ok(Some(_)) => {}
-            Err(error) => return journal_error(id, error),
-        }
-    }
-    let from_seq = params.get("fromSeq").and_then(Value::as_i64).unwrap_or(0);
-    if from_seq < 0 {
-        return invalid_params(id, "fromSeq must be a non-negative integer");
-    }
-    let limit = params.get("limit").and_then(Value::as_i64);
-    let generated_at = crate::time::now_iso();
-
-    if from_seq > 0 {
-        let decision = match journal.check_resume(from_seq, session_id) {
-            Ok(decision) => decision,
-            Err(error) => return journal_error(id, error),
-        };
-        if decision.needs_snapshot() {
-            let snapshot_limit = limit.unwrap_or(200).max(1);
-            let snapshot = match snapshot(journal, &generated_at, snapshot_limit, session_id) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return journal_error(id, error),
-            };
-            return rpc_result(
-                id,
-                json!({
-                    "type": "snapshot",
-                    "reason": decision.reason().as_str(),
-                    "fromSeq": from_seq,
-                    "seq": snapshot["seq"],
-                    "snapshot": snapshot,
-                    "gap": true,
-                    "resumed": false,
-                }),
-            );
-        }
-        let event_limit = limit.unwrap_or(1000).max(1);
-        let events = match session_id {
-            Some(session_id) => journal.read_session_since(session_id, from_seq, event_limit),
-            None => journal.read_since(from_seq, event_limit),
-        };
-        let events = match events {
-            Ok(events) => events,
-            Err(error) => return journal_error(id, error),
-        };
-        let latest_seq = match decision {
-            ResumeDecision::Replay { latest_seq, .. }
-            | ResumeDecision::Snapshot { latest_seq, .. } => latest_seq,
-        };
-        let next_seq = events.last().map(|event| event.seq).unwrap_or(latest_seq);
-        return rpc_result(
-            id,
-            json!({
-                "type": "events",
-                "reason": decision.reason().as_str(),
-                "fromSeq": from_seq,
-                "seq": next_seq,
-                "latestSeq": latest_seq,
-                "nextSeq": next_seq,
-                "events": events.iter().map(event_json).collect::<Vec<_>>(),
-                "resumed": true,
-                "hasMore": next_seq < latest_seq,
-            }),
-        );
-    }
-
-    let snapshot = match snapshot(
-        journal,
-        &generated_at,
-        limit.unwrap_or(200).max(1),
-        session_id,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return journal_error(id, error),
-    };
-    rpc_result(
-        id,
-        json!({
-            "type": "snapshot",
-            "seq": snapshot["seq"],
-            "snapshot": snapshot,
-            "subscribed": true,
-            "push": "events",
-        }),
-    )
-}
-
 /// `core.snapshot`：无 sessionId 给会话列表，有 sessionId 给该会话投影。
 fn snapshot_response(
     services: &crate::services::CoreServices<'_>,
     id: Value,
     params: &Value,
 ) -> Value {
-    let journal = services.journal;
     let limit = params.get("limit").and_then(Value::as_i64).unwrap_or(200);
     if limit < 1 {
         return invalid_params(id, "limit must be a positive integer");
     }
     let session_id = params.get("sessionId").and_then(Value::as_str);
-    // generatedAt 用注入的当前时间：同一批数据重复生成会得到同一快照，便于对拍。
-    match snapshot(journal, &crate::time::now_iso(), limit, session_id) {
-        Ok(base) => match enriched_snapshot(services, base, limit, session_id) {
-            Ok(snapshot) => rpc_result(
-                id,
-                json!({ "type": "snapshot", "seq": snapshot["seq"], "snapshot": snapshot }),
-            ),
-            Err(error) => journal_error(id, error),
-        },
+    match snapshot_result(services, limit, session_id) {
+        Ok(result) => rpc_result(id, result),
         Err(error) => journal_error(id, error),
     }
 }
 
+/// 显式快照、首次订阅和断点缺口都必须给客户端同一份可用基线。
+fn snapshot_result(
+    services: &crate::services::CoreServices<'_>,
+    limit: i64,
+    session_id: Option<&str>,
+) -> Result<Value, JournalError> {
+    let base = snapshot(services.journal, &crate::time::now_iso(), limit, session_id)?;
+    let snapshot = enriched_snapshot(services, base, limit, session_id)?;
+    let mut result = json!({ "type": "snapshot", "seq": snapshot["seq"] });
+    result["snapshot"] = snapshot;
+    Ok(result)
+}
+
 /// 富化快照：补齐客户端直接插值的字段（node/environment/workspace/agent）与
-/// 能力矩阵、终端、成果、通知等旁路数据。
+/// 最近消息、审批/提问、能力矩阵、终端与成果。
 ///
 /// 不富化的快照只有 id，客户端只能显示 `dev_1`、`env_1` 这样的内部标识。
 fn enriched_snapshot(
@@ -578,13 +488,12 @@ fn enriched_snapshot(
     session_id: Option<&str>,
 ) -> Result<Value, JournalError> {
     let journal = services.journal;
-    let mut out = base.clone();
+    let mut out = base;
 
-    let sessions: Vec<Value> = base["sessions"]
+    let sessions: Vec<Value> = out["sessions"]
         .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+        .into_iter()
+        .flatten()
         .map(|session| enrich_session(journal, session))
         .collect();
 
@@ -621,53 +530,121 @@ fn enriched_snapshot(
         None => Vec::new(),
     };
 
-    // 成果：会话内从投影读，全局从存储读
-    let artifacts: Vec<Value> = match services.artifacts {
-        Some(store) => {
-            let records = match session_id {
-                Some(id) => journal.list_artifacts(id)?,
-                None => store.list(None).into_iter().take(100).collect(),
-            };
-            records
+    // 与 Node makeSnapshot 一致：会话内保留事件窗口中的各条消息（含流式增量），
+    // 全局只取最近的消息事件，不能从某个会话的游标推断全局消息窗口。
+    let (messages, interactions, artifacts, current) = if let Some(id) = session_id {
+        let projection = &out["session"];
+        let rows = |key: &str| projection[key].as_array().into_iter().flatten();
+        let messages = rows("events")
+            .map(|event| &event["payload"]["message"])
+            .filter(|message| message.is_object())
+            .cloned()
+            .collect();
+        let interactions = rows("interactions")
+            .map(|request| enrich_interaction(request, Some(id)))
+            .collect();
+        let artifacts = rows("artifacts")
+            .map(|record| enrich_artifact(record, None, None))
+            .collect();
+        (
+            messages,
+            interactions,
+            artifacts,
+            projection["session"]["model"].clone(),
+        )
+    } else {
+        let messages = journal.recent_messages(limit.saturating_mul(2).clamp(50, 500))?;
+        let interactions = journal
+            .snapshot_interactions(None)?
+            .iter()
+            .map(|request| enrich_interaction(request, None))
+            .collect();
+        let artifacts = services
+            .artifacts
+            .into_iter()
+            .flat_map(|store| store.list(None))
+            .take(100)
+            .map(|record| enrich_artifact(&record, None, None))
+            .collect();
+        // buildModels 固定查看最近 200 个会话，不随客户端的列表分页缩小。
+        let current_model = |sessions: &[Value]| {
+            sessions
                 .iter()
-                .map(|record| enrich_artifact(record, None, None))
-                .collect()
-        }
-        None => Vec::new(),
+                .find_map(|session| {
+                    session["model"]
+                        .as_str()
+                        .filter(|m| !m.is_empty())
+                        .map(Value::from)
+                })
+                .unwrap_or(Value::Null)
+        };
+        let current = if limit == 200 {
+            current_model(&sessions)
+        } else {
+            current_model(&journal.list_sessions(200)?)
+        };
+        (messages, interactions, artifacts, current)
     };
 
     out["protocolVersion"] = json!(PROTOCOL_VERSION);
     out["sessions"] = Value::Array(sessions);
     out["terminals"] = Value::Array(terminals);
     out["artifacts"] = Value::Array(artifacts);
+    out["messages"] = Value::Array(messages);
+    out["interactions"] = Value::Array(interactions);
+    out["models"] = json!({ "current": current, "options": [] });
     out["capabilities"] = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "instances": services.capability_matrix(),
     });
-    // messages/interactions/notifications 需要消息与通知投影；未接入时给空数组而不是缺字段，
-    // 缺字段会让客户端读 undefined 崩掉。
-    if out.get("messages").is_none() {
-        out["messages"] = json!([]);
-    }
-    if out.get("interactions").is_none() {
-        out["interactions"] = json!([]);
-    }
-    if out.get("notifications").is_none() {
-        out["notifications"] = json!([]);
-    }
-    if out.get("models").is_none() {
-        let current = out["sessions"]
-            .as_array()
-            .and_then(|sessions| {
-                sessions
-                    .iter()
-                    .find_map(|session| session.get("model").cloned())
-            })
-            .unwrap_or(Value::Null);
-        out["models"] = json!({ "current": current, "options": [] });
-    }
-    let _ = limit;
+    // 通知服务尚未接入。
+    out["notifications"] = json!([]);
     Ok(out)
+}
+
+/// 按 Node normalizePayload("interaction") 展开审批/提问状态和子 Agent 来源。
+fn enrich_interaction(request: &Value, session_id: Option<&str>) -> Value {
+    let mut out = request.clone();
+    let source = request
+        .get("source")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let state = request["state"].as_str().unwrap_or("pending");
+    let status = match state {
+        "answered" | "expired" | "superseded" | "cancelled" => state,
+        _ => "pending",
+    };
+    out["state"] = json!(state);
+    out["status"] = json!(status);
+    if out["kind"].is_null() {
+        out["kind"] = request["interactionKind"]
+            .as_str()
+            .unwrap_or("approval")
+            .into();
+    }
+    if !out["options"].is_array() {
+        out["options"] = json!([]);
+    }
+    for (key, default) in [
+        ("sessionId", json!(session_id)),
+        ("prompt", json!("")),
+        ("answer", Value::Null),
+        ("expiresAt", Value::Null),
+        ("providerRequestId", Value::Null),
+        ("subagentName", source["subagentName"].clone()),
+        ("subagentId", source["subagentId"].clone()),
+        ("origin", source["origin"].as_str().unwrap_or("main").into()),
+    ] {
+        if out[key].is_null() {
+            out[key] = default;
+        }
+    }
+    if out["subagentName"].as_str().unwrap_or_default().is_empty() {
+        out["subagentName"] = Value::Null;
+    }
+    out["source"] = source;
+    out
 }
 
 /// 会话富化：把内部 id 换成客户端要显示的名字，并附上对象详情。
@@ -782,16 +759,35 @@ pub fn snapshot(
     let limit = limit.max(1);
     match session_id {
         Some(session_id) => {
-            let session = journal.session_json(session_id)?;
-            let last_seq = journal.session_last_seq(session_id)?.unwrap_or(0);
-            Ok(json!({
+            let session = journal.session_view(session_id)?;
+            let last_seq = session
+                .as_ref()
+                .and_then(|s| s["lastSeq"].as_i64())
+                .unwrap_or(0);
+            let mut projection = json!({
+                "sessionId": session_id, "session": session, "lastSeq": last_seq,
+                "runs": [], "turns": [], "interactions": [], "artifacts": [], "events": [],
+            });
+            if session.is_some() {
+                // Node sessionProjection 固定使用最后 200 个全局 seq 内的本会话事件。
+                let events =
+                    journal.read_session_since(session_id, (last_seq - 200).max(0), 200)?;
+                projection["events"] = Value::Array(events.iter().map(event_json).collect());
+                projection["runs"] = Value::Array(journal.list_runs(session_id)?);
+                projection["turns"] = Value::Array(journal.list_turns(session_id)?);
+                projection["interactions"] =
+                    Value::Array(journal.snapshot_interactions(Some(session_id))?);
+                projection["artifacts"] = Value::Array(journal.list_artifacts(session_id)?);
+            }
+            let mut result = json!({
                 "version": 1,
                 "seq": last_seq,
                 "generatedAt": generated_at,
                 "sessionId": session_id,
-                "sessions": session.clone().map(|session| vec![session]).unwrap_or_default(),
-                "session": session,
-            }))
+                "sessions": session.into_iter().collect::<Vec<_>>(),
+            });
+            result["session"] = projection;
+            Ok(result)
         }
         None => Ok(json!({
             "version": 1,

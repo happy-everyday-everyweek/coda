@@ -645,11 +645,7 @@ console.log(JSON.stringify(cases));
 /// RPC 契约对拍：同一批请求分别喂给 Node `createRpcServer` 与 Rust `rpc::handle`，
 /// 逐项比对 result.type/reason/gap 或 error.code。
 ///
-/// Node 侧只提供 journal 与空的外设桩（notifications/terminal/artifacts 属 S2-0205，
-/// Rust 侧尚未移植），这样快照基线部分也能参与对拍。
-/// 限定：Node 的 `core.snapshot` 还会并入 messages/interactions/terminals/artifacts/
-/// notifications/capabilities 这些富化字段，Rust 侧目前只给日志层快照——这一差距如实记录在
-/// ADR/TODO 里，不在本用例中掩盖。
+/// 这里检查信封及游标；重连快照内容另由 `reconnect_snapshots_match_node` 逐字段对拍。
 #[test]
 fn rpc_dispatch_matches_node() {
     if !node_available() {
@@ -680,9 +676,7 @@ import {{ Journal }} from {journal_url:?};
 import {{ createRpcServer }} from {server_url:?};
 const journal = new Journal({{ dataDir: {data_dir:?} }});
 journal.open();
-// 只提供 journal + 空的外设桩：Node 的 makeSnapshot 会读
-// notifications/terminal/artifacts（属 S2-0205 的 Rust 侧尚未移植的模块），
-// 这里给空实现，让快照基线部分可以参与对拍。
+// 本组请求不挂接外设，Node makeSnapshot 读到空列表。
 const server = createRpcServer({{
   journal,
   notifications: {{ list: () => [] }},
@@ -797,6 +791,81 @@ journal.close();
             rust_event_count, node_row["eventCount"],
             "result.events.length for {request}"
         );
+    }
+}
+
+/// S2-0203 / CORE-003：重连不能只返回游标；同一份持久日志在两端必须能重建相同的客户端基线。
+#[test]
+fn reconnect_snapshots_match_node() {
+    if !node_available() {
+        eprintln!("skip: node 不可用");
+        return;
+    }
+    let dir = temp_dir("reconnect");
+    let requests = json!([
+        { "id": 1, "jsonrpc": "2.0", "method": "core.resume", "params": { "fromSeq": 99 } },
+        { "id": 2, "jsonrpc": "2.0", "method": "core.subscribe", "params": { "limit": 1 } },
+        { "id": 3, "jsonrpc": "2.0", "method": "core.subscribe", "params": { "sessionId": "s_1", "fromSeq": 99 } },
+        { "id": 4, "jsonrpc": "2.0", "method": "core.resume", "params": { "sessionId": "s_1", "fromSeq": 99 } },
+        { "id": 5, "jsonrpc": "2.0", "method": "core.snapshot", "params": { "sessionId": "s_1" } },
+        { "id": 6, "jsonrpc": "2.0", "method": "core.resume", "params": { "sessionId": "s_1", "fromSeq": 1, "limit": 2 } },
+        { "id": 7, "jsonrpc": "2.0", "method": "core.subscribe", "params": { "fromSeq": 1, "limit": 2 } },
+        { "id": 8, "jsonrpc": "2.0", "method": "core.subscribe", "params": { "sessionId": "s_1", "fromSeq": 0 } },
+        { "id": 9, "jsonrpc": "2.0", "method": "core.resume", "params": { "sessionId": "s_1", "fromSeq": 0 } }
+    ]);
+    let script = format!(
+        r#"
+import {{ Journal }} from {journal_url:?};
+import {{ createRpcServer }} from {server_url:?};
+const journal = new Journal({{ dataDir: {data_dir:?} }});
+journal.open();
+const add = (sessionId, kind, payload) => journal.appendEvent({{ sessionId, kind, payload }});
+add("s_1", "session", {{ session: {{ id: "s_1", model: "test", nodeId: "dev_1" }} }});
+add("s_1", "turn", {{ turn: {{ id: "t_1", sessionId: "s_1", state: "running" }} }});
+add("s_1", "run", {{ run: {{ id: "r_1", sessionId: "s_1", state: "running" }} }});
+add("s_1", "message", {{ message: {{ id: "msg_1", sessionId: "s_1", text: "partial" }} }});
+add("s_2", "message", {{ message: {{ id: "msg_2", sessionId: "s_2", text: "other" }} }});
+add("s_1", "interaction", {{ request: {{ id: "req_1", sessionId: "s_1", prompt: "approve?", source: {{ subagentName: "helper", origin: "subagent" }} }} }});
+add("s_1", "message", {{ message: {{ id: "msg_1", sessionId: "s_1", text: "final", order: 42 }} }});
+add("s_2", "interaction", {{ request: {{ id: "req_2", sessionId: "s_2", kind: "question", prompt: "which?" }} }});
+add("s_2", "interaction", {{ request: {{ id: "req_2", sessionId: "s_2", kind: "question", state: "answered", answer: "ok" }} }});
+const server = createRpcServer({{
+  journal, notifications: {{ list: () => [] }}, terminal: {{ list: () => [] }}, artifacts: {{ list: () => [] }},
+}});
+const out = [];
+for (const request of {requests}) {{
+  const response = await server.handleRpc(request);
+  if (response.error) throw new Error(JSON.stringify(response.error));
+  if (response.result.snapshot) delete response.result.snapshot.generatedAt;
+  out.push(response.result);
+}}
+journal.close();
+console.log(JSON.stringify(out));
+"#,
+        journal_url = path_to_file_url(&repo_root().join("platform/core/journal.mjs")),
+        server_url = path_to_file_url(&repo_root().join("platform/core/server.mjs")),
+        data_dir = dir.to_string_lossy(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected: Vec<Value> = serde_json::from_slice(&output.stdout).expect("node json");
+    let journal = Journal::open(&dir).expect("reopen");
+    let requests = requests.as_array().unwrap();
+    assert_eq!(expected.len(), requests.len());
+    for (request, expected) in requests.iter().zip(expected) {
+        let mut response = core_journal::rpc::handle(&journal, request).expect("response");
+        let result = &mut response["result"];
+        if let Some(snapshot) = result.get_mut("snapshot").and_then(Value::as_object_mut) {
+            assert!(snapshot.remove("generatedAt").unwrap().is_string());
+        }
+        assert_eq!(*result, expected, "RPC result for {request}");
     }
 }
 

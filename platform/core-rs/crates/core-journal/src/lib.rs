@@ -1228,6 +1228,37 @@ impl Journal {
         Ok(events)
     }
 
+    /// Node `recentMessages`：按事件数截窗，再按消息 ID 保留最后一条，按 seq 正序输出。
+    pub(crate) fn recent_messages(&self, limit: i64) -> Result<Vec<Value>, JournalError> {
+        let mut statement = self.conn.prepare(
+            "SELECT seq, payload FROM events WHERE kind = 'message' ORDER BY seq DESC LIMIT ?",
+        )?;
+        let mut rows = statement.query(params![limit])?;
+        let mut seen = std::collections::HashSet::new();
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(1)?;
+            let Ok(mut payload) = serde_json::from_str::<Value>(&payload) else {
+                continue;
+            };
+            let Some(message) = payload.get_mut("message") else {
+                continue;
+            };
+            let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if !message["order"].is_number() {
+                message["order"] = json!(row.get::<_, i64>(0)?);
+            }
+            messages.push(message.take());
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// 从游标回放：seq 必须严格连续，遇缺口返回 `Gap`，绝不静默跳过。
     pub fn replay_from(&self, cursor_seq: i64, limit: i64) -> Result<Replay, JournalError> {
         let events = self.read_since(cursor_seq, limit)?;
@@ -1307,7 +1338,7 @@ impl Journal {
     pub fn list_turns(&self, session_id: &str) -> Result<Vec<Value>, JournalError> {
         self.list_projection_rows(
             "SELECT json FROM turns WHERE session_id = ? ORDER BY rowid",
-            session_id,
+            Some(session_id),
         )
     }
 
@@ -1315,6 +1346,17 @@ impl Journal {
     pub fn list_runs(&self, session_id: &str) -> Result<Vec<Value>, JournalError> {
         self.list_projection_rows(
             "SELECT json FROM runs WHERE session_id = ? ORDER BY rowid",
+            Some(session_id),
+        )
+    }
+
+    /// 快照使用最新交互投影而非消息窗口：审批可能早于窗口，或已经被另一端回答。
+    pub(crate) fn snapshot_interactions(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<Value>, JournalError> {
+        self.list_projection_rows(
+            "SELECT json FROM interactions WHERE (?1 IS NULL OR session_id = ?1) ORDER BY rowid LIMIT 200",
             session_id,
         )
     }
@@ -1322,7 +1364,7 @@ impl Journal {
     fn list_projection_rows(
         &self,
         sql: &str,
-        session_id: &str,
+        session_id: Option<&str>,
     ) -> Result<Vec<Value>, JournalError> {
         let mut statement = self.conn.prepare(sql)?;
         let rows = statement.query_map(params![session_id], |row| row.get::<_, String>(0))?;
@@ -1336,6 +1378,15 @@ impl Journal {
             }
         }
         Ok(out)
+    }
+
+    /// 与 `list_sessions` 共用行映射：投影列 last_seq 会随事件推进，json 中的 lastSeq 可能滞后。
+    pub(crate) fn session_view(&self, session_id: &str) -> Result<Option<Value>, JournalError> {
+        Ok(self.conn.query_row(
+            "SELECT session_id, node_id, state, last_seq, updated_at, json FROM sessions WHERE session_id = ?",
+            params![session_id],
+            map_session,
+        ).optional()?)
     }
 
     /// 会话列表，形状对齐 Node `listSessions`：
@@ -1360,43 +1411,11 @@ impl Journal {
              ORDER BY COALESCE(updated_at, '') DESC, session_id ASC
              LIMIT ?",
         )?;
-        let rows = statement.query_map(params![limit], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })?;
+        let rows = statement.query_map(params![limit], map_session)?;
         let mut sessions = Vec::new();
         for row in rows {
-            let (id, node_id, state, last_seq, updated_at, json) = row?;
-            let mut value = serde_json::from_str::<Value>(&json).unwrap_or_else(|_| json!({}));
-            if !value.is_object() {
-                value = json!({});
-            }
-            let object = value.as_object_mut().expect("object");
-            object.insert("id".to_string(), json!(id));
-            object.insert(
-                "nodeId".to_string(),
-                node_id
-                    .clone()
-                    .map(Value::String)
-                    .or_else(|| object.get("nodeId").cloned())
-                    .unwrap_or(Value::Null),
-            );
-            object.insert("state".to_string(), json!(state));
-            object.insert("lastSeq".to_string(), json!(last_seq));
-            object.insert(
-                "updatedAt".to_string(),
-                updated_at
-                    .map(Value::String)
-                    .or_else(|| object.get("updatedAt").cloned())
-                    .unwrap_or(Value::Null),
-            );
-            let archived = object
+            let value = row?;
+            let archived = value
                 .get("archived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
@@ -1795,6 +1814,23 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let text: String = row.get(5)?;
+    let mut session =
+        serde_json::from_str::<serde_json::Map<String, Value>>(&text).unwrap_or_default();
+    session.insert("id".into(), json!(row.get::<_, String>(0)?));
+    session.insert("state".into(), json!(row.get::<_, String>(2)?));
+    session.insert("lastSeq".into(), json!(row.get::<_, i64>(3)?));
+    for (column, key) in [(1, "nodeId"), (4, "updatedAt")] {
+        if let Some(value) = row.get::<_, Option<String>>(column)? {
+            session.insert(key.into(), Value::String(value));
+        } else {
+            session.entry(key).or_insert(Value::Null);
+        }
+    }
+    Ok(Value::Object(session))
 }
 
 /// 行 → 事件。三处查询共用，避免列顺序各自写一遍。
