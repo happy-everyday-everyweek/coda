@@ -44,13 +44,21 @@ class SettingsStore private constructor(
      * 只覆盖固定键：`slashRecent` 与 `session_seen_*` 是读-改-写 / 按数量修剪的动态键，
      * 语义依赖 SharedPreferences 本身，仍直接读写，避免重写它们的并发与淘汰逻辑。
      */
-    private val snapshot: SettingsMemoryCache =
+    @Volatile
+    private var snapshot = readSnapshot()
+
+    private fun readSnapshot(): SettingsMemoryCache =
         SettingsMemoryCache(
             prefs.all.filterKeys { it != KEY_SLASH_RECENT && !it.startsWith(KEY_SESSION_SEEN) },
         )
 
     /** 写快照与落盘的互斥锁：保证同一键在快照与持久层里的先后顺序一致。 */
     private val snapshotWriteLock = Any()
+
+    /** 启动回滚晚于 CodaApp 读主题。原地换整份快照，已持有本实例的调用方也能读到恢复值。 */
+    internal fun reloadAfterRestore() {
+        synchronized(snapshotWriteLock) { snapshot = readSnapshot() }
+    }
 
     private fun readInt(
         key: String,

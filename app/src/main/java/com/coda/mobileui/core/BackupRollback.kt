@@ -5,6 +5,9 @@ import org.json.JSONObject
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import kotlin.concurrent.withLock
 
 /**
  * 导入前的回滚点（#1107）。
@@ -45,6 +48,7 @@ internal object BackupRollback {
      * 包在、元信息读不出时按「残局」处理——保留文件但不自动恢复。
      */
     private const val META_NAME = "rollback-point.json"
+    private const val WORKSPACE_ROOT = "workspaceRoot"
 
     /**
      * 回滚点体积上限。
@@ -93,6 +97,27 @@ internal object BackupRollback {
     private fun metaFile(ctx: Context): File = File(pointDir(ctx), META_NAME)
 
     private fun journalFile(ctx: Context): File = File(pointDir(ctx), "rollback-created.bin")
+
+    // 工作区可以在应用私有目录外。只接受本机建点时固定的真实目录，不从导入包、
+    // 删除清单或已被导入覆盖的设置取目标。父目录换成链接后必须拒绝，不能跟到另一工作区。
+    private fun checkedWorkspacePrompt(
+        ctx: Context,
+        root: File,
+    ): File {
+        check(root.isAbsolute && root.canonicalFile == root && Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) {
+            "回滚工作区目录已改变"
+        }
+        check(!root.toPath().startsWith(pointDir(ctx).canonicalFile.toPath())) { "工作区不能位于回滚点目录" }
+        return AgentPrompt.workspaceFile(root).also {
+            check(!Files.isSymbolicLink(it.toPath())) { "工作区提示词是符号链接" }
+        }
+    }
+
+    /** 只在实际写入或清理工作区提示词时读取。旧点缺少目标时不得猜测当前工作区。 */
+    fun workspacePrompt(ctx: Context): File {
+        val root = JSONObject(metaFile(ctx).readText()).getString(WORKSPACE_ROOT)
+        return checkedWorkspacePrompt(ctx, File(root))
+    }
 
     /** 仅普通导入记账，回滚包自身的写入绝不能再记入日志。 */
     @Synchronized
@@ -183,8 +208,14 @@ internal object BackupRollback {
         return try {
             pointDir(ctx).mkdirs()
             runCatching { tmp.delete() }
+            val workspacePrompt =
+                if (BackupCategory.PROMPTS in willRestore) {
+                    checkedWorkspacePrompt(ctx, Workspaces.root(ctx).canonicalFile)
+                } else {
+                    null
+                }
             tmp.outputStream().use { out ->
-                DataBackup.writeRollbackPackage(ctx, out, willRestore, totals, onProgress)
+                DataBackup.writeRollbackPackage(ctx, out, willRestore, totals, onProgress, workspacePrompt)
             }
             // 先删旧元信息再换包：两者分两次 rename，进程可能死在中间。
             // 死在「包已换新、元信息还是旧的」那一刻，旧元信息写的是上一次导入的分类，
@@ -228,6 +259,7 @@ internal object BackupRollback {
                     .put("createdAt", System.currentTimeMillis())
                     .put("bytes", bytes)
                     .put("categories", BackupCategory.toJson(willRestore))
+                    .put(WORKSPACE_ROOT, workspacePrompt?.parent)
                     .toString(),
             )
             if (!metaTmp.renameTo(metaFile(ctx))) {
@@ -392,8 +424,10 @@ internal object BackupRollback {
      *
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
+    fun recoverPending(ctx: Context): Boolean = BackupTransaction.gate.withLock { recoverPendingLocked(ctx) }
+
     @Synchronized
-    fun recoverPending(ctx: Context): Boolean {
+    private fun recoverPendingLocked(ctx: Context): Boolean {
         // 上次导入其实已经写完了，只是没来得及删回滚点：不能再回滚，
         // 否则等于把一次成功的导入静默撤销。只清掉这份完好的点。
         if (isUsable(ctx) && commitFile(ctx).isFile) {

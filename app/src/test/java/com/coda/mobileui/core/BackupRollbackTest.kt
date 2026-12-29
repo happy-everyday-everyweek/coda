@@ -1,11 +1,16 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.coda.mobileui.SettingsStore
+import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -13,6 +18,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -35,6 +45,21 @@ class BackupRollbackTest {
     fun clean() {
         BackupRollback.discard(ctx)
         BackupRollback.takeNotice(ctx)?.let { BackupRollback.ackNotice(ctx) }
+        resetProcessCaches()
+    }
+
+    // Robolectric 在用例之间更换 Context / SharedPreferences，但不会重置应用的静态字段。
+    // 冷启动时同样必须丢掉这两个对象，不能调用被测的回滚刷新逻辑来模拟重启。
+    @After
+    fun resetProcessCaches() {
+        SettingsStore::class.java
+            .getDeclaredField("instance")
+            .apply { isAccessible = true }
+            .set(null, null)
+        Workspaces::class.java
+            .getDeclaredField("cachedRoot")
+            .apply { isAccessible = true }
+            .set(null, null)
     }
 
     private fun setPref(
@@ -112,6 +137,224 @@ class BackupRollbackTest {
         BackupRollback.restore(ctx).getOrThrow()
         assertFalse(ctx.getSharedPreferences("new_pref", Context.MODE_PRIVATE).contains("k"))
         assertFalse(AgentPrompt.globalFile(ctx).exists())
+    }
+
+    @Test
+    fun `冷启动切到 B 后应清理 A 新建提示词而不动 B`() = recoverWorkspaceSwitch(null)
+
+    @Test
+    fun `冷启动切到 B 后应恢复 A 旧提示词而不动 B`() = recoverWorkspaceSwitch("A original")
+
+    private fun recoverWorkspaceSwitch(original: String?) {
+        val a = File(ctx.cacheDir, "workspace-A").apply { mkdirs() }
+        val b = File(ctx.cacheDir, "workspace-B").apply { mkdirs() }
+        val promptA = File(a, "AGENTS.md")
+        val promptB = File(b, "AGENTS.md").apply { writeText("B unrelated") }
+        if (original != null) promptA.writeText(original)
+        Workspaces.select(ctx, a.absolutePath)
+        SettingsStore.get(ctx).themeMode = SettingsStore.MODE_LIGHT
+        assertEquals(promptA, AgentPrompt.workspaceFile(ctx))
+        val prefs =
+            JSONObject()
+                .put("workspace_root", JSONObject().put("t", "s").put("v", b.absolutePath))
+                .put("theme_mode", JSONObject().put("t", "i").put("v", SettingsStore.MODE_DARK))
+        staged(
+            "prefs/$prefName.json" to prefs.toString(),
+            BackupCategory.ENTRY_WORKSPACE_PROMPT to "imported",
+        ).use { pkg ->
+            val point = BackupRollback.create(ctx, DataBackup.categoriesInStaged(pkg))
+            assertTrue("$point", point is BackupRollback.Outcome.Created)
+            assertEquals(2, DataBackup.importStaged(ctx, pkg))
+        }
+        assertEquals("imported", promptA.readText())
+        assertEquals("B unrelated", promptB.readText())
+        // 不 commit。模拟冷启动先按导入后的 prefs 构造 SettingsStore，并把 B 缓存在 Workspaces。
+        resetProcessCaches()
+        val settings = SettingsStore.get(ctx)
+        assertEquals(SettingsStore.MODE_DARK, settings.themeMode)
+        assertEquals(promptB, AgentPrompt.workspaceFile(ctx))
+
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        if (original == null) assertFalse(promptA.exists()) else assertEquals(original, promptA.readText())
+        assertEquals("B unrelated", promptB.readText())
+        assertEquals(a.absolutePath, ctx.getSharedPreferences(prefName, Context.MODE_PRIVATE).getString("workspace_root", null))
+        assertEquals(a.absolutePath, settings.workspaceRoot)
+        assertEquals(SettingsStore.MODE_LIGHT, settings.themeMode)
+        assertEquals(promptA, AgentPrompt.workspaceFile(ctx))
+    }
+
+    @Test
+    fun `回滚目标目录被换成链接时保留点且不能跟到另一工作区`() {
+        val original = File(ctx.cacheDir, "original").apply { mkdirs() }
+        val other = File(ctx.cacheDir, "other").apply { mkdirs() }
+        Workspaces.select(ctx, original.absolutePath)
+        File(original, "AGENTS.md").writeText("original")
+        val unrelated = File(other, "AGENTS.md").apply { writeText("keep") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROMPTS)) is BackupRollback.Outcome.Created)
+        val moved = File(ctx.cacheDir, "moved")
+        assertTrue(original.renameTo(moved))
+        Files.createSymbolicLink(original.toPath(), other.toPath())
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertEquals("keep", unrelated.readText())
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `提示词替换失败不报导入成功且启动回滚失败可重试`() {
+        val root = File(ctx.cacheDir, "workspace").apply { mkdirs() }
+        Workspaces.select(ctx, root.absolutePath)
+        val prompt = AgentPrompt.workspaceFile(ctx).apply { writeText("before") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROMPTS)) is BackupRollback.Outcome.Created)
+        // 不能用 chmod 模拟：测试可能以 root 运行。目录会使原子替换真实失败。
+        assertTrue(prompt.delete())
+        assertTrue(prompt.mkdir())
+        val unrelated = File(prompt, "keep").apply { writeText("untouched") }
+        staged(BackupCategory.ENTRY_WORKSPACE_PROMPT to "new").use {
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, it) }
+        }
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        assertEquals("untouched", unrelated.readText())
+        assertTrue(prompt.deleteRecursively())
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("before", prompt.readText())
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `提示词 UTF8 恰好 8 MiB 可以导出导入和回滚`() {
+        val exact = "é".repeat(4 * 1024 * 1024)
+        val prompt =
+            AgentPrompt.globalFile(ctx).apply {
+                parentFile!!.mkdirs()
+                writeText(exact)
+            }
+        val selected = setOf(BackupCategory.PROMPTS)
+        val exported = File(ctx.cacheDir, "exact.zip")
+        DataBackup.export(ctx, Uri.fromFile(exported), selected)
+        prompt.writeText("changed")
+        DataBackup.StagedPackage(exported).use {
+            assertNull(DataBackup.validateStaged(ctx, it))
+            assertEquals(1, DataBackup.importStaged(ctx, it))
+        }
+        assertEquals(exact, prompt.readText())
+        val point = BackupRollback.create(ctx, selected)
+        assertTrue("$point", point is BackupRollback.Outcome.Created)
+        prompt.writeText("changed again")
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals(exact, prompt.readText())
+    }
+
+    @Test
+    fun `提示词 UTF8 超过 8 MiB 一个字节拒绝导出导入和发布回滚点`() {
+        val over = "é".repeat(4 * 1024 * 1024) + "!"
+        val prompt =
+            AgentPrompt.globalFile(ctx).apply {
+                parentFile!!.mkdirs()
+                writeText(over)
+            }
+        val selected = setOf(BackupCategory.PROMPTS)
+        assertThrows(IllegalStateException::class.java) {
+            DataBackup.export(ctx, Uri.fromFile(File(ctx.cacheDir, "over.zip")), selected)
+        }
+        val point = BackupRollback.create(ctx, selected)
+        assertTrue("$point", point is BackupRollback.Outcome.Skipped)
+        assertTrue((point as BackupRollback.Outcome.Skipped).reason.contains("过大"))
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME)
+        assertFalse(File(dir, "rollback-point.zip").exists())
+        assertFalse(File(dir, "rollback-point.json").exists())
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertFalse(BackupRollback.recoverPending(ctx))
+        prompt.writeText("keep")
+        staged("files/first.txt" to "bad", BackupCategory.ENTRY_GLOBAL_PROMPT to over).use {
+            assertNotNull(DataBackup.validateStaged(ctx, it))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, it) }
+        }
+        assertFalse(File(ctx.filesDir, "first.txt").exists())
+        assertEquals("keep", prompt.readText())
+    }
+
+    @Test
+    fun `导入写完第一份文件时导出回调重启核心不能消费活跃点或导出混合数据`() {
+        val first = File(ctx.filesDir, "one.txt").apply { writeText("old1") }
+        val second = File(ctx.filesDir, "two.txt").apply { writeText("old2") }
+        val runtime = CoreRuntime(ctx)
+        val workers = Executors.newFixedThreadPool(3)
+        val exportWritten = CountDownLatch(1)
+        val firstWritten = CountDownLatch(1)
+        val resumeImport = CountDownLatch(1)
+        val beforeCommit = CountDownLatch(1)
+        val commit = CountDownLatch(1)
+        try {
+            // 导出文件已经写完，但其 UI 收尾/延迟重启恰好落在下一次导入的两次写入之间。
+            val export =
+                workers.submit {
+                    check(
+                        BackupTransaction.tryRun {
+                            DataBackup.export(ctx, Uri.fromFile(File(ctx.cacheDir, "previous.zip")), setOf(BackupCategory.USER_FILES))
+                        },
+                    )
+                    exportWritten.countDown()
+                    check(firstWritten.await(30, TimeUnit.SECONDS))
+                    runtime.start { _, _ -> }
+                }
+            assertTrue(exportWritten.await(30, TimeUnit.SECONDS))
+            val importing =
+                workers.submit<Boolean> {
+                    BackupTransaction.tryRun {
+                        staged("files/one.txt" to "new1", "files/two.txt" to "new2").use { pkg ->
+                            check(BackupRollback.create(ctx, DataBackup.categoriesInStaged(pkg)) is BackupRollback.Outcome.Created)
+                            DataBackup.importStaged(ctx, pkg) { p ->
+                                if (p.entry == "files/one.txt") {
+                                    firstWritten.countDown()
+                                    resumeImport.await(30, TimeUnit.SECONDS)
+                                }
+                            }
+                        }
+                        beforeCommit.countDown()
+                        check(commit.await(30, TimeUnit.SECONDS))
+                        check(BackupRollback.commit(ctx))
+                        BackupRollback.discard(ctx)
+                    }
+                }
+            export.get(30, TimeUnit.SECONDS)
+            awaitWaiters(1)
+            assertTrue(runtime.isStarting)
+            // 关掉进度卡后再次操作立即拒绝，不触发另一次停机；直接调用恢复也必须排队。
+            assertFalse(BackupTransaction.tryRun { error("不应允许第二次备份") })
+            val recovery = workers.submit<Boolean> { BackupRollback.recoverPending(ctx) }
+            awaitWaiters(2)
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+            assertEquals("new1", first.readText())
+            assertEquals("old2", second.readText())
+            runtime.stopCore() // 等锁时仍可取消，解锁后不应拉起实际核心。
+            resumeImport.countDown()
+            assertTrue(beforeCommit.await(30, TimeUnit.SECONDS))
+            assertFalse(recovery.isDone)
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+            commit.countDown()
+            assertTrue(importing.get(30, TimeUnit.SECONDS))
+            assertFalse(recovery.get(30, TimeUnit.SECONDS))
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+            assertEquals("new1", first.readText())
+            assertEquals("new2", second.readText())
+            assertTrue(runtime.logSnapshot().contains("等待备份期间核心已停止"))
+        } finally {
+            runtime.stopCore()
+            resumeImport.countDown()
+            commit.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    // 等到运行线程确实停在锁上再放行，不用 sleep 猜调度顺序。
+    private fun awaitWaiters(count: Int) {
+        repeat(10_000) {
+            if (BackupTransaction.gate.queueLength == count) return
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1))
+        }
+        assertEquals(count, BackupTransaction.gate.queueLength)
     }
 
     @Test

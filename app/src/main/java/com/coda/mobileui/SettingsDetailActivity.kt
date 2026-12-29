@@ -59,6 +59,7 @@ import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
 import com.coda.mobileui.core.BackupCategory
 import com.coda.mobileui.core.BackupRollback
+import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
@@ -70,11 +71,13 @@ import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
+import com.coda.mobileui.core.ProxyHost
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
+import com.coda.mobileui.core.WorkBuddyGateway
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.ui.BackupProgressSheet
 import com.coda.mobileui.ui.ComposeCodaSheet
@@ -2129,6 +2132,31 @@ class SettingsDetailActivity :
         primaryAction("知道了") { it.dismiss() }
     }
 
+    /** 从停写入方到导出完成 / 导入提交或回滚，全程持有事务锁，关卡片不释放。 */
+    private fun launchBackup(
+        progress: BackupProgressSheet,
+        staged: DataBackup.StagedPackage? = null,
+        job: (ZController) -> Unit,
+    ) {
+        val controller = ZController.get(this)
+        Thread {
+            val ran =
+                BackupTransaction.tryRun {
+                    runCatching { WorkBuddyGateway.stop() }
+                    runCatching { ProxyHost.stop() }
+                    runCatching { controller.runtime.stopCore() }
+                    job(controller)
+                }
+            if (!ran) {
+                staged?.close()
+                progress.dismiss()
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) snack("正在备份、恢复或启动核心，请稍后再试")
+                }
+            }
+        }.start()
+    }
+
     private fun doExportBackup(uri: Uri) {
         // 重建后勾选丢失（#805）：不能拿默认全选顶替，拒绝导出让用户重选。
         if (!backupSelectionRestored || pendingBackupCategories.isEmpty()) {
@@ -2136,18 +2164,6 @@ class SettingsDetailActivity :
             return
         }
         snack("导出")
-        // 导出同样要先停写入方：网关会往 rootfs 写配置与凭据，内核会写会话数据库。
-        // 边写边打包会得到一份「看起来完整、实际半截」的备份。
-        runCatching {
-            com.coda.mobileui.core.WorkBuddyGateway
-                .stop()
-        }
-        runCatching {
-            com.coda.mobileui.core.ProxyHost
-                .stop()
-        }
-        val controller = ZController.get(this)
-        runCatching { controller.runtime.stopCore() }
         val selected = pendingBackupCategories
         // 进度卡片（#1107）：几百 MB 的导出要跑几分钟，原先只有一句「导出」，
         // 用户以为卡死就强杀应用——正好杀掉一个写到一半的包。
@@ -2161,7 +2177,7 @@ class SettingsDetailActivity :
             }
         val progress = BackupProgressSheet(this, "导出数据", subtitle).show()
         progress.indeterminate("正在统计条目…")
-        Thread {
+        launchBackup(progress) { controller ->
             val result =
                 runCatching {
                     DataBackup.export(this, uri, selected) { p -> reportProgress(progress, p, "正在打包") }
@@ -2204,7 +2220,7 @@ class SettingsDetailActivity :
                 }
                 renderPage()
             }
-        }.start()
+        }
     }
 
     /** 本次导出勾选的分类，默认全选（#732）。 */
@@ -2321,17 +2337,6 @@ class SettingsDetailActivity :
                     snack("导入失败：${precheck.reason}（未改动任何数据）")
                     return@runOnUiThread
                 }
-                // 预检通过才收运行环境：进程还在跑时写 rootfs 与数据库，既可能写坏配置，
-                // 也可能让旧网关继续占着端口与凭据。
-                runCatching {
-                    com.coda.mobileui.core.WorkBuddyGateway
-                        .stop()
-                }
-                runCatching {
-                    com.coda.mobileui.core.ProxyHost
-                        .stop()
-                }
-                runCatching { ZController.get(this).runtime.stopCore() }
                 // 进度卡片（#1107）：导入是边解压边覆盖，几百 MB 的包要跑几分钟。
                 // 副标题必须先说清回滚点的代价——它占等量存储，用户有权在开始前知道。
                 val progress =
@@ -2340,7 +2345,7 @@ class SettingsDetailActivity :
                         "导入数据",
                         "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
                     ).show()
-                Thread {
+                launchBackup(progress, staged) {
                     // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
                     // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
                     //
@@ -2401,7 +2406,7 @@ class SettingsDetailActivity :
                                     val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
                                     mainHandler.postDelayed({ relaunchApp() }, 900)
                                 }
-                                return@Thread
+                                return@launchBackup
                             }
                             // 没有回滚点也允许继续，但必须在开始前说清后果。
                             progress.log("未建回滚点：${rollback.reason}", emphasis = true)
@@ -2525,7 +2530,7 @@ class SettingsDetailActivity :
                             mainHandler.postDelayed({ relaunchApp() }, 900)
                         }
                     }
-                }.start()
+                }
             }
         }.start()
     }

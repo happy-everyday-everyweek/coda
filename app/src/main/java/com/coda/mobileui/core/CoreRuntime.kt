@@ -346,7 +346,11 @@ class CoreRuntime(
             var msg = "启动失败"
             // 本线程拉起的进程：异常清理只收自己这一个，不能误清后续代际发布的进程。
             var launched: Process? = null
+            // 在启动线程而非 UI / startLock 内等待。恢复检查到发布进程之间也不能插入备份，
+            // 否则可能在刚停好的运行环境里重新拉起写入方。
+            BackupTransaction.gate.lock()
             try {
+                check(stopGen.get() == gen) { "等待备份期间核心已停止" }
                 log(
                     "[core] start #$seq 来源: " +
                         Throwable().stackTrace.take(7).joinToString(" < ") {
@@ -522,6 +526,8 @@ class CoreRuntime(
                         failAllPending("核心启动失败")
                     }
                 }
+            } finally {
+                BackupTransaction.gate.unlock()
             }
             val rok = ok
             val rmsg = msg
