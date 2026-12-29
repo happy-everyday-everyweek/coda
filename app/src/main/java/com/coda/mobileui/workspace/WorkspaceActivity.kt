@@ -422,8 +422,6 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun closeAllTabs() {
         editorOpenGeneration++
-        prefetchedPath = null
-        prefetchedBody = null
         for (entry in tabs.toList()) {
             entry.page.onClosed()
             releaseEditorBuffer(entry.data.state)
@@ -603,11 +601,9 @@ class WorkspaceActivity : BaseActivity() {
             tabs.removeAt(slot)
             replacePreviewSlot(slot, old, state, preview, prefetched)
         } else {
-            prefetchedPath = path
-            prefetchedBody = prefetched
             val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
             tabs += entry
-            selectTab(entry.data.id)
+            selectTab(entry.data.id, prefetched)
             hideOverview()
         }
     }
@@ -626,12 +622,9 @@ class WorkspaceActivity : BaseActivity() {
         ahead.remove(old.data.id)
         // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
         if (activeId == old.data.id) activeId = null
-        // 只在获准打开后交付正文，取消或切根不能留下同路径的旧预读。
-        prefetchedPath = state.getString("path")
-        prefetchedBody = prefetched
         val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
         tabs.add(slot, entry)
-        selectTab(entry.data.id)
+        selectTab(entry.data.id, prefetched)
         updateBar()
         persist()
         hideOverview()
@@ -686,23 +679,6 @@ class WorkspaceActivity : BaseActivity() {
 
     /** 只读预览的正文不进 JSON 状态，按标签 key 暂存在内存里。 */
     private val editorBuffers = mutableMapOf<String, String>()
-
-    /**
-     * 文件页刚读出来的正文，等编辑器页来取。
-     *
-     * 只留一份：同一时间只会有一次「点开文件」在途，留一份足够，也不会把多个 2 MB 正文攒在内存里。
-     */
-    private var prefetchedPath: String? = null
-    private var prefetchedBody: EditorContent? = null
-
-    /** 取走预读正文：读一次就删，避免下次打开同名旧内容。 */
-    internal fun takePrefetched(path: String): EditorContent? {
-        if (prefetchedPath != path) return null
-        val body = prefetchedBody
-        prefetchedPath = null
-        prefetchedBody = null
-        return body
-    }
 
     /** 打开一段只读文本（压缩包内预览等），同样占一个编辑器标签。 */
     fun openReadOnlyEditor(
@@ -801,26 +777,33 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     /** 记入历史的一次切换。 */
-    private fun selectTab(id: String) {
+    private fun selectTab(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         if (id == activeId) {
             hideOverview()
             return
         }
         activeId?.let { history.addLast(it) }
         ahead.clear()
-        setActive(id)
+        setActive(id, prefetched)
         persist()
     }
 
     /** 不记历史的切换。 */
-    private fun setActive(id: String) {
+    private fun setActive(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         val next = tabs.firstOrNull { it.data.id == id } ?: return
         if (activeId != id) {
             tabs.firstOrNull { it.data.id == activeId }?.let { previous ->
                 previous.page.onHidden()
             }
             activeId = id
-            next.page.onShown()
+            // 预读正文只随本次激活交给目标编辑器。即使开页失败，也不会留给复用同一路径的标签。
+            if (next.page is EditorPage) next.page.onShown(prefetched) else next.page.onShown()
         }
         updateBar()
     }

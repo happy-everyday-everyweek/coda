@@ -286,14 +286,16 @@ open class FilesPage(
         current = resolveInitial()
     }
 
-    override fun onShown() {
+    override fun onShown() = onShown(prefetched = null)
+
+    internal fun onShown(prefetched: EditorContent?) {
         ensurePrepared()
         if (editorOnly) {
             // 从设置页返回时同步代码字号、行号、换行与代码主题。
             applyCodeDisplaySettings()
             if (!initialLoadStarted) {
                 initialLoadStarted = true
-                loadFileFromState()
+                loadFileFromState(prefetched)
             } else {
                 refreshEditorIfChangedOnDisk()
             }
@@ -1150,7 +1152,7 @@ open class FilesPage(
     }
 
     /** 编辑器页用：按状态里记录的路径载入文件；文件没了就关掉这个标签。 */
-    protected fun loadFileFromState() {
+    private fun loadFileFromState(prefetched: EditorContent?) {
         // 只读预览（压缩包内的文件）正文不从磁盘读，按标签 key 去宿主取。
         if (saved.optBoolean("readonly")) {
             val content = host.editorBuffer(saved.optString("bufferKey"))
@@ -1176,7 +1178,6 @@ open class FilesPage(
         // 恢复持久化标签同样要守 2MB 上限，否则重启后可能把大文件整份读进内存。
         if (file.length() > MAX_EDIT_BYTES) return abortInitialLoad("文件超过 2 MB，未打开")
         // 文件页刚读过一遍正文：直接用它，别为了同一个文件再读一次。
-        val prefetched = host.takePrefetched(path)
         if (prefetched != null) {
             showEditor(file, prefetched, saved.optBoolean("markdown"))
             return
@@ -1240,8 +1241,8 @@ open class FilesPage(
     ) {
         val current = editing
         if (current == null) {
-            // 宿主已把 saved 改为新路径。首读在途时重新读，未显示过的标签仍延迟加载。
-            if (initialLoadStarted) loadFileFromState()
+            // 宿主已把 saved 改为新路径。首读在途时必须从新路径重读，未显示过的标签仍延迟加载。
+            if (initialLoadStarted) loadFileFromState(prefetched = null)
             return
         }
         if (current.absolutePath != oldPath) return
