@@ -19,6 +19,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -1225,7 +1227,7 @@ class WorkspaceActivity : BaseActivity() {
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
     @Suppress("FunctionName")
-    private fun WorkspaceScreen(backdrop: LayerBackdrop) {
+    internal fun WorkspaceScreen(backdrop: LayerBackdrop) {
         val context = LocalContext.current
         val density = LocalDensity.current
         val scheme = MaterialTheme.colorScheme
@@ -1417,7 +1419,9 @@ class WorkspaceActivity : BaseActivity() {
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0x99000000)),
+                    .background(Color(0x99000000))
+                    // 总览空白处也要拦住点击，不能穿透到下层页面或底栏；卡片和滚动仍由子项处理。
+                    .pointerInput(Unit) { detectTapGestures { } },
         ) {
             Column(
                 modifier = Modifier.fillMaxSize().background(scheme.surface),
