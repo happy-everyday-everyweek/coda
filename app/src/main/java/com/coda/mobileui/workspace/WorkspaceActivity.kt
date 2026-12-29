@@ -532,12 +532,11 @@ class WorkspaceActivity : BaseActivity() {
      * 浏览与编辑是两种页面：文件页只负责列表，编辑器单独成页。单点文件给的是预览标签，
      * 同一时间只留一个，再点别的文件就在原位置换掉；改动或保存后转成常驻。
      */
-    fun openEditor(
+    internal fun openEditor(
         path: String,
         preview: Boolean = true,
         markdown: Boolean = false,
-        prefetchedText: String? = null,
-        prefetchedCharset: java.nio.charset.Charset = Charsets.UTF_8,
+        prefetched: EditorContent? = null,
     ) {
         // 入口统一把关：文件页的「以文本打开」也会走到这里，不能只在列表层限制。
         blockedEditorReason(File(path))?.let {
@@ -562,9 +561,9 @@ class WorkspaceActivity : BaseActivity() {
             return
         }
         // 文件页读过的正文先留给编辑器页：同一文件不再读第二遍。
-        if (prefetchedText != null) {
+        if (prefetched != null) {
             prefetchedPath = path
-            prefetchedBody = prefetchedText to prefetchedCharset
+            prefetchedBody = prefetched
         }
         val state = JSONObject().put("path", path).put("markdown", markdown)
         // 预览标签在原位置替换，标签顺序不跳。
@@ -680,10 +679,10 @@ class WorkspaceActivity : BaseActivity() {
      * 只留一份：同一时间只会有一次「点开文件」在途，留一份足够，也不会把多个 2 MB 正文攒在内存里。
      */
     private var prefetchedPath: String? = null
-    private var prefetchedBody: Pair<String, java.nio.charset.Charset>? = null
+    private var prefetchedBody: EditorContent? = null
 
     /** 取走预读正文：读一次就删，避免下次打开同名旧内容。 */
-    fun takePrefetched(path: String): Pair<String, java.nio.charset.Charset>? {
+    internal fun takePrefetched(path: String): EditorContent? {
         if (prefetchedPath != path) return null
         val body = prefetchedBody
         prefetchedPath = null
@@ -886,32 +885,28 @@ class WorkspaceActivity : BaseActivity() {
         exceptId: String? = null,
         action: () -> Unit,
     ) {
-        val dirty =
-            tabs
-                .filter { it.data.id != exceptId }
-                .mapNotNull { it.page as? FilesPage }
-                .filter { it.hasUnsavedEditor() }
-        if (dirty.isEmpty()) {
-            action()
-            return
-        }
-        askDirty(dirty, 0, action)
-    }
+        // 逐页保存可能很慢。前面已获准关闭的页若又有编辑，需要按新版本再问一次。
+        val approved = mutableMapOf<FilesPage, Long>()
 
-    /** 依次询问每一张脏页面；全部同意后才执行 [action]。 */
-    private fun askDirty(
-        dirty: List<FilesPage>,
-        index: Int,
-        action: () -> Unit,
-    ) {
-        if (index >= dirty.size) {
-            action()
-            return
+        fun next() {
+            val page =
+                tabs
+                    .asSequence()
+                    .filter { it.data.id != exceptId }
+                    .mapNotNull { it.page as? FilesPage }
+                    .firstOrNull { approved[it] != it.editorEditRevision && it.hasUnsavedEditor() }
+            if (page == null) {
+                action()
+                return
+            }
+            page.requestLeaveEditor { ok ->
+                if (ok) {
+                    approved[page] = page.editorEditRevision
+                    next()
+                }
+            }
         }
-        dirty[index].requestLeaveEditor { ok ->
-            if (ok) askDirty(dirty, index + 1, action)
-            // 拒绝即中止：已经处理过的页面保持原样，后续一个都不动
-        }
+        next()
     }
 
     /** 底栏状态变化：自增版本号驱动 Compose 重组。 */

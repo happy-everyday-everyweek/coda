@@ -1,157 +1,145 @@
 package com.coda.mobileui.core
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 /**
- * 未选工作区时的临时工作区（#1098）。
- *
- * 之前新会话必须先选工作区，否则发送按钮置灰；用户只是想问一句话，却被迫先想
- * 「代码放哪」。现在未选工作区直接发送，就落到 `Coda/Workspace/tmp/{时间戳}`：
- * 路径可读、按时间唯一，事后想保留内容再把它当普通工作区用即可。
- *
- * 临时目录会随使用堆积，所以每次新建后按名字（即时间）保留最近 [KEEP] 个，
- * 更旧的整棵删掉。只清理名字符合 `yyyyMMdd-HHmmss` 的目录：用户自己建的
- * 同名工作区或别的东西一律不碰，删除范围必须可预测。
+ * 未选工作区时的临时工作区（#1098）。创建和回收共用一把锁，只在后台调用。
+ * 同一秒也必须独占目录；成功回调后会话列表可能还没同步，本进程继续保护该路径。
  */
-internal object TempWorkspace {
-    /** 保留的临时工作区个数。 */
-    const val KEEP = 20
+internal class TempWorkspace {
+    companion object {
+        val shared = TempWorkspace()
+        const val KEEP = 20
+        private const val MARKER = ".coda-temp"
+        private val NAME = Regex("""\d{8}-\d{6}-[a-f0-9-]{36}""")
+        private val FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
 
-    /** 时间戳格式：可读、字典序即时间序，清理时不必读文件时间。 */
-    private const val PATTERN = "yyyyMMdd-HHmmss"
+        fun stamp(
+            now: Long,
+            zone: ZoneId = ZoneId.systemDefault(),
+        ): String = FORMATTER.format(Instant.ofEpochMilli(now).atZone(zone))
 
-    /** 只认这个形状的目录名，避免误删用户自己的目录。 */
-    private val STAMP = Regex("""\d{8}-\d{6}""")
+        fun tmpRoot(root: File): File = File(File(root, "Workspace"), "tmp")
+    }
 
-    private val FORMATTER = DateTimeFormatter.ofPattern(PATTERN)
-
-    /** 一次解析的结果：成功给目录，失败给可展示的原因。 */
-    data class Outcome(
+    // 以请求身份而不是路径作凭据：同一路径的显式选择也可能有多个在途请求。
+    class Outcome(
         val dir: File?,
         val error: String?,
+        val owned: Boolean = false,
     ) {
         val ok: Boolean get() = dir != null
     }
 
-    /** 时间戳名字，例如 `20260102-030405`。 */
-    fun stamp(
-        now: Long,
-        zone: ZoneId = ZoneId.systemDefault(),
-    ): String = FORMATTER.format(Instant.ofEpochMilli(now).atZone(zone))
+    private val pending = mutableSetOf<Outcome>()
+    private val active = mutableSetOf<File>()
 
-    /** 临时工作区的父目录：`<根目录>/Workspace/tmp`。 */
-    fun tmpRoot(root: File): File = File(File(root, "Workspace"), "tmp")
-
-    /**
-     * 决定新会话用哪个目录。
-     *
-     * 显式选择永远优先（#1098 第 5 条）：只有 [explicit] 为空才落到临时目录。
-     * 显式路径不存在时报错而不是悄悄换成临时目录——用户选了却没生效比直接失败更难查。
-     */
+    @Synchronized
     fun resolve(
         explicit: String?,
         root: File,
         now: Long,
-        pruneNow: Boolean = true,
     ): Outcome {
         if (!explicit.isNullOrBlank()) {
             val dir = File(explicit)
             // 存在但不是目录（选到了文件）与根本不存在要分开报：同一句「不存在」
             // 会让用户对着一个明明看得见的路径反复重试。
-            return when {
-                dir.isDirectory -> Outcome(dir, null)
-                dir.exists() -> Outcome(null, "所选工作区不是目录：$explicit")
-                else -> Outcome(null, "所选工作区不存在：$explicit")
-            }
+            val outcome =
+                when {
+                    dir.isDirectory -> Outcome(dir, null)
+                    dir.exists() -> Outcome(null, "所选工作区不是目录：$explicit")
+                    else -> Outcome(null, "所选工作区不存在：$explicit")
+                }
+            if (outcome.ok) pending.add(outcome)
+            return outcome
         }
-        return prepare(root, now, pruneNow)
+        return prepare(root, now)
     }
 
-    /**
-     * 建好（或复用）本次的临时工作区。
-     *
-     * [pruneNow] 为假时把清理留给调用方（发送路径在后台线程做）：待删目录里可能
-     * 有 Agent 克隆下来的大仓库，删整棵树不能压在主线程上。
-     */
+    @Synchronized
     fun prepare(
         root: File,
         now: Long,
-        pruneNow: Boolean = true,
     ): Outcome {
         val base = tmpRoot(root)
-        val dir = File(base, stamp(now))
-        // mkdirs 返回 false 既可能是「已存在」也可能是「失败」，所以建完再判一次 isDirectory：
-        // 同一秒内连发两条消息会命中同一个目录，这不是错误。
-        val created =
-            try {
-                dir.isDirectory || dir.mkdirs() || dir.isDirectory
-            } catch (_: Exception) {
-                false
-            }
-        if (!created) return Outcome(null, "无法创建临时工作区：${dir.absolutePath}")
-        val writable =
-            try {
-                dir.canWrite()
-            } catch (_: Exception) {
-                false
-            }
-        if (!writable) return Outcome(null, "临时工作区不可写：${dir.absolutePath}")
-        if (pruneNow) prune(base)
-        return Outcome(dir, null)
+        val dir = File(base, "${stamp(now)}-${UUID.randomUUID()}")
+        return try {
+            base.mkdirs()
+            // mkdir 本身是排他的。不能在失败后把已存在的目录当成自己建的。
+            if (!dir.mkdir()) return Outcome(null, "无法创建临时工作区：$dir")
+            Files.write(File(dir, MARKER).toPath(), dir.name.toByteArray(), StandardOpenOption.CREATE_NEW)
+            Outcome(dir, null, owned = true).also { pending.add(it) }
+        } catch (_: Exception) {
+            Outcome(null, "无法创建或写入临时工作区：$dir")
+        }
     }
 
-    /** 只保留最近 [keep] 个临时工作区，更旧的整棵删除；失败不抛，清理是尽力而为。 */
+    /** 会话创建的唯一完成入口。列表未就绪时不修剪；失败只能回收本次预留的空壳。 */
+    @Synchronized
+    fun finish(
+        outcome: Outcome,
+        success: Boolean,
+        sessionPaths: List<String>?,
+    ) {
+        if (!pending.remove(outcome)) return
+        val dir = outcome.dir ?: return
+        if (success) active.add(dir)
+        if (!outcome.owned) return
+        if (!success) {
+            removeUnused(dir, references(sessionPaths.orEmpty()) ?: return)
+        } else if (sessionPaths != null) {
+            prune(dir.parentFile ?: return, sessionPaths)
+        }
+    }
+
+    /** 只认本版本创建且有匹配凭据的目录；旧时间戳目录没有归属证据，一律保留。 */
+    @Synchronized
     fun prune(
         tmpRoot: File,
+        sessionPaths: List<String>,
         keep: Int = KEEP,
     ) {
-        val entries =
-            try {
-                tmpRoot.listFiles()
-            } catch (_: Exception) {
-                null
-            } ?: return
-        // 符号链接一律不碰：临时工作区里跑过的 Agent 可以随手建一个指向
-        // 外部目录的链接，名字同样是时间戳形状，跟着删就会删到工作区之外。
-        val stamps = entries.filter { it.isDirectory && !it.isSymlink() && STAMP.matches(it.name) }.sortedBy { it.name }
-        val limit = maxOf(keep, 0)
-        if (stamps.size <= limit) return
-        stamps.dropLast(limit).forEach { deleteRecursive(it) }
+        val entries = runCatching { tmpRoot.listFiles() }.getOrNull() ?: return
+        val older = entries.filter { owned(it) }.sortedBy { it.name }.dropLast(keep.coerceAtLeast(0))
+        if (older.isEmpty()) return
+        val inUse = references(sessionPaths) ?: return
+        older.forEach { removeUnused(it, inUse) }
     }
 
-    /**
-     * 建好的临时目录如果最终没用上（会话没建成），整棵删掉，别留空壳。
-     * 只在确认目录是我们刚建的那一个时调用，不对外做通用删除入口。
-     */
-    fun discard(dir: File) = deleteRecursive(dir)
+    private fun owned(dir: File): Boolean =
+        runCatching {
+            val marker = File(dir, MARKER)
+            NAME.matches(dir.name) && !Files.isSymbolicLink(dir.toPath()) && dir.isDirectory &&
+                !Files.isSymbolicLink(marker.toPath()) && marker.isFile &&
+                marker.length() == dir.name.length.toLong() && marker.readText() == dir.name
+        }.getOrDefault(false)
 
-    /**
-     * 删除一棵目录。
-     *
-     * 不跟随符号链接：`isDirectory` 对指向目录的链接也返回 true，递归进去就会
-     * 删掉链接目标（用户自己选的 `ln -s /sdcard/... tmp/20260102-030405`）。
-     * 链接本身作为叶子删掉即可，目标不受影响。
-     */
-    private fun deleteRecursive(file: File) {
-        try {
-            val descend = file.isDirectory && !file.isSymlink()
-            if (descend) file.listFiles()?.forEach { deleteRecursive(it) }
-            file.delete()
-        } catch (_: Exception) {
-            // 清理失败留着就行：下次新建时会再试，不能因为它让本次发送失败。
+    // 解析失败时放弃回收。按批次只解析一次，避免逐个候选目录重复访问所有会话路径。
+    private fun references(sessionPaths: List<String>): Set<Path>? =
+        runCatching {
+            val paths = active + pending.mapNotNull { it.dir } + sessionPaths.map { File(it) }
+            paths.mapTo(mutableSetOf()) { it.canonicalFile.toPath() }
+        }.getOrNull()
+
+    private fun removeUnused(
+        dir: File,
+        references: Set<Path>,
+    ) {
+        // 目录中一旦有用户/Agent 文件，就不再是可安全回收的空壳。绝不递归删除，
+        // 即使检查后又有文件出现，delete() 也会因目录非空而失败。
+        runCatching {
+            if (!owned(dir)) return
+            val target = dir.canonicalFile.toPath()
+            if (references.any { it.startsWith(target) }) return
+            if (dir.list()?.singleOrNull() != MARKER) return
+            if (File(dir, MARKER).delete()) dir.delete()
         }
     }
-
-    /** `isDirectory` 会把指向目录的链接也算进来，删除路径必须先排除它们。 */
-    private fun File.isSymlink(): Boolean =
-        try {
-            java.nio.file.Files
-                .isSymbolicLink(toPath())
-        } catch (_: Exception) {
-            // 拿不到就按「是链接」处理：宁可少删，不可越界。
-            true
-        }
 }

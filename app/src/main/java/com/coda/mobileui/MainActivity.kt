@@ -838,7 +838,7 @@ class MainActivity : BaseActivity() {
         }
         val protocolMode = SendModes.toProtocol(mode)
         // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
-        // `Coda/Workspace/tmp/{yyyyMMdd-HHmmss}`，显式选择仍然优先。
+        // `Coda/Workspace/tmp/{时间戳-UUID}`，显式选择仍然优先。
         if (!pendingNewSession && ui.composerDraft.sessionId != zc.currentSessionId) {
             snack("会话尚未打开")
             return
@@ -859,18 +859,15 @@ class MainActivity : BaseActivity() {
         val root = Workspaces.root(this)
         Bg.run {
             val outcome =
-                TempWorkspace.resolve(
+                TempWorkspace.shared.resolve(
                     explicit = explicit,
                     root = root,
                     now = System.currentTimeMillis(),
-                    // 清理放到会话建好之后的后台任务里：待删目录可能有整棵仓库。
-                    pruneNow = false,
                 )
             runOnUiThread {
                 startNewSession(
                     submission = submission,
                     outcome = outcome,
-                    autoTemp = explicit.isNullOrBlank(),
                 )
             }
         }
@@ -886,11 +883,13 @@ class MainActivity : BaseActivity() {
     private fun startNewSession(
         submission: ComposerDraft.Submission,
         outcome: TempWorkspace.Outcome,
-        autoTemp: Boolean,
     ) {
         val dir = outcome.dir
-        // 同秒新建的另一份草稿可能复用这个目录；切走后留给正常的临时目录清理。
-        if (!ui.composerDraft.owns(submission)) return
+        // 准备目录期间草稿可能已切走：没有发出 create，也要释放本次预留。
+        if (!ui.composerDraft.owns(submission)) {
+            finishWorkspaceReservation(outcome, created = false)
+            return
+        }
         if (dir == null) {
             ui.composerDraft.finish(submission, false)
             snack(outcome.error ?: "无法准备会话工作区")
@@ -898,15 +897,8 @@ class MainActivity : BaseActivity() {
         }
         val request = requireNotNull(submission.newSession)
         zc.newSession(dir.absolutePath, request) { ok, msg ->
-            if (autoTemp) {
-                // 订阅失败不等于创建失败，已经绑定到会话的工作区不可丢弃。
-                val tmp = TempWorkspace.tmpRoot(Workspaces.root(this))
-                if (request.created) {
-                    Bg.run { TempWorkspace.prune(tmp) }
-                } else if (ui.composerDraft.owns(submission)) {
-                    Bg.run { TempWorkspace.discard(dir) }
-                }
-            }
+            // 订阅失败或已切走不等于创建失败，已经绑定到会话的工作区不可丢弃。
+            finishWorkspaceReservation(outcome, request.created)
             if (!ui.composerDraft.owns(submission)) return@newSession
             if (ok) {
                 pendingNewSession = false
@@ -916,6 +908,17 @@ class MainActivity : BaseActivity() {
                 ui.composerDraft.finish(submission, false)
                 snack("新建会话失败: $msg")
             }
+        }
+    }
+
+    private fun finishWorkspaceReservation(
+        outcome: TempWorkspace.Outcome,
+        created: Boolean,
+    ) {
+        Bg.run {
+            // 只读缓存和启动中的空列表都不能证明旧目录已无人使用。
+            val paths = if (zc.sessionsFresh && !zc.cacheOnly) zc.sessionSnapshot().mapNotNull { it.workspacePath } else null
+            TempWorkspace.shared.finish(outcome, created, paths)
         }
     }
 

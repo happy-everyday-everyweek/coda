@@ -4,6 +4,17 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Base64
+
+/** 解码之前的原始字节版本也要随预读正文一起传递（含 BOM、非 UTF-8 编码）。 */
+internal data class EditorContent(
+    val text: String,
+    val charset: Charset,
+    val lossy: Boolean,
+    val version: String,
+)
 
 /**
  * 编辑器保存的判定与落盘（#789、#790、#791、#793）。
@@ -112,6 +123,59 @@ internal object EditorSavePolicy {
             Encoded(null, "${charset.name()} 无法表示部分字符（${e.javaClass.simpleName}）")
         }
 
+    /** 修改时间可能相同或倒退，版本只取决于真实字节。 */
+    fun version(bytes: ByteArray): String = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    private fun diskVersion(file: File): String {
+        if (Files.notExists(file.toPath())) return "missing"
+        check(file.isFile)
+        // 读入后可能被外部替换成大文件，不要再整份读进内存。
+        val hash = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                hash.update(buffer, 0, count)
+            }
+        }
+        return Base64.getEncoder().encodeToString(hash.digest())
+    }
+
+    sealed interface WriteResult {
+        data class Saved(
+            val version: String,
+        ) : WriteResult
+
+        data class Conflict(
+            val version: String,
+        ) : WriteResult
+
+        object Failed : WriteResult
+    }
+
+    // 不同窗口或符号链接可能指向同一目标。按真实路径分锁，让检查与替换不能相互穿插。
+    private val writeLocks = Array(32) { Any() }
+
+    fun writeChecked(
+        target: File,
+        bytes: ByteArray,
+        expected: String,
+        current: () -> Boolean = { true },
+    ): WriteResult {
+        val path = runCatching { target.canonicalPath }.getOrNull() ?: return WriteResult.Failed
+        return synchronized(writeLocks[path.hashCode() and writeLocks.lastIndex]) {
+            var conflict: String? = null
+            val saved =
+                writeAtomic(target, bytes) { real ->
+                    val version = diskVersion(real)
+                    if (version != expected) conflict = version
+                    current() && version == expected
+                }
+            if (saved) WriteResult.Saved(version(bytes)) else conflict?.let { WriteResult.Conflict(it) } ?: WriteResult.Failed
+        }
+    }
+
     /**
      * 原子写：同目录临时文件 + 改名（#790）。
      *
@@ -126,6 +190,7 @@ internal object EditorSavePolicy {
     fun writeAtomic(
         target: File,
         bytes: ByteArray,
+        beforeReplace: (File) -> Boolean = { true },
     ): Boolean {
         // 目标若是符号链接，renameTo 换掉的是目录项本身：链接被换成普通文件、
         // 真实目标一字未改，用户却看到「已保存」（OCR medium）。先解析到链接
@@ -152,6 +217,8 @@ internal object EditorSavePolicy {
             // 把 0600 的私有文件放宽。先把原文件的权限位原样搬过去；
             // 搬不动就放弃这次保存，不能以放宽的权限落盘。
             if (!copyMode(real, tmpFile)) return false
+            // 必须在临时文件写完、权限搬好之后复核；确认只授权覆盖用户看到的那一版。
+            if (!beforeReplace(real)) return false
             if (tmpFile.renameTo(real)) {
                 // 改名后 fsync 父目录，目录项也落盘，掉电后不会出现
                 // 「内容已写、目录项仍指向旧文件」的半完成态（OCR high）。
@@ -204,9 +271,7 @@ internal object EditorSavePolicy {
      * 恰好制造了注释声称要防的泄露（OCR high）。用 Os.stat 取真实 mode
      * 再 Os.chmod 原样搬运，组/其他位与特殊位都不失真。
      * 复制失败必须让整次保存失败：宁可保存不了，也不能以放宽的权限落盘。
-     */
-
-    /**
+     *
      * stat/chmod 的注入点：Android 上是 Os，JVM 单测里换成 NIO 的 POSIX 权限。
      *
      * 默认实现先试 Os，失败（JVM stub 抛 RuntimeException）退回 NIO：
