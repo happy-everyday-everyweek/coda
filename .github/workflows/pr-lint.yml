@@ -80,8 +80,11 @@ jobs:
           set -euo pipefail
           # Do not ask GitHub to materialise the PR patch: very large PRs can
           # make that API return 422.  The checkout contains both exact SHAs.
+          # Diff from the merge base so base-only changes are not attributed to
+          # the PR when its head branch diverged before the pull request opened.
+          PR_MERGE_BASE="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")"
           git diff --no-ext-diff --find-renames --unified=0 \
-            "$PR_BASE_SHA" "$PR_HEAD_SHA" > build/lint/pr.diff
+            "$PR_MERGE_BASE" "$PR_HEAD_SHA" > build/lint/pr.diff
 
       - uses: reviewdog/action-setup@v1
         with:

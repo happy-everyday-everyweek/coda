@@ -846,7 +846,7 @@ class MainActivity : BaseActivity() {
         // 目录建不出来时必须说清楚，否则会话建不起来，用户只看到「新建会话失败」。
         val explicit = composerWorkspace
         val root = Workspaces.root(this)
-        Bg.run {
+        val accepted = Bg.tryRun {
             val outcome =
                 TempWorkspace.shared.resolve(
                     explicit = explicit,
@@ -859,6 +859,9 @@ class MainActivity : BaseActivity() {
                     outcome = outcome,
                 )
             }
+        }
+        if (!accepted && ui.composerDraft.finish(submission, false)) {
+            snack("发送失败：后台队列繁忙，请重试")
         }
     }
 

@@ -39,6 +39,24 @@ class ComposerDraftTest {
     }
 
     @Test
+    fun `rejected workspace task leaves the same draft retryable with text and attachments`() {
+        val draft = ComposerDraft("A")
+        draft.attachments += file("keep")
+        val text = "keep this text"
+        val rejected = requireNotNull(draft.beginSend(text, null))
+
+        // This is the rejection path used when Bg.tryRun cannot accept the task.
+        assertTrue(draft.finish(rejected, false))
+        assertEquals(text, rejected.text)
+        assertEquals(setOf("keep"), draft.attachments.map { it.id }.toSet())
+
+        val retry = requireNotNull(draft.beginSend(text, null))
+        assertTrue(draft.owns(retry))
+        assertEquals(text, retry.text)
+        assertEquals(setOf("keep"), retry.attachmentIds)
+    }
+
+    @Test
     fun `chat switch drops the old files and a late acknowledgement cannot clear the new draft`() {
         val a = ComposerDraft("A")
         a.attachments += file("old")
