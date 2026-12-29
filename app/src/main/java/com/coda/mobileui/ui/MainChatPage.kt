@@ -321,6 +321,9 @@ internal fun MainChatList(
         if (demo != null && host.zc.currentSessionId == null) {
             MainDemoConversation(demo)
         } else {
+            // 当前回合只扫描一次，复用本次重组的消息快照；历史行不再复制或扫描消息列表。
+            val running = host.zc.running
+            val activity = cornerDotsActivityForTurn(messagesOrDemo, running, host.liveReasoning)
             messagesOrDemo.forEach { message ->
                 // 仅父层订阅了 streamRevision；把每条消息的增量转成不可变参数，否则同一
                 // ZMessage 实例会让 Compose 跳过行重组，思考块和正文都停留在第一笔增量。
@@ -330,15 +333,16 @@ internal fun MainChatList(
                     message,
                     liveText = host.liveText[message.id]?.toString(),
                     liveReasoning = host.liveReasoning[message.id]?.toString(),
-                    running = host.zc.running,
+                    running = running,
+                    dotsState = if (activity?.reasoningMessageId == message.id) activity.state else null,
                     contentColor = scheme.onSurface,
                 )
             }
             host.effectiveTodos().takeIf { it.isNotEmpty() }?.let { todos ->
                 MainTodoCard(todos)
             }
-            if (host.zc.running && !host.turnHasReasoning()) {
-                MainRunningIndicator(host, state, scheme.onSurfaceVariant)
+            if (activity != null && activity.reasoningMessageId == null) {
+                MainRunningIndicator(host, state, scheme.onSurfaceVariant, activity.state)
             }
         }
     }
@@ -401,6 +405,7 @@ private fun MainRealMessage(
     liveText: String?,
     liveReasoning: String?,
     running: Boolean,
+    dotsState: CornerDotsState?,
     contentColor: Color,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -418,7 +423,7 @@ private fun MainRealMessage(
     }
     if (displayReasoning.isNotEmpty()) {
         val reasoningStreaming = running && displayReasoning.length > partReasoning.length
-        MainReasoningBlock(host, state, message.id, displayReasoning, reasoningStreaming)
+        MainReasoningBlock(host, state, message.id, displayReasoning, dotsState.takeIf { reasoningStreaming })
     }
     MainAssistantText(display, contentColor)
     // 工作流工具始终单独成卡；普通工具两个以上折叠成一组
@@ -510,8 +515,9 @@ private fun MainReasoningBlock(
     state: MainUiState,
     messageId: String,
     text: String,
-    streaming: Boolean,
+    dotsState: CornerDotsState?,
 ) {
+    val streaming = dotsState != null
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
     val collapsed = state.reasoningCollapsed[messageId] ?: true
@@ -551,8 +557,9 @@ private fun MainReasoningBlock(
                     },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (streaming) {
-                LatticeLoader(
+            if (dotsState != null) {
+                CornerDots(
+                    state = dotsState,
                     modifier = Modifier.padding(end = 10.dp),
                     color = neutral,
                     animating = true,
@@ -599,13 +606,14 @@ private fun MainReasoningBlock(
     }
 }
 
-/** 「正在生成…」指示行：点阵脉冲 + 文字。 */
+/** 「正在生成…」指示行：corner-dots + 文字。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 private fun MainRunningIndicator(
     host: MainActivity,
     state: MainUiState,
     neutral: Color,
+    dotsState: CornerDotsState,
 ) {
     val since = remember(state.runningSince) { state.runningSince ?: host.reasoningStartFallback() }
     val elapsed by
@@ -619,13 +627,46 @@ private fun MainRunningIndicator(
         modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LatticeLoader(modifier = Modifier.padding(end = 8.dp), color = neutral, animating = true)
+        CornerDots(state = dotsState, modifier = Modifier.padding(end = 8.dp), color = neutral)
         Text(
             text = "正在生成… (${host.fmtDur(elapsed)})",
             fontSize = 12.sp,
             color = neutral,
         )
     }
+}
+
+/** 一回合只有一个指示器：优先放在仍有增量的思考块，快照追平后交给底部生成行。 */
+internal data class CornerDotsActivity(
+    val state: CornerDotsState,
+    val reasoningMessageId: String?,
+)
+
+internal fun cornerDotsActivityForTurn(
+    messages: List<ZMessage>,
+    running: Boolean,
+    liveReasoning: Map<String, CharSequence> = emptyMap(),
+): CornerDotsActivity? {
+    if (!running) return null
+    var tool: String? = null
+    var reasoningId: String? = null
+    for (index in messages.indices.reversed()) {
+        val message = messages[index]
+        if (message.role == "user") break
+        // 与 mainDisplayText 的长度判定一致。仅有持久化思考、空增量、或快照已追平，都不占用指示器。
+        val liveLength = liveReasoning[message.id]?.length ?: 0
+        var persistedLength = 0
+        for (partIndex in message.parts.indices.reversed()) {
+            val part = message.parts[partIndex]
+            if (part is ZPart.Reasoning) persistedLength += part.text.length
+            if (tool == null && part is ZPart.ToolPart && (part.status == "running" || part.status == "scheduled")) {
+                tool = part.tool
+            }
+        }
+        if (reasoningId == null && liveLength > persistedLength) reasoningId = message.id
+        if (tool != null && reasoningId != null) break
+    }
+    return CornerDotsActivity(cornerDotsStateForTool(tool), reasoningId)
 }
 
 /** 工具调用行：图标 + 名称 + 摘要 + 状态，点击打开详情或子代理。 */

@@ -1347,16 +1347,6 @@ class MainActivity : BaseActivity() {
         ui.revision++
     }
 
-    /** 本轮（最后一条用户消息之后）是否已有思考输出。 */
-    internal fun turnHasReasoning(): Boolean {
-        val messages = zc.messages
-        val lastUser = messages.indexOfLast { it.role == "user" }
-        return messages.drop(lastUser + 1).any { m ->
-            liveReasoning[m.id] != null ||
-                m.parts.any { it is com.coda.mobileui.core.ZPart.Reasoning }
-        }
-    }
-
     /** 时长文案：60 秒内为 X.Xs，否则 Xm Y.Ys。 */
     internal fun fmtDur(ms: Long): String {
         val ds = (ms / 100).coerceAtLeast(0)

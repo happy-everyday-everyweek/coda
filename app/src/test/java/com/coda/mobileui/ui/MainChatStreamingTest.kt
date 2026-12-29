@@ -1,10 +1,15 @@
 package com.coda.mobileui.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.coda.mobileui.MainActivity
+import com.coda.mobileui.R
 import com.coda.mobileui.core.ZMessage
+import com.coda.mobileui.core.ZPart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -14,6 +19,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +34,60 @@ import org.robolectric.annotation.GraphicsMode
 class MainChatStreamingTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun reasoningTimerAndTapSurviveSnapshotHandoffToRunningTool() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val message = ZMessage("handoff", "assistant")
+        val oldMessages = host.zc.messages
+        val oldRunning = host.zc.running
+        val running = host.zc.javaClass.getDeclaredField("running").apply { isAccessible = true }
+        val start = System.currentTimeMillis() - 3500L
+        val thinking = composeRule.activity.getString(R.string.reasoning_running)
+        val done = composeRule.activity.getString(R.string.reasoning_done)
+        val clock = composeRule.mainClock
+        clock.autoAdvance = false
+        try {
+            running.setBoolean(host.zc, true)
+            host.zc.messages = mutableListOf(message)
+            host.reasoningStart[message.id] = start
+            host.liveReasoning[message.id] = StringBuilder("live thought")
+            composeRule.setContent { MainChatList(host, host.ui) }
+            clock.advanceTimeBy(160)
+            composeRule.onNodeWithText("正在生成…", substring = true).assertDoesNotExist()
+            composeRule.onNodeWithText(thinking).assertHeightIsAtLeast(48.dp).performClick()
+            clock.advanceTimeBy(240)
+            composeRule.onNodeWithText("live thought").assertExists()
+            assertNull(host.reasoningDone[message.id])
+
+            // 快照追平同一条消息并开始工具：思考计时完成，底部指示器接棒。
+            composeRule.runOnIdle {
+                message.parts += ZPart.Reasoning("live thought")
+                message.parts += ZPart.ToolPart("call", "Read", "running", "{}", null, null, null)
+                host.ui.revision++
+            }
+            clock.advanceTimeBy(240)
+            composeRule.onNodeWithText("正在生成…", substring = true).assertExists()
+            composeRule.onNodeWithText(done).assertHeightIsAtLeast(48.dp).performClick()
+            clock.advanceTimeBy(240)
+            composeRule.onNodeWithText("live thought").assertDoesNotExist()
+            val doneAt = host.reasoningDone.getValue(message.id)
+            assertTrue(doneAt - start >= 3500L)
+            composeRule.onNodeWithText(host.fmtDur(doneAt - start), useUnmergedTree = true).assertExists()
+
+            composeRule.runOnIdle {
+                running.setBoolean(host.zc, false)
+                host.ui.revision++
+            }
+            clock.advanceTimeBy(240)
+            composeRule.onNodeWithText("正在生成…", substring = true).assertDoesNotExist()
+            assertEquals(doneAt, host.reasoningDone[message.id])
+            composeRule.onNodeWithText(host.fmtDur(doneAt - start), useUnmergedTree = true).assertExists()
+        } finally {
+            host.zc.messages = oldMessages
+            running.setBoolean(host.zc, oldRunning)
+        }
+    }
 
     @Test
     fun emptyMessageShowsLiveBodyAndSuccessiveReasoningDeltas() {
