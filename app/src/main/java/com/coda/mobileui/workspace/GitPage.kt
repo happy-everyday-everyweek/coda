@@ -191,6 +191,11 @@ class GitPage(
     }
 
     override fun onMenuItem(label: String) {
+        // 菜单在详情页也能打开；不能用另一个详情直接覆盖尚未确认的输入。
+        if (pages.isEditing && (label == "提交变更" || label == "分支管理")) {
+            toast("请先确认输入或返回取消")
+            return
+        }
         when (label) {
             "刷新" -> refresh()
             "提交变更" -> commitDialog()
@@ -529,7 +534,7 @@ class GitPage(
                     }
                 result
             },
-        ) { result ->
+        ) { result, mayNavigate ->
             merging = false
             when {
                 result.ok -> {
@@ -547,7 +552,7 @@ class GitPage(
                 conflicts.isEmpty() -> {
                     resetMerge()
                     toast("合并失败")
-                    showResult("合并失败", result)
+                    if (mayNavigate) showResult("合并失败", result)
                 }
 
                 else -> {
@@ -584,9 +589,9 @@ class GitPage(
         // 这是 git 的正常结果，不额外切回去（切回去会额外改一次工作区）。
         // 走写队列：git merge --abort 会改写 index，必须与其它写串行，避免撞 index.lock；
         // 队列顺带用入队时的代际判断页面是否已切走（#534）。
-        enqueueWrite({ root -> Git.mergeAbort(host.env, root) }) { result ->
+        enqueueWrite({ root -> Git.mergeAbort(host.env, root) }) { result, mayNavigate ->
             if (!result.ok) {
-                showResult("中止合并", result)
+                if (mayNavigate) showResult("中止合并", result) else toast("中止合并失败")
                 return@enqueueWrite
             }
             toast("已中止合并")
@@ -732,20 +737,24 @@ class GitPage(
         finish: Boolean = false,
         action: (File) -> Git.Result,
     ) {
-        enqueueWrite(action) { result ->
+        enqueueWrite(action) { result, mayNavigate ->
             if (result.ok) {
                 toast("$label 完成")
                 if (finish) {
                     resetMerge()
-                    pages.close()
+                    if (mayNavigate) pages.close()
                     refresh()
-                } else {
+                } else if (mayNavigate) {
                     pages.reload()
+                } else {
+                    refresh()
                 }
-            } else {
+            } else if (mayNavigate) {
                 pages.push(label, "未能完成") {
                     detail.showCode(result.output.ifEmpty { "没有输出" })
                 }
+            } else {
+                toast("$label 失败")
             }
         }
     }
@@ -1071,12 +1080,14 @@ class GitPage(
         label: String,
         action: (File) -> Git.Result,
     ) {
-        enqueueWrite(action) { result ->
+        enqueueWrite(action) { result, mayNavigate ->
             if (result.ok) {
                 toast("$label 完成")
-                pages.close()
-            } else {
+                if (mayNavigate) pages.close()
+            } else if (mayNavigate) {
                 showResult(label, result)
+            } else {
+                toast("$label 失败")
             }
             refresh()
         }
@@ -1085,13 +1096,15 @@ class GitPage(
     /** 所有写操作都从这里排队：同一时刻只有一个 git 进程能改仓库。 */
     private fun enqueueWrite(
         action: (File) -> Git.Result,
-        done: (Git.Result) -> Unit,
+        done: (result: Git.Result, mayNavigate: Boolean) -> Unit,
     ) {
         val token = generation
+        // 入队时就固定发起页。换层不撤销写入或画布刷新，只收回操作详情栈的权限。
+        val mayNavigate = pages.captureWriteTarget()
         queue.enqueue(action) { result ->
             if (token == generation) {
                 // 失败也必须回调 done，复位正在合并等瞬时状态。
-                done(result ?: Git.Result(false, "执行失败"))
+                done(result ?: Git.Result(false, "执行失败"), mayNavigate())
                 if (result == null) rebuildControl()
             } else {
                 // 隐藏后不再弹出详情，但回来时不能仍停在「正在合并…」（#534）。
@@ -1124,7 +1137,7 @@ class GitPage(
     }
 
     private fun ignoreStateDir() {
-        enqueueWrite({ root -> Git.Result(appendIgnore(File(root, ".gitignore")), "") }) { result ->
+        enqueueWrite({ root -> Git.Result(appendIgnore(File(root, ".gitignore")), "") }) { result, _ ->
             toast(if (result.ok) "已加入忽略" else "写入失败")
             refresh()
         }
@@ -1268,6 +1281,15 @@ internal class GitDetailPages {
     private var generation = 0L
     private var pending = false
     private var hidden = false
+
+    val isEditing: Boolean get() = state.blocks.singleOrNull() is GitDetailBlock.Input
+
+    // 同一标题甚至同一层（压栈再返回）也可能已经换代。输入页中从菜单发起的写
+    // 同样不能关闭表单，只有用户确认或返回才结束输入。
+    fun captureWriteTarget(): () -> Boolean {
+        val token = generation
+        return { !hidden && token == generation && !isEditing }
+    }
 
     fun open(
         title: String,

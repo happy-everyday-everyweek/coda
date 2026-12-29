@@ -69,9 +69,12 @@ internal sealed interface GitDetailBlock {
     ) : GitDetailBlock
 
     class Input(
-        val initial: String,
+        initial: String,
         val onConfirm: (String) -> Unit,
-    ) : GitDetailBlock
+    ) : GitDetailBlock {
+        // 切换标签会移除组合，草稿应跟着本次表单，而不是跟着输入框的组合。
+        var value by mutableStateOf(initial)
+    }
 }
 
 /**
@@ -321,7 +324,6 @@ private fun DetailCodeCard(text: String) {
 private fun DetailInput(block: GitDetailBlock.Input) {
     val scheme = MaterialTheme.colorScheme
     val context = LocalContext.current
-    var value by remember(block) { mutableStateOf(block.initial) }
     Surface(
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
         shape = RoundedCornerShape(16.dp),
@@ -329,8 +331,8 @@ private fun DetailInput(block: GitDetailBlock.Input) {
     ) {
         Box(Modifier.fillMaxWidth().padding(14.dp)) {
             BasicTextField(
-                value = value,
-                onValueChange = { value = it },
+                value = block.value,
+                onValueChange = { block.value = it },
                 singleLine = true,
                 textStyle = TextStyle(color = scheme.onSurface, fontSize = 15.sp),
                 cursorBrush = SolidColor(scheme.primary),
@@ -356,7 +358,7 @@ private fun DetailInput(block: GitDetailBlock.Input) {
                     // 行文案承诺「为空时不会提交」，校验必须在处理器里，不能只靠调用方。
                     // 但空值不能静默（OCR low #831）：原来直接吞掉，用户点确定毫无反应，
                     // 看起来像按钮坏了。这里给出提示。
-                    val text = value.trim()
+                    val text = block.value.trim()
                     if (text.isEmpty()) {
                         Toast.makeText(context, "不能为空", Toast.LENGTH_SHORT).show()
                     } else {
