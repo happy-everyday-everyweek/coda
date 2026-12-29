@@ -1,5 +1,8 @@
 package com.coda.mobileui.workspace
 
+import java.util.concurrent.ArrayBlockingQueue
+import kotlin.concurrent.thread
+
 /** 终端页在主线程上持有的会话。重开只替换当前会话，关页后则永久拒绝启动。 */
 internal class TerminalLifecycle : AutoCloseable {
     var closed = false
@@ -32,6 +35,15 @@ internal class TerminalSession : AutoCloseable {
 
     private val incoming = StringBuilder()
 
+    private class Write(
+        val bytes: ByteArray,
+        val onResult: (Boolean) -> Unit,
+    )
+
+    private val outgoing = ArrayBlockingQueue<Write>(MAX_QUEUED_WRITES)
+    private var writer: Thread? = null
+    private var unsentBytes = 0
+
     fun start(launch: () -> Process) {
         if (closed) return
         // 启动不能持锁，否则退出页面时主线程会等在这里。
@@ -39,6 +51,7 @@ internal class TerminalSession : AutoCloseable {
         synchronized(this) {
             if (!closed) {
                 process = shell
+                writer = thread(name = "coda-terminal-writer", isDaemon = true) { writeInput(shell) }
                 return
             }
         }
@@ -46,13 +59,50 @@ internal class TerminalSession : AutoCloseable {
         destroy(shell)
     }
 
-    fun write(text: String): Boolean {
-        val shell = process ?: return false
-        return runCatching {
-            val stream = shell.outputStream
-            stream.write(text.toByteArray(Charsets.UTF_8))
-            stream.flush()
-        }.isSuccess
+    /** 整次提交入队或拒绝，不截断命令。返回值只表示入队；写线程在 flush 后通知送达。 */
+    @Synchronized
+    fun enqueue(
+        text: String,
+        onResult: (Boolean) -> Unit,
+    ): Boolean {
+        // 字节预算包含正在写的那一块。编码前先按 UTF-16 长度拒绝超大粘贴。
+        val available = MAX_INPUT_BYTES - unsentBytes
+        if (writer == null || text.isEmpty() || text.length > available) return false
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size > available || !outgoing.offer(Write(bytes, onResult))) return false
+        unsentBytes += bytes.size
+        return true
+    }
+
+    private fun writeInput(shell: Process) {
+        while (!closed) {
+            val input =
+                try {
+                    outgoing.take()
+                } catch (_: InterruptedException) {
+                    return
+                }
+            if (closed) return
+            // 前台命令可能一直不读 stdin；管道操作期间绝不能持有会话锁。
+            val sent =
+                runCatching {
+                    val stream = shell.outputStream
+                    stream.write(input.bytes)
+                    stream.flush()
+                }.isSuccess
+            synchronized(this) {
+                if (closed) return
+                unsentBytes -= input.bytes.size
+                if (!sent) {
+                    // 不能跳过失败的片段继续执行后面的命令。只报一次错，保留进程给 reader/close。
+                    writer = null
+                    outgoing.clear()
+                    unsentBytes = 0
+                }
+            }
+            input.onResult(sent)
+            if (!sent) return
+        }
     }
 
     /** 只有缓冲从空变为非空时才需要投递一次泵；旧 reader 不能占用新会话的泵。 */
@@ -74,13 +124,23 @@ internal class TerminalSession : AutoCloseable {
     fun takeOutput(): String = incoming.toString().also { incoming.setLength(0) }
 
     override fun close() {
-        val shell =
+        val (shell, writing) =
             synchronized(this) {
                 closed = true
                 incoming.setLength(0)
-                process.also { process = null }
+                val shell = process ?: return
+                process = null
+                outgoing.clear()
+                writer?.interrupt()
+                writer = null
+                shell to (unsentBytes > 0)
             }
-        if (shell != null) destroy(shell)
+        // 阻塞写可能持有流的锁，destroy/close 也会等这把锁，不能让关页的主线程等它。
+        if (writing) {
+            thread(name = "coda-terminal-close", isDaemon = true) { destroy(shell) }
+        } else {
+            destroy(shell)
+        }
     }
 
     private fun destroy(shell: Process) {
@@ -94,7 +154,9 @@ internal class TerminalSession : AutoCloseable {
         runCatching { shell.errorStream?.close() }
     }
 
-    private companion object {
-        const val MAX_INCOMING = 65_536
+    companion object {
+        const val MAX_INPUT_BYTES = 65_536
+        const val MAX_QUEUED_WRITES = 128
+        private const val MAX_INCOMING = 65_536
     }
 }
