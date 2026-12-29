@@ -3,6 +3,7 @@
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -90,6 +91,60 @@ class FilterCheckstyleDiffTest(unittest.TestCase):
         root = ET.fromstring(rendered)
         self.assertEqual(root.tag, "checkstyle")
         self.assertEqual(root.findall("file"), [])
+
+    def test_divergent_branches_only_include_changes_from_merge_base(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = pathlib.Path(directory)
+
+            def git(*args):
+                result = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return result.stdout.strip()
+
+            git("init", "--quiet", "--initial-branch=main")
+            git("config", "user.email", "lint-test@example.invalid")
+            git("config", "user.name", "lint test")
+            source = repo / "Foo.kt"
+            source.write_text("shared\nold\n", encoding="utf-8")
+            git("add", "Foo.kt")
+            git("commit", "--quiet", "-m", "root")
+            root = git("rev-parse", "HEAD")
+
+            git("switch", "--quiet", "-c", "base")
+            source.write_text("shared\nbase-only\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "base change")
+            base = git("rev-parse", "HEAD")
+
+            git("switch", "--quiet", "-c", "head", root)
+            source.write_text("shared\nold\npr-added\n", encoding="utf-8")
+            git("commit", "--quiet", "-am", "PR change")
+            head = git("rev-parse", "HEAD")
+
+            merge_base = git("merge-base", base, head)
+            two_dot = git("diff", "--no-ext-diff", "--unified=0", base, head)
+            merge_base_diff = git("diff", "--no-ext-diff", "--unified=0", merge_base, head)
+
+            # A base-to-head diff falsely reports the unchanged `old` line as
+            # added because the base branch changed it independently.
+            self.assertEqual(parse_unified_diff(two_dot)["Foo.kt"], {2, 3})
+            self.assertEqual(parse_unified_diff(merge_base_diff)["Foo.kt"], {3})
+
+    def test_pr_lint_workflow_derives_local_diff_from_merge_base(self):
+        workflow = pathlib.Path(__file__).parent.parent / ".github/workflows/pr-lint.yml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn(
+            'PR_MERGE_BASE="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")"',
+            text,
+        )
+        self.assertIn('"$PR_MERGE_BASE" "$PR_HEAD_SHA" > build/lint/pr.diff', text)
+        self.assertNotIn(
+            '"$PR_BASE_SHA" "$PR_HEAD_SHA" > build/lint/pr.diff',
+            text,
+        )
 
     def test_cli_writes_filtered_report(self):
         root = pathlib.Path(__file__).parent.parent

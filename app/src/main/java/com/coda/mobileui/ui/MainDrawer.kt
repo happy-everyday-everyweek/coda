@@ -169,7 +169,7 @@ private fun MainDrawerPanel(
                 }
             }
             if (state.fullDrawer) {
-                MainFullDrawerChrome(host, state, Modifier.align(Alignment.TopEnd), Modifier.align(Alignment.BottomCenter))
+                MainFullDrawerChrome(host, Modifier.align(Alignment.TopEnd), Modifier.align(Alignment.BottomCenter))
             }
         }
     }
@@ -260,7 +260,6 @@ private fun MainSearchEntryRow(host: MainActivity) {
 @Composable
 private fun MainFullDrawerChrome(
     host: MainActivity,
-    state: MainUiState,
     headerModifier: Modifier,
     searchModifier: Modifier,
 ) {
@@ -287,9 +286,9 @@ private fun MainFullDrawerChrome(
             tint = scheme.onSurface,
         )
     }
-    // 底部搜索卡片（与旧版一致：输入框只为入口占位，搜索页由入口行打开）
-    var query by remember { mutableStateOf("") }
+    // 底部与入口行打开同一个自动聚焦的搜索框，避免把输入存在不参与搜索的本地状态里。
     Surface(
+        onClick = host::showSearchPage,
         modifier =
             searchModifier
                 .fillMaxWidth()
@@ -308,22 +307,12 @@ private fun MainFullDrawerChrome(
                 tint = scheme.onSurface,
                 modifier = Modifier.size(20.dp),
             )
-            Box(Modifier.padding(start = 10.dp).weight(1f)) {
-                if (query.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.drawer_search_hint),
-                        fontSize = 15.sp,
-                        color = scheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 10.dp, top = 12.dp, bottom = 12.dp),
-                    )
-                }
-                MainSheetTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            Text(
+                text = stringResource(R.string.drawer_search_hint),
+                fontSize = 15.sp,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 12.dp),
+            )
         }
     }
 }

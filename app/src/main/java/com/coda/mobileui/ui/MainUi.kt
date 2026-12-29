@@ -41,7 +41,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.coda.mobileui.ComposerDraft
+import com.coda.mobileui.ComposerState
 import com.coda.mobileui.DrawerConversation
 
 /** 主界面内容区当前停在哪一页（#1136）。 */
@@ -62,7 +62,7 @@ data class MainSnack(
  * 数据不在状态里，而是由 [revision] / [streamRevision] 两个版本号驱动重读——
  * 控制器状态变化时 Activity 自增 [revision]，聊天流里每来一段增量自增 [streamRevision]。
  */
-class MainUiState {
+class MainUiState internal constructor(composer: ComposerState = ComposerState()) {
     /** 内容区当前页面（会话 / 设置 / 搜索 / Bot，同级换页）。 */
     var page by mutableStateOf(MainPage.CHAT)
 
@@ -78,8 +78,14 @@ class MainUiState {
     /** 演示会话（onRestoreInstanceState 恢复旧草稿 id 时使用）。 */
     var demoConversation by mutableStateOf<DrawerConversation?>(null)
 
-    /** 输入框文本。 */
-    var input by mutableStateOf("")
+    /** 文本、工作区、发送和附件共用一个所有者，切换会话时整份替换。 */
+    internal var composerDraft by composer.current
+
+    var input: String
+        get() = composerDraft.text
+        set(value) {
+            composerDraft.text = value
+        }
 
     /** 回填斜杠命令或恢复草稿时自增，普通输入不抢光标。 */
     var inputSelectionEndTick by mutableIntStateOf(0)
@@ -87,11 +93,12 @@ class MainUiState {
     /** 输入框是否渲染 Markdown 预览（设置项 inputMarkdownPreview）。 */
     var inputRenderEnabled by mutableStateOf(true)
 
-    /** 发送和附件 chips 共用同一份草稿；切换时整份替换，避免迟到的回调串会话。 */
-    internal var composerDraft by mutableStateOf(ComposerDraft())
-
     /** 新会话要用的工作区路径；null 表示还没选。 */
-    var composerWorkspace by mutableStateOf<String?>(null)
+    var composerWorkspace: String?
+        get() = composerDraft.workspace
+        set(value) {
+            composerDraft.workspace = value
+        }
 
     /** 空态里是否正在「创建工作区」的原地输入态。 */
     var creatingWorkspace by mutableStateOf(false)
