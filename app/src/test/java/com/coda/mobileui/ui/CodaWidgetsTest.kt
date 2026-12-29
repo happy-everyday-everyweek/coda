@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.dp
 import com.coda.mobileui.personal.CodaBotProfile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -42,42 +45,38 @@ class CodaWidgetsTest {
     // ------------------------------------------------------------ 纯逻辑
 
     @Test
-    fun sendModeDragMapsToModes() {
-        // 向上移动（deltaY 为负）选上一项；半行以内不切档。
-        assertEquals(1, sendModeSelectionForDrag(1, 0f, 58f))
-        assertEquals(0, sendModeSelectionForDrag(1, -58f, 58f))
-        assertEquals(2, sendModeSelectionForDrag(1, 58f, 58f))
-        assertEquals("越界夹到最后一档", 2, sendModeSelectionForDrag(2, 580f, 58f))
-        assertEquals("越界夹到第一档", 0, sendModeSelectionForDrag(0, -580f, 58f))
-        // 回到按下点附近＝取消态：半个行距内。
-        assertTrue(sendModeIsCancelling(0f, 58f))
-        assertTrue(sendModeIsCancelling(28f, 58f))
-        assertFalse(sendModeIsCancelling(30f, 58f))
-        // rowStep 非法（0/负）时不崩：取消态成立、映射保持基准项。
-        assertTrue(sendModeIsCancelling(0f, 0f))
-        assertEquals(1, sendModeSelectionForDrag(1, 10f, 0f))
+    fun sendModeHitUsesMeasuredBoundsAndFinalPosition() {
+        val state = SendModeState()
+        state.show(1)
+        // 取不等高的行，避免按固定行距推算；即使前一次移动命中过 Yolo，松手也要重算。
+        state.placeRow(0, Rect(10f, 0f, 74f, 58f))
+        state.placeRow(1, Rect(10f, 58f, 74f, 116f))
+        state.placeRow(2, Rect(10f, 116f, 74f, 143f))
+        assertEquals("Yolo", state.updateDrag(Offset(42f, 29f)))
+        assertEquals(0, state.selectedIndex)
+        assertFalse(state.isCancelling)
+        assertEquals("Chat", state.updateDrag(Offset(42f, 130f)))
+        assertEquals(2, state.selectedIndex)
+        assertNull(state.updateDrag(Offset(42f, 144f)))
+        assertTrue(state.isCancelling)
+        assertEquals(1, state.selectedIndex)
     }
 
     @Test
-    fun sendModeStateKeepsSelectionAndCancelFlag() {
+    fun sendModeOutsideOrUnmeasuredRowsNeverDefaultsToYolo() {
         val state = SendModeState()
-        assertEquals("默认选中 Build", 1, state.selectedIndex)
-        assertFalse(state.visible)
-        state.show()
-        assertTrue(state.visible)
-        state.beginDrag()
-        state.updateDrag(-58f, 58f)
-        assertEquals(0, state.selectedIndex)
-        assertFalse(state.isCancelling)
-        // 回到起点：进入取消态并回到基准项。
-        state.updateDrag(4f, 58f)
+        val yolo = Offset(42f, 29f)
+        state.show(0)
         assertTrue(state.isCancelling)
-        assertEquals("取消态回到基准项", 1, state.selectedIndex)
-        // 松手：取消态清掉。
-        state.endDrag()
-        assertFalse(state.isCancelling)
+        assertNull(state.updateDrag(yolo))
+        state.placeRow(0, Rect(10f, 0f, 74f, 58f))
+        assertNull(state.updateDrag(Offset(42f, -1f)))
+        assertNull(state.updateDrag(Offset(0f, 29f)))
         state.hide()
         assertFalse(state.visible)
+        assertFalse(state.isCancelling)
+        state.show(0)
+        assertNull("不能复用上一轮实测坐标", state.updateDrag(yolo))
     }
 
     @Test

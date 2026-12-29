@@ -41,7 +41,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -61,6 +60,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -112,10 +112,10 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** 发送模式条的几何（与 SendModeStrip 的 Compose 版布局对齐）：点列中心 x 与最下方点中心 y。 */
+/** 发送模式条的几何：点列中心 x。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
 
-/** 最下方点中心相对条目顶部 = SendModeStrip 自己的 BOTTOM_DOT_CENTER_DP（旧版 16 + 58×2.5）。 */
+/** 沿用旧版的定位锚点（16 + 58×2.5）；实际命中位置由 SendModeStrip 测量。 */
 private const val SEND_STRIP_BOTTOM_DOT_Y_DP = SendModeView.BOTTOM_DOT_CENTER_DP
 
 /**
@@ -1386,7 +1386,7 @@ private fun MainComposer(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    MainSendButton(host, state)
+                    MainSendButton(state, host::defaultSendModeIndex, host::sendMessage)
                 }
             }
         }
@@ -1467,72 +1467,65 @@ private fun MainAttachChip(
 /** 发送按钮：轻点发送；长按 360ms 浮出模式条（上下拖选、松手发送或取消）。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun MainSendButton(
-    host: MainActivity,
+internal fun MainSendButton(
     state: MainUiState,
+    defaultModeIndex: () -> Int,
+    send: (String) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val mode = state.sendMode
-    val rowStepPx = with(LocalDensity.current) { SendModeView.ROW_STEP_DP.dp.toPx() }
+    var button by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var pressed by remember { mutableStateOf(false) }
-    var pressY by remember { mutableFloatStateOf(0f) }
     // 长按 360ms 后露出模式条（按下期间没有触摸事件也会到点触发）
-    LaunchedEffect(pressed, mode.visible) {
-        if (pressed && !mode.visible) {
+    LaunchedEffect(pressed) {
+        if (pressed) {
             delay(360)
             if (pressed) {
-                mode.show()
+                mode.show(defaultModeIndex())
                 state.sendCancelling = mode.isCancelling
             }
         }
     }
+    fun finishGesture() {
+        pressed = false
+        mode.hide()
+        state.sendCancelling = false
+    }
+
     val cancelling = state.sendCancelling
     val bg = if (cancelling) Color(0xFFD9453D) else scheme.primary
     val fg = if (cancelling) Color.White else scheme.onPrimary
     val iconRes = if (mode.visible) R.drawable.ic_close_lucide else R.drawable.ic_arrow_up
-    // 记录按钮中心（相对会话页根节点）供模式条定位。boundsInRoot 是相对窗口的，
-    // 根节点自身在窗口里的偏移在 MainChatPage 里换算。
     Box(
         modifier =
             Modifier
                 .size(48.dp)
-                .onBoundsInRoot { center -> state.sendButtonCenterWindow = center }
-                .alpha(if (state.sendEnabled) 1f else 0.4f)
+                .onGloballyPositioned {
+                    button = it
+                    state.sendButtonCenterWindow = it.boundsInWindow().center
+                }.alpha(if (state.sendEnabled) 1f else 0.4f)
                 .background(bg, CircleShape)
-                .then(
-                    Modifier.pointerInputSend(
-                        onDown = {
-                            mode.setSelected(host.defaultSendModeIndex())
-                            mode.beginDrag()
-                            pressed = true
-                            pressY = it
-                        },
-                        onMove = { y ->
-                            if (mode.visible) {
-                                mode.updateDrag(y - pressY, rowStepPx)
-                                state.sendCancelling = mode.isCancelling
+                .pointerInputSend(
+                    button = { button },
+                    onDown = { pressed = true },
+                    onMove = { point ->
+                        if (mode.visible) {
+                            mode.updateDrag(point)
+                            state.sendCancelling = mode.isCancelling
+                        }
+                    },
+                    onRelease = { point, insideButton ->
+                        // 抬手可能落在最后一次 MOVE 以外；重新命中，绝不沿用旧高亮。
+                        val label =
+                            when {
+                                mode.visible -> mode.updateDrag(point)
+                                insideButton -> SendModeView.MODES[defaultModeIndex()]
+                                else -> null
                             }
-                        },
-                        onUp = {
-                            pressed = false
-                            if (mode.visible) {
-                                val abort = state.sendCancelling
-                                mode.hide()
-                                state.sendCancelling = false
-                                val selected = mode.selectedIndex
-                                if (!abort) host.sendMessage(SendModeView.MODES[selected])
-                            } else {
-                                host.sendMessage(SendModeView.MODES[host.defaultSendModeIndex()])
-                            }
-                            mode.endDrag()
-                        },
-                        onCancel = {
-                            pressed = false
-                            mode.hide()
-                            state.sendCancelling = false
-                            mode.endDrag()
-                        },
-                    ),
+                        finishGesture()
+                        if (label != null) send(label)
+                    },
+                    onCancel = ::finishGesture,
                 ),
         contentAlignment = Alignment.Center,
     ) {
@@ -1545,42 +1538,50 @@ private fun MainSendButton(
     }
 }
 
-/** 发送按钮的长按拖动手势（按下 / 移动 / 抬手 / 取消）。 */
+/** 移动、抬手和点列统一用窗口坐标。原指针消失、被消费或按钮已卸载都只取消。 */
 private fun Modifier.pointerInputSend(
-    onDown: (Float) -> Unit,
-    onMove: (Float) -> Unit,
-    onUp: () -> Unit,
+    button: () -> LayoutCoordinates?,
+    onDown: () -> Unit,
+    onMove: (Offset) -> Unit,
+    onRelease: (point: Offset, insideButton: Boolean) -> Unit,
     onCancel: () -> Unit,
 ): Modifier =
-    this.then(
-        Modifier.pointerInput(Unit) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                onDown(down.position.y)
-                var cancelled = false
-                var completed = false
-                try {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id }
-                        // Compose 没有 PointerEventType.Cancel：取消手势表现为指针从事件里
-                        // 消失（系统 ACTION_CANCEL / 被父级接管）或已被别人消费（OCR medium）。
-                        // 这两种都与旧 View 的 ACTION_CANCEL 同口径只收起模式条，不能当抬手发送。
-                        if (change == null || change.isConsumed) {
-                            cancelled = true
-                            break
-                        }
-                        if (!change.pressed) break
-                        onMove(change.position.y)
-                        event.changes.forEach { it.consume() }
-                    }
-                    completed = true
-                } finally {
-                    if (completed && !cancelled) onUp() else onCancel()
-                }
+    pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            onDown()
+            var cancelled = false
+            var completed = false
+            var release = down.position
+
+            fun onUp() {
+                val coords = button()
+                if (coords == null || !coords.isAttached) return onCancel()
+                val point = coords.localToWindow(release)
+                onRelease(point, point in coords.boundsInWindow())
             }
-        },
-    )
+
+            try {
+                while (true) {
+                    val change = awaitPointerEvent().changes.singleOrNull()?.takeIf { it.id == down.id }
+                    if (change == null || change.isConsumed) {
+                        cancelled = true
+                        break
+                    }
+                    if (!change.pressed) {
+                        release = change.position
+                        break
+                    }
+                    val coords = button()
+                    if (coords != null && coords.isAttached) onMove(coords.localToWindow(change.position))
+                    change.consume()
+                }
+                completed = true
+            } finally {
+                if (completed && !cancelled) onUp() else onCancel()
+            }
+        }
+    }
 
 /** 斜杠命令建议：输入以「/」开头且还没打空格时浮在输入区上方，返回匹配的命令列表（null = 不显示）。 */
 @Composable
@@ -1834,11 +1835,11 @@ internal fun toolLabelRes(name: String): String =
 /** 发送模式条：按发送按钮中心定位，点列与按钮中心对齐。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun BoxScope.MainSendModeStrip(state: MainUiState) {
+internal fun BoxScope.MainSendModeStrip(state: MainUiState) {
     val mode = state.sendMode
     if (!mode.visible) return
     // 模式条挂在会话页根 Box 上层（TopStart 坐标）：点列中心 = 发送按钮中心 x，
-    // 最下方点中心 = 发送按钮中心上移一行距（与旧版「松手点即按钮上方那个点」一致）。
+    // 定位沿用旧版的留白与行距，不能据此推算点的实际位置。
     val density = LocalDensity.current
     val dotX = with(density) { SEND_STRIP_DOT_CENTER_X_DP.dp.toPx() }
     val bottomDotY = with(density) { SEND_STRIP_BOTTOM_DOT_Y_DP.dp.toPx() }
@@ -1858,10 +1859,3 @@ private fun BoxScope.MainSendModeStrip(state: MainUiState) {
                 },
     )
 }
-
-/** 记录组件中心（相对窗口坐标）。 */
-private fun Modifier.onBoundsInRoot(cb: (Offset) -> Unit): Modifier =
-    this.onGloballyPositioned { coords ->
-        val b = coords.boundsInWindow()
-        cb(Offset(b.left + b.width / 2f, b.top + b.height / 2f))
-    }
