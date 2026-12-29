@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.MainActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.core.ZMessage
@@ -34,6 +35,39 @@ import org.robolectric.annotation.GraphicsMode
 class MainChatStreamingTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun attachmentChipsFollowSubmittedBatchAndBothNewChatActions() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val draft = host.ui.composerDraft
+        val sent = ComposerDraft.Attachment("first", "/first", "first.txt", "text/plain", 10)
+        val next = ComposerDraft.Attachment("next", "/next", "next.txt", "text/plain", 20)
+        draft.attachments += sent
+        composeRule.setContent { MainAttachChips(host, host.ui) }
+        composeRule.onNodeWithText(sent.name).assertExists()
+
+        composeRule.runOnIdle {
+            val submission = requireNotNull(draft.beginSend("first", null))
+            draft.attachments += next
+            draft.finish(submission, true)
+        }
+        composeRule.onNodeWithText(sent.name).assertDoesNotExist()
+        composeRule.onNodeWithText(next.name).assertExists()
+
+        composeRule.runOnIdle { host.newChat() }
+        composeRule.onNodeWithText(next.name).assertDoesNotExist()
+        composeRule.runOnIdle {
+            draft.attachments += next // 旧草稿的迟到回调不能让 chip 重新出现。
+            host.ui.composerDraft.attachments += sent
+        }
+        composeRule.onNodeWithText(next.name).assertDoesNotExist()
+        composeRule.onNodeWithText(sent.name).assertExists()
+        composeRule.runOnIdle {
+            host.ui.fullDrawer = true
+            host.newChatFromFullDrawer()
+        }
+        composeRule.onNodeWithText(sent.name).assertDoesNotExist()
+    }
 
     @Test
     fun reasoningTimerAndTapSurviveSnapshotHandoffToRunningTool() {

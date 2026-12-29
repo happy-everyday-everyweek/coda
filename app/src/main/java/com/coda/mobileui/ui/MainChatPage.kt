@@ -86,6 +86,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.coda.mobileui.ChangeSummary
 import com.coda.mobileui.ChatMessage
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.DrawerConversation
 import com.coda.mobileui.MainActivity
 import com.coda.mobileui.R
@@ -1351,19 +1352,7 @@ private fun MainComposer(
                 .codaGlassSurface(backdrop, blur, glass, RoundedCornerShape(28.dp), scheme.surfaceContainer, radius),
         ) {
             Column(Modifier.padding(start = 8.dp, top = 4.dp, end = 8.dp, bottom = 6.dp)) {
-                // 待发送附件 chips
-                if (state.attachments.isNotEmpty()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(start = 6.dp, top = 6.dp, end = 6.dp),
-                    ) {
-                        state.attachments.toList().forEach { att ->
-                            MainAttachChip(host, att)
-                        }
-                    }
-                }
+                MainAttachChips(host, state)
                 // 输入框（Markdown 预览可关）
                 Box(Modifier.fillMaxWidth().padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = 6.dp)) {
                     if (state.input.isEmpty()) {
@@ -1404,12 +1393,34 @@ private fun MainComposer(
     }
 }
 
+/** 附件行直接观察当前草稿，整份替换和单个附件变化都要刷新。 */
+@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+@Composable
+internal fun MainAttachChips(
+    host: MainActivity,
+    state: MainUiState,
+) {
+    val attachments = state.composerDraft.attachments
+    if (attachments.isNotEmpty()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(start = 6.dp, top = 6.dp, end = 6.dp),
+        ) {
+            attachments.toList().forEach { att ->
+                MainAttachChip(host, att)
+            }
+        }
+    }
+}
+
 /** 待发送附件 chip：文件图标 + 名称 + 大小 + 移除按钮。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 private fun MainAttachChip(
     host: MainActivity,
-    att: MainAttachment,
+    att: ComposerDraft.Attachment,
 ) {
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant

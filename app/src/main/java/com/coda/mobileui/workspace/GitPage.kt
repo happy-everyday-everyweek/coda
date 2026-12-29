@@ -666,12 +666,13 @@ class GitPage(
                 "然后 git add 并用原来的合并提交信息完成这次 merge。解决完告诉我结果。"
         val zc = ZController.get(host)
         toast("正在交给 Agent")
-        zc.newSession(host.root.absolutePath) { ok, message ->
+        val request = zc.prepareNewSession()
+        zc.newSession(host.root.absolutePath, request) { ok, message ->
             if (!ok) {
                 toast("创建会话失败：$message")
                 return@newSession
             }
-            zc.send(prompt) { sent, error ->
+            zc.send(prompt, expectedSessionId = request.sessionId) { sent, error ->
                 toast(if (sent) "已交给 Agent，切到会话可看进度" else "发送失败：$error")
             }
         }

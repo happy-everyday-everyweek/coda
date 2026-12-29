@@ -21,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -42,18 +41,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.DrawerConversation
 
 /** 主界面内容区当前停在哪一页（#1136）。 */
 enum class MainPage { CHAT, SETTINGS, SEARCH, BOT }
-
-/** 待发送附件（选择后复制到缓存目录，发送时随消息携带）。 */
-data class MainAttachment(
-    val path: String,
-    val name: String,
-    val mime: String,
-    val sizeBytes: Long,
-)
 
 /** 一次轻提示（Snackbar 的 Compose 等价物）。token 区分同文本的连续提示。 */
 data class MainSnack(
@@ -95,8 +87,8 @@ class MainUiState {
     /** 输入框是否渲染 Markdown 预览（设置项 inputMarkdownPreview）。 */
     var inputRenderEnabled by mutableStateOf(true)
 
-    /** 待发送附件。 */
-    val attachments = mutableStateListOf<MainAttachment>()
+    /** 发送和附件 chips 共用同一份草稿；切换时整份替换，避免迟到的回调串会话。 */
+    internal var composerDraft by mutableStateOf(ComposerDraft())
 
     /** 新会话要用的工作区路径；null 表示还没选。 */
     var composerWorkspace by mutableStateOf<String?>(null)
