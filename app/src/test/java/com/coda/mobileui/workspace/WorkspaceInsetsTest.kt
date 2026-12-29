@@ -40,6 +40,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.util.ReflectionHelpers
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -50,7 +51,7 @@ class WorkspaceInsetsTest {
 
     private lateinit var view: View
 
-    // 跳过 onCreate / onShown：只测布局与输入，不启动工作区恢复、终端会话或内核。
+    // 跳过 onCreate：只测布局与输入，不启动工作区恢复、终端会话或内核。
     private fun host(): WorkspaceActivity =
         Robolectric.buildActivity(WorkspaceActivity::class.java).get().also {
             ReflectionHelpers.setField(it, "root", compose.activity.cacheDir)
@@ -128,7 +129,14 @@ class WorkspaceInsetsTest {
 
     @Test
     fun editorLastLineCanScrollAboveTheBarWithImeVisible() {
-        val editor = EditorPage(host(), JSONObject())
+        val host = host()
+        ReflectionHelpers.setField(host, "restorePending", true)
+        val file = File.createTempFile("insets", ".txt", host.cacheDir)
+        host.openEditor(
+            file.absolutePath,
+            prefetched = EditorContent("", Charsets.UTF_8, false, EditorSavePolicy.version(file.readBytes())),
+        )
+        val editor = host.activePage() as EditorPage
         show { editor.FilesContent() }
         insets(nav = 65, ime = 500, visible = true)
         val field = compose.onNode(hasSetTextAction())
