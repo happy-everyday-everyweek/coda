@@ -129,26 +129,27 @@ object DataBackup {
         uri: Uri,
         selected: Set<BackupCategory> = BackupCategory.DEFAULT,
         onProgress: ProgressListener = NO_PROGRESS,
-    ): Int {
-        // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
-        // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
-        //
-        // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
-        // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
-        // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
-        // 但只要有监听者，就必须在开输出流**之前**求值：统计会遍历整棵树，
-        // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
-        // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
-        // SAF 目标就留下一个截断的半截 zip。
-        val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
-        if (onProgress !== NO_PROGRESS) {
-            // 显式块而非裸表达式语句：读者一眼看出这是「强制求值，
-            // 让统计异常在开流前抛出」，也不会被误当成死代码。
-            totals.value
+    ): Int =
+        BackupTransaction.withActiveProcess {
+            // 先数一遍再打包：进度条需要分母，而 zip 条目数/字节数只有走完才知道。
+            // 这一遍只做 stat，不读内容，代价远小于随后的压缩写入。
+            //
+            // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
+            // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
+            // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
+            // 但只要有监听者，就必须在开输出流**之前**求值：统计会遍历整棵树，
+            // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
+            // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
+            // SAF 目标就留下一个截断的半截 zip。
+            val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
+            if (onProgress !== NO_PROGRESS) {
+                // 显式块而非裸表达式语句：读者一眼看出这是「强制求值，
+                // 让统计异常在开流前抛出」，也不会被误当成死代码。
+                totals.value
+            }
+            val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
+            writePackage(ctx, out, selected, totals, onProgress)
         }
-        val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
-        return writePackage(ctx, out, selected, totals, onProgress)
-    }
 
     /**
      * 打包到给定输出流，返回写入的条目数。
@@ -164,6 +165,7 @@ object DataBackup {
         selected: Set<BackupCategory>,
         totals: Lazy<Totals>,
         onProgress: ProgressListener,
+        workspacePrompt: File? = null,
     ): Int {
         var count = 0
         // 导出端也累计未压缩字节数：导入端按解压后大小判上限，不在这里拦就会
@@ -215,6 +217,7 @@ object DataBackup {
             ) {
                 if (!BackupCategory.shouldExport(name, selected)) return
                 val bytes = text.toByteArray(Charsets.UTF_8)
+                check(bytes.size <= MAX_TEXT_BYTES) { "备份文本条目过大：$name" }
                 checkExportLimit(name, bytes.size.toLong(), count, totalBytes)
                 zip.putNextEntry(ZipEntry(name))
                 zip.write(bytes)
@@ -223,6 +226,16 @@ object DataBackup {
                 totalBytes += bytes.size
                 count++
                 report(name)
+            }
+
+            fun putTextFile(
+                name: String,
+                file: File,
+            ) {
+                if (!BackupCategory.shouldExport(name, selected) || !file.isFile) return
+                // 输入也按实际字节限长，不能为拒绝一个超大提示词先把它整个读进内存。
+                val bytes = file.inputStream().use { it.readLimited(MAX_TEXT_BYTES) }
+                putText(name, String(bytes, Charsets.UTF_8))
             }
 
             val execEntries = mutableListOf<String>()
@@ -285,16 +298,11 @@ object DataBackup {
                 putText("${BackupCategory.PREFS_PREFIX}$name.json", obj.toString(2))
             }
 
-            val providers = ProviderStore.fileFor(ctx)
-            if (providers.isFile) putText(ENTRY_PROVIDERS, providers.readText())
+            putTextFile(ENTRY_PROVIDERS, ProviderStore.fileFor(ctx))
             // 旁路文件必须一起备份：少了 meta，OAuth 供应商会被当成手填条目；
             // 少了 ASR 文件，换设备后所有转写供应商直接消失。
-            ProviderStore.metaFileFor(ctx).takeIf { it.isFile }?.let {
-                putText(ENTRY_PROVIDER_META, it.readText())
-            }
-            ProviderStore.asrFileFor(ctx).takeIf { it.isFile }?.let {
-                putText(ENTRY_ASR_PROVIDERS, it.readText())
-            }
+            putTextFile(ENTRY_PROVIDER_META, ProviderStore.metaFileFor(ctx))
+            putTextFile(ENTRY_ASR_PROVIDERS, ProviderStore.asrFileFor(ctx))
 
             // 用户状态目录：除可重新释放的内核载荷外全带走，linux 根文件系统也在内。
             ctx.filesDir.listFiles()?.forEach { top ->
@@ -335,11 +343,8 @@ object DataBackup {
                 putText(ENTRY_SYMLINKS, keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
             }
 
-            val global = AgentPrompt.globalFile(ctx)
-            if (global.isFile) putText(ENTRY_GLOBAL_PROMPT, global.readText())
-
-            val workspace = AgentPrompt.workspaceFile(ctx)
-            if (workspace.isFile) putText(ENTRY_WORKSPACE_PROMPT, workspace.readText())
+            putTextFile(ENTRY_GLOBAL_PROMPT, AgentPrompt.globalFile(ctx))
+            putTextFile(ENTRY_WORKSPACE_PROMPT, workspacePrompt ?: AgentPrompt.workspaceFile(ctx))
 
             val manifest =
                 JSONObject()
@@ -417,30 +422,7 @@ object DataBackup {
         ctx: Context,
         uri: Uri,
         block: (File) -> T,
-    ): T {
-        // manifest 可能在包尾，不能在解压流里读到一半才开始写，所以先落盘。
-        val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
-        try {
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(packageFile).use { output ->
-                    // 边拷边判上限（OCR #823）：无上限 copyTo 会把多 GB 的包
-                    // 整个灌进内部存储，恰好耗尽 MAX_TOTAL_BYTES 要保护的空间。
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
-                        output.write(buffer, 0, read)
-                    }
-                }
-            } ?: throw IllegalStateException("无法读取备份文件")
-            return block(packageFile)
-        } finally {
-            packageFile.delete()
-        }
-    }
+    ): T = BackupTransaction.withActiveProcess { stage(ctx, uri).use { block(it.file) } }
 
     /**
      * 暂存一次供预检与导入复用（OCR #823）：validate(uri)+import(uri) 各自
@@ -455,12 +437,18 @@ object DataBackup {
         }
     }
 
-    /** 把 Uri 落到私有临时文件（限长）；调用方负责 close。 */
-    fun stage(ctx: Context, uri: Uri): StagedPackage {
+    /** 只能在事务内暂存并用完后关闭，不能把整个包交给另一个线程等锁。 */
+    internal fun stage(
+        ctx: Context,
+        uri: Uri,
+    ): StagedPackage {
+        BackupTransaction.checkActive()
+        check(BackupTransaction.gate.isHeldByCurrentThread) { "暂存备份前须先取得事务锁" }
         val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
         try {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(packageFile).use { output ->
+                    // 边拷边判上限（OCR #823）：不能先把多 GB 的包灌进内部存储。
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
                     while (true) {
@@ -534,7 +522,7 @@ object DataBackup {
         validatePackage(ctx, file)
         // 先确认快照有效，再清除新文件腾出空间。清理失败与覆盖失败一样，保留点供下次重试。
         if (journal != null && journal.exists()) removeCreatedFiles(ctx, journal)
-        return importPackage(ctx, file, onProgress)
+        return importPackage(ctx, file, onProgress, restoringPoint = journal != null)
     }
 
     /**
@@ -555,7 +543,16 @@ object DataBackup {
         selected: Set<BackupCategory>,
         totals: Totals?,
         onProgress: ProgressListener,
-    ): Int = writePackage(ctx, out, selected, lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) }, onProgress)
+        workspacePrompt: File? = null,
+    ): Int =
+        writePackage(
+            ctx,
+            out,
+            selected,
+            lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) },
+            onProgress,
+            workspacePrompt,
+        )
 
     /**
      * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
@@ -642,12 +639,13 @@ object DataBackup {
         ctx: Context,
         staged: StagedPackage,
         onProgress: ProgressListener = NO_PROGRESS,
-    ): Int {
-        validatePackage(ctx, staged.file)
-        return BackupRollback.openJournal(ctx).use { journal ->
-            importPackage(ctx, staged.file, onProgress, journal)
+    ): Int =
+        BackupTransaction.withActiveProcess {
+            validatePackage(ctx, staged.file)
+            BackupRollback.openJournal(ctx).use { journal ->
+                importPackage(ctx, staged.file, onProgress, journal)
+            }
         }
-    }
 
     /** 预检整个包；所有检查都在覆盖用户数据之前完成。 */
     private fun validatePackage(
@@ -672,6 +670,9 @@ object DataBackup {
                     throw IllegalStateException("备份包含非法路径")
                 }
                 if (entry.size > MAX_FILE_BYTES) throw IllegalStateException("备份条目过大：$name")
+                if (isOversizedText(entry)) {
+                    throw IllegalStateException("备份文本条目过大：$name")
+                }
                 // 导入侧也不能碰回滚点目录（#1107）：no-backup/ 是允许写入的区域，
                 // 但里面的 backup-rollback/ 是回滚点自身的家。导出侧已把它排除，
                 // 导入侧若不拦，一个精心构造的共享包就能在导入途中覆盖掉唯一一份
@@ -852,11 +853,20 @@ object DataBackup {
         return minOf(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total)
     }
 
+    private fun isFileEntry(name: String): Boolean =
+        name.startsWith(BackupCategory.FILES_PREFIX) ||
+            name.startsWith(BackupCategory.DATABASES_PREFIX) ||
+            name.startsWith(BackupCategory.NO_BACKUP_PREFIX)
+
+    private fun isOversizedText(entry: ZipEntry): Boolean =
+        entry.size > MAX_TEXT_BYTES && !isFileEntry(entry.name) && BackupCategory.of(entry.name) != null
+
     private fun importPackage(
         ctx: Context,
         packageFile: File,
         onProgress: ProgressListener = NO_PROGRESS,
         journal: DataOutputStream? = null,
+        restoringPoint: Boolean = false,
     ): Int {
         var count = 0
         var total = 0L
@@ -955,9 +965,7 @@ object DataBackup {
                 val limit = remainingEntryLimit(total)
                 zip.getInputStream(entry).use { stream ->
                     when {
-                        name.startsWith(BackupCategory.FILES_PREFIX) ||
-                            name.startsWith(BackupCategory.DATABASES_PREFIX) ||
-                            name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
+                        isFileEntry(name) -> {
                             val target = restoreTarget(ctx, name)
                             journal?.recordNew(name, target.path.toFile())
                             total += restoreEntry(target, stream, limit)
@@ -1013,13 +1021,21 @@ object DataBackup {
                                 name == ENTRY_GLOBAL_PROMPT -> {
                                     val file = AgentPrompt.globalFile(ctx)
                                     journal?.recordPrivateFile(ctx, file)
-                                    AgentPrompt.save(file, String(bytes, Charsets.UTF_8)).also { count++ }
+                                    savePrompt(file, bytes)
+                                    count++
                                 }
 
                                 name == ENTRY_WORKSPACE_PROMPT -> {
-                                    val file = AgentPrompt.workspaceFile(ctx)
+                                    // 正向写入、清理新文件、回放旧文件必须共用建点时的工作区。
+                                    val file =
+                                        if (restoringPoint || journal != null) {
+                                            BackupRollback.workspacePrompt(ctx)
+                                        } else {
+                                            AgentPrompt.workspaceFile(ctx)
+                                        }
                                     journal?.recordNew("$name\u0000${file.canonicalPath}", file)
-                                    AgentPrompt.save(file, String(bytes, Charsets.UTF_8)).also { count++ }
+                                    savePrompt(file, bytes)
+                                    count++
                                 }
                             }
                         }
@@ -1077,7 +1093,15 @@ object DataBackup {
         if (BackupCategory.ROOTFS in present) {
             runCatching { File(LinuxEnv(ctx).rootfs, "etc/resolv.conf").delete() }
         }
+        if (restoringPoint && BackupCategory.PREFS in present) Workspaces.reloadAfterRestore(ctx)
         return count
+    }
+
+    private fun savePrompt(
+        file: File,
+        bytes: ByteArray,
+    ) {
+        AgentPrompt.save(file, String(bytes, Charsets.UTF_8))?.let { throw IllegalStateException(it) }
     }
 
     /**
@@ -1242,14 +1266,41 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
+    /** 只读中央目录，不解压超大文本；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
+    internal fun legacyRollbackProblem(
+        file: File,
+        unpinnedJournal: File?,
+    ): String? {
+        val missingWorkspace = "未记录原工作区"
+        ZipFile(file).use { zip ->
+            if (unpinnedJournal != null && zip.getEntry(ENTRY_WORKSPACE_PROMPT) != null) return missingWorkspace
+            for (entry in zip.entries()) {
+                if (entry.isDirectory) continue
+                if (isOversizedText(entry) || (entry.name in BackupCategory.ALWAYS && entry.size > MAX_TEXT_BYTES)) {
+                    return "文本条目过大（超过 ${formatBytes(MAX_TEXT_BYTES.toLong())}）"
+                }
+            }
+        }
+        if (unpinnedJournal == null || !unpinnedJournal.exists()) return null
+        DataInputStream(unpinnedJournal.inputStream().buffered()).use { input ->
+            while (true) {
+                val entry = input.nextJournalEntry() ?: return null
+                if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) return missingWorkspace
+            }
+        }
+    }
+
+    private fun DataInputStream.nextJournalEntry(): String? =
+        try {
+            readUTF()
+        } catch (_: EOFException) {
+            null
+        }
+
     private fun removeCreatedFiles(ctx: Context, journal: File) {
         DataInputStream(journal.inputStream().buffered()).use { input ->
             while (true) {
-                val entry = try {
-                    input.readUTF()
-                } catch (_: EOFException) {
-                    break
-                }
+                val entry = input.nextJournalEntry() ?: break
                 if (entry.startsWith(BackupCategory.PREFS_PREFIX) && entry.endsWith(".json")) {
                     val pref = entry.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                     check(PREFS_NAME.matches(pref) && pref !in PREFS) { "回滚清单包含非法设置名" }
@@ -1266,7 +1317,7 @@ object DataBackup {
                 val target =
                     if (entry.startsWith("$ENTRY_WORKSPACE_PROMPT\u0000")) {
                         // 工作区可能在应用目录外，重启后也可能已切换：只认当时的那个提示词文件。
-                        AgentPrompt.workspaceFile(ctx).also {
+                        BackupRollback.workspacePrompt(ctx).also {
                             check(it.canonicalPath == entry.substringAfter('\u0000')) { "工作区路径已改变" }
                         }
                     } else {

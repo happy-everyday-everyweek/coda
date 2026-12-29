@@ -125,6 +125,13 @@ object Workspaces {
         return fallback
     }
 
+    /** 回滚会直接覆盖 SharedPreferences；与 select 一样，在同一把锁里刷新设置并清根目录缓存。 */
+    @Synchronized
+    internal fun reloadAfterRestore(ctx: Context) {
+        SettingsStore.get(ctx).reloadAfterRestore()
+        cachedRoot = null
+    }
+
     /** 选定工作区根目录。 */
     fun select(
         ctx: Context,

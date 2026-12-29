@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatDelegate
@@ -58,7 +60,9 @@ import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.AutomationSchedule
 import com.coda.mobileui.core.AutomationStore
 import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupImportFlow
 import com.coda.mobileui.core.BackupRollback
+import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.BuiltinMarketplaces
@@ -70,11 +74,13 @@ import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.ProviderStore
+import com.coda.mobileui.core.ProxyHost
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.SystemPrompts
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.core.WebUiHost
+import com.coda.mobileui.core.WorkBuddyGateway
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.ui.BackupProgressSheet
 import com.coda.mobileui.ui.ComposeCodaSheet
@@ -1812,7 +1818,7 @@ class SettingsDetailActivity :
      * 选完文件后先展示「这个包会覆盖什么」再确认（#732）。
      *
      * 部分包只含设置或提示词，用户必须明确知道哪些分类会被覆盖、哪些不动。
-     * 读分类要把包落到临时文件，放后台做。
+     * 分类预览只在后台流式读取，确认导入后才在事务内暂存。
      */
     private fun confirmImportCategories(uri: Uri) {
         snack("正在读取包内容…")
@@ -2129,6 +2135,34 @@ class SettingsDetailActivity :
         primaryAction("知道了") { it.dismiss() }
     }
 
+    private fun stopBackupWriters(controller: ZController) {
+        runCatching { WorkBuddyGateway.stop() }
+        runCatching { ProxyHost.stop() }
+        runCatching { controller.runtime.stopCore() }
+    }
+
+    private fun backupBusy(progress: BackupProgressSheet) {
+        progress.dismiss()
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) snack("正在备份、恢复或启动核心，请稍后再试")
+        }
+    }
+
+    private fun launchExport(
+        progress: BackupProgressSheet,
+        job: (ZController) -> Unit,
+    ) {
+        val controller = ZController.get(this)
+        Thread {
+            val ran =
+                BackupTransaction.tryRun {
+                    stopBackupWriters(controller)
+                    job(controller)
+                }
+            if (!ran) backupBusy(progress)
+        }.start()
+    }
+
     private fun doExportBackup(uri: Uri) {
         // 重建后勾选丢失（#805）：不能拿默认全选顶替，拒绝导出让用户重选。
         if (!backupSelectionRestored || pendingBackupCategories.isEmpty()) {
@@ -2136,18 +2170,6 @@ class SettingsDetailActivity :
             return
         }
         snack("导出")
-        // 导出同样要先停写入方：网关会往 rootfs 写配置与凭据，内核会写会话数据库。
-        // 边写边打包会得到一份「看起来完整、实际半截」的备份。
-        runCatching {
-            com.coda.mobileui.core.WorkBuddyGateway
-                .stop()
-        }
-        runCatching {
-            com.coda.mobileui.core.ProxyHost
-                .stop()
-        }
-        val controller = ZController.get(this)
-        runCatching { controller.runtime.stopCore() }
         val selected = pendingBackupCategories
         // 进度卡片（#1107）：几百 MB 的导出要跑几分钟，原先只有一句「导出」，
         // 用户以为卡死就强杀应用——正好杀掉一个写到一半的包。
@@ -2161,7 +2183,7 @@ class SettingsDetailActivity :
             }
         val progress = BackupProgressSheet(this, "导出数据", subtitle).show()
         progress.indeterminate("正在统计条目…")
-        Thread {
+        launchExport(progress) { controller ->
             val result =
                 runCatching {
                     DataBackup.export(this, uri, selected) { p -> reportProgress(progress, p, "正在打包") }
@@ -2204,7 +2226,7 @@ class SettingsDetailActivity :
                 }
                 renderPage()
             }
-        }.start()
+        }
     }
 
     /** 本次导出勾选的分类，默认全选（#732）。 */
@@ -2282,65 +2304,34 @@ class SettingsDetailActivity :
     }
 
     private fun doImportBackup(uri: Uri) {
-        snack("导入")
-        // 先在后台做预检：一个损坏或不受支持的包，不该先把核心停下来。
+        // 暂存也可能耗时几分钟。先在主线程展示卡片，后台事务就不必为了显示进度交出临时包。
+        val progress =
+            BackupProgressSheet(
+                this,
+                "导入数据",
+                "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
+            ).show()
+        progress.indeterminate("正在读取并校验备份…")
+        val controller = ZController.get(this)
         Thread {
-            // 暂存一次（OCR #823）：validate(uri)+import(uri) 各自落盘会把
-            // 多 GB 的包拷两遍。staged 在导入线程 finally 里 close；预检
-            // 失败路径也要 close，不能让临时文件活过进程。
-            val staged =
-                runCatching {
-                    com.coda.mobileui.core.DataBackup
-                        .stage(this, uri)
-                }.getOrElse {
-                    runOnUiThread {
-                        // stage 可能拷贝几 GB：回到主线程时界面可能已销毁，snack() 会落空。
-                        if (!isFinishing && !isDestroyed) {
-                            snack("导入失败：${it.message ?: "无法读取备份文件"}（未改动任何数据）")
-                        } else {
-                            AppLog.w("SettingsDetail", "导入暂存失败（界面已销毁）：${it.message}")
+            val ran =
+                BackupImportFlow.tryImport(
+                    this,
+                    uri,
+                    onRejected = { reason ->
+                        progress.dismiss()
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                snack("导入失败：$reason（未改动任何数据）")
+                            } else {
+                                AppLog.w("SettingsDetail", "导入预检失败（界面已销毁）：$reason")
+                            }
                         }
-                    }
-                    return@Thread
-                }
-            val precheckFailure =
-                com.coda.mobileui.core.DataBackup
-                    .validateStaged(this, staged)
-            runOnUiThread {
-                // 后台物化/预检可能耗时很久，回来时 Activity 可能已结束（用户退出了）。
-                // 不守卫的话这里会往已销毁的窗口 show 卡片，或泄漏 staged。
-                if (isFinishing || isDestroyed) {
-                    runCatching { staged.close() }
-                    return@runOnUiThread
-                }
-                val precheck =
-                    com.coda.mobileui.core.BackupImportFlow
-                        .precheck(precheckFailure)
-                if (precheck is com.coda.mobileui.core.BackupImportFlow.Precheck.Reject) {
-                    staged.close()
-                    snack("导入失败：${precheck.reason}（未改动任何数据）")
-                    return@runOnUiThread
-                }
-                // 预检通过才收运行环境：进程还在跑时写 rootfs 与数据库，既可能写坏配置，
-                // 也可能让旧网关继续占着端口与凭据。
-                runCatching {
-                    com.coda.mobileui.core.WorkBuddyGateway
-                        .stop()
-                }
-                runCatching {
-                    com.coda.mobileui.core.ProxyHost
-                        .stop()
-                }
-                runCatching { ZController.get(this).runtime.stopCore() }
-                // 进度卡片（#1107）：导入是边解压边覆盖，几百 MB 的包要跑几分钟。
-                // 副标题必须先说清回滚点的代价——它占等量存储，用户有权在开始前知道。
-                val progress =
-                    BackupProgressSheet(
-                        this,
-                        "导入数据",
-                        "导入前会先尝试建回滚点（最多占约 2GB 存储）；导入失败时若回滚点可用则自动恢复。",
-                    ).show()
-                Thread {
+                    },
+                ) { staged ->
+                    // 预检未通过或预检期间已退出页面，不停运行环境，不写入数据。
+                    if (isFinishing || isDestroyed) return@tryImport
+                    stopBackupWriters(controller)
                     // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
                     // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
                     //
@@ -2384,24 +2375,16 @@ class SettingsDetailActivity :
                             // 用类型化的 cause 判，不匹配文案：文案改一个字，这里就会
                             // 从「中止」悄悄退化成「照常继续」。
                             if (rollback.cause == BackupRollback.SkipCause.PENDING_POINT) {
-                                // staged 是物化出来的整包副本（可能几个 GB），
-                                // 正常路径靠下面 import 的 finally 关掉；这条早退必须自己关。
-                                runCatching { staged.close() }
+                                // 先释放多 GB 的副本，再投递延时重启。
+                                staged.close()
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
-                                runOnUiThread {
-                                    // 这里 stopCore() 已经跑过了：即使界面已销毁也必须
-                                    // 重启，否则核心会一直停着直到用户手动杀应用。
-                                    // 所以只在有界面时才弹 snack，relaunch 无条件安排；
-                                    // 用主线程 Handler 而不是 decorView.postDelayed：
-                                    // 销毁后 decorView 可能已无消息队列可用。
+                                postBackupImportCompletion(rollback.reason, ::relaunchApp) {
                                     if (!isFinishing && !isDestroyed) {
                                         snack("存在未完成的自动恢复，请先重启应用再导入")
                                     }
-                                    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                                    mainHandler.postDelayed({ relaunchApp() }, 900)
                                 }
-                                return@Thread
+                                return@tryImport
                             }
                             // 没有回滚点也允许继续，但必须在开始前说清后果。
                             progress.log("未建回滚点：${rollback.reason}", emphasis = true)
@@ -2476,21 +2459,13 @@ class SettingsDetailActivity :
                     if (succeeded || rolledBack || wroteNothing) {
                         runCatching { BackupRollback.discard(this) }
                     }
-                    runOnUiThread {
+                    postBackupImportCompletion(if (succeeded) null else err, ::relaunchApp) {
                         // 必须先把「用户自己关掉了卡片」快照下来：紧接着的 progress.dismiss()
                         // 在主线程上同步执行，而 dismiss() 会把 dismissedByUser 显式清回
                         // false（调用方主动关闭不算用户退出）。放在 dismiss 之后读，
                         // 这里永远是 false。
                         val userClosedCard = progress.dismissedByUser
                         progress.dismiss()
-                        // 成功要重启才能完全生效；失败同样要重启——失败往往发生在已写入若干条目之后，
-                        // 停在半途的进程里核心是停的、界面还按旧 SharedPreferences 显示。
-                        // 走到这里说明预检已通过、运行环境已经被停过。
-                        val finish =
-                            com.coda.mobileui.core.BackupImportFlow.finish(
-                                runtimeStopped = true,
-                                importError = if (succeeded) null else err,
-                            )
                         val message =
                             when {
                                 succeeded -> "已导入，应用将重启以完全生效"
@@ -2516,17 +2491,9 @@ class SettingsDetailActivity :
                                 .makeText(this, message, Toast.LENGTH_LONG)
                                 .show()
                         }
-                        if (finish is com.coda.mobileui.core.BackupImportFlow.Finish.Relaunch) {
-                            AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
-                            // 用主线程 Handler 而不是 decorView.postDelayed：导入可能跑几分钟，
-                            // 回到这里时 Activity 可能已销毁/分离，decorView 的 postDelayed
-                            // 会排进 HandlerActionQueue 等下次 attach——永不执行，核心一直停着。
-                            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-                            mainHandler.postDelayed({ relaunchApp() }, 900)
-                        }
                     }
-                }.start()
-            }
+                }
+            if (!ran) backupBusy(progress)
         }.start()
     }
 
@@ -5581,6 +5548,28 @@ class SettingsDetailActivity :
     )
 
     companion object {
+        /**
+         * 导入已停核心，成功、失败和因旧点中止都要重启。必须在后台事务内先封住入口，
+         * 再投递界面收尾；否则回调排队或延时期间，新任务可能写到一半就被 exit 杀掉。
+         * 用主线程 Handler 而非 decorView：进度卡关闭、Activity 销毁也不能取消重启。
+         */
+        internal fun postBackupImportCompletion(
+            importError: String?,
+            relaunch: () -> Unit,
+            report: () -> Unit,
+        ) {
+            val finish = BackupImportFlow.finish(runtimeStopped = true, importError = importError)
+            if (finish is BackupImportFlow.Finish.Relaunch) BackupTransaction.markRelaunchPending()
+            val main = Handler(Looper.getMainLooper())
+            main.post {
+                if (finish is BackupImportFlow.Finish.Relaunch) {
+                    main.postDelayed({ relaunch() }, 900)
+                    AppLog.i("SettingsDetail", "备份导入收尾：${finish.reason}")
+                }
+                report()
+            }
+        }
+
         const val EXTRA_PAGE = "extra_page"
 
         /** 旋转或小窗切换后要回到同一层，不能退回入口页。 */
