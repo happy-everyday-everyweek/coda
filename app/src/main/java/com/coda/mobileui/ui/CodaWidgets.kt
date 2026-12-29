@@ -59,6 +59,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -75,6 +76,8 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -434,111 +437,66 @@ private fun rememberMotionColor(
  * 三种发送模式的名称（从上到下依次是 Yolo、Build、Chat）。
  *
  * 保留在 object 里是为了调用方仍按 `SendModeView.MODES` 取名字
- * （长按松手后 `SendModeView.MODES[sendModeIndex]` 送消息）。
+ * （短按发送默认模式，长按由 [SendModeState] 命中行的标签发送）。
  */
 object SendModeView {
     /** 三种发送模式的名称（从上到下依次是 Yolo、Build、Chat）。 */
     val MODES: Array<String> = arrayOf("Yolo", "Build", "Chat")
 
-    /** 行距（点与点之间、以及最下方点到发送按钮中心的距离）= 58dp，与旧 View 的 rowStep 一致。 */
+    /** 行距（点与点之间的距离）= 58dp，与旧 View 的 rowStep 一致。 */
     const val ROW_STEP_DP: Float = 58f
 
     /** 模式条的外宽：点列 64dp + 标签区 160dp。 */
     const val WIDTH_DP: Float = 224f
 
-    /** 模式条的外高：3 行 × 58dp + 上下各 16dp。 */
+    /** 模式条的外高：3 行 × 58dp + 32dp 留白。 */
     const val HEIGHT_DP: Float = 206f
 
-    /** 最下方那个点的中心相对条目顶部的 Y（dp）：16 + 58 × 2.5 = 161。 */
+    /** 模式条相对按钮的布局锚点（沿用旧版留白），不用于手势命中。 */
     const val BOTTOM_DOT_CENTER_DP: Float = 161f
 }
 
-/**
- * 拖动映射：手指上移（deltaY 为负）选更靠前的项（下标变小），下移选更靠后的项
- * （与参考一致，[SendModeView.MODES] 从上到下 0..2）。行程按行距四舍五入到最近一档。
- */
-fun sendModeSelectionForDrag(
-    baseIndex: Int,
-    deltaY: Float,
-    rowStepPx: Float,
-): Int {
-    if (rowStepPx <= 0f) return baseIndex.coerceIn(0, SendModeView.MODES.lastIndex)
-    val steps = (deltaY / rowStepPx).roundToInt()
-    return (baseIndex + steps).coerceIn(0, SendModeView.MODES.lastIndex)
-}
-
-/** 手指回到按下点附近（半个行距内）＝取消态：此时不切档，松手也不发送。 */
-fun sendModeIsCancelling(
-    deltaY: Float,
-    rowStepPx: Float,
-): Boolean {
-    if (rowStepPx <= 0f) return true
-    return abs(deltaY) < rowStepPx / 2f
-}
-
-/**
- * 模式条的状态：选中项、取消态、可见性。
- *
- * 手势接线由页面负责（长按发送按钮 → [beginDrag]；移动 → [updateDrag]；
- * 松手前读 [isCancelling] 决定发送还是取消；收起 → [hide]）。
- */
+/** 发送模式只由当前显出的点列决定。默认模式用于初始高亮，不作为拖动的起点或兜底。 */
 class SendModeState {
-    /** 当前选中项，默认选中 Build（1），与旧 View 一致。 */
     var selectedIndex: Int by mutableIntStateOf(1)
-
-    /** 当前是否处于「松手即取消」的位置。 */
+        private set
     var isCancelling: Boolean by mutableStateOf(false)
-
-    /** 模式条是否可见（[show] / [hide] 控制）。 */
+        private set
     var visible: Boolean by mutableStateOf(false)
         private set
 
-    private var dragBaseIndex: Int = 1
+    private var defaultIndex = 1
+    private val dotRows = arrayOfNulls<Rect>(SendModeView.MODES.size)
 
-    /** 设定当前选中项（默认是 Build）；越界会被夹到合法档位。 */
-    fun setSelected(index: Int) {
-        val target = index.coerceIn(0, SendModeView.MODES.lastIndex)
-        if (target == selectedIndex) return
-        selectedIndex = target
-    }
-
-    /** 记录长按起点，用于把手指位移换算成选项。新一轮手势从「未取消」开始。 */
-    fun beginDrag() {
-        dragBaseIndex = selectedIndex.coerceIn(0, SendModeView.MODES.lastIndex)
-        if (isCancelling) isCancelling = false
-    }
-
-    /**
-     * 手指移动（deltaY = 当前位置 - 按下位置）：向上移（deltaY 为负）即选上一项；
-     * 回到按下点附近进入取消态并回到基准项；拖动时高亮点立即跟手。
-     */
-    fun updateDrag(
-        deltaY: Float,
-        rowStepPx: Float,
-    ) {
-        val cancel = sendModeIsCancelling(deltaY, rowStepPx)
-        if (cancel != isCancelling) isCancelling = cancel
-        if (cancel) {
-            // 取消态回到基准项，避免高亮停在上一档，与松手时的行为保持一致
-            selectedIndex = dragBaseIndex
-            return
-        }
-        selectedIndex = sendModeSelectionForDrag(dragBaseIndex, deltaY, rowStepPx)
-    }
-
-    /** 手势结束/松手：清掉取消态（松手前由调用方读取 [isCancelling] 判定是否发送）。 */
-    fun endDrag() {
-        if (isCancelling) isCancelling = false
-    }
-
-    /** 露出模式条：每次浮出都从「未取消」开始，避免上一轮的红色底残留。 */
-    fun show() {
-        isCancelling = false
+    fun show(defaultModeIndex: Int) {
+        defaultIndex = defaultModeIndex.coerceIn(SendModeView.MODES.indices)
+        selectedIndex = defaultIndex
+        isCancelling = true
         visible = true
     }
 
-    /** 收起模式条，并清掉取消态。 */
+    internal fun placeRow(
+        index: Int,
+        boundsInWindow: Rect,
+    ) {
+        if (visible) dotRows[index] = boundsInWindow
+    }
+
+    /** 移动和抬手都按实测行中心命中；按钮、行外和布局未就绪一律取消，不能夹到 Yolo。 */
+    internal fun updateDrag(positionInWindow: Offset): String? {
+        val hit =
+            dotRows.indices.singleOrNull { index ->
+                val row = dotRows[index] ?: return@singleOrNull false
+                val offset = positionInWindow - row.center
+                abs(offset.y) < row.height / 2f && abs(offset.x) < row.width / 2f
+            }
+        isCancelling = hit == null
+        selectedIndex = hit ?: defaultIndex
+        return hit?.let { SendModeView.MODES[it] }
+    }
+
     fun hide() {
+        dotRows.fill(null)
         isCancelling = false
         visible = false
     }
@@ -612,7 +570,8 @@ fun SendModeStrip(
                 Box(
                     Modifier
                         .width(64.dp)
-                        .height(SendModeView.ROW_STEP_DP.dp),
+                        .height(SendModeView.ROW_STEP_DP.dp)
+                        .onGloballyPositioned { state.placeRow(index, it.boundsInWindow()) },
                     contentAlignment = Alignment.Center,
                 ) {
                     SendModeDot(near = near, accent = accent, onAccent = onAccent, textColor = textColor)
