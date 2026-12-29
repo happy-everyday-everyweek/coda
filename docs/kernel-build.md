@@ -79,7 +79,8 @@ bionic 构建，连同 `lib/*.so` 一起固定在仓库中。它们与内核源�
 
 两条工作流都先跑本脚本再打包，顺序不能颠倒：
 
-- `.github/workflows/release.yml`：打 `v*` Tag 时重建载荷，然后 `assembleRelease`，产出正式发行版本。
+- `.github/workflows/release.yml`：只为 `main` 历史上的稳定版 Tag（如 `v0.1.0`）重建载荷，
+  然后 `assembleRelease`，产出正式发行版本。推送及手动补发要求见[正式版发布条件](build-signing.md#正式版发布条件)。
 - `.github/workflows/dev-prerelease.yml`：`dev` 分支变更时重建载荷，然后 `assembleDebug`，
   更新那一个固定的预发行版本 `dev-latest`。
 
