@@ -86,6 +86,21 @@ enum class BackupCategory(
         internal val PROMPT_ENTRIES = setOf(ENTRY_GLOBAL_PROMPT, ENTRY_WORKSPACE_PROMPT)
         private val EMPTY_ENTRIES = emptySet<String>()
 
+        // 旧包会在 files/ 下重复收录专属条目，甚至收录含明文密钥的派生配置。
+        // 只接受独立的 provider / prompt 条目；Bot 启动时会用所选模型重新生成 TOML。
+        private const val CONFIG_DIR = "${FILES_PREFIX}zcode-data/.zcode/v2/"
+        private val PRIVATE_ALIASES = PROVIDER_ENTRIES.map { CONFIG_DIR + it } + listOf(
+            "${FILES_PREFIX}coda-bot-kernel/config/model_config.toml",
+            "${FILES_PREFIX}home/.zcode/AGENTS.md",
+            "${FILES_PREFIX}workspace/AGENTS.md",
+        )
+
+        internal fun isPrivateAlias(name: String): Boolean =
+            PRIVATE_ALIASES.any { alias ->
+                // 原子写临时文件、损坏原件备份也可能含有同样的密钥。
+                name.startsWith(alias) && (name.length == alias.length || name[alias.length] == '.')
+            }
+
         /** 默认全选：保持现有全量备份行为不变。 */
         val DEFAULT: Set<BackupCategory> = entries.toSet()
 
@@ -105,7 +120,7 @@ enum class BackupCategory(
                 entryName in PROVIDERS.entriesInPackage -> PROVIDERS
                 entryName.startsWith(PROMPTS_PREFIX) -> PROMPTS
                 entryName.startsWith(ROOTFS_PREFIX) -> ROOTFS
-                entryName.startsWith(FILES_PREFIX) -> USER_FILES
+                entryName.startsWith(FILES_PREFIX) -> if (isPrivateAlias(entryName)) null else USER_FILES
                 entryName.startsWith(DATABASES_PREFIX) -> DATABASES
                 entryName.startsWith(NO_BACKUP_PREFIX) -> NO_BACKUP
                 else -> null

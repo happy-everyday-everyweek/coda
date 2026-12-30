@@ -514,7 +514,9 @@ class SettingsDetailActivity :
         if (pageKey == PAGE_COMPUTER) {
             // 该跑未跑（如从系统设置授权返回）：尝试补启；失败时状态行会显示“已停止”。
             // 走 startIfEnabled：开关判定在 PhoneControl 的临界区内完成，不会和停用交错（#988）。
-            PhoneControl.startIfEnabled(this)
+            Bg.run {
+                BackupRollback.withRecoveredSettings(applicationContext) { PhoneControl.startIfEnabled(applicationContext) }
+            }
         }
         if (pageKey == PAGE_PROVIDERS || pageKey == PAGE_PROVIDERS_OF_KIND || pageKey == PAGE_SUBAGENTS ||
             pageKey == PAGE_SKILLS || pageKey == PAGE_COMMANDS ||
@@ -1823,10 +1825,11 @@ class SettingsDetailActivity :
     private fun confirmImportCategories(uri: Uri) {
         snack("正在读取包内容…")
         Thread {
-            val present = DataBackup.categoriesInStreaming(applicationContext, uri)
+            val preview = DataBackup.preview(applicationContext, uri)
+            val present = preview?.categories.orEmpty()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (present.isEmpty()) {
+                if (preview == null || present.isEmpty()) {
                     snack("读不出包内分类，未改动任何数据")
                     return@runOnUiThread
                 }
@@ -1857,7 +1860,7 @@ class SettingsDetailActivity :
                         }
                     }.primaryAction("确认导入") { sheet ->
                         sheet.dismiss()
-                        doImportBackup(uri)
+                        doImportBackup(uri, preview)
                     }.secondaryAction("取消") { it.dismiss() }
                     .show()
             }
@@ -2135,11 +2138,13 @@ class SettingsDetailActivity :
         primaryAction("知道了") { it.dismiss() }
     }
 
-    private fun stopBackupWriters(controller: ZController) {
-        runCatching { WorkBuddyGateway.stop() }
-        runCatching { ProxyHost.stop() }
-        runCatching { controller.runtime.stopCore() }
-    }
+    private fun stopBackupWriters(controller: ZController): String? =
+        runCatching {
+            WorkBuddyGateway.stop()
+            ProxyHost.stop()
+            controller.runtime.stopForBackup()
+            BackupTransaction.quiesceAutomation()
+        }.exceptionOrNull()?.let { it.message ?: "无法停止数据写入" }
 
     private fun backupBusy(progress: BackupProgressSheet) {
         progress.dismiss()
@@ -2156,8 +2161,16 @@ class SettingsDetailActivity :
         Thread {
             val ran =
                 BackupTransaction.tryRun {
-                    stopBackupWriters(controller)
-                    job(controller)
+                    val error = stopBackupWriters(controller)
+                    if (error == null) {
+                        job(controller)
+                    } else {
+                        progress.dismiss()
+                        runOnUiThread {
+                            controller.restartCore { _, _ -> }
+                            if (!isFinishing && !isDestroyed) snack("导出已中止：$error")
+                        }
+                    }
                 }
             if (!ran) backupBusy(progress)
         }.start()
@@ -2303,7 +2316,7 @@ class SettingsDetailActivity :
         }.start()
     }
 
-    private fun doImportBackup(uri: Uri) {
+    private fun doImportBackup(uri: Uri, preview: DataBackup.Preview) {
         // 暂存也可能耗时几分钟。先在主线程展示卡片，后台事务就不必为了显示进度交出临时包。
         val progress =
             BackupProgressSheet(
@@ -2318,6 +2331,7 @@ class SettingsDetailActivity :
                 BackupImportFlow.tryImport(
                     this,
                     uri,
+                    preview = preview,
                     onRejected = { reason ->
                         progress.dismiss()
                         runOnUiThread {
@@ -2331,57 +2345,55 @@ class SettingsDetailActivity :
                 ) { staged ->
                     // 预检未通过或预检期间已退出页面，不停运行环境，不写入数据。
                     if (isFinishing || isDestroyed) return@tryImport
-                    stopBackupWriters(controller)
+                    val importBytes = DataBackup.declaredUncompressedBytes(staged)
+                    if (importBytes == null) {
+                        progress.dismiss()
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) snack("无法估算导入所需空间，未改动任何数据")
+                        }
+                        return@tryImport
+                    }
+                    stopBackupWriters(controller)?.let { reason ->
+                        staged.close()
+                        progress.dismiss()
+                        postBackupImportCompletion(reason, ::relaunchApp) {
+                            if (!isFinishing && !isDestroyed) snack("导入已中止：$reason（未写入数据）")
+                        }
+                        return@tryImport
+                    }
                     // 回滚点（#1107）：导入是边解压边覆盖，中途失败会留下半截状态。
                     // 先把「本次会被覆盖的分类」按普通备份包写一份，失败再导回去。
                     //
-                    // 读分类失败与「包里确实没有分类」必须分开：包已通过预检，
-                    // 这里再读一次只是取分类清单，失败说明是 IO/临时文件问题。
-                    // 混成空集会让用户看到「包里没有可恢复的分类」这种误导理由。
-                    val presentResult = runCatching { DataBackup.categoriesInStaged(staged) }
+                    // tryImport 已比对暂存包与确认页的摘要和实际分类，直接用核对过的范围建点。
                     val rollback =
-                        presentResult.fold(
-                            onSuccess = { present ->
-                                runCatching {
-                                    BackupRollback.create(
-                                        this,
-                                        present,
-                                        importBytes = DataBackup.declaredUncompressedBytes(staged) ?: 0L,
-                                        onProgress = { p ->
-                                            reportProgress(progress, p, "正在建回滚点")
-                                        },
-                                    )
-                                }.getOrElse {
-                                    BackupRollback.Outcome
-                                        .Skipped("回滚点创建异常：${it.message}")
-                                }
-                            },
-                            onFailure = {
-                                BackupRollback.Outcome
-                                    .Skipped("读取包内分类失败（${it.message}），无法建回滚点")
-                            },
-                        )
+                        runCatching {
+                            BackupRollback.create(this, preview.categories, importBytes) { p ->
+                                reportProgress(progress, p, "正在建回滚点")
+                            }
+                        }.getOrElse {
+                            BackupRollback.Outcome.Skipped("回滚点创建异常：${it.message}")
+                        }
                     when (rollback) {
                         is BackupRollback.Outcome.Created -> {
                             progress.log("已建回滚点（${DataBackup.formatBytes(rollback.bytes)}）")
                         }
 
                         is BackupRollback.Outcome.Skipped -> {
-                            // 存在上次未消费的回滚点时不能继续：那种情况下本次导入若失败，
+                            // 放不下解压数据或存在上次未消费的回滚点时不能继续。后者：那种情况下本次导入若失败，
                             // 下次启动 recoverPending 拿到的是「上一次」的旧快照，会把数据
                             // 退到更早的状态，而本次已写入的部分也被一起覆盖。文案已经
                             // 要求先重启，这里就真的中止，而不是继续导入又说一遍。
                             //
                             // 用类型化的 cause 判，不匹配文案：文案改一个字，这里就会
                             // 从「中止」悄悄退化成「照常继续」。
-                            if (rollback.cause == BackupRollback.SkipCause.PENDING_POINT) {
+                            if (rollback.cause != BackupRollback.SkipCause.OTHER) {
                                 // 先释放多 GB 的副本，再投递延时重启。
                                 staged.close()
                                 progress.log("已中止：${rollback.reason}", emphasis = true)
                                 progress.dismiss()
                                 postBackupImportCompletion(rollback.reason, ::relaunchApp) {
                                     if (!isFinishing && !isDestroyed) {
-                                        snack("存在未完成的自动恢复，请先重启应用再导入")
+                                        snack("导入已中止：${rollback.reason}")
                                     }
                                 }
                                 return@tryImport
@@ -4791,8 +4803,19 @@ class SettingsDetailActivity :
 
     /** 定时任务管理：查看详情，可启停或删除。 */
     private fun automationDialog(id: String) {
-        val store = AutomationStore(applicationContext)
-        val row = store.getRow(id)
+        runAutomation {
+            val row = AutomationStore(applicationContext).getRow(id)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) showAutomationDialog(id, row)
+            }
+        }
+    }
+
+    private fun runAutomation(work: () -> Unit) {
+        if (!BackupTransaction.submitAutomation(work = work)) snack("暂时无法操作任务，请稍后再试")
+    }
+
+    private fun showAutomationDialog(id: String, row: org.json.JSONObject?) {
         if (row == null) {
             snack("任务不存在，可能已被删除")
             renderPage()
@@ -4842,7 +4865,7 @@ class SettingsDetailActivity :
         id: String,
         enable: Boolean,
     ) {
-        Bg.run {
+        runAutomation {
             val store = AutomationStore(applicationContext)
             val row = store.getRow(id)
             val next: Long? =
@@ -4875,7 +4898,7 @@ class SettingsDetailActivity :
         into: ComposeCodaSheet? = null,
     ) {
         sheetConfirm("删除任务", "确定删除「$title」？此操作不可恢复。", "删除", into = into) {
-            Bg.run {
+            runAutomation {
                 val ok = AutomationStore(applicationContext).delete(id)
                 runOnUiThread {
                     snack(if (ok) "已删除" else "删除失败")

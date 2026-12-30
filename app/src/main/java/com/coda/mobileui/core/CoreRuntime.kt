@@ -470,6 +470,7 @@ class CoreRuntime(
                                 writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
                                 true
                             } else {
+                                dying = p
                                 false
                             }
                         }
@@ -519,9 +520,12 @@ class CoreRuntime(
                 runCatching {
                     val leaked = launched
                     if (leaked != null) {
-                        if (process === leaked) {
-                            process = null
-                            writer = null
+                        synchronized(startLock) {
+                            dying = leaked
+                            if (process === leaked) {
+                                process = null
+                                writer = null
+                            }
                         }
                         leaked.destroy()
                         if (leaked.isAlive) leaked.destroyForcibly()
@@ -544,6 +548,14 @@ class CoreRuntime(
                 for (o in observers) o(rok, rmsg)
             }
         }, "zcore-start").start()
+    }
+
+    /** 只在持备份锁的后台线程调用。stopCore 清空运行引用并不表示旧进程已退出。 */
+    internal fun stopForBackup(timeoutMs: Long = 12_000) {
+        check(BackupTransaction.gate.isHeldByCurrentThread)
+        stopCore()
+        val child = synchronized(startLock) { dying } ?: return
+        check(child.waitFor(timeoutMs, TimeUnit.MILLISECONDS) && !child.isAlive) { "核心进程尚未退出" }
     }
 
     fun stopCore() {
@@ -582,7 +594,10 @@ class CoreRuntime(
                     }
                 } catch (_: Throwable) {
                 } finally {
-                    if (dying === p) dying = null
+                    // destroyForcibly 也是异步的。未确认退出时保留引用，让备份和下一次启动继续拦截。
+                    synchronized(startLock) {
+                        if (dying === p && !p.isAlive) dying = null
+                    }
                 }
             }, "zcore-stop-watchdog").start()
         }

@@ -7,6 +7,7 @@ import android.system.Os
 import android.system.OsConstants
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -17,6 +18,8 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -151,6 +154,13 @@ object DataBackup {
             writePackage(ctx, out, selected, totals, onProgress)
         }
 
+    /** 用户可以选 filesDir 内的任意工作区。不能把它的提示词当普通文件再写一次。 */
+    private fun workspaceAlias(ctx: Context, prompt: File = AgentPrompt.workspaceFile(ctx)): String? {
+        val base = ctx.filesDir.canonicalFile
+        val file = File(prompt.parentFile!!.canonicalFile, prompt.name)
+        return if (inside(file, base)) BackupCategory.FILES_PREFIX + file.relativeTo(base).path else null
+    }
+
     /**
      * 打包到给定输出流，返回写入的条目数。
      *
@@ -235,6 +245,8 @@ object DataBackup {
                 if (!BackupCategory.shouldExport(name, selected) || !file.isFile) return
                 // 输入也按实际字节限长，不能为拒绝一个超大提示词先把它整个读进内存。
                 val bytes = file.inputStream().use { it.readLimited(MAX_TEXT_BYTES) }
+                // 回滚点和导出包都不能写出一份恢复预检永远无法接受的供应商配置。
+                if (name in BackupCategory.PROVIDER_ENTRIES) ProviderStore.validateRestore(name, parseObject(name, bytes))
                 putText(name, String(bytes, Charsets.UTF_8))
             }
 
@@ -260,11 +272,14 @@ object DataBackup {
             }
 
             val symlinks = mutableListOf<Pair<String, String>>()
+            val prompt = workspacePrompt ?: AgentPrompt.workspaceFile(ctx)
+            val privatePrompt = workspaceAlias(ctx, prompt)
 
             fun addTree(
                 entry: String,
                 file: File,
             ) {
+                if (entry == privatePrompt) return
                 // zip 不保留符号链接：把链接当普通文件读会把目标内容复制一份。
                 // Linux 根文件系统里大量工具是链接，复制会让备份膨胀且丢语义，
                 // 所以单独记下链接目标，恢复时重建。
@@ -344,7 +359,7 @@ object DataBackup {
             }
 
             putTextFile(ENTRY_GLOBAL_PROMPT, AgentPrompt.globalFile(ctx))
-            putTextFile(ENTRY_WORKSPACE_PROMPT, workspacePrompt ?: AgentPrompt.workspaceFile(ctx))
+            putTextFile(ENTRY_WORKSPACE_PROMPT, prompt)
 
             val manifest =
                 JSONObject()
@@ -441,9 +456,11 @@ object DataBackup {
     internal fun stage(
         ctx: Context,
         uri: Uri,
+        preview: Preview? = null,
     ): StagedPackage {
         BackupTransaction.checkActive()
         check(BackupTransaction.gate.isHeldByCurrentThread) { "暂存备份前须先取得事务锁" }
+        val digest = preview?.let { MessageDigest.getInstance("SHA-256") }
         val packageFile = File(ctx.cacheDir, "backup-import-${System.nanoTime()}.zip")
         try {
             ctx.contentResolver.openInputStream(uri)?.use { input ->
@@ -456,10 +473,14 @@ object DataBackup {
                         if (read < 0) break
                         total += read
                         if (total > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
+                        digest?.update(buffer, 0, read)
                         output.write(buffer, 0, read)
                     }
                 }
             } ?: throw IllegalStateException("无法读取备份文件")
+            if (preview != null) {
+                check(preview.digest.contentEquals(digest!!.digest())) { "备份内容已变化，请重新确认" }
+            }
             return StagedPackage(packageFile)
         } catch (t: Throwable) {
             runCatching { packageFile.delete() }
@@ -519,7 +540,8 @@ object DataBackup {
     ): Int {
         if (!file.isFile) throw IllegalStateException("无法读取备份文件")
         if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
-        validatePackage(ctx, file)
+        // 回滚会先清除新文件腾空间，不能按正向导入的总量再拦一次。
+        validatePackage(ctx, file, checkSpace = journal == null)
         // 先确认快照有效，再清除新文件腾出空间。清理失败与覆盖失败一样，保留点供下次重试。
         if (journal != null && journal.exists()) removeCreatedFiles(ctx, journal)
         return importPackage(ctx, file, onProgress, restoringPoint = journal != null)
@@ -566,6 +588,7 @@ object DataBackup {
         selected: Set<BackupCategory>,
     ): Pair<Map<BackupCategory, Long>, Totals> {
         val perCat = mutableMapOf<BackupCategory, Long>()
+        val privatePrompt = workspaceAlias(ctx)
         var entries = 0
         var bytes = 0L
 
@@ -587,7 +610,7 @@ object DataBackup {
             file: File,
         ) {
             // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
-            if (isSymlink(file)) return
+            if (entry == privatePrompt || isSymlink(file)) return
             if (file.isFile) {
                 record(entry, file.length())
                 return
@@ -651,8 +674,10 @@ object DataBackup {
     private fun validatePackage(
         ctx: Context,
         file: File,
+        checkSpace: Boolean = true,
     ) {
         var manifest: JSONObject? = null
+        val privatePrompt by lazy { workspaceAlias(ctx) }
         ZipFile(file).use { zip ->
             // size() 不物化条目（OCR #823）：百万级中央目录记录先 toList 会
             // 分配数百 MB ZipEntry 直接 OOM，守卫本身成了攻击面。
@@ -684,6 +709,7 @@ object DataBackup {
                     AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
                     throw IllegalStateException("备份包含回滚点目录")
                 }
+                if (checkSpace) check(entry.size >= 0) { "无法估算导入所需空间" }
                 if (entry.size > 0) {
                     declaredTotal += entry.size
                     if (declaredTotal > MAX_TOTAL_BYTES) throw IllegalStateException("备份声明总量超过上限")
@@ -694,6 +720,10 @@ object DataBackup {
                         AppLog.w("Backup", "拒绝非法设置名：$name")
                         throw IllegalStateException("备份包含非法设置名")
                     }
+                    validatePrefs(readObject(zip, entry))
+                }
+                if (name in BackupCategory.PROVIDER_ENTRIES) {
+                    ProviderStore.validateRestore(name, readObject(zip, entry))
                 }
                 if (name == ENTRY_MANIFEST) {
                     if (entry.size > MAX_TEXT_BYTES) throw IllegalStateException("备份清单过大")
@@ -709,6 +739,8 @@ object DataBackup {
             if (header.optString("app") != "coda" || header.optInt("schema", 0) !in 1..SCHEMA) {
                 throw IllegalStateException("不是受支持的 Coda 备份")
             }
+            // 预检和建点后、第一次写入前各核对一次；能放下压缩包并不代表能解压。
+            if (checkSpace) BackupRollback.importSpaceProblem(ctx, declaredTotal)?.let { error(it) }
             val links = names.firstOrNull { it.name == ENTRY_SYMLINKS }
             if (links != null) {
                 if (links.size > MAX_TEXT_BYTES) throw IllegalStateException("链接清单过大")
@@ -716,6 +748,7 @@ object DataBackup {
                 text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
                     val parts = line.split('\t', limit = 2)
                     if (parts.size != 2) throw IllegalStateException("链接清单格式错误")
+                    check(!BackupCategory.isPrivateAlias(parts[0]) && parts[0] != privatePrompt) { "链接不能覆盖专属配置" }
                     val destination =
                         destinationFor(ctx, parts[0])
                             ?: throw IllegalStateException("链接清单包含非法路径")
@@ -752,6 +785,7 @@ object DataBackup {
                 if (modes.size > MAX_TEXT_BYTES) throw IllegalStateException("可执行位清单过大")
                 val text = String(zip.getInputStream(modes).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
                 text.lineSequence().filter { it.isNotBlank() }.forEach { entry ->
+                    check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "可执行位不能覆盖专属配置" }
                     val destination =
                         destinationFor(ctx, entry)
                             ?: throw IllegalStateException("可执行位清单包含非法路径")
@@ -884,6 +918,7 @@ object DataBackup {
         var lastPercent = -1
         // 分母与包内声明的未压缩总量：在 use 块里算出，收尾 100% 回调（清单/链接
         // 应用之后）还要用，所以提升到外层作用域。
+        val privatePrompt = workspaceAlias(ctx)
         var toRestore = 0
         var declaredBytes = 0L
         ZipFile(packageFile).use { zip ->
@@ -911,7 +946,7 @@ object DataBackup {
                     name in BackupCategory.PROMPT_ENTRIES
             }
             val restorable = { e: java.util.zip.ZipEntry ->
-                !e.isDirectory && e.name !in BackupCategory.ALWAYS &&
+                !e.isDirectory && e.name != privatePrompt && e.name !in BackupCategory.ALWAYS &&
                     BackupCategory.shouldRestore(e.name, present) && isCounted(e.name)
             }
             // 单遍统计 toRestore 与 declaredBytes：不再为它们多物化一份过滤后的
@@ -961,7 +996,7 @@ object DataBackup {
             for (entry in entries) {
                 if (entry.isDirectory) continue
                 val name = entry.name
-                if (!BackupCategory.shouldRestore(name, present)) continue
+                if (name == privatePrompt || !BackupCategory.shouldRestore(name, present)) continue
                 val limit = remainingEntryLimit(total)
                 zip.getInputStream(entry).use { stream ->
                     when {
@@ -1052,9 +1087,33 @@ object DataBackup {
             count++
         }
         linksText?.let {
+            addLinkCategories(it, present)
             restoreSymlinks(ctx, it, journal)
             count++
         }
+        // OCR r12：三件套在同一把写锁里经临时文件+改名落盘（ProviderStore
+        // 的原子写路径），锁内先写齐再作废缓存——在途 load 不可能看到混合态，
+        // 内核进程也不会读到截断 JSON。
+        if (providerPayloads.isNotEmpty()) {
+            ProviderStore.withWriteLock {
+                fun write(file: File, text: String) {
+                    journal?.recordPrivateFile(ctx, file)
+                    check(ProviderStore.writeRestoredAtomic(file, text)) { "写入供应商配置失败：${file.name}" }
+                }
+                try {
+                    providerPayloads[ENTRY_PROVIDERS]?.let { write(ProviderStore.fileFor(ctx), it) }
+                    providerPayloads[ENTRY_PROVIDER_META]?.let { write(ProviderStore.metaFileFor(ctx), it) }
+                    providerPayloads[ENTRY_ASR_PROVIDERS]?.let { write(ProviderStore.asrFileFor(ctx), it) }
+                } finally {
+                    // 第 2/3 次改名失败也可能已经写了第一份。不要在事务内 load：它会降级并自动迁移写盘。
+                    ProviderStore.invalidateReadCache()
+                }
+            }
+        }
+        if (BackupCategory.ROOTFS in present) {
+            runCatching { File(LinuxEnv(ctx).rootfs, "etc/resolv.conf").delete() }
+        }
+        if (restoringPoint && BackupCategory.PREFS in present) Workspaces.reloadAfterRestore(ctx)
         // 收尾一次 100%：放在清单/链接应用之后，让 100% 代表真正收尾。
         // 分母只统计「将要恢复」的条目，但节流会跳过若干次回调，不补这一下进度条
         // 可能停在 99%。
@@ -1069,31 +1128,6 @@ object DataBackup {
                 ),
             )
         }
-        // OCR r12：三件套在同一把写锁里经临时文件+改名落盘（ProviderStore
-        // 的原子写路径），锁内先写齐再作废缓存——在途 load 不可能看到混合态，
-        // 内核进程也不会读到截断 JSON。
-        if (providerPayloads.isNotEmpty()) {
-            ProviderStore.withWriteLock {
-                fun write(file: File, text: String) {
-                    journal?.recordPrivateFile(ctx, file)
-                    ProviderStore.writeRestoredAtomic(file, text)
-                }
-                providerPayloads[ENTRY_PROVIDERS]?.let { write(ProviderStore.fileFor(ctx), it) }
-                providerPayloads[ENTRY_PROVIDER_META]?.let { write(ProviderStore.metaFileFor(ctx), it) }
-                providerPayloads[ENTRY_ASR_PROVIDERS]?.let { write(ProviderStore.asrFileFor(ctx), it) }
-                ProviderStore.invalidateReadCache()
-            }
-        }
-        // 只有包里真的带了供应商配置才重载：部分包（比如只含提示词）不该触发
-        // 供应商重载，更不该删掉 Linux 环境的 resolv.conf。
-        if (BackupCategory.PROVIDERS in present) {
-            ProviderStore.invalidateReadCache()
-            runCatching { ProviderStore.load(ctx) }
-        }
-        if (BackupCategory.ROOTFS in present) {
-            runCatching { File(LinuxEnv(ctx).rootfs, "etc/resolv.conf").delete() }
-        }
-        if (restoringPoint && BackupCategory.PREFS in present) Workspaces.reloadAfterRestore(ctx)
         return count
     }
 
@@ -1369,36 +1403,44 @@ object DataBackup {
                 // 纯链接的分类没有普通 zip 条目，但同样需要建点。
                 if (e.name == ENTRY_SYMLINKS) {
                     val text = String(zip.getInputStream(e).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
-                    text.lineSequence().forEach { line -> BackupCategory.of(line.substringBefore('\t'))?.let { present.add(it) } }
+                    addLinkCategories(text, present)
                 }
             }
         }
         return present
     }
 
-    /**
-     * 流式读分类（OCR #820）：确认页只需要条目名，不必把几百 MB 的包
-     * 先落到临时文件再删掉、确认后又落一遍。ZipInputStream 直接过
-     * contentResolver 的流；条目数设闸门，畸形包不能无限枚举。
-     */
-    fun categoriesInStreaming(
-        ctx: Context,
-        uri: Uri,
-    ): Set<BackupCategory> =
-        runCatching {
-            val present = mutableSetOf<BackupCategory>()
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                java.util.zip.ZipInputStream(input.buffered()).use { zin ->
-                    var count = 0
-                    while (true) {
-                        val e = zin.nextEntry ?: break
-                        if (++count > 200_000) break
-                        if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
+    private fun addLinkCategories(text: String, present: MutableSet<BackupCategory>) {
+        text.lineSequence().forEach { line -> BackupCategory.of(line.substringBefore('\t'))?.let { present.add(it) } }
+    }
+
+    internal class Preview(val categories: Set<BackupCategory>, val digest: ByteArray)
+
+    /** Uri 可变。流式预览时对全部原始字节（含中央目录）做摘要；确认后仅导入完全相同的暂存包。 */
+    internal fun preview(ctx: Context, uri: Uri): Preview? = runCatching {
+        val present = mutableSetOf<BackupCategory>()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val input = ctx.contentResolver.openInputStream(uri) ?: error("无法读取备份文件")
+        DigestInputStream(input.buffered(), digest).use { raw ->
+            ZipInputStream(raw).use { zip ->
+                var count = 0
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    check(++count <= MAX_ENTRIES) { "备份条目过多" }
+                    if (!entry.isDirectory) BackupCategory.of(entry.name)?.let { present.add(it) }
+                    if (entry.name == ENTRY_SYMLINKS) {
+                        addLinkCategories(String(zip.readLimited(MAX_TEXT_BYTES), Charsets.UTF_8), present)
                     }
                 }
+                // nextEntry 在中央目录开头就返回 null；ZipInputStream 预读部分已经过 raw。
+                while (raw.read(buffer) != -1) Unit
             }
-            present
-        }.getOrDefault(emptySet())
+        }
+        Preview(present, digest.digest())
+    }.getOrNull()
+
+    fun categoriesInStreaming(ctx: Context, uri: Uri): Set<BackupCategory> = preview(ctx, uri)?.categories.orEmpty()
 
     /** 人类可读的字节数，用于勾选界面。 */
     fun formatBytes(bytes: Long): String =
@@ -1451,42 +1493,60 @@ object DataBackup {
             else -> JSONObject().put("t", "s").put("v", value?.toString() ?: "")
         }
 
+    // JSON 解析异常可能包含整段输入（包括密钥），不直接展示或写入日志。
+    private fun readObject(zip: ZipFile, entry: ZipEntry): JSONObject =
+        parseObject(entry.name, zip.getInputStream(entry).use { it.readLimited(MAX_TEXT_BYTES) })
+
+    private fun parseObject(name: String, bytes: ByteArray): JSONObject {
+        return try {
+            val reader = JSONTokener(String(bytes, Charsets.UTF_8))
+            val obj = reader.nextValue()
+            check(obj is JSONObject && reader.nextClean() == '\u0000')
+            obj
+        } catch (_: Exception) {
+            throw IllegalStateException("备份 JSON 格式错误：$name")
+        }
+    }
+
+    /** 不使用 optInt 等宽松转换：未知类型、缺值、截断和字符串冒充数值都必须在清空之前拒绝。 */
+    private fun validatePrefs(obj: JSONObject) {
+        obj.keys().forEach { key ->
+            val item = obj.optJSONObject(key) ?: error("备份设置条目格式错误")
+            val v = item.opt("v")
+            val valid = when (item.opt("t")) {
+                "s" -> v is String
+                "b" -> v is Boolean
+                "i" -> v is Int || (v is Long && v in Int.MIN_VALUE..Int.MAX_VALUE)
+                "l" -> v is Int || v is Long
+                "f" -> v is Number && v.toFloat().isFinite()
+                "set" -> v is JSONArray && (0 until v.length()).all { v.opt(it) is String }
+                else -> false
+            }
+            check(valid) { "备份设置类型或值错误" }
+        }
+    }
+
     /** 覆盖写入一份 SharedPreferences：先清空，避免旧键残留出两份设置混在一起的配置。 */
     private fun applyPrefs(
         ctx: Context,
         name: String,
         obj: JSONObject,
     ) {
+        validatePrefs(obj)
         val editor = ctx.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear()
         obj.keys().forEach { key ->
-            val item = obj.optJSONObject(key) ?: return@forEach
-            when (item.optString("t")) {
-                "s" -> {
-                    editor.putString(key, item.optString("v"))
-                }
-
-                "b" -> {
-                    editor.putBoolean(key, item.optBoolean("v"))
-                }
-
-                "i" -> {
-                    editor.putInt(key, item.optInt("v"))
-                }
-
-                "l" -> {
-                    editor.putLong(key, item.optLong("v"))
-                }
-
-                "f" -> {
-                    editor.putFloat(key, item.optDouble("v").toFloat())
-                }
-
+            val item = obj.getJSONObject(key)
+            when (item.getString("t")) {
+                "s" -> editor.putString(key, item.getString("v"))
+                "b" -> editor.putBoolean(key, item.getBoolean("v"))
+                "i" -> editor.putInt(key, item.getInt("v"))
+                "l" -> editor.putLong(key, item.getLong("v"))
+                "f" -> editor.putFloat(key, item.getDouble("v").toFloat())
                 "set" -> {
-                    val arr = item.optJSONArray("v") ?: JSONArray()
-                    val set = HashSet<String>()
-                    for (i in 0 until arr.length()) set.add(arr.optString(i))
-                    editor.putStringSet(key, set)
+                    val arr = item.getJSONArray("v")
+                    editor.putStringSet(key, (0 until arr.length()).mapTo(HashSet()) { arr.getString(it) })
                 }
+                else -> error("备份设置类型错误")
             }
         }
         // 立即落盘：紧接着要重启核心，核心启动时就要读到新配置。

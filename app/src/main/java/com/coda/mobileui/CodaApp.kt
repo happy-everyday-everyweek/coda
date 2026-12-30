@@ -2,6 +2,7 @@ package com.coda.mobileui
 import android.app.Application
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
@@ -58,7 +59,10 @@ class CodaApp : Application() {
         // 不能挂在 onCreate 上拖慢冷启动。
         Bg.run {
             try {
-                PhoneControl.startIfEnabled(this)
+                // 默认关闭时不占用备份锁；真正启动时必须在恢复完成后重新读开关。
+                if (PhoneControl.isEnabled(this)) {
+                    BackupRollback.withRecoveredSettings(this) { PhoneControl.startIfEnabled(this) }
+                }
             } catch (e: Exception) {
                 // 只吞可恢复异常，并留下线索；OOM、栈溢出这类 Error 交给崩溃防护
                 AppLog.e(TAG, "手机控制启动失败", e)
