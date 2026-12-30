@@ -33,6 +33,7 @@ class CommandReceiptDurabilityTest {
         receipts.begin("old", method)
         receipts.complete("old", JSONObject())
         var upstreamCalls = 0
+
         fun dispatch() {
             if (receipts.begin("new", method) == null) {
                 upstreamCalls++
@@ -62,33 +63,40 @@ class CommandReceiptDurabilityTest {
         var cached: String? = null
         var durable: String? = null
         var commitOk = true
-        val editor = proxy<SharedPreferences.Editor> { self, name, args ->
-            when (name) {
-                "putString" -> {
-                    staged = args!![1] as String?
-                    self
+        val editor =
+            proxy<SharedPreferences.Editor> { self, name, args ->
+                when (name) {
+                    "putString" -> {
+                        staged = args!![1] as String?
+                        self
+                    }
+
+                    "commit" -> {
+                        // Android 在等写盘结果之前就更新了进程共享的缓存。
+                        cached = staged
+                        if (commitOk) durable = cached
+                        commitOk
+                    }
+
+                    else -> {
+                        error(name)
+                    }
                 }
-                "commit" -> {
-                    // Android 在等写盘结果之前就更新了进程共享的缓存。
-                    cached = staged
-                    if (commitOk) durable = cached
-                    commitOk
+            }
+        val prefs =
+            proxy<SharedPreferences> { _, name, _ ->
+                when (name) {
+                    "getString" -> cached
+                    "edit" -> editor
+                    else -> error(name)
                 }
-                else -> error(name)
             }
-        }
-        val prefs = proxy<SharedPreferences> { _, name, _ ->
-            when (name) {
-                "getString" -> cached
-                "edit" -> editor
-                else -> error(name)
-            }
-        }
         val journal = PrefsCommandReceiptJournal(prefs)
         val receipts = CommandReceipts(journal = journal)
         receipts.begin("old", method)
         receipts.complete("old", JSONObject())
         var upstreamCalls = 0
+
         fun dispatch() {
             if (receipts.begin("new", method) == null) upstreamCalls++
         }
@@ -114,6 +122,7 @@ class CommandReceiptDurabilityTest {
         val errors = mutableListOf<JSONObject>()
         val duplicates = mutableListOf<CommandReceipts.Record>()
         val upstream = mutableListOf<String>()
+
         fun dispatch(params: JSONObject) {
             val key = NodeBridge.beginCommand(receipts, 42, method, params, errors::add, duplicates::add) ?: return
             assertEquals(CommandReceipts.State.STARTED, journal.load().single { it.commandId == key }.state)

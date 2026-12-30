@@ -30,10 +30,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object NodeBridge {
     const val DEFAULT_PORT = 17654
+
     /** 认证前的单帧上限：hello 只是一小段 JSON，超过就不该再读下去。 */
     private const val MAX_PREAUTH_LINE = 16 * 1024
+
     /** 审批请求的保留时长：控制器超时或会话结束不会再回调，留着只会涨内存。 */
     private const val INTERACTION_TTL_MS = 10 * 60_000L
+
     /** 核对「这条消息是否已经发出」时容忍的时钟偏差。 */
     private const val CLOCK_SKEW_MS = 5_000L
     private const val PREFS = "node_bridge"
@@ -43,10 +46,14 @@ object NodeBridge {
     private const val KEY_PAIR_EXPIRES = "pair_code_expires"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_PORT = "port"
+
     /** 配对码有效期：短到够用，长到不至于边看边过期。 */
     private const val PAIR_CODE_TTL_MS = 5 * 60_000L
 
-    private data class Interaction(val requestId: Any, val at: Long)
+    private data class Interaction(
+        val requestId: Any,
+        val at: Long,
+    )
 
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -54,19 +61,26 @@ object NodeBridge {
     private var listener: ZController.Listener? = null
     private val clients = CopyOnWriteArrayList<Client>()
     private val pendingInteractions = ConcurrentHashMap<String, Interaction>()
+
     /** 收据在执行前落盘（S2-0401）：启动时把上次的收据读回来，重启后同 id 重投不再执行。 */
     private lateinit var receipts: CommandReceipts
     private val credentialsCodec = NodeCredentials()
     private val running = AtomicBoolean(false)
 
     @Volatile private var lastStatus: String = "未启动"
+
     @Volatile private var lastError: String? = null
+
     @Volatile private var boundPort: Int = 0
 
     fun status(): String = lastStatus
+
     fun lastFailure(): String? = lastError
+
     fun port(): Int = boundPort
+
     fun isRunning(): Boolean = running.get()
+
     fun clientCount(): Int = clients.size
 
     private fun prefsOf(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -86,7 +100,11 @@ object NodeBridge {
                 createdAt = System.currentTimeMillis(),
             )
         val list = listOf(migrated)
-        prefs.edit().putString(KEY_CREDENTIALS, credentialsCodec.toJson(list)).remove(KEY_TOKEN).apply()
+        prefs
+            .edit()
+            .putString(KEY_CREDENTIALS, credentialsCodec.toJson(list))
+            .remove(KEY_TOKEN)
+            .apply()
         return list
     }
 
@@ -114,7 +132,8 @@ object NodeBridge {
     /** 生成一次性配对码，桌面端用它换取自己的凭据。 */
     fun pairingCode(ctx: Context): String {
         val code = credentialsCodec.pairingCode()
-        prefsOf(ctx).edit()
+        prefsOf(ctx)
+            .edit()
             .putString(KEY_PAIR_CODE, code)
             .putLong(KEY_PAIR_EXPIRES, System.currentTimeMillis() + PAIR_CODE_TTL_MS)
             .apply()
@@ -133,7 +152,11 @@ object NodeBridge {
         if (!NodeBridgeProtocol.tokenMatches(expected, code)) return null
         val (next, credential) = credentialsCodec.issue(loadCredentials(ctx), label, System.currentTimeMillis())
         saveCredentials(ctx, next)
-        prefs.edit().remove(KEY_PAIR_CODE).remove(KEY_PAIR_EXPIRES).apply()
+        prefs
+            .edit()
+            .remove(KEY_PAIR_CODE)
+            .remove(KEY_PAIR_EXPIRES)
+            .apply()
         return credential
     }
 
@@ -218,23 +241,24 @@ object NodeBridge {
         installListener(ctl)
         running.set(true)
         lastStatus = "运行中"
-        acceptThread = Thread({
-            while (running.get()) {
-                val socketClient =
-                    try {
-                        socket.accept()
-                    } catch (error: Exception) {
-                        // 停服时是预期异常；其余情况不能静默退出，否则状态还写着「运行中」但不再接受连接。
-                        if (!running.get()) break
-                        lastError = error.message ?: error.javaClass.simpleName
-                        runCatching { Thread.sleep(50) }
-                        continue
-                    }
-                val client = Client(socketClient, ctx.applicationContext)
-                clients.add(client)
-                Thread({ serve(client) }, "coda-node-client").apply { isDaemon = true }.start()
-            }
-        }, "coda-node-accept").apply { isDaemon = true }
+        acceptThread =
+            Thread({
+                while (running.get()) {
+                    val socketClient =
+                        try {
+                            socket.accept()
+                        } catch (error: Exception) {
+                            // 停服时是预期异常；其余情况不能静默退出，否则状态还写着「运行中」但不再接受连接。
+                            if (!running.get()) break
+                            lastError = error.message ?: error.javaClass.simpleName
+                            runCatching { Thread.sleep(50) }
+                            continue
+                        }
+                    val client = Client(socketClient, ctx.applicationContext)
+                    clients.add(client)
+                    Thread({ serve(client) }, "coda-node-client").apply { isDaemon = true }.start()
+                }
+            }, "coda-node-accept").apply { isDaemon = true }
         acceptThread?.start()
         return null
     }
@@ -341,7 +365,10 @@ object NodeBridge {
         ctl.addListener(l)
     }
 
-    private fun broadcast(type: String, fields: JSONObject) {
+    private fun broadcast(
+        type: String,
+        fields: JSONObject,
+    ) {
         for (client in clients) {
             if (!client.authenticated) continue
             try {
@@ -415,7 +442,8 @@ object NodeBridge {
                 val result = record.result() ?: JSONObject().put("ok", true)
                 client.send(NodeBridgeProtocol.result(id, JSONObject(result.toString()).put("duplicate", true)))
             }
-            CommandReceipts.State.FAILED ->
+
+            CommandReceipts.State.FAILED -> {
                 client.send(
                     NodeBridgeProtocol.error(
                         id,
@@ -423,7 +451,9 @@ object NodeBridge {
                         record.errorMessage ?: "duplicate command",
                     ),
                 )
-            CommandReceipts.State.STARTED ->
+            }
+
+            CommandReceipts.State.STARTED -> {
                 client.send(
                     NodeBridgeProtocol.error(
                         id,
@@ -431,7 +461,11 @@ object NodeBridge {
                         "command ${record.commandId} still running",
                     ),
                 )
-            CommandReceipts.State.UNKNOWN -> reconcileUnknown(client, id, ctl, method, params, record)
+            }
+
+            CommandReceipts.State.UNKNOWN -> {
+                reconcileUnknown(client, id, ctl, method, params, record)
+            }
         }
     }
 
@@ -466,24 +500,30 @@ object NodeBridge {
         }
         when (method) {
             // 打开会话是「当前会话是否已经是它」，可以直接核对。
-            NodeBridgeProtocol.METHOD_SESSION_OPEN ->
+            NodeBridgeProtocol.METHOD_SESSION_OPEN -> {
                 settled(
                     if (ctl.activeSessionId() == params.optString("sessionId", "")) JSONObject().put("ok", true) else null,
                 )
+            }
+
             // 发送：同会话里有没有同一条用户消息（时间不早于登记时间，容忍少量时钟偏差）。
             NodeBridgeProtocol.METHOD_TURN_SEND -> {
                 val sessionId = params.optString("sessionId", "")
                 val text = params.optString("text", "").trim()
                 ctl.loadMessages(sessionId) { ok, messages ->
                     val hit =
-                        ok && text.isNotEmpty() && messages.any {
-                            it.role == "user" && it.text().trim() == text && it.createdAt >= record.startedAt - CLOCK_SKEW_MS
-                        }
+                        ok && text.isNotEmpty() &&
+                            messages.any {
+                                it.role == "user" && it.text().trim() == text && it.createdAt >= record.startedAt - CLOCK_SKEW_MS
+                            }
                     settled(if (hit) JSONObject().put("ok", true) else null)
                 }
             }
+
             // 停止、审批应答无法从状态里证明发生过：保持未知，交给用户确认。
-            else -> settled(null)
+            else -> {
+                settled(null)
+            }
         }
     }
 
@@ -613,8 +653,14 @@ object NodeBridge {
                 ""
             }
         when (method) {
-            NodeBridgeProtocol.METHOD_SNAPSHOT -> client.send(NodeBridgeProtocol.result(id, snapshot(ctl)))
-            NodeBridgeProtocol.METHOD_PING -> client.send(NodeBridgeProtocol.result(id, JSONObject().put("pong", true)))
+            NodeBridgeProtocol.METHOD_SNAPSHOT -> {
+                client.send(NodeBridgeProtocol.result(id, snapshot(ctl)))
+            }
+
+            NodeBridgeProtocol.METHOD_PING -> {
+                client.send(NodeBridgeProtocol.result(id, JSONObject().put("pong", true)))
+            }
+
             NodeBridgeProtocol.METHOD_SESSION_NEW -> {
                 val workspace = params.optString("workspace", "").takeIf { it.isNotBlank() }
                 ctl.newSession(workspace) { ok, message ->
@@ -626,6 +672,7 @@ object NodeBridge {
                     }
                 }
             }
+
             NodeBridgeProtocol.METHOD_SESSION_OPEN -> {
                 val sessionId = params.optString("sessionId", "")
                 if (sessionId.isBlank()) {
@@ -641,6 +688,7 @@ object NodeBridge {
                     }
                 }
             }
+
             NodeBridgeProtocol.METHOD_TURN_SEND -> {
                 val sessionId = params.optString("sessionId", "")
                 val text = params.optString("text", "")
@@ -657,6 +705,7 @@ object NodeBridge {
                     }
                 }
             }
+
             NodeBridgeProtocol.METHOD_MESSAGES -> {
                 val sessionId = params.optString("sessionId", "")
                 if (sessionId.isBlank()) {
@@ -682,6 +731,7 @@ object NodeBridge {
                     }
                 }
             }
+
             NodeBridgeProtocol.METHOD_TURN_STOP -> {
                 val sessionId = params.optString("sessionId", "")
                 if (sessionId.isBlank()) {
@@ -697,6 +747,7 @@ object NodeBridge {
                     }
                 }
             }
+
             NodeBridgeProtocol.METHOD_INTERACTION_ANSWER -> {
                 val token = params.optString("requestId", "")
                 val allow = params.optBoolean("allow", false)
@@ -709,7 +760,10 @@ object NodeBridge {
                     client.replyResult(id, commandId, result)
                 }
             }
-            else -> client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_METHOD, "unknown method: $method"))
+
+            else -> {
+                client.send(NodeBridgeProtocol.error(id, NodeBridgeProtocol.ERR_METHOD, "unknown method: $method"))
+            }
         }
     }
 
@@ -717,50 +771,64 @@ object NodeBridge {
         ctx: Context,
         credentialId: String,
     ): JSONObject {
-        val versionName = runCatching {
-            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
-        }.getOrNull() ?: "unknown"
+        val versionName =
+            runCatching {
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+            }.getOrNull() ?: "unknown"
         return JSONObject()
             .put("protocolVersion", NodeBridgeProtocol.VERSION)
             .put("credentialId", credentialId)
-            .put("node", JSONObject()
-                .put("id", deviceId(ctx))
-                .put("fingerprint", deviceFingerprint(ctx))
-                .put("name", "Coda Android")
-                .put("appVersion", versionName)
-                .put("androidSdk", Build.VERSION.SDK_INT)
-                .put("model", Build.MODEL))
-            .put("capabilities", JSONObject()
-                .put("sessions", true)
-                .put("turns", true)
-                .put("streaming", true)
-                .put("approvals", true)
-                .put("questions", true)
-                .put("terminal", false)
-                .put("attachments", false)
-                .put("artifacts", false))
-            .put("sessions", snapshot(controller))
+            .put(
+                "node",
+                JSONObject()
+                    .put("id", deviceId(ctx))
+                    .put("fingerprint", deviceFingerprint(ctx))
+                    .put("name", "Coda Android")
+                    .put("appVersion", versionName)
+                    .put("androidSdk", Build.VERSION.SDK_INT)
+                    .put("model", Build.MODEL),
+            ).put(
+                "capabilities",
+                JSONObject()
+                    .put("sessions", true)
+                    .put("turns", true)
+                    .put("streaming", true)
+                    .put("approvals", true)
+                    .put("questions", true)
+                    .put("terminal", false)
+                    .put("attachments", false)
+                    .put("artifacts", false),
+            ).put("sessions", snapshot(controller))
     }
 
     private fun snapshot(ctl: ZController?): JSONArray {
         val array = JSONArray()
         for (session in ctl?.sessionSnapshot() ?: emptyList()) {
-            array.put(JSONObject()
-                .put("id", session.id)
-                .put("title", session.title)
-                .put("status", session.status)
-                .put("mode", session.mode)
-                .put("updatedAt", session.updatedAt)
-                .put("workspace", session.workspacePath))
+            array.put(
+                JSONObject()
+                    .put("id", session.id)
+                    .put("title", session.title)
+                    .put("status", session.status)
+                    .put("mode", session.mode)
+                    .put("updatedAt", session.updatedAt)
+                    .put("workspace", session.workspacePath),
+            )
         }
         return array
     }
 
-    private class Client(val socket: Socket, val context: Context) {
+    private class Client(
+        val socket: Socket,
+        val context: Context,
+    ) {
         val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
         private val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
-        private val seq = java.util.concurrent.atomic.AtomicLong(0)
+        private val seq =
+            java.util.concurrent.atomic
+                .AtomicLong(0)
+
         @Volatile var authenticated = false
+
         /** 这条连接用的是哪条凭据：撤销时据此只断掉受影响的设备。 */
         @Volatile var credentialId: String? = null
 
@@ -773,5 +841,4 @@ object NodeBridge {
             runCatching { socket.close() }
         }
     }
-
 }

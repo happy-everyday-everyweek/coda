@@ -91,8 +91,9 @@ class CommandReceipts(
                 if (json == null) return null
                 val commandId = json.optString("commandId", "")
                 if (commandId.isBlank()) return null
-                val state = runCatching { State.valueOf(json.optString("state", State.UNKNOWN.name)) }.getOrNull()
-                    ?: State.UNKNOWN
+                val state =
+                    runCatching { State.valueOf(json.optString("state", State.UNKNOWN.name)) }.getOrNull()
+                        ?: State.UNKNOWN
                 return Record(
                     commandId = commandId,
                     method = json.optString("method", ""),
