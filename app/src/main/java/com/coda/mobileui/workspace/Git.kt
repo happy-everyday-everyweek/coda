@@ -619,7 +619,11 @@ object Git {
     fun mergeAbort(
         env: LinuxEnv,
         root: File,
-    ): Result = run(env, root, listOf("merge", "--abort"))
+        expectedMerge: MergeState? = null,
+    ): Result {
+        validateExpectedMerge(env, root, expectedMerge)?.let { return it }
+        return run(env, root, listOf("merge", "--abort"))
+    }
 
     fun pull(
         env: LinuxEnv,
@@ -738,13 +742,30 @@ object Git {
     }
 
     /** 合并中可能已没有 U 项；反过来，变基或 stash 冲突可能没有 MERGE_HEAD。 */
+    internal data class MergeIdentity(
+        /** 被合并进来的提交（MERGE_HEAD）；非 merge 冲突时为空。 */
+        val source: String?,
+        /** 合并目标的分支；游离 HEAD 时为空，但 targetHead 仍能识别目标。 */
+        val target: String?,
+        /** 合并开始时目标分支的 HEAD。 */
+        val targetHead: String?,
+        /** Git 写入 ORIG_HEAD 的合并开始快照。 */
+        val startHead: String?,
+    )
+
     internal data class MergeState(
         val head: String? = null,
         val files: List<String> = emptyList(),
+        val target: String? = null,
+        val targetHead: String? = null,
+        val startHead: String? = null,
     ) {
         val pending: Boolean get() = head != null || files.isNotEmpty()
         val canFinish: Boolean get() = head != null && files.isEmpty()
         val localFiles: List<String> get() = files.filterNot { it.startsWith("../") }
+        val identity: MergeIdentity get() = MergeIdentity(head, target, targetHead, startHead)
+
+        fun sameMergeIdentity(other: MergeState): Boolean = identity == other.identity
     }
 
     internal fun mergeStateOrNull(
@@ -752,6 +773,13 @@ object Git {
         root: File,
     ): MergeState? {
         val files = conflictsOrNull(env, root) ?: return null
+        // 读出目标分支和目标 HEAD，不能只靠 MERGE_HEAD 认领一次合并：同一来源提交
+        // 可以在另一个分支、或目标 HEAD 已变化后重新发起。所有写操作都用这组身份在
+        // 仓库锁内复核，旧页面因此不会碰到新合并的索引或工作区。
+        val targetHeadResult = run(env, root, listOf("rev-parse", "HEAD"))
+        if (!targetHeadResult.ok || targetHeadResult.output.isEmpty()) return null
+        val targetHead = targetHeadResult.output.trim()
+        val target = branchOrNull(env, root)
         // 同时取对象和完整引用名；只有工作树的 MERGE_HEAD 才是合并，不能把同名 tag 或分支
         // 当作完成合并的许可。关闭歧义提示时 Git 优先解析工作树引用，避免警告混入数据。
         val args =
@@ -766,13 +794,31 @@ object Git {
             )
         val head = run(env, root, args)
         if (!head.ok) return null
-        if (head.output.isEmpty()) return MergeState(files = files)
+        if (head.output.isEmpty()) return MergeState(files = files, target = target, targetHead = targetHead)
         val (hash, name) = head.lines().takeIf { it.size == 2 } ?: return null
         return when {
-            name == "MERGE_HEAD" -> MergeState(hash, files)
-            name.startsWith("refs/") -> MergeState(files = files)
+            name == "MERGE_HEAD" -> {
+                // ORIG_HEAD 是 Git 保存的合并开始快照；正常 merge 时它等于目标 HEAD，额外带上它
+                // 能挡住手工改写 HEAD/合并元数据后仍恰好重用来源提交的旧操作。
+                val orig = run(env, root, listOf("rev-parse", "--verify", "ORIG_HEAD"))
+                val startHead = orig.data().trim().ifEmpty { null }
+                MergeState(hash, files, target, targetHead, startHead)
+            }
+            name.startsWith("refs/") -> MergeState(files = files, target = target, targetHead = targetHead)
             else -> null
         }
+    }
+
+    /** 在调用方已持有仓库写锁时核对页面捕获的合并身份。 */
+    private fun validateExpectedMerge(
+        env: LinuxEnv,
+        root: File,
+        expectedMerge: MergeState?,
+    ): Result? {
+        if (expectedMerge == null) return null
+        val current = mergeStateOrNull(env, root) ?: return Result(false, "读取合并状态失败")
+        if (!current.sameMergeIdentity(expectedMerge)) return Result(false, "合并已变化，请刷新后重试")
+        return null
     }
 
     /** 冲突列表，读失败返回 null（OCR #825）：失败折叠成空会误报「没有冲突文件」。 */
@@ -943,7 +989,11 @@ object Git {
         env: LinuxEnv,
         root: File,
         file: String,
-    ): Result = run(env, root, listOf("--literal-pathspecs", "add", "--", file))
+        expectedMerge: MergeState? = null,
+    ): Result {
+        validateExpectedMerge(env, root, expectedMerge)?.let { return it }
+        return run(env, root, listOf("--literal-pathspecs", "add", "--", file))
+    }
 
     /**
      * 批量标记已解决（OCR #825）：逐文件 add 每个都起一次 proot+git，
@@ -953,7 +1003,9 @@ object Git {
         env: LinuxEnv,
         root: File,
         files: List<String>,
+        expectedMerge: MergeState? = null,
     ): Result {
+        validateExpectedMerge(env, root, expectedMerge)?.let { return it }
         if (files.isEmpty()) return Result(true, "")
         var last = Result(true, "")
         for (chunk in files.chunked(64)) {
@@ -968,9 +1020,13 @@ object Git {
         env: LinuxEnv,
         root: File,
         expectedHead: String? = null,
+        expectedMerge: MergeState? = null,
     ): Result {
         // 详情可能已过期（例如在另一个标签中中止了合并），不能误做一次普通提交。
         val merge = mergeStateOrNull(env, root) ?: return Result(false, "读取合并状态失败")
+        if (expectedMerge != null && !merge.sameMergeIdentity(expectedMerge)) {
+            return Result(false, "合并已变化，请刷新后重试")
+        }
         if (!merge.canFinish) return Result(false, "合并已结束或仍有未解决的冲突")
         if (expectedHead != null && merge.head != expectedHead) return Result(false, "合并已变化，请刷新后重试")
         return run(env, root, listOf("commit", "--no-edit"))
@@ -985,11 +1041,13 @@ object Git {
         root: File,
         file: String,
         ours: Boolean,
+        expectedMerge: MergeState? = null,
     ): Result {
+        validateExpectedMerge(env, root, expectedMerge)?.let { return it }
         val side = if (ours) "--ours" else "--theirs"
         val checkout = run(env, root, listOf("--literal-pathspecs", "checkout", side, "--", file))
         if (!checkout.ok) return checkout
-        return addFile(env, root, file)
+        return addFile(env, root, file, expectedMerge)
     }
 
     /** 读冲突文件的内容，用于在页面上直接看冲突段。 */

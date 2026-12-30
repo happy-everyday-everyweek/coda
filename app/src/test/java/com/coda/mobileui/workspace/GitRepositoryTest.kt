@@ -274,6 +274,83 @@ class GitRepositoryTest {
     }
 
     @Test
+    fun staleAbortCannotAbortAReplacementMergeWithTheSameSource() {
+        diverge()
+        assertFalse(Git.merge(env, repo, "side", false).ok)
+        page.onShown()
+        drain()
+        val staleAbort = actions().getValue("中止合并")
+
+        git("merge", "--abort")
+        git("checkout", "-b", "release")
+        assertFalse(Git.merge(env, repo, "side", false).ok)
+        File(project, "a").writeText("resolved replacement\n")
+        git("add", "project/a")
+        val replacementHead = git("rev-parse", "HEAD")
+        staleAbort()
+        drain()
+
+        assertEquals(replacementHead, git("rev-parse", "HEAD"))
+        assertEquals(git("rev-parse", "side"), git("rev-parse", "MERGE_HEAD"))
+        assertEquals("M  project/a", git("status", "--porcelain"))
+        assertEquals("resolved replacement\n", File(project, "a").readText())
+    }
+
+    @Test
+    fun staleFileResolutionCannotTouchAReplacementMergeWithTheSameSourceAndFile() {
+        diverge()
+        assertFalse(Git.merge(env, repo, "side", false).ok)
+        page.onShown()
+        drain()
+        actions().getValue("手动处理")()
+        drain()
+        pages.state.keys.getValue("f:project/a")()
+        drain()
+        val staleOurs = pages.state.keys.getValue("ours")
+
+        git("merge", "--abort")
+        git("checkout", "-b", "release")
+        assertFalse(Git.merge(env, repo, "side", false).ok)
+        val file = File(project, "a")
+        file.writeText("replacement resolution\n")
+        val before = file.readText()
+        staleOurs()
+        drain()
+
+        assertEquals(before, file.readText())
+        assertEquals("UU project/a", git("status", "--porcelain"))
+        assertEquals(git("rev-parse", "side"), git("rev-parse", "MERGE_HEAD"))
+    }
+
+    @Test
+    fun staleCompletionCannotFinishTheSameSourceOnAnotherTargetBranch() {
+        git("checkout", "-b", "side")
+        File(repo, "sibling").writeText("side\n")
+        git("commit", "-am", "side")
+        git("checkout", "main")
+        File(project, "a").writeText("main\n")
+        git("commit", "-am", "main")
+        git("merge", "--no-ff", "--no-commit", "side")
+
+        page.onShown()
+        drain()
+        actions().getValue("手动处理")()
+        drain()
+        val staleCommit = pages.state.keys.getValue("commit")
+
+        git("merge", "--abort")
+        git("checkout", "-b", "release")
+        git("merge", "--no-ff", "--no-commit", "side")
+        val replacementHead = git("rev-parse", "HEAD")
+        staleCommit()
+        drain()
+
+        assertEquals(replacementHead, git("rev-parse", "HEAD"))
+        assertEquals(git("rev-parse", "side"), git("rev-parse", "MERGE_HEAD"))
+        assertEquals("M  sibling", git("status", "--porcelain"))
+    }
+
+    @Test
     fun completionForPreviousMergeCannotFinishADifferentMerge() {
         diverge()
         git("checkout", "-b", "other")
