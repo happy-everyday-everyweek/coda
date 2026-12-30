@@ -1,6 +1,7 @@
 package com.coda.mobileui.workspace
 
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
 import java.io.File
@@ -18,6 +19,8 @@ object Git {
 
     private val repositoryLocks = mutableMapOf<File, RepositoryLock>()
 
+    private fun File.canonicalOrAbsolute(): File = runCatching { canonicalFile }.getOrElse { absoluteFile.normalize() }
+
     /**
      * 交给后台线程的完整操作。锁不能只包住单条命令：例如 [mergeInto] 的 checkout 和
      * merge 之间不允许另一页切分支。读也要串行（status 会拿 index.lock）。
@@ -27,11 +30,10 @@ object Git {
         root: File,
         work: () -> T,
     ): () -> T = {
-        // 子目录与仓库根共享 HEAD；未初始化时用工作区本身，init 前后仍是同一把锁。
-        val canonical = root.canonicalFile
-        val key =
-            generateSequence(canonical) { it.parentFile }
-                .firstOrNull { File(it, ".git").exists() } ?: canonical
+        // linked worktree 各有 HEAD，但共享 refs 和 config；用公共目录而非工作树作键。
+        // 未初始化时预用将要创建的 .git，确保 init 前后仍是同一把锁。
+        val canonical = root.canonicalOrAbsolute()
+        val key = GitWorkspace.commonDir(canonical)?.canonicalOrAbsolute() ?: File(canonical, ".git")
         val lock =
             synchronized(repositoryLocks) {
                 // 等待者也计数，避免持有者退出时删掉仍有线程在等的锁。
