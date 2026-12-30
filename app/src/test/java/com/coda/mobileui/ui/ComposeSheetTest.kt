@@ -182,6 +182,30 @@ class ComposeSheetTest {
     }
 
     @Test
+    fun dismissalWaitsForTheActualSpringNotWallClockTime() {
+        val activity = launch()
+        var dismissed = 0
+        val sheet = ComposeCodaSheet(activity).title("面板").onDismiss { dismissed++ }
+        sheet.show()
+        layout(activity)
+        composeRule.mainClock.autoAdvance = false
+        try {
+            sheet.dismiss()
+            composeRule.mainClock.advanceTimeBy(64)
+            // 只推进主线程定时器，不推进 Compose 帧；固定 postDelayed 会提前销毁浮层。
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
+            assertEquals(0, dismissed)
+            assertNotNull(overlayView(activity))
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+        // 交还帧时钟后由 Compose 驱动到真正空闲，不假定 spring 的毫秒数。
+        settle()
+        assertEquals(1, dismissed)
+        assertTrue(overlayView(activity) == null)
+    }
+
+    @Test
     fun rejectsLateResultsBeforeDismissCallbackAndWhenHostFinishes() {
         val activity = launch()
         val sheet = ComposeCodaSheet(activity)

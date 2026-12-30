@@ -7,39 +7,21 @@ import android.animation.ValueAnimator
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.coda.mobileui.R
 import java.util.WeakHashMap
+import com.coda.mobileui.Motion as AppMotion
 
-/**
- * 工作区统一的动效语言。
- *
- * 数值全部对齐抽屉展开那一套：缓动 PathInterpolator(0.2, 0, 0, 1)，快起慢收。
- * 时长分四档，任何新加的交互动效都应该从这里取，避免每处各写一个数字。
- */
+/** 工作区保留语义别名供页面与旧 View 助手使用；曲线和时长只在 [AppMotion] 定义。 */
 internal object Motion {
-    /** 按下、松开这类即时反馈。 */
-    const val TAP_MS = 90L
+    const val TAP_MS = AppMotion.TAP
+    const val SETTLE_MS = AppMotion.QUICK
+    const val PANEL_MS = AppMotion.STANDARD
+    const val LARGE_MS = AppMotion.EMPHASIZED
 
-    /** 回弹、状态切换。 */
-    const val SETTLE_MS = 140L
-
-    /** 面板进出、内容替换。 */
-    const val PANEL_MS = 200L
-
-    /** 大面板展开这类幅度较大的动作。 */
-    const val LARGE_MS = 260L
-
-    /** 标准缓动，与抽屉展开一致。 */
-    val standard: TimeInterpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-
-    /**
-     * 回弹用的缓动：起步比 standard 更快、收尾更长，视觉上与 standard 可区分。
-     * 原先控制点与 standard 完全一致，传 settle 与传 standard 没有任何差别（#542）。
-     */
-    val settle: TimeInterpolator = PathInterpolator(0.05f, 0.7f, 0.1f, 1f)
+    val standard: TimeInterpolator get() = AppMotion.M3_STANDARD
+    val settle: TimeInterpolator get() = AppMotion.emphasizedDecelerate
 }
 
 // 按下反馈的按视图状态。用弱引用表而不是 tag：tag 的键必须是资源 id，本文件外
@@ -183,8 +165,7 @@ private fun releasePress(v: View) {
                     v.setTag(R.id.coda_press_settling, null)
                 }
             },
-        )
-        .start()
+        ).start()
     if (v is ViewGroup) {
         fadeContent(v, 1f, Motion.SETTLE_MS, recordBaseline = false)
     }
@@ -256,7 +237,7 @@ private fun View.clearAnimatorListener() {
  */
 internal fun TextView.crossFadeText(
     newText: CharSequence,
-    duration: Long = 110L,
+    duration: Long = Motion.TAP_MS,
 ) {
     // 先取消再比较（OCR high）：text==newText 早退时，在途 crossFade 的取消
     // 闭包仍会在之后把旧的 newText 写进来并胜出。先 cancel 冲掉挂起的
@@ -341,7 +322,7 @@ internal fun View.enterFrom(
         .alpha(1f)
         .translationY(0f)
         .setDuration(duration)
-        .setInterpolator(Motion.standard)
+        .setInterpolator(AppMotion.standardDecelerate)
         .setListener(
             object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -365,7 +346,7 @@ private val exitingViews = WeakHashMap<View, Boolean>()
 /** 视图淡出并轻微位移后退场，结束后执行 [after]。 */
 internal fun View.exitTo(
     offsetYPx: Float,
-    duration: Long = Motion.SETTLE_MS,
+    duration: Long = AppMotion.EXIT,
     after: (() -> Unit)? = null,
 ) {
     // 已在退场中：不重启动画、不再 fire，等第一次退场收尾即可。
@@ -388,7 +369,7 @@ internal fun View.exitTo(
         .alpha(0f)
         .translationY(offsetYPx)
         .setDuration(duration)
-        .setInterpolator(Motion.standard)
+        .setInterpolator(AppMotion.standardAccelerate)
         .setListener(
             object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {

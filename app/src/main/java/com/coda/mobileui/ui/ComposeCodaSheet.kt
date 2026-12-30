@@ -9,9 +9,10 @@ import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -81,16 +82,18 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
-import com.coda.mobileui.Motion
 import com.coda.mobileui.R
 import com.coda.mobileui.core.AppLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import android.view.ViewGroup.LayoutParams as ViewLayoutParams
 import androidx.compose.ui.semantics.dismiss as dismissAction
@@ -286,6 +289,8 @@ class ComposeCodaSheet(
     // DisposeOnDetachedFromWindow 只释放组合，不会派发业务清理。观察到退出动画真正结束为止。
     private val destroyObserver =
         LifecycleEventObserver { _, event ->
+            // 进入后台后没有帧时钟，已开始的退出不能一直占有窗口和清理回调。
+            if (event == Lifecycle.Event.ON_STOP && !isShowing) finishDismiss()
             if (event == Lifecycle.Event.ON_DESTROY) finishDismiss(destroyed = true)
         }
 
@@ -579,12 +584,13 @@ class ComposeCodaSheet(
             finishDismiss()
             return
         }
-        handler.postDelayed(
-            {
+        // 正常关闭由组合在面板、遮罩都结束后收尾（含系统动画倍率）。尚未组合或
+        // 宿主已停帧时没有可播放的过渡，仍异步派发以保持 dismiss 的回调顺序。
+        if (dockState == null || overlay?.isShown != true || hostLifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == false) {
+            handler.post {
                 if (shouldApplyDismiss(myGen, generationState.value)) finishDismiss()
-            },
-            Motion.STANDARD,
-        )
+            }
+        }
     }
 
     private fun installBackCallback() {
@@ -638,7 +644,8 @@ class ComposeCodaSheet(
 
         // 停靠状态挂在这里而不是换页的 key 里：navigate 只重置面板内部，停靠进度保留。
         val scope = rememberCoroutineScope()
-        val dock = remember(scope) { DockState(scope) }
+        val settleSpec = CodaMotion.fastSpatialSpec<Float>()
+        val dock = remember(scope, settleSpec) { DockState(scope, settleSpec) }
         DisposableEffect(dock) {
             dockState = dock
             onDispose { if (dockState === dock) dockState = null }
@@ -646,18 +653,23 @@ class ComposeCodaSheet(
         // 入场/退场进度：用 Animatable 从 0 起播。show() 在 ComposeView 首次组合前就把
         // visibleState 置 true，animateFloatAsState 会直接以 1f 为初值，入场动画永不播放
         // （OCR medium）；从 0 起播才能让面板从下方升起、遮罩淡入。
-        val visibilityAnim = remember { Animatable(0f) }
-        LaunchedEffect(visible) {
-            visibilityAnim.animateTo(
-                targetValue = if (visible) 1f else 0f,
-                animationSpec = tween(Motion.STANDARD.toInt(), easing = MotionM3),
-            )
+        val panel = remember { Animatable(0f) }
+        val scrim = remember { Animatable(0f) }
+        val slideSpec = CodaMotion.defaultSpatialSpec<Float>()
+        val fadeSpec = CodaMotion.defaultEffectsSpec<Float>()
+        val myGen = generationState.value
+        LaunchedEffect(visible, slideSpec, fadeSpec) {
+            val target = if (visible) 1f else 0f
+            coroutineScope {
+                launch { scrim.animateTo(target, fadeSpec) }
+                panel.animateTo(target, slideSpec)
+            }
+            if (!visible && shouldApplyDismiss(myGen, generationState.value)) finishDismiss()
         }
-        val visibility = { visibilityAnim.value }
         Box(Modifier.fillMaxSize()) {
             // 遮罩：点击关闭。模糊生效时用 backdrop 模糊背后的页面再叠浅压暗，否则纯色。
             Scrim(
-                visibility = visibility,
+                visibility = { scrim.value.coerceIn(0f, 1f) },
                 appearance = scrimModifier,
                 onDismissRequest = { dismiss() },
             )
@@ -670,7 +682,7 @@ class ComposeCodaSheet(
             ) {
                 // 面板本身不随换页重建；只让 AnimatedContent 按 navKey 切换内容与过渡。
                 SheetPanel(
-                    visibility = visibility,
+                    visibility = { panel.value.coerceIn(0f, 1f) },
                     spec = spec,
                     compact = compact,
                     dock = dock,
@@ -715,6 +727,7 @@ class ComposeCodaSheet(
      */
     private class DockState(
         private val scope: CoroutineScope,
+        private val settleSpec: FiniteAnimationSpec<Float>,
     ) {
         var dockProgress by mutableFloatStateOf(0f)
         var dragOffset by mutableFloatStateOf(0f)
@@ -737,7 +750,9 @@ class ComposeCodaSheet(
             if (target == start && offset == 0f) return
             settling =
                 scope.launch {
-                    animate(0f, 1f, animationSpec = tween(Motion.STANDARD.toInt(), easing = MotionM3)) { fraction, _ ->
+                    animate(0f, 1f, animationSpec = settleSpec) { value, _ ->
+                        // spring 允许轻微过冲，圆角、内边距和拖动基准只接受有效停靠范围。
+                        val fraction = value.coerceIn(0f, 1f)
                         dockProgress = start + (target - start) * fraction
                         dragOffset = offset * (1f - fraction)
                     }
@@ -759,6 +774,9 @@ class ComposeCodaSheet(
         invoke: (ComposeCodaSheet.() -> Unit) -> Unit,
     ) {
         val density = LocalDensity.current
+        val pageSlide = CodaMotion.fastSpatialSpec<IntOffset>()
+        val pageResize = CodaMotion.defaultSpatialSpec<IntSize>()
+        val pageFade = CodaMotion.fastEffectsSpec<Float>()
         val pageDirection = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
 
         fun dp(v: Float): Float = v * density.density
@@ -923,14 +941,9 @@ class ComposeCodaSheet(
                         // 等原地更新字段时直接更新内容，不闪一次换页过渡。
                         contentKey = { it.navKey },
                         transitionSpec = {
-                            (
-                                fadeIn(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
-                                    slideInHorizontally(tween(Motion.STANDARD.toInt(), easing = MotionM3)) { pageDirection * it / 14 }
-                            ) togetherWith
-                                (
-                                    fadeOut(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
-                                        slideOutHorizontally(tween(Motion.QUICK.toInt(), easing = MotionM3)) { -pageDirection * it / 14 }
-                                )
+                            val enter = fadeIn(pageFade) + slideInHorizontally(pageSlide) { pageDirection * it / 14 }
+                            val exit = fadeOut(pageFade) + slideOutHorizontally(pageSlide) { -pageDirection * it / 14 }
+                            (enter togetherWith exit).using(SizeTransform { _, _ -> pageResize })
                         },
                         label = "sheetPage",
                         modifier = contentModifier,

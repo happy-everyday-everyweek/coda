@@ -2,35 +2,26 @@ package com.coda.mobileui
 
 import android.view.animation.Interpolator
 import android.view.animation.PathInterpolator
+import androidx.compose.animation.core.CubicBezierEasing
 
 /**
- * 动效 token，取自 dsh-Go 的 AppMotion（ccch1mneyyy/dsh-Go，19k stars）。
- *
- * 原则是「安静、短、跟手」：反馈类 ≤160ms，结构类 240–340ms。
- * 抽屉、胶囊这类跟手后落位的运动用 glide（iOS 式长尾减速），
- * 不用线性插值——线性走完会显得生硬，尾部也没有缓慢收住的感觉。
- *
- * 曲线统一用平台自带的 [PathInterpolator]：它从 API 21 起可用，而本应用
- * `minSdk = 26`（见 app/build.gradle.kts），不存在低版本设备在首次触摸时
- * 触发 NoClassDefFoundError 的可能（OCR #886 的担心在本工程不成立），
- * 因此不需要再引 androidx 的兼容实现。
+ * 固定时长的 View 动画及仍需 tween 的兼容入口，对齐 Material3 1.4.0 MotionTokens。
+ * Compose 组件优先读主题的 [com.coda.mobileui.ui.CodaMotion]，不拿时长猜 spring 何时结束。
  */
 object Motion {
-    /** 淡入淡出、图标切换。 */
-    const val QUICK = 160L
+    const val TAP = 100L // Short2
+    const val QUICK = 150L // Short3
+    const val EXIT = 200L // Short4
+    const val STANDARD = 250L // Medium1
+    const val EMPHASIZED = 350L // Medium3
+    const val EXTRA_LONG = 1000L // ExtraLong4
 
-    /** 小块展开收起、列表项进出。 */
-    const val STANDARD = 240L
+    /** standard：Compose 与 View 共用一个 cubic-bezier，避免两套控制点漂移。 */
+    val standardEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+    val M3_STANDARD: Interpolator = Interpolator(standardEasing::transform)
 
-    /** 抽屉落位、胶囊变形。 */
-    const val EMPHASIZED = 340L
-
-    /** 旧版 Material(M2) fast-out-slow-in：cubic-bezier(.4, 0, .2, 1)。 */
-    val STD: Interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
-
-    /** M3 standard：cubic-bezier(.2, 0, 0, 1)。 */
-    val M3_STANDARD: Interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
-
-    /** 跟手后落位：cubic-bezier(.32, .72, 0, 1)，长尾减速。 */
-    val GLIDE: Interpolator = PathInterpolator(0.32f, 0.72f, 0f, 1f)
+    /** 入场减速、退场加速，强调减速用于松手落位。仅在 View 端初始化平台对象。 */
+    val standardDecelerate: Interpolator by lazy { PathInterpolator(0f, 0f, 0f, 1f) }
+    val standardAccelerate: Interpolator by lazy { PathInterpolator(0.3f, 0f, 1f, 1f) }
+    val emphasizedDecelerate: Interpolator by lazy { PathInterpolator(0.05f, 0.7f, 0.1f, 1f) }
 }

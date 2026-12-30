@@ -126,23 +126,24 @@ object CornerDotsModel {
     /**
      * `evaluateHubTransition(state, direction, progress, seamPhase)`：
      * OUT 把 seamPhase 处的姿态收拢到 HUB（easeInOutCubic）；IN 从 HUB 展开到 phase 0
-     * 处的姿态（easeOutCubic）。progress 钳制在 [0, 1]。
+     * 处的姿态（easeOutCubic）。progress 钳制在 [0, 1]；渲染层可用主题的 [easing] 代替参考曲线。
      */
     fun evaluateHubTransition(
         state: CornerDotsState,
         direction: CornerDotsHubDirection,
         progress: Double,
         seamPhase: Double = 0.0,
+        easing: ((Double) -> Double)? = null,
     ): List<CornerDotSample> {
         val t = min(1.0, max(0.0, progress))
         return when (direction) {
             CornerDotsHubDirection.OUT -> {
-                val e = easeInOutCubic(t)
+                val e = easing?.invoke(t) ?: easeInOutCubic(t)
                 evaluateState(state, seamPhase).map { lerpSample(it, HUB, e) }
             }
 
             CornerDotsHubDirection.IN -> {
-                val e = easeOutCubic(t)
+                val e = easing?.invoke(t) ?: easeOutCubic(t)
                 evaluateState(state, 0.0).map { lerpSample(HUB, it, e) }
             }
         }
@@ -353,6 +354,8 @@ object CornerDotsModel {
  *
  * 时间单位：秒。相位 `phase` 为展开后的循环位置；OUT 期间冻结在 seam，IN 期间为 0。
  * 不确定值：非有限 speed 被忽略；非有限 dt 视为 0。
+ * 默认参数复现参考模型；[CornerDots] 为 HUB 两段提供主题 spring 的实际时长和采样函数，
+ * 六态循环轨迹、seam 与速度倍率不变。
  */
 class CornerDotsMachine(
     initial: CornerDotsState = CornerDotsState.DEFAULT,
@@ -361,6 +364,7 @@ class CornerDotsMachine(
     outDuration: Double = 0.18,
     inDuration: Double = 0.22,
     reducedMotion: Boolean = false,
+    private val hubEasing: ((Double) -> Double)? = null,
     private val onStateChange: (CornerDotsState) -> Unit = {},
     private val onPhaseChange: (CornerDotsTransitionPhase) -> Unit = {},
 ) {
@@ -502,7 +506,7 @@ class CornerDotsMachine(
                     } else {
                         CornerDotsHubDirection.IN
                     }
-                CornerDotsModel.evaluateHubTransition(state, direction, progress, phase)
+                CornerDotsModel.evaluateHubTransition(state, direction, progress, phase, hubEasing)
             }
         // Kotlin 的 sortedBy 是稳定排序（Timsort），与 JS Array.prototype.sort 的稳定语义一致：
         // rx 相同的点保持原顺序。

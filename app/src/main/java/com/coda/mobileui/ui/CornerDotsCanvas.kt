@@ -9,6 +9,8 @@ import android.provider.Settings
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.TargetBasedAnimation
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LocalContentColor
@@ -87,15 +89,22 @@ fun CornerDots(
 ) {
     // 非正 / 非有限（NaN、Infinity）的倍率退回 1；过小的值由 machine.setSpeed 抬到 0.05。
     val safeSpeed = if (speed.isFinite() && speed > 0f) speed.toDouble() else 1.0
+    val hubSpec = CodaMotion.fastSpatialSpec<Float>()
     val machine =
-        remember {
+        remember(hubSpec) {
+            // 直接按状态机时钟采样，不再启动第二个动画循环；暂停、调速、减少动画仍由原时钟控制。
+            val hub = TargetBasedAnimation(hubSpec, Float.VectorConverter, 0f, 1f)
+            val seconds = hub.durationNanos / 1e9
             CornerDotsMachine(
                 initial = state,
                 speed = safeSpeed,
                 transitionMode = transitionMode,
+                outDuration = seconds,
+                inDuration = seconds,
+                hubEasing = { t -> hub.getValueFromNanos((t * hub.durationNanos).toLong()).coerceIn(0f, 1f).toDouble() },
             )
         }
-    var pose by remember { mutableStateOf(machine.currentPose()) }
+    var pose by remember(machine) { mutableStateOf(machine.currentPose()) }
 
     // ---- 系统「移除动画」：Settings.Global.ANIMATOR_DURATION_SCALE == 0 视为 reduced ----
     val systemReducedMotion = rememberSystemReducedMotion()
@@ -103,7 +112,7 @@ fun CornerDots(
 
     // 参数同步：speed / transitionMode 变化时更新状态机（transitionMode 只影响下一次过渡），
     // 并把当前姿态刷到界面（静止帧可能因 reducedMotion 切换而立刻变化）。
-    LaunchedEffect(speed, transitionMode) {
+    LaunchedEffect(machine, speed, transitionMode) {
         machine.setSpeed(safeSpeed)
         machine.setTransitionMode(transitionMode)
         pose = machine.currentPose()
@@ -111,14 +120,14 @@ fun CornerDots(
 
     // reducedMotion 跟随系统设置与 respectReducedMotion 变化。开启时状态机立刻切到静态帧
     // （phase 0、loop、清空队列，排队的下一状态直接生效）；关闭时恢复动画语义，由循环继续推进。
-    LaunchedEffect(reducedMotion) {
+    LaunchedEffect(machine, reducedMotion) {
         machine.setReducedMotion(reducedMotion)
         pose = machine.currentPose()
     }
 
     // 状态变化：reducedMotion 时 setState 直接显示新状态的静态帧；动画模式下排队到下一个
     // seam 再经 hub / cut 过渡（过渡本身由帧循环的 step 推进）。
-    LaunchedEffect(state) {
+    LaunchedEffect(machine, state) {
         machine.setState(state)
         pose = machine.currentPose()
     }
@@ -299,10 +308,11 @@ private class CornerDotsWindow(
     override fun onViewAttachedToWindow(v: View) {
         val observer = v.viewTreeObserver
         // API 26–33 恢复可见时由首个 pre-draw 唤醒；也覆盖宿主/祖先 View 从隐藏恢复。
-        val preDraw = ViewTreeObserver.OnPreDrawListener {
-            if (!visible) refresh()
-            true
-        }
+        val preDraw =
+            ViewTreeObserver.OnPreDrawListener {
+                if (!visible) refresh()
+                true
+            }
         observer.addOnPreDrawListener(preDraw)
         val removeWindowListener =
             if (Build.VERSION.SDK_INT >= 34) {

@@ -20,7 +20,7 @@
   而不是降低窗口表面 alpha。
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:interpolator/fast_out_slow_in">
+    android:interpolator="@interpolator/coda_standard_decelerate">
     <scale
         android:duration="@integer/motion_standard"
         android:fromXScale="1.0"

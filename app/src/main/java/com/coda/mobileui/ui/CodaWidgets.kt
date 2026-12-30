@@ -3,7 +3,6 @@ package com.coda.mobileui.ui
 import android.content.Context
 import android.util.Log
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -127,12 +126,12 @@ import kotlin.math.roundToInt
  * 约定：
  * - 颜色优先取 MaterialTheme.colorScheme（CodaTheme 已把种子色色板 / 动态取色 / 预设主色
  *   映射进 ColorScheme），成功等 M3 未定义的状态色复用应用的明暗资源；
- * - 动画时长沿用 [Motion] 的三档，自定义控件与面板过渡统一用 [MotionM3]；
+ * - 有限动画按几何/视觉属性取 [CodaMotion]；只有匀速旋转使用线性循环；
  * - 尺寸用 dp、字号用 sp（跟随系统 fontScale，与 BaseActivity 的字体档位一致）。
  */
 
-/** Material3 standard 曲线 cubic-bezier(.2, 0, 0, 1)，与 View 版 PathInterpolator 同曲线。 */
-internal val MotionM3: CubicBezierEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+/** 仍使用固定时长的页面兼容入口，标准曲线只在全局 [Motion] 定义。 */
+internal val MotionM3 = Motion.standardEasing
 
 /** 没有外部尺寸约束时给组件一个默认尺寸（与旧 View 的 wrap_content 测量结果一致；StatusMark 等仍在用）。 */
 internal fun Modifier.defaultSize(size: androidx.compose.ui.unit.Dp): Modifier =
@@ -211,8 +210,8 @@ fun StatusMark(
     val running = status == "running"
     val showCheck = status == "done"
     val showCross = status == "failed" || status == "cancelled"
-    val morph = tween<Float>(Motion.STANDARD.toInt(), easing = MotionM3)
-    val fade = tween<Float>(Motion.QUICK.toInt(), easing = MotionM3)
+    val morph = CodaMotion.fastSpatialSpec<Float>()
+    val fade = CodaMotion.fastEffectsSpec<Float>()
     val mode by animateFloatAsState(if (solid) 1f else 0f, morph, label = "status-mode")
     val arc by animateFloatAsState(if (running) StatusMark.ARC else 1f, morph, label = "status-arc")
     val ringAlpha by animateFloatAsState(if (solid) 1f else StatusMark.MUTED, fade, label = "status-ring")
@@ -222,15 +221,15 @@ fun StatusMark(
         fade,
         label = "status-fill",
     )
-    val glyphColor by animateColorAsState(targetColor, tween(Motion.QUICK.toInt(), easing = MotionM3), label = "status-color")
-    val checkP by animateFloatAsState(if (showCheck) 1f else 0f, if (showCheck) morph else fade, label = "status-check")
-    val crossP by animateFloatAsState(if (showCross) 1f else 0f, if (showCross) morph else fade, label = "status-cross")
+    val glyphColor by animateColorAsState(targetColor, CodaMotion.fastEffectsSpec(), label = "status-color")
+    val checkP by animateFloatAsState(if (showCheck) 1f else 0f, morph, label = "status-check")
+    val crossP by animateFloatAsState(if (showCross) 1f else 0f, morph, label = "status-cross")
     val spin =
         if (running) {
             rememberInfiniteTransition(label = "status-mark-spin").animateFloat(
                 initialValue = 0f,
                 targetValue = 360f,
-                animationSpec = infiniteRepeatable(animation = tween(1100, easing = LinearEasing)),
+                animationSpec = infiniteRepeatable(animation = tween(Motion.EXTRA_LONG.toInt(), easing = LinearEasing)),
                 label = "status-mark-angle",
             )
         } else {
@@ -437,26 +436,14 @@ fun SendModeStrip(
     state: SendModeState,
     modifier: Modifier = Modifier,
 ) {
-    val appear by animateFloatAsState(
-        targetValue = if (state.visible) 1f else 0f,
-        animationSpec =
-            tween(
-                durationMillis = if (state.visible) Motion.STANDARD.toInt() else Motion.QUICK.toInt(),
-                easing = MotionM3,
-            ),
-        label = "send-mode-appear",
-    )
+    val target = if (state.visible) 1f else 0f
+    val appear by animateFloatAsState(target, CodaMotion.fastEffectsSpec(), label = "send-mode-appear")
+    val lift by animateFloatAsState(target, CodaMotion.fastSpatialSpec(), label = "send-mode-lift")
     if (appear <= 0.001f) return
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
     val textColor = MaterialTheme.colorScheme.onSurface
     val dimTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-    // 高亮位置随选中项平滑移动（拖动时 selectedIndex 直接变，下方状态动画紧跟，不被回写）。
-    val animatedIndex by animateFloatAsState(
-        targetValue = state.selectedIndex.toFloat(),
-        animationSpec = tween(durationMillis = Motion.STANDARD.toInt(), easing = MotionM3),
-        label = "send-mode-index",
-    )
     // 各点依次浮现：出现进度过 25% 后逐行显出；淡入时整体上移 12dp。
     val reveal = ((appear - 0.25f) / 0.75f).coerceIn(0f, 1f)
 
@@ -464,13 +451,17 @@ fun SendModeStrip(
         modifier
             .width(SendModeView.WIDTH_DP.dp)
             .height(SendModeView.HEIGHT_DP.dp)
-            .padding(top = ((1f - appear) * 12f).dp)
+            .padding(top = ((1f - lift.coerceIn(0f, 1f)) * 12f).dp)
             .alpha(appear),
         verticalArrangement = Arrangement.Top,
         horizontalAlignment = Alignment.End,
     ) {
         SendModeView.MODES.forEachIndexed { index, label ->
-            val near = (1f - abs(index - animatedIndex)).coerceIn(0f, 1f)
+            // 命中和字重立即跟手；只动画各行自身的颜色/半径，不扫过未选中的中间行。
+            val selected = index == state.selectedIndex
+            val highlight = if (selected) 1f else 0f
+            val near by animateFloatAsState(highlight, CodaMotion.fastEffectsSpec(), label = "send-mode-highlight")
+            val grow by animateFloatAsState(highlight, CodaMotion.fastSpatialSpec(), label = "send-mode-radius")
             val rowReveal = (reveal * SendModeView.MODES.size - index).coerceIn(0f, 1f)
             Row(
                 Modifier
@@ -482,7 +473,7 @@ fun SendModeStrip(
                     text = label,
                     color = lerp(dimTextColor, textColor, near),
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (near > 0.5f) FontWeight.Bold else FontWeight.Medium,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.End,
@@ -498,7 +489,7 @@ fun SendModeStrip(
                         .onGloballyPositioned { state.placeRow(index, it.boundsInWindow()) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    SendModeDot(near = near, accent = accent, onAccent = onAccent, textColor = textColor)
+                    SendModeDot(near, grow, accent, onAccent, textColor)
                 }
             }
         }
@@ -510,6 +501,7 @@ fun SendModeStrip(
 @Suppress("FunctionName")
 private fun SendModeDot(
     near: Float,
+    grow: Float,
     accent: Color,
     onAccent: Color,
     textColor: Color,
@@ -519,7 +511,7 @@ private fun SendModeDot(
         if (near > 0.02f) {
             // 高亮点：位置与大小随动画过渡，用主题主色
             val small = 5.5.dp.toPx()
-            val radius = small + (13.dp.toPx() - small) * near
+            val radius = small + (13.dp.toPx() - small) * grow
             drawCircle(accent.copy(alpha = near), radius = radius, center = c)
             if (near > 0.6f) {
                 val arrowAlpha = ((near - 0.6f) / 0.4f).coerceIn(0f, 1f)
@@ -588,11 +580,9 @@ fun StrengthSlider(
     val touchMin = dimensionResource(R.dimen.touch_min)
     val starColor = MaterialTheme.colorScheme.onPrimary
     // 保留 Max 档的星点，但只在切换时短暂绽开，停稳后不再持续调度帧或创建粒子协程。
-    val stars by animateFloatAsState(
-        targetValue = if (enabled && safeLevel == maxLevel) 1f else 0f,
-        animationSpec = tween(Motion.EMPHASIZED.toInt(), easing = MotionM3),
-        label = "strength-stars",
-    )
+    val target = if (enabled && safeLevel == maxLevel) 1f else 0f
+    val stars by animateFloatAsState(target, CodaMotion.fastSpatialSpec(), label = "strength-stars")
+    val opacity by animateFloatAsState(target, CodaMotion.fastEffectsSpec(), label = "strength-stars-alpha")
     Slider(
         value = safeLevel.toFloat(),
         onValueChange = { value ->
@@ -628,7 +618,7 @@ fun StrengthSlider(
                 modifier =
                     Modifier.drawWithContent {
                         drawContent()
-                        if (enabled && safeLevel == maxLevel) drawStrengthStars(starColor, stars)
+                        if (enabled && safeLevel == maxLevel) drawStrengthStars(starColor.copy(alpha = 0.7f * opacity), stars)
                     },
             )
         },
@@ -642,14 +632,13 @@ private fun DrawScope.drawStrengthStars(
 ) {
     val cell = size.width / StrengthSliderView.LEVELS.lastIndex
     if (cell < 32.dp.toPx()) return
-    val ink = color.copy(alpha = 0.7f * progress)
     repeat(StrengthSliderView.LEVELS.lastIndex) { index ->
         val x = (index + 0.5f) * cell
         val dy = size.height * 0.18f * progress
         val dx = cell * 0.2f * progress
-        drawCircle(ink, 1.dp.toPx(), Offset(x - dx, center.y + dy))
-        drawCircle(ink, 1.5.dp.toPx(), Offset(x, center.y - dy))
-        drawCircle(ink, 0.8.dp.toPx(), Offset(x + dx, center.y))
+        drawCircle(color, 1.dp.toPx(), Offset(x - dx, center.y + dy))
+        drawCircle(color, 1.5.dp.toPx(), Offset(x, center.y - dy))
+        drawCircle(color, 0.8.dp.toPx(), Offset(x + dx, center.y))
     }
 }
 
@@ -1231,7 +1220,8 @@ fun ProgressLog(
 private fun rememberLogScrollState(state: ProgressLogState): ScrollState {
     val scroll = key(state) { rememberScrollState() }
     val tolerance = with(LocalDensity.current) { 8.dp.roundToPx() }
-    LaunchedEffect(scroll, tolerance) {
+    val followSpec = CodaMotion.fastSpatialSpec<Float>()
+    LaunchedEffect(scroll, tolerance, followSpec) {
         var previousMax = scroll.maxValue
         var following: Job? = null
         snapshotFlow { scroll.maxValue }.collect { max ->
@@ -1241,7 +1231,7 @@ private fun rememberLogScrollState(state: ProgressLogState): ScrollState {
             if (following?.isActive == true || (atBottom && !scroll.isScrollInProgress)) {
                 following?.cancel()
                 if (scroll.value < max) {
-                    following = launch { scroll.animateScrollTo(max, tween(Motion.STANDARD.toInt(), easing = MotionM3)) }
+                    following = launch { scroll.animateScrollTo(max, followSpec) }
                 }
             }
         }

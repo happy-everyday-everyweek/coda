@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -42,7 +41,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.coda.mobileui.Motion
 import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.core.ActorSnapshot
 import com.coda.mobileui.core.GlyphDraw
@@ -318,11 +316,13 @@ fun PetBar(
     DisposableEffect(state) {
         onDispose { state.cancelPendingDismiss?.invoke() }
     }
-    val bubbleAlpha by animateFloatAsState(
-        targetValue = if (state.bubbleVisible) 1f else 0f,
-        animationSpec = tween(durationMillis = Motion.QUICK.toInt()),
-        label = "pet-bubble",
-    )
+    val target = if (state.bubbleVisible) 1f else 0f
+    val bubbleAlpha =
+        if (state.reduceMotion) {
+            target
+        } else {
+            animateFloatAsState(target, CodaMotion.fastEffectsSpec(), label = "pet-bubble").value
+        }
     val scheme = MaterialTheme.colorScheme
     val tint = state.tint
     val bubbleBg =

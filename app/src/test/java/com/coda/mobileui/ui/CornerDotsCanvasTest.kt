@@ -10,6 +10,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.core.TargetBasedAnimation
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -588,9 +591,15 @@ class CornerDotsCanvasTest {
         observePoses { poses ->
             composeCornerDots { CornerDots(requested.value) }
             requested.value = CornerDotsState.CODE
-            // SEARCH 在约 333ms 到达首个 seam，OUT 持续 180ms。
+            // SEARCH 在约 333ms 到达首个 seam；收拢途中必须走 M3 Standard fastSpatial。
             advance(320)
-            val expected = CornerDotsMachine(initial = CornerDotsState.SEARCH)
+            val hub = TargetBasedAnimation(spring(0.9f, 1400f), Float.VectorConverter, 0f, 1f)
+            val expected =
+                CornerDotsMachine(
+                    initial = CornerDotsState.SEARCH,
+                    outDuration = hub.durationNanos / 1e9,
+                    hubEasing = { t -> hub.getValueFromNanos((t * hub.durationNanos).toLong()).toDouble() },
+                )
             expected.setState(CornerDotsState.CODE)
             repeat(poses.size) { expected.step(FRAME_STEP_MS / 1000.0) }
             assertEquals(CornerDotsTransitionPhase.OUT, expected.transitionPhase)
