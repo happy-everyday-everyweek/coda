@@ -668,6 +668,10 @@ object ProviderStore {
         return out
     }
 
+    private const val ACCOUNT_PREFIX = "account:"
+
+    private fun JSONObject.isAccountRule(): Boolean = optString("providerId").startsWith(ACCOUNT_PREFIX)
+
     fun parse(root: JSONObject): MutableList<Provider> {
         val out = mutableListOf<Provider>()
         val rules =
@@ -677,6 +681,9 @@ object ProviderStore {
                 ?.optJSONArray("providerRules") ?: return out
         for (i in 0 until rules.length()) {
             val r = rules.optJSONObject(i) ?: continue
+            // 固定账号是内核内置供应商的稀疏覆盖，不是可由 Android 编辑的 API Key 供应商。
+            // 不投影成 Provider，否则缺省的 access 和旁路元数据都会触发错误的旧版迁移。
+            if (r.isAccountRule()) continue
             val cfg = r.optJSONObject("config") ?: continue
             val api = cfg.optJSONObject("api")
             val models = mutableListOf<String>()
@@ -690,10 +697,12 @@ object ProviderStore {
             out +=
                 Provider(
                     id = r.optString("providerId"),
-                    name = r.optString("providerName").ifEmpty { r.optString("providerId") },
-                    apiType = api?.optString("type") ?: "openai-chat-completions",
-                    baseUrl = api?.optString("baseUrl") ?: "",
-                    apiKey = cfg.optJSONObject("access")?.optString("apiKey") ?: "",
+                    // 内核的稀疏字段可以缺省或显式为 null。optString 会把它们转为空串或字面量
+                    // “null”，写回 api.type 时会使整个配置不再符合内核的枚举约束。
+                    name = (r.opt("providerName") as? String).orEmpty().ifEmpty { r.optString("providerId") },
+                    apiType = (api?.opt("type") as? String) ?: "openai-chat-completions",
+                    baseUrl = (api?.opt("baseUrl") as? String).orEmpty(),
+                    apiKey = (cfg.optJSONObject("access")?.opt("apiKey") as? String).orEmpty(),
                     models = models,
                     // 老配置文件没有这两个字段：默认语言模型 + 手动添加，
                     // 保证升级后既有供应商表现不变。
@@ -830,25 +839,41 @@ object ProviderStore {
             saveLocked(ctx, providers)
         }
 
-    private fun saveLocked(
-        ctx: Context,
-        providers: List<Provider>,
-    ): Boolean {
-        val root = JSONObject()
-        root.put("schemaVersion", 1)
+    private fun JSONObject?.rules(key: String): List<JSONObject> {
+        val array = this?.optJSONArray(key) ?: return emptyList()
+        return (0 until array.length()).map { array.getJSONObject(it) }
+    }
+
+    // Provider 只是 Android 可编辑字段的投影。网关对账也会走写回路径，不能用这份
+    // 投影重建账号覆盖、默认选型和手动模型；只清除明确删除的普通供应商所关联的配置。
+    private fun encodeConfig(
+        previous: JSONObject,
+        persist: List<Provider>,
+    ): JSONObject {
         val config = JSONObject()
-        val order = JSONArray()
-        // 内置 provider 不落盘：它由 code 定义，写进配置会在升级后留下过期副本，
-        // 也会让用户以为能改能删。这里统一过滤掉。
-        val all = providers.filter { !isBuiltin(it) }
-        // ASR 与 LLM 分家：ASR 不进内核文件，避免转写模型被注册成聊天模型。
-        val asr = all.filter { it.kind == ProviderKind.ASR }
-        val persist = all.filter { it.kind == ProviderKind.LLM }
-        persist.forEach { order.put(it.id) }
-        config.put("providerOrder", order)
-        val prules = JSONArray()
+        val rules = previous.optJSONObject("providerConfigRules").rules("providerRules")
+        val (accounts, editable) = rules.partition { it.isAccountRule() }
+        val previousById = editable.associateBy { it.getString("providerId") }
+        val removed = previousById.keys - persist.map { it.id }
+        val order = linkedSetOf<String>()
+        previous.optJSONArray("providerOrder")?.let { old ->
+            for (i in 0 until old.length()) {
+                val id = old.getString(i)
+                if (id !in removed) order.add(id)
+            }
+        }
+        persist.forEach { order.add(it.id) }
+        config.put("providerOrder", JSONArray(order))
+        previous.optJSONObject("defaultModelSelection")?.let { selection ->
+            if (selection.getString("providerId") !in removed) config.put("defaultModelSelection", selection)
+        }
+        val prules = JSONArray(accounts)
         for (p in persist) {
             val r = JSONObject().put("providerId", p.id).put("providerName", p.name)
+            previousById[p.id]?.let { old ->
+                r.put("enabled", old.opt("enabled"))
+                r.put("templateId", old.opt("templateId"))
+            }
             // 这里不能写任何 Coda 扩展字段：内核的规则 schema 是 strict 的，
             // 多一个键就会让整份文件解析失败。分类信息写到旁路 meta（见 writeMeta）。
             val cfg = JSONObject()
@@ -864,12 +889,17 @@ object ProviderStore {
         }
         config.put("providerConfigRules", JSONObject().put("providerRules", prules))
 
-        val mrules = JSONArray()
+        val models = previous.optJSONObject("modelConfigRules")
+        val manual = models.rules("manualProviderModelRules").filterNot { it.getString("providerId") in removed }
+        val manualIds = manual.map { it.getString("providerId") to it.getString("modelId") }.toSet()
+        val mrules = JSONArray(models.rules("providerModelRules").filter { it.isAccountRule() })
         // 只为真正落盘的供应商写模型规则：内置 provider 不写 providerRules，
         // 再给它写 modelConfigRules 就是悬空引用（schema 不拦，但内核注册不到）。
         // OCR low #381：persist 定义时已按 LLM 过滤，内层再 filter 恒真。
         for (p in persist) {
             for (m in p.models) {
+                // 内核拒绝同一模型同时具有智能规则和手动规则，手动配置优先。
+                if ((p.id to m) in manualIds) continue
                 val r = JSONObject().put("providerId", p.id).put("modelId", m)
                 val cfg = JSONObject()
                 // 必须显式 true。内核的模型注册逻辑是 `modelEnabled = modelConfig.enabled === true`，
@@ -917,10 +947,34 @@ object ProviderStore {
             "modelConfigRules",
             JSONObject()
                 .put("providerModelRules", mrules)
-                .put("manualProviderModelRules", JSONArray()),
+                .put("manualProviderModelRules", JSONArray(manual)),
         )
+        return JSONObject().put("schemaVersion", 1).put("config", config)
+    }
 
-        root.put("config", config)
+    private fun saveLocked(
+        ctx: Context,
+        providers: List<Provider>,
+    ): Boolean {
+        // 内置 provider 不落盘：它由 code 定义，写进配置会在升级后留下过期副本，
+        // 也会让用户以为能改能删。这里统一过滤掉。
+        val all = providers.filter { !isBuiltin(it) }
+        // ASR 与 LLM 分家：ASR 不进内核文件，避免转写模型被注册成聊天模型。
+        val asr = all.filter { it.kind == ProviderKind.ASR }
+        val persist = all.filter { it.kind == ProviderKind.LLM }
+        if (persist.any { it.id.startsWith(ACCOUNT_PREFIX) }) return false
+
+        // 持写锁读取当前原件（不是 UI 或读缓存中的旧副本），读取或合并失败就不写旁路。
+        val file = fileFor(ctx)
+        val root =
+            try {
+                val previous = if (file.exists()) JSONObject(file.readText()).also(::requireProviderConfigSchema) else null
+                encodeConfig(previous?.getJSONObject("config") ?: JSONObject(), persist)
+            } catch (_: Exception) {
+                AppLog.w("ProviderStore", "无法合并原供应商规则，取消写入")
+                return false
+            }
+
         // 先写旁路文件，最后替换内核配置：内核文件是提交点。
         // 反过来做的话，迁移时从内核文件裁掉的 ASR 条目会有一段时间既不在内核文件、
         // 也没写进 sidecar，中间崩溃它们就彻底没了。
@@ -944,7 +998,7 @@ object ProviderStore {
         }
         // 原子替换：内核可能正好在这次写盘期间读取配置，直接 writeText 会让它读到
         // 半截 JSON，strict 解析失败后当作「没有任何供应商」，模型列表瞬间全空。
-        val ok = writeTextAtomic(fileFor(ctx), root.toString(2))
+        val ok = writeTextAtomic(file, root.toString(2))
         if (!ok) {
             // 主文件没换成：两份旁路一起回滚，保持「要么全提交、要么全不动」。
             restoreSidecar(asrSnapshot)
