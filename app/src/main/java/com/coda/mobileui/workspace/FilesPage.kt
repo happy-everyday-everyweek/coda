@@ -4,6 +4,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.widget.TextView
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,16 +13,21 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +35,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +61,9 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -80,6 +91,7 @@ import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.ArchiveKit
 import com.coda.mobileui.core.TarLinkSafety
 import com.coda.mobileui.core.TarListing
+import com.coda.mobileui.ui.MotionM3
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -88,6 +100,12 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** null 还可能表示读取失败，不能与真正的空目录混淆。 */
+internal fun filesEmptyMessage(
+    fileCount: Int?,
+    loading: Boolean,
+): String? = if (!loading && fileCount == 0) "此目录下没有文件" else null
 
 /**
  * 文件页：逐级浏览、查看与编辑文本、重命名、移动、删除与新建。
@@ -156,8 +174,27 @@ open class FilesPage(
     private var archiveEntries by mutableStateOf<List<ArchiveKit.Entry>?>(null)
     private var archiveLoading by mutableStateOf(false)
 
-    private val leftScroll = ScrollState(0)
-    private val rightScroll = ScrollState(0)
+    // 每栏只保留当前位置，切换标签或重新列举时保留，进入其他目录时从第一项开始。
+    private class PaneScroll {
+        private var location: Pair<File, String?>? = null
+        var state = LazyListState()
+            private set
+
+        /** 返回位置是否变化；换目录时也不能沿用旧的可点条目。 */
+        fun navigateTo(
+            file: File,
+            archivePath: String? = null,
+        ): Boolean {
+            val target = file to archivePath
+            if (target == location) return false
+            if (location != null) state = LazyListState()
+            location = target
+            return true
+        }
+    }
+
+    private val leftScroll by lazy { PaneScroll() }
+    private val rightScroll by lazy { PaneScroll() }
     private var editorVScroll by mutableStateOf(ScrollState(0))
     private var editorHScroll by mutableStateOf(ScrollState(0))
 
@@ -471,179 +508,232 @@ open class FilesPage(
                     Pane(Side.RIGHT, Modifier.weight(1f).fillMaxHeight())
                 }
             }
-            if (editorVisible) {
-                EditorPane()
-            }
+            // 关闭时立即移除编辑区，避免退场期间仍能触发保存等动作。
+            if (editorVisible) EditorPane()
         }
     }
 
-    /** 一栏：点击空白处把活动栏切过来，内容滚动位置保存在页面里（切标签不丢）。 */
+    /** 仅组合可见行。重新列举时骨架屏用临时滚动位置，选中文件或切回标签不会跳到页首。 */
     @Composable
     @Suppress("FunctionName")
     private fun Pane(
         side: Side,
         modifier: Modifier = Modifier,
     ) {
+        val left = side == Side.LEFT
+        val pack = if (left) archive else null
+        val dir = if (left) current else rightDir ?: current
+        val loading =
+            when {
+                pack != null -> archiveLoading
+                left -> leftLoading && children == null
+                else -> rightLoading && rightChildren == null
+            }
+        val scroll =
+            when {
+                loading -> rememberLazyListState()
+                left -> leftScroll.state
+                else -> rightScroll.state
+            }
         val scheme = MaterialTheme.colorScheme
         val active = dualPane && activeSide == side
-        val bg = if (active) scheme.primary.copy(alpha = 0.08f) else Color.Transparent
-        val scroll = if (side == Side.LEFT) leftScroll else rightScroll
-        val interaction = remember { MutableInteractionSource() }
-        Box(
-            modifier =
-                modifier
-                    .background(bg)
-                    .clickable(interactionSource = interaction, indication = null) { switchSide(side) },
-        ) {
-            Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
-                if (side == Side.LEFT) LeftPaneContent() else RightPaneContent()
-                Spacer(Modifier.height(28.dp))
-            }
-        }
-    }
-
-    @Composable
-    @Suppress("FunctionName")
-    private fun LeftPaneContent() {
-        val pack = archive
-        if (pack != null) {
-            ArchivePane(pack)
-            return
-        }
-        // 双栏时给左栏一个标题，与右栏的「右栏」对称；单栏不需要。
-        if (dualPane) WsSectionHeader("左栏")
-        WsInfoCard(
-            iconRes = R.drawable.ic_folder,
-            title = current.name.ifEmpty { current.absolutePath },
-            lines = listOf(current.absolutePath),
-            onClick = { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } },
+        val bg by animateColorAsState(
+            if (active) scheme.primary.copy(alpha = 0.06f) else Color.Transparent,
+            animationSpec = tween(Motion.SETTLE_MS.toInt(), easing = MotionM3),
+            label = "files-active-pane",
         )
-        // 新建文件 / 新建文件夹独立成操作区（#1005）：它们原本是卡片行，与目录条目
-        // 连成一片，看不出是「对当前目录的动作」而不是「目录里的内容」。
-        WsActionArea(
-            listOf(
-                WsAction(R.drawable.ic_file_add, "新建文件") { newFile() },
-                WsAction(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
-            ),
-        )
-        if (leftLoading) WsHint("正在读取目录…")
-        // 「上一级」作为列表首项（#1005）：它本质上是「回到上一层目录」，与列表里的
-        // 目录条目同一类动作，单独占一张卡片反而成了页面上最抢眼的东西。
-        WsSectionHeader("目录")
-        val list = children
-        val dirs = list?.filter { it.isDir }.orEmpty()
-        WsCardGroup(listOf(parentRow()) + dirs.map { entryRow(it) })
-        if (list == null && !leftLoading) WsHint("无法读取此目录")
-        WsSectionHeader("文件")
-        if (list != null) {
-            val files = list.filterNot { it.isDir }
-            if (files.isEmpty()) {
-                WsHint("此目录下没有文件")
+        val activate =
+            if (dualPane && !active) {
+                Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClickLabel = if (left) "切换到左栏" else "切换到右栏",
+                ) { switchSide(side) }
             } else {
-                WsCardGroup(files.map { entryRow(it) })
+                Modifier
+            }
+        Box(modifier.background(bg).then(activate)) {
+            LazyColumn(
+                state = scroll,
+                modifier = Modifier.fillMaxSize().filesScrollIndicator(scroll),
+                contentPadding = PaddingValues(bottom = 28.dp),
+            ) {
+                if (pack != null) {
+                    archiveContent(pack, loading)
+                } else {
+                    directoryContent(side, dir, loading)
+                }
             }
         }
     }
 
-    @Composable
-    @Suppress("FunctionName")
-    private fun RightPaneContent() {
-        val dir = rightDir ?: current
-        WsSectionHeader("右栏")
-        // 与左栏同一套骨架（#1005）：新建动作独立成操作区，「上一级」并入列表首项。
-        WsActionArea(
-            listOf(
-                WsAction(R.drawable.ic_file_add, "新建文件") {
-                    // newFile 作用在当前目录；双栏时先在右栏选中，再让用户切过去确认。
-                    rightDir = dir
-                    switchSide(Side.RIGHT)
-                    newFile()
-                },
-                WsAction(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
-            ),
-        )
-        if (rightLoading) WsHint("正在读取目录…")
-        WsSectionHeader("目录")
-        val items = rightChildren
-        val dirs = items?.filter { it.isDir }.orEmpty()
-        WsCardGroup(listOf(rightParentRow()) + dirs.map { rightEntryRow(it) })
-        if (items == null && !rightLoading) WsHint("无法读取此目录")
-        WsSectionHeader("文件")
-        if (items != null) {
-            val docs = items.filterNot { it.isDir }
-            if (docs.isEmpty()) {
-                WsHint("此目录下没有文件")
+    private fun LazyListScope.directoryContent(
+        side: Side,
+        dir: File,
+        loading: Boolean,
+    ) {
+        val left = side == Side.LEFT
+        val entries = if (left) children else rightChildren
+        item(key = "location") {
+            if (dualPane) WsSectionHeader(if (left) "左栏" else "右栏")
+            WsInfoCard(
+                iconRes = R.drawable.ic_folder,
+                title = dir.name.ifEmpty { dir.absolutePath },
+                lines = listOf(dir.absolutePath),
+                onClick =
+                    if (left) {
+                        { DirectoryPicker.show(host, "跳转到目录", current) { open(it) } }
+                    } else {
+                        null
+                    },
+            )
+            if (left) {
+                FilesActionArea(
+                    listOf(
+                        WsAction(R.drawable.ic_file_add, "新建文件") { newFile() },
+                        WsAction(R.drawable.ic_folder_add, "新建文件夹") { newFolder() },
+                    ),
+                )
             } else {
-                WsCardGroup(docs.map { rightEntryRow(it) })
+                FilesActionArea(
+                    listOf(
+                        WsAction(R.drawable.ic_file_add, "新建文件") {
+                            rightDir = dir
+                            switchSide(Side.RIGHT)
+                            newFile()
+                        },
+                        WsAction(R.drawable.ic_file, "复制到右栏") { copyCurrentToRight() },
+                    ),
+                )
+                FilesSelectionHint(selectedFile?.name)
             }
         }
-    }
-
-    @Composable
-    @Suppress("FunctionName")
-    private fun ArchivePane(pack: File) {
-        if (archiveLoading) {
-            WsHint("正在读取压缩包…")
-            return
-        }
-        val entries = archiveEntries
-        if (entries == null) {
-            WsHint("读取压缩包失败，可能已损坏或格式不支持")
-            return
-        }
-        val kind = archiveKind.takeIf { it != ArchiveKit.Kind.UNKNOWN } ?: ArchiveKit.kindOf(pack)
-        WsInfoCard(
-            iconRes = R.drawable.ic_file,
-            title = pack.name + if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/'),
-            lines = listOf("${kind.label} 压缩包 · ${entries.size} 项 · ${readableSize(pack.length())}"),
-        )
-        // 与目录页同一套骨架（#1005）：动作独立成操作区，「上一级」并入列表首项。
-        WsActionArea(listOf(WsAction(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) }))
-        if (entries.isEmpty()) {
-            // 「读不了」与「确实是空的」必须分开说：容器没就绪时 tar 分支只能返回空列表，
-            // 复用「没有条目」会让用户以为文件损坏或内容丢了。
-            val unavailable = ArchiveKit.unavailableReason(pack, host.env, kind)
-            val message =
-                unavailable
-                    ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
-            // 空包/读不了时也要留「上一级」：否则列表里没有出口，只能靠菜单退出。
+        val (dirs, files) = entries.orEmpty().partition { it.isDir }
+        item(key = "parent") {
             WsSectionHeader("目录")
-            WsCardGroup(listOf(archiveParentRow()))
-            WsHint(message)
+            FilesCardRow(if (left) parentRow() else rightParentRow(), first = true, last = dirs.isEmpty())
+        }
+        if (loading || entries == null) {
+            item(key = "status") {
+                if (loading) {
+                    FilesLoadingState("正在读取目录…")
+                } else {
+                    FilesStatusCard(
+                        R.drawable.ic_info,
+                        "无法读取此目录",
+                        "目录可能已被移走或暂时不可用",
+                        onRetry = { if (left) renderList() else renderRightPane() },
+                    )
+                }
+            }
             return
         }
-        val dirs = entries.filter { it.isDir }
-        val files = entries.filterNot { it.isDir }
-        WsSectionHeader("目录")
-        WsCardGroup(listOf(archiveParentRow()) + dirs.map { archiveEntryRow(pack, it) })
-        WsSectionHeader("文件")
-        if (files.isEmpty()) {
-            WsHint("此目录下没有文件")
-        } else {
-            WsCardGroup(files.map { archiveEntryRow(pack, it) })
+        itemsIndexed(dirs, key = { _, entry -> entry.file.absolutePath }) { index, entry ->
+            FilesCardRow(if (left) entryRow(entry) else rightEntryRow(entry), first = false, last = index == dirs.lastIndex)
+        }
+        item(key = "files") { WsSectionHeader("文件") }
+        val emptyMessage = filesEmptyMessage(files.size, loading)
+        if (emptyMessage != null) {
+            item(key = "empty") {
+                FilesStatusCard(
+                    R.drawable.ic_file,
+                    emptyMessage,
+                    if (left) "可在此目录中新建文件" else "可从左栏选择文件后复制到这里",
+                )
+            }
+        }
+        itemsIndexed(files, key = { _, entry -> entry.file.absolutePath }) { index, entry ->
+            val selected = dualPane && selectedFile == entry.file
+            FilesCardRow(
+                row = if (left) entryRow(entry) else rightEntryRow(entry),
+                first = index == 0,
+                last = index == files.lastIndex,
+                selected = selected,
+                selectOnClick = left && dualPane && !entry.isArchive && !selected,
+            )
         }
     }
 
-    /** 卡片里的一行：与旧 cardRow 同一套内边距与字号。 */
+    private fun LazyListScope.archiveContent(
+        pack: File,
+        loading: Boolean,
+    ) {
+        val entries = archiveEntries
+        val kind = archiveKind.takeIf { it != ArchiveKit.Kind.UNKNOWN } ?: ArchiveKit.kindOf(pack)
+        item(key = "archive") {
+            val title = pack.name + if (archivePath.isEmpty()) "" else "/" + archivePath.trimEnd('/')
+            val details = if (entries == null) "" else " · ${entries.size} 项 · ${readableSize(pack.length())}"
+            WsInfoCard(
+                iconRes = R.drawable.ic_archive,
+                title = title,
+                lines = listOf("${kind.label} 压缩包$details"),
+            )
+            if (entries != null) {
+                FilesActionArea(listOf(WsAction(R.drawable.ic_folder, "解压到当前目录") { extractHere(pack) }))
+            }
+        }
+        val (dirs, files) = entries.orEmpty().partition { it.isDir }
+        // 失败、空包与尚在加载时也要保留上一级，包根可直接退出。
+        item(key = "parent") {
+            WsSectionHeader("目录")
+            FilesCardRow(archiveParentRow(), first = true, last = dirs.isEmpty())
+        }
+        if (loading || entries.isNullOrEmpty()) {
+            item(key = "status") {
+                when {
+                    loading -> {
+                        FilesLoadingState("正在读取压缩包…")
+                    }
+
+                    entries == null -> {
+                        FilesStatusCard(R.drawable.ic_info, "读取压缩包失败", "可能已损坏或格式不支持") {
+                            renderArchiveList(pack)
+                        }
+                    }
+
+                    else -> {
+                        // 容器没就绪的 tar 返回空列表，不能误报为包内无条目。
+                        val message =
+                            ArchiveKit.unavailableReason(pack, host.env, kind)
+                                ?: if (archivePath.isEmpty()) "这个压缩包里没有条目" else "此目录下没有内容"
+                        FilesStatusCard(R.drawable.ic_folder, message, "返回上一级或退出压缩包继续浏览")
+                    }
+                }
+            }
+            return
+        }
+        // 压缩包允许重名条目，不能只用路径作为 LazyColumn 的键。
+        itemsIndexed(dirs, key = { index, entry -> "dir:$index:${entry.path}" }) { index, entry ->
+            FilesCardRow(archiveEntryRow(pack, entry), first = false, last = index == dirs.lastIndex)
+        }
+        item(key = "files") { WsSectionHeader("文件") }
+        if (files.isEmpty()) {
+            item(key = "empty") {
+                FilesStatusCard(R.drawable.ic_file, "此目录下没有文件", "返回上一级查看压缩包中的其他目录")
+            }
+        }
+        itemsIndexed(files, key = { index, entry -> "file:$index:${entry.path}" }) { index, entry ->
+            FilesCardRow(archiveEntryRow(pack, entry), first = index == 0, last = index == files.lastIndex)
+        }
+    }
+
+    /** 文件大小仅放在副标题里，避免手机双栏时尾标挤掉标题。 */
     private fun cardRow(
         iconRes: Int?,
         titleText: String,
         subtitleText: String? = null,
-        trailing: String? = null,
         minHeightDp: Int = 48,
         longClick: (() -> Unit)? = null,
-        click: (() -> Unit)? = null,
+        click: () -> Unit,
     ): WsRow =
         WsRow(
             iconRes = iconRes,
             title = titleText,
             subtitle = subtitleText,
-            trailing = trailing,
             minHeightDp = minHeightDp,
             verticalPadDp = 12f,
             titleSp = 16f,
             subtitleSp = 14f,
-            trailingSp = 13f,
             longClick = longClick,
             click = click,
         )
@@ -656,7 +746,6 @@ open class FilesPage(
             R.drawable.ic_arrow_up,
             "..",
             parent?.absolutePath ?: "已是设备根目录",
-            null,
             minHeightDp = 48,
             click = {
                 if (parent == null) {
@@ -672,11 +761,14 @@ open class FilesPage(
     private fun rightEntryRow(info: EntryInfo): WsRow {
         val file = info.file
         return cardRow(
-            if (info.isDir) R.drawable.ic_folder else fileIcon(file.name),
+            when {
+                info.isDir -> R.drawable.ic_folder
+                info.isArchive -> R.drawable.ic_archive
+                else -> fileIcon(file.name)
+            },
             file.name,
             // 大小在后台列举时已算好，不在组合期逐行 stat（OCR medium）。
-            if (info.isDir) "目录" else readableSize(info.length),
-            null,
+            if (info.isDir) "目录 · ${info.childCount} 项" else readableSize(info.length),
             minHeightDp = 48,
             click = {
                 if (info.isDir) {
@@ -1357,12 +1449,13 @@ open class FilesPage(
 
     // -------------------------------------------------------------- 右栏
 
-    private fun renderRightPane() {
+    private fun renderRightPane(retainEntries: Boolean = false) {
         if (!dualPane) return
         openGeneration++
         val dir = rightDir ?: current
+        val locationChanged = rightScroll.navigateTo(dir)
         rightLoading = true
-        rightChildren = null
+        if (locationChanged || !retainEntries) rightChildren = null
         // 目录列举放后台（OCR）：大目录 listFiles + 排序在主线程会明显卡顿。
         // `rightDir` 可能在列举途中被切换，用独立代际丢弃旧结果。
         val token = ++rightListGeneration
@@ -1402,9 +1495,9 @@ open class FilesPage(
     private fun pickFile(file: File) {
         selectedFile = file
         toast("已选中 ${file.name}，可用右栏的「复制到右栏」")
-        // 选中态要在列表里看得见，不能只有一条 toast。
-        renderList()
-        renderRightPane()
+        // 保留原有刷新与代际保护，重读期间不把刚选中的行替换成骨架屏。
+        renderList(retainEntries = true)
+        renderRightPane(retainEntries = true)
     }
 
     private fun copyCurrentToRight() {
@@ -1620,9 +1713,10 @@ open class FilesPage(
         return if (candidate.isDirectory) candidate else (candidate.parentFile ?: host.root)
     }
 
-    private fun renderList() {
+    private fun renderList(retainEntries: Boolean = false) {
         openGeneration++
         val pack = archive
+        val locationChanged = leftScroll.navigateTo(pack ?: current, if (pack == null) null else archivePath)
         if (pack != null) {
             renderArchiveList(pack)
             return
@@ -1634,7 +1728,7 @@ open class FilesPage(
         val dirSnapshot = current
         val token = ++listGeneration
         leftLoading = true
-        children = null
+        if (locationChanged || !retainEntries) children = null
         host.background(
             work = {
                 runCatching {
@@ -1712,7 +1806,6 @@ open class FilesPage(
             R.drawable.ic_arrow_up,
             "..",
             parentLabel,
-            null,
             minHeightDp = 48,
             click = {
                 if (atRoot) {
@@ -1748,7 +1841,6 @@ open class FilesPage(
             if (entry.isDir) R.drawable.ic_folder else fileIcon(entry.name),
             entry.name,
             detail,
-            null,
             minHeightDp = 64,
             click = {
                 if (entry.isDir) {
@@ -1997,7 +2089,6 @@ open class FilesPage(
             R.drawable.ic_arrow_up,
             "..",
             parent?.absolutePath ?: "已是设备根目录",
-            null,
             minHeightDp = 48,
             click = { parent?.let { open(it) } ?: toast("已是设备根目录") },
         )
@@ -2012,13 +2103,6 @@ open class FilesPage(
                 info.isArchive -> R.drawable.ic_archive
                 else -> fileIcon(file.name)
             }
-        val selected = dualPane && selectedFile == file
-        val trailing =
-            when {
-                selected -> "✓ 已选"
-                isDir -> null
-                else -> readableSize(info.length)
-            }
         val detail =
             if (isDir) {
                 "${info.childCount} 项 · ${timeFormat.format(Date(info.modifiedAt))}"
@@ -2029,7 +2113,6 @@ open class FilesPage(
             icon,
             file.name,
             detail,
-            trailing,
             minHeightDp = 48,
             click = {
                 when {
@@ -2066,46 +2149,46 @@ open class FilesPage(
         sheet.content {
             if (!isDir && ArchiveKit.isArchive(file)) {
                 // 压缩包：打开（浏览）与解压是两个最常用的动作，放最上面
-                WsSheetRow(R.drawable.ic_folder, "打开压缩包") {
+                FilesSheetRow(R.drawable.ic_folder, "打开压缩包") {
                     sheet.dismiss()
                     enterArchive(file)
                 }
-                WsSheetRow(R.drawable.ic_file_add, "解压到当前目录") {
+                FilesSheetRow(R.drawable.ic_file_add, "解压到当前目录") {
                     sheet.dismiss()
                     extractHere(file)
                 }
             }
             if (!isDir && !ArchiveKit.isArchive(file)) {
-                WsSheetRow(R.drawable.ic_file, "打开") {
+                FilesSheetRow(R.drawable.ic_file, "打开") {
                     sheet.dismiss()
                     openFile(file)
                 }
             }
             if (!isDir) {
-                WsSheetRow(R.drawable.ic_file, "打开方式") {
+                FilesSheetRow(R.drawable.ic_file, "打开方式") {
                     sheet.dismiss()
                     showOpenWith(file)
                 }
             }
             if (dualPane) {
-                WsSheetRow(R.drawable.ic_file_add, "复制到另一栏") {
+                FilesSheetRow(R.drawable.ic_file_add, "复制到另一栏") {
                     sheet.dismiss()
                     copyFileToDir(file, otherPaneDir())
                 }
-                WsSheetRow(R.drawable.ic_folder, "移动到另一栏") {
+                FilesSheetRow(R.drawable.ic_folder, "移动到另一栏") {
                     sheet.dismiss()
                     moveToDir(file, otherPaneDir())
                 }
             }
-            WsSheetRow(R.drawable.ic_edit, "重命名") {
+            FilesSheetRow(R.drawable.ic_edit, "重命名") {
                 sheet.dismiss()
                 rename(file)
             }
-            WsSheetRow(R.drawable.ic_folder, "移动到") {
+            FilesSheetRow(R.drawable.ic_folder, "移动到") {
                 sheet.dismiss()
                 move(file)
             }
-            WsSheetRow(R.drawable.ic_trash, "删除") {
+            FilesSheetRow(R.drawable.ic_trash, "删除", destructive = true) {
                 sheet.dismiss()
                 confirmDelete(file)
             }
@@ -2191,8 +2274,9 @@ open class FilesPage(
         sheet.content {
             Text(
                 text = "删除后无法恢复。",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
             )
             Text(
                 text = file.absolutePath,
@@ -2357,31 +2441,30 @@ open class FilesPage(
     ) {
         val sheet = sheet().title(caption)
         val input = mutableStateOf(initial)
+        var error by mutableStateOf<String?>(null)
         sheet.content {
-            val scheme = MaterialTheme.colorScheme
-            Box(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(scheme.surfaceContainerLow)
-                        .padding(12.dp),
-            ) {
-                BasicTextField(
-                    value = input.value,
-                    onValueChange = { input.value = it },
-                    singleLine = true,
-                    textStyle = TextStyle(color = scheme.onSurface, fontSize = 15.sp),
-                    cursorBrush = SolidColor(scheme.primary),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            OutlinedTextField(
+                value = input.value,
+                onValueChange = {
+                    input.value = it
+                    error = null
+                },
+                singleLine = true,
+                label = { Text(caption) },
+                isError = error != null,
+                supportingText =
+                    error?.let { message ->
+                        { Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                    },
+                shape = RoundedCornerShape(WsCardCorner),
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         sheet.primaryAction("确定") {
             val name = input.value.trim()
             val bad = invalidNameReason(name)
             if (bad != null) {
-                toast(bad)
+                error = bad
                 return@primaryAction
             }
             sheet.dismiss()
@@ -2723,16 +2806,18 @@ open class FilesPage(
                 Triple(OPEN_ARCHIVE, "压缩包", "浏览包内目录，不解压"),
             )
         sheet.content {
-            options.forEach { (mode, title, _) ->
-                WsSheetRow(
+            options.forEach { (mode, title, description) ->
+                FilesSheetRow(
                     if (mode == OPEN_ARCHIVE) R.drawable.ic_archive else R.drawable.ic_file,
                     if (mode == currentMode) "$title（当前默认）" else title,
+                    subtitle = description,
+                    current = mode == currentMode,
                 ) {
                     sheet.dismiss()
                     applyOpenMode(file, mode)
                 }
                 if (mode != currentMode) {
-                    WsSheetRow(R.drawable.ic_check, "将${title}设为默认") {
+                    FilesSheetRow(R.drawable.ic_check, "将${title}设为默认") {
                         sheet.dismiss()
                         if (ext.isEmpty()) {
                             toast("无后缀文件不能设置默认打开方式")
@@ -2745,7 +2830,7 @@ open class FilesPage(
                 }
             }
             if (ext.isNotEmpty() && currentMode != OPEN_AUTO) {
-                WsSheetRow(R.drawable.ic_refresh, "恢复自动选择") {
+                FilesSheetRow(R.drawable.ic_refresh, "恢复自动选择") {
                     sheet.dismiss()
                     openModePrefs().edit().remove("ext.$ext").apply()
                     toast("已恢复 .$ext 文件的自动打开方式")
