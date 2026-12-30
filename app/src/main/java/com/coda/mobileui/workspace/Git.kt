@@ -616,7 +616,7 @@ object Git {
         return run(env, root, if (noFastForward) listOf("merge", "--no-ff", name) else listOf("merge", name))
     }
 
-    fun mergeAbort(
+    internal fun mergeAbort(
         env: LinuxEnv,
         root: File,
         expectedMerge: MergeState? = null,
@@ -985,7 +985,7 @@ object Git {
     }
 
     /** 只把一个文件标记为已解决。 */
-    fun addFile(
+    internal fun addFile(
         env: LinuxEnv,
         root: File,
         file: String,
@@ -999,7 +999,7 @@ object Git {
      * 批量标记已解决（OCR #825）：逐文件 add 每个都起一次 proot+git，
      * 几十个冲突的合并要跑几分钟。git 接受多 pathspec，按 64 个一批。
      */
-    fun addFiles(
+    internal fun addFiles(
         env: LinuxEnv,
         root: File,
         files: List<String>,
@@ -1016,7 +1016,7 @@ object Git {
     }
 
     /** 完成合并提交：用 merge 已经写好的信息，不再追问用户。 */
-    fun commitMerge(
+    internal fun commitMerge(
         env: LinuxEnv,
         root: File,
         expectedHead: String? = null,
@@ -1036,7 +1036,7 @@ object Git {
      * 冲突时整段取一边：ours 是当前分支（合并的目标），theirs 是被合并的分支。
      * 取完顺手 git add，让它从冲突列表里消失。
      */
-    fun takeSide(
+    internal fun takeSide(
         env: LinuxEnv,
         root: File,
         file: String,
