@@ -506,7 +506,7 @@ class BackupRollbackTest {
     }
 
     @Test
-    fun `user files exclude phone control credentials including temporary and corrupt copies`() {
+    fun `user files exclude phone control and shared credentials and config temps but keep unrelated MCP files`() {
         val config = PhoneControl.configFile(ctx)
         config.parentFile!!.mkdirs()
         config.writeText("""{"mcp":{"servers":{"other":{"url":"local-only"}}}}""")
@@ -515,13 +515,22 @@ class BackupRollbackTest {
         assertTrue(PhoneControl.syncMcpConfig(ctx, true))
         val original = config.readText()
         assertTrue(original.contains("Bearer phone-marker"))
-        val copies = listOf(config, File("${config.path}.corrupt-123"), File("${config.path}.coda-123.tmp"))
+        val v2 = ProviderStore.fileFor(ctx).parentFile
+        val copies = listOf(
+            config, File("${config.path}.corrupt-123"), File("${config.path}.coda-123.tmp"),
+            File(config.parentFile, ".config.json.123.456.abc.tmp"),
+            File(v2, "credentials.json"), File(v2, ".credentials.json"),
+            File(v2, "credentials.json.corrupt-123.bak"), File(v2, ".credentials.json.123.456.abc.tmp"),
+            File(v2, ".provider_config.json.123.456.abc.tmp"),
+        )
         copies.drop(1).forEach { it.writeText(original) }
         val paths = copies.map { "files/${it.relativeTo(ctx.filesDir).path}" }
-        val ordinary = File(config.parentFile, "notes.txt").apply { writeText("local") }
+        val ordinary = File(config.parentFile, "mcp.json").apply { writeText("local") }
+        val ordinaryPath = "files/home/.zcode/cli/mcp.json"
         val exported = File(ctx.cacheDir, "user.zip")
         DataBackup.export(ctx, Uri.fromFile(exported), setOf(BackupCategory.USER_FILES))
         ZipFile(exported).use { zip ->
+            assertNotNull(zip.getEntry(ordinaryPath))
             for (entry in zip.entries()) {
                 assertFalse(entry.name, entry.name in paths)
                 val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
@@ -529,13 +538,13 @@ class BackupRollbackTest {
             }
         }
         val foreign = paths.map { it to original.replace("phone-marker", "foreign").replace("local-only", "foreign") }
-        staged("files/home/.zcode/cli/notes.txt" to "after", *foreign.toTypedArray()).use { pkg ->
+        staged(ordinaryPath to "after", *foreign.toTypedArray()).use { pkg ->
             assertEquals(setOf(BackupCategory.USER_FILES), DataBackup.categoriesInStaged(pkg))
             assertEquals(1, DataBackup.importStaged(ctx, pkg))
         }
         assertEquals("after", ordinary.readText())
         assertEquals("phone-marker", PhoneControl.token(ctx))
-        copies.forEach { assertEquals(original, it.readText()) }
+        copies.forEach { assertEquals(it.path, original, it.readText()) }
     }
 
     @Test

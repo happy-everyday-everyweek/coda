@@ -52,6 +52,23 @@ class BackupCategoryTest {
     }
 
     @Test
+    fun `凭据和隐藏临时文件只排除内核对应路径`() {
+        val cli = "files/home/.zcode/cli/"
+        val v2 = "files/zcode-data/.zcode/v2/"
+        assertNull(BackupCategory.of("${v2}credentials.json"))
+        assertNull(BackupCategory.of("${v2}.credentials.json"))
+        assertNull(BackupCategory.of("${cli}.config.json.123.tmp"))
+        assertNull(BackupCategory.of("${v2}.provider_config.json.123.tmp"))
+        for (path in listOf(
+            "${cli}.config.json.notes", "${v2}.provider_config.json.notes",
+            "${cli}.config.json.other/mcp.tmp", "${v2}credentials.jsonl",
+            "files/workspace/credentials.json", "files/workspace/.config.json.123.tmp",
+        )) {
+            assertEquals(path, BackupCategory.USER_FILES, BackupCategory.of(path))
+        }
+    }
+
+    @Test
     fun `清单与 manifest 不属于任何可选分类`() {
         // 它们必须始终写入，否则部分包无法被识别与恢复。
         assertNull(BackupCategory.of("manifest.json"))
