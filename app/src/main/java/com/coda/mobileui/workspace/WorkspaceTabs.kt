@@ -86,22 +86,7 @@ object WorkspaceTabs {
                 if (!renamed) AppLog.w("WorkspaceTabs", "新版本状态文件留证失败，后续 save 可能覆盖新格式数据")
                 return mutableListOf<WorkspaceTab>() to null
             }
-            val array = saved.optJSONArray("tabs") ?: JSONArray()
-            val tabs = mutableListOf<WorkspaceTab>()
-            // OCR low #570：重复 id 会让按 id 查找/关闭产生歧义，加载时去重（保留首个）。
-            val seenIds = HashSet<String>()
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-                val id = item.optString("id")
-                val kind = item.optString("kind")
-                if (id.isEmpty() || kind.isEmpty() || !seenIds.add(id)) continue
-                tabs += WorkspaceTab(id, kind, item.optJSONObject("state") ?: JSONObject(), item.optBoolean("preview"))
-            }
-            // active 必须落在去重后的 tabs 里（OCR medium）：磁盘上的 active 可能指向
-            // 已被丢弃（id/kind 为空或重复）或压根不存在的条目，直接返回会让调用方按 id
-            // 取下标拿到 -1，选中标签与内容错位。
-            val active = saved.optString("active").takeIf { id -> tabs.any { it.id == id } }
-            tabs to active
+            decode(root, saved)
         } catch (e: JSONException) {
             // 内容损坏（多半是上次写入被中断，留下半个 JSON）。
             // 把坏文件改名留证，不要让它挡住后续写入，也别悄悄删掉。
@@ -116,12 +101,39 @@ object WorkspaceTabs {
         }
     }
 
-    /** 写回落盘；失败不抛出，标签页状态丢失不应影响正在进行的操作。 */
-    fun save(
+    /** 目录整体复制后，记录中的绝对路径仍指向原工作区，不能在新根下打开。 */
+    internal fun decode(
+        root: File,
+        saved: JSONObject,
+    ): Pair<MutableList<WorkspaceTab>, String?> {
+        if (saved.optString("root") != root.absolutePath) {
+            AppLog.w("WorkspaceTabs", "标签记录与当前工作区目录不匹配，已跳过")
+            return mutableListOf<WorkspaceTab>() to null
+        }
+        val array = saved.optJSONArray("tabs") ?: JSONArray()
+        val tabs = mutableListOf<WorkspaceTab>()
+        // OCR low #570：重复 id 会让按 id 查找/关闭产生歧义，加载时去重（保留首个）。
+        val seenIds = HashSet<String>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            val kind = item.optString("kind")
+            if (id.isEmpty() || kind.isEmpty() || !seenIds.add(id)) continue
+            tabs += WorkspaceTab(id, kind, item.optJSONObject("state") ?: JSONObject(), item.optBoolean("preview"))
+        }
+        // active 必须落在去重后的 tabs 里（OCR medium）：磁盘上的 active 可能指向
+        // 已被丢弃（id/kind 为空或重复）或压根不存在的条目，直接返回会让调用方按 id
+        // 取下标拿到 -1，选中标签与内容错位。
+        val active = saved.optString("active").takeIf { id -> tabs.any { it.id == id } }
+        return tabs to active
+    }
+
+    /** 磁盘与实例快照共用同一份标签描述；编辑器正文不进 workspace.json。 */
+    internal fun encode(
         root: File,
         tabs: List<WorkspaceTab>,
         active: String?,
-    ) {
+    ): JSONObject {
         val array = JSONArray()
         for (tab in tabs) {
             // 逐条兜底：整批一次性序列化时，任意一个 tab 的 state 含不可序列化的值
@@ -150,6 +162,16 @@ object WorkspaceTabs {
                 .put("root", root.absolutePath)
                 .put("tabs", array)
         if (active != null) payload.put("active", active)
+        return payload
+    }
+
+    /** 写回落盘；失败不抛出，标签页状态丢失不应影响正在进行的操作。 */
+    fun save(
+        root: File,
+        tabs: List<WorkspaceTab>,
+        active: String?,
+    ) {
+        val payload = encode(root, tabs, active)
         // 先写临时文件再原子改名。
         //
         // 原来直接 writeText 覆盖：写到一半被杀进程（切后台被回收、存储满），
