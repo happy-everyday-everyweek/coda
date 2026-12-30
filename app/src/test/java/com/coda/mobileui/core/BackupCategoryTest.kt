@@ -69,6 +69,28 @@ class BackupCategoryTest {
     }
 
     @Test
+    fun `Android 原子写残留只在敏感配置目录排除导出和恢复`() {
+        val temp = ".coda-12345678-9abc-4def-8012-3456789abcde.tmp"
+        val userFiles = setOf(BackupCategory.USER_FILES)
+        for (dir in listOf("files/home/.zcode/cli/", "files/zcode-data/.zcode/v2/", "files/coda-bot-kernel/config/")) {
+            val path = dir + temp
+            assertNull(path, BackupCategory.of(path))
+            assertFalse(path, BackupCategory.shouldExport(path, userFiles))
+            assertFalse(path, BackupCategory.shouldRestore(path, userFiles))
+        }
+        // 其他目录的同名文件和配置目录内非 UUID 的用户文件保持正常备份和恢复。
+        for (path in listOf(
+            "files/workspace/$temp",
+            "files/home/.zcode/cli/sub/$temp",
+            "files/zcode-data/.zcode/v2/.coda-notes.tmp",
+        )) {
+            assertEquals(path, BackupCategory.USER_FILES, BackupCategory.of(path))
+            assertTrue(path, BackupCategory.shouldExport(path, userFiles))
+            assertTrue(path, BackupCategory.shouldRestore(path, userFiles))
+        }
+    }
+
+    @Test
     fun `清单与 manifest 不属于任何可选分类`() {
         // 它们必须始终写入，否则部分包无法被识别与恢复。
         assertNull(BackupCategory.of("manifest.json"))
