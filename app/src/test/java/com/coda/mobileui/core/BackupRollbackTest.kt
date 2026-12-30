@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
@@ -29,6 +30,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
@@ -44,15 +46,24 @@ import java.util.zip.ZipOutputStream
  * 数据退回导入前、回滚点被消费且留下用户提示。
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = Application::class)
 class BackupRollbackTest {
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
 
     /** 内置偏好名之一：导出/回滚列表固定包含它，不依赖 shared_prefs 目录里有文件。 */
     private val prefName = "zcode_ui_settings"
 
+    // CI 冷启动时准备文件和加载类可能很慢。同步靠锁和 latch，超时只用于防止挂死。
+    private val backupTimeoutSeconds = 90L
+
+    private fun ExecutorService.stopAndAwait() {
+        shutdownNow()
+        assertTrue("备份测试线程未退出", awaitTermination(backupTimeoutSeconds, TimeUnit.SECONDS))
+    }
+
     @Before
     fun clean() {
+        PhoneControl.stopServer()
         BackupRollback.discard(ctx)
         BackupRollback.takeNotice(ctx)?.let { BackupRollback.ackNotice(ctx) }
         resetProcessCaches()
@@ -138,7 +149,7 @@ class BackupRollbackTest {
             assertTrue(snapshot.get(5, TimeUnit.SECONDS))
         } finally {
             exited.countDown()
-            executor.shutdownNow()
+            executor.stopAndAwait()
         }
     }
 
@@ -168,7 +179,7 @@ class BackupRollbackTest {
                 queued = null
                 assertTrue(snapshot.get(5, TimeUnit.SECONDS))
             } finally {
-                executor.shutdownNow()
+                executor.stopAndAwait()
             }
         } finally {
             queued?.invoke()
@@ -248,7 +259,8 @@ class BackupRollbackTest {
 
     @Test
     fun `link only categories appear in both streaming and staged preview`() {
-        val links = "files/linux/rootfs/bin/sh\t/bin/bash\ndatabases/alias\ttarget"
+        // 链接自身会创建父目录；不能把指向包外 target 的断链当作合法清单。
+        val links = "files/linux/rootfs/bin/sh\t/bin/bash\ndatabases/alias\t."
         staged(BackupCategory.ENTRY_SYMLINKS to links).use { pkg ->
             val expected = setOf(BackupCategory.ROOTFS, BackupCategory.DATABASES)
             assertNull(DataBackup.validateStaged(ctx, pkg))
@@ -1102,10 +1114,10 @@ class BackupRollbackTest {
                         },
                     )
                     exportWritten.countDown()
-                    check(firstWritten.await(30, TimeUnit.SECONDS))
+                    check(firstWritten.await(backupTimeoutSeconds, TimeUnit.SECONDS))
                     runtime.start { _, _ -> }
                 }
-            assertTrue(exportWritten.await(30, TimeUnit.SECONDS))
+            assertTrue(exportWritten.await(backupTimeoutSeconds, TimeUnit.SECONDS))
             val importing =
                 workers.submit<Boolean> {
                     BackupTransaction.tryRun {
@@ -1114,17 +1126,17 @@ class BackupRollbackTest {
                             DataBackup.importStaged(ctx, pkg) { p ->
                                 if (p.entry == "files/one.txt") {
                                     firstWritten.countDown()
-                                    resumeImport.await(30, TimeUnit.SECONDS)
+                                    check(resumeImport.await(backupTimeoutSeconds, TimeUnit.SECONDS))
                                 }
                             }
                         }
                         beforeCommit.countDown()
-                        check(commit.await(30, TimeUnit.SECONDS))
+                        check(commit.await(backupTimeoutSeconds, TimeUnit.SECONDS))
                         check(BackupRollback.commit(ctx))
                         BackupRollback.discard(ctx)
                     }
                 }
-            export.get(30, TimeUnit.SECONDS)
+            export.get(backupTimeoutSeconds, TimeUnit.SECONDS)
             awaitWaiters(1)
             assertTrue(runtime.isStarting)
             // 关掉进度卡后再次操作立即拒绝，不触发另一次停机；直接调用恢复也必须排队。
@@ -1136,12 +1148,12 @@ class BackupRollbackTest {
             assertEquals("old2", second.readText())
             runtime.stopCore() // 等锁时仍可取消，解锁后不应拉起实际核心。
             resumeImport.countDown()
-            assertTrue(beforeCommit.await(30, TimeUnit.SECONDS))
+            assertTrue(beforeCommit.await(backupTimeoutSeconds, TimeUnit.SECONDS))
             assertFalse(recovery.isDone)
             assertTrue(BackupRollback.isPendingRetryable(ctx))
             commit.countDown()
-            assertTrue(importing.get(30, TimeUnit.SECONDS))
-            assertFalse(recovery.get(30, TimeUnit.SECONDS))
+            assertTrue(importing.get(backupTimeoutSeconds, TimeUnit.SECONDS))
+            assertFalse(recovery.get(backupTimeoutSeconds, TimeUnit.SECONDS))
             assertFalse(BackupRollback.isPendingRetryable(ctx))
             assertEquals("new1", first.readText())
             assertEquals("new2", second.readText())
@@ -1150,7 +1162,7 @@ class BackupRollbackTest {
             runtime.stopCore()
             resumeImport.countDown()
             commit.countDown()
-            workers.shutdownNow()
+            workers.stopAndAwait()
         }
     }
 
@@ -1178,7 +1190,7 @@ class BackupRollbackTest {
                             }
                         }
                     }
-                assertTrue(first.get(30, TimeUnit.SECONDS))
+                assertTrue(first.get(backupTimeoutSeconds, TimeUnit.SECONDS))
                 // 事务已解锁但主线程还没运行收尾，直接导入也必须在锁内复核。
                 assertFalse(reported)
                 assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, second) }
@@ -1202,8 +1214,8 @@ class BackupRollbackTest {
                 assertTrue(relaunched)
             }
         } finally {
-            worker.shutdownNow()
             runtime.stopCore()
+            worker.stopAndAwait()
         }
     }
 
@@ -1238,7 +1250,7 @@ class BackupRollbackTest {
                     ): Int {
                         if (pos == 0) return super.read(b, off, minOf(len, 32))
                         paused.countDown()
-                        check(copy.await(30, TimeUnit.SECONDS))
+                        check(copy.await(backupTimeoutSeconds, TimeUnit.SECONDS))
                         return super.read(b, off, len)
                     }
                 },
@@ -1264,18 +1276,18 @@ class BackupRollbackTest {
                     BackupImportFlow.tryImport(ctx, first, { error(it) }) { pkg ->
                         pkg.use { assertEquals(1, DataBackup.importStaged(ctx, it)) }
                         imported.countDown()
-                        check(finish.await(30, TimeUnit.SECONDS))
+                        check(finish.await(backupTimeoutSeconds, TimeUnit.SECONDS))
                         SettingsDetailActivity.postBackupImportCompletion(null, { relaunched = true }) {}
                     }
                 }
-            assertTrue(firstPaused.await(30, TimeUnit.SECONDS))
+            assertTrue(firstPaused.await(backupTimeoutSeconds, TimeUnit.SECONDS))
             assertEquals(32L, cachedImports().single().length())
             rejectSecond()
             copy.countDown()
-            assertTrue(imported.await(30, TimeUnit.SECONDS))
+            assertTrue(imported.await(backupTimeoutSeconds, TimeUnit.SECONDS))
             rejectSecond() // 已写完、还没有设置重启标志时也不能开始复制
             finish.countDown()
-            assertTrue(active.get(30, TimeUnit.SECONDS))
+            assertTrue(active.get(backupTimeoutSeconds, TimeUnit.SECONDS))
             main.idleFor(899, TimeUnit.MILLISECONDS)
             assertFalse(relaunched)
             rejectSecond()
@@ -1287,7 +1299,7 @@ class BackupRollbackTest {
         } finally {
             copy.countDown()
             finish.countDown()
-            workers.shutdownNow()
+            workers.stopAndAwait()
         }
     }
 

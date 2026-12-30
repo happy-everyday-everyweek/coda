@@ -123,20 +123,34 @@ class RuntimeRecoveryTest {
     fun `application startup restores a true phone switch even when the interrupted import disabled it`() {
         val app = ApplicationProvider.getApplicationContext<CodaApp>()
         val phone = app.getSharedPreferences(PhoneControl.PREFS, Context.MODE_PRIVATE)
-        // 先写入配对的 token 和 MCP 配置，服务器留到启动恢复时再拉起。
-        assertTrue(PhoneControl.syncMcpConfig(app, enable = true))
-        assertTrue(phone.edit().putBoolean("enabled", true).commit())
-        assertTrue(BackupRollback.create(app, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
-        assertTrue(phone.edit().putBoolean("enabled", false).commit())
-        assertFalse(PhoneControl.isEnabled(app))
-        try {
-            assertFalse(PhoneControl.isServerRunning())
-            app.startPhoneControl()
-            assertTrue(PhoneControl.isEnabled(app))
-            assertTrue(PhoneControl.isServerRunning())
-            assertFalse(BackupRollback.isPendingRetryable(app))
-        } finally {
+        // 让 onCreate 排队的后台启动不能在构造中断现场时提前消费回滚点。
+        BackupTransaction.withActiveProcess {
             PhoneControl.stopServer()
+            try {
+                // 启用状态必须有同一份 token 和 CLI 配置；只恢复裸开关不应启动服务。
+                assertTrue(PhoneControl.syncMcpConfig(app, enable = true))
+                val originalToken = PhoneControl.token(app)
+                assertTrue(phone.edit().putBoolean("enabled", true).commit())
+                assertTrue(BackupRollback.create(app, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
+                assertTrue(
+                    phone
+                        .edit()
+                        .putBoolean("enabled", false)
+                        .remove("token")
+                        .commit(),
+                )
+                assertTrue(PhoneControl.syncMcpConfig(app, enable = false))
+                assertFalse(PhoneControl.isEnabled(app))
+                assertFalse(PhoneControl.isServerRunning())
+                app.startPhoneControl()
+                assertTrue(PhoneControl.isEnabled(app))
+                assertEquals(originalToken, PhoneControl.token(app))
+                assertTrue(PhoneControl.isServerRunning())
+                assertFalse(BackupRollback.isPendingRetryable(app))
+            } finally {
+                PhoneControl.stopServer()
+                phone.edit().clear().commit()
+            }
         }
     }
 
