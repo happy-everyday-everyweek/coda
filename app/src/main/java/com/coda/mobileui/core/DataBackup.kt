@@ -699,9 +699,14 @@ object DataBackup {
             // 预检就拦总量（OCR #823）：只查单条会让 zip-bomb 通过 validate、
             // 停掉运行时后在 import 半途才拒，留下新旧混合状态。
             var declaredTotal = 0L
+            var phonePrefs: JSONObject? = null
+            var cliConfig: JSONObject? = null
             for (entry in names) {
                 if (entry.isDirectory) continue
                 val name = entry.name
+                if ('\n' in name || '\r' in name) {
+                    throw IllegalStateException("备份条目路径不能包含换行符")
+                }
                 val normalized = safeRelative(name)
                 if (normalized == null) {
                     AppLog.w("Backup", "拒绝越界备份条目：$name")
@@ -733,9 +738,11 @@ object DataBackup {
                         AppLog.w("Backup", "拒绝非法设置名：$name")
                         throw IllegalStateException("备份包含非法设置名")
                     }
-                    validatePrefs(readObject(zip, entry))
+                    val obj = readObject(zip, entry)
+                    validatePrefs(obj)
+                    if (pref == PhoneControl.PREFS) phonePrefs = obj
                 }
-                if (name == ENTRY_CLI_CONFIG) readObject(zip, entry)
+                if (name == ENTRY_CLI_CONFIG) cliConfig = readObject(zip, entry)
                 if (name in BackupCategory.PROVIDER_ENTRIES) {
                     ProviderStore.validateRestore(name, readObject(zip, entry))
                 }
@@ -749,6 +756,7 @@ object DataBackup {
                     )
                 }
             }
+            validatePhoneBackupPairing(phonePrefs, cliConfig)
             val header = manifest ?: throw IllegalStateException("备份缺少 ${BackupCategory.ENTRY_MANIFEST}")
             if (header.optString("app") != "coda" || header.optInt("schema", 0) !in 1..SCHEMA) {
                 throw IllegalStateException("不是受支持的 Coda 备份")
@@ -880,6 +888,26 @@ object DataBackup {
         return roots.any { target == it || target.startsWith("$it/") }
     }
 
+    /**
+     * PhoneControl 的开关与 MCP 配置必须成对恢复。仅有 prefs 或任意一个 CLI JSON
+     * 条目都不能证明 token 属于 coda-mobile；否则导入后启动会拿未配对的凭据监听端口。
+     */
+    private fun validatePhoneBackupPairing(
+        phonePrefs: JSONObject?,
+        cliConfig: JSONObject?,
+    ) {
+        // 旧 schema-2 包可能把 CLI 配置放在旧的 files/ 别名下；这份副本不能用于
+        // 恢复 PhoneControl 凭据，继续走导入时去掉 enabled/token 的安全路径。
+        if (phonePrefs == null || cliConfig == null) return
+        val enabled = phonePrefs.optJSONObject("enabled")?.opt("v") == true
+        if (!enabled) return
+        val tokenItem = phonePrefs.optJSONObject("token")
+        val token = if (tokenItem?.optString("t") == "s") tokenItem.opt("v") as? String else null
+        check(!token.isNullOrEmpty() && PhoneControl.isPairedMcpConfig(cliConfig, token)) {
+            "备份中的 PhoneControl 凭据未配对"
+        }
+    }
+
     private fun safeRelative(name: String): String? {
         if (name.isBlank() || name.startsWith("/") || name.contains('\u0000')) return null
         val parts = name.split('/')
@@ -954,9 +982,29 @@ object DataBackup {
             fun shouldRestore(name: String) =
                 name != privatePrompt && (BackupCategory.shouldRestore(name, present) || legacyCliSnapshot(name, restoringPoint))
 
-            // 旧全量包的 files/ 副本不能覆盖本机 MCP 配置。缺少配套的设置条目时，
-            // 不启用导入的令牌；用户重新开启时由 PhoneControl 生成并同步。本机回滚则原样还原。
-            val restorePhoneAuth = restoringPoint || entries.any { it.name == ENTRY_CLI_CONFIG }
+            // 旧全量包的 files/ 副本不能覆盖本机 MCP 配置。只有 prefs 里的启用开关、
+            // token 和 coda-mobile MCP 条目三者成对出现时才恢复 PhoneControl 凭据；
+            // validatePackage 已在停机前拒绝启用但未配对的 canonical 包；没有配套
+            // config 的旧 alias 包则继续走安全路径，去掉 enabled/token。本机回滚也只有
+            // 成对凭据才原样还原。
+            val restorePhoneAuth =
+                run {
+                    val phoneEntry =
+                        entries.firstOrNull { it.name == "${BackupCategory.PREFS_PREFIX}${PhoneControl.PREFS}.json" }
+                    val cliEntry = entries.firstOrNull { it.name == ENTRY_CLI_CONFIG }
+                    if (phoneEntry == null || cliEntry == null) {
+                        false
+                    } else {
+                        val prefs = readObject(zip, phoneEntry)
+                        val item = prefs.optJSONObject("enabled")
+                        val tokenItem = prefs.optJSONObject("token")
+                        val token = if (tokenItem?.optString("t") == "s") tokenItem.opt("v") as? String else null
+                        val config = readObject(zip, cliEntry)
+                        item?.opt("v") == true &&
+                            !token.isNullOrEmpty() &&
+                            PhoneControl.isPairedMcpConfig(config, token)
+                    }
+                }
 
             // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
             // 未勾选的分类，用总数当分母会让进度条永远走不到头。
