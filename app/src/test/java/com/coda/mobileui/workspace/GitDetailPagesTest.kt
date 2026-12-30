@@ -20,21 +20,22 @@ class GitDetailPagesTest {
     private val actions = mutableListOf<String>()
 
     // 和提交页/冲突页一样，行和闭包都绑定到发起读时的目标，而不是回调时的当前标题。
-    private fun render(target: String): () -> Unit = {
-        pages.load<String>(
-            loading = "loading $target",
-            failure = "failed $target",
-            submit = { success, error -> reads += Read(success, error) },
-            then = { body ->
-                state.showRows(listOf(SettingRow.Value(target, body, "checkout")))
-                state.keys =
-                    listOf("checkout", "merge", "ours").associateWith { action ->
-                        { actions += "$action:$target" }
-                    }
-                state.appendCode(body)
-            },
-        )
-    }
+    private fun render(target: String): () -> Unit =
+        {
+            pages.load<String>(
+                loading = "loading $target",
+                failure = "failed $target",
+                submit = { success, error -> reads += Read(success, error) },
+                then = { body ->
+                    state.showRows(listOf(SettingRow.Value(target, body, "checkout")))
+                    state.keys =
+                        listOf("checkout", "merge", "ours").associateWith { action ->
+                            { actions += "$action:$target" }
+                        }
+                    state.appendCode(body)
+                },
+            )
+        }
 
     private fun assertLoading(target: String) {
         assertEquals(target, state.title)
@@ -137,11 +138,62 @@ class GitDetailPagesTest {
         pages.onHidden()
         pages.onShown()
         assertEquals(1, reads.size)
-        assertEquals("failed A", (state.blocks.single() as GitDetailBlock.Loading).text)
+        assertEquals("failed A", (state.blocks.single() as GitDetailBlock.Failure).text)
         pages.open("input").showInput("name") {}
         val input = state.blocks.single()
         pages.onHidden()
         pages.onShown()
         assertSame(input, state.blocks.single())
+    }
+
+    @Test
+    fun retryReplacesFailureAndIgnoresLateSuccessFromFailedRead() {
+        pages.open("A", render = render("A"))
+        reads.single().error()
+        val failure = state.blocks.single() as GitDetailBlock.Failure
+        assertEquals("failed A", failure.text)
+        failure.retry()
+        assertEquals(2, reads.size)
+        reads[0].success("stale")
+        assertLoading("A")
+        reads[1].success("fresh")
+        assertBound("A", "fresh")
+    }
+
+    @Test
+    fun emptyDiffIsNeitherLoadingNorConflict() {
+        state.showDiff("  ")
+        assertTrue(state.blocks.single() is GitDetailBlock.Empty)
+        state.showDiff("", DiffMode.CONFLICT)
+        assertTrue(state.blocks.single() is GitDetailBlock.Diff)
+    }
+
+    @Test
+    fun failedDiffIncludesRetryEvenForEmptyOrPartialOutput() {
+        state.showDiff(Git.Diff("", truncated = false, failed = true)) {}
+        assertTrue(state.blocks.single() is GitDetailBlock.Failure)
+        state.showDiff(Git.Diff("partial", truncated = false, failed = true)) {}
+        assertTrue(state.blocks.first() is GitDetailBlock.Failure)
+        assertEquals("partial", (state.blocks.last() as GitDetailBlock.Diff).text)
+    }
+
+    @Test
+    fun keyboardAndButtonOnlyConfirmTheSameDraftOnce() {
+        state.showInput("  feature  ") { actions += it }
+        val input = state.blocks.single() as GitDetailBlock.Input
+        input.confirm()
+        input.confirm()
+        assertEquals(listOf("feature"), actions)
+    }
+
+    @Test
+    fun imeConfirmationFromDismissedInputCannotWriteToNextPage() {
+        pages.open("old").showInput("feature") { actions += it }
+        val old = state.blocks.single() as GitDetailBlock.Input
+        pages.back()
+        pages.open("next").showInput("new") { actions += it }
+        old.confirm()
+        assertTrue(actions.isEmpty())
+        assertTrue(pages.isEditing)
     }
 }

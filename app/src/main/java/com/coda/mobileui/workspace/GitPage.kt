@@ -1,6 +1,7 @@
 package com.coda.mobileui.workspace
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -10,33 +11,43 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
+import com.coda.mobileui.ui.MotionM3
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import org.json.JSONObject
 import java.io.File
@@ -50,7 +61,7 @@ import java.util.Locale
  * Git 是工作区的一个标签页，它的下一级内容（分支、提交、改动、diff）都在这**同一页**里
  * 换内容（[GitDetailState]），不新开标签、也不另开界面；顶栏给返回，底栏还是工作区那条。
  *
- * 列表一律交给设置页那套 MD3 组件渲染（[GitDetailState] 内部走 [com.coda.mobileui.ui.SettingsList]），
+ * 列表交给 [GitDetailPane] 按需组合，短操作组复用设置页的 MD3 卡片，
  * 本页只负责画布、控制卡与数据。
  *
  * 控制卡的按钮由「当前选中了什么」决定：没初始化给初始化，选中分支最新提交给切分支，
@@ -91,7 +102,10 @@ class GitPage(
         val title: String,
         val subtitle: String?,
         val actions: List<Pair<String, () -> Unit>>,
-        val filled: Boolean = true,
+        val icon: Int = R.drawable.ic_pull_request,
+        val badge: String = "",
+        val error: Boolean = false,
+        val selected: Boolean = false,
     )
 
     private val pages = GitDetailPages()
@@ -103,7 +117,10 @@ class GitPage(
     private var picked: Git.Commit? = null
 
     /** 整次读失败（环境未就绪或读抛错）：卡片据此显示失败与「重试」，而不是一直「正在读取」。 */
-    private var loadFailed = false
+    private var loadFailed by mutableStateOf(false)
+    private var refreshing by mutableStateOf(false)
+    private var pendingWrites by mutableIntStateOf(0)
+    private val writing: Boolean get() = pendingWrites > 0
 
     private val queue =
         GitWorkQueue<Git.Result>(
@@ -140,9 +157,6 @@ class GitPage(
             canvas.selected = null
             rebuildControl()
         }
-        // 旧 build() 建好就刷一次控制卡：首次快照异步回来前也显示「正在读取仓库」，
-        // 而不是空着底部区域。
-        rebuildControl()
     }
 
     override fun onShown() {
@@ -228,8 +242,9 @@ class GitPage(
     private fun bindRows(
         rows: List<SettingRow>,
         keys: Map<String, () -> Unit>,
+        groups: List<GitDetailBlock.Group> = emptyList(),
     ) {
-        detail.showRows(rows)
+        detail.showRows(rows, groups)
         detail.keys = keys
     }
 
@@ -239,10 +254,12 @@ class GitPage(
         if (!queue.beginRead()) return
         // 发起读时记下代际：回调回来时页面已切走/关闭就丢弃这次结果（#534）。
         val token = generation
-        loadFailed = false
+        refreshing = true
+        if (snapshot == null) loadFailed = false
         host.ensureEnv { ready ->
             if (queue.closed) return@ensureEnv
             if (!ready) {
+                refreshing = false
                 queue.endRead()
                 // 环境没就绪也是读失败：卡片要能看出失败并重试，而不是一直「正在读取」。
                 if (token == generation) {
@@ -252,33 +269,36 @@ class GitPage(
                 return@ensureEnv
             }
             host.background(
-                work = Git.serialized(queue.root) {
-                    val env = host.env
-                    val root = queue.root
-                    if (!Git.isRepo(env, root)) {
-                        Snapshot(false, "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), true)
-                    } else {
-                        val changes = Git.changesOrNull(env, root)
-                        val remoteNames = Git.remotesOrNull(env, root)
-                        val branchName = Git.branchOrNull(env, root)
-                        Snapshot(
-                            repo = true,
-                            branch = branchName ?: Git.branch(env, root),
-                            repoRoot = Git.repoRoot(env, root),
-                            changes = changes ?: emptyList(),
-                            commits = Git.graph(env, root, graphLimit),
-                            locals = Git.localBranches(env, root),
-                            remotes = Git.remoteBranches(env, root),
-                            remoteNames = remoteNames ?: emptyList(),
-                            stateIgnored = Git.ignoresState(env, root),
-                            readFailed = changes == null || remoteNames == null,
-                        )
-                    }
-                },
+                work =
+                    Git.serialized(queue.root) {
+                        val env = host.env
+                        val root = queue.root
+                        if (!Git.isRepo(env, root)) {
+                            Snapshot(false, "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), true)
+                        } else {
+                            val changes = Git.changesOrNull(env, root)
+                            val remoteNames = Git.remotesOrNull(env, root)
+                            val branchName = Git.branchOrNull(env, root)
+                            Snapshot(
+                                repo = true,
+                                branch = branchName ?: Git.branch(env, root),
+                                repoRoot = Git.repoRoot(env, root),
+                                changes = changes ?: emptyList(),
+                                commits = Git.graph(env, root, graphLimit),
+                                locals = Git.localBranches(env, root),
+                                remotes = Git.remoteBranches(env, root),
+                                remoteNames = remoteNames ?: emptyList(),
+                                stateIgnored = Git.ignoresState(env, root),
+                                readFailed = changes == null || remoteNames == null,
+                            )
+                        }
+                    },
                 then = then@{ result ->
+                    refreshing = false
                     queue.endRead()
                     // 页面已切走/关闭：这次读的结果属于上一个页面，丢弃（#534）。
                     if (token != generation) return@then
+                    loadFailed = false
                     val firstLoad = snapshot == null
                     snapshot = result
                     // 选中项按哈希在新列表里重新认领，刷新不该把用户的选中丢掉。
@@ -304,6 +324,7 @@ class GitPage(
                     rebuildControl()
                 },
                 onError = onError@{
+                    refreshing = false
                     queue.endRead()
                     if (token != generation) return@onError
                     // 读彻底失败：区分于「正在读取」，卡片给出重试入口。
@@ -330,8 +351,8 @@ class GitPage(
         control = controlState()
     }
 
-    private fun controlState(): Control {
-        val current = snapshot
+    private fun controlState(): Control? {
+        val current = snapshot ?: return null
         val selected = picked
         // 选择步骤优先：这时候画布上只该点候选，控制卡只讲这一件事。
         if (merging) {
@@ -367,6 +388,7 @@ class GitPage(
         if (conflictText.isNotEmpty()) {
             return Control(
                 title = "合并有冲突",
+                error = true,
                 subtitle = "把 $mergeSource 合并到 $mergeTarget 时冲突。可以自己处理，也可以交给 Agent。",
                 actions =
                     listOf(
@@ -377,20 +399,12 @@ class GitPage(
             )
         }
         return when {
-            current == null -> {
-                if (loadFailed) {
-                    // 读失败不能一直停在「正在读取」：明确告诉用户失败，并给出重试入口。
-                    Control("读取仓库失败", "没能读到仓库状态，可以重试", listOf("重试" to { refresh() }))
-                } else {
-                    Control("正在读取仓库", queue.root.absolutePath, emptyList())
-                }
-            }
-
             !current.repo -> {
                 Control(
                     "这个目录还不是 Git 仓库",
-                    "初始化之后就能看到提交画布",
-                    listOf("初始化仓库" to { operate("初始化") { root -> Git.init(host.env, root) } }),
+                    queue.root.absolutePath,
+                    icon = R.drawable.ic_folder,
+                    actions = listOf("初始化仓库" to { operate("初始化") { root -> Git.init(host.env, root) } }),
                 )
             }
 
@@ -398,14 +412,7 @@ class GitPage(
                 val changes = current.changes.size
                 val summary =
                     buildString {
-                        append("本地 ${current.locals.size} 个分支 · 远端 ${current.remotes.size} 个分支")
-                        append(
-                            when {
-                                current.readFailed -> " · 状态读取失败，请刷新重试"
-                                changes == 0 -> " · 工作区干净"
-                                else -> " · $changes 个未提交变更"
-                            },
-                        )
+                        append("本地分支 ${current.locals.size} · 远端分支 ${current.remotes.size}")
                         // 工作区只是父仓库的子目录时明确说出来：提交范围按本目录收窄，
                         // 但分支与远端仍是整个仓库的，用户需要知道这一点。
                         val repoRoot = current.repoRoot.trimEnd('/')
@@ -420,6 +427,8 @@ class GitPage(
                         // 老分支的尖端不在这几百条里时会看起来像分支丢了。
                         if (current.commits.size >= graphLimit) {
                             append(" · 仅显示最近 ${current.commits.size} 条，更早历史未加载")
+                        } else if (current.commits.isNotEmpty()) {
+                            append(" · ${current.commits.size} 条提交")
                         }
                     }
                 val baseActions =
@@ -435,6 +444,14 @@ class GitPage(
                 Control(
                     title = current.branch.ifEmpty { "游离的 HEAD" },
                     subtitle = summary,
+                    icon = R.drawable.ic_branch,
+                    error = current.readFailed,
+                    badge =
+                        when {
+                            current.readFailed -> "状态读取失败"
+                            changes > 0 -> "$changes 项改动"
+                            else -> "工作区干净"
+                        },
                     actions =
                         if (current.commits.size >= graphLimit) {
                             baseActions + ("加载更多历史" to { loadMoreHistory() })
@@ -454,13 +471,18 @@ class GitPage(
                     actions.add("查看详情" to { showCommit(selected) })
                     if (current.changes.isNotEmpty()) actions.add("未提交改动" to { showChanges() })
                     Control(
-                        title = "$tip 的最新提交",
+                        title = tip,
+                        icon = R.drawable.ic_branch,
+                        badge = if (isCurrent) "当前分支" else "最新提交",
+                        selected = true,
                         subtitle = selected.subject.ifEmpty { selected.hash.take(7) },
                         actions = actions,
                     )
                 } else {
                     Control(
                         title = "提交 ${selected.hash.take(7)}",
+                        icon = R.drawable.ic_commit,
+                        selected = true,
                         subtitle = "${selected.subject.ifEmpty { "没有提交说明" }} · ${selected.author}",
                         actions =
                             listOf(
@@ -630,12 +652,9 @@ class GitPage(
             title = "与 ${snapshot?.branch.orEmpty()} 的差异",
             subtitle = commit.hash.take(8),
             loading = "正在计算差异…",
-            failure = "计算差异失败，返回重试",
+            failure = "计算差异失败",
             work = { Git.diffRange(host.env, queue.root, commit.hash, "HEAD") },
-            then = { diff ->
-                val text = if (diff.truncated) diff.text + "\n\n（内容过长，已截断）" else diff.text
-                detail.showDiff(text)
-            },
+            then = { diff -> detail.showDiff(diff, pages::reload) },
         )
     }
 
@@ -656,7 +675,7 @@ class GitPage(
             subtitle = "手动处理",
             push = true,
             loading = "正在读取冲突…",
-            failure = "读取冲突失败，返回重试",
+            failure = "读取冲突失败",
             work = { Git.conflicts(host.env, queue.root) },
             then = { files ->
                 val rows = mutableListOf<SettingRow>()
@@ -703,7 +722,7 @@ class GitPage(
             subtitle = "选择要保留的版本",
             push = true,
             loading = "正在读取冲突内容…",
-            failure = "读取冲突内容失败，返回重试",
+            failure = "读取冲突内容失败",
             work = { Git.conflictSnippet(queue.root, file) },
             then = { text ->
                 val rows =
@@ -786,29 +805,26 @@ class GitPage(
     private fun showRemotes() {
         loadDetail(
             title = "远端仓库",
+            push = true,
             loading = "正在读取远端…",
-            failure = "读取远端失败，返回重试",
+            failure = "读取远端失败",
             work = {
-                val names = Git.remotes(host.env, queue.root)
+                val names = checkNotNull(Git.remotesOrNull(host.env, queue.root))
                 names.map { it to Git.remoteUrl(host.env, queue.root, it) }
             },
             then = { list ->
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                if (list.isEmpty()) {
-                    rows.add(SettingRow.Header("尚未配置远端"))
-                    rows.add(SettingRow.Value("没有远端仓库", "添加 origin 后才能拉取与推送"))
-                } else {
-                    rows.add(SettingRow.Header("已配置"))
-                    list.forEach { (name, url) ->
-                        rows.add(SettingRow.Value(name, url.ifEmpty { "读取地址失败" }, "edit:$name"))
+                val remotes =
+                    list.map { (name, url) ->
                         keys["edit:$name"] = { editRemote(name, url) }
+                        GitEntry(name, "edit:$name", url.ifEmpty { "读取地址失败" })
                     }
-                }
+                val group = GitDetailBlock.Group("已配置", remotes, R.drawable.ic_globe, "没有远端仓库，添加后才能拉取与推送")
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("添加远端", "通常填 origin", "add"))
                 keys["add"] = { editRemote("origin", "") }
-                bindRows(rows, keys)
+                bindRows(rows, keys, listOf(group))
             },
         )
     }
@@ -856,25 +872,28 @@ class GitPage(
             title = "分支",
             subtitle = "当前 ${current.branch}",
             loading = "正在读取分支…",
-            failure = "读取分支失败，返回重试",
+            failure = "读取分支失败",
             work = { Git.localBranches(host.env, queue.root) to Git.remoteBranches(host.env, queue.root) },
             then = { pair ->
                 val (locals, remotes) = pair
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                rows.add(SettingRow.Header("本地"))
-                for (name in locals) {
-                    val isCurrent = name == current.branch
-                    rows.add(SettingRow.Value(name, if (isCurrent) "当前分支" else "", "b:$name"))
-                    keys["b:$name"] = { showBranch(name, isCurrent) }
-                }
-                if (remotes.isNotEmpty()) {
-                    rows.add(SettingRow.Header("远端"))
-                    for (name in remotes) {
-                        rows.add(SettingRow.Value(name, "", "r:$name"))
-                        keys["r:$name"] = { showBranch(name, false, remote = true) }
+                val branches =
+                    locals.map { name ->
+                        val isCurrent = name == current.branch
+                        keys["b:$name"] = { showBranch(name, isCurrent) }
+                        GitEntry(name, "b:$name", badge = if (isCurrent) "当前分支" else "")
                     }
-                }
+                val tracking =
+                    remotes.map { name ->
+                        keys["r:$name"] = { showBranch(name, false, remote = true) }
+                        GitEntry(name, "r:$name")
+                    }
+                val groups =
+                    listOf(
+                        GitDetailBlock.Group("本地分支", branches, R.drawable.ic_branch, "暂无本地分支"),
+                        GitDetailBlock.Group("远端分支", tracking, R.drawable.ic_globe, "暂无远端分支"),
+                    )
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("远端仓库", "查看 / 添加 / 修改 origin 地址", "remotes"))
                 keys["remotes"] = { showRemotes() }
@@ -891,7 +910,7 @@ class GitPage(
                         operate("新建并切换") { root -> Git.createBranch(host.env, root, name, null, checkout = true) }
                     }
                 }
-                bindRows(rows, keys)
+                bindRows(rows, keys, groups)
             },
         )
     }
@@ -901,14 +920,21 @@ class GitPage(
         isCurrent: Boolean,
         remote: Boolean = false,
     ) {
-        pages.open(
+        pages.push(
             name,
             when {
                 isCurrent -> "当前分支"
                 remote -> "远端分支"
                 else -> "本地分支"
             },
-        )
+        ) { bindBranch(name, isCurrent, remote) }
+    }
+
+    private fun bindBranch(
+        name: String,
+        isCurrent: Boolean,
+        remote: Boolean,
+    ) {
         if (isCurrent) {
             val rows = listOf(SettingRow.Value("这是当前分支", "检出与删除都不可用", ""))
             bindRows(rows, emptyMap())
@@ -950,19 +976,20 @@ class GitPage(
     }
 
     private fun showDeleteBranch(name: String) {
-        pages.open("删除分支", name)
-        val rows =
-            listOf(
-                SettingRow.Value("删除", "已合并时才成功", "delete"),
-                SettingRow.Value("强制删除", "未合并的提交会丢掉", "force"),
+        pages.push("删除分支", name) {
+            val rows =
+                listOf(
+                    SettingRow.Value("删除", "已合并时才成功", "delete"),
+                    SettingRow.Value("强制删除", "未合并的提交会丢掉", "force"),
+                )
+            bindRows(
+                rows,
+                mapOf(
+                    "delete" to { runDelete(name, false) },
+                    "force" to { runDelete(name, true) },
+                ),
             )
-        bindRows(
-            rows,
-            mapOf(
-                "delete" to { runDelete(name, false) },
-                "force" to { runDelete(name, true) },
-            ),
-        )
+        }
     }
 
     private fun runDelete(
@@ -979,23 +1006,22 @@ class GitPage(
             title = "未提交改动",
             subtitle = queue.root.absolutePath,
             loading = "正在读取改动…",
-            failure = "读取改动失败，返回重试",
-            work = { Git.changes(host.env, queue.root) },
+            failure = "读取改动失败",
+            work = { checkNotNull(Git.changesOrNull(host.env, queue.root)) },
             then = then@{ lines ->
                 if (lines.isEmpty()) {
-                    detail.showLoading("工作区是干净的，没有未提交的改动。")
+                    detail.showEmpty("工作区干净，没有未提交的改动")
                     return@then
                 }
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                rows.add(SettingRow.Header("变更文件"))
-                for (line in lines) rows.add(SettingRow.Value(line, "", ""))
+                val changes = GitDetailBlock.Group("变更文件", lines.map(::gitChangeEntry), R.drawable.ic_file)
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("查看完整 diff", "未跟踪的文件不在 diff 里", "diff"))
                 keys["diff"] = { showDiff() }
                 rows.add(SettingRow.Value("提交这些变更", "", "commit"))
                 keys["commit"] = { commitDialog() }
-                bindRows(rows, keys)
+                bindRows(rows, keys, listOf(changes))
             },
         )
     }
@@ -1004,13 +1030,11 @@ class GitPage(
         loadDetail(
             title = "未提交改动",
             subtitle = "git diff",
+            push = true,
             loading = "正在读取改动…",
-            failure = "读取改动失败，返回重试",
+            failure = "读取改动失败",
             work = { Git.diffUncommitted(host.env, queue.root) },
-            then = { diff ->
-                val text = if (diff.truncated) diff.text + "\n\n（内容过长，已截断）" else diff.text
-                detail.showDiff(text)
-            },
+            then = { diff -> detail.showDiff(diff, pages::reload) },
         )
     }
 
@@ -1036,15 +1060,19 @@ class GitPage(
             title = commit.hash.take(8),
             subtitle = commit.subject,
             loading = "正在读取提交内容…",
-            failure = "读取提交失败，返回重试",
-            work = { Git.show(host.env, queue.root, commit.hash).output to Git.headHash(host.env, queue.root) },
-            then = { payload ->
-                val output = payload.first
+            failure = "读取提交失败",
+            work = { Git.show(host.env, queue.root, commit.hash) to Git.headHash(host.env, queue.root) },
+            then = then@{ payload ->
+                if (!payload.first.ok) {
+                    detail.showFailure("读取提交失败", pages::reload)
+                    return@then
+                }
+                val output = payload.first.output
                 val head = payload.second
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
                 rows.add(SettingRow.Header("提交"))
-                rows.add(SettingRow.Value(commit.hash.take(12), commit.subject, ""))
+                rows.add(SettingRow.Value(commit.hash.take(12), commit.refs.ifEmpty { commit.subject }))
                 rows.add(
                     SettingRow.Value(
                         commit.author,
@@ -1102,7 +1130,9 @@ class GitPage(
         val token = generation
         // 入队时就固定发起页。换层不撤销写入或画布刷新，只收回操作详情栈的权限。
         val mayNavigate = pages.captureWriteTarget()
+        pendingWrites++
         queue.enqueue(action) { result ->
+            pendingWrites--
             if (token == generation) {
                 // 失败也必须回调 done，复位正在合并等瞬时状态。
                 done(result ?: Git.Result(false, "执行失败"), mayNavigate())
@@ -1158,41 +1188,67 @@ class GitPage(
     @Composable
     override fun Content(backdrop: LayerBackdrop) {
         val scheme = MaterialTheme.colorScheme
-        val density = LocalDensity.current
-        var controlHeight by remember { mutableIntStateOf(0) }
-        LaunchedEffect(controlHeight) {
-            // 卡片会挡住画布底部，把遮挡高度告诉画布，它才知道视口下边界在哪。
-            canvas.bottomInset = controlHeight + with(density) { 22.dp.toPx() }
-        }
-        Box(Modifier.fillMaxSize().background(scheme.surface)) {
-            if (pages.isOpen) {
-                GitDetailPane(
-                    state = detail,
-                    onBack = pages::back,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                GitCanvas(canvas, Modifier.fillMaxSize())
-                Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                    AnimatedContent(
-                        targetState = control,
-                        // 文案相同就不重播过渡（按钮 lambda 每次重建都是新实例，不能靠 data class 相等）。
-                        contentKey = { it?.let { c -> Triple(c.title, c.subtitle, c.actions.map { a -> a.first }) } },
-                        transitionSpec = {
-                            // 新卡从下方 8dp 淡入，旧卡同时淡出：状态切换不该是一下子换掉内容。
-                            (fadeIn(tween(Motion.PANEL_MS.toInt())) + slideInVertically { it / 4 }) togetherWith
-                                (fadeOut(tween(Motion.SETTLE_MS.toInt())) + slideOutVertically { -it / 6 })
-                        },
-                        label = "gitControl",
-                    ) { state ->
-                        if (state != null) {
-                            // 过渡期间旧卡还在淡出：禁掉它的按钮，避免点到过期操作（#535）。
-                            ControlCard(
-                                state = state,
-                                enabled = state === control,
-                                // 过渡期间旧卡也在淡出并回调高度：只认当前状态，别被旧卡覆盖（OCR medium）。
-                                onHeight = { if (state === control) controlHeight = it },
-                            )
+        val current = control
+        when {
+            pages.isOpen -> {
+                GitDetailPane(detail, pages::back, writing = writing)
+            }
+
+            current == null -> {
+                Box(
+                    Modifier.fillMaxSize().background(scheme.surface).verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (loadFailed) {
+                        GitMessage("读取仓库失败", retry = ::refresh)
+                    } else {
+                        GitMessage("正在读取仓库", loading = true)
+                    }
+                }
+            }
+
+            else -> {
+                BoxWithConstraints(Modifier.fillMaxSize().background(scheme.surface)) {
+                    // 常驻底部面板单独参与测量，不盖住末行，也不让触摸穿到后面的提交。
+                    val panelLimit = maxHeight * 0.60f
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            if (canvas.commits.isEmpty()) {
+                                if (loadFailed || snapshot?.readFailed == true) {
+                                    GitMessage("未能读取完整的仓库状态", icon = R.drawable.ic_state_error)
+                                } else if (snapshot?.repo == true) {
+                                    GitMessage("暂无提交，首次提交后会在这里显示历史", icon = R.drawable.ic_commit)
+                                } else {
+                                    GitMessage("初始化仓库后即可查看提交历史", icon = R.drawable.ic_folder)
+                                }
+                            } else {
+                                GitCanvas(canvas, Modifier.fillMaxSize())
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = panelLimit),
+                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            color = scheme.surfaceContainer,
+                        ) {
+                            AnimatedContent(
+                                targetState = current,
+                                // 闭包随刷新重建，仅按可见内容切换。旧面板淡出时不再接收点击。
+                                contentKey = { it.copy(actions = emptyList()) to it.actions.map { action -> action.first } },
+                                transitionSpec = {
+                                    val enter =
+                                        fadeIn(tween(Motion.PANEL_MS.toInt(), easing = MotionM3)) +
+                                            slideInVertically(tween(Motion.PANEL_MS.toInt(), easing = MotionM3)) { it / 8 }
+                                    val exit =
+                                        fadeOut(tween(Motion.SETTLE_MS.toInt(), easing = MotionM3)) +
+                                            slideOutVertically(tween(Motion.SETTLE_MS.toInt(), easing = MotionM3)) { -it / 12 }
+                                    (enter togetherWith exit).using(
+                                        SizeTransform { _, _ ->
+                                            tween(Motion.PANEL_MS.toInt(), easing = MotionM3)
+                                        },
+                                    )
+                                },
+                                label = "gitControl",
+                            ) { state -> ControlCard(state) }
                         }
                     }
                 }
@@ -1200,59 +1256,87 @@ class GitPage(
         }
     }
 
-    /** 底部控制卡：标题 + 说明 + 一排胶囊按钮。 */
     @Composable
     @Suppress("FunctionName")
-    private fun ControlCard(
-        state: Control,
-        enabled: Boolean,
-        onHeight: (Int) -> Unit,
-    ) {
+    private fun ControlCard(state: Control) {
         val scheme = MaterialTheme.colorScheme
-        Surface(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 12.dp)
-                    .onSizeChanged { onHeight(it.height) },
-            shape = RoundedCornerShape(16.dp),
-            color = scheme.surfaceContainerLow,
+        val enabled = state === control && !writing
+        val retry = loadFailed || snapshot?.readFailed == true
+        val busy = refreshing || writing
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(Modifier.fillMaxWidth().padding(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 14.dp)) {
-                Text(
-                    text = state.title,
-                    color = scheme.onSurface,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (!state.subtitle.isNullOrEmpty()) {
-                    Text(
-                        text = state.subtitle,
-                        color = scheme.onSurfaceVariant,
-                        fontSize = 12.5.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 3.dp),
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        painterResource(state.icon),
+                        contentDescription = null,
+                        tint = if (state.error) scheme.error else scheme.primary,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-                if (state.actions.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // 三个按钮时字号收一档，否则中文标签会被截成省略号。
-                        val size = if (state.actions.size >= 3) 12.5f else 13.5f
-                        state.actions.forEachIndexed { index, action ->
-                            WsPillButton(
-                                text = action.first,
-                                filled = index == 0 && state.filled,
-                                fontSize = size,
-                                enabled = enabled,
-                                modifier = Modifier.weight(1f).height(42.dp),
-                            ) {
-                                action.second()
+                Text(
+                    state.title,
+                    modifier = Modifier.weight(1f),
+                    color = if (state.error) scheme.error else scheme.onSurface,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!retry) GitBadge(state.badge)
+                if (canvas.transformed && canvas.commits.isNotEmpty()) {
+                    IconButton(onClick = { canvas.fitTo(canvas.selected) }, enabled = enabled) {
+                        Icon(painterResource(R.drawable.ic_anchor), "复位提交图")
+                    }
+                }
+                if (state.selected) {
+                    IconButton(onClick = { if (state === control) canvas.onClearPick?.invoke() }, enabled = enabled) {
+                        Icon(painterResource(R.drawable.ic_close_lucide), "取消选择")
+                    }
+                }
+            }
+            if (retry) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (loadFailed) "刷新失败，显示上次读取的结果" else "仓库状态读取不完整",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = ::refresh, enabled = enabled && !busy) { Text("重试") }
+                }
+            }
+            if (!state.subtitle.isNullOrEmpty()) {
+                Text(state.subtitle, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (state.actions.isNotEmpty()) ControlActions(state, enabled)
+        }
+    }
+
+    /** 字号变大或分屏时换行，而非把「从此刻建分支」「加载更多历史」截成相同的省略号。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun ControlActions(
+        state: Control,
+        enabled: Boolean,
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            val longest = state.actions.maxOf { it.first.length }
+            val cell = (longest * 14f * LocalDensity.current.fontScale + 24f).dp
+            val columns = ((maxWidth + 8.dp) / (cell + 8.dp)).toInt().coerceIn(1, state.actions.size)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.actions.chunked(columns).forEachIndexed { row, actions ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        actions.forEachIndexed { index, (label, perform) ->
+                            GitButton(label, Modifier.weight(1f), primary = row == 0 && index == 0, enabled = enabled) {
+                                if (state === control && !writing) perform()
                             }
                         }
                     }
@@ -1371,6 +1455,6 @@ internal class GitDetailPages {
             pending = false
             apply()
         }
-        submit({ value -> complete { then(value) } }, { complete { state.showLoading(failure) } })
+        submit({ value -> complete { then(value) } }, { complete { state.showFailure(failure, ::reload) } })
     }
 }
