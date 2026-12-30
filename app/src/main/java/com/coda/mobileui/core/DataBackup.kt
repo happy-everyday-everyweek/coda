@@ -17,7 +17,9 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
@@ -57,6 +59,13 @@ object DataBackup {
     private const val ENTRY_SYMLINKS = BackupCategory.ENTRY_SYMLINKS
     private const val ENTRY_FILE_MODES = BackupCategory.ENTRY_FILE_MODES
     private const val ENTRY_CLI_CONFIG = BackupCategory.ENTRY_CLI_CONFIG
+    private const val ENTRY_PHONE_PREFS = "${BackupCategory.PREFS_PREFIX}${PhoneControl.PREFS}.json"
+
+    // 分类前缀 files/linux/ 下还包括宿主侧的 proot；guest 链接不得退到这一层。
+    private const val GUEST_ROOT = "${BackupCategory.ROOTFS_PREFIX}rootfs/"
+
+    // 不能把整份 8 MiB 清单当成单个路径逐段折叠。Linux 路径本身最多 4096 字节。
+    private const val MAX_LINK_CHARS = 4096
 
     /** 文本条目上限；导入时用流式限长读取，不信任 ZipEntry 自报的大小。 */
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -147,8 +156,9 @@ object DataBackup {
             if (onProgress !== NO_PROGRESS || selected.any { it in TREE_CATEGORIES }) {
                 totals.value
             }
-            val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
-            writePackage(ctx, out, selected, totals, onProgress)
+            writePackage(ctx, selected, totals, onProgress) {
+                ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
+            }
         }
 
     /** 用户可以选 filesDir 内的任意工作区。不能把它的提示词当普通文件再写一次。 */
@@ -168,11 +178,11 @@ object DataBackup {
      */
     private fun writePackage(
         ctx: Context,
-        out: java.io.OutputStream,
         selected: Set<BackupCategory>,
         totals: Lazy<Totals>,
         onProgress: ProgressListener,
         workspacePrompt: File? = null,
+        openOutput: () -> java.io.OutputStream,
     ): Int {
         var count = 0
         // 导出端也累计未压缩字节数：导入端按解压后大小判上限，不在这里拦就会
@@ -216,7 +226,26 @@ object DataBackup {
             }
         }
 
-        ZipOutputStream(out).use { zip ->
+        // 在打开（截断）导出目标前校验；必须写入同一次读取的两份数据，不能在进度回调或
+        // 遍历文件树后再读一次。未选设置时不读取 CLI 凭据，也不因本机未配对阻止其它分类。
+        fun encodedPrefs(name: String): JSONObject {
+            val obj = JSONObject()
+            ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all.forEach { (k, v) -> obj.put(k, encode(v)) }
+            return obj
+        }
+        val phonePrefs = if (BackupCategory.PREFS in selected) encodedPrefs(PhoneControl.PREFS) else null
+        val cliBytes =
+            phonePrefs?.let {
+                val path = restoreTarget(ctx, BackupCategory.CLI_CONFIG_ALIAS).path
+                if (Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+                    Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readLimited(MAX_TEXT_BYTES) }
+                } else {
+                    null
+                }
+            }
+        validatePhoneBackupPairing(phonePrefs, cliBytes?.let { parseObject(ENTRY_CLI_CONFIG, it) }, allowMissingCli = false)
+
+        ZipOutputStream(openOutput()).use { zip ->
             fun putText(
                 name: String,
                 text: String,
@@ -241,7 +270,6 @@ object DataBackup {
                 if (!BackupCategory.shouldExport(name, selected) || !file.isFile) return
                 // 输入也按实际字节限长，不能为拒绝一个超大提示词先把它整个读进内存。
                 val bytes = file.inputStream().use { it.readLimited(MAX_TEXT_BYTES) }
-                if (name == ENTRY_CLI_CONFIG) parseObject(name, bytes)
                 // 回滚点和导出包都不能写出一份恢复预检永远无法接受的供应商配置。
                 if (name in BackupCategory.PROVIDER_ENTRIES) ProviderStore.validateRestore(name, parseObject(name, bytes))
                 putText(name, String(bytes, Charsets.UTF_8))
@@ -268,7 +296,7 @@ object DataBackup {
                 report(name)
             }
 
-            val symlinks = mutableListOf<Pair<String, String>>()
+            val symlinks = linkedMapOf<String, String>()
             val prompt = workspacePrompt ?: AgentPrompt.workspaceFile(ctx)
             val privatePrompt = workspaceAlias(ctx, prompt)
 
@@ -276,25 +304,17 @@ object DataBackup {
                 entry: String,
                 file: File,
             ) {
-                if (entry == privatePrompt) return
+                if (entry == privatePrompt || entry == BackupCategory.CLI_CONFIG_ALIAS) return
                 checkExportPath(entry, selected)
                 // zip 不保留符号链接：把链接当普通文件读会把目标内容复制一份。
                 // Linux 根文件系统里大量工具是链接，复制会让备份膨胀且丢语义，
                 // 所以单独记下链接目标，恢复时重建。
                 if (isSymlink(file)) {
-                    runCatching { Os.readlink(file.absolutePath) }
-                        .recoverCatching { Files.readSymbolicLink(file.toPath()).toString() }
-                        .getOrNull()?.let { target ->
-                            // 链接清单是一份按行编码的文本；控制字符会改变清单结构，
-                            // 而用户文件下的绝对目标无法在恢复根内重建。只收集与恢复
-                            // 预检同口径的目标，避免把必然无法恢复的点发布出去。
-                            if (isSafeSymlinkTarget(ctx, entry, target)) symlinks += entry to target
-                        }
+                    if (BackupCategory.shouldExport(entry, selected)) symlinks[entry] = readLink(file)
                     return
                 }
                 if (file.isFile) {
-                    // 只在设置分类中保留完整 CLI 配置，不删改用户的其它 MCP 服务器或 hooks。
-                    if (entry == BackupCategory.CLI_CONFIG_ALIAS) putTextFile(ENTRY_CLI_CONFIG, file) else putFile(entry, file)
+                    putFile(entry, file)
                     return
                 }
                 file.listFiles()?.forEach { child -> addTree("$entry/${child.name}", child) }
@@ -309,12 +329,13 @@ object DataBackup {
                 ?.map { it.name.removeSuffix(".xml") }
                 ?.filter { PREFS_NAME.matches(it) }
                 ?.forEach { prefNames += it }
-            prefNames.forEach { name ->
-                val obj = JSONObject()
-                ctx.getSharedPreferences(name, Context.MODE_PRIVATE).all.forEach { (k, v) ->
-                    obj.put(k, encode(v))
+            if (phonePrefs != null) {
+                if (phonePrefs.length() > 0) prefNames += PhoneControl.PREFS
+                prefNames.forEach { name ->
+                    val obj = if (name == PhoneControl.PREFS) phonePrefs else encodedPrefs(name)
+                    putText("${BackupCategory.PREFS_PREFIX}$name.json", obj.toString(2))
                 }
-                putText("${BackupCategory.PREFS_PREFIX}$name.json", obj.toString(2))
+                cliBytes?.let { putText(ENTRY_CLI_CONFIG, String(it, Charsets.UTF_8)) }
             }
 
             putTextFile(ENTRY_PROVIDERS, ProviderStore.fileFor(ctx))
@@ -342,26 +363,9 @@ object DataBackup {
             // 只收录已导出路径：部分包里留下未导出路径会造成悬空链接与 chmod 失败。
             val keptExec = BackupCategory.filterManifest(execEntries, exportedPaths)
             if (keptExec.isNotEmpty()) putText(ENTRY_FILE_MODES, keptExec.joinToString("\n"))
-            val keptLinks =
-                symlinks.filter { (path, target) ->
-                    if (!BackupCategory.shouldExport(path, selected)) return@filter false
-                    // 发布前再核对一次（链接可能来自不同的收集路径）：控制字符、
-                    // 非 rootfs 绝对目标和宿主绝对路径都不能进入可恢复的包。
-                    if (!isSafeSymlinkTarget(ctx, path, target)) return@filter false
-                    // 目标也要过滤（OCR #823）：保留的链接指向未导出分类会重建
-                    // 悬空链接。相对目标按链接自身包路径解析后必须仍在导出集合里；
-                    // rootfs 内的绝对系统目标（如 /bin/sh）按原样保留。
-                    if (target.startsWith("/")) return@filter true
-                    val parent = path.substringBeforeLast('/', "")
-                    val joined = if (parent.isEmpty()) target else "$parent/$target"
-                    val resolved = TarListing.normalizePath(joined)
-                    resolved.isNotEmpty() &&
-                        !resolved.startsWith("/") &&
-                        resolved.split('/').none { it == ".." } &&
-                        (resolved in exportedPaths || exportedPaths.any { it.startsWith("$resolved/") })
-                }
+            val keptLinks = restorableLinks(ctx, symlinks, exportedPaths.asSequence())
             if (keptLinks.isNotEmpty()) {
-                putText(ENTRY_SYMLINKS, keptLinks.joinToString("\n") { "${it.first}\t${it.second}" })
+                putText(ENTRY_SYMLINKS, keptLinks.entries.joinToString("\n") { "${it.key}\t${it.value}" })
             }
 
             putTextFile(ENTRY_GLOBAL_PROMPT, AgentPrompt.globalFile(ctx))
@@ -585,12 +589,11 @@ object DataBackup {
     ): Int =
         writePackage(
             ctx,
-            out,
             selected,
             lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) },
             onProgress,
             workspacePrompt,
-        )
+        ) { out }
 
     /**
      * 一次遍历同时算出「按分类的字节」与「总条目数/总字节」。
@@ -770,30 +773,20 @@ object DataBackup {
             }
             // 预检和建点后、第一次写入前各核对一次；能放下压缩包并不代表能解压。
             if (!restoringPoint) BackupRollback.importSpaceProblem(ctx, declaredTotal)?.let { error(it) }
-            val links = names.firstOrNull { it.name == ENTRY_SYMLINKS }
-            if (links != null) {
-                if (links.size > MAX_TEXT_BYTES) throw IllegalStateException("链接清单过大")
+            val linkManifests = names.filter { it.name == ENTRY_SYMLINKS }
+            check(linkManifests.size <= 1) { "重复的链接清单" }
+            linkManifests.singleOrNull()?.let { links ->
                 val text = String(zip.getInputStream(links).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
-                text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
-                    val parts = line.split('\t', limit = 2)
-                    if (parts.size != 2) throw IllegalStateException("链接清单格式错误")
-                    check(!BackupCategory.isPrivateAlias(parts[0]) && parts[0] != privatePrompt) { "链接不能覆盖专属配置" }
-                    val destination =
-                        destinationFor(ctx, parts[0])
-                            ?: throw IllegalStateException("链接清单包含非法路径")
-                    if (safeRelative(destination.second) == null) throw IllegalStateException("链接清单包含非法路径")
-                    // Linux rootfs 里的系统链接可以是绝对路径（如 /bin/sh），不能一概拒绝；
-                    // 相对链接若越出自己的恢复根目录则拒绝。绝对目标只允许系统路径。
-                    val link = parts[1]
-                    if (!isSafeSymlinkTarget(ctx, parts[0], link)) {
-                        throw IllegalStateException("链接目标非法")
-                    }
-                    if (!link.startsWith("/")) {
-                        val base = destination.first.canonicalFile
-                        val resolved = File(File(base, destination.second).parentFile, link).canonicalFile
-                        if (!inside(resolved, base)) throw IllegalStateException("链接目标越出恢复目录")
-                    }
+                val manifestLinks = parseLinks(text)
+                for (entry in manifestLinks.keys) {
+                    check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "链接不能覆盖专属配置" }
+                    check(zip.getEntry(entry) == null) { "链接路径与文件重复" }
                 }
+                val files =
+                    names.asSequence().filterNot { it.isDirectory }.map { it.name }.filter {
+                        isFileEntry(it) && !BackupCategory.isPrivateAlias(it) && it != privatePrompt
+                    }
+                check(restorableLinks(ctx, manifestLinks, files).size == manifestLinks.size) { "链接目标非法或不在备份中" }
             }
             // 清单只能描述包内实际恢复的普通文件，不能单独指定本机现有目标或目录。
             val manifests = names.filter { it.name == ENTRY_FILE_MODES }
@@ -850,23 +843,90 @@ object DataBackup {
             }
         }
 
-    /**
-     * 链接目标的发布/恢复共同校验。
-     *
-     * symlinks.txt 是按行编码的文本，任何 ISO 控制字符（尤其 CR/LF）都会让
-     * 清单在恢复时分裂成不同条目。绝对目标只在 Linux rootfs 的 guest 根下有
-     * 语义；宿主私有目录和外部存储路径即使落在 rootfs 链接项下也不能跟随。
-     */
-    private fun isSafeSymlinkTarget(
+    private fun parseLinks(text: String): Map<String, String> {
+        val links = linkedMapOf<String, String>()
+        text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+            val parts = line.split('\t', limit = 2)
+            check(parts.size == 2 && links.put(parts[0], parts[1]) == null) { "链接清单格式错误或路径重复" }
+        }
+        return links
+    }
+
+    private fun linkRoot(path: String): String =
+        when {
+            path.startsWith(GUEST_ROOT) -> GUEST_ROOT
+            path.startsWith(BackupCategory.ROOTFS_PREFIX) -> BackupCategory.ROOTFS_PREFIX
+            else -> path.substringBefore('/') + "/"
+        }
+
+    /** 返回包内目标路径而非宿主 canonicalPath。只用它判断归属，清单仍保存原始 readlink。 */
+    private fun resolveLink(
         ctx: Context,
         entry: String,
         target: String,
-    ): Boolean {
-        if (target.any { Character.isISOControl(it) }) return false
-        if (!target.startsWith("/")) return true
-        if (!entry.startsWith(BackupCategory.ROOTFS_PREFIX)) return false
-        if (target.split('/').any { it == ".." }) return false
-        return !isHostAbsoluteLink(ctx, target)
+        links: Set<String> = emptySet(),
+    ): String? {
+        if (target.length !in 1..MAX_LINK_CHARS || entry.length > MAX_LINK_CHARS) return null
+        if (target.any { Character.isISOControl(it) } || entry.any { Character.isISOControl(it) }) return null
+        val (base, rel) = destinationFor(ctx, entry) ?: return null
+        if (safeRelative(rel) == null) return null
+        val root = linkRoot(entry)
+        if (target.startsWith("/")) {
+            if (root != GUEST_ROOT || target.split('/').any { it == ".." }) return null
+            return target.takeUnless { isHostAbsoluteLink(ctx, File(it).toPath().normalize().toString()) }
+        }
+        // 在相对路径上折叠，不能先拼上宿主根再 normalize：越界后回到同名目录也必须拒绝。
+        var path = entry.substringBeforeLast('/')
+        val boundary = root.dropLast(1)
+        for (part in target.split('/')) {
+            if (part.isEmpty() || part == ".") continue
+            if (part == "..") {
+                if (path == boundary) return null
+                // link/.. 不是普通目录的父段；不能跨过包内或本地链接做词法消解。
+                if (path in links || Files.isSymbolicLink(File(base, path.substringAfter('/')).toPath())) return null
+                path = path.substringBeforeLast('/')
+            } else {
+                path = "$path/$part"
+            }
+        }
+        return path.takeIf { linkRoot("$it/") == root }
+    }
+
+    /** 以普通文件、合法绝对链接和它们的父目录为起点，按反向引用逐层放行。断链不会使上游误入选。 */
+    private fun restorableLinks(
+        ctx: Context,
+        links: Map<String, String>,
+        files: Sequence<String>,
+    ): Map<String, String> {
+        if (links.isEmpty()) return emptyMap()
+        val waiting = mutableMapOf<String, MutableList<String>>()
+        val ready = ArrayDeque<String>()
+        for ((entry, target) in links) {
+            val resolved = resolveLink(ctx, entry, target, links.keys) ?: continue
+            if (resolved.startsWith("/") || entry.startsWith("$resolved/")) {
+                // 链接自身也会创建它的父目录。
+                ready.addLast(entry)
+            } else {
+                waiting.getOrPut(resolved) { mutableListOf() }.add(entry)
+            }
+        }
+
+        fun include(entry: String) {
+            if (entry.length > MAX_LINK_CHARS) return
+            var path = entry
+            while (path.isNotEmpty() && waiting.isNotEmpty()) {
+                waiting.remove(path)?.let { ready.addAll(it) }
+                path = path.substringBeforeLast('/', "")
+            }
+        }
+        files.forEach(::include)
+        val kept = linkedMapOf<String, String>()
+        while (ready.isNotEmpty()) {
+            val entry = ready.removeFirst()
+            kept[entry] = links.getValue(entry)
+            include(entry)
+        }
+        return kept
     }
 
     private fun inside(
@@ -909,17 +969,16 @@ object DataBackup {
     private fun validatePhoneBackupPairing(
         phonePrefs: JSONObject?,
         cliConfig: JSONObject?,
-    ) {
+        allowMissingCli: Boolean = true,
+    ): Boolean {
         // 旧 schema-2 包可能把 CLI 配置放在旧的 files/ 别名下；这份副本不能用于
         // 恢复 PhoneControl 凭据，继续走导入时去掉 enabled/token 的安全路径。
-        if (phonePrefs == null || cliConfig == null) return
-        val enabled = phonePrefs.optJSONObject("enabled")?.opt("v") == true
-        if (!enabled) return
+        if (phonePrefs == null || (cliConfig == null && allowMissingCli)) return false
+        if (phonePrefs.optJSONObject("enabled")?.opt("v") != true) return false
         val tokenItem = phonePrefs.optJSONObject("token")
         val token = if (tokenItem?.optString("t") == "s") tokenItem.opt("v") as? String else null
-        check(!token.isNullOrEmpty() && PhoneControl.isPairedMcpConfig(cliConfig, token)) {
-            "备份中的 PhoneControl 凭据未配对"
-        }
+        check(PhoneControl.isPairedMcpConfig(cliConfig, token)) { "备份中的 PhoneControl 凭据未配对" }
+        return true
     }
 
     private fun safeRelative(name: String): String? {
@@ -1002,23 +1061,10 @@ object DataBackup {
             // config 的旧 alias 包则继续走安全路径，去掉 enabled/token。本机回滚也只有
             // 成对凭据才原样还原。
             val restorePhoneAuth =
-                run {
-                    val phoneEntry =
-                        entries.firstOrNull { it.name == "${BackupCategory.PREFS_PREFIX}${PhoneControl.PREFS}.json" }
-                    val cliEntry = entries.firstOrNull { it.name == ENTRY_CLI_CONFIG }
-                    if (phoneEntry == null || cliEntry == null) {
-                        false
-                    } else {
-                        val prefs = readObject(zip, phoneEntry)
-                        val item = prefs.optJSONObject("enabled")
-                        val tokenItem = prefs.optJSONObject("token")
-                        val token = if (tokenItem?.optString("t") == "s") tokenItem.opt("v") as? String else null
-                        val config = readObject(zip, cliEntry)
-                        item?.opt("v") == true &&
-                            !token.isNullOrEmpty() &&
-                            PhoneControl.isPairedMcpConfig(config, token)
-                    }
-                }
+                validatePhoneBackupPairing(
+                    zip.getEntry(ENTRY_PHONE_PREFS)?.let { readObject(zip, it) },
+                    zip.getEntry(ENTRY_CLI_CONFIG)?.let { readObject(zip, it) },
+                )
 
             // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
             // 未勾选的分类，用总数当分母会让进度条永远走不到头。
@@ -1096,7 +1142,7 @@ object DataBackup {
                     when {
                         isFileEntry(name) -> {
                             val target = restoreTarget(ctx, name)
-                            journal?.recordNew(name, target.path.toFile())
+                            journal?.recordTreeEntry(ctx, name, target.path)
                             total += restoreEntry(target, stream, limit, executable = name in executable)
                             count++
                         }
@@ -1127,7 +1173,7 @@ object DataBackup {
                                 name == ENTRY_CLI_CONFIG -> {
                                     val path = BackupCategory.CLI_CONFIG_ALIAS
                                     val target = restoreTarget(ctx, path)
-                                    journal?.recordNew(path, target.path.toFile())
+                                    journal?.recordTreeEntry(ctx, path, target.path)
                                     restoreEntry(target, bytes.inputStream(), limit)
                                     count++
                                 }
@@ -1211,8 +1257,12 @@ object DataBackup {
                 }
             }
         }
-        if (BackupCategory.ROOTFS in present) {
-            runCatching { File(LinuxEnv(ctx).rootfs, "etc/resolv.conf").delete() }
+        if (!restoringPoint && BackupCategory.ROOTFS in present) {
+            // 只刷新导入的普通 DNS 文件。链接和回滚点要保留原貌；也不能跟随 etc 链接删除宿主文件。
+            runCatching {
+                val dns = restoreTarget(ctx, "${GUEST_ROOT}etc/resolv.conf").path
+                if (Files.isRegularFile(dns, NOFOLLOW_LINKS)) Files.deleteIfExists(dns)
+            }
         }
         if (restoringPoint && BackupCategory.PREFS in present) Workspaces.reloadAfterRestore(ctx)
         // 收尾一次 100%：放在清单/链接应用之后，让 100% 代表真正收尾。
@@ -1251,36 +1301,35 @@ object DataBackup {
         }.getOrDefault(false) ||
             runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
 
-    /** 重建符号链接。清单里的路径以 files/、databases/ 或 no-backup/ 开头。 */
+    private fun readLink(file: File): String =
+        runCatching { Os.readlink(file.absolutePath) }.getOrNull() ?: Files.readSymbolicLink(file.toPath()).toString()
+
+    private fun replaceLink(
+        path: Path,
+        link: String,
+    ) {
+        if (Files.isSymbolicLink(path) && readLink(path.toFile()) == link) return
+        check(!Files.isDirectory(path, NOFOLLOW_LINKS)) { "无法用链接替换目录" }
+        Files.createDirectories(path.parent)
+        Files.deleteIfExists(path)
+        // Path 会折叠重复或末尾斜杠；这种情况下必须把原始字符串直接交给系统。
+        val target = path.fileSystem.getPath(link)
+        if (target.toString() == link) Files.createSymbolicLink(path, target) else Os.symlink(link, path.toString())
+        check(readLink(path.toFile()) == link) { "无法恢复原始链接目标" }
+    }
+
+    /** 链接父链与普通文件用相同的不跟随检查，不能 canonical 化后写到另一目录。 */
     private fun restoreSymlinks(
         ctx: Context,
         text: String,
         journal: DataOutputStream?,
     ) {
-        text.lineSequence().filter { it.isNotBlank() }.forEach { line ->
-            val parts = line.split('\t', limit = 2)
-            if (parts.size != 2) throw IllegalStateException("链接清单格式错误")
-            val entry = parts[0]
-            val link = parts[1]
-            val resolved = destinationFor(ctx, entry) ?: throw IllegalStateException("链接清单包含非法路径")
-            val base = resolved.first.canonicalFile
-            val rel = resolved.second
-            if (safeRelative(rel) == null) throw IllegalStateException("链接清单包含非法路径")
-            val raw = File(base, rel)
-            val parent = raw.parentFile?.canonicalFile ?: throw IllegalStateException("链接父目录非法")
-            // 直接子项的 parent 正好等于 base，也必须接受；旧代码会把它们全部静默跳过。
-            if (!inside(parent, base)) throw IllegalStateException("链接路径越界")
-            val linkTarget = File(parent, link).canonicalFile
-            if (!link.startsWith("/") && !inside(linkTarget, base)) throw IllegalStateException("链接目标越界")
-            if (!isSafeSymlinkTarget(ctx, entry, link)) {
-                throw IllegalStateException("链接目标非法")
-            }
-            journal?.recordNew(entry, raw)
-            raw.parentFile?.mkdirs()
-            if (raw.exists() || isSymlink(raw)) {
-                if (!raw.delete()) throw IllegalStateException("无法替换已有链接：$entry")
-            }
-            Os.symlink(link, raw.absolutePath)
+        val links = parseLinks(text)
+        for ((entry, link) in links) {
+            val path = restoreTarget(ctx, entry).path
+            check(resolveLink(ctx, entry, link, links.keys) != null) { "链接目标非法" }
+            journal?.recordTreeEntry(ctx, entry, path)
+            replaceLink(path, link)
         }
     }
 
@@ -1354,6 +1403,27 @@ object DataBackup {
         }
     }
 
+    // 已有链接可能是断链或指向未选分类，不一定收录在快照里。覆盖前把原始目标记入
+    // 本机日志，不能只凭 NOFOLLOW_LINKS 判断为「已存在」就跳过。NUL 不会出现在路径中。
+    private fun DataOutputStream.recordTreeEntry(
+        ctx: Context,
+        entry: String,
+        path: Path,
+    ) {
+        // 单次 lstat 区分不存在和断链。读属性失败不能当成普通文件放行覆盖。
+        try {
+            if (!Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isSymbolicLink) return
+        } catch (_: NoSuchFileException) {
+            writeUTF(entry)
+            flush()
+            return
+        }
+        val old = readLink(path.toFile())
+        check(resolveLink(ctx, entry, old) != null) { "不能安全回滚已有链接" }
+        writeUTF("$entry\u0000$old")
+        flush()
+    }
+
     /**
      * 仅记录真正走到写入且原来不存在的目标，不能将当前目录与快照做差集（会误删其他线程的文件）。
      * 直接写无缓冲文件流，写完一条才允许创建对应文件；进程中断时末尾半条必定还没动目标。
@@ -1372,7 +1442,7 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
-    /** 只解压限长的供应商条目；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
+    /** 只解压限长的供应商和手机控制条目；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
     internal fun legacyRollbackProblem(
         file: File,
         unpinnedJournal: File?,
@@ -1380,6 +1450,14 @@ object DataBackup {
         val missingWorkspace = "未记录原工作区"
         ZipFile(file).use { zip ->
             if (unpinnedJournal != null && zip.getEntry(ENTRY_WORKSPACE_PROMPT) != null) return missingWorkspace
+            // 只把确定的内容错误转人工；读盘异常仍交给 pointState 保留重试。
+            try {
+                val phonePrefs = zip.getEntry(ENTRY_PHONE_PREFS)?.let { readObject(zip, it).also(::validatePrefs) }
+                val cliConfig = zip.getEntry(ENTRY_CLI_CONFIG)?.let { readObject(zip, it) }
+                validatePhoneBackupPairing(phonePrefs, cliConfig, allowMissingCli = false)
+            } catch (_: IllegalStateException) {
+                return "PhoneControl 配置无效或凭据未配对"
+            }
             for (entry in zip.entries()) {
                 if (entry.isDirectory) continue
                 if (isOversizedText(entry) || (entry.name in BackupCategory.ALWAYS && entry.size > MAX_TEXT_BYTES)) {
@@ -1415,6 +1493,13 @@ object DataBackup {
         DataInputStream(journal.inputStream().buffered()).use { input ->
             while (true) {
                 val entry = input.nextJournalEntry() ?: break
+                if (isFileEntry(entry) && '\u0000' in entry) {
+                    val name = entry.substringBefore('\u0000')
+                    val link = entry.substringAfter('\u0000')
+                    check(resolveLink(ctx, name, link) != null) { "回滚清单包含非法链接" }
+                    replaceLink(restoreTarget(ctx, name).path, link)
+                    continue
+                }
                 if (entry.startsWith(BackupCategory.PREFS_PREFIX) && entry.endsWith(".json")) {
                     val pref = entry.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                     check(PREFS_NAME.matches(pref) && pref !in PREFS) { "回滚清单包含非法设置名" }

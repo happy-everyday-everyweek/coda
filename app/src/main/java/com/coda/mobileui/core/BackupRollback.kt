@@ -49,6 +49,7 @@ internal object BackupRollback {
      */
     private const val META_NAME = "rollback-point.json"
     private const val WORKSPACE_ROOT = "workspaceRoot"
+    private const val VALIDATED_PHONE_PAIRING = "validatedPhonePairing"
     private const val BOUNDED_TEXT = "boundedText"
     private const val VALIDATED_PROVIDERS = "validatedProviders"
     private const val VALIDATED_PROVIDERS_VERSION = "validatedProvidersVersion"
@@ -291,6 +292,7 @@ internal object BackupRollback {
                     .put("bytes", bytes)
                     .put("categories", BackupCategory.toJson(willRestore))
                     .put(BOUNDED_TEXT, true)
+                    .put(VALIDATED_PHONE_PAIRING, true)
                     .put(VALIDATED_PROVIDERS, true)
                     .put(VALIDATED_PROVIDERS_VERSION, CURRENT_VALIDATED_PROVIDERS_VERSION)
                     .put(WORKSPACE_ROOT, workspacePrompt?.parent)
@@ -385,7 +387,10 @@ internal object BackupRollback {
             BackupCategory.PROVIDERS in covered &&
                 (!meta.optBoolean(VALIDATED_PROVIDERS) ||
                     validatedProvidersVersion != CURRENT_VALIDATED_PROVIDERS_VERSION)
-        if (unpinned || uncheckedProviders || !meta.optBoolean(BOUNDED_TEXT)) {
+        // 旧点即使已校验供应商，也可能写入与本机开关、token 不配对的 CLI 配置。
+        // 这种确定无法回放的快照应转人工，不可留在 Pending 让核心反复重启。
+        val uncheckedPhone = BackupCategory.PREFS in covered && !meta.optBoolean(VALIDATED_PHONE_PAIRING)
+        if (unpinned || uncheckedProviders || uncheckedPhone || !meta.optBoolean(BOUNDED_TEXT)) {
             try {
                 DataBackup.legacyRollbackProblem(file, if (unpinned) journalFile(ctx) else null)?.let {
                     return PointState.Manual(it)
