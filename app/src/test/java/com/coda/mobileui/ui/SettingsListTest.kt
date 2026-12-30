@@ -1,13 +1,39 @@
 package com.coda.mobileui.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.SettingsActionListener
@@ -87,12 +113,14 @@ class SettingsListTest {
         composeRule.setContent {
             CodaTheme {
                 Surface(color = MaterialTheme.colorScheme.background) {
-                    SettingsList(
-                        rows = rows,
-                        modifier = Modifier,
-                        listener = listener,
-                        onCategoryClick = onCategoryClick,
-                    )
+                    // 和首页及二级页一样，只让列表的父级负责纵向滚动。
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        SettingsList(
+                            rows = rows,
+                            listener = listener,
+                            onCategoryClick = onCategoryClick,
+                        )
+                    }
                 }
             }
         }
@@ -117,12 +145,17 @@ class SettingsListTest {
         setList(rows(), listener)
         composeRule.waitForIdle()
         composeRule.onNodeWithText("主色").performClick()
-        composeRule.onNodeWithText("自动取色").performClick()
+        composeRule
+            .onNodeWithText("自动取色")
+            .assertIsOn()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+            .performClick()
+        composeRule.onNodeWithText("没有副标题").assertIsOff()
         composeRule.waitForIdle()
         assertEquals(listOf("accent"), listener.values)
         assertEquals(listOf("auto_color" to false), listener.toggles)
         // 空 key 的值行不可交互：点了也不回调。
-        composeRule.onNodeWithText("纯展示").performClick()
+        composeRule.onNodeWithText("纯展示").assertHasNoClickAction().performClick()
         composeRule.waitForIdle()
         assertEquals(listOf("accent"), listener.values)
     }
@@ -135,10 +168,14 @@ class SettingsListTest {
         // 「浅色」本组原来「跟随系统」选中；点了之后立即互斥。
         composeRule.onNodeWithText("浅色").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithText("跟随系统").assertIsNotSelected()
+        composeRule.onNodeWithText("浅色").assertIsSelected()
         assertEquals(listOf("theme=1"), listener.radios)
         // 「深色」再点：组内只保留新的一项。
         composeRule.onNodeWithText("深色").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithText("浅色").assertIsNotSelected()
+        composeRule.onNodeWithText("深色").assertIsSelected()
         assertEquals(listOf("theme=1", "theme=2"), listener.radios)
     }
 
@@ -148,7 +185,8 @@ class SettingsListTest {
         val categories = mutableListOf<String>()
         setList(rows(), listener) { categories += it }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("外观").performClick()
+        composeRule.onNode(hasSetTextAction()).assertDoesNotExist()
+        composeRule.onNodeWithText("外观").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertEquals(listOf("appearance"), categories)
     }
@@ -193,14 +231,145 @@ class SettingsListTest {
             listOf(
                 SettingRow.Header("组"),
                 SettingRow.Value("无 key", "", ""),
+                SettingRow.Toggle("无 key 开关", "", true),
                 SettingRow.Radio("无 key 单选", true, ""),
                 SettingRow.Custom("mystery"),
                 SettingRow.Custom(SettingRow.Custom.KIND_HEATMAP, null),
             )
         setList(rows, listener)
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("无 key 单选").performClick()
+        composeRule.onNodeWithText("无 key 开关").assertIsOn().assertHasNoClickAction()
+        composeRule
+            .onNodeWithText("无 key 单选")
+            .assertIsSelected()
+            .assertHasNoClickAction()
+            .performClick()
         composeRule.waitForIdle()
         assertTrue(listener.values.isEmpty() && listener.radios.isEmpty() && listener.toggles.isEmpty())
+    }
+
+    @Test
+    fun homeSearchPreservesSectionsAndOriginalTargetsAndHandlesBackAndClear() {
+        val categories = mutableListOf<String>()
+        val home =
+            listOf(
+                SettingRow.Header("基础"),
+                SettingRow.Category("theme", "外观", "颜色", R.drawable.ic_sun),
+                SettingRow.Header("Agent 能力"),
+                SettingRow.Category("plugins", "插件", "管理插件", R.drawable.ic_layers),
+                SettingRow.Category("tools", "工具", "管理 MCP", R.drawable.ic_server),
+            )
+        setList(home, null) { categories += it }
+        val search = composeRule.onNode(hasSetTextAction())
+        search.performTextInput("  mcp  ")
+        composeRule.onNodeWithText("基础").assertDoesNotExist()
+        composeRule.onNodeWithText("Agent 能力").assertExists()
+        composeRule.onNodeWithText("插件").assertDoesNotExist()
+        composeRule.onNodeWithText("工具").performClick()
+        search.assertIsNotFocused()
+        assertEquals(listOf("tools"), categories)
+
+        search.performClick().performTextReplacement("agent")
+        composeRule.onNodeWithText("插件").assertExists()
+        composeRule.onNodeWithText("工具").assertExists()
+        composeRule.onNodeWithText("外观").assertDoesNotExist()
+        search.performImeAction()
+        search.assertIsNotFocused()
+        val back = composeRule.activity.onBackPressedDispatcher
+        composeRule.runOnIdle { back.onBackPressed() }
+        composeRule.onNodeWithText("基础").assertExists()
+        search.performTextReplacement("missing")
+        composeRule.onNodeWithText("Agent 能力").assertDoesNotExist()
+        composeRule.onNodeWithText(composeRule.activity.getString(R.string.settings_category_empty)).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(composeRule.activity.getString(R.string.settings_category_clear)).performClick()
+        composeRule.onNodeWithText("外观").assertIsDisplayed()
+        composeRule.onNodeWithText("插件").assertIsDisplayed()
+        assertEquals(listOf("tools"), categories)
+    }
+
+    @Test
+    fun longCategoryPageScrollsWithoutLosingSelectionTarget() {
+        val home = (1..30).map { SettingRow.Category("page$it", "入口$it", "", R.drawable.ic_sun) }
+        val categories = mutableListOf<String>()
+        setList(home, null) { categories += it }
+        composeRule
+            .onNodeWithText("入口30")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.onNode(hasSetTextAction()).performScrollTo().performTextInput(" 入口15 ")
+        composeRule.onNodeWithText("入口15").assertIsDisplayed().performClick()
+        assertEquals(listOf("page30", "page15"), categories)
+    }
+
+    @Test
+    fun independentRadioSectionsCanReuseKeysAndUnknownRowsDoNotSplitThem() {
+        val listener = RecordingListener()
+        setList(
+            listOf(
+                SettingRow.Header("一"),
+                SettingRow.Radio("第一组默认", true, "default"),
+                SettingRow.Custom("unknown"),
+                SettingRow.Radio("第一组其他", false, "other"),
+                SettingRow.Header("二"),
+                SettingRow.Radio("第二组默认", true, "default"),
+                SettingRow.Radio("第二组其他", false, "other"),
+            ),
+            listener,
+        )
+        composeRule.onNodeWithText("第一组其他").performClick().assertIsSelected()
+        composeRule.onNodeWithText("第一组默认").assertIsNotSelected()
+        composeRule.onNodeWithText("第二组默认").assertIsSelected()
+        composeRule.onNodeWithText("第二组其他").assertIsNotSelected()
+        assertEquals(listOf("other"), listener.radios)
+    }
+
+    @Test
+    fun blurSliderCommitsOnlySettledLevelAndKeepsOriginalRadioKeys() {
+        val listener = RecordingListener()
+        val levels =
+            SettingsStore.BLUR_STRENGTH_NAMES.mapIndexed { index, label ->
+                SettingRow.Radio(label, index == 1, "blur_strength=$index")
+            }
+        setList(listOf(SettingRow.Header("模糊强度")) + levels, listener)
+        val slider = composeRule.onNodeWithContentDescription("模糊强度")
+        composeRule.onNodeWithText("标准").assertIsSelected()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
+        composeRule.onNodeWithText("强").assertIsSelected()
+        slider.performTouchInput { swipeLeft() }
+        composeRule.onNodeWithText("轻").assertIsSelected()
+        composeRule.onNodeWithText("标准").performClick().assertIsSelected()
+        assertEquals(listOf("blur_strength=2", "blur_strength=0", "blur_strength=1"), listener.radios)
+    }
+
+    @Test
+    fun sheetControlsExposeOneActionPerChoiceAndAnnounceErrors() {
+        val checked = mutableStateOf(false)
+        val calls = mutableListOf<String>()
+        composeRule.setContent {
+            CodaTheme {
+                Column {
+                    SettingsSheetCheckbox("选中", checked.value) {
+                        checked.value = it
+                        calls += "checked=$it"
+                    }
+                    SettingsSheetPickRow("选项", true) { calls += "option" }
+                    SettingsAccentSwatch(0xFF101010.toInt(), true, "墨黑") { calls += "accent" }
+                    if (checked.value) SettingsSheetError("请检查输入")
+                }
+            }
+        }
+        composeRule
+            .onNodeWithText("选中")
+            .assertIsOff()
+            .performClick()
+            .assertIsOn()
+        composeRule.onNodeWithText("选项").assertIsSelected().performClick()
+        composeRule.onNodeWithContentDescription("墨黑").assertIsSelected().performClick()
+        composeRule
+            .onNodeWithText("请检查输入")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, "请检查输入"))
+        assertEquals(listOf("checked=true", "option", "accent"), calls)
     }
 }

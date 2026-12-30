@@ -1,40 +1,73 @@
 package com.coda.mobileui.ui
 
 import android.util.Log
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.coda.mobileui.Motion
+import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
 import com.coda.mobileui.SettingsActionListener
 import com.coda.mobileui.SettingsRowHeight
+import com.coda.mobileui.SettingsStore
+import kotlin.math.roundToInt
 
 /** 设置行的间距常量：与 values/dimens.xml 的 settings_* 逐项对齐。 */
 private object SettingsSpacing {
@@ -80,7 +113,7 @@ private object SettingsSpacing {
  * 下限 48dp（见 [SettingsRowHeight]）。
  *
  * @param rows 要渲染的设置行。
- * @param listener 行交互回调；null 时所有行不可交互。
+ * @param listener 值行、开关和单选项的回调；分类入口另走 [onCategoryClick]。
  * @param horizontalInset 卡片自身的左右外边距；null 取 settings_card_margin（16dp）。
  *   宿主在 CodaSheet 里传 0dp：sheet 内容区已有 16dp 留白，卡片内文字 = 16dp + 16dp = 32dp。
  * @param onCategoryClick 一级分类入口的点击回调，参数是目标页面 key。
@@ -94,130 +127,67 @@ fun SettingsList(
     horizontalInset: Dp? = null,
     onCategoryClick: ((String) -> Unit)? = null,
 ) {
-    // 未知 kind 的 Custom 行不会渲染，但在这之前它已经推进了分组、并被相邻行当成分组边界：
-    // 不可见的行会悄悄切断单选互斥与卡片分组，还会多插一条断开缝。
-    // 先在入口过滤掉，后续分组 / 边界的计算只看到真正会渲染的行。
-    val visibleRows =
-        remember(rows) {
-            rows.filterNot { row ->
-                if (row is SettingRow.Custom && !row.isRenderable()) {
-                    Log.w("SettingsList", "unknown custom row kind: ${row.kind}")
-                    true
-                } else {
-                    false
+    val cardInset = horizontalInset ?: SettingsSpacing.CardMargin
+    // 两个首页宿主都只传分类回调；详情页、Sheet 以及借用设置行的页面不要接管返回键或重复进场。
+    val home =
+        listener == null && onCategoryClick != null && rows.any { it is SettingRow.Category } &&
+            rows.all { it is SettingRow.Header || it is SettingRow.Category }
+    if (home) {
+        val focus = LocalFocusManager.current
+        var query by rememberSaveable { mutableStateOf("") }
+        val results = remember(rows, query) { filterCategories(rows, query.trim()) }
+        val offset = with(LocalDensity.current) { 8.dp.roundToPx() }
+        // 首页由主区域直接换入；只在首次进场动一次，输入、滚动和从子页刷新都不重放。
+        AnimatedVisibility(
+            visibleState = remember { MutableTransitionState(false).apply { targetState = true } },
+            enter =
+                fadeIn(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
+                    slideInVertically(tween(Motion.STANDARD.toInt(), easing = MotionM3)) { offset },
+            modifier = modifier,
+        ) {
+            // 宿主已有 verticalScroll。保持同一个滚动容器，键盘展开时末行也能滚到可见区。
+            Column(Modifier.imePadding()) {
+                SettingsSearchField(
+                    query = query,
+                    onQueryChange = { query = it },
+                    resultCount = results.count { it is SettingRow.Category },
+                    modifier = Modifier.padding(horizontal = cardInset, vertical = 8.dp),
+                )
+                SettingsGroups(results, cardInset, listener = null) { page ->
+                    focus.clearFocus()
+                    onCategoryClick(page)
                 }
             }
         }
-    val cardInset = horizontalInset ?: SettingsSpacing.CardMargin
-    val cardColor = MaterialTheme.colorScheme.surfaceContainer
-    val pageColor = MaterialTheme.colorScheme.background
-    // 单选项点选后的本地选中态：按分组作用域 key 共享（同组所有无线电行读同一份），
-    // 点一下立即互斥、不等宿主回传；宿主重建（rows 变化）后回到 row.checked。
-    val pickedByGroup = remember(visibleRows) { mutableStateMapOf<String, String>() }
+    } else {
+        Column(modifier) { SettingsGroups(rows, cardInset, listener, onCategoryClick) }
+    }
+}
 
-    Column(modifier) {
-        visibleRows.forEachIndexed { index, row ->
-            val prev = visibleRows.getOrNull(index - 1)
-            val next = visibleRows.getOrNull(index + 1)
-            if (row is SettingRow.Header) {
-                // 分组首行决定标题缩进：Category 行带 24dp 图标 + 16dp 间隔，
-                // 标题按卡片外距 + 卡片内距 + 图标位对齐到分类文字左缘；
-                // 其余行没有图标，按卡片外距 + 卡片内距。
-                val firstContent =
-                    visibleRows
-                        .drop(index + 1)
-                        .takeWhile { it !is SettingRow.Header }
-                        .firstOrNull()
-                val headerInset =
-                    cardInset + SettingsSpacing.CardTextInset +
-                        if (firstContent is SettingRow.Category) {
-                            SettingsSpacing.CategoryIcon + SettingsSpacing.CategoryIconGap
-                        } else {
-                            0.dp
-                        }
-                Text(
-                    text = row.title,
-                    color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                start = headerInset,
-                                end = headerInset,
-                                top = SettingsSpacing.HeaderPaddingTop,
-                                bottom = SettingsSpacing.HeaderPaddingBottom,
-                            ),
-                )
-                return@forEachIndexed
-            }
-
-            // 自定义视图自带容器样式，不参与分组圆角，前后也不需要组内断开缝。
-            // 热力图例外：它已经是标准卡片容器，按普通行参与分组与分隔。
-            val isCustom = row is SettingRow.Custom && row.kind != SettingRow.Custom.KIND_HEATMAP
-            val isFirstInGroup = prev == null || isGroupBoundary(prev)
-            val isLastInGroup = next == null || isGroupBoundary(next)
-            if (!isFirstInGroup && !isCustom) {
-                // 断开缝与卡片同宽：卡片自身有卡片外距留白，缝也带上同样的外距，
-                // 否则缝会比卡片宽出一截，分组之间看起来就是「一条线横穿整屏」。
-                Spacer(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = cardInset)
-                        .height(SettingsSpacing.CardGap)
-                        .background(pageColor),
-                )
-            }
-            val shape = groupShape(isFirst = isFirstInGroup, isLast = isLastInGroup)
+/** 只搜索首页已展示的文字；命中组名时展示整组，否则保留匹配分类及其所属标题。 */
+private fun filterCategories(
+    rows: List<SettingRow>,
+    query: String,
+): List<SettingRow> {
+    if (query.isEmpty()) return rows
+    return buildList {
+        var pendingHeader: SettingRow.Header? = null
+        var matchesGroup = false
+        for (row in rows) {
             when (row) {
+                is SettingRow.Header -> {
+                    pendingHeader = row
+                    matchesGroup = row.title.contains(query, ignoreCase = true)
+                }
+
                 is SettingRow.Category -> {
-                    renderCategoryRow(row, cardInset, shape, cardColor, onCategoryClick)
-                }
-
-                is SettingRow.Value -> {
-                    renderValueRow(row, cardInset, shape, cardColor, listener)
-                }
-
-                is SettingRow.Toggle -> {
-                    renderToggleRow(row, cardInset, shape, cardColor, listener)
-                }
-
-                is SettingRow.Radio -> {
-                    // 单选项点选后的选中态只作用于本视觉分组（按分组作用域 key 共享同一份状态），
-                    // 点一下立即互斥、不等宿主回传；宿主重建（rows 变化）后回到 row.checked。
-                    val scopeKey = groupScopeKey(visibleRows, index)
-                    val pickedKey = pickedByGroup[scopeKey]
-                    val checked =
-                        if (pickedKey != null && row.key.isNotEmpty()) {
-                            pickedKey == row.key
-                        } else {
-                            row.checked
-                        }
-                    renderRadioRow(
-                        row = row,
-                        checked = checked,
-                        cardInset = cardInset,
-                        shape = shape,
-                        cardColor = cardColor,
-                        listener = listener,
-                        onPicked = {
-                            // 空 key / 无回调继续走宿主的 row.checked，不改本地点选态。
-                            if (row.key.isNotEmpty() && listener != null) {
-                                pickedByGroup[scopeKey] = row.key
-                            }
-                        },
-                    )
-                }
-
-                is SettingRow.Custom -> {
-                    if (row.kind == SettingRow.Custom.KIND_HEATMAP) {
-                        renderHeatmapRow(row, cardInset, shape, cardColor)
-                    } else if (row.kind == SettingRow.Custom.KIND_PET_STAGE) {
-                        PetStage(pageKey = row.key.ifEmpty { "pet" }, modifier = Modifier.fillMaxWidth())
+                    if (matchesGroup || row.title.contains(query, ignoreCase = true) || row.summary.contains(query, ignoreCase = true)) {
+                        pendingHeader?.let { add(it) }
+                        pendingHeader = null
+                        add(row)
                     }
                 }
 
-                // Header 已在上面的分支提前处理；其余类型（含自定义 kind）不渲染内容。
                 else -> {
                     Unit
                 }
@@ -226,56 +196,150 @@ fun SettingsList(
     }
 }
 
-/** 该 Custom 行是否会真正渲染；未知 kind 落到不渲染的分支。 */
-private fun SettingRow.Custom.isRenderable(): Boolean = kind == SettingRow.Custom.KIND_HEATMAP || kind == SettingRow.Custom.KIND_PET_STAGE
+/** 一次分段，避免每个标题复制后续列表、每个单选项再向前找组首。未知行不能切断同组互斥。 */
+private fun settingsGroups(rows: List<SettingRow>): List<List<SettingRow>> =
+    buildList {
+        var group = mutableListOf<SettingRow>()
+        for (row in rows) {
+            when {
+                row is SettingRow.Header || (row is SettingRow.Custom && row.kind == SettingRow.Custom.KIND_PET_STAGE) -> {
+                    if (group.isNotEmpty()) add(group)
+                    group = mutableListOf()
+                    add(listOf(row))
+                }
 
-/**
- * 视觉分组边界：Header 与 Custom 行（热力图是标准卡片，不算边界）。
- * 与 View 时代的分组 / 单选互斥边界同一口径。
- */
-private fun isGroupBoundary(row: SettingRow): Boolean =
-    row is SettingRow.Header ||
-        (row is SettingRow.Custom && row.kind != SettingRow.Custom.KIND_HEATMAP)
+                row is SettingRow.Custom && row.kind != SettingRow.Custom.KIND_HEATMAP -> {
+                    Log.w("SettingsList", "unknown custom row kind: ${row.kind}")
+                }
 
-/**
- * 单选项所在的视觉分组键：分组边界之间的连续段落。
- *
- * 用段首普通行的 key 做键（没有 key 时退回段首下标），同一分组的多个 Radio
- * 得到同一个键，从而共用同一份 remembered 选中态；不同分组互不影响。
- */
-private fun groupScopeKey(
-    rows: List<SettingRow>,
-    index: Int,
-): String {
-    var start = index
-    while (start > 0 && !isGroupBoundary(rows[start - 1])) start--
-    val anchor = rows.getOrNull(start) ?: return "g$start"
-    val key =
-        when (anchor) {
-            is SettingRow.Radio -> anchor.key
-            is SettingRow.Value -> anchor.key
-            is SettingRow.Toggle -> anchor.key
-            is SettingRow.Category -> anchor.page
-            else -> ""
+                else -> {
+                    group.add(row)
+                }
+            }
         }
-    return if (key.isNotEmpty()) "k:$key" else "i:$start"
+        if (group.isNotEmpty()) add(group)
+    }
+
+@Suppress("FunctionName")
+@Composable
+private fun SettingsGroups(
+    rows: List<SettingRow>,
+    cardInset: Dp,
+    listener: SettingsActionListener?,
+    onCategoryClick: ((String) -> Unit)?,
+) {
+    val groups = remember(rows) { settingsGroups(rows) }
+    groups.forEachIndexed { index, group ->
+        val row = group.first()
+        if (row is SettingRow.Header) {
+            val firstContent = groups.getOrNull(index + 1)?.first()
+            val headerInset =
+                cardInset + SettingsSpacing.CardTextInset +
+                    if (firstContent is SettingRow.Category) {
+                        SettingsSpacing.CategoryIcon + SettingsSpacing.CategoryIconGap
+                    } else {
+                        0.dp
+                    }
+            if (index > 0) Spacer(Modifier.height(12.dp))
+            Text(
+                text = row.title,
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleSmall,
+                modifier =
+                    Modifier.fillMaxWidth().semantics { heading() }.padding(
+                        start = headerInset,
+                        end = cardInset + SettingsSpacing.CardTextInset,
+                        top = SettingsSpacing.HeaderPaddingTop,
+                        bottom = SettingsSpacing.HeaderPaddingBottom,
+                    ),
+            )
+            return@forEachIndexed
+        }
+        if (row is SettingRow.Custom && row.kind == SettingRow.Custom.KIND_PET_STAGE) {
+            PetStage(pageKey = row.key.ifEmpty { "pet" }, modifier = Modifier.fillMaxWidth())
+            return@forEachIndexed
+        }
+        val header = groups.getOrNull(index - 1)?.first() as? SettingRow.Header
+        SettingsCardGroup(group, header?.title, cardInset, listener, onCategoryClick)
+    }
 }
 
-/**
- * 分组卡片轮廓：组首只给上圆角、组末只给下圆角，组内其余行是直角。
- * Custom 行自带容器、不渲染卡片，因此不会走到这里。
- */
-private fun groupShape(
-    isFirst: Boolean,
-    isLast: Boolean,
-): RoundedCornerShape {
-    val corner = SettingsSpacing.CardCorner
-    return RoundedCornerShape(
-        topStart = if (isFirst) corner else 0.dp,
-        topEnd = if (isFirst) corner else 0.dp,
-        bottomStart = if (isLast) corner else 0.dp,
-        bottomEnd = if (isLast) corner else 0.dp,
-    )
+@Suppress("FunctionName")
+@Composable
+private fun SettingsCardGroup(
+    group: List<SettingRow>,
+    title: String?,
+    cardInset: Dp,
+    listener: SettingsActionListener?,
+    onCategoryClick: ((String) -> Unit)?,
+) {
+    // 本地点选态属于这一个视觉分组，宿主回传更新后的行时重新以 checked 为准。
+    var pickedKey by remember(group) { mutableStateOf<String?>(null) }
+    val onPick: (String) -> Unit = { key ->
+        pickedKey = key
+        listener?.onRadioSelect(key)
+    }
+    val card = Modifier.padding(horizontal = cardInset).clip(RoundedCornerShape(SettingsSpacing.CardCorner))
+    val levels = remember(group) { blurLevels(group) }
+    if (levels != null && title != null) {
+        BlurStrengthSlider(levels, title, pickedKey, listener != null, card, onPick)
+        return
+    }
+    // 在整组裁切一次；透明行缝透出实际宿主的底色，Sheet 和页面无需分别猜背景色。
+    Column(
+        modifier = if (group.all { it is SettingRow.Radio }) card.selectableGroup() else card,
+        verticalArrangement = Arrangement.spacedBy(SettingsSpacing.CardGap),
+    ) {
+        group.forEach { row ->
+            when (row) {
+                is SettingRow.Category -> {
+                    key(row.page) { CategoryRow(row, onCategoryClick) }
+                }
+
+                is SettingRow.Value -> {
+                    SettingsItem(
+                        title = row.title,
+                        secondary = row.value,
+                        action =
+                            if (row.key.isNotEmpty() && listener != null) {
+                                Modifier.clickable(role = Role.Button) { listener.onValueClick(row.key) }
+                            } else {
+                                Modifier
+                            },
+                    )
+                }
+
+                is SettingRow.Toggle -> {
+                    ToggleRow(row, listener)
+                }
+
+                is SettingRow.Radio -> {
+                    RadioRow(
+                        row = row,
+                        selected = if (pickedKey != null && row.key.isNotEmpty()) pickedKey == row.key else row.checked,
+                        enabled = listener != null && row.key.isNotEmpty(),
+                        onPick = onPick,
+                    )
+                }
+
+                is SettingRow.Custom -> {
+                    // UsageHeatmap 自行横向滚动，不能再套 horizontalScroll。
+                    UsageHeatmap(
+                        data = row.data,
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .padding(horizontal = SettingsSpacing.CardTextInset, vertical = SettingsSpacing.TextVertical),
+                    )
+                }
+
+                is SettingRow.Header -> {
+                    Unit
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -292,245 +356,228 @@ private fun minRowHeight(hasSecondaryText: Boolean): Dp {
     return with(density) { scaledPx.toDp() }
 }
 
-/** 行内容容器：卡片外距 + 卡片圆角与底色，再套上内容区。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+/** 所有标准行共享内距与触控高度；动作只绑在整行，尾部控件仅负责绘制。 */
+@Suppress("FunctionName")
 @Composable
-private fun CardContainer(
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
-    clickable: Boolean,
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
+private fun SettingsItem(
+    title: String,
+    secondary: String = "",
+    action: Modifier,
+    color: Color = MaterialTheme.colorScheme.surfaceContainer,
+    titleColor: Color = MaterialTheme.colorScheme.onSurface,
+    icon: Int? = null,
+    trailing: (@Composable () -> Unit)? = null,
 ) {
-    Box(
+    Row(
         modifier =
             Modifier
-                .padding(horizontal = cardInset)
-                .clip(shape)
-                .background(cardColor)
-                .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier),
+                .fillMaxWidth()
+                .background(color)
+                .then(action)
+                .heightIn(min = minRowHeight(secondary.isNotEmpty()))
+                .padding(horizontal = SettingsSpacing.CardTextInset, vertical = SettingsSpacing.TextVertical),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        content()
-    }
-}
-
-/** 行内文字列：标题（onSurface）+ 可选副标题（onSurfaceVariant，空串不占位）。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
-@Composable
-private fun RowTextColumn(
-    title: String,
-    secondary: String,
-    secondaryColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier.padding(vertical = SettingsSpacing.TextVertical),
-        verticalArrangement = Arrangement.spacedBy(SettingsSpacing.TextGap),
-    ) {
-        Text(
-            text = title,
-            color = MaterialTheme.colorScheme.onSurface,
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-        )
-        // 空副标题不占位：与 View 时代同口径（#1127），否则同组里凭空多出一段间隙。
-        if (secondary.isNotEmpty()) {
-            Text(
-                text = secondary,
-                color = secondaryColor,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/** 分类入口：行首 24dp 图标 + 16dp 间隔 + 标题 / 摘要两行。 */
-@Composable
-private fun renderCategoryRow(
-    row: SettingRow.Category,
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
-    onCategoryClick: ((String) -> Unit)?,
-) {
-    CardContainer(
-        cardInset = cardInset,
-        shape = shape,
-        cardColor = cardColor,
-        clickable = true,
-        onClick = { onCategoryClick?.invoke(row.page) },
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = minRowHeight(hasSecondaryText = row.summary.isNotEmpty()))
-                    .padding(horizontal = SettingsSpacing.CardTextInset),
-        ) {
-            Image(
-                painter = painterResource(row.iconRes),
+        if (icon != null) {
+            Icon(
+                painter = painterResource(icon),
                 contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(SettingsSpacing.CategoryIcon),
             )
             Spacer(Modifier.width(SettingsSpacing.CategoryIconGap))
-            RowTextColumn(
-                title = row.title,
-                secondary = row.summary,
-                secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(SettingsSpacing.TextGap),
+        ) {
+            Text(
+                text = title,
+                color = titleColor,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (secondary.isNotEmpty()) {
+                Text(
+                    text = secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(SettingsSpacing.TrailingGap))
+            trailing()
+        }
+    }
+}
+
+@Suppress("FunctionName")
+@Composable
+private fun CategoryRow(
+    row: SettingRow.Category,
+    onCategoryClick: ((String) -> Unit)?,
+) {
+    val interactive = row.page.isNotEmpty() && onCategoryClick != null
+    SettingsItem(
+        title = row.title,
+        secondary = row.summary,
+        icon = row.iconRes,
+        action =
+            if (interactive) {
+                Modifier.clickable(role = Role.Button) { onCategoryClick(row.page) }
+            } else {
+                Modifier
+            },
+    ) {
+        if (interactive) {
+            Icon(
+                painter = painterResource(R.drawable.ic_chevron_right),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp).scale(if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f, 1f),
             )
         }
     }
 }
 
-/** 值行：标题 + 值副标题。key 非空且存在回调时才可点。 */
+@Suppress("FunctionName")
 @Composable
-private fun renderValueRow(
-    row: SettingRow.Value,
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
+private fun ToggleRow(
+    row: SettingRow.Toggle,
     listener: SettingsActionListener?,
 ) {
-    val clickable = row.key.isNotEmpty() && listener != null
-    CardContainer(
-        cardInset = cardInset,
-        shape = shape,
-        cardColor = cardColor,
-        clickable = clickable,
-        onClick = { listener?.onValueClick(row.key) },
+    val interactive = row.key.isNotEmpty() && listener != null
+    SettingsItem(
+        title = row.title,
+        secondary = row.subtitle,
+        action =
+            if (interactive) {
+                Modifier.toggleable(value = row.checked, role = Role.Switch) { checked ->
+                    listener.onToggleChange(row.key, checked)
+                }
+            } else {
+                Modifier.semantics(mergeDescendants = true) {
+                    disabled()
+                    role = Role.Switch
+                    toggleableState = ToggleableState(row.checked)
+                }
+            },
     ) {
-        RowTextColumn(
-            title = row.title,
-            secondary = row.value,
-            secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = minRowHeight(hasSecondaryText = row.value.isNotEmpty()))
-                    .padding(horizontal = SettingsSpacing.CardTextInset),
+        Switch(
+            checked = row.checked,
+            onCheckedChange = null,
+            enabled = interactive,
+            thumbContent =
+                if (row.checked) {
+                    { Icon(painterResource(R.drawable.ic_check), contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else {
+                    null
+                },
         )
     }
 }
 
-/** 开关行：整行可点（开关本身不单独响应）；空 key / 无回调时不可交互。 */
+@Suppress("FunctionName")
 @Composable
-private fun renderToggleRow(
-    row: SettingRow.Toggle,
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
-    listener: SettingsActionListener?,
-) {
-    val interactive = row.key.isNotEmpty() && listener != null
-    CardContainer(
-        cardInset = cardInset,
-        shape = shape,
-        cardColor = cardColor,
-        clickable = interactive,
-        // 上报值以当前状态取反，宿主连续点击 / 不重建时不会反复上报同一个目标值。
-        onClick = { listener?.onToggleChange(row.key, !row.checked) },
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = minRowHeight(hasSecondaryText = row.subtitle.isNotEmpty()))
-                    .padding(horizontal = SettingsSpacing.CardTextInset),
-        ) {
-            RowTextColumn(
-                title = row.title,
-                secondary = row.subtitle,
-                secondaryColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(SettingsSpacing.TrailingGap))
-            // 开关本身不单独响应点击：点开关与点行必须走同一条回调，
-            // 否则开关本地翻转了但设置值从未生效。
-            Switch(checked = row.checked, onCheckedChange = null)
-        }
-    }
-}
-
-/** 单选项行：整行可点；单选钮本身不单独响应；组内点选立即在视觉上互斥。 */
-@Composable
-private fun renderRadioRow(
+private fun RadioRow(
     row: SettingRow.Radio,
-    checked: Boolean,
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
-    listener: SettingsActionListener?,
-    onPicked: () -> Unit,
+    selected: Boolean,
+    enabled: Boolean,
+    onPick: (String) -> Unit,
 ) {
-    val interactive = row.key.isNotEmpty() && listener != null
-    CardContainer(
-        cardInset = cardInset,
-        shape = shape,
-        cardColor = cardColor,
-        clickable = interactive,
-        // 空 key / 无回调是「无动作」行：clickable 为 false，这里不会被执行；
-        // 真实回调同时更新本组点选态与宿主。
-        onClick = {
-            onPicked()
-            listener?.onRadioSelect(row.key)
-        },
+    val colors = MaterialTheme.colorScheme
+    val background by animateColorAsState(
+        targetValue = if (selected) colors.secondaryContainer else colors.surfaceContainer,
+        animationSpec = tween(Motion.QUICK.toInt(), easing = MotionM3),
+        label = "settingsRadio",
+    )
+    SettingsItem(
+        title = row.title,
+        color = background,
+        titleColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
+        action =
+            if (enabled) {
+                Modifier.selectable(selected = selected, role = Role.RadioButton) { onPick(row.key) }
+            } else {
+                Modifier.semantics(mergeDescendants = true) {
+                    disabled()
+                    role = Role.RadioButton
+                    this.selected = selected
+                }
+            },
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = minRowHeight(hasSecondaryText = false))
-                    .padding(horizontal = SettingsSpacing.CardTextInset),
-        ) {
-            Text(
-                text = row.title,
-                color = MaterialTheme.colorScheme.onSurface,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(SettingsSpacing.TrailingGap))
-            RadioButton(selected = checked, onClick = null)
-        }
+        RadioButton(selected = selected, onClick = null, enabled = enabled)
     }
 }
 
-/**
- * 热力图行：复用标准设置行卡片，内容区换成 [UsageHeatmap]（横向滚动，宽度随周数变化）。
- * 点格子的当天用量说明由 [UsageHeatmap] 自己画，这里不重复。
- */
+/** 只有完整、有明确当前值的强度组可折叠为离散滑块，其他单选组一律原样展示。 */
+private fun blurLevels(group: List<SettingRow>): List<SettingRow.Radio>? {
+    if (group.size != SettingsStore.BLUR_STRENGTH_NAMES.size) return null
+    val levels =
+        group.mapIndexed { index, row ->
+            if (row !is SettingRow.Radio || row.key != "${SettingsStore.KEY_BLUR_STRENGTH}=$index") return null
+            row
+        }
+    return levels.takeIf { rows -> rows.count { it.checked } == 1 }
+}
+
+@Suppress("FunctionName")
 @Composable
-private fun renderHeatmapRow(
-    row: SettingRow.Custom,
-    cardInset: Dp,
-    shape: RoundedCornerShape,
-    cardColor: Color,
+private fun BlurStrengthSlider(
+    levels: List<SettingRow.Radio>,
+    title: String,
+    pickedKey: String?,
+    enabled: Boolean,
+    modifier: Modifier,
+    onPick: (String) -> Unit,
 ) {
-    CardContainer(
-        cardInset = cardInset,
-        shape = shape,
-        cardColor = cardColor,
-        clickable = false,
-        onClick = {},
+    val selected = levels.indexOfFirst { if (pickedKey == null) it.checked else it.key == pickedKey }
+    var preview by remember(levels, pickedKey) { mutableStateOf<Int?>(null) }
+    val active = preview ?: selected
+    val colors = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier.background(colors.surfaceContainer).padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(
+        // 拖动只预览档名，松手才沿原单选回调提交一次，避免拖过中间档时反复写入和重绘。
+        Slider(
+            value = active.toFloat(),
+            onValueChange = { preview = it.roundToInt() },
+            onValueChangeFinished = {
+                val target = preview
+                preview = null
+                if (target != null && target != selected) onPick(levels[target].key)
+            },
+            enabled = enabled,
+            valueRange = 0f..levels.lastIndex.toFloat(),
+            steps = levels.size - 2,
             modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = SettingsSpacing.CardTextInset, vertical = SettingsSpacing.TextVertical),
-        ) {
-            // 横向滚动由 UsageHeatmap 自己负责（它内部已有 horizontalScroll），
-            // 这里不能再套一层：嵌套横向滚动会在测量时拿到无限最大宽度而抛错。
-            UsageHeatmap(data = row.data, modifier = Modifier.fillMaxWidth())
+                Modifier.fillMaxWidth(levels.lastIndex.toFloat() / levels.size).semantics {
+                    contentDescription = title
+                    stateDescription = levels[active].title
+                },
+        )
+        Row(Modifier.fillMaxWidth().selectableGroup()) {
+            levels.forEachIndexed { index, level ->
+                Text(
+                    text = level.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    textAlign = TextAlign.Center,
+                    color = if (active == index) colors.primary else colors.onSurfaceVariant,
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .clip(MaterialTheme.shapes.medium)
+                            .selectable(selected = active == index, enabled = enabled, role = Role.RadioButton) {
+                                onPick(level.key)
+                            }.heightIn(min = 48.dp)
+                            .padding(vertical = 14.dp),
+                )
+            }
         }
     }
 }
