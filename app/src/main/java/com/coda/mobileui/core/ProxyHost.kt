@@ -1008,10 +1008,13 @@ object ProxyHost {
         // 才截断，长跑且话多的网关会把应用存储填满。
         val written = java.util.concurrent.atomic.AtomicLong(0)
 
-        fun drain(stream: java.io.InputStream) {
-            Thread {
+        fun drain(
+            name: String,
+            stream: () -> java.io.InputStream,
+        ) {
+            shutdown.startLogPump(name) {
                 runCatching {
-                    stream.bufferedReader().useLines { lines ->
+                    stream().bufferedReader().useLines { lines ->
                         for (line in lines) {
                             val w = writer ?: break
                             synchronized(lock) {
@@ -1033,10 +1036,10 @@ object ProxyHost {
                 if (remaining.decrementAndGet() == 0) {
                     synchronized(lock) { runCatching { writer?.close() } }
                 }
-            }.apply { isDaemon = true }.start()
+            }
         }
-        drain(proc.inputStream)
-        drain(proc.errorStream)
+        drain("proxy-host-out") { proc.inputStream }
+        drain("proxy-host-err") { proc.errorStream }
     }
 
     /** 轮询 `/healthz` 直到宿主应答，或超时。 */

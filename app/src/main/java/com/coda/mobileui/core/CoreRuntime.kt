@@ -322,18 +322,12 @@ class CoreRuntime(
 
     /** 启动 app-server；并发调用只会启动一次，结果通知所有等待者。 */
     fun start(onResult: (Boolean, String) -> Unit) {
-        val (seq, gen) =
+        val stopping: Boolean
+        val launch =
             synchronized(startLock) {
                 // 上一轮停止的进程可能还在退出中：此时拉新进程会出现两个内核同时跑。
-                val d = dying
-                if (d != null && d.isAlive) {
-                    onResult(false, "核心正在停止，请稍候再启动")
-                    return
-                }
-                if (isRunning) {
-                    onResult(true, "已在运行")
-                    return
-                }
+                stopping = dying?.isAlive == true
+                if (stopping || isRunning) return@synchronized null
                 if (starting) {
                     startObservers += onResult
                     return
@@ -342,6 +336,12 @@ class CoreRuntime(
                 // 代际与 starting 一起在锁内取：stopCore 自增后本次启动必定看到新值。
                 startSeq.incrementAndGet() to stopGen.get()
             }
+        if (launch == null) {
+            // 回调可能同步发送 RPC 并卡在 flush，不能占着 stopCore 启动看门狗所需的锁。
+            if (stopping) onResult(false, "核心正在停止，请稍候再启动") else onResult(true, "已在运行")
+            return
+        }
+        val (seq, gen) = launch
         Thread({
             var ok = false
             var msg = "启动失败"
