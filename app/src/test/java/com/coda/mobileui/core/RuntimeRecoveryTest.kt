@@ -138,10 +138,23 @@ class RuntimeRecoveryTest {
     }
 
     @Test
-    fun `blocked RPC flush cannot postpone the backup deadline or hold the gate`() {
+    fun `blocked RPC flush cannot postpone the backup deadline or hold the gate`() =
+        assertBoundedStop { runtime -> runtime.tryCall("test", JSONObject(), null, null) }
+
+    @Test
+    fun `already running start callback can block in RPC without blocking the backup watchdog`() =
+        assertBoundedStop { runtime ->
+            runtime.start { ok, _ ->
+                assertTrue(ok)
+                runtime.tryCall("session/list", JSONObject(), null, null)
+            }
+        }
+
+    private fun assertBoundedStop(submit: (CoreRuntime) -> Unit) {
         val runtime = CoreRuntime(ctx)
         val flushing = CountDownLatch(1)
         val destroyed = CountDownLatch(1)
+        val forced = CountDownLatch(1)
         val exited = CountDownLatch(1)
         val release = CountDownLatch(1)
         val pipe =
@@ -164,6 +177,8 @@ class RuntimeRecoveryTest {
 
                 override fun destroy() = destroyed.countDown()
 
+                override fun destroyForcibly(): Process = apply { forced.countDown() }
+
                 override fun isAlive() = exited.count > 0
 
                 override fun exitValue(): Int = if (isAlive) throw IllegalThreadStateException() else 0
@@ -176,7 +191,7 @@ class RuntimeRecoveryTest {
                 override fun waitFor(
                     timeout: Long,
                     unit: TimeUnit,
-                ) = exited.await(timeout, unit)
+                ) = exited.await(unit.toMillis(timeout).coerceAtMost(100), TimeUnit.MILLISECONDS) // 加速看门狗超时
             }
         CoreRuntime::class.java
             .getDeclaredField("process")
@@ -185,7 +200,7 @@ class RuntimeRecoveryTest {
         val writerField = CoreRuntime::class.java.getDeclaredField("writer").apply { isAccessible = true }
         writerField.set(runtime, OutputStreamWriter(pipe))
         try {
-            val writer = workers.submit { runtime.tryCall("test", JSONObject(), null, null) }
+            val writer = workers.submit { submit(runtime) }
             assertTrue(flushing.await(5, TimeUnit.SECONDS))
             val backup =
                 workers.submit {
@@ -195,6 +210,7 @@ class RuntimeRecoveryTest {
                 }
             backup.get(3, TimeUnit.SECONDS)
             assertTrue(destroyed.await(1, TimeUnit.SECONDS))
+            assertTrue(forced.await(1, TimeUnit.SECONDS))
             assertFalse(writer.isDone)
             assertTrue(BackupTransaction.tryRun {})
             assertThrows(IllegalStateException::class.java) {

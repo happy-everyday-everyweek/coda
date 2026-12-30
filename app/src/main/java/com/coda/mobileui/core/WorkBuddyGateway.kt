@@ -322,7 +322,7 @@ object WorkBuddyGateway {
      *
      * 【调用线程约束】必须放在后台线程调用（OCR r1 #6）：全程同步阻塞——
      * generateDefaultConfig 最多 8 秒（轮询 sleep）、探针 READY_TIMEOUT_MS 最多
-     * 30 秒（阻塞 HTTP + sleep）、终止还可能再等 4.5 秒，主线程直接调用
+     * 30 秒（阻塞 HTTP + sleep）、终止和排空日志还可能再等 6 秒，主线程直接调用
      * 必然越过 5 秒 ANR 线。两个现有调用方都满足：OAuthLogin.prepare 跑在
      * OAuthSheet 的后台 Thread 里，ensureStoredGateways 跑在 MainActivity 的
      * Bg 线程池里。不做 suspend 改造：会连锁波及 prepare 的全部调用方。
@@ -337,6 +337,7 @@ object WorkBuddyGateway {
             return false
         }
         // 检查与置位放在同一临界区：否则两个入口都能通过检查，各起一个网关。
+        val stale: Process?
         synchronized(stateLock) {
             if (isRunning) return true
             if (booting) {
@@ -345,12 +346,17 @@ object WorkBuddyGateway {
             }
             booting = true
             stopRequested = false
-            ready = false
+            // 自行退出的进程也可能还有未落盘的输出，重启前先排空，不能覆盖旧进程引用。
+            stale = claimLocked(process)
             lastError = null
         }
-        // 网关（重）启动后插件加载状态可能变化，能力探测缓存失效（#748）。
-        OAuthAccounts.invalidateCapabilities()
         try {
+            if (stale != null && !shutdown.terminate(stale)) {
+                lastError = "旧 WorkBuddy 网关尚未退出"
+                return false
+            }
+            // 网关（重）启动后插件加载状态可能变化，能力探测缓存失效（#748）。
+            OAuthAccounts.invalidateCapabilities()
             if (!ensureInstalled(ctx, onProgress)) return false
             // 安装/配置期间用户可能已经点了停止：这里必须放弃启动。
             if (stopRequested) return false
@@ -606,7 +612,7 @@ object WorkBuddyGateway {
             name: String,
             run: () -> java.io.InputStream,
         ) {
-            Thread {
+            shutdown.startLogPump(name) {
                 runCatching {
                     // 逐行写盘：整段 joinToString 会等到进程结束才落盘，失败时日志永远是空的。
                     run().bufferedReader().forEachLine { line ->
@@ -618,10 +624,7 @@ object WorkBuddyGateway {
                         }
                     }
                 }
-            }.apply {
-                isDaemon = true
-                this.name = name
-            }.start()
+            }
         }
         drain("wb-gw-out") { proc.inputStream }
         drain("wb-gw-err") { proc.errorStream }

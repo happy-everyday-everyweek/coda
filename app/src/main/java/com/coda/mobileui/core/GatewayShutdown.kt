@@ -11,6 +11,19 @@ internal class GatewayShutdown(
     private val graceMs: Long,
 ) {
     private var dying: Process? = null
+    private val logPumps = mutableListOf<Thread>()
+
+    /** 在启动线程持备份锁时登记；读取线程本身不取备份锁，停机才能等它写完。 */
+    fun startLogPump(
+        name: String,
+        drain: () -> Unit,
+    ) {
+        check(BackupTransaction.gate.isHeldByCurrentThread)
+        check(dying == null)
+        val pump = Thread(drain, name).apply { isDaemon = true }
+        logPumps += pump
+        pump.start()
+    }
 
     @WorkerThread
     fun retryPending(): Boolean = terminate(null)
@@ -30,6 +43,17 @@ internal class GatewayShutdown(
                 }
                 if (child.isAlive) return false
             }
+            // waitFor 只确认进程退出，管道里可能还有最后一行要写入 rootfs。两条流共用
+            // 一段排空宽限期；超时或中断时连同 dying 一起保留，重试不能跳过旧日志。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs)
+            for (pump in logPumps) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining > 0) TimeUnit.NANOSECONDS.timedJoin(pump, remaining)
+                if (pump.isAlive) {
+                    AppLog.w("GatewayShutdown", "网关日志尚未排空：${pump.name}")
+                    return false
+                }
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             return false
@@ -37,6 +61,7 @@ internal class GatewayShutdown(
             AppLog.w("GatewayShutdown", "终止网关失败：${e.message}")
             return false
         }
+        logPumps.clear()
         dying = null
         return true
     }
