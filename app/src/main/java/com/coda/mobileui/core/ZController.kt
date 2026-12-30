@@ -1711,7 +1711,9 @@ class ZController private constructor(
             cb?.invoke(false, "会话 id 为空")
             return
         }
-        doSend(sessionId, text, null, null, retried = false, cb = cb)
+        // 内核会把显式 modelSelection 持久化到目标会话。后台任务没有选模意图，
+        // 省略该字段才能沿用目标会话自己的模型，而不是可见会话或本地偏好。
+        doSend(sessionId, text, null, null, modelSelection = null, retried = false, cb = cb)
     }
 
     /** 终止指定会话的生成；与 stop 的区别是作用于任意会话。 */
@@ -2089,7 +2091,8 @@ class ZController private constructor(
             compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, expectedRevision, cb)
             return
         }
-        doSend(sid, text, attachments, expectedRevision, retried = false, cb = cb)
+        // 只在前台提交时读取一次选择；冷恢复期间用户可能已经切到另一会话。
+        doSend(sid, text, attachments, expectedRevision, buildModelSelection(), retried = false, cb = cb)
     }
 
     /** 发送请求（对齐桌面端：inputId/queryId/modelSelection/attachments）；冷会话失败时自动恢复一次后重试。 */
@@ -2098,6 +2101,7 @@ class ZController private constructor(
         text: String,
         attachments: JSONArray?,
         expectedRevision: Long?,
+        modelSelection: JSONObject?,
         retried: Boolean,
         cb: ((Boolean, String) -> Unit)?,
     ) {
@@ -2108,8 +2112,7 @@ class ZController private constructor(
         if (attachments != null && attachments.length() > 0) {
             params.put("attachments", attachments)
         }
-        val sel = buildModelSelection()
-        if (sel != null) params.put("modelSelection", sel)
+        if (modelSelection != null) params.put("modelSelection", modelSelection)
         runtime.call("session/send", params) { ok, body ->
             if (ok) {
                 post {
@@ -2126,7 +2129,7 @@ class ZController private constructor(
                 if (expectedRevision == null && !retried && msg.contains("not active", ignoreCase = true)) {
                     resumeSession(sid) { rok, _ ->
                         if (rok) {
-                            doSend(sid, text, attachments, null, retried = true, cb = cb)
+                            doSend(sid, text, attachments, null, modelSelection, retried = true, cb = cb)
                         } else {
                             notif { onNotice("发送失败: $msg") }
                             cb?.invoke(false, msg)

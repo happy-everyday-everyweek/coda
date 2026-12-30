@@ -184,6 +184,64 @@ class MainSessionTest {
         host.ui.composerDraft.attachments += ComposerDraft.Attachment("id", "/file", "file.txt", "text/plain", 12)
     }
 
+    private fun selectModel(
+        id: String,
+        level: String,
+    ) {
+        host.zc.setModel("provider-$id", "model-$id", level)
+        val request = params("session/setModel")
+        assertEquals(id, request.getString("sessionId"))
+        val result = snapshot(id)
+        result.getJSONObject("settings").put("model", JSONObject().put("current", request.getJSONObject("model")))
+        reply("session/setModel", result)
+        assertEquals(Triple("provider-$id", "model-$id", level), host.zc.currentModel)
+    }
+
+    @Test
+    fun backgroundSendLeavesModelSelectionToTargetEvenOnColdRetry() {
+        open("B")
+        selectModel("B", "low")
+        open("A")
+        selectModel("A", "high")
+
+        host.zc.sendTo("B", "background")
+        reply("session/send", JSONObject().put("message", "Session is not active: B"), error = true)
+        assertEquals("B", params("session/resume").getString("sessionId"))
+        reply("session/resume", snapshot("B"))
+        reply("session/send", JSONObject().put("accepted", true))
+        host.zc.sendTo("B", "next turn")
+
+        val sends = calls("session/send").map { it.getJSONObject("params") }
+        assertEquals(listOf("background", "background", "next turn"), sends.map { it.getString("content") })
+        for (send in sends) {
+            assertEquals("B", send.getString("sessionId"))
+            assertFalse(send.has("modelSelection"))
+        }
+        assertEquals("A", host.zc.currentSessionId)
+        assertEquals(Triple("provider-A", "model-A", "high"), host.zc.currentModel)
+    }
+
+    @Test
+    fun foregroundSendKeepsExplicitSelectionAcrossColdRetryAndSessionSwitch() {
+        selectModel("A", "high")
+        host.zc.send("foreground")
+        reply("session/send", JSONObject().put("message", "Session is not active: A"), error = true)
+        open("B")
+        selectModel("B", "low")
+        reply("session/resume", snapshot("A"))
+
+        val sends = calls("session/send")
+        assertEquals(2, sends.size)
+        for (call in sends) {
+            val send = call.getJSONObject("params")
+            assertEquals("A", send.getString("sessionId"))
+            val model = send.getJSONObject("modelSelection")
+            assertEquals("provider-A", model.getString("providerId"))
+            assertEquals("model-A", model.getString("modelId"))
+            assertEquals("high", model.getJSONObject("options").getString("reasoningLevel"))
+        }
+    }
+
     @Test
     fun failedOpenDuringSendGestureCannotStopTheRunningSession() {
         val started = JSONObject().put("sessionId", "A").put("type", "turn.started")
