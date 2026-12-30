@@ -1,0 +1,19 @@
+[package]
+name = "core-journal"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Coda Rust 事件日志与投影（S2-0203）：seq 不变量、事务边界、replay 与收据持久化"
+
+# S2-0203：Rust 存储层。ADR-0006 未决问题 1 的取舍：
+# - rusqlite（MIT）+ bundled SQLite（public domain）：不依赖系统预装 sqlite3，三平台行为一致；
+#   代价是编译期多一个 C 源。已实测可在 pin 的 1.75.0 上构建。
+# - 只读写 `<dataDir>/core.sqlite`；跨进程单写权威由数据目录锁保证（S2-0204）。
+[dev-dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+core-sync = { path = "../core-sync" }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde_json = "1"

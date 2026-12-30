@@ -1,0 +1,379 @@
+{
+  "schemaVersion": 1,
+  "profileId": "pa_00000000000000000000000000000001",
+  "fixedMs": 1700000000000,
+  "note": "由 tools/pa-golden.mjs 生成；基准是 pa/schema.mjs + pa/merge.mjs，Node 与 Rust 必须逐字段一致。",
+  "scenarios": [
+    {
+      "name": "interleave-reply",
+      "local": [
+        {
+          "id": "pm_a1",
+          "hlc": "001700000001000:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "a1",
+          "replyTo": null,
+          "attachments": []
+        },
+        {
+          "id": "pm_a2",
+          "hlc": "001700000003000:000000:dev_a",
+          "seq": 2,
+          "sourceNode": "dev_a",
+          "role": "assistant",
+          "content": "a2",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "incoming": [
+        {
+          "id": "pm_b1",
+          "hlc": "001700000002000:000000:dev_b",
+          "seq": 1,
+          "sourceNode": "dev_b",
+          "role": "assistant",
+          "content": "b1",
+          "replyTo": "pm_a1",
+          "attachments": []
+        },
+        {
+          "id": "pm_b2",
+          "hlc": "001700000004000:000000:dev_b",
+          "seq": 2,
+          "sourceNode": "dev_b",
+          "role": "assistant",
+          "content": "b2",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_a1",
+          "pm_b1",
+          "pm_a2",
+          "pm_b2"
+        ],
+        "view": [
+          {
+            "id": "pm_a1",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_b1",
+            "replyTo": "pm_a1",
+            "replyToResolved": true,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_a2",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_b2",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          }
+        ],
+        "added": 2,
+        "duplicates": 0,
+        "nextCursor": "001700000004000:000000:dev_b",
+        "seqConflicts": [],
+        "idConflicts": [],
+        "orphans": [],
+        "rejectedIds": []
+      }
+    },
+    {
+      "name": "hlc-tiebreak",
+      "local": [
+        {
+          "id": "pm_c1",
+          "hlc": "001700000005000:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "c1",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "incoming": [
+        {
+          "id": "pm_c2",
+          "hlc": "001700000005000:000000:dev_b",
+          "seq": 1,
+          "sourceNode": "dev_b",
+          "role": "user",
+          "content": "c2",
+          "replyTo": null,
+          "attachments": []
+        },
+        {
+          "id": "pm_c3",
+          "hlc": "001700000005000:000001:dev_a",
+          "seq": 2,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "c3",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_c1",
+          "pm_c2",
+          "pm_c3"
+        ],
+        "view": [
+          {
+            "id": "pm_c1",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_c2",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_c3",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          }
+        ],
+        "added": 2,
+        "duplicates": 0,
+        "nextCursor": "001700000005000:000001:dev_a",
+        "seqConflicts": [],
+        "idConflicts": [],
+        "orphans": [],
+        "rejectedIds": []
+      }
+    },
+    {
+      "name": "duplicate-idempotent",
+      "local": [
+        {
+          "id": "pm_d1",
+          "hlc": "001700000000100:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "d1",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "incoming": [
+        {
+          "id": "pm_d1",
+          "hlc": "001700000000100:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "d1",
+          "replyTo": null,
+          "attachments": []
+        },
+        {
+          "id": "pm_d2",
+          "hlc": "001700000000200:000000:dev_b",
+          "seq": 1,
+          "sourceNode": "dev_b",
+          "role": "assistant",
+          "content": "d2",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_d1",
+          "pm_d2"
+        ],
+        "view": [
+          {
+            "id": "pm_d1",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_d2",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          }
+        ],
+        "added": 1,
+        "duplicates": 1,
+        "nextCursor": "001700000000200:000000:dev_b",
+        "seqConflicts": [],
+        "idConflicts": [],
+        "orphans": [],
+        "rejectedIds": []
+      }
+    },
+    {
+      "name": "orphan-reply",
+      "local": [],
+      "incoming": [
+        {
+          "id": "pm_e1",
+          "hlc": "001700000000100:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "assistant",
+          "content": "e1",
+          "replyTo": "pm_missing",
+          "attachments": []
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_e1"
+        ],
+        "view": [
+          {
+            "id": "pm_e1",
+            "replyTo": "pm_missing",
+            "replyToResolved": false,
+            "replyToMissing": true
+          }
+        ],
+        "added": 1,
+        "duplicates": 0,
+        "nextCursor": "001700000000100:000000:dev_a",
+        "seqConflicts": [],
+        "idConflicts": [],
+        "orphans": [
+          "pm_e1"
+        ],
+        "rejectedIds": []
+      }
+    },
+    {
+      "name": "attachments",
+      "local": [],
+      "incoming": [
+        {
+          "id": "pm_f1",
+          "hlc": "001700000000100:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "see attached",
+          "replyTo": null,
+          "attachments": [
+            {
+              "artifactId": "art_00000000000000000000000000000001",
+              "name": "note.txt",
+              "mimeType": "text/plain",
+              "size": 12
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_f1"
+        ],
+        "view": [
+          {
+            "id": "pm_f1",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          }
+        ],
+        "added": 1,
+        "duplicates": 0,
+        "nextCursor": "001700000000100:000000:dev_a",
+        "seqConflicts": [],
+        "idConflicts": [],
+        "orphans": [],
+        "rejectedIds": []
+      }
+    },
+    {
+      "name": "seq-conflict",
+      "local": [
+        {
+          "id": "pm_g1",
+          "hlc": "001700000000100:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "g1",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "incoming": [
+        {
+          "id": "pm_g2",
+          "hlc": "001700000000200:000000:dev_a",
+          "seq": 1,
+          "sourceNode": "dev_a",
+          "role": "user",
+          "content": "g2",
+          "replyTo": null,
+          "attachments": []
+        }
+      ],
+      "expect": {
+        "order": [
+          "pm_g1",
+          "pm_g2"
+        ],
+        "view": [
+          {
+            "id": "pm_g1",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          },
+          {
+            "id": "pm_g2",
+            "replyTo": null,
+            "replyToResolved": null,
+            "replyToMissing": false
+          }
+        ],
+        "added": 1,
+        "duplicates": 0,
+        "nextCursor": "001700000000200:000000:dev_a",
+        "seqConflicts": [
+          {
+            "sourceNode": "dev_a",
+            "seq": 1,
+            "ids": [
+              "pm_g1",
+              "pm_g2"
+            ],
+            "kept": [
+              "pm_g1",
+              "pm_g2"
+            ]
+          }
+        ],
+        "idConflicts": [],
+        "orphans": [],
+        "rejectedIds": []
+      }
+    }
+  ]
+}
