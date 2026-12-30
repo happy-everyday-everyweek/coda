@@ -11,6 +11,7 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 
 /**
@@ -28,6 +29,8 @@ internal class ArchiveDirectory private constructor(
     private val owned = if (anchor == null) null else hashSetOf(key)
 
     companion object {
+        private val executableMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))
+
         fun <T> open(
             path: Path,
             action: (ArchiveDirectory) -> T,
@@ -78,12 +81,15 @@ internal class ArchiveDirectory private constructor(
     /** 同目录新建、写完关闭后再原子替换：旧文件、硬链接别名和链接目标都不会被截断。 */
     fun <T> writeAtomically(
         file: Path,
+        executable: Boolean = false,
         write: (OutputStream) -> T,
     ): T {
         require(file == file.normalize() && file != path)
         return withDirectory(file.parent) { parent ->
             val temp = path.fileSystem.getPath(".coda-${UUID.randomUUID()}.tmp")
-            val channel = parent.newByteChannel(temp, setOf(WRITE, CREATE_NEW, NOFOLLOW_LINKS))
+            // 创建临时文件时一并设置执行位，不能发布后按路径 chmod（目标可能已被替换）。
+            val options = setOf(WRITE, CREATE_NEW, NOFOLLOW_LINKS)
+            val channel = if (executable) parent.newByteChannel(temp, options, executableMode) else parent.newByteChannel(temp, options)
             var tempKey: Any? = null
             try {
                 val result =
