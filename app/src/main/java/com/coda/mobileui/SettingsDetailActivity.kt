@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.widget.Toast
+import androidx.annotation.WorkerThread
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -2138,10 +2139,11 @@ class SettingsDetailActivity :
         primaryAction("知道了") { it.dismiss() }
     }
 
+    @WorkerThread
     private fun stopBackupWriters(controller: ZController): String? =
         runCatching {
-            WorkBuddyGateway.stop()
-            ProxyHost.stop()
+            check(WorkBuddyGateway.stop()) { "WorkBuddy 网关尚未退出" }
+            check(ProxyHost.stop()) { "代理网关尚未退出" }
             controller.runtime.stopForBackup()
             BackupTransaction.quiesceAutomation()
         }.exceptionOrNull()?.let { it.message ?: "无法停止数据写入" }

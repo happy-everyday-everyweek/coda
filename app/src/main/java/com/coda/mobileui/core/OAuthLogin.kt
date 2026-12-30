@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import androidx.annotation.WorkerThread
 import org.json.JSONObject
 
 /**
@@ -68,10 +69,17 @@ object OAuthLogin {
      * 插件又必须在宿主进程拉起**之前**放到位，宿主启动时才会扫描到它。所以是
      * 环境 → 二进制 → 插件 → 启动，一次起步，不需要为加载插件再重起一遍。
      */
+    @WorkerThread
     fun prepare(
         ctx: Context,
         provider: OAuthProviders.Provider,
         onProgress: (String) -> Unit = {},
+    ): Boolean = afterRecovery(ctx) { prepareGateway(ctx, provider, onProgress) } ?: false
+
+    private fun prepareGateway(
+        ctx: Context,
+        provider: OAuthProviders.Provider,
+        onProgress: (String) -> Unit,
     ): Boolean {
         // CodeBuddy 走独立网关：静态二进制，不需要 glibc 包装与插件目录。
         if (OAuthProviders.usesWorkBuddyGateway(provider.id)) {
@@ -547,6 +555,37 @@ object OAuthLogin {
         method: String,
     ): JSONObject? = panelJson(path, method)?.let { runCatching { JSONObject(it) }.getOrNull() }
 
+    internal data class GatewayStatus(
+        val endpointChanged: Boolean,
+        val gatewayDown: Boolean,
+    )
+
+    // 手动授权和冷启动都会装配 rootfs、拉起写入进程。恢复失败时不开网关，也不读写供应商。
+    private fun <T : Any> afterRecovery(
+        ctx: Context,
+        block: () -> T,
+    ): T? {
+        var result: T? = null
+        BackupRollback.withRecoveredSettings(ctx) { result = block() }
+        return result
+    }
+
+    /** 从首次读取到端点、模型回写及就绪检查都持同一把备份锁，不能在中间停机做快照。 */
+    @WorkerThread
+    internal fun reconcileStoredGateways(ctx: Context): GatewayStatus? =
+        afterRecovery(ctx) {
+            val changed = ensureStoredGateways(ctx)
+            refreshStoredModels(ctx)
+            val down =
+                runCatching {
+                    ProviderStore.load(ctx).any {
+                        if (it.origin != ProviderStore.ProviderOrigin.OAUTH) return@any false
+                        if (OAuthProviders.usesWorkBuddyGateway(it.id)) !WorkBuddyGateway.isRunning else !ProxyHost.isRunning
+                    }
+                }.getOrDefault(false)
+            GatewayStatus(changed, down)
+        }
+
     /**
      * 启动时把已保存的 OAuth 供应商接回可用的网关。
      *
@@ -557,7 +596,7 @@ object OAuthLogin {
      *     授权当时的端口。这里把 baseUrl/apiKey 改写成当前真实值，返回是否有改动，
      *     调用方据此重启内核让新配置生效。
      */
-    fun ensureStoredGateways(ctx: Context): Boolean {
+    private fun ensureStoredGateways(ctx: Context): Boolean {
         val list = ProviderStore.load(ctx)
         val oauth = list.filter { it.origin == ProviderStore.ProviderOrigin.OAUTH && OAuthProviders.byId(it.id) != null }
         if (oauth.isEmpty()) return false
@@ -713,7 +752,7 @@ object OAuthLogin {
      * 只回填空模型列表，已有列表不覆盖：用户可能手动改过名字/顺序。
      * 返回被回填的供应商数量。
      */
-    fun refreshStoredModels(ctx: Context): Int {
+    private fun refreshStoredModels(ctx: Context): Int {
         val list = ProviderStore.load(ctx)
         // 锁外只做 HTTP 与判定，收集「该改成什么」；回写在锁内基于最新数据做字段级合并。
         val live = mutableMapOf<String, List<String>>()

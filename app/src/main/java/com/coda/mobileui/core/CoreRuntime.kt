@@ -17,6 +17,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /**
  * 核心进程运行环境：载荷解包、app-server 启动（NDJSON over stdio）、
@@ -553,9 +554,11 @@ class CoreRuntime(
     /** 只在持备份锁的后台线程调用。stopCore 清空运行引用并不表示旧进程已退出。 */
     internal fun stopForBackup(timeoutMs: Long = 12_000) {
         check(BackupTransaction.gate.isHeldByCurrentThread)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         stopCore()
         val child = synchronized(startLock) { dying } ?: return
-        check(child.waitFor(timeoutMs, TimeUnit.MILLISECONDS) && !child.isAlive) { "核心进程尚未退出" }
+        val remaining = (deadline - System.nanoTime()).coerceAtLeast(0L)
+        check(child.waitFor(remaining, TimeUnit.NANOSECONDS) && !child.isAlive) { "核心进程尚未退出" }
     }
 
     fun stopCore() {
@@ -571,13 +574,15 @@ class CoreRuntime(
                 if (cur != null) dying = cur
                 cur to curWriter
             }
-        try {
-            w?.close()
-        } catch (_: Throwable) {
-        }
-        try {
-            p?.destroy()
-        } catch (_: Throwable) {
+        // 写线程可能正堵在 flush 并持有 writer 的锁；close 也会刷新，甚至 destroy
+        // 本身也可能关闭管道。先发终止信号，在独立线程回收 fd，不阻塞主线程、备份锁或看门狗。
+        if (p != null || w != null) {
+            thread(name = "zcore-stop", isDaemon = true) {
+                runCatching { p?.destroy() }
+                runCatching { w?.close() }
+                runCatching { p?.inputStream?.close() }
+                runCatching { p?.errorStream?.close() }
+            }
         }
         // destroy 只发 SIGTERM：被卡在系统调用里的内核会活下来，isRunning 已报 false
         // 却还占着资源，随后的 start() 就会拉起第二个内核。这里起一条看门狗线程
@@ -601,16 +606,6 @@ class CoreRuntime(
                 }
             }, "zcore-stop-watchdog").start()
         }
-        // destroy 只杀进程，不保证 Java 侧这两条管道立即回收；显式关闭，
-        // 与 readLoop/errLoop 的 use{} 一起构成完整的 fd 释放路径。
-        try {
-            p?.inputStream?.close()
-        } catch (_: Throwable) {
-        }
-        try {
-            p?.errorStream?.close()
-        } catch (_: Throwable) {
-        }
         // 进程已停，所有在途请求都不会再有响应；不失败它们，调用方的
         // refreshing/loading 标志会永久停在 true。
         failAllPending("核心已停止")
@@ -629,17 +624,18 @@ class CoreRuntime(
 
     /** 把全部在途请求以失败回调结束并清空，避免 UI 永久等待。 */
     private fun failAllPending(reason: String) {
-        val ids = pending.keys.toList()
-        for (id in ids) {
-            val cb = pending.remove(id) ?: continue
-            val error =
-                JSONObject().put(
-                    "message",
-                    reason,
-                )
-            mainHandler.post { cb(false, JSONObject().put("error", error)) }
-        }
+        for (id in pending.keys.toList()) failPending(id, reason)
     }
+
+    private fun failPending(
+        id: String,
+        reason: String,
+    ) {
+        val cb = pending.remove(id) ?: return
+        val error = JSONObject().put("message", reason)
+        mainHandler.post { cb(false, JSONObject().put("error", error)) }
+    }
+
     // ---------------------------------------------------------------- 自检
 
     /**
@@ -972,14 +968,16 @@ class CoreRuntime(
         val id = nextId.getAndIncrement()
         // id 就是本地自增的 Int（OCR low #827）：直接用它做键，不必再走 idKey 的
         // Number 归一化，也就不需要非空断言。
-        if (cb != null) pending.register(id.toString(), timeoutMs, cb)
-        writeFrame(JSONObject().put("id", id).put("method", method).put("params", params), w)
+        val key = id.toString()
+        if (cb != null) pending.register(key, timeoutMs, cb)
+        writeFrame(JSONObject().put("id", id).put("method", method).put("params", params), w, key)
         return RpcSubmission.ATTEMPTED
     }
 
     private fun writeFrame(
         obj: JSONObject,
         w: OutputStreamWriter? = writer,
+        requestId: String? = null,
     ) {
         if (w == null) {
             failAllPending("核心未运行，请求未发送")
@@ -993,7 +991,9 @@ class CoreRuntime(
             }
         } catch (t: Throwable) {
             log("!! 发送失败: $t")
-            failAllPending("写请求失败：${t.message ?: t.javaClass.simpleName}")
+            // 停机不再等 flush；旧管道的延迟异常不能把新内核的请求也清掉。
+            val reason = "写请求失败：${t.message ?: t.javaClass.simpleName}"
+            if (writer === w) failAllPending(reason) else requestId?.let { failPending(it, reason) }
         }
     }
 

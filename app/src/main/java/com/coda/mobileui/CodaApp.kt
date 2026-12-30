@@ -59,10 +59,7 @@ class CodaApp : Application() {
         // 不能挂在 onCreate 上拖慢冷启动。
         Bg.run {
             try {
-                // 默认关闭时不占用备份锁；真正启动时必须在恢复完成后重新读开关。
-                if (PhoneControl.isEnabled(this)) {
-                    BackupRollback.withRecoveredSettings(this) { PhoneControl.startIfEnabled(this) }
-                }
+                startPhoneControl()
             } catch (e: Exception) {
                 // 只吞可恢复异常，并留下线索；OOM、栈溢出这类 Error 交给崩溃防护
                 AppLog.e(TAG, "手机控制启动失败", e)
@@ -83,6 +80,11 @@ class CodaApp : Application() {
                 AppLog.e(TAG, "更新包清理失败", e)
             }
         }
+    }
+
+    internal fun startPhoneControl() {
+        // 临时导入的开关可能是关闭的；只有回滚完成后才能判断是否需要启动。
+        BackupRollback.withRecoveredSettings(this) { PhoneControl.startIfEnabled(this) }
     }
 
     /**
