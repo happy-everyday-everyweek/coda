@@ -385,7 +385,9 @@ class GitPage(
             val actions = mutableListOf("手动处理" to { showConflict() })
             if (merge.head != null) {
                 if (!merge.canFinish) actions += "让 Agent 解决" to { handOffToAgent() }
-                actions += "中止合并" to { abortMerge() }
+                // 把控制卡读到的完整合并身份带进写操作；只检查本页对象身份和 writing
+                // 不够，外部中止后重新发起的同源合并也必须被拒绝。
+                actions += "中止合并" to { abortMerge(merge) }
             }
             return Control(
                 title =
@@ -637,12 +639,12 @@ class GitPage(
         canvas.dimOthers = false
     }
 
-    private fun abortMerge() {
+    private fun abortMerge(expected: Git.MergeState) {
         // 合并前已经切到了目标分支，中止只撤销合并本身；分支留在目标上，
         // 这是 git 的正常结果，不额外切回去（切回去会额外改一次工作区）。
         // 走写队列：git merge --abort 会改写 index，必须与其它写串行，避免撞 index.lock；
         // 队列顺带用入队时的代际判断页面是否已切走（#534）。
-        enqueueWrite({ root -> Git.mergeAbort(host.env, root) }) { result, mayNavigate ->
+        enqueueWrite({ root -> Git.mergeAbort(host.env, root, expected) }) { result, mayNavigate ->
             if (!result.ok) {
                 if (mayNavigate) showResult("中止合并", result) else toast("中止合并失败")
                 return@enqueueWrite
@@ -729,12 +731,16 @@ class GitPage(
                     rows.add(SettingRow.Value("已无未合并文件", "请确认暂存内容后再完成合并", ""))
                     rows.add(SettingRow.Value("完成合并", "用 merge 已经写好的信息提交整个仓库的合并", "commit"))
                     keys["commit"] = {
-                        conflictOp("完成合并", finish = true) { root -> Git.commitMerge(host.env, root, merge.head) }
+                        conflictOp("完成合并", finish = true) {
+                            root -> Git.commitMerge(host.env, root, expectedMerge = merge)
+                        }
                     }
                 } else if (merge.localFiles.isNotEmpty()) {
                     rows.add(SettingRow.Value("标记全部已解决", "仅暂存本目录的冲突文件，请先手动解决内容", "add"))
                     keys["add"] = {
-                        resolveConflict("标记已解决", merge) { root -> Git.addFiles(host.env, root, merge.localFiles) }
+                        resolveConflict("标记已解决", merge) {
+                            root -> Git.addFiles(host.env, root, merge.localFiles, merge)
+                        }
                     }
                 }
                 if (conflictText.isNotEmpty()) {
@@ -778,12 +784,20 @@ class GitPage(
                 val keys =
                     mapOf<String, () -> Unit>(
                         "ours" to {
-                            resolveConflict("保留当前分支版本", merge) { root -> Git.takeSide(host.env, root, file, true) }
+                            resolveConflict("保留当前分支版本", merge) {
+                                root -> Git.takeSide(host.env, root, file, true, merge)
+                            }
                         },
                         "theirs" to {
-                            resolveConflict("保留被合并分支版本", merge) { root -> Git.takeSide(host.env, root, file, false) }
+                            resolveConflict("保留被合并分支版本", merge) {
+                                root -> Git.takeSide(host.env, root, file, false, merge)
+                            }
                         },
-                        "add" to { resolveConflict("标记已解决", merge) { root -> Git.addFile(host.env, root, file) } },
+                        "add" to {
+                            resolveConflict("标记已解决", merge) {
+                                root -> Git.addFile(host.env, root, file, merge)
+                            }
+                        },
                     )
                 bindRows(rows, keys)
                 detail.showDiff(text, DiffMode.CONFLICT, clear = false)
@@ -801,7 +815,8 @@ class GitPage(
             val current = Git.mergeStateOrNull(host.env, root)
             when {
                 current == null -> Git.Result(false, "读取冲突失败")
-                current != expected -> Git.Result(false, "冲突列表已变化，请刷新后重试")
+                !current.sameMergeIdentity(expected) || current.files != expected.files ->
+                    Git.Result(false, "合并或冲突列表已变化，请刷新后重试")
                 else -> action(root)
             }
         }
