@@ -49,35 +49,23 @@ OCR 的严重级别分四档，与合并的关系如下：
 - variable `OCR_LLM_MODEL`：模型名；
 - variable `OCR_LLM_USE_ANTHROPIC`：Anthropic 协议填 `true`，OpenAI 兼容填 `false`。
 
-未配置时 `guard` job 会直接跳过审查，不会让 PR 变红。配置后每个 PR 自动审查，
-也可以在 PR 里评论 `/open-code-review` 手动触发。
+未配置或无法获得 secret（包括 fork / Dependabot 的 `pull_request` 事件）时，门禁失败，
+不能以跳过审查代替通过。不要为此把 secret 暴露给不受信任的代码。配置后 PR 自动审查，
+有权限的成员也可以在 PR 里评论 `/open-code-review` 手动触发。
 
-### 智能跳过（工单 #1093）
+### 审查范围与结果验证
 
-每次同步上游都要重跑十几分钟的全量扫描是纯浪费：同步本身不改代码。工作流因此加入了
-**规则 3：纯同步直通**（`ocr-review.yml` 的 `Smart skip decision` 步骤 + `tools/ocr_smart_skip.py`）。
+已停用智能跳过（#1093）和增量检查点。多个 PR 可以共享同一分支或 head SHA，但目标分支、
+审查范围不同；历史 `success` 和某次尝试的 artifact 名称也无法证明报告完整或严重级别门禁通过。
+上游 action 甚至会在本仓库门禁执行**之前**写入检查点。旧工作流若从默认分支读取
+`tools/ocr_smart_skip.py`，兼容入口也始终返回 `skip=false`。
 
-满足以下全部条件时，本次跳过 OCR，直接按「继承上一次审查结论」通过，并在日志里打
-`::notice::` 说明原因：
-
-1. 该分支上存在上一次**确实通过**的审查：提交上有 `OpenCodeReview` 的 success 结论，
-   而且那次运行留下了 `ocr-review-result-*` artifact。只有 success 结论、没有 artifact
-   的运行（未配置 secret 时 guard 的跳过）不算审查证据；
-2. 那个提交仍在当前 head 的历史上（rebase / 强推过就不能继承）；
-3. 它之后的每个提交要么已经在上游 `dev` / `main` 里，要么是**只合并上游**的双父合并
-   提交；分支自己新写的提交、合并其它特性分支、八爪鱼合并都不算；
-4. 每个同步合并在临时 worktree 里用同样两个父提交重放一次，结果 tree 必须与原始合并
-   提交**完全一致**。合并时手工解冲突、顺手改内容都会让 tree 不同，此时不跳过。
-
-判定算法在 `tools/ocr_smart_skip.py` 的模块注释里，用例在 `tools/test_ocr_smart_skip.py`
-（用真实的临时 git 仓库构造历史，不 mock git），由 `build.yml` 的
-`python3 -m unittest discover -s tools` 一并执行。
-
-**fail-closed**：判定默认 `skip=false`。拿不到历史、base 上还没有这个脚本、GitHub API
-失败、合并冲突、重放 tree 不一致、脚本异常——任何一项都只打 `::notice::` 并照原逻辑跑
-完整审查，绝不「未审放行」。判定脚本从 **base 分支**取出后执行，不执行 PR head 里的代码。
-
-fork PR 永远走完整审查：它的 head 提交不在本仓库的分支里，拿不到可继承的历史。
+每次都从 PR 的 merge-base 全量审查到 head，包括同步上游、重跑、编辑 PR（可能更换目标分支）
+和手动触发。只接受本次运行、本次尝试的唯一结果 artifact 中的唯一 `ocr-result.json`。
+门禁独立计算 merge-base，核对实际范围、审查状态、文件覆盖和问题数。缺失、空白、部分报告，
+缺失或未知级别都会失败；级别忽略首尾空白和大小写。完整审查且问题数确为零时才接受
+空问题列表（包括 Go 编码的 `null`）。通过前还要核对线上 PR 的 head、base 分支和 SHA；
+旧事件快照若已过期，需触发新的审查，不能只重跑旧任务。
 
 ## 三、备选路径（OCR 额度用尽时）
 
@@ -106,9 +94,6 @@ fork PR 永远走完整审查：它的 head 提交不在本仓库的分支里，
 - 禁止 force push、禁止删除分支；对话必须全部解决。
 
 **只有全部必需检查都跑到 `success` 才能合并**。检查还在 `in_progress` 时合并，等于绕过保护；GitHub 会拦住，人为操作（或脚本）也不应该抢跑。
-
-注意 `OpenCodeReview` 在未配置 secret 时是跳过而非失败，因此它不会阻塞存量 PR；
-配置完成后新 PR 才会真正执行门禁。
 
 ## 五、日常流程
 
