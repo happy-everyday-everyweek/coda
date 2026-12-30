@@ -5,10 +5,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
 
 class GitWorkQueueTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
     private val workers = ArrayDeque<() -> Unit>()
     private val writes = mutableListOf<File>()
     private var refreshes = 0
@@ -21,6 +29,115 @@ class GitWorkQueueTest {
         )
 
     private fun write(root: File): File = root.also { writes.add(it) }
+
+    private fun git(root: File, vararg args: String): String {
+        val process =
+            ProcessBuilder("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args)
+                .directory(root)
+                .redirectErrorStream(true)
+                .apply {
+                    environment().keys.removeAll { it.startsWith("GIT_") }
+                    environment()["GIT_CONFIG_NOSYSTEM"] = "1"
+                    environment()["GIT_CONFIG_GLOBAL"] = File(temp.root, "no-config").path
+                }.start()
+        try {
+            check(process.waitFor(10, SECONDS))
+            val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+            check(process.exitValue() == 0) { output }
+            return output
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun `另一页不能在切换目标分支与合并源分支之间切走 HEAD`() {
+        val repo = temp.newFolder("repo")
+        git(repo, "init", "-b", "target")
+        git(repo, "commit", "--allow-empty", "-m", "base")
+        val base = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "other")
+        git(repo, "checkout", "-b", "source")
+        git(repo, "commit", "--allow-empty", "-m", "change")
+        val source = git(repo, "rev-parse", "HEAD")
+
+        // 用宿主 git 执行 mergeInto 的两步，在 checkout 之后让第二页尝试抢走 HEAD。
+        val checkedOut = CountDownLatch(1)
+        val competing = CountDownLatch(1)
+        val switched = CountDownLatch(1)
+        page(repo).enqueue({ root ->
+            git(root, "checkout", "target")
+            checkedOut.countDown()
+            check(competing.await(5, SECONDS))
+            switched.await(1, SECONDS)
+            git(root, "merge", "--ff-only", "source")
+            root
+        }) { assertEquals(repo, it) }
+        val alias = File(repo, ".")
+        page(alias).enqueue({ root ->
+            git(root, "checkout", "other")
+            switched.countDown()
+            root
+        }) { assertEquals(alias, it) }
+
+        val merge = workers.removeFirst()
+        val checkout = workers.removeFirst()
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val first = pool.submit { merge() }
+            assertTrue(checkedOut.await(10, SECONDS))
+            val second = pool.submit {
+                competing.countDown()
+                checkout()
+            }
+            first.get(15, SECONDS)
+            second.get(15, SECONDS)
+            assertEquals(source, git(repo, "rev-parse", "target"))
+            assertEquals(base, git(repo, "rev-parse", "other"))
+            assertEquals("other", git(repo, "branch", "--show-current"))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `等待同仓库读的写可以关闭且不阻塞其他仓库`() {
+        val repo = temp.newFolder("repo")
+        temp.newFolder("repo", ".git")
+        val child = page(temp.newFolder("repo", "sub"))
+        val other = temp.newFolder("other")
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val waiting = CountDownLatch(1)
+        val read = Git.serialized(repo) {
+            reading.countDown()
+            check(release.await(15, SECONDS))
+        }
+        child.enqueue(::write) { fail("旧页不应收到回调") }
+        page(other).enqueue(::write) { assertEquals(other, it) }
+        val pending = workers.removeFirst()
+        val independent = workers.removeFirst()
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val first = pool.submit { read() }
+            assertTrue(reading.await(5, SECONDS))
+            val second = pool.submit {
+                waiting.countDown()
+                pending()
+            }
+            assertTrue(waiting.await(5, SECONDS))
+            pool.submit { independent() }.get(5, SECONDS)
+            assertFalse(second.isDone)
+            child.close()
+            release.countDown()
+            first.get(5, SECONDS)
+            second.get(5, SECONDS)
+            assertEquals(listOf(other), writes)
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
 
     @Test
     fun `首次读取期间隐藏再显示会为新代际补一次刷新`() {

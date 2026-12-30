@@ -218,8 +218,9 @@ class GitPage(
         work: () -> T,
         then: (T) -> Unit,
     ) {
+        val read = Git.serialized(queue.root, work)
         val render = {
-            pages.load(loading, failure, { success, error -> host.background(work, success, error) }, then)
+            pages.load(loading, failure, { success, error -> host.background(read, success, error) }, then)
         }
         if (push) pages.push(title, subtitle, render) else pages.open(title, subtitle, render)
     }
@@ -251,7 +252,7 @@ class GitPage(
                 return@ensureEnv
             }
             host.background(
-                work = {
+                work = Git.serialized(queue.root) {
                     val env = host.env
                     val root = queue.root
                     if (!Git.isRepo(env, root)) {

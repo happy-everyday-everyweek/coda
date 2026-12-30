@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -13,8 +14,10 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
@@ -30,6 +33,28 @@ class WorkspaceRestoreStateTest {
         Robolectric.buildActivity(WorkspaceActivity::class.java).get().also {
             ReflectionHelpers.setField(it, "root", folder.root)
         }
+
+    @Test
+    fun invalidSessionRootFinishesWithoutOpeningGlobalTabs() {
+        for (path in listOf(folder.root.resolve("missing").absolutePath, folder.newFile().absolutePath, " ")) {
+            val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), path)
+            val controller = Robolectric.buildActivity(WorkspaceActivity::class.java, intent).create()
+            try {
+                val host = controller.get()
+                assertTrue(path, host.isFinishing)
+                assertNull(host.activePage())
+                assertEquals("工作区目录无效或无法访问，请重新选择", ShadowToast.getTextOfLatestToast())
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun noSessionRootLeavesTheGlobalWorkspaceAvailable() {
+        val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), null)
+        assertFalse(intent.hasExtra(WorkspaceActivity.EXTRA_ROOT))
+    }
 
     @Test
     fun inactiveFileAndEditorTabsKeepTheirOriginalState() {

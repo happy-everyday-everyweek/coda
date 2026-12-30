@@ -12,6 +12,40 @@ import java.io.File
  * 所有方法都是同步的，调用方负责放到后台线程。
  */
 object Git {
+    private class RepositoryLock {
+        var users = 0
+    }
+
+    private val repositoryLocks = mutableMapOf<File, RepositoryLock>()
+
+    /**
+     * 交给后台线程的完整操作。锁不能只包住单条命令：例如 [mergeInto] 的 checkout 和
+     * merge 之间不允许另一页切分支。读也要串行（status 会拿 index.lock）。
+     * 路径解析和等待都在执行时才发生，绝不在主线程或持有全局表锁时跑 Git。
+     */
+    internal fun <T> serialized(
+        root: File,
+        work: () -> T,
+    ): () -> T = {
+        // 子目录与仓库根共享 HEAD；未初始化时用工作区本身，init 前后仍是同一把锁。
+        val canonical = root.canonicalFile
+        val key =
+            generateSequence(canonical) { it.parentFile }
+                .firstOrNull { File(it, ".git").exists() } ?: canonical
+        val lock =
+            synchronized(repositoryLocks) {
+                // 等待者也计数，避免持有者退出时删掉仍有线程在等的锁。
+                repositoryLocks.getOrPut(key, ::RepositoryLock).also { it.users++ }
+            }
+        try {
+            synchronized(lock, work)
+        } finally {
+            synchronized(repositoryLocks) {
+                if (--lock.users == 0) repositoryLocks.remove(key)
+            }
+        }
+    }
+
     /** 一次 Git 命令的结果。 */
     data class Result(
         val ok: Boolean,

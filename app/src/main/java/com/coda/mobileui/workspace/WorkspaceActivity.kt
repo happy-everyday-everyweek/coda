@@ -167,11 +167,12 @@ class WorkspaceActivity : BaseActivity() {
             rootPath: String?,
             startFraction: Float = 0f,
         ): Intent =
-            Intent(context, WorkspaceActivity::class.java)
-                .putExtra(EXTRA_ROOT, rootPath)
-                .putExtra(EXTRA_START_FRACTION, startFraction.coerceIn(0f, 1f))
+            Intent(context, WorkspaceActivity::class.java).apply {
+                if (rootPath != null) putExtra(EXTRA_ROOT, rootPath)
+                putExtra(EXTRA_START_FRACTION, startFraction.coerceIn(0f, 1f))
+            }
 
-        /** 入口传入的根目录；空或不是目录时回落到全局默认。 */
+        /** 只有未传入会话目录时才使用全局默认。 */
         const val EXTRA_ROOT = "workspace_root"
 
         /** 跟手进度：0 表示没有拖过（比如从工具栏按钮进入），走完整的 0 → 全宽。 */
@@ -230,22 +231,22 @@ class WorkspaceActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.hasExtra(EXTRA_ROOT)) {
+            // 会话目录已失效时不能回落，否则 Git 和终端会在另一个目录执行。
+            val requested = intent.getStringExtra(EXTRA_ROOT)?.let { File(it) }
+            if (requested == null || !requested.isAbsolute || !requested.isDirectory) {
+                toast("工作区目录无效或无法访问，请重新选择")
+                finish()
+                return
+            }
+            root = requested
+        } else {
+            root = Workspaces.root(this)
+            // 存储彻底不可写时给出可见说明而不是崩溃（#764）。
+            Workspaces.storageError?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        }
         setupEdgeToEdge()
         env = LinuxEnv(this)
-        // 入口带了会话工作区就用它：否则从会话点工作区会打开全局默认目录，
-        // 用户在错的目录里提交、删除、跑命令。
-        val requestedRoot =
-            intent
-                .getStringExtra(EXTRA_ROOT)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { File(it) }
-                ?.takeIf { it.isDirectory }
-        root = requestedRoot ?: Workspaces.root(this)
-        // 存储彻底不可写时给出可见说明而不是崩溃（#764）：root() 不再硬抛，
-        // 但用户必须知道文件读写会失败，否则看到的是「操作没反应」。
-        Workspaces.storageError?.let {
-            Toast.makeText(this, it, Toast.LENGTH_LONG).show()
-        }
         setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         restoreTabs()
         // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
@@ -284,7 +285,7 @@ class WorkspaceActivity : BaseActivity() {
 
     override fun onPause() {
         super.onPause()
-        persist()
+        if (::root.isInitialized) persist()
     }
 
     override fun onDestroy() {

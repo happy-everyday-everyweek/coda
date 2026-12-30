@@ -43,7 +43,9 @@ internal class GitWorkQueue<T : Any>(
     ) {
         if (closed) return
         pending.addLast {
-            submit({ if (closed) null else action(root) }) { result ->
+            // 在拿到仓库锁之后再检查：等待另一页时可能已经切根或关闭。
+            val write = Git.serialized(root) { if (closed) null else action(root) }
+            submit({ if (closed) null else write() }) { result ->
                 if (!closed) {
                     // done 可能请求刷新；回调执行期间仍视为正在写（#533）。
                     done(result)
