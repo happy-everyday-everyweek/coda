@@ -160,6 +160,7 @@ jobs:
           import stat
           import subprocess
           import zipfile
+          from collections import Counter
 
           def require(condition, message):
               if not condition:
@@ -215,15 +216,35 @@ jobs:
           coverage = manifest["coverage"]
           selected = [item["item_id"] for item in coverage["selected"]]
           completed = [item["item_id"] for item in coverage["completed"]]
+          excluded = [item["item_id"] for item in coverage["excluded"]]
           require(selected and all(isinstance(key, str) and key for key in selected)
                   and len(set(selected)) == len(selected) and sorted(selected) == sorted(completed)
+                  and set(selected).isdisjoint(excluded)
                   and coverage["failed"] == []
                   and coverage["waived"] == [] and coverage["reused"] == [], "OCR 未完成全部选中文件的审查。")
           summary = report["summary"]
-          require(type(summary["files_reviewed"]) is int and summary["files_reviewed"] > 0
-                  and summary.get("budget_exceeded", False) is False
-                  and not any(w["type"] == "review_limit_reached" for w in report.get("warnings", [])),
-                  "OCR 审查为空或超出预算。")
+          require(type(summary["files_reviewed"]) is int
+                  and summary["files_reviewed"] == len(selected) == len(completed),
+                  "OCR 摘要 files_reviewed 与实际审查范围不符。")
+          require(summary.get("budget_exceeded", False) is False
+                  and not any(w["type"] in ("review_limit_reached", "token_budget_reached")
+                              for w in report.get("warnings", [])), "OCR 审查超出预算。")
+
+          # v1.14.10 即使拒绝了 code_comment 仍可能返回 complete，不能仅凭零评论放行。
+          # newJSONToolCalls 总是输出统计与失败明细；不能把缺失或矛盾的记录当成零失败。
+          calls = report["tool_calls"]
+          by_tool, failures, details = calls["by_tool"], calls["failure_by_tool"], calls["failure_details"]
+          require(isinstance(by_tool, dict) and isinstance(failures, dict) and isinstance(details, list)
+                  and all(name and type(n) is int and n >= 0
+                          for counts in (by_tool, failures) for name, n in counts.items())
+                  and type(calls["total"]) is int and calls["total"] == sum(by_tool.values())
+                  and type(calls["failure"]) is int and calls["failure"] == len(details),
+                  "OCR 工具调用统计无效。")
+          require(Counter(failures) == Counter(detail["tool_name"] for detail in details)
+                  and all(n <= by_tool.get(name, 0) for name, n in failures.items()),
+                  "OCR 工具失败统计与明细不符。")
+          require(failures.get("code_comment", 0) == 0, "OCR 的 code_comment 调用失败，可能遗漏审查问题。")
+
           # OCR 的 Go nil 切片会编码成 null；只有显式零计数时才是合法的无问题报告。
           comments = report["comments"]
           if comments is None:
