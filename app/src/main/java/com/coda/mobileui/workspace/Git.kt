@@ -777,8 +777,9 @@ object Git {
         // 可以在另一个分支、或目标 HEAD 已变化后重新发起。所有写操作都用这组身份在
         // 仓库锁内复核，旧页面因此不会碰到新合并的索引或工作区。
         val targetHeadResult = run(env, root, listOf("rev-parse", "HEAD"))
-        if (!targetHeadResult.ok || targetHeadResult.output.isEmpty()) return null
-        val targetHead = targetHeadResult.output.trim()
+        // 未诞生分支没有 HEAD，但仍然是合法的普通提交状态；只有真正存在 MERGE_HEAD
+        // 时才要求目标 HEAD 可读（合并不可能从无父提交开始）。
+        val targetHead = targetHeadResult.data().trim().ifEmpty { null }
         val target = branchOrNull(env, root)
         // 同时取对象和完整引用名；只有工作树的 MERGE_HEAD 才是合并，不能把同名 tag 或分支
         // 当作完成合并的许可。关闭歧义提示时 Git 优先解析工作树引用，避免警告混入数据。
@@ -798,6 +799,7 @@ object Git {
         val (hash, name) = head.lines().takeIf { it.size == 2 } ?: return null
         return when {
             name == "MERGE_HEAD" -> {
+                if (targetHead == null) return null
                 // ORIG_HEAD 是 Git 保存的合并开始快照；正常 merge 时它等于目标 HEAD，额外带上它
                 // 能挡住手工改写 HEAD/合并元数据后仍恰好重用来源提交的旧操作。
                 val orig = run(env, root, listOf("rev-parse", "--verify", "ORIG_HEAD"))
