@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.spring
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.coda.mobileui.Motion
 import com.coda.mobileui.R
@@ -27,31 +26,19 @@ class CodaMotionTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
-    fun codaSetsStandardEvenWhenNestedInsideExpressive() {
+    fun codaMotionMatchesMaterialStandardSprings() {
         lateinit var specs: List<FiniteAnimationSpec<Float>>
         compose.setContent {
-            MaterialTheme(
-                motionScheme =
-                    androidx.compose.material3.MotionScheme
-                        .expressive(),
-            ) {
-                CodaTheme {
-                    assertSame(
-                        androidx.compose.material3.MotionScheme
-                            .standard(),
-                        MaterialTheme.motionScheme,
+            CodaTheme {
+                specs =
+                    listOf(
+                        CodaMotion.fastSpatialSpec(),
+                        CodaMotion.defaultSpatialSpec(),
+                        CodaMotion.slowSpatialSpec(),
+                        CodaMotion.fastEffectsSpec(),
+                        CodaMotion.defaultEffectsSpec(),
+                        CodaMotion.slowEffectsSpec(),
                     )
-                    specs =
-                        listOf(
-                            CodaMotion.fastSpatialSpec(),
-                            CodaMotion.defaultSpatialSpec(),
-                            CodaMotion.slowSpatialSpec(),
-                            CodaMotion.fastEffectsSpec(),
-                            CodaMotion.defaultEffectsSpec(),
-                            CodaMotion.slowEffectsSpec(),
-                        )
-                }
             }
         }
         compose.runOnIdle {

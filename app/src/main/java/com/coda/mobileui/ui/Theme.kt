@@ -3,6 +3,7 @@ package com.coda.mobileui.ui
 import android.content.Context
 import android.util.TypedValue
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -32,7 +33,7 @@ import com.google.android.material.R as MaterialR
  * 这样 `PaletteColors` 的「有色角色走代码侧收口」在 Compose 下自然延续，不需要 XML 资源。
  */
 @Composable
-@Suppress("FunctionName", "INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+@Suppress("FunctionName")
 fun CodaTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -53,12 +54,9 @@ fun CodaTheme(content: @Composable () -> Unit) {
                 extraLarge = RoundedCornerShape(panel),
             )
         }
+    // 沿用 MaterialTheme 默认的 Standard 动效。
     MaterialTheme(
         colorScheme = scheme,
-        // 工具界面和可中断的面板用 Standard：空间阻尼 0.9，避免 Expressive 的明显回弹。
-        motionScheme =
-            androidx.compose.material3.MotionScheme
-                .standard(),
         shapes = shapes,
         typography = CodaTypography,
         content = content,
@@ -66,29 +64,30 @@ fun CodaTheme(content: @Composable () -> Unit) {
 }
 
 /**
- * Material3 1.4.0 的 MotionScheme、工厂和主题重载仍是 Kotlin internal。仅此主题边界
- * 访问它们；控件只拿公开的 FiniteAnimationSpec，不复制 spring 参数。升级 BOM 时复核。
+ * Material3 1.4.0 未公开主题动效参数，统一用公开的 spring 对齐 StandardMotionTokens；升级 BOM 时复核。
  * spatial 用于几何变化，effects 用于颜色/透明度（临界阻尼）；拖动中直接更新，不走动画。
  */
-@Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
 internal object CodaMotion {
-    @Composable
-    fun <T> fastSpatialSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.fastSpatialSpec()
+    private const val SPATIAL_DAMPING = 0.9f
+    private const val EFFECTS_DAMPING = 1f
 
     @Composable
-    fun <T> defaultSpatialSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.defaultSpatialSpec()
+    fun <T> fastSpatialSpec(): FiniteAnimationSpec<T> = remember { spring(SPATIAL_DAMPING, 1400f) }
 
     @Composable
-    fun <T> slowSpatialSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.slowSpatialSpec()
+    fun <T> defaultSpatialSpec(): FiniteAnimationSpec<T> = remember { spring(SPATIAL_DAMPING, 700f) }
 
     @Composable
-    fun <T> fastEffectsSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.fastEffectsSpec()
+    fun <T> slowSpatialSpec(): FiniteAnimationSpec<T> = remember { spring(SPATIAL_DAMPING, 300f) }
 
     @Composable
-    fun <T> defaultEffectsSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.defaultEffectsSpec()
+    fun <T> fastEffectsSpec(): FiniteAnimationSpec<T> = remember { spring(EFFECTS_DAMPING, 3800f) }
 
     @Composable
-    fun <T> slowEffectsSpec(): FiniteAnimationSpec<T> = MaterialTheme.motionScheme.slowEffectsSpec()
+    fun <T> defaultEffectsSpec(): FiniteAnimationSpec<T> = remember { spring(EFFECTS_DAMPING, 1600f) }
+
+    @Composable
+    fun <T> slowEffectsSpec(): FiniteAnimationSpec<T> = remember { spring(EFFECTS_DAMPING, 800f) }
 }
 
 /** 与系统默认一致的字体阶梯；字号缩放由 Compose 的 fontScale 统一处理。 */
