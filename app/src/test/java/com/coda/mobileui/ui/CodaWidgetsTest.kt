@@ -297,7 +297,7 @@ class CodaWidgetsTest {
      *
      * Robolectric（PAUSED Looper）下 `shadowOf(looper).idle()` 会把 Compose 的帧回调一直跑下去，
      * 任何无限动画（corner-dots 的帧循环、StatusMark 的旋转弧、ProgressLog 的
-     * LinearProgressIndicator 不确定条、StrengthSlider 的 Max 档星点）都会让 IDLE() 永不返回。
+     * LinearProgressIndicator 不确定条）都会让 IDLE() 永不返回。
      * 所以这里用 animating=false、status=done、finish() 后的日志等静止形态验证绘制不崩、有像素。
      */
     @Test
@@ -319,7 +319,8 @@ class CodaWidgetsTest {
                 CornerDots(state = CornerDotsState.THINK, animating = false)
                 StatusMark(status = "done")
                 SendModeStrip(SendModeState())
-                StrengthSlider(level = 0, onLevelChanged = {})
+                // Max 的星点也应有静止终态，不再持续调度粒子帧。
+                StrengthSlider(level = StrengthSliderView.LEVELS.lastIndex, onLevelChanged = {})
                 PaletteSwatch(palette = null)
                 UsageHeatmap(data = data)
                 ProgressLog(state = log)

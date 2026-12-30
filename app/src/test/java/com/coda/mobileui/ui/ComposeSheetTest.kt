@@ -11,11 +11,22 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import com.coda.mobileui.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -347,6 +358,75 @@ class ComposeSheetTest {
         layout(activity)
         assertTrue("头部操作行应渲染", overlayTexts(activity).contains("操作"))
         sheet.dismiss()
+    }
+
+    @Test
+    fun handleAndActionsExposeTouchTargetsAndAccessibleDocking() {
+        val activity = launch()
+        var headerClicks = 0
+        var intercepts = 0
+        val sheet =
+            ComposeCodaSheet(activity)
+                .title("可展开面板")
+                .headerAction("编辑") { headerClicks++ }
+                .secondaryAction("取消") { it.dismiss() }
+                .primaryAction("确认") { it.dismiss() }
+        sheet.show()
+        sheet.onCloseRequest { intercepts++ }
+        layout(activity)
+        composeRule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "可展开面板")).assertExists()
+        composeRule.onNodeWithText("可展开面板").assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
+        composeRule.onNodeWithText("编辑").assertHeightIsAtLeast(48.dp).performClick()
+        composeRule.onNodeWithText("取消").assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithText("确认").assertHeightIsAtLeast(48.dp)
+        val handle = composeRule.onNodeWithContentDescription("面板把手")
+        handle.assertHeightIsAtLeast(48.dp)
+        val cardTop = handle.fetchSemanticsNode().boundsInRoot.top
+        handle.performSemanticsAction(SemanticsActions.Expand)
+        assertTrue(handle.fetchSemanticsNode().boundsInRoot.top < cardTop)
+        handle.performSemanticsAction(SemanticsActions.Collapse)
+        assertEquals(cardTop, handle.fetchSemanticsNode().boundsInRoot.top, 1f)
+        handle.performSemanticsAction(SemanticsActions.Dismiss)
+        assertEquals(1, headerClicks)
+        assertEquals(1, intercepts)
+        assertTrue(sheet.isShowing)
+        sheet.dismiss(force = true)
+        waitForDismiss()
+    }
+
+    @Test
+    fun cardTracksDownwardDragAndSettlesBackOnCancel() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity).title("拖动面板")
+        sheet.show()
+        layout(activity)
+        val handle = composeRule.onNodeWithContentDescription("面板把手")
+        val cardTop = handle.fetchSemanticsNode().boundsInRoot.top
+        handle.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 40.dp.toPx()))
+        }
+        assertTrue(handle.fetchSemanticsNode().boundsInRoot.top > cardTop)
+        handle.performTouchInput { cancel() }
+        assertEquals(cardTop, handle.fetchSemanticsNode().boundsInRoot.top, 1f)
+        assertTrue(sheet.isShowing)
+        composeRule.onNodeWithContentDescription("关闭面板").performSemanticsAction(SemanticsActions.OnClick)
+        waitForDismiss()
+        assertFalse(sheet.isShowing)
+    }
+
+    @Test
+    fun compactHandleCanDismissButNeverExpands() {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity).compact().title("紧凑面板")
+        sheet.show()
+        layout(activity)
+        val handle = composeRule.onNodeWithContentDescription("面板把手")
+        handle.assert(SemanticsMatcher.keyNotDefined(SemanticsActions.Expand))
+        handle.performSemanticsAction(SemanticsActions.Dismiss)
+        waitForDismiss()
+        assertFalse(sheet.isShowing)
+        assertTrue(overlayView(activity) == null)
     }
 
     // ---------------- 纯函数：停靠/关闭阈值与旧 CodaSheet 一致 ----------------

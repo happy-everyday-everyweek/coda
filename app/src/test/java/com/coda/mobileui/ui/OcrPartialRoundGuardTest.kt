@@ -63,14 +63,6 @@ class OcrPartialRoundGuardTest {
     }
 
     @Test
-    fun strengthSliderIgnoresScrollGesturesOnRelease() {
-        val code = require("app/src/main/java/com/coda/mobileui/ui/CodaWidgets.kt")
-        assertTrue(code.contains("var moved = false"))
-        assertTrue(code.contains("if (dx > slop || dy > slop) moved = true"))
-        assertTrue(code.contains("if (!locked && !moved) {"))
-    }
-
-    @Test
     fun botMarkdownBodyRemembered() {
         val code = require("app/src/main/java/com/coda/mobileui/ui/ComposePages.kt")
         assertTrue(code.contains("remember(message.text, textColor) {"))

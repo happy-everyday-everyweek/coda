@@ -10,7 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,7 +18,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -38,45 +37,63 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.dimensionResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.collapse
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.expand
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.coda.mobileui.Motion
 import com.coda.mobileui.R
 import com.coda.mobileui.core.AppLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import android.view.ViewGroup.LayoutParams as ViewLayoutParams
+import androidx.compose.ui.semantics.dismiss as dismissAction
 
 /** 由宿主提供遮罩外观；普通 Activity 不需要链接模糊库。 */
 interface SheetScrimHost {
@@ -115,10 +132,6 @@ class ComposeCodaSheet(
 
         /** 卡片态四周留距。 */
         private const val CARD_GAP_DP = 16f
-
-        /** 拖拽把手圆条：宽 36dp、高 4dp、圆角 2dp。 */
-        private const val GRABBER_WIDTH_DP = 36f
-        private const val GRABBER_HEIGHT_DP = 4f
 
         /**
          * 退出收尾是否仍属于当前一代。
@@ -547,10 +560,7 @@ class ComposeCodaSheet(
             if (onCloseRequest != null) {
                 // 拖拽关/下滑手势造成的位移/高度先复位：否则卡片会停在被拖的位置/
                 // 缩小的形态里，只换内容（与旧 CodaSheet 同口径，OCR medium）。
-                dockState?.let {
-                    it.dockProgress = 0f
-                    it.compactOffset = 0f
-                }
+                dockState?.settle(expanded = false)
                 onCloseRequest()
                 return
             }
@@ -627,8 +637,12 @@ class ComposeCodaSheet(
         if (!visible && overlay == null) return
 
         // 停靠状态挂在这里而不是换页的 key 里：navigate 只重置面板内部，停靠进度保留。
-        val dock = remember { DockState() }
-        dockState = dock
+        val scope = rememberCoroutineScope()
+        val dock = remember(scope) { DockState(scope) }
+        DisposableEffect(dock) {
+            dockState = dock
+            onDispose { if (dockState === dock) dockState = null }
+        }
         // 入场/退场进度：用 Animatable 从 0 起播。show() 在 ComposeView 首次组合前就把
         // visibleState 置 true，animateFloatAsState 会直接以 1f 为初值，入场动画永不播放
         // （OCR medium）；从 0 起播才能让面板从下方升起、遮罩淡入。
@@ -636,7 +650,7 @@ class ComposeCodaSheet(
         LaunchedEffect(visible) {
             visibilityAnim.animateTo(
                 targetValue = if (visible) 1f else 0f,
-                animationSpec = tween(Motion.STANDARD.toInt(), easing = FastOutSlowInEasing),
+                animationSpec = tween(Motion.STANDARD.toInt(), easing = MotionM3),
             )
         }
         val visibility = { visibilityAnim.value }
@@ -663,7 +677,7 @@ class ComposeCodaSheet(
                     navBottomPx = navBottom,
                     safeTopPx = safeTop,
                     onDismissRequest = { dismiss() },
-                    invoke = { block -> block(this@ComposeCodaSheet) },
+                    invoke = { block -> if (isShowing) block(this@ComposeCodaSheet) },
                 )
             }
         }
@@ -676,15 +690,18 @@ class ComposeCodaSheet(
         appearance: Modifier,
         onDismissRequest: () -> Unit,
     ) {
+        val closeLabel = stringResource(R.string.sheet_close)
         Box(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer { this.alpha = visibility() }
                 .then(appearance)
+                .semantics { contentDescription = closeLabel }
                 .clickable(
+                    enabled = visibleState.value,
+                    role = Role.Button,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClickLabel = "关闭",
                     onClick = onDismissRequest,
                 ),
         )
@@ -694,13 +711,41 @@ class ComposeCodaSheet(
      * 停靠/拖拽状态。
      *
      * 常规模式：dockProgress 0 = 卡片态（61% 屏高），1 = 全屏；拖拽中直接改它，
-     * 松手后按阈值吸附（或关闭）。紧凑模式只记录 translationY 平移。
+     * 松手后按阈值吸附（或关闭）。卡片态继续下拉或紧凑模式拖动时，改用 dragOffset 平移。
      */
-    private class DockState {
+    private class DockState(
+        private val scope: CoroutineScope,
+    ) {
         var dockProgress by mutableFloatStateOf(0f)
-        var compactOffset by mutableFloatStateOf(0f)
+        var dragOffset by mutableFloatStateOf(0f)
+        var expanded by mutableStateOf(false)
+            private set
+        private var settling: Job? = null
+
+        // 拖动直接写位置，只有松手才启动一次吸附。再按下从当前位置接手，不与旧动画抢写。
+        fun interrupt() {
+            settling?.cancel()
+            settling = null
+        }
+
+        fun settle(expanded: Boolean) {
+            interrupt()
+            this.expanded = expanded
+            val target = if (expanded) 1f else 0f
+            val start = dockProgress
+            val offset = dragOffset
+            if (target == start && offset == 0f) return
+            settling =
+                scope.launch {
+                    animate(0f, 1f, animationSpec = tween(Motion.STANDARD.toInt(), easing = MotionM3)) { fraction, _ ->
+                        dockProgress = start + (target - start) * fraction
+                        dragOffset = offset * (1f - fraction)
+                    }
+                }
+        }
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     @Suppress("FunctionName")
     private fun SheetPanel(
@@ -714,14 +759,11 @@ class ComposeCodaSheet(
         invoke: (ComposeCodaSheet.() -> Unit) -> Unit,
     ) {
         val density = LocalDensity.current
-        val densityDensity = density.density
-        val dpScale = densityDensity
+        val pageDirection = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
 
-        fun dp(v: Float): Float = v * dpScale
+        fun dp(v: Float): Float = v * density.density
         val cornerBaseDp = dimensionResource(R.dimen.corner_panel).value
         val insetH = dimensionResource(R.dimen.content_padding_h)
-        // 停靠进度是「状态」：拖拽中写、松手后吸附写、动画由它插值；
-        // 不用 Animatable 是因为拖拽中每帧都在改它，动画与手势不能抢同一份值。
         val flingThreshold =
             remember(activity) {
                 ViewConfiguration.get(activity).scaledMinimumFlingVelocity.toFloat()
@@ -732,26 +774,17 @@ class ComposeCodaSheet(
             val cardPx = fullPx * HALF_RATIO
             val minPx = cardPx * 0.42f
             val spanPx = (fullPx - cardPx).coerceAtLeast(1f)
-            val fullDp = constraints.maxHeight / densityDensity
+            val fullDp = fullPx / density.density
             val dockProgress = dock.dockProgress
             val shape =
                 RoundedCornerShape(panelCornerDp(cornerBaseDp, dockProgress, compact))
             val gapDp = panelGapDp(dockProgress, compact)
             val topSafeDp = with(density) { (safeTopPx + dp(4f)).toDp() }
             val footerBottomDp = with(density) { (dp(24f) + navBottomPx * dockProgress).toDp() }
-            // 面板的入场/退场位移（px）：与旧版一致，从面板高度 + 卡片留距处升起/沉下。
-            // 紧凑模式高度未知（内容自适应），按内容上限估一个上界。
-            val enterShiftPx =
-                if (compact) {
-                    fullPx * COMPACT_MAX_RATIO + with(density) { CARD_GAP_DP.dp.toPx() }
-                } else {
-                    cardPx + with(density) { (CARD_GAP_DP * (1f - dockProgress)).dp.toPx() }
-                }
-
             // 拖拽挂把手区（把手行 + 头部操作行），与旧 CodaSheet 的 dragArea 一致。
             val dragModifier =
                 Modifier.pointerInput(compact, fullPx, cardPx) {
-                    var startRawY = 0f
+                    var dragY = 0f
                     var startTrans = 0f
                     var startH = 0f
                     var lastH = 0f
@@ -760,37 +793,41 @@ class ComposeCodaSheet(
                     var lastRawY = 0f
                     var lastMoveAt = 0L
                     detectVerticalDragGestures(
-                        onDragStart = { offset ->
-                            startRawY = offset.y
-                            startTrans = dock.compactOffset
-                            startH = if (compact) 0f else cardPx + spanPx * dock.dockProgress
+                        onDragStart = {
+                            dock.interrupt()
+                            dragY = 0f
+                            startTrans = dock.dragOffset
+                            startH = if (compact) 0f else cardPx + spanPx * dock.dockProgress - startTrans
                             lastH = startH
                             val now = SystemClock.uptimeMillis()
-                            prevRawY = offset.y
+                            prevRawY = 0f
                             prevAt = now
-                            lastRawY = offset.y
+                            lastRawY = 0f
                             lastMoveAt = now
                         },
-                        onVerticalDrag = { change, _ ->
+                        onVerticalDrag = { change, amount ->
                             change.consume()
-                            val dy = change.position.y - startRawY
+                            // 面板本身会随手指移动，不能把新旧两帧的局部 y 直接相减。
+                            dragY += amount
                             if (compact) {
                                 // 紧凑模式：仅向下拖（关），向上阻尼。
-                                var t = startTrans + dy
+                                var t = startTrans + dragY
                                 if (t < 0f) t = t * 0.3f
-                                dock.compactOffset = t
+                                dock.dragOffset = t
                             } else {
                                 // 常规模式：直接调整高度（上拖变大、下拖变小），越界阻尼。
-                                var h = startH - dy
+                                var h = startH - dragY
                                 if (h > fullPx) h = fullPx + ((h - fullPx) * 0.35f)
                                 if (h < minPx) h = minPx
                                 lastH = h
                                 dock.dockProgress = ((h - cardPx) / spanPx).coerceIn(0f, 1f)
+                                // 低于卡片态后保持内容高度，继续跟手下移，松手仍按原高度阈值判断。
+                                dock.dragOffset = (cardPx - h).coerceAtLeast(0f)
                             }
                             val now = SystemClock.uptimeMillis()
                             prevRawY = lastRawY
                             prevAt = lastMoveAt
-                            lastRawY = change.position.y
+                            lastRawY = dragY
                             lastMoveAt = now
                         },
                         onDragEnd = {
@@ -802,25 +839,21 @@ class ComposeCodaSheet(
                             val flingDown = vy > flingThreshold * 1.1f
                             val flingUp = vy < -flingThreshold * 1.1f
                             if (compact) {
-                                if (compactShouldDismiss(dock.compactOffset, flingDown, ::dp)) {
+                                if (compactShouldDismiss(dock.dragOffset, flingDown, ::dp)) {
                                     onDismissRequest()
                                 } else {
-                                    dock.compactOffset = 0f
+                                    dock.settle(expanded = false)
                                 }
                             } else {
                                 when (dockTarget(lastH, cardPx, fullPx, flingUp, flingDown, ::dp)) {
                                     -1 -> onDismissRequest()
-                                    1 -> dock.dockProgress = 1f
-                                    else -> dock.dockProgress = 0f
+                                    1 -> dock.settle(expanded = true)
+                                    else -> dock.settle(expanded = false)
                                 }
                             }
                         },
                         onDragCancel = {
-                            if (compact) {
-                                dock.compactOffset = 0f
-                            } else {
-                                dock.dockProgress = if (lastH > cardPx + spanPx * 0.5f) 1f else 0f
-                            }
+                            dock.settle(expanded = !compact && lastH > cardPx + spanPx * 0.5f)
                         },
                     )
                 }
@@ -832,6 +865,9 @@ class ComposeCodaSheet(
                         .fillMaxWidth()
                         .padding(horizontal = gapDp)
                         .padding(bottom = gapDp)
+                        .semantics {
+                            if (!spec.title.isNullOrBlank()) paneTitle = spec.title
+                        }
                         // 面板空白处也要吃掉点击：Compose 命中测试会把落在非交互区域的点击
                         // 透传给下层同级 Scrim 的 clickable，点卡片正文就把整张卡片关了（OCR high）。
                         .pointerInput(Unit) { detectTapGestures { } }
@@ -842,18 +878,13 @@ class ComposeCodaSheet(
                                 Modifier.height(panelHeightDp(fullDp, dockProgress, compact = false))
                             },
                         ).graphicsLayer {
-                            translationY =
-                                (if (compact) dock.compactOffset else 0f) +
-                                (1f - visibility()) * enterShiftPx
-                            transformOrigin = TransformOrigin(0.5f, 1f)
-                        }.shadow(
-                            elevation = Dp(24f * (if (compact) 1f else (1f - dockProgress))),
-                            shape = shape,
-                            clip = false,
-                        ),
+                            // 取实测面板高度，全屏退出也能完全滑出，紧凑卡片不再从半屏外飞入。
+                            val offset = dock.dragOffset
+                            translationY = offset + (1f - visibility()) * (size.height + gapDp.toPx() - offset)
+                        },
                 shape = shape,
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 0.dp,
+                color = BottomSheetDefaults.ContainerColor,
+                shadowElevation = BottomSheetDefaults.Elevation * (1f - dockProgress),
             ) {
                 Column(if (compact) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
                     // 拖拽区：把手行 + 可选头部操作行。
@@ -864,41 +895,20 @@ class ComposeCodaSheet(
                                 .then(dragModifier)
                                 .padding(top = if (compact) 0.dp else topSafeDp * dockProgress),
                     ) {
-                        // 把手行：高 20dp，中央 36x4 圆条；全屏态顶部避让状态栏。
-                        Box(
-                            modifier = Modifier.fillMaxWidth().height(20.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(width = GRABBER_WIDTH_DP.dp, height = GRABBER_HEIGHT_DP.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)),
-                            )
-                        }
+                        SheetHandle(compact, dock, onDismissRequest)
                         if (!spec.headerActionText.isNullOrEmpty()) {
                             Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = insetH, end = insetH, top = 6.dp, bottom = 4.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = insetH),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Spacer(Modifier.weight(1f))
-                                Text(
-                                    text = spec.headerActionText,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 14.sp,
-                                    modifier =
-                                        Modifier
-                                            .clip(RoundedCornerShape(20.dp))
-                                            .border(
-                                                width = 1.dp,
-                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f),
-                                                shape = RoundedCornerShape(20.dp),
-                                            ).clickable { invoke { spec.headerActionBlock?.invoke(this) } }
-                                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                                )
+                                TextButton(
+                                    enabled = visibleState.value,
+                                    modifier = Modifier.heightIn(min = dimensionResource(R.dimen.touch_min)),
+                                    onClick = { invoke { spec.headerActionBlock?.invoke(this) } },
+                                ) {
+                                    Text(spec.headerActionText, textAlign = TextAlign.Center)
+                                }
                             }
                         }
                     }
@@ -914,12 +924,12 @@ class ComposeCodaSheet(
                         contentKey = { it.navKey },
                         transitionSpec = {
                             (
-                                fadeIn(tween(Motion.QUICK.toInt(), easing = FastOutSlowInEasing)) +
-                                    slideInHorizontally { it / 14 }
+                                fadeIn(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
+                                    slideInHorizontally(tween(Motion.STANDARD.toInt(), easing = MotionM3)) { pageDirection * it / 14 }
                             ) togetherWith
                                 (
-                                    fadeOut(tween(Motion.QUICK.toInt())) +
-                                        slideOutHorizontally { -it / 14 }
+                                    fadeOut(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
+                                        slideOutHorizontally(tween(Motion.QUICK.toInt(), easing = MotionM3)) { -pageDirection * it / 14 }
                                 )
                         },
                         label = "sheetPage",
@@ -936,16 +946,16 @@ class ComposeCodaSheet(
                                 Text(
                                     text = page.title,
                                     color = MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    modifier = Modifier.semantics { heading() },
                                 )
                             }
                             if (!page.subtitle.isNullOrEmpty()) {
                                 Text(
                                     text = page.subtitle,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    fontSize = 14.sp,
-                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
                                 )
                             }
                             page.contentBlock?.invoke(this)
@@ -960,7 +970,7 @@ class ComposeCodaSheet(
                                     .padding(
                                         start = insetH,
                                         end = insetH,
-                                        top = 10.dp,
+                                        top = 8.dp,
                                         bottom = footerBottomDp,
                                     ),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -989,6 +999,60 @@ class ComposeCodaSheet(
         }
     }
 
+    /** 视觉把手保留 M3 尺寸；扩大命中区，并给无法拖动的用户提供等价操作。 */
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    @Suppress("FunctionName")
+    private fun SheetHandle(
+        compact: Boolean,
+        dock: DockState,
+        onDismissRequest: () -> Unit,
+    ) {
+        val expanded = dock.expanded
+        val label = stringResource(R.string.sheet_handle)
+        val toggleLabel = stringResource(if (expanded) R.string.sheet_collapse else R.string.sheet_expand)
+        val closeLabel = stringResource(R.string.sheet_close)
+        val toggle = { dock.settle(expanded = !dock.expanded) }
+        val requestToggle = {
+            toggle()
+            true
+        }
+        val action =
+            if (compact) {
+                Modifier
+            } else {
+                Modifier.clickable(enabled = visibleState.value, role = Role.Button, onClickLabel = toggleLabel, onClick = toggle)
+            }
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier =
+                    Modifier
+                        .widthIn(min = 72.dp)
+                        .heightIn(min = dimensionResource(R.dimen.touch_min))
+                        .clip(CircleShape)
+                        .then(action)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = label
+                            dismissAction(closeLabel) {
+                                onDismissRequest()
+                                true
+                            }
+                            if (!compact) {
+                                if (expanded) {
+                                    collapse(toggleLabel, requestToggle)
+                                } else {
+                                    expand(toggleLabel, requestToggle)
+                                }
+                            }
+                        },
+                contentAlignment = Alignment.Center,
+            ) {
+                // 外层已经有名称和操作，避免再读一遍 M3 装饰条的默认描述。
+                BottomSheetDefaults.DragHandle(modifier = Modifier.clearAndSetSemantics { })
+            }
+        }
+    }
+
     @Composable
     @Suppress("FunctionName")
     private fun SheetFooterButton(
@@ -997,22 +1061,15 @@ class ComposeCodaSheet(
         onClick: () -> Unit,
         modifier: Modifier = Modifier,
     ) {
-        val shape = RoundedCornerShape(dimensionResource(R.dimen.corner_panel))
+        // 最小高度而非固定高度：系统字体放大或窄屏换行时按钮可以随标签长高。
+        val button = modifier.heightIn(min = dimensionResource(R.dimen.touch_min))
         if (filled) {
-            Button(
-                onClick = onClick,
-                shape = shape,
-                modifier = modifier.height(52.dp),
-            ) {
-                Text(label, fontSize = 15.sp)
+            Button(onClick = onClick, enabled = visibleState.value, modifier = button) {
+                Text(label, textAlign = TextAlign.Center)
             }
         } else {
-            OutlinedButton(
-                onClick = onClick,
-                shape = shape,
-                modifier = modifier.height(52.dp),
-            ) {
-                Text(label, fontSize = 15.sp)
+            OutlinedButton(onClick = onClick, enabled = visibleState.value, modifier = button) {
+                Text(label, textAlign = TextAlign.Center)
             }
         }
     }

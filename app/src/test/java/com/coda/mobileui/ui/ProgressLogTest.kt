@@ -9,8 +9,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import org.junit.Rule
 import org.junit.Test
@@ -34,6 +41,23 @@ class ProgressLogTest {
     val rule = createAndroidComposeRule<ComponentActivity>()
 
     @Test
+    fun onlyRunningLogsPublishOneIndeterminateIndicator() {
+        val state = ProgressLogState().apply { append("处理中") }
+        rule.setContent { CodaTheme { ProgressLog(state) } }
+        val indicators =
+            rule.onAllNodes(
+                SemanticsMatcher.expectValue(SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate),
+            )
+        indicators.assertCountEquals(1)
+        rule.runOnIdle { state.finish() }
+        indicators.assertCountEquals(0)
+        rule.onNodeWithText("处理中").assertExists()
+        rule.runOnIdle { state.reset() }
+        indicators.assertCountEquals(1)
+        rule.onNodeWithText("处理中").assertDoesNotExist()
+    }
+
+    @Test
     fun rendersInsideUnboundedOuterVerticalScroll() {
         val state = ProgressLogState()
         state.append("开始下载", emphasis = true)
@@ -51,6 +75,18 @@ class ProgressLogTest {
         state.append("下一步")
         rule.waitForIdle()
         rule.onNodeWithText("下一步").assertExists()
+    }
+
+    @Test
+    fun boundedLogFollowsTheMeasuredBottomUntilTheReaderScrollsAway() {
+        val state = ProgressLogState().apply { append("第一行") }
+        rule.setContent { CodaTheme { ProgressLog(state, Modifier.size(width = 240.dp, height = 96.dp)) } }
+        rule.runOnIdle { repeat(10) { state.append("步骤 $it") } }
+        rule.onNodeWithText("步骤 9").assertIsDisplayed()
+        rule.onNodeWithText("第一行").performScrollTo().assertIsDisplayed()
+        rule.runOnIdle { state.append("最后一行") }
+        rule.onNodeWithText("最后一行").assertIsNotDisplayed()
+        rule.onNodeWithText("第一行").assertIsDisplayed()
     }
 
     @Test

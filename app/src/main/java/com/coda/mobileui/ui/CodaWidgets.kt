@@ -2,24 +2,20 @@ package com.coda.mobileui.ui
 
 import android.content.Context
 import android.util.Log
-import androidx.compose.animation.Animatable
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.Easing
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -32,36 +28,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -81,11 +75,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.dimensionResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -98,6 +92,7 @@ import androidx.compose.ui.unit.sp
 import com.coda.mobileui.Motion
 import com.coda.mobileui.PaletteState
 import com.coda.mobileui.PaletteSwatchGeometry
+import com.coda.mobileui.R
 import com.coda.mobileui.UsageHeatmapView
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.CodaExtras
@@ -109,6 +104,8 @@ import com.coda.mobileui.quantileLeveler
 import com.coda.palette.PaletteStyle
 import com.coda.palette.SeedPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -116,10 +113,7 @@ import org.json.JSONObject
 import java.util.Calendar
 import kotlin.coroutines.resume
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
-import kotlin.random.Random
 
 /*
  * 自定义控件迁移到 Jetpack Compose（#1136）。
@@ -131,9 +125,9 @@ import kotlin.random.Random
  * Markdown 输入框拆到 CodaMarkdownEditor.kt，避免单个文件过长。
  *
  * 约定：
- * - 颜色一律取 MaterialTheme.colorScheme（CodaTheme 已把种子色色板 / 动态取色 / 预设主色
- *   映射进 ColorScheme），不再读 XML 主题属性；
- * - 动画时长沿用 [Motion] 的三档，缓动对齐 View 时代用过的 PathInterpolator 曲线；
+ * - 颜色优先取 MaterialTheme.colorScheme（CodaTheme 已把种子色色板 / 动态取色 / 预设主色
+ *   映射进 ColorScheme），成功等 M3 未定义的状态色复用应用的明暗资源；
+ * - 动画时长沿用 [Motion] 的三档，自定义控件与面板过渡统一用 [MotionM3]；
  * - 尺寸用 dp、字号用 sp（跟随系统 fontScale，与 BaseActivity 的字体档位一致）。
  */
 
@@ -173,27 +167,12 @@ object StatusMark {
     /** 环周长（以 24 单位盒计）与 8 段虚线的每段周期。 */
     val RING_UNITS: Float = (2.0 * Math.PI * RADIUS).toFloat()
     val PERIOD_UNITS: Float = RING_UNITS / 8f
-
-    /** 虚线环 <-> 弧 / 实环的融合曲线（cubic-bezier(0.77,0,0.175,1)）。 */
-    val morphEase: CubicBezierEasing = CubicBezierEasing(0.77f, 0f, 0.175f, 1f)
-
-    /** 勾 / 叉描画曲线（cubic-bezier(0.23,1,0.32,1)）。 */
-    val drawEase: CubicBezierEasing = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
 }
 
 /**
- * 任务状态标记：行为对齐 React Bits「Status Mark」组件
- * （https://reactbits.dev/c/micro/status-mark ，源码 github.com/DavidHDev/react-bits）。
- *
- * 图形：pending 虚线环 / running 旋转弧 / done 环 + 勾 + 淡底 / failed 环 + 红叉 + 淡底 /
- * cancelled 虚线环 + 灰叉。
- *
- * 状态切换动画（对齐原版）：虚线环与弧之间 300ms 融合（cubic-bezier(0.77,0,0.175,1)）；
- * 弧长 300ms 过渡；旋转弧 1100ms 一圈；勾 / 叉延迟 120ms 后 240ms 描画（ease-out）；
- * 图形颜色 200ms 渐变；底轨与淡底 180~200ms 淡入淡出；离开时勾 / 叉 160ms 擦除。
- *
- * 与 View 版的差异：首次组合直接落到目标态（对应旧版 setStatus(value, false) 的用法），
- * 之后的 status / 颜色变化才走过渡。
+ * 图形沿用 React Bits「Status Mark」（https://reactbits.dev/c/micro/status-mark）。
+ * 首帧直接显示当前状态，切换时再过渡。只有 running 需要常驻旋转；在绘制阶段读取动画值，
+ * 避免聊天记录里的每一个状态标记每帧都重组。文字描述与形状一同传达状态，不只依赖颜色。
  */
 @Composable
 @Suppress("FunctionName")
@@ -202,10 +181,25 @@ fun StatusMark(
     modifier: Modifier = Modifier,
     inkColor: Color? = null,
 ) {
-    // 常量颜色沿用旧 View 默认值：done 绿 / failed 红；主色缺省取当前内容色。
-    val doneColor = Color(0xFF22C55E)
-    val errorColor = Color(0xFFEF4444)
-    val ink = inkColor ?: LocalContentColor.current
+    val scheme = MaterialTheme.colorScheme
+    // 成功不是 M3 的内置色彩角色；复用应用已有的明/暗工具状态色。
+    val targetColor =
+        when (status) {
+            "done" -> colorResource(R.color.tool_state_done)
+            "failed" -> scheme.error
+            "running" -> inkColor ?: scheme.primary
+            else -> inkColor ?: scheme.onSurfaceVariant
+        }
+    val description =
+        stringResource(
+            when (status) {
+                "done" -> R.string.tool_state_done
+                "failed" -> R.string.tool_state_failed
+                "running" -> R.string.tool_state_running
+                "cancelled" -> R.string.tool_state_cancelled
+                else -> R.string.tool_state_pending
+            },
+        )
 
     LaunchedEffect(status) {
         if (status !in StatusMark.KNOWN) {
@@ -214,70 +208,39 @@ fun StatusMark(
         }
     }
     val solid = status == "running" || status == "done" || status == "failed"
-    val targetArc = if (status == "running") StatusMark.ARC else 1f
-    val targetColor =
-        when (status) {
-            "done" -> doneColor
-            "failed" -> errorColor
-            else -> ink
-        }
-    val targetRing = if (solid) 1f else StatusMark.MUTED
-    val targetTrackStroke = if (status == "running") StatusMark.TRACK_STROKE else 0f
-    val targetTrackFill = if (status == "done" || status == "failed") StatusMark.TRACK_FILL else 0f
+    val running = status == "running"
     val showCheck = status == "done"
     val showCross = status == "failed" || status == "cancelled"
-
-    // 首次组合落在目标态；之后的变化才走过渡。
-    val primed = remember { booleanArrayOf(false) }
-    val animateNow = primed[0]
-    primed[0] = true
-
-    val mode = rememberMotionFloat(if (solid) 1f else 0f, 300, StatusMark.morphEase, 0, animateNow)
-    val arc = rememberMotionFloat(targetArc, 300, FastOutSlowInEasing, 0, animateNow)
-    val ringAlpha = rememberMotionFloat(targetRing, 200, FastOutSlowInEasing, 0, animateNow)
-    val trackStroke = rememberMotionFloat(targetTrackStroke, 200, FastOutSlowInEasing, 0, animateNow)
-    val trackFill = rememberMotionFloat(targetTrackFill, 180, FastOutSlowInEasing, 0, animateNow)
-    val glyphColor = rememberMotionColor(targetColor, 200, FastOutSlowInEasing, animateNow)
-    val checkP =
-        rememberMotionFloat(
-            if (showCheck) 1f else 0f,
-            motionMs = if (showCheck) 240 else 160,
-            easing = if (showCheck) StatusMark.drawEase else FastOutSlowInEasing,
-            delayMs = if (showCheck) 120 else 0,
-            animate = animateNow,
-        )
-    val crossP =
-        rememberMotionFloat(
-            if (showCross) 1f else 0f,
-            motionMs = if (showCross) 240 else 160,
-            easing = if (showCross) StatusMark.drawEase else FastOutSlowInEasing,
-            delayMs = if (showCross) 120 else 0,
-            animate = animateNow,
-        )
-
-    // 旋转弧：running 时 1100ms 一圈（View 版用 travelPx 相位，按 1100ms 绕环一周）。
-    val spin: Float
-    if (status == "running") {
-        val transition = rememberInfiniteTransition(label = "status-mark-spin")
-        val angle by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec =
-                infiniteRepeatable(
-                    animation = tween(durationMillis = 1100, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-            label = "status-mark-angle",
-        )
-        spin = angle
-    } else {
-        spin = 0f
-    }
+    val morph = tween<Float>(Motion.STANDARD.toInt(), easing = MotionM3)
+    val fade = tween<Float>(Motion.QUICK.toInt(), easing = MotionM3)
+    val mode by animateFloatAsState(if (solid) 1f else 0f, morph, label = "status-mode")
+    val arc by animateFloatAsState(if (running) StatusMark.ARC else 1f, morph, label = "status-arc")
+    val ringAlpha by animateFloatAsState(if (solid) 1f else StatusMark.MUTED, fade, label = "status-ring")
+    val trackStroke by animateFloatAsState(if (running) StatusMark.TRACK_STROKE else 0f, fade, label = "status-track")
+    val trackFill by animateFloatAsState(
+        if (showCheck || status == "failed") StatusMark.TRACK_FILL else 0f,
+        fade,
+        label = "status-fill",
+    )
+    val glyphColor by animateColorAsState(targetColor, tween(Motion.QUICK.toInt(), easing = MotionM3), label = "status-color")
+    val checkP by animateFloatAsState(if (showCheck) 1f else 0f, if (showCheck) morph else fade, label = "status-check")
+    val crossP by animateFloatAsState(if (showCross) 1f else 0f, if (showCross) morph else fade, label = "status-cross")
+    val spin =
+        if (running) {
+            rememberInfiniteTransition(label = "status-mark-spin").animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(animation = tween(1100, easing = LinearEasing)),
+                label = "status-mark-angle",
+            )
+        } else {
+            null
+        }
 
     Canvas(
         modifier
             .defaultSize(StatusMark.SIDE_DP.dp)
-            .semantics { stateDescription = status },
+            .semantics { stateDescription = description },
     ) {
         val side = minOf(size.width, size.height)
         if (side <= 0f) return@Canvas
@@ -325,7 +288,7 @@ fun StatusMark(
             // 旋转相位用 startAngle 偏移（等价于 View 版 DashPathEffect 的 phase 绕环移动）。
             drawArc(
                 color = ringColor,
-                startAngle = spin,
+                startAngle = spin?.value ?: 0f,
                 sweepAngle = 359.99f,
                 useCenter = false,
                 topLeft = Offset(cx - r, cy - r),
@@ -388,45 +351,6 @@ private fun DrawScope.drawSegment(
         remaining -= measure.length
     }
     drawPath(out, color, style = style)
-}
-
-/** 跟随目标浮点的过渡值：`animate` 为 false 时直接跳变（首次组合）。 */
-@Composable
-private fun rememberMotionFloat(
-    target: Float,
-    motionMs: Int,
-    easing: Easing,
-    delayMs: Int,
-    animate: Boolean,
-): Float {
-    val value by animateFloatAsState(
-        targetValue = target,
-        animationSpec =
-            if (animate) {
-                tween(durationMillis = motionMs, delayMillis = delayMs, easing = easing)
-            } else {
-                snap()
-            },
-        label = "motion-float",
-    )
-    return value
-}
-
-/** 跟随目标颜色的过渡值：`animate` 为 false 时直接跳变（首次组合）。 */
-@Composable
-private fun rememberMotionColor(
-    target: Color,
-    motionMs: Int,
-    easing: Easing,
-    animate: Boolean,
-): Color {
-    val state = remember { Animatable(target) }
-    LaunchedEffect(target) {
-        if (state.value != target) {
-            state.animateTo(target, tween(durationMillis = motionMs, easing = easing))
-        }
-    }
-    return if (animate) state.value else target
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -526,7 +450,7 @@ fun SendModeStrip(
     val accent = MaterialTheme.colorScheme.primary
     val onAccent = MaterialTheme.colorScheme.onPrimary
     val textColor = MaterialTheme.colorScheme.onSurface
-    val dimTextColor = textColor.copy(alpha = 0.52f)
+    val dimTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     // 高亮位置随选中项平滑移动（拖动时 selectedIndex 直接变，下方状态动画紧跟，不被回写）。
     val animatedIndex by animateFloatAsState(
         targetValue = state.selectedIndex.toFloat(),
@@ -557,8 +481,8 @@ fun SendModeStrip(
                 Text(
                     text = label,
                     color = lerp(dimTextColor, textColor, near),
-                    fontSize = 15.sp,
-                    fontWeight = if (near > 0.5f) FontWeight.Bold else FontWeight.Normal,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (near > 0.5f) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.End,
@@ -627,27 +551,11 @@ private fun SendModeDot(
 // StrengthSlider：模型强度五档滑杆
 // ---------------------------------------------------------------------------------------------
 
-/**
- * 模型强度滑杆的档位与几何常量。
- *
- * 5 档：轻度 / 中 / 高 / 极高 / Max。轨道左端到滑块为渐变填充（深主色 -> 主色），
- * 中间 5 个刻度点，滑块是主色圆；到 Max 档时轨道上铺一层缓慢闪烁的星点、滑块周围扩散粒子。
- */
 object StrengthSliderView {
-    /** 五档：轻度 / 中 / 高 / 极高 / Max。 */
     val LEVELS: List<String> = listOf("轻度", "中", "高", "极高", "Max")
-
-    /** 轨道高度（dp）。 */
-    const val TRACK_HEIGHT_DP: Float = 30f
-
-    /** 滑块半径（dp）：控件总高 = 2 × 半径。 */
-    const val KNOB_RADIUS_DP: Float = 18f
-
-    /** 星点呼吸循环时长：常驻动画，不属于 Motion 的一次性过渡三档。 */
-    const val STAR_LOOP_MS: Int = 2200
 }
 
-/** 把滑杆 x（左右各留一个滑块半径）映射成 0..1 的比例，再吸附到最近档位。 */
+/** 把滑杆在给定区间上的位置吸附到最近档位。 */
 internal fun strengthLevelAtX(
     x: Float,
     left: Float,
@@ -659,417 +567,94 @@ internal fun strengthLevelAtX(
 }
 
 /**
- * 五档强度滑杆。
- *
- * 手势：横向位移过 touchSlop 且压过纵向才改值（从滑杆起步的纵向滚动不受影响）；
- * 没锁定手势的抬起算点击（tap-to-seek）；取消手势回滚到按下时的档位
- * （OCR #820：不能把未确认值持久化）。对外只在档位真正变化时回调 [onLevelChanged]。
+ * 五档强度滑杆。交给 M3 同一套实现处理触摸、焦点/键盘、悬停和无障碍调档；
+ * steps 只数首尾之间的刻度。只向调用方报告真实的档位变化。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 @Suppress("FunctionName")
 fun StrengthSlider(
     level: Int,
     onLevelChanged: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
-    val safeLevel = level.coerceIn(0, StrengthSliderView.LEVELS.lastIndex)
-    val scheme = MaterialTheme.colorScheme
-    val primary = scheme.primary
-    val trackColor = scheme.surfaceContainerHighest
-    // 渐变起点：主色与轨道色按 0.45 混（与 View 版 fillStart 同口径）。
-    val fillStart = Color(blendArgb(primary.toArgb(), trackColor.toArgb(), 0.45f))
-    val knobRadius = StrengthSliderView.KNOB_RADIUS_DP
-    val density = LocalDensity.current
     val maxLevel = StrengthSliderView.LEVELS.lastIndex
-
-    // 拖动中的比例（跟手）；松手后交给动画吸附到档位。
-    var draggingFraction by remember { mutableStateOf<Float?>(null) }
-    // 外部 level 变化（重置、无障碍调档）时也清掉拖动中的残余比例，让动画接回。
-    var lastSafeLevel by remember { mutableStateOf(safeLevel) }
-    if (lastSafeLevel != safeLevel) {
-        lastSafeLevel = safeLevel
-        draggingFraction = null
-    }
-    val settledFraction by animateFloatAsState(
-        targetValue = safeLevel.toFloat() / maxLevel,
-        animationSpec = tween(durationMillis = Motion.EMPHASIZED.toInt(), easing = MotionM3),
-        label = "strength-knob",
-    )
-    val fraction = draggingFraction ?: settledFraction
-    val isMax = safeLevel == maxLevel
-
-    // 星点：只在 Max 档显示，淡入淡出；常驻闪烁循环只在可见时跑。
-    val starsAlpha by animateFloatAsState(
-        targetValue = if (isMax) 1f else 0f,
-        animationSpec = tween(durationMillis = Motion.EMPHASIZED.toInt(), easing = MotionM3),
+    val safeLevel = level.coerceIn(0, maxLevel)
+    // 同一帧里可能连续收到多个拖动增量，不能等到宿主重组才去重（每次回调都会提交设置）。
+    var reportedLevel by remember(safeLevel, enabled) { mutableIntStateOf(safeLevel) }
+    val label = stringResource(R.string.strength_label)
+    val interactions = remember { MutableInteractionSource() }
+    val touchMin = dimensionResource(R.dimen.touch_min)
+    val starColor = MaterialTheme.colorScheme.onPrimary
+    // 保留 Max 档的星点，但只在切换时短暂绽开，停稳后不再持续调度帧或创建粒子协程。
+    val stars by animateFloatAsState(
+        targetValue = if (enabled && safeLevel == maxLevel) 1f else 0f,
+        animationSpec = tween(Motion.EMPHASIZED.toInt(), easing = MotionM3),
         label = "strength-stars",
     )
-    val starClock: Float
-    if (starsAlpha > 0.01f) {
-        val transition = rememberInfiniteTransition(label = "strength-stars")
-        val tick by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec =
-                infiniteRepeatable(
-                    animation = tween(durationMillis = StrengthSliderView.STAR_LOOP_MS, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-            label = "strength-stars-clock",
-        )
-        // 与 View 版一致：每 60fps 帧推进 0.055，一个 2200ms 循环合计约 7.26（132 帧）。
-        starClock = tick * 7.26f
-    } else {
-        starClock = 0f
-    }
-
-    // 粒子：Max 档常驻爆发（位置按真实时间推进，寿终即清）。
-    val particles = remember { mutableStateListOf<SliderParticle>() }
-    var particleLastMs by remember { mutableStateOf(-1L) }
-    var spawnSeed by remember { mutableFloatStateOf(0f) }
-    val motionTick: Float
-    if (isMax) {
-        val transition = rememberInfiniteTransition(label = "strength-particles")
-        val tick by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec =
-                infiniteRepeatable(
-                    animation = tween(durationMillis = PARTICLE_TICK_MS, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-            label = "strength-particles-tick",
-        )
-        motionTick = tick
-    } else {
-        motionTick = 0f
-    }
-    // 布局缓存：触摸回调与粒子推进都要用到当前宽度（px）。drawWithCache 在布局阶段写。
-    val metrics = remember { floatArrayOf(0f, 0f) }
-    LaunchedEffect(isMax) {
-        if (!isMax) {
-            particles.clear()
-        } else if (particles.isEmpty()) {
-            spawnSliderParticles(particles, fraction, density.density, spawnSeed.toInt())
-            spawnSeed += 1f
-            particleLastMs = -1L
-        }
-    }
-    LaunchedEffect(motionTick) {
-        if (!isMax) return@LaunchedEffect
-        val now = System.nanoTime() / 1_000_000L
-        val prev = particleLastMs
-        particleLastMs = now
-        // 首帧没有上一帧时间，dt 记 0，避免一次跳变；上限 100ms 防止卡顿后瞬移。
-        val dt = if (prev < 0L) 0f else ((now - prev) / 1000f).coerceIn(0f, 0.1f)
-        advanceSliderParticles(particles, dt, (metrics[1] - metrics[0] * 2f).coerceAtLeast(1f))
-        if (particles.isEmpty()) {
-            spawnSliderParticles(particles, fraction, density.density, spawnSeed.toInt())
-            spawnSeed += 1f
-        }
-    }
-    val latestLevel by rememberUpdatedState(safeLevel)
-    val latestOnChange by rememberUpdatedState(onLevelChanged)
-    val latestFraction by rememberUpdatedState(fraction)
-
-    Canvas(
-        modifier
-            .height((knobRadius * 2f).dp)
-            .fillMaxWidth()
-            .clipToBounds()
-            .drawWithCache {
-                metrics[0] = knobRadius * this.density
-                metrics[1] = size.width
-                onDrawBehind {}
-            }.strengthSliderGestures(
-                metrics = metrics,
-                currentLevel = latestLevel,
-                onLevel = latestOnChange,
-                onFraction = { draggingFraction = it },
-                onRelease = { draggingFraction = null },
-            ).semantics {
-                val label = StrengthSliderView.LEVELS[safeLevel]
-                contentDescription = "模型强度，$label"
-                stateDescription = label
-                progressBarRangeInfo = ProgressBarRangeInfo(safeLevel.toFloat(), 0f..maxLevel.toFloat())
-                setProgress { value ->
-                    val target = value.roundToInt().coerceIn(0, maxLevel)
-                    if (target != safeLevel) latestOnChange(target)
-                    true
-                }
-            },
-    ) {
-        if (size.width <= 0f) return@Canvas
-        val knobPx = knobRadius.dp.toPx()
-        val centerY = size.height / 2f
-        val left = knobPx
-        val right = size.width - knobPx
-        val radius = StrengthSliderView.TRACK_HEIGHT_DP.dp.toPx() / 2f
-        val trackW = right - left
-        val knobX = left + trackW * latestFraction
-
-        // 轨道
-        drawRoundRect(
-            color = trackColor,
-            topLeft = Offset(left, centerY - radius),
-            size = Size(trackW, radius * 2f),
-            cornerRadius = CornerRadius(radius, radius),
-        )
-        // 轨道左端到滑块的渐变填充（深主色 -> 主色）
-        if (knobX > left + 1f) {
-            drawRoundRect(
-                brush =
-                    Brush.horizontalGradient(
-                        colors = listOf(fillStart, primary),
-                        startX = left,
-                        endX = right,
-                    ),
-                topLeft = Offset(left, centerY - radius),
-                size = Size(knobX - left, radius * 2f),
-                cornerRadius = CornerRadius(radius, radius),
-            )
-        }
-        // 刻度点：滑块左侧的用白色半透明，右侧的用黑色半透明（与 View 版一致）
-        val dotInset = 12.dp.toPx()
-        val dotStart = left + dotInset
-        val dotSpan = trackW - dotInset * 2
-        for (i in 0..maxLevel) {
-            val x = dotStart + dotSpan * i / maxLevel
-            val color = if (x <= knobX) Color.White.copy(alpha = 0x66 / 255f) else Color.Black.copy(alpha = 0x33 / 255f)
-            drawCircle(color = color, radius = 2.6f.dp.toPx(), center = Offset(x, centerY))
-        }
-        // 星点：只有 Max 档才出现，颜色跟随主题（主色的浅调）
-        if (starsAlpha > 0.01f) {
-            drawStrengthStars(
-                clock = starClock,
-                starsAlpha = starsAlpha,
-                color = primary,
-                left = left,
-                right = right,
-                centerY = centerY,
-                trackHeight = StrengthSliderView.TRACK_HEIGHT_DP.dp.toPx(),
-                dpScale = density.density,
-            )
-        }
-        // 滑块（底下带一点投影）
-        drawCircle(color = Color(0x1A000000), radius = knobPx, center = Offset(knobX, centerY + 2.dp.toPx()))
-        drawCircle(color = primary, radius = knobPx, center = Offset(knobX, centerY))
-        // 粒子
-        for (p in particles) {
-            val alpha = (p.life * 150f).toInt().coerceIn(0, 255) / 255f
-            val color = if (p.life > 0.72f) Color.White.copy(alpha = alpha) else primary.copy(alpha = alpha)
-            val px = left + trackW * p.x
-            val py = centerY + p.y
-            if (p.square) {
-                drawRect(color, topLeft = Offset(px - p.radius, py - p.radius), size = Size(p.radius * 2f, p.radius * 2f))
-            } else {
-                drawCircle(color, radius = p.radius, center = Offset(px, py))
+    Slider(
+        value = safeLevel.toFloat(),
+        onValueChange = { value ->
+            val target = strengthLevelAtX(value, 0f, maxLevel.toFloat())
+            if (enabled && target != reportedLevel) {
+                reportedLevel = target
+                onLevelChanged(target)
             }
-        }
-    }
+        },
+        onValueChangeFinished = { reportedLevel = safeLevel },
+        enabled = enabled,
+        interactionSource = interactions,
+        valueRange = 0f..maxLevel.toFloat(),
+        steps = maxLevel - 1,
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .semantics {
+                    contentDescription = label
+                    stateDescription = StrengthSliderView.LEVELS[safeLevel]
+                },
+        thumb = {
+            // M3 按滑块的实测高度设置手势和语义范围；只给外层留白仍只有 44dp。
+            // 加大占位，不拉伸视觉滑块，并共用按压/悬停的交互源。
+            Box(Modifier.heightIn(min = touchMin), contentAlignment = Alignment.Center) {
+                SliderDefaults.Thumb(interactionSource = interactions, enabled = enabled)
+            }
+        },
+        track = { slider ->
+            SliderDefaults.Track(
+                sliderState = slider,
+                enabled = enabled,
+                modifier =
+                    Modifier.drawWithContent {
+                        drawContent()
+                        if (enabled && safeLevel == maxLevel) drawStrengthStars(starColor, stars)
+                    },
+            )
+        },
+    )
 }
 
-/**
- * 强度滑杆的手势：横向拖动改值、点按定位、取消回滚（[metrics] = [滑块半径 px, 控件宽 px]）。
- *
- * 回调与当前档位经 rememberUpdatedState 读取：pointerInput(Unit) 的协程只在首次组合启动，
- * 直接捕获值参数会一直用第一次组合时的旧闭包/旧档位。
- */
-@Composable
-private fun Modifier.strengthSliderGestures(
-    metrics: FloatArray,
-    currentLevel: Int,
-    onLevel: (Int) -> Unit,
-    onFraction: (Float?) -> Unit,
-    onRelease: () -> Unit,
-): Modifier {
-    val levelState = rememberUpdatedState(currentLevel)
-    val onLevelState = rememberUpdatedState(onLevel)
-    val onFractionState = rememberUpdatedState(onFraction)
-    val onReleaseState = rememberUpdatedState(onRelease)
-    return pointerInput(Unit) {
-        val slop = viewConfiguration.touchSlop
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
-            var locked = false
-            // 整段手势是否动过 slop：Main 阶段子节点先于父容器收到事件，父容器（滚动列表）
-            // 的消费在本节点这一轮之后才发生，读不到；改成按位移判定——纵向滚动必然超过
-            // slop，抬手时就不该再当作点按定位去改档位（OCR medium）。
-            var moved = false
-            var lastLevel = levelState.value
-            while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (!change.pressed) {
-                    // 抬起：它是唯一指针时才算（多指不参与该手势）。
-                    if (event.changes.none { it.pressed && it.id != down.id }) {
-                        if (!locked && !moved) {
-                            applyStrengthDrag(change.position.x, metrics, lastLevel, onFractionState.value) { l ->
-                                lastLevel = l
-                                onLevelState.value(l)
-                            }
-                        }
-                        // 松手：把跟手比例交回给动画（滑块弹到目标刻度，与 View 版 setLevel 相同）。
-                        onReleaseState.value()
-                    }
-                    break
-                }
-                val dx = abs(change.position.x - down.position.x)
-                val dy = abs(change.position.y - down.position.y)
-                if (dx > slop || dy > slop) moved = true
-                // 横向过 slop 且压过纵向才锁定手势（从滑杆起步的纵向滚动照常交给父容器）。
-                if (!locked && dx > slop && dx > dy) locked = true
-                if (locked) {
-                    applyStrengthDrag(change.position.x, metrics, lastLevel, onFractionState.value) { l ->
-                        lastLevel = l
-                        onLevelState.value(l)
-                    }
-                    // 只在锁定手势后消费事件：未过 slop 的纵向拖动要留给父容器滚动。
-                    change.consume()
-                }
-            }
-        }
-    }
-}
-
-/**
- * 拖动中：比例跟手，档位吸附后才回调（未变化不回调）。
- * 沿用 View 版口径：fraction 始终跟随手指，对外报告的 level 吸附到刻度。
- */
-private fun applyStrengthDrag(
-    x: Float,
-    metrics: FloatArray,
-    currentLevel: Int,
-    onFraction: (Float?) -> Unit,
-    onLevel: (Int) -> Unit,
+/** 在四个刻度区间内对称铺开星点，留出刻度和两端滑块的间距。 */
+private fun DrawScope.drawStrengthStars(
+    color: Color,
+    progress: Float,
 ) {
-    val left = metrics[0]
-    val right = metrics[1] - metrics[0]
-    if (right <= left) return
-    val raw = ((x - left) / (right - left)).coerceIn(0f, 1f)
-    onFraction(raw)
-    val snapped = (raw * StrengthSliderView.LEVELS.lastIndex).roundToInt().coerceIn(0, StrengthSliderView.LEVELS.lastIndex)
-    if (snapped != currentLevel) onLevel(snapped)
+    val cell = size.width / StrengthSliderView.LEVELS.lastIndex
+    if (cell < 32.dp.toPx()) return
+    val ink = color.copy(alpha = 0.7f * progress)
+    repeat(StrengthSliderView.LEVELS.lastIndex) { index ->
+        val x = (index + 0.5f) * cell
+        val dy = size.height * 0.18f * progress
+        val dx = cell * 0.2f * progress
+        drawCircle(ink, 1.dp.toPx(), Offset(x - dx, center.y + dy))
+        drawCircle(ink, 1.5.dp.toPx(), Offset(x, center.y - dy))
+        drawCircle(ink, 0.8.dp.toPx(), Offset(x + dx, center.y))
+    }
 }
-
-/** 粒子：x 是轨道比例，y 是相对轨道中心的 px 偏移，dx/dy 单位 px/s。 */
-private class SliderParticle(
-    var x: Float,
-    var y: Float,
-    val dx: Float,
-    val dy: Float,
-    var life: Float,
-    val radius: Float,
-    val square: Boolean,
-)
-
-/** 粒子推进节拍（毫秒）：位移按真实经过时间推进，高刷屏上不会比 60Hz 跑得更快。 */
-private const val PARTICLE_TICK_MS: Int = 48
 
 /** 等色板计算结果的上限（毫秒）：计算失败时 PaletteState.request 不回调，靠它兜底避免挂起。 */
 private const val PALETTE_REQUEST_TIMEOUT_MS: Long = 10_000L
-
-/** Max 档的粒子：16 颗随机方向扩散，寿命约 1/1.1 秒（与 View 版同口径）。 */
-private fun spawnSliderParticles(
-    out: MutableList<SliderParticle>,
-    fraction: Float,
-    density: Float,
-    seed: Int,
-) {
-    out.clear()
-    val random = Random(seed * 31 + 7)
-    repeat(16) {
-        val angle = random.nextFloat() * 6.2832f
-        val speed = (18f + random.nextFloat() * 26f) * density
-        out +=
-            SliderParticle(
-                x = fraction.coerceIn(0f, 1f),
-                y = 0f,
-                dx = cos(angle) * speed,
-                dy = sin(angle) * speed,
-                life = 1f,
-                radius = (1.4f + random.nextFloat() * 2.0f) * density,
-                square = random.nextFloat() < 0.4f,
-            )
-    }
-}
-
-/** 按真实经过的秒数推进粒子（[trackPixels] 用于把 dx 像素/秒 换算成轨道比例）。 */
-private fun advanceSliderParticles(
-    list: MutableList<SliderParticle>,
-    dtSeconds: Float,
-    trackPixels: Float,
-) {
-    if (dtSeconds <= 0f) return
-    val span = trackPixelSafe(trackPixels)
-    for (p in list) {
-        p.x += p.dx * dtSeconds / span
-        p.y += p.dy * dtSeconds
-        p.life -= dtSeconds * 1.1f
-    }
-    list.removeAll { it.life <= 0f }
-}
-
-/** 轨道宽度兜底：极端情况下宽度为 0 时避免除零。 */
-private fun trackPixelSafe(v: Float): Float = if (v <= 1f) 1f else v
-
-/** 一颗轨道星点的随机种子（0..1，缓存一次，避免每帧重建 38 颗星与 Random）。 */
-private class StarSeed(
-    val fx: Float,
-    val fy: Float,
-    val fr: Float,
-    val phase: Float,
-    val speed: Float,
-)
-
-/** 38 颗固定种子随机分布（与旧实现 Random(7) 的取值顺序一致）。 */
-private val strengthStarSeeds: List<StarSeed> =
-    run {
-        val random = Random(7)
-        List(38) {
-            StarSeed(
-                fx = random.nextFloat(),
-                fy = random.nextFloat(),
-                fr = random.nextFloat(),
-                phase = random.nextFloat() * 6.2832f,
-                speed = 0.5f + random.nextFloat() * 1.1f,
-            )
-        }
-    }
-
-/** 轨道星点：38 颗固定种子随机分布，缓慢闪烁（正弦驱动）。 */
-private fun DrawScope.drawStrengthStars(
-    clock: Float,
-    starsAlpha: Float,
-    color: Color,
-    left: Float,
-    right: Float,
-    centerY: Float,
-    trackHeight: Float,
-    dpScale: Float,
-) {
-    for (seed in strengthStarSeeds) {
-        val x = left + seed.fx * (right - left)
-        val y = centerY + (seed.fy - 0.5f) * trackHeight * 0.72f
-        val radius = (0.8f + seed.fr * 1.7f) * dpScale
-        val alpha =
-            (0.28f + 0.5f * (0.5f + 0.5f * sin(clock * seed.speed + seed.phase)))
-                .coerceIn(0f, 1f) * starsAlpha
-        drawCircle(color = color.copy(alpha = alpha), radius = radius, center = Offset(x, y))
-    }
-}
-
-/** 两色按 ratio 混合（与 View 版 blend 同口径：ratio 是 a 的权重）。 */
-internal fun blendArgb(
-    a: Int,
-    b: Int,
-    ratio: Float,
-): Int {
-    val r = (android.graphics.Color.red(a) * ratio + android.graphics.Color.red(b) * (1 - ratio)).toInt()
-    val g = (android.graphics.Color.green(a) * ratio + android.graphics.Color.green(b) * (1 - ratio)).toInt()
-    val bl = (android.graphics.Color.blue(a) * ratio + android.graphics.Color.blue(b) * (1 - ratio)).toInt()
-    return android.graphics.Color.rgb(r, g, bl)
-}
 
 // ---------------------------------------------------------------------------------------------
 // PaletteSwatch：三段弧色块预览
@@ -1609,42 +1194,26 @@ fun ProgressLog(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val listState = rememberScrollState()
-    // 追加新行时：只有本来就贴着底部才跟随滚动（用户往上翻时不拽回底部）。
-    LaunchedEffect(state.lines.size) {
-        if (listState.value >= listState.maxValue - 8) {
-            listState.animateScrollTo(listState.maxValue)
-        }
-    }
     Column(modifier.fillMaxWidth()) {
         if (state.running) {
-            LinearProgressIndicator(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp)
-                        .progressSemantics(),
-                color = scheme.primary,
-                trackColor = scheme.surfaceVariant,
-                strokeCap = StrokeCap.Butt,
-                gapSize = 0.dp,
-            )
+            // 使用 M3 默认圆角、轨道间隙、主题色与不确定进度语义。
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
         }
         // 这里通常在 ComposeCodaSheet 的内容区（外层已是 verticalScroll）：竖直可滚动组件
         // 被无限高度约束测量会直接抛 IllegalStateException（#1114）。只有高度有界（独立的
         // 固定高度面板）时才启用内层滚动；无界时交给外层滚动，不再套第二层。
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val innerScroll =
-                if (constraints.hasBoundedHeight) Modifier.fillMaxWidth().verticalScroll(listState) else Modifier.fillMaxWidth()
-            Column(innerScroll) {
+                if (constraints.hasBoundedHeight) Modifier.verticalScroll(rememberLogScrollState(state)) else Modifier
+            Column(Modifier.fillMaxWidth().then(innerScroll)) {
                 state.lines.forEach { line ->
                     // 每行有稳定 key：原地更新最后一行（updateLastLine）时不重建整列。
                     key(line.id) {
                         Text(
                             text = line.text,
                             color = if (line.emphasis) scheme.primary else scheme.onSurfaceVariant,
-                            fontSize = 12.sp,
-                            lineHeight = 13.8.sp,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (line.emphasis) FontWeight.Medium else FontWeight.Normal,
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
@@ -1655,6 +1224,29 @@ fun ProgressLog(
             }
         }
     }
+}
+
+/** 观察实测高度：新行重组时还不知道新底部，换行、原地更新、行数到顶也可能改变它。 */
+@Composable
+private fun rememberLogScrollState(state: ProgressLogState): ScrollState {
+    val scroll = key(state) { rememberScrollState() }
+    val tolerance = with(LocalDensity.current) { 8.dp.roundToPx() }
+    LaunchedEffect(scroll, tolerance) {
+        var previousMax = scroll.maxValue
+        var following: Job? = null
+        snapshotFlow { scroll.maxValue }.collect { max ->
+            val atBottom = scroll.value >= previousMax - tolerance
+            previousMax = max
+            // 快速追加时接续旧动画；用户接管滚动会取消动画，不再把用户拽回底部。
+            if (following?.isActive == true || (atBottom && !scroll.isScrollInProgress)) {
+                following?.cancel()
+                if (scroll.value < max) {
+                    following = launch { scroll.animateScrollTo(max, tween(Motion.STANDARD.toInt(), easing = MotionM3)) }
+                }
+            }
+        }
+    }
+    return scroll
 }
 
 // ---------------------------------------------------------------------------------------------
