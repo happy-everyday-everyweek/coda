@@ -356,11 +356,13 @@ class BackupRollbackTest {
         assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Created)
         val point = File(ctx.noBackupFilesDir, "${BackupRollback.DIR_NAME}/rollback-point.zip")
         val snapshot = point.readBytes()
+        fun JSONObject.option(name: String) = getJSONObject("modelConfigRules").getJSONArray("providerModelRules")
+            .getJSONObject(0).getJSONObject("config").getJSONObject("optionSpecs").getJSONObject(name)
         val changes = listOf<(JSONObject) -> Unit>(
             { it.put("modelConfigRules", JSONObject()) },
             { it.getJSONObject("modelConfigRules").remove("providerModelRules") },
             { it.getJSONObject("modelConfigRules").put("manualProviderModelRules", false) },
-            { it.remove("providerOrder") },
+            { it.put("providerOrder", JSONObject.NULL) },
             { it.put("providerOrder", JSONObject()) },
             { it.put("providerOrder", JSONArray().put(7)) },
             { it.getJSONObject("providerConfigRules").getJSONArray("providerRules").apply { put(getJSONObject(0)) } },
@@ -369,6 +371,8 @@ class BackupRollbackTest {
             { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).remove("modelId") },
             { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).put("config", JSONArray()) },
             { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).getJSONObject("config").put("enabled", 1) },
+            { it.option("reasoningLevel").put("map", "{") },
+            { it.option("maxOutputTokens").put("map", "{'max_tokens': maxOutputTokens + }") },
             { it.getJSONObject("modelConfigRules").getJSONArray("manualProviderModelRules").put(JSONObject()) },
         )
         changes.forEachIndexed { index, change ->

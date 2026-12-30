@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.regex.Pattern
 
 private typealias JsonShape = (Any?) -> Boolean
 
@@ -20,6 +21,8 @@ internal object ProviderRestoreSchema {
     private fun optional(shape: JsonShape): JsonShape = { it == null || shape(it) }
 
     private fun oneOf(vararg choices: String): JsonShape = { it is String && it in choices }
+
+    private fun optionMap(variable: String): JsonShape = { it is String && OptionMapParser(it, variable).isValid() }
 
     // 内核 sparseShape 的字段可以缺失或显式为 null；普通 optional 只允许缺失。
     private fun obj(vararg fields: Pair<String, JsonShape>, sparse: Boolean = false): JsonShape {
@@ -111,9 +114,13 @@ internal object ProviderRestoreSchema {
             properties["supportsToolCall"] = bool
             properties["outputFormat"] = obj("supportsText" to bool, sparse = sparse)
         }
-        val limit = if (manual) obj("max" to positiveInt) else obj("max" to positiveInt, "map" to id, sparse = sparse)
+        val limit = if (manual) {
+            obj("max" to positiveInt)
+        } else {
+            obj("max" to positiveInt, "map" to optionMap("maxOutputTokens"), sparse = sparse)
+        }
         val options = obj(
-            "reasoningLevel" to obj("values" to levels, "map" to id, sparse = sparse),
+            "reasoningLevel" to obj("values" to levels, "map" to optionMap("reasoningLevel"), sparse = sparse),
             "maxOutputTokens" to limit,
             sparse = sparse,
         )
@@ -147,7 +154,7 @@ internal object ProviderRestoreSchema {
         val fields = setOf("providerOrder", "providerConfigRules", "modelConfigRules", "defaultModelSelection")
         check(config.keys().asSequence().all { it in fields }) { "供应商配置字段错误" }
         check(!config.has("defaultModelSelection") || selection(config.opt("defaultModelSelection"))) { "默认模型格式错误" }
-        check(arrayOfIds(config.opt("providerOrder"))) { "供应商排序格式错误" }
+        check(!config.has("providerOrder") || arrayOfIds(config.opt("providerOrder"))) { "供应商排序格式错误" }
         val providers = config.optJSONObject("providerConfigRules")
         check(providers != null && providers.length() == 1) { "供应商规则格式错误" }
         val ids = mutableSetOf<String>()
@@ -163,5 +170,143 @@ internal object ProviderRestoreSchema {
         models.rules("manualProviderModelRules", manualRule) {
             check((it.getString("providerId") to it.getString("modelId")) !in smart) { "同一模型不能同时声明智能和手动规则" }
         }
+    }
+}
+
+/**
+ * 对齐 @zcode/model-option-map 的 compileModelOptionMap：只解析 restricted CEL，不执行备份中的表达式。
+ * 每层表达式返回的是「结果一定是对象」，不是语法是否合法；语法错误用 require 中止，不回显配置内容。
+ * 只接受真正的标点作为分隔符；另限制嵌套深度，避免不受信任的备份耗尽预检线程栈。
+ */
+private class OptionMapParser(private val source: String, private val variable: String) {
+    private val lexer = TOKEN.matcher(source)
+    private var offset = 0
+    private var token: String? = null
+    private var quoted = false
+
+    fun isValid(): Boolean = try {
+        next()
+        expression(0) && token == null
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
+    private fun expression(depth: Int): Boolean {
+        var objectResult = operand(depth)
+        // 二元运算均不返回对象；无需建 AST 或区分它们之间的优先级，只需验证操作数齐全。
+        while (!quoted && token in BINARY) {
+            next()
+            operand(depth)
+            objectResult = false
+        }
+        if (!take("?")) return objectResult
+        val whenTrue = expression(depth + 1)
+        require(take(":"))
+        val whenFalse = expression(depth + 1)
+        return whenTrue && whenFalse
+    }
+
+    private fun operand(depth: Int): Boolean {
+        require(depth <= MAX_DEPTH)
+        val current = requireNotNull(token)
+        val literal = quoted
+        next()
+        if (literal) return false
+        when (current) {
+            "!", "+", "-" -> operand(depth + 1)
+            "(" -> {
+                val result = expression(depth + 1)
+                require(take(")"))
+                return result
+            }
+            "{" -> {
+                entries("}", depth)
+                return true
+            }
+            "[" -> entries("]", depth)
+            variable, "true", "false", "null" -> Unit
+            else -> require(current[0] in '0'..'9' && current.toDouble() <= MAX_SAFE_INTEGER)
+        }
+        return false
+    }
+
+    private fun entries(end: String, depth: Int) {
+        // 内核按 token.value 判断空容器，首个键/元素即使加引号也不能恰好是结束符。
+        require(!quoted || token != end)
+        if (take(end)) return
+        val keys = if (end == "}") mutableSetOf<String>() else null
+        do {
+            if (keys != null) {
+                require(quoted && keys.add(requireNotNull(token)))
+                next()
+                require(take(":"))
+            }
+            expression(depth + 1)
+        } while (take(","))
+        require(take(end))
+    }
+
+    private fun take(text: String): Boolean {
+        if (quoted || token != text) return false
+        next()
+        return true
+    }
+
+    private fun next() {
+        while (offset < source.length) {
+            val c = source[offset]
+            if (c !in '\t'..'\r' && !Character.isSpaceChar(c) && c != '\uFEFF') break
+            offset++
+        }
+        val c = source.getOrNull(offset)
+        quoted = c == '\'' || c == '"'
+        token = when {
+            c == null -> null
+            quoted -> string(c)
+            else -> {
+                require(lexer.region(offset, source.length).lookingAt())
+                offset = lexer.end()
+                lexer.group()
+            }
+        }
+    }
+
+    private fun string(quote: Char): String {
+        offset++
+        val value = StringBuilder()
+        while (offset < source.length) {
+            when (val c = source[offset++]) {
+                quote -> return value.toString()
+                '\n', '\r' -> throw IllegalArgumentException()
+                '\\' -> value.append(escape())
+                else -> value.append(c)
+            }
+        }
+        throw IllegalArgumentException()
+    }
+
+    private fun escape(): Char = when (val c = requireNotNull(source.getOrNull(offset++))) {
+        '\'', '"', '\\' -> c
+        'b' -> '\b'
+        'f' -> '\u000c'
+        'n' -> '\n'
+        'r' -> '\r'
+        't' -> '\t'
+        'u' -> {
+            val hex = requireNotNull(HEX.matchAt(source, offset)).value
+            offset += hex.length
+            hex.toInt(16).toChar()
+        }
+        else -> throw IllegalArgumentException()
+    }
+
+    private companion object {
+        const val MAX_DEPTH = 64
+        const val MAX_SAFE_INTEGER = 9_007_199_254_740_991.0
+        val BINARY = setOf("&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%")
+        val TOKEN: Pattern = Pattern.compile(
+            """[a-zA-Z_][a-zA-Z_0-9]*|(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|&&|\|\||==|!=|<=|>=|.""",
+        )
+        val HEX = Regex("[0-9A-Fa-f]{4}")
     }
 }
