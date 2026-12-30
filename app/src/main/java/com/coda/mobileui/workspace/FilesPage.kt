@@ -1,5 +1,6 @@
 package com.coda.mobileui.workspace
 
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
@@ -231,7 +232,9 @@ open class FilesPage(
         private set
 
     private var editing by mutableStateOf<File?>(null)
-    private var originalText: String = ""
+
+    // 重建时仍在保存的旧队列可能已经写盘；基线未知时按脏处理，直到新队列保存成功。
+    private var originalText: String? = ""
 
     /** 只统计正文编辑；保存期间改过又改回来也不能沿用之前的关闭许可。 */
     internal var editorEditRevision = 0L
@@ -401,6 +404,38 @@ open class FilesPage(
             state.put("path", file.absolutePath).put("markdown", markdownEditing)
         }
         return state
+    }
+
+    /** 草稿只进 Activity 快照，不进公开目录的 workspace.json。返回正文和基线占用的字符数。 */
+    internal fun saveEditorDraft(draft: Bundle): Long {
+        if (!hasUnsavedEditor() && !detachedFile) return 0L
+        val baseline = originalText.takeUnless { saves?.busy == true }
+        draft.putString("text", editorText.text)
+        draft.putString("original", baseline)
+        draft.putInt("start", editorText.selection.start)
+        draft.putInt("end", editorText.selection.end)
+        draft.putLong("revision", editorEditRevision)
+        draft.putString("charset", editorCharset.name())
+        draft.putBoolean("lossy", editorLossyDecode)
+        draft.putString("version", saves?.version)
+        draft.putString("conflict", conflictVersion)
+        return editorText.text.length.toLong() + (baseline?.length ?: 0)
+    }
+
+    /** 后台页也要立即绑定：首次显示前就可能遇到关闭全部标签或切根的确认。 */
+    internal fun restoreEditorDraft(draft: Bundle) {
+        val text = draft.getString("text") ?: return
+        val file = saved.optString("path").takeIf { it.isNotEmpty() }?.let { File(it) }
+        val content =
+            EditorContent(
+                text,
+                charset(draft.getString("charset") ?: "UTF-8"),
+                draft.getBoolean("lossy"),
+                draft.getString("version").orEmpty(),
+            )
+        ensurePrepared()
+        initialLoadStarted = true
+        showEditor(file, content, saved.optBoolean("markdown"), draft)
     }
 
     override fun menuItems(): List<String> =
@@ -1395,6 +1430,7 @@ open class FilesPage(
 
     override fun onClosed() {
         // 切根和替换标签都直接调用 onClosed，不一定先经过 onHidden。
+        main.removeCallbacks(dirtyTick)
         openGeneration++
         listGeneration++
         rightListGeneration++
@@ -2511,7 +2547,7 @@ open class FilesPage(
         if (editing == null && !detachedFile) return
         val text = editorText.text
         // 长度一变就能断定有改动：不必每个字符都把整篇复制出来比较。
-        if (text.length != originalText.length) {
+        if (text.length != originalText?.length) {
             if (!dirty) {
                 dirty = true
                 refreshEditorTitle()
@@ -3139,25 +3175,32 @@ open class FilesPage(
     }
 
     private fun showEditor(
-        file: File,
+        file: File?,
         loaded: EditorContent,
         markdown: Boolean,
+        draft: Bundle? = null,
     ) {
         val (content, charset, lossy, version) = loaded
         editing = file
-        saves = EditorSaveQueue(file, version, ::startSave)
+        saves = file?.let { EditorSaveQueue(it, version, ::startSave) }
         markdownEditing = markdown
         readOnlyPreview = false
-        detachedFile = false
-        detachedName = ""
+        detachedFile = file == null
+        detachedName = if (detachedFile) saved.optString("name") else ""
+        if (detachedFile) previewBytes = content.toByteArray(charset).size.toLong()
         editorCharset = charset
         editorLossyDecode = lossy
-        originalText = content
+        originalText = if (draft == null) content else draft.getString("original")
         sizeCachePath = null
-        dirty = false
-        editorRules = rulesFor(file)
+        dirty = content != originalText
+        editorRules = file?.let { rulesFor(it) }
         indentUnit = if (editorRules == null) "    " else detectIndentUnit(content)
         setEditorText(content, 0)
+        if (draft != null) {
+            editorText = editorText.copy(selection = TextRange(draft.getInt("start"), draft.getInt("end")))
+            editorEditRevision = draft.getLong("revision")
+            conflictVersion = draft.getString("conflict")
+        }
         markEditorLoaded()
         editorVisible = true
         previewVisible = false
@@ -3338,12 +3381,14 @@ open class FilesPage(
         if (readOnlyPreview) return
         if (editing == null && !detachedFile) return
         main.removeCallbacks(dirtyTick)
+        val original = originalText
         val changed =
-            EditorSavePolicy.isDirty(
-                original = originalText,
-                current = editorText.text,
-                debouncePending = true,
-            )
+            original == null ||
+                EditorSavePolicy.isDirty(
+                    original = original,
+                    current = editorText.text,
+                    debouncePending = true,
+                )
         if (changed != dirty) {
             dirty = changed
             refreshEditorTitle()

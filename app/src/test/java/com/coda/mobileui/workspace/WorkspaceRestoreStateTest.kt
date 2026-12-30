@@ -1,6 +1,7 @@
 package com.coda.mobileui.workspace
 
 import android.os.Looper
+import com.coda.mobileui.core.Workspaces
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +55,21 @@ class WorkspaceRestoreStateTest {
     fun noSessionRootLeavesTheGlobalWorkspaceAvailable() {
         val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), null)
         assertFalse(intent.hasExtra(WorkspaceActivity.EXTRA_ROOT))
+    }
+
+    @Test
+    fun copiedWorkspaceDoesNotReopenEditorsFromTheOriginalRoot() {
+        val a = folder.newFolder("A")
+        val b = folder.newFolder("B")
+        val path = a.resolve("same.txt").apply { writeText("A") }.absolutePath
+        b.resolve("same.txt").writeText("B")
+        val tab = WorkspaceTab("editor", WorkspaceTabs.EDITOR, JSONObject().put("path", path))
+        WorkspaceTabs.save(a, listOf(tab), tab.id)
+        Workspaces.stateFile(a).copyTo(Workspaces.stateFile(b))
+        assertEquals(tab.id, WorkspaceTabs.load(a).second)
+        val (tabs, active) = WorkspaceTabs.load(b)
+        assertTrue(tabs.isEmpty())
+        assertNull(active)
     }
 
     @Test

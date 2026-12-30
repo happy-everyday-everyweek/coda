@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -76,6 +77,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
 import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.bottomSafeInsetPx
@@ -134,6 +136,11 @@ internal fun WorkspaceLayout(
     }
 }
 
+/** 超过 Binder 预算的快照只跨 Activity 重建保留，不持有旧页面或它的保存回调。 */
+internal class WorkspaceRecreation : ViewModel() {
+    var largeSnapshot: Bundle? = null
+}
+
 /**
  * 标签页容器。
  *
@@ -175,6 +182,10 @@ class WorkspaceActivity : BaseActivity() {
         /** 只有未传入会话目录时才使用全局默认。 */
         const val EXTRA_ROOT = "workspace_root"
 
+        private const val STATE_ACTIVE = "workspace_active"
+        private const val STATE_SNAPSHOT = "workspace_snapshot"
+        private const val MAX_SNAPSHOT_CHARS = 96_000L
+
         /** 跟手进度：0 表示没有拖过（比如从工具栏按钮进入），走完整的 0 → 全宽。 */
         const val EXTRA_START_FRACTION = "workspace_start_fraction"
     }
@@ -193,6 +204,7 @@ class WorkspaceActivity : BaseActivity() {
         private set
 
     private val tabs = mutableStateListOf<OpenTab>()
+    private val recreation by viewModels<WorkspaceRecreation>()
     private val history = ArrayDeque<String>()
     private val ahead = ArrayDeque<String>()
     private val worker = Executors.newFixedThreadPool(3)
@@ -231,9 +243,11 @@ class WorkspaceActivity : BaseActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent.hasExtra(EXTRA_ROOT)) {
+        // Intent 只代表入口目录，用户可能已在这个 Activity 中切换过工作区。
+        val savedRoot = savedInstanceState?.getString(EXTRA_ROOT)
+        if (savedRoot != null || intent.hasExtra(EXTRA_ROOT)) {
             // 会话目录已失效时不能回落，否则 Git 和终端会在另一个目录执行。
-            val requested = intent.getStringExtra(EXTRA_ROOT)?.let { File(it) }
+            val requested = (savedRoot ?: intent.getStringExtra(EXTRA_ROOT))?.let { File(it) }
             if (requested == null || !requested.isAbsolute || !requested.isDirectory) {
                 toast("工作区目录无效或无法访问，请重新选择")
                 finish()
@@ -248,7 +262,9 @@ class WorkspaceActivity : BaseActivity() {
         setupEdgeToEdge()
         env = LinuxEnv(this)
         setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
-        restoreTabs()
+        if (savedInstanceState == null || !restoreSnapshot(savedInstanceState)) {
+            restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
+        }
         // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
         // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
         overridePendingTransition(0, 0)
@@ -286,6 +302,61 @@ class WorkspaceActivity : BaseActivity() {
     override fun onPause() {
         super.onPause()
         if (::root.isInitialized) persist()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // 原 Activity 从后台直接回来（没有重建）也要释放上次保存的大正文。
+        recreation.largeSnapshot = null
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (!::root.isInitialized) return
+        outState.putString(EXTRA_ROOT, root.absolutePath)
+        // 冷启动尚未回填时不要把占位页当作真实标签；若用户已经开过文件，则以内存为准。
+        if (restorePending && tabs.singleOrNull()?.data?.kind == WorkspaceTabs.OVERVIEW) return
+        outState.putString(STATE_ACTIVE, activeId)
+        val snapshot = Bundle()
+        val data = tabs.map { it.data.copy(state = it.page.saveState()) }
+        val metadata = WorkspaceTabs.encode(root, data, activeId).toString()
+        snapshot.putString("tabs", metadata)
+        var chars = metadata.length.toLong()
+        for ((tab, page) in tabs) {
+            if (page !is FilesPage) continue
+            val draft = Bundle()
+            chars += page.saveEditorDraft(draft)
+            if (!draft.isEmpty) {
+                snapshot.putBundle("draft:${tab.id}", draft)
+                chars += 512 // 预留每页的 Bundle 键、文件版本和编码等开销。
+            }
+            editorBuffers[tab.state.optString("bufferKey")]?.let { buffer ->
+                snapshot.putString("buffer:${tab.id}", buffer)
+                chars += buffer.length
+            }
+        }
+        // 多个 2 MiB 编辑器不能直接塞进同一次 Binder 调用，也不能截断正文或混入磁盘标签。
+        if (chars <= MAX_SNAPSHOT_CHARS) {
+            outState.putBundle(STATE_SNAPSHOT, snapshot)
+        } else {
+            recreation.largeSnapshot = snapshot
+        }
+    }
+
+    /** 先重建所有后台页的脏状态，再激活当前页；不等异步落盘，也不让磁盘回填覆盖草稿。 */
+    private fun restoreSnapshot(saved: Bundle): Boolean {
+        val snapshot = saved.getBundle(STATE_SNAPSHOT) ?: recreation.largeSnapshot ?: return false
+        val metadata = snapshot.getString("tabs") ?: return false
+        val (restored, active) = WorkspaceTabs.decode(root, JSONObject(metadata))
+        if (restored.isEmpty()) return false
+        for (data in restored) {
+            val entry = attach(data)
+            tabs += entry
+            snapshot.getString("buffer:${data.id}")?.let { editorBuffers[data.state.optString("bufferKey")] = it }
+            snapshot.getBundle("draft:${data.id}")?.let { (entry.page as? FilesPage)?.restoreEditorDraft(it) }
+        }
+        setActive(active ?: restored.first().id)
+        return true
     }
 
     override fun onDestroy() {
@@ -435,7 +506,7 @@ class WorkspaceActivity : BaseActivity() {
 
     // ---------------------------------------------------------------- 装配
 
-    private fun restoreTabs() {
+    private fun restoreTabs(previousActive: String? = null) {
         // 路径回落与迁移失败必须让用户看到（#93）：否则文件「消失」了却没有任何解释。
         val pathNote = Workspaces.migrationWarning ?: Workspaces.fallbackReason
         if (pathNote != null) showStatus(pathNote)
@@ -461,7 +532,7 @@ class WorkspaceActivity : BaseActivity() {
                 val currentRestore = myRestore == restoreGeneration
                 if (currentRestore) restorePending = false
                 val saved = restored.first
-                val savedActive = restored.second
+                val savedActive = previousActive?.takeIf { id -> saved.any { it.id == id } } ?: restored.second
                 // 期间用户可能已切换根目录或手动开过标签：那就不再回填，避免覆盖。
                 if (target != root || tabs.size > 1 || tabs.firstOrNull()?.data?.id != fallback.id) {
                     // 恢复期间用户的真实操作（开/关标签）触发的 persist 全被闸门丢弃，
