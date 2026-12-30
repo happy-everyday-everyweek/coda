@@ -118,14 +118,16 @@ class GateTest(unittest.TestCase):
         self.inputs = {"mode": "range", "resolved_base": self.merge_base, "resolved_head": self.head}
         self.coverage = {
             "selected": [{"item_id": "a"}], "completed": [{"item_id": "a"}],
-            "failed": [], "waived": [], "reused": [],
+            "failed": [], "waived": [], "reused": [], "excluded": [],
         }
         self.manifest = {
             "terminal_state": "complete", "schema_version": "ocr.run-manifest/v1", "operation": "review",
             "input": self.inputs, "coverage": self.coverage,
         }
         self.summary = {"comments": 0, "files_reviewed": 1}
-        self.report = {"status": "complete", "manifest": self.manifest, "summary": self.summary, "comments": []}
+        self.calls = {"total": 0, "by_tool": {}, "failure": 0, "failure_by_tool": {}, "failure_details": []}
+        self.report = {"status": "complete", "manifest": self.manifest, "summary": self.summary,
+                       "tool_calls": self.calls, "comments": []}
 
     def check_gate(self, *, passes=False, files=None, invalid_zip=False):
         for name, data in [("listing", self.listing), ("live", self.live)]:
@@ -148,6 +150,17 @@ class GateTest(unittest.TestCase):
     def comments(self, *severities):
         self.report["comments"] = [{"severity": value} for value in severities]
         self.summary["comments"] = len(severities)
+        self.calls.update(total=1, by_tool={"code_comment": 1})  # 一次调用可批量提交。
+
+    def failed_call(self, name):
+        self.calls["total"] += 1
+        self.calls["by_tool"][name] = self.calls["by_tool"].get(name, 0) + 1
+        self.calls["failure"] += 1
+        failures = self.calls["failure_by_tool"]
+        failures[name] = failures.get(name, 0) + 1
+        self.calls["failure_details"].append({
+            "tool_call_number": self.calls["total"], "tool_name": name, "arguments": "{}", "error": "rejected",
+        })
 
     def test_clean_full_range_diverged_from_base_tip(self):
         self.check_gate(passes=True)
@@ -155,6 +168,58 @@ class GateTest(unittest.TestCase):
     def test_go_nil_slice_with_explicit_zero_is_clean(self):
         self.report["comments"] = None
         self.check_gate(passes=True)
+
+    def test_complete_zero_comments_with_matching_coverage_and_tool_calls(self):
+        self.coverage["selected"].append({"item_id": "b"})
+        self.coverage["completed"].append({"item_id": "b"})
+        self.coverage["excluded"].append({"item_id": "c"})
+        self.summary["files_reviewed"] = 2
+        self.calls.update(total=3, by_tool={"file_read": 2, "code_search": 1})
+        self.check_gate(passes=True)
+
+    def test_complete_zero_comments_with_rejected_code_comment(self):
+        self.failed_call("code_comment")
+        self.assertIn("code_comment", self.check_gate().stderr)
+
+    def test_rejected_code_comment_among_other_failures_with_nil_comments(self):
+        self.report["comments"] = None
+        self.failed_call("file_read")
+        self.failed_call("code_comment")
+        self.failed_call("code_comment")
+        self.assertIn("code_comment", self.check_gate().stderr)
+
+    def test_rejected_code_comment_despite_other_findings(self):
+        self.comments("low")
+        self.failed_call("code_comment")
+        self.check_gate()
+
+    def test_unrelated_tool_failure_does_not_block(self):
+        self.failed_call("file_read")
+        self.check_gate(passes=True)
+
+    def test_failure_details_cannot_hide_rejection_behind_other_tool_count(self):
+        self.failed_call("file_read")
+        self.calls["failure_details"][0]["tool_name"] = "code_comment"
+        self.check_gate()
+
+    def test_failure_count_cannot_exceed_calls_for_that_tool(self):
+        self.failed_call("file_read")
+        self.calls["by_tool"] = {"code_search": 1}
+        self.check_gate()
+
+    def test_missing_tool_calls(self):
+        del self.report["tool_calls"]
+        self.check_gate()
+
+    def test_missing_or_inconsistent_tool_counts(self):
+        for field, value in [
+            ("failure_by_tool", None), ("failure_by_tool", {"code_comment": False}),
+            ("failure_by_tool", {"code_comment": 1}), ("failure_details", None),
+            ("failure", 1), ("total", 1), ("by_tool", {"file_read": -1}),
+        ]:
+            with self.subTest(field=field, value=value):
+                self.report["tool_calls"] = {**self.calls, field: value}
+                self.check_gate()
 
     def test_medium_and_low_do_not_block(self):
         self.comments("medium", "LOW", " Medium ")
@@ -293,6 +358,18 @@ class GateTest(unittest.TestCase):
         self.summary["files_reviewed"] = 0
         self.check_gate()
 
+    def test_boolean_is_not_one_reviewed_file(self):
+        self.summary["files_reviewed"] = True
+        self.assertIn("files_reviewed", self.check_gate().stderr)
+
+    def test_files_reviewed_must_match_complete_coverage(self):
+        self.coverage["selected"].append({"item_id": "b"})
+        self.coverage["completed"].append({"item_id": "b"})
+        for count in (1, 3, 2.0):
+            with self.subTest(count=count):
+                self.summary["files_reviewed"] = count
+                self.assertIn("files_reviewed", self.check_gate().stderr)
+
     def test_empty_coverage(self):
         self.coverage.update(selected=[], completed=[])
         self.check_gate()
@@ -305,13 +382,19 @@ class GateTest(unittest.TestCase):
         self.coverage["failed"].append({"item_id": "a"})
         self.check_gate()
 
+    def test_selected_file_cannot_also_be_excluded(self):
+        self.coverage["excluded"].append({"item_id": "a"})
+        self.check_gate()
+
     def test_exhausted_budget_despite_complete_status(self):
         self.summary["budget_exceeded"] = True
         self.check_gate()
 
     def test_limit_warning_despite_complete_status(self):
-        self.report["warnings"] = [{"type": "review_limit_reached"}]
-        self.check_gate()
+        for warning in ("review_limit_reached", "token_budget_reached"):
+            with self.subTest(warning=warning):
+                self.report["warnings"] = [{"type": warning}]
+                self.check_gate()
 
     def test_pre_gate_checkpoint_never_accepted(self):
         self.env.update(RANGE_MODE="checkpoint", RANGE_FROM=self.before, APPROVED="16:" + self.before)
