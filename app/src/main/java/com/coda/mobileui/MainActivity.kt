@@ -2350,10 +2350,14 @@ class MainActivity : BaseActivity() {
         ui.inputRenderEnabled = SettingsStore.get(this).inputMarkdownPreview
         // 实验性 Web UI：开关开着且资产就位时自动恢复服务（App 重启后端口会换新，
         // 由设置页与通知里的地址兜底展示）。启动失败只落日志，不打扰界面。
-        if (SettingsStore.get(this).webUiEnabled && !WebUiHost.isRunning() && WebUiHost.isDownloaded(this)) {
+        if (!WebUiHost.isRunning()) {
             Bg.run {
-                val err = WebUiHost.start(this)
-                if (err != null) AppLog.w("WebUi", "自动恢复失败：$err")
+                BackupRollback.withRecoveredSettings(applicationContext) {
+                    if (SettingsStore.get(this).webUiEnabled && WebUiHost.isDownloaded(this)) {
+                        val err = WebUiHost.start(this)
+                        if (err != null) AppLog.w("WebUi", "自动恢复失败：$err")
+                    }
+                }
             }
         }
         if (consumeOpenDrawerRequest()) {

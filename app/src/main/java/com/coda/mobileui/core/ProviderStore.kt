@@ -715,6 +715,33 @@ object ProviderStore {
         return out
     }
 
+    /** 恢复预检必须是纯解析：load 会对损坏文件降级、备份，甚至自动迁移，不能用于判成功。 */
+    internal fun validateRestore(entry: String, root: JSONObject) {
+        when (entry) {
+            BackupCategory.ENTRY_PROVIDER_CONFIG -> {
+                requireProviderConfigSchema(root)
+                check(root.opt("schemaVersion") == 1) { "供应商版本格式错误" }
+                val rules = root.getJSONObject("config").getJSONObject("providerConfigRules").getJSONArray("providerRules")
+                for (i in 0 until rules.length()) {
+                    val rule = rules.optJSONObject(i)
+                    check(rule?.opt("providerId") is String && rule.optJSONObject("config") != null) { "供应商规则格式错误" }
+                }
+            }
+            BackupCategory.ENTRY_PROVIDER_META -> {
+                val providers = root.optJSONObject("providers") ?: error("供应商元信息缺少 providers 对象")
+                check(providers.keys().asSequence().all { providers.optJSONObject(it) != null }) { "供应商元信息格式错误" }
+            }
+            BackupCategory.ENTRY_ASR_PROVIDERS -> {
+                val providers = root.optJSONArray("providers") ?: error("转写供应商缺少 providers 数组")
+                for (i in 0 until providers.length()) {
+                    val id = providers.optJSONObject(i)?.opt("id")
+                    check(id is String && id.isNotEmpty()) { "转写供应商格式错误" }
+                }
+            }
+            else -> error("未知供应商文件")
+        }
+    }
+
     /**
      * 主文件结构校验（OCR r1 high）。
      *

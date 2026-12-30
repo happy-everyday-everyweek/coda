@@ -534,8 +534,17 @@ object AutomationSchedule {
 class AutomationStore(
     private val ctx: Context,
 ) {
-    @Volatile
-    private var db: SQLiteDatabase? = null
+    // 所有调度任务共用同一个数据库，备份排空任务后才能确定最后一个连接已经关闭。
+    internal object Connection {
+        @Volatile
+        var db: SQLiteDatabase? = null
+
+        @Synchronized
+        fun closeForBackup() {
+            db?.close()
+            db = null
+        }
+    }
 
     private companion object {
         // 每次认领生成新的所有者令牌；慢回调由进程内登记续租。进程退出后租约到期即可接管。
@@ -630,9 +639,9 @@ class AutomationStore(
         )
 
     private fun open(): SQLiteDatabase? {
-        db?.let { if (it.isOpen) return it }
-        synchronized(this) {
-            db?.let { if (it.isOpen) return it }
+        Connection.db?.let { if (it.isOpen) return it }
+        synchronized(Connection) {
+            Connection.db?.let { if (it.isOpen) return it }
             return try {
                 val f = File(ctx.filesDir, "zcode-data/.zcode/v2/tasks-index.sqlite")
                 f.parentFile?.mkdirs()
@@ -679,7 +688,7 @@ class AutomationStore(
                         )
                     }
                 }.onFailure { AppLog.w(tag, "dispatch_status 回填失败：${it.message}") }
-                db = d
+                Connection.db = d
                 d
             } catch (e: Throwable) {
                 AppLog.e(tag, "打开任务库失败", e)
@@ -1052,7 +1061,7 @@ object AutomationHost {
         params: JSONObject,
     ): Boolean {
         if (!method.startsWith("automation/")) return false
-        Bg.run {
+        BackupTransaction.submitAutomation {
             try {
                 when (method) {
                     "automation/create" -> {
@@ -1459,7 +1468,7 @@ class AutomationScheduler private constructor(
                 // 被 stop() 停掉后不再自我重投递：原实现无条件 postDelayed，
                 // 没有任何停止入口，进程只要启动过就永远每 30 秒醒一次（#222）。
                 if (!running) return
-                Bg.run {
+                BackupTransaction.submitAutomation {
                     try {
                         runDue()
                     } catch (e: Exception) {
@@ -1524,7 +1533,7 @@ class AutomationScheduler private constructor(
             runtime.tryCall(method, params, timeoutMs = RPC_TIMEOUT_MS) { ok, body ->
                 // RPC 回调来自主线程，认领校验与结算必须切回后台。
                 val accepted =
-                    Bg.tryRun {
+                    BackupTransaction.submitAutomation {
                         try {
                             callback(ok, body)
                         } catch (e: Exception) {

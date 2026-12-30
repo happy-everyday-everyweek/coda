@@ -37,18 +37,26 @@ internal object BackupImportFlow {
         ctx: Context,
         uri: Uri,
         onRejected: (String) -> Unit,
+        preview: DataBackup.Preview? = null,
         importValidated: (DataBackup.StagedPackage) -> Unit,
     ): Boolean =
         BackupTransaction.tryRun {
             val staged =
-                runCatching { DataBackup.stage(ctx, uri) }.getOrElse {
+                runCatching { DataBackup.stage(ctx, uri, preview) }.getOrElse {
                     onRejected(it.message ?: "无法读取备份文件")
                     return@tryRun
                 }
             staged.use {
                 when (val check = precheck(DataBackup.validateStaged(ctx, it))) {
                     is Precheck.Reject -> onRejected(check.reason)
-                    Precheck.CanStopRuntime -> importValidated(it)
+                    Precheck.CanStopRuntime -> {
+                        // 流式预览读本地文件头，导入读中央目录；两份清单的分类也必须一致。
+                        if (preview != null && runCatching { DataBackup.categoriesInStaged(it) }.getOrNull() != preview.categories) {
+                            onRejected("备份分类与确认内容不符，请重新选择")
+                        } else {
+                            importValidated(it)
+                        }
+                    }
                 }
             }
         }

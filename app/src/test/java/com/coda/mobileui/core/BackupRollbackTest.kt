@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
@@ -98,6 +99,310 @@ class BackupRollbackTest {
     }
 
     @Test
+    fun `backup waits for actual child exit and aborts on timeout even when isRunning is false`() {
+        val runtime = CoreRuntime(ctx)
+        val exited = CountDownLatch(1)
+        val waiting = CountDownLatch(1)
+        val child = object : Process() {
+            override fun destroy() = Unit
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+            override fun getInputStream() = ByteArrayInputStream(byteArrayOf())
+            override fun getErrorStream() = inputStream
+            override fun isAlive() = exited.count != 0L
+            override fun exitValue(): Int = if (isAlive) throw IllegalThreadStateException() else 0
+            override fun waitFor(): Int {
+                exited.await()
+                return 0
+            }
+            override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
+                if (timeout > 0L) waiting.countDown()
+                return exited.await(timeout, unit)
+            }
+        }
+        // 模拟 stopCore 已清掉 process、看门狗仍在等退出的窗口。
+        CoreRuntime::class.java.getDeclaredField("dying").apply { isAccessible = true }.set(runtime, child)
+        assertFalse(runtime.isRunning)
+        assertThrows(IllegalStateException::class.java) {
+            BackupTransaction.withActiveProcess { runtime.stopForBackup(0) }
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val snapshot = executor.submit<Boolean> { BackupTransaction.tryRun { runtime.stopForBackup() } }
+            assertTrue(waiting.await(5, TimeUnit.SECONDS))
+            assertFalse(snapshot.isDone)
+            exited.countDown()
+            assertTrue(snapshot.get(5, TimeUnit.SECONDS))
+        } finally {
+            exited.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `queued scheduler settlement drains before snapshot and late callbacks cannot reopen the database`() {
+        var queued: (() -> Unit)? = null
+        val settlement = File(ctx.filesDir, "settled")
+        assertTrue(BackupTransaction.submitAutomation(enqueue = { queued = it; true }) { settlement.writeText("done") })
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                BackupTransaction.withActiveProcess { BackupTransaction.quiesceAutomation(0) }
+            }
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                val started = CountDownLatch(1)
+                val snapshot = executor.submit<Boolean> {
+                    BackupTransaction.tryRun {
+                        started.countDown()
+                        BackupTransaction.quiesceAutomation()
+                        assertEquals("done", settlement.readText())
+                        assertFalse(BackupTransaction.submitAutomation { error("不能重新打开数据库") })
+                    }
+                }
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                assertFalse(snapshot.isDone)
+                checkNotNull(queued).invoke()
+                queued = null
+                assertTrue(snapshot.get(5, TimeUnit.SECONDS))
+            } finally {
+                executor.shutdownNow()
+            }
+        } finally {
+            queued?.invoke()
+        }
+        assertTrue(BackupTransaction.submitAutomation(enqueue = { it(); true }) {})
+    }
+
+    @Test
+    fun `startup services read restored switches instead of transient enabled settings`() {
+        val phone = ctx.getSharedPreferences("coda_phone_control", 0)
+        assertTrue(phone.edit().putBoolean("enabled", false).commit())
+        assertTrue(ctx.getSharedPreferences(prefName, 0).edit().putBoolean("web_ui_enabled", false).commit())
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
+        assertTrue(phone.edit().putBoolean("enabled", true).commit())
+        assertTrue(ctx.getSharedPreferences(prefName, 0).edit().putBoolean("web_ui_enabled", true).commit())
+        resetProcessCaches()
+        assertTrue(PhoneControl.isEnabled(ctx))
+        assertTrue(SettingsStore.get(ctx).webUiEnabled)
+        var checked = false
+        BackupRollback.withRecoveredSettings(ctx) {
+            checked = true
+            assertFalse(PhoneControl.isEnabled(ctx))
+            assertFalse(SettingsStore.get(ctx).webUiEnabled)
+        }
+        assertTrue(checked)
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `changing content provider is rejected before stop even when categories are unchanged`() {
+        val uri = Uri.parse("content://backup/changing")
+        fun serve(vararg entries: Pair<String, String>) {
+            val bytes = staged(*entries).use { it.file.readBytes() }
+            shadowOf(ctx.contentResolver).registerInputStream(uri, ByteArrayInputStream(bytes))
+        }
+        val settings = "prefs/$prefName.json" to "{}"
+        serve(settings)
+        val preview = checkNotNull(DataBackup.preview(ctx, uri))
+        assertEquals(setOf(BackupCategory.PREFS), preview.categories)
+        for (changed in listOf("files/extra" to "new", "prefs/extra.json" to "{}")) {
+            serve(settings, changed)
+            var rejected = false
+            assertTrue(BackupImportFlow.tryImport(ctx, uri, { rejected = true }, preview) { error("不能停机") })
+            assertTrue(rejected)
+        }
+        assertTrue(cachedImports().isEmpty())
+        staged(settings).use { pkg ->
+            val stable = Uri.fromFile(pkg.file)
+            val confirmed = checkNotNull(DataBackup.preview(ctx, stable))
+            var validated = false
+            assertTrue(BackupImportFlow.tryImport(ctx, stable, { error(it) }, confirmed) { validated = true })
+            assertTrue(validated)
+        }
+    }
+
+    @Test
+    fun `low import space rejects even a prefs first archive before writing anything`() {
+        val lowSpace = object : ContextWrapper(ctx) {
+            override fun getNoBackupFilesDir(): File = object : File(ctx.noBackupFilesDir.path) {
+                override fun getUsableSpace(): Long = 1024
+            }
+        }
+        setPref(key = "k", value = "before")
+        staged(
+            "prefs/$prefName.json" to """{"k":{"t":"s","v":"after"}}""",
+            "files/too-large" to "x".repeat(2048),
+        ).use { pkg ->
+            assertTrue(pkg.file.length() < lowSpace.noBackupFilesDir.usableSpace)
+            val outcome = BackupRollback.create(lowSpace, DataBackup.categoriesInStaged(pkg), DataBackup.declaredUncompressedBytes(pkg)!!)
+            assertEquals(BackupRollback.SkipCause.IMPORT_SPACE, (outcome as BackupRollback.Outcome.Skipped).cause)
+            assertNotNull(DataBackup.validateStaged(lowSpace, pkg))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(lowSpace, pkg) }
+            assertFalse(File(ctx.filesDir, "too-large").exists())
+            assertEquals("before", ctx.getSharedPreferences(prefName, 0).getString("k", null))
+        }
+    }
+
+    @Test
+    fun `link only categories appear in both streaming and staged preview`() {
+        val links = "files/linux/rootfs/bin/sh\t/bin/bash\ndatabases/alias\ttarget"
+        staged(BackupCategory.ENTRY_SYMLINKS to links).use { pkg ->
+            val expected = setOf(BackupCategory.ROOTFS, BackupCategory.DATABASES)
+            assertNull(DataBackup.validateStaged(ctx, pkg))
+            assertEquals(expected, DataBackup.categoriesInStaged(pkg))
+            assertEquals(expected, DataBackup.categoriesInStreaming(ctx, Uri.fromFile(pkg.file)))
+        }
+    }
+
+    @Test
+    fun `provider rename failure fails import and keeps the rollback point until a successful retry`() {
+        val target = ProviderStore.metaFileFor(ctx).apply { writeText("""{"providers":{"before":{}}}""") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Created)
+        // 目录作为目标可以在 root 下稳定地让 rename 失败，不依赖文件权限。
+        assertTrue(target.delete())
+        assertTrue(target.mkdir())
+        staged(BackupCategory.ENTRY_PROVIDER_META to """{"providers":{}}""").use {
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, it) }
+        }
+        assertTrue(BackupRollback.restore(ctx).isFailure)
+        BackupRollback.withRecoveredSettings(ctx) { error("恢复失败时不能启动服务") }
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(target.delete())
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("""{"providers":{"before":{}}}""", target.readText())
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `provider temp write failure cannot be reported as success`() {
+        val parent = ProviderStore.fileFor(ctx).parentFile!!
+        assertTrue(parent.delete())
+        parent.writeText("not a directory")
+        staged(BackupCategory.ENTRY_ASR_PROVIDERS to """{"providers":[]}""").use {
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, it) }
+        }
+        assertEquals("not a directory", parent.readText())
+    }
+
+    @Test
+    fun `invalid provider or preference is rejected before stopping writers or clearing any data`() {
+        val original = ProviderStore.fileFor(ctx).apply { writeText("original") }
+        setPref(key = "old", value = "keep")
+        val invalid = listOf(
+            BackupCategory.ENTRY_PROVIDER_CONFIG to "{",
+            BackupCategory.ENTRY_PROVIDER_CONFIG to """{"schemaVersion":1,"config":{}}""",
+            BackupCategory.ENTRY_PROVIDER_META to """{"providers":[]}""",
+            BackupCategory.ENTRY_ASR_PROVIDERS to """{"providers":[null]}""",
+            "prefs/$prefName.json" to "{",
+            "prefs/$prefName.json" to """{"k":true}""",
+            "prefs/$prefName.json" to """{"k":{"t":"unknown","v":1}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"b","v":"true"}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"i","v":2147483648}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"l","v":1.5}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"f","v":1e100}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"s","v":null}}""",
+            "prefs/$prefName.json" to """{"k":{"t":"set","v":["valid",123]}}""",
+        )
+        for (bad in invalid) {
+            staged("files/first.txt" to "new", bad).use { pkg ->
+                var rejected = false
+                assertTrue(BackupImportFlow.tryImport(ctx, Uri.fromFile(pkg.file), { rejected = true }) { error("停机: $bad") })
+                assertTrue("$bad", rejected)
+                assertTrue(runCatching { DataBackup.importStaged(ctx, pkg) }.isFailure)
+            }
+            assertFalse(File(ctx.filesDir, "first.txt").exists())
+            assertEquals("original", original.readText())
+            assertEquals("keep", ctx.getSharedPreferences(prefName, 0).getString("old", null))
+        }
+    }
+
+    @Test
+    fun `selected providers and prompts and all supported preference types still round trip`() {
+        val provider = ProviderStore.Provider("test", "test", "openai-chat-completions", "https://example.org", "secret", mutableListOf("m"))
+        val asr = provider.copy(id = "speech", kind = ProviderStore.ProviderKind.ASR)
+        assertTrue(ProviderStore.save(ctx, listOf(provider, asr)))
+        val files = listOf(ProviderStore.fileFor(ctx), ProviderStore.metaFileFor(ctx), ProviderStore.asrFileFor(ctx))
+        val original = files.associateWith { it.readText() }
+        val prompt = AgentPrompt.globalFile(ctx).apply {
+            parentFile!!.mkdirs()
+            writeText("saved prompt")
+        }
+        val prefs = ctx.getSharedPreferences(prefName, 0)
+        assertTrue(
+            prefs.edit().putString("s", "text").putInt("i", Int.MIN_VALUE).putLong("l", Long.MAX_VALUE)
+                .putBoolean("b", true).putFloat("f", 1.25f).putStringSet("set", setOf("one", "two")).commit(),
+        )
+        val values = prefs.all
+        val exported = File(ctx.cacheDir, "selected.zip")
+        val selected = setOf(BackupCategory.PROVIDERS, BackupCategory.PROMPTS, BackupCategory.PREFS)
+        DataBackup.export(ctx, Uri.fromFile(exported), selected)
+        files.forEach { it.writeText("changed") }
+        prompt.writeText("changed")
+        assertTrue(prefs.edit().clear().commit())
+        DataBackup.StagedPackage(exported).use {
+            assertEquals(selected, DataBackup.categoriesInStaged(it))
+            assertNull(DataBackup.validateStaged(ctx, it))
+            DataBackup.importStaged(ctx, it)
+        }
+        assertEquals(values, prefs.all)
+        assertEquals("saved prompt", prompt.readText())
+        original.forEach { (file, expected) -> assertEquals(expected, file.readText()) }
+    }
+
+    @Test
+    fun `malformed local providers never publish a rollback point which cannot pass restore preflight`() {
+        ProviderStore.fileFor(ctx).writeText("{}")
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Skipped)
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `metadata paths cannot overwrite dedicated providers and prompts`() {
+        val prompt = AgentPrompt.globalFile(ctx).apply {
+            parentFile!!.mkdirs()
+            writeText("untouched")
+        }
+        val path = "files/${prompt.relativeTo(ctx.filesDir).path}"
+        for (entry in listOf(BackupCategory.ENTRY_SYMLINKS to "$path\tother", BackupCategory.ENTRY_FILE_MODES to path)) {
+            staged("files/first" to "new", entry).use {
+                assertNotNull(DataBackup.validateStaged(ctx, it))
+                assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, it) }
+            }
+        }
+        assertFalse(File(ctx.filesDir, "first").exists())
+        assertEquals("untouched", prompt.readText())
+    }
+
+    @Test
+    fun `user files round trip excludes providers model secrets and private prompts even through legacy aliases`() {
+        val workspace = File(ctx.filesDir, "my-workspace").apply { mkdirs() }
+        Workspaces.select(ctx, workspace.absolutePath)
+        val privateFiles = listOf(
+            ProviderStore.fileFor(ctx), ProviderStore.metaFileFor(ctx), ProviderStore.asrFileFor(ctx),
+            File(ProviderStore.fileFor(ctx).path + ".corrupt"),
+            File(ctx.filesDir, "coda-bot-kernel/config/model_config.toml"),
+            AgentPrompt.globalFile(ctx), AgentPrompt.workspaceFile(ctx),
+        )
+        privateFiles.forEach { it.parentFile!!.mkdirs(); it.writeText("sentinel-secret") }
+        val ordinary = File(ctx.filesDir, "ordinary.txt").apply { writeText("before") }
+        val exported = File(ctx.cacheDir, "user.zip")
+        DataBackup.export(ctx, Uri.fromFile(exported), setOf(BackupCategory.USER_FILES))
+        ZipFile(exported).use { zip ->
+            for (entry in zip.entries()) {
+                assertFalse(entry.name, zip.getInputStream(entry).bufferedReader().use { it.readText() }.contains("sentinel-secret"))
+            }
+        }
+        privateFiles.forEach { it.writeText("untouched") }
+        ordinary.writeText("after")
+        DataBackup.StagedPackage(exported).use { DataBackup.importStaged(ctx, it) }
+        assertEquals("before", ordinary.readText())
+        val legacy = privateFiles.map { "files/${it.relativeTo(ctx.filesDir).path}" to "overwrite" }
+        staged("files/ordinary.txt" to "legacy", *legacy.toTypedArray()).use { DataBackup.importStaged(ctx, it) }
+        assertEquals("legacy", ordinary.readText())
+        privateFiles.forEach { assertEquals(it.path, "untouched", it.readText()) }
+    }
+
+    @Test
     fun `中途退出后仅清理本次导入新建的文件并恢复原有文件`() {
         val original = File(ctx.filesDir, "existing.txt").apply { writeText("before") }
         val created =
@@ -114,8 +419,8 @@ class BackupRollbackTest {
             "databases/new.db" to "new",
             "no-backup/new.txt" to "new",
             "prefs/new_pref.json" to """{"k":{"t":"s","v":"new"}}""",
-            // 末尾的偏好内容无法解析，模拟写了一半就退出；不执行即时回滚或 commit。
-            "prefs/broken.json" to "{",
+            // 中途原子替换目录失败，模拟写了一半就退出；不执行即时回滚或 commit。
+            "files/nested" to "cannot replace directory",
             "files/not-reached.txt" to "unread",
         ).use { staged ->
             assertNull(DataBackup.validateStaged(ctx, staged))
@@ -684,20 +989,26 @@ class BackupRollbackTest {
     }
 
     @Test
-    fun `空间不足时跳过建点且导入仍可继续`() {
+    fun `仅回滚点空间不足时跳过建点且导入仍可继续`() {
+        File(ctx.filesDir, "existing.txt").writeText("x".repeat(2048))
+        val limited = object : ContextWrapper(ctx) {
+            override fun getNoBackupFilesDir(): File = object : File(ctx.noBackupFilesDir.path) {
+                override fun getUsableSpace(): Long = 1024
+            }
+        }
         staged("files/new.txt" to "new").use { staged ->
             val point =
                 BackupRollback.create(
-                    ctx,
+                    limited,
                     DataBackup.categoriesInStaged(staged),
-                    importBytes = ctx.noBackupFilesDir.usableSpace + 1024L * 1024 * 1024,
+                    importBytes = DataBackup.declaredUncompressedBytes(staged)!!,
                 )
             assertTrue(point is BackupRollback.Outcome.Skipped)
             assertEquals(BackupRollback.SkipCause.OTHER, (point as BackupRollback.Outcome.Skipped).cause)
             assertTrue(point.reason.contains("可用空间"))
             assertTrue(point.reason.contains("无法自动回滚"))
             assertFalse(BackupRollback.isPendingRetryable(ctx))
-            assertEquals(1, DataBackup.importStaged(ctx, staged))
+            assertEquals(1, DataBackup.importStaged(limited, staged))
         }
         assertFalse(BackupRollback.recoverPending(ctx))
         assertEquals("new", File(ctx.filesDir, "new.txt").readText())

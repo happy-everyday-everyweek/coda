@@ -25,7 +25,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
  * ## 约束（issue 明确要求）
  *
  * - 回滚点会占双倍存储，**必须在界面上说清**；
- * - 空间不足时优雅跳过而不是失败：没有回滚点也应当允许导入，只是要如实告知；
+ * - 仅回滚点放不下时跳过并告知；连导入本身都放不下则必须在写入前中止；
  * - 不写进包格式：`SCHEMA` 不变，回滚点是纯运行时机制；
  * - 导入成功后删除，失败恢复后也删除（留着只会在下次导入前被覆盖）。
  */
@@ -68,7 +68,7 @@ internal object BackupRollback {
         ) : Outcome
 
         /**
-         * 没有建点，但导入可以继续。
+         * 没有建点。仅 [SkipCause.OTHER] 允许继续导入。
          *
          * [reason] 必须能解释「为什么没有」以及「失败后不能回滚」——
          * 用户需要在按下确认前就知道这一点。
@@ -87,8 +87,20 @@ internal object BackupRollback {
         /** 存在上一次未消费的回滚点：必须先重启完成自动恢复，本次不能再导入。 */
         PENDING_POINT,
 
-        /** 其他原因（体积超限、可用空间不足、写入失败等）：可以继续，只是不能自动回滚。 */
+        /** 即使不建回滚点也放不下导入数据，必须中止。 */
+        IMPORT_SPACE,
+
+        /** 其他原因（回滚点体积超限、写入失败等）：可以继续，只是不能自动回滚。 */
         OTHER,
+    }
+
+    internal fun importSpaceProblem(ctx: Context, bytes: Long): String? {
+        val free = runCatching { ctx.noBackupFilesDir.usableSpace }.getOrDefault(0L)
+        return if (bytes > free) {
+            "可用空间 ${DataBackup.formatBytes(free)} 不足导入所需 ${DataBackup.formatBytes(bytes)}"
+        } else {
+            null
+        }
     }
 
     private fun rollbackDir(ctx: Context): File = File(ctx.noBackupFilesDir, DIR_NAME)
@@ -181,6 +193,7 @@ internal object BackupRollback {
                 Unit
             }
         }
+        importSpaceProblem(ctx, importBytes)?.let { return Outcome.Skipped(it, SkipCause.IMPORT_SPACE) }
         // 先按分类估算体积，超上限就不必真的写一遍再删。
         //
         // 估算失败必须**跳过建点**（fail-closed）：把异常吞成空表会让 estimated 变成 0，
@@ -457,6 +470,17 @@ internal object BackupRollback {
 
     private fun commitFile(ctx: Context): File = File(pointDir(ctx), COMMIT_NAME)
 
+    /** 仅供后台自动启动服务。读开关和启服务不能夹在导入、回滚之间，也不能使用中断时的临时开关。 */
+    fun withRecoveredSettings(ctx: Context, startIfEnabled: () -> Unit) {
+        BackupTransaction.withActiveProcess {
+            when (pointState(ctx)) {
+                PointState.None, PointState.Committed -> startIfEnabled()
+                PointState.Pending -> if (recoverPending(ctx)) startIfEnabled()
+                PointState.Incomplete, is PointState.Manual -> AppLog.w(TAG, "回滚点不可用，跳过服务自动启动")
+            }
+        }
+    }
+
     /**
      * 启动时恢复未完成的导入（#1107）。
      *
@@ -464,8 +488,8 @@ internal object BackupRollback {
      * 但没有任何进程会去用它。这里在核心启动**之前**跑一次恢复，
      * 让重启后的数据回到导入前。
      *
-     * 必须在核心读到用户数据之前调用：`CoreRuntime.start` 的后台线程开头，
-     * 它本来就排在拉起内核之前，是唯一不需要新增同步机制的位置。
+     * 必须在核心读到用户数据之前调用。核心和可选服务都在后台持同一把事务锁，
+     * 先到者完成恢复，之后才能读取服务开关、拉起进程。
      *
      * 失败时保留回滚点，下次启动再试——删掉它等于放弃唯一一份可恢复的数据。
      */
@@ -500,6 +524,7 @@ internal object BackupRollback {
                 Unit
             }
         }
+        BackupTransaction.quiesceAutomation()
         val restoredCategories = categories(ctx)
         AppLog.i(TAG, "检测到未完成的导入（覆盖 ${restoredCategories.size} 类），开始回滚")
         val result = restore(ctx)
