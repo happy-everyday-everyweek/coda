@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
+import java.math.BigDecimal
 
 class ProviderRestoreSchemaTest {
     private val payload = JSONObject(
@@ -23,6 +24,27 @@ class ProviderRestoreSchemaTest {
         config.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0)
             .getJSONObject("config").put("optionSpecs", specs)
         ProviderRestoreSchema.validate(payload)
+    }
+
+    @Test
+    fun `token limits and context windows must be exact positive safe integers`() {
+        val model =
+            config
+                .getJSONObject("modelConfigRules")
+                .getJSONArray("providerModelRules")
+                .getJSONObject(0)
+                .getJSONObject("config")
+        val properties = JSONObject()
+        val limit = JSONObject()
+        model.put("properties", properties).put("optionSpecs", JSONObject().put("maxOutputTokens", limit))
+        for ((target, name) in listOf(properties to "contextWindow", limit to "max")) {
+            for (bad in listOf(0, -1, 1.5, 9_007_199_254_740_993L, BigDecimal("1.00000000000000001"))) {
+                target.put(name, bad)
+                assertThrows("$name: $bad", IllegalStateException::class.java) { ProviderRestoreSchema.validate(payload) }
+            }
+            target.put(name, 9_007_199_254_740_991L)
+            ProviderRestoreSchema.validate(payload)
+        }
     }
 
     @Test
