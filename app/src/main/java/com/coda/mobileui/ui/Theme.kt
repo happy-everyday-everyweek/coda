@@ -3,16 +3,18 @@ package com.coda.mobileui.ui
 import android.content.Context
 import android.util.TypedValue
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.dimensionResource
 import androidx.core.content.ContextCompat
 import com.coda.mobileui.PaletteColors
+import com.coda.mobileui.R
 import com.coda.palette.SeedPalette
 import androidx.appcompat.R as AppCompatR
 import com.google.android.material.R as MaterialR
@@ -36,8 +38,23 @@ fun CodaTheme(content: @Composable () -> Unit) {
     // 种子色/配色风格变化由 BaseActivity 在 onCreate 中 activate 后 recreate() 触发新组合，
     // 因此这里以 (context, dark) 为键即可；若未来有非重建路径修改 PaletteState，需补修订号键。
     val scheme = remember(context, dark) { codaColorScheme(context, dark) }
+    // Material 卡片、气泡和独立浮层与已有的显式圆角用同一套尺寸资源。
+    val small = dimensionResource(R.dimen.corner_small)
+    val card = dimensionResource(R.dimen.corner_card)
+    val bubble = dimensionResource(R.dimen.corner_bubble)
+    val panel = dimensionResource(R.dimen.corner_panel)
+    val shapes =
+        remember(small, card, bubble, panel) {
+            Shapes(
+                small = RoundedCornerShape(small),
+                medium = RoundedCornerShape(card),
+                large = RoundedCornerShape(bubble),
+                extraLarge = RoundedCornerShape(panel),
+            )
+        }
     MaterialTheme(
         colorScheme = scheme,
+        shapes = shapes,
         typography = CodaTypography,
         content = content,
     )
@@ -141,10 +158,9 @@ private fun paletteColorScheme(
         outline = Color(palette.outline),
         outlineVariant = Color(palette.outlineVariant),
         scrim = Color.Black,
-        // SeedPalette 没有这两个角色，近似映射：深色下 surfaceBright 应比 surface 更亮、
-        // surfaceDim 应最暗（与 DarkFallbacks 的口径一致），浅色下反之（OCR medium）。
-        surfaceBright = Color(if (dark) palette.surfaceContainerHigh else palette.surface),
-        surfaceDim = Color(if (dark) palette.surface else palette.surfaceContainer),
+        // 种子色没有 bright/dim，取同一色板的两端，避免亮/暗表面反而落在容器层级中间。
+        surfaceBright = Color(if (dark) palette.surfaceContainerHighest else palette.surface),
+        surfaceDim = Color(if (dark) palette.surface else palette.surfaceContainerHighest),
         surfaceContainer = Color(palette.surfaceContainer),
         surfaceContainerHigh = Color(palette.surfaceContainerHigh),
         surfaceContainerHighest = Color(palette.surfaceContainerHighest),
