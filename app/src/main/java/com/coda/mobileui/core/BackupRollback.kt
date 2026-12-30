@@ -51,6 +51,8 @@ internal object BackupRollback {
     private const val WORKSPACE_ROOT = "workspaceRoot"
     private const val BOUNDED_TEXT = "boundedText"
     private const val VALIDATED_PROVIDERS = "validatedProviders"
+    private const val VALIDATED_PROVIDERS_VERSION = "validatedProvidersVersion"
+    private const val CURRENT_VALIDATED_PROVIDERS_VERSION = 1
 
     /**
      * 回滚点体积上限。
@@ -290,6 +292,7 @@ internal object BackupRollback {
                     .put("categories", BackupCategory.toJson(willRestore))
                     .put(BOUNDED_TEXT, true)
                     .put(VALIDATED_PROVIDERS, true)
+                    .put(VALIDATED_PROVIDERS_VERSION, CURRENT_VALIDATED_PROVIDERS_VERSION)
                     .put(WORKSPACE_ROOT, workspacePrompt?.parent)
                     .toString(),
             )
@@ -374,7 +377,14 @@ internal object BackupRollback {
         // 新点已在写出时限长，不必每次查状态都扫描中央目录。缺少工作区的点仍须查删除清单。
         val unpinned = BackupCategory.PROMPTS in covered && meta.isNull(WORKSPACE_ROOT)
         // boundedText 版仍可能留下缺少模型规则、含重复 ID 的旧点；它们永远过不了恢复预检。
-        val uncheckedProviders = BackupCategory.PROVIDERS in covered && !meta.optBoolean(VALIDATED_PROVIDERS)
+        // `validatedProviders=true` 是旧版的布尔标记，不能证明它经过当前严格
+        // schema。只有带当前版本号的新点可以直接进入可重试状态；旧点先核对，
+        // 确定无效的转成人工恢复，读盘失败仍保留为可重试的 Pending。
+        val validatedProvidersVersion = meta.optInt(VALIDATED_PROVIDERS_VERSION, 0)
+        val uncheckedProviders =
+            BackupCategory.PROVIDERS in covered &&
+                (!meta.optBoolean(VALIDATED_PROVIDERS) ||
+                    validatedProvidersVersion != CURRENT_VALIDATED_PROVIDERS_VERSION)
         if (unpinned || uncheckedProviders || !meta.optBoolean(BOUNDED_TEXT)) {
             try {
                 DataBackup.legacyRollbackProblem(file, if (unpinned) journalFile(ctx) else null)?.let {

@@ -282,9 +282,14 @@ object DataBackup {
                 // Linux 根文件系统里大量工具是链接，复制会让备份膨胀且丢语义，
                 // 所以单独记下链接目标，恢复时重建。
                 if (isSymlink(file)) {
-                    runCatching { Os.readlink(file.absolutePath) }.getOrNull()?.let {
-                        symlinks += entry to it
-                    }
+                    runCatching { Os.readlink(file.absolutePath) }
+                        .recoverCatching { Files.readSymbolicLink(file.toPath()).toString() }
+                        .getOrNull()?.let { target ->
+                            // 链接清单是一份按行编码的文本；控制字符会改变清单结构，
+                            // 而用户文件下的绝对目标无法在恢复根内重建。只收集与恢复
+                            // 预检同口径的目标，避免把必然无法恢复的点发布出去。
+                            if (isSafeSymlinkTarget(ctx, entry, target)) symlinks += entry to target
+                        }
                     return
                 }
                 if (file.isFile) {
@@ -340,11 +345,13 @@ object DataBackup {
             val keptLinks =
                 symlinks.filter { (path, target) ->
                     if (!BackupCategory.shouldExport(path, selected)) return@filter false
+                    // 发布前再核对一次（链接可能来自不同的收集路径）：控制字符、
+                    // 非 rootfs 绝对目标和宿主绝对路径都不能进入可恢复的包。
+                    if (!isSafeSymlinkTarget(ctx, path, target)) return@filter false
                     // 目标也要过滤（OCR #823）：保留的链接指向未导出分类会重建
                     // 悬空链接。相对目标按链接自身包路径解析后必须仍在导出集合里；
-                    // 绝对系统目标（rootfs 内）按原样保留，但指向宿主私有目录/外部
-                    // 存储的绝对目标导入端必拒，这里也不导出。
-                    if (target.startsWith("/")) return@filter !isHostAbsoluteLink(ctx, target)
+                    // rootfs 内的绝对系统目标（如 /bin/sh）按原样保留。
+                    if (target.startsWith("/")) return@filter true
                     val parent = path.substringBeforeLast('/', "")
                     val joined = if (parent.isEmpty()) target else "$parent/$target"
                     val resolved = TarListing.normalizePath(joined)
@@ -778,22 +785,10 @@ object DataBackup {
                     // Linux rootfs 里的系统链接可以是绝对路径（如 /bin/sh），不能一概拒绝；
                     // 相对链接若越出自己的恢复根目录则拒绝。绝对目标只允许系统路径。
                     val link = parts[1]
-                    if (link.startsWith("/")) {
-                        if (link.contains('\u0000') || link.split('/').contains("..")) {
-                            throw IllegalStateException("链接目标非法")
-                        }
-                        // 绝对目标只对 Linux rootfs 有意义（proot 按 guest 根重解析，
-                        // OCR #823）：files/、databases/、no-backup/ 下的绝对链接会
-                        // 指向恢复根之外，后续文件操作或内核可能跟随它。
-                        if (!parts[0].startsWith(BackupCategory.ROOTFS_PREFIX)) {
-                            throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
-                        }
-                        // 宿主侧跟随该链接会越出 rootfs（OCR #823）：宿主私有目录与
-                        // 外部存储的绝对路径在 guest 根里没有意义，直接拒绝。
-                        if (isHostAbsoluteLink(ctx, link)) {
-                            throw IllegalStateException("链接目标指向宿主路径")
-                        }
-                    } else {
+                    if (!isSafeSymlinkTarget(ctx, parts[0], link)) {
+                        throw IllegalStateException("链接目标非法")
+                    }
+                    if (!link.startsWith("/")) {
                         val base = destination.first.canonicalFile
                         val resolved = File(File(base, destination.second).parentFile, link).canonicalFile
                         if (!inside(resolved, base)) throw IllegalStateException("链接目标越出恢复目录")
@@ -854,6 +849,25 @@ object DataBackup {
                 null
             }
         }
+
+    /**
+     * 链接目标的发布/恢复共同校验。
+     *
+     * symlinks.txt 是按行编码的文本，任何 ISO 控制字符（尤其 CR/LF）都会让
+     * 清单在恢复时分裂成不同条目。绝对目标只在 Linux rootfs 的 guest 根下有
+     * 语义；宿主私有目录和外部存储路径即使落在 rootfs 链接项下也不能跟随。
+     */
+    private fun isSafeSymlinkTarget(
+        ctx: Context,
+        entry: String,
+        target: String,
+    ): Boolean {
+        if (target.any { Character.isISOControl(it) }) return false
+        if (!target.startsWith("/")) return true
+        if (!entry.startsWith(BackupCategory.ROOTFS_PREFIX)) return false
+        if (target.split('/').any { it == ".." }) return false
+        return !isHostAbsoluteLink(ctx, target)
+    }
 
     private fun inside(
         target: File,
@@ -1234,10 +1248,8 @@ object DataBackup {
     private fun isSymlink(file: File): Boolean =
         runCatching {
             OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
-        }.recoverCatching {
-            java.nio.file.Files
-                .isSymbolicLink(file.toPath())
-        }.getOrDefault(false)
+        }.getOrDefault(false) ||
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
 
     /** 重建符号链接。清单里的路径以 files/、databases/ 或 no-backup/ 开头。 */
     private fun restoreSymlinks(
@@ -1260,15 +1272,8 @@ object DataBackup {
             if (!inside(parent, base)) throw IllegalStateException("链接路径越界")
             val linkTarget = File(parent, link).canonicalFile
             if (!link.startsWith("/") && !inside(linkTarget, base)) throw IllegalStateException("链接目标越界")
-            if (link.startsWith("/") && (link.contains('\u0000') || link.split('/').contains(".."))) {
+            if (!isSafeSymlinkTarget(ctx, entry, link)) {
                 throw IllegalStateException("链接目标非法")
-            }
-            // 与 validatePackage 同口径（OCR #823）：绝对目标只允许 rootfs 子树。
-            if (link.startsWith("/") && !entry.startsWith(BackupCategory.ROOTFS_PREFIX)) {
-                throw IllegalStateException("绝对链接目标只允许在 Linux rootfs 内")
-            }
-            if (link.startsWith("/") && isHostAbsoluteLink(ctx, link)) {
-                throw IllegalStateException("链接目标指向宿主路径")
             }
             journal?.recordNew(entry, raw)
             raw.parentFile?.mkdirs()
