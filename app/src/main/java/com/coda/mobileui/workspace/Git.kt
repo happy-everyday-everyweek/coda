@@ -776,9 +776,9 @@ object Git {
         // 读出目标分支和目标 HEAD，不能只靠 MERGE_HEAD 认领一次合并：同一来源提交
         // 可以在另一个分支、或目标 HEAD 已变化后重新发起。所有写操作都用这组身份在
         // 仓库锁内复核，旧页面因此不会碰到新合并的索引或工作区。
-        val targetHeadResult = run(env, root, listOf("rev-parse", "HEAD"))
-        // 未诞生分支没有 HEAD，但仍然是合法的普通提交状态；只有真正存在 MERGE_HEAD
-        // 时才要求目标 HEAD 可读（合并不可能从无父提交开始）。
+        // 未诞生分支允许首次普通提交，但不能完成合并。精确查找 HEAD 引用，
+        // 避免 rev-parse HEAD 在没有目标提交时返回同名文件或标签。
+        val targetHeadResult = run(env, root, listOf("show-ref", "--verify", "--hash", "HEAD"))
         val targetHead = targetHeadResult.data().trim().ifEmpty { null }
         val target = branchOrNull(env, root)
         // 同时取对象和完整引用名；只有工作树的 MERGE_HEAD 才是合并，不能把同名 tag 或分支

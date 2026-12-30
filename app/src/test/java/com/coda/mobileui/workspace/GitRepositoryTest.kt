@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -123,10 +124,26 @@ class GitRepositoryTest {
     @Test
     fun firstCommitIsAlsoScopedToTheWorkspace() {
         git("checkout", "--orphan", "new-branch")
+        val index = git("ls-files", "--stage", "sibling")
         val result = Git.commitAll(env, project, "first")
         assertTrue(result.output, result.ok)
+        assertEquals("", git("log", "-1", "--format=%P"))
         assertEquals("project/a", git("ls-tree", "-r", "--name-only", "HEAD"))
+        assertEquals(index, git("ls-files", "--stage", "sibling"))
         assertEquals("A  sibling", git("status", "--porcelain"))
+    }
+
+    @Test
+    fun fileNamedHeadCannotAuthorizeMergeOnUnbornBranch() {
+        git("checkout", "--orphan", "new-branch")
+        File(project, "HEAD").writeText("not a ref\n")
+        // 模拟残留的合并元数据；缺少真正的目标提交时不能提交整个索引。
+        File(repo, ".git/MERGE_HEAD").writeText(git("rev-parse", "main") + "\n")
+        File(repo, ".git/MERGE_MSG").writeText("stale merge\n")
+        val before = git("status", "--porcelain")
+        assertNull(Git.mergeStateOrNull(env, project))
+        assertFalse(Git.commitMerge(env, project).ok)
+        assertEquals(before, git("status", "--porcelain"))
     }
 
     @Test
