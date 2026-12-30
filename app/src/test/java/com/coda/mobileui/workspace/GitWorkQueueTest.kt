@@ -9,6 +9,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
@@ -48,6 +49,76 @@ class GitWorkQueueTest {
         } finally {
             if (process.isAlive) process.destroyForcibly()
         }
+    }
+
+    /** 持有第一把锁时再让另一线程尝试进入；释放后它必须能完成。 */
+    private fun assertLocking(
+        holder: File,
+        contender: File,
+        shared: Boolean,
+        whileHeld: () -> Unit = {},
+    ) {
+        val started = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val hold = Git.serialized(holder) {
+                whileHeld()
+                val compete = Git.serialized(contender) { entered.countDown() }
+                val task = worker.submit {
+                    started.countDown()
+                    compete()
+                }
+                assertTrue(started.await(5, SECONDS))
+                if (shared) {
+                    assertFalse("同一仓库的操作发生了交叉", entered.await(1, SECONDS))
+                } else {
+                    assertTrue("独立仓库的操作被阻塞", entered.await(5, SECONDS))
+                }
+                task
+            }
+            hold().get(5, SECONDS)
+            assertEquals(0L, entered.count)
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `主仓库与异地 linked worktree 的子目录共享锁`() {
+        val main = temp.newFolder("main repo")
+        git(main, "init", "-b", "main")
+        git(main, "commit", "--allow-empty", "-m", "base")
+        val linked = File(temp.newFolder("elsewhere"), "linked")
+        git(main, "worktree", "add", "--detach", linked.path)
+        val sub = File(linked, "sub").apply { mkdir() }
+
+        assertLocking(main, sub, shared = true)
+    }
+
+    @Test
+    fun `父仓库与嵌套的独立仓库可以并行`() {
+        val outer = temp.newFolder("outer")
+        git(outer, "init")
+        val inner = temp.newFolder("outer", "inner")
+        git(inner, "init")
+
+        assertLocking(outer, temp.newFolder("outer", "inner", "src"), shared = false)
+    }
+
+    @Test
+    fun `工作树的规范路径与符号链接共享锁`() {
+        val repo = temp.newFolder("repo")
+        git(repo, "init")
+        val alias = Files.createSymbolicLink(temp.root.toPath().resolve("alias"), repo.toPath())
+
+        assertLocking(repo.canonicalFile, alias.toFile(), shared = true)
+    }
+
+    @Test
+    fun `首次初始化创建 git 目录前后共享锁`() {
+        val repo = temp.newFolder("repo")
+        assertLocking(repo, repo, shared = true) { git(repo, "init") }
     }
 
     @Test

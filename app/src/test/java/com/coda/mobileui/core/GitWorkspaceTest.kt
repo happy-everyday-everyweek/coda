@@ -59,6 +59,17 @@ class GitWorkspaceTest {
     }
 
     @Test
+    fun commonDirResolvesRelativeGitfileAndAbsoluteCommonDirectory() {
+        val main = File(tmp, "main/.git")
+        val admin = File(main, "worktrees/linked").apply { mkdirs() }
+        File(admin, "commondir").writeText("${main.absolutePath}\n")
+        val linked = File(tmp, "linked").apply { mkdirs() }
+        File(linked, ".git").writeText("gitdir: ${admin.relativeTo(linked).path}\r\n")
+
+        assertEquals(main.canonicalFile, GitWorkspace.commonDir(linked)?.canonicalFile)
+    }
+
+    @Test
     fun directoryOutsideAnyRepositoryHasNoInfo() {
         val outside = File(tmp, "outside")
         outside.mkdirs()
@@ -87,5 +98,8 @@ class GitWorkspaceTest {
         val info = GitWorkspace.inspect(nested.path)
         assertEquals(repo.absolutePath, info?.root)
         assertEquals("acme", info?.owner)
+        assertEquals(File(repo, ".git"), GitWorkspace.commonDir(nested))
+        File(nested, ".git").writeText("gitdir: missing\n")
+        assertEquals(File(repo, ".git"), GitWorkspace.commonDir(nested))
     }
 }
