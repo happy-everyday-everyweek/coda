@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_category_search">Search settings categories</string>
+    <string name="settings_category_clear">Clear search</string>
+    <string name="settings_category_empty">No matching categories. Try a different search.</string>
+    <string name="settings_category_results">Matching categories: %1$d</string>
+</resources>

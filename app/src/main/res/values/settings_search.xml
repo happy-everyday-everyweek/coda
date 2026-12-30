@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_category_search">搜索设置分类</string>
+    <string name="settings_category_clear">清空搜索</string>
+    <string name="settings_category_empty">未找到匹配的分类，请尝试其他关键词</string>
+    <string name="settings_category_results">找到 %1$d 个分类</string>
+</resources>

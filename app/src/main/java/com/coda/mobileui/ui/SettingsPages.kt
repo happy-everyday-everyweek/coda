@@ -1,8 +1,16 @@
 package com.coda.mobileui.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,52 +24,150 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.coda.mobileui.Motion
 import com.coda.mobileui.PaletteStyleLabels
+import com.coda.mobileui.R
 import com.coda.mobileui.bottomSafeInsetPx
 import com.coda.mobileui.topSafeInsetPx
 import com.coda.palette.PaletteStyle
 
-// 设置二级页与设置弹卡里共用的 Compose 小组件（#1136）。
+// 设置首页、二级页与弹卡里共用的 Compose 小组件（#1136）。
 //
 // 这些组件对应 View 时代 SettingsDetailActivity 里反复手搓的
 // sheetBodyText / sheetSectionLabel / sheetWideButton / EditText / CheckBox：
 // 统一收口后，弹卡内容块只写业务文案与回调，版式与颜色都跟随 MaterialTheme。
 
-/** 弹卡正文（旧 `sheetBodyText`）：13sp、onSurfaceVariant、上下 2dp。 */
+/** 首页就地筛选，清除和系统返回不触发页面跳转。 */
+@Suppress("FunctionName")
+@Composable
+internal fun SettingsSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    resultCount: Int,
+    modifier: Modifier = Modifier,
+) {
+    val focus = LocalFocusManager.current
+    val colors = MaterialTheme.colorScheme
+    val hint = stringResource(R.string.settings_category_search)
+    BackHandler(enabled = query.isNotEmpty()) {
+        focus.clearFocus()
+        onQueryChange("")
+    }
+    Column(modifier) {
+        TextField(
+            value = query,
+            onValueChange = onQueryChange,
+            singleLine = true,
+            shape = CircleShape,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = hint },
+            placeholder = { Text(hint) },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+            colors =
+                TextFieldDefaults.colors(
+                    focusedContainerColor = colors.surfaceContainerHigh,
+                    unfocusedContainerColor = colors.surfaceContainer,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    focusedLeadingIconColor = colors.primary,
+                ),
+            leadingIcon = { Icon(painterResource(R.drawable.ic_search), contentDescription = null) },
+            trailingIcon = {
+                AnimatedVisibility(
+                    visible = query.isNotEmpty(),
+                    enter = fadeIn(tween(Motion.QUICK.toInt(), easing = MotionM3)),
+                    exit = fadeOut(tween(Motion.QUICK.toInt(), easing = MotionM3)),
+                ) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(painterResource(R.drawable.ic_close_lucide), stringResource(R.string.settings_category_clear))
+                    }
+                }
+            },
+        )
+        AnimatedVisibility(
+            visible = query.isNotBlank(),
+            enter = expandVertically(tween(Motion.QUICK.toInt(), easing = MotionM3), expandFrom = Alignment.Top),
+            exit = shrinkVertically(tween(Motion.QUICK.toInt(), easing = MotionM3), shrinkTowards = Alignment.Top),
+        ) {
+            Text(
+                text =
+                    if (resultCount == 0) {
+                        stringResource(R.string.settings_category_empty)
+                    } else {
+                        stringResource(R.string.settings_category_results, resultCount)
+                    },
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier =
+                    Modifier
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 12.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
+
+/** 弹卡正文。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 fun SettingsSheetBody(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    SettingsSheetText(text = text, modifier = modifier.padding(vertical = 2.dp))
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.padding(vertical = 2.dp),
+    )
 }
 
-/** 弹卡里可定制的文字：颜色 / 字号 / 字重由调用方指定，默认沿用正文口径。 */
+/** 弹卡里可定制的文字：颜色 / 字号 / 字重由调用方指定。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 fun SettingsSheetText(
@@ -80,18 +186,19 @@ fun SettingsSheetText(
     )
 }
 
-/** 弹卡小标题（旧 `sheetSectionLabel`）：13sp 中等字重、上 14dp 下 6dp。 */
+/** 弹卡小标题与页面分组共用标题层级。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 fun SettingsSheetSection(text: String) {
-    SettingsSheetText(
+    Text(
         text = text,
-        fontWeight = FontWeight.Medium,
-        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleSmall,
+        modifier = Modifier.padding(top = 16.dp, bottom = 8.dp).semantics { heading() },
     )
 }
 
-/** 弹卡内整行按钮（旧 `sheetWideButton`）；danger 时文字用主题错误色。 */
+/** 危险操作使用成对的容器和文字色，避免在主色按钮上叠加低对比的红字。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 fun SettingsSheetButton(
@@ -102,12 +209,18 @@ fun SettingsSheetButton(
 ) {
     Button(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth().padding(top = 6.dp),
+        modifier = modifier.fillMaxWidth().padding(top = 8.dp),
+        colors =
+            if (danger) {
+                ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            } else {
+                ButtonDefaults.buttonColors()
+            },
     ) {
-        Text(
-            text = label,
-            color = if (danger) MaterialTheme.colorScheme.error else Color.Unspecified,
-        )
+        Text(label)
     }
 }
 
@@ -121,7 +234,7 @@ fun SettingsSheetOutlinedButton(
 ) {
     OutlinedButton(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth().padding(top = 6.dp),
+        modifier = modifier.fillMaxWidth().padding(top = 8.dp),
     ) {
         Text(label)
     }
@@ -145,25 +258,57 @@ fun SettingsSheetCheckbox(
             modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .clickable { onCheckedChange(!checked) },
+                .clip(MaterialTheme.shapes.medium)
+                .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(checked = checked, onCheckedChange = null)
         Text(
             text = label,
             color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 14.sp,
-            modifier = Modifier.padding(start = 4.dp),
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.padding(start = 12.dp),
         )
     }
 }
 
-/**
- * 弹卡内单选列表项（旧 sheetPickList 的 TextView 行）。
- *
- * 选中项用主题主色，其余用 onSurfaceVariant；上下 14dp、左右 2dp 内距沿用旧版。
- */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+/** 弹卡单选项与配色预览共享选中反馈，占位固定，打勾不挤动文案。 */
+@Suppress("FunctionName")
+@Composable
+private fun SheetChoice(
+    selected: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val background by animateColorAsState(
+        if (selected) colors.secondaryContainer else Color.Transparent,
+        animationSpec = tween(Motion.QUICK.toInt(), easing = MotionM3),
+        label = "settingsSheetChoice",
+    )
+    Row(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.medium)
+                .background(background)
+                .selectable(selected, role = Role.RadioButton, onClick = onClick)
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.weight(1f)) { content() }
+        Box(Modifier.padding(start = 12.dp).size(24.dp)) {
+            if (selected) {
+                Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = colors.onSecondaryContainer)
+            }
+        }
+    }
+}
+
+@Suppress("FunctionName")
 @Composable
 fun SettingsSheetPickRow(
     label: String,
@@ -171,31 +316,44 @@ fun SettingsSheetPickRow(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    Text(
-        text = label,
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        fontSize = 16.sp,
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(horizontal = 2.dp, vertical = 14.dp),
-    )
+    SheetChoice(selected, modifier, onClick) {
+        Text(
+            text = label,
+            color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+    }
 }
 
-/** 弹卡内错误提示（旧 EditText.error 的替代）：主题错误色 13sp。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+/** 表单错误出现时就地展开，读屏服务可直接获知，无需移走输入框焦点。 */
+@Suppress("FunctionName")
 @Composable
 fun SettingsSheetError(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    Text(
-        text = text,
-        color = MaterialTheme.colorScheme.error,
-        fontSize = 13.sp,
+    AnimatedVisibility(
+        visibleState = remember { MutableTransitionState(false).apply { targetState = true } },
+        enter =
+            fadeIn(tween(Motion.QUICK.toInt(), easing = MotionM3)) +
+                expandVertically(tween(Motion.STANDARD.toInt(), easing = MotionM3), expandFrom = Alignment.Top),
         modifier = modifier,
-    )
+    ) {
+        Text(
+            text = text,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.errorContainer, MaterialTheme.shapes.medium)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .semantics {
+                        liveRegion = LiveRegionMode.Polite
+                        error(text)
+                    },
+        )
+    }
 }
 
 /**
@@ -222,11 +380,13 @@ fun SettingsSheetField(
         onValueChange = onValueChange,
         modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
         enabled = enabled,
-        placeholder = {
+        shape = MaterialTheme.shapes.medium,
+        label =
             if (placeholder.isNotEmpty()) {
-                Text(text = placeholder)
-            }
-        },
+                { Text(text = placeholder) }
+            } else {
+                null
+            },
         singleLine = singleLine,
         minLines = if (singleLine) 1 else minLines,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
@@ -249,7 +409,10 @@ fun SettingsAccentSwatch(
     onClick: () -> Unit,
 ) {
     val shape = CircleShape
+    // 黑、白与色块的对比度在相对亮度约 0.179 时相同，取对比度更高的那一个。
+    val ink = if (Color(color).luminance() > 0.179f) Color.Black else Color.White
     Box(
+        contentAlignment = Alignment.Center,
         modifier =
             modifier
                 .padding(8.dp)
@@ -260,11 +423,13 @@ fun SettingsAccentSwatch(
                     if (selected) {
                         Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, shape)
                     } else {
-                        Modifier
+                        Modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
                     },
-                ).clickable(onClick = onClick)
+                ).selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
                 .semantics { this.contentDescription = contentDescription },
-    )
+    ) {
+        if (selected) Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = ink)
+    }
 }
 
 /**
@@ -282,33 +447,22 @@ fun SettingsPaletteStyleRow(
     onClick: () -> Unit,
 ) {
     val palette = rememberSeedPalette(seed = seed, style = style)
-    Row(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(horizontal = 4.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PaletteSwatch(palette = palette, modifier = Modifier.size(44.dp))
-        Column(modifier = Modifier.padding(start = 14.dp).weight(1f)) {
-            Text(
-                text = PaletteStyleLabels.name(style),
-                color = MaterialTheme.colorScheme.onSurface,
-                fontSize = 16.sp,
-            )
-            Text(
-                text = PaletteStyleLabels.description(style),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 12.sp,
-            )
+    SheetChoice(selected, modifier, onClick) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            PaletteSwatch(palette = palette, modifier = Modifier.size(44.dp))
+            Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
+                Text(
+                    text = PaletteStyleLabels.name(style),
+                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = PaletteStyleLabels.description(style),
+                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
         }
-        Text(
-            text = if (selected) "✓" else "",
-            color = MaterialTheme.colorScheme.primary,
-            fontSize = 18.sp,
-            modifier = Modifier.padding(start = 14.dp),
-        )
     }
 }
 
