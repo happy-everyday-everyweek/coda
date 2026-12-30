@@ -64,7 +64,7 @@ class GitPageDraftTest {
         ReflectionHelpers.setField(
             page,
             "snapshot",
-            ctor.newInstance(true, "main", "", listOf(" M file"), empty, empty, empty, listOf("origin"), true, false),
+            ctor.newInstance(true, "main", "", listOf(" M file"), empty, empty, empty, listOf("origin"), true, false, Git.MergeState()),
         )
         compose.setContent { if (visible.value) page.Content(rememberLayerBackdrop()) }
     }
