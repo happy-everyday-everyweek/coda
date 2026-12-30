@@ -336,7 +336,8 @@ class SettingsListTest {
         composeRule.onNodeWithText("标准").assertIsSelected()
         slider.performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
         composeRule.onNodeWithText("强").assertIsSelected()
-        slider.performTouchInput { swipeLeft() }
+        // Material Slider 的语义边界比触摸轨道宽，两端内缩后再从强档拖到轻档。
+        slider.performTouchInput { swipeLeft(startX = width * 0.9f, endX = width * 0.1f) }
         composeRule.onNodeWithText("轻").assertIsSelected()
         composeRule.onNodeWithText("标准").performClick().assertIsSelected()
         assertEquals(listOf("blur_strength=2", "blur_strength=0", "blur_strength=1"), listener.radios)
