@@ -54,6 +54,7 @@ object DataBackup {
     private const val ENTRY_WORKSPACE_PROMPT = BackupCategory.ENTRY_WORKSPACE_PROMPT
     private const val ENTRY_SYMLINKS = BackupCategory.ENTRY_SYMLINKS
     private const val ENTRY_FILE_MODES = BackupCategory.ENTRY_FILE_MODES
+    private const val ENTRY_CLI_CONFIG = BackupCategory.ENTRY_CLI_CONFIG
 
     /** 文本条目上限；导入时用流式限长读取，不信任 ZipEntry 自报的大小。 */
     private const val MAX_TEXT_BYTES = 8 * 1024 * 1024
@@ -245,6 +246,7 @@ object DataBackup {
                 if (!BackupCategory.shouldExport(name, selected) || !file.isFile) return
                 // 输入也按实际字节限长，不能为拒绝一个超大提示词先把它整个读进内存。
                 val bytes = file.inputStream().use { it.readLimited(MAX_TEXT_BYTES) }
+                if (name == ENTRY_CLI_CONFIG) parseObject(name, bytes)
                 // 回滚点和导出包都不能写出一份恢复预检永远无法接受的供应商配置。
                 if (name in BackupCategory.PROVIDER_ENTRIES) ProviderStore.validateRestore(name, parseObject(name, bytes))
                 putText(name, String(bytes, Charsets.UTF_8))
@@ -290,7 +292,8 @@ object DataBackup {
                     return
                 }
                 if (file.isFile) {
-                    putFile(entry, file)
+                    // 只在设置分类中保留完整 CLI 配置，不删改用户的其它 MCP 服务器或 hooks。
+                    if (entry == BackupCategory.CLI_CONFIG_ALIAS) putTextFile(ENTRY_CLI_CONFIG, file) else putFile(entry, file)
                     return
                 }
                 file.listFiles()?.forEach { child -> addTree("$entry/${child.name}", child) }
@@ -428,8 +431,8 @@ object DataBackup {
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
         withPackage(ctx, uri) { packageFile ->
-            validatePackage(ctx, packageFile)
-            importPackage(ctx, packageFile, onProgress)
+            val executable = validatePackage(ctx, packageFile)
+            importPackage(ctx, packageFile, executable, onProgress)
         }
 
     /** 把 Uri 复制到私有临时文件后交给 [block]，结束时一定删掉临时文件。 */
@@ -541,10 +544,10 @@ object DataBackup {
         if (!file.isFile) throw IllegalStateException("无法读取备份文件")
         if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
         // 回滚会先清除新文件腾空间，不能按正向导入的总量再拦一次。
-        validatePackage(ctx, file, checkSpace = journal == null)
+        val executable = validatePackage(ctx, file, restoringPoint = journal != null)
         // 先确认快照有效，再清除新文件腾出空间。清理失败与覆盖失败一样，保留点供下次重试。
         if (journal != null && journal.exists()) removeCreatedFiles(ctx, journal)
-        return importPackage(ctx, file, onProgress, restoringPoint = journal != null)
+        return importPackage(ctx, file, executable, onProgress, restoringPoint = journal != null)
     }
 
     /**
@@ -612,7 +615,7 @@ object DataBackup {
             // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
             if (entry == privatePrompt || isSymlink(file)) return
             if (file.isFile) {
-                record(entry, file.length())
+                record(if (entry == BackupCategory.CLI_CONFIG_ALIAS) ENTRY_CLI_CONFIG else entry, file.length())
                 return
             }
             file.listFiles()?.forEach { child -> walk("$entry/${child.name}", child) }
@@ -664,20 +667,22 @@ object DataBackup {
         onProgress: ProgressListener = NO_PROGRESS,
     ): Int =
         BackupTransaction.withActiveProcess {
-            validatePackage(ctx, staged.file)
+            val executable = validatePackage(ctx, staged.file)
             BackupRollback.openJournal(ctx).use { journal ->
-                importPackage(ctx, staged.file, onProgress, journal)
+                importPackage(ctx, staged.file, executable, onProgress, journal)
             }
         }
 
-    /** 预检整个包；所有检查都在覆盖用户数据之前完成。 */
+    /** 预检整个包；返回允许在文件恢复成功后设置执行位的条目名。 */
     private fun validatePackage(
         ctx: Context,
         file: File,
-        checkSpace: Boolean = true,
-    ) {
+        restoringPoint: Boolean = false,
+    ): Set<String> {
         var manifest: JSONObject? = null
-        val privatePrompt by lazy { workspaceAlias(ctx) }
+        val executable = mutableSetOf<String>()
+        // 建点时已经排除了当时的工作区提示词。冷启动的临时偏好可能指向快照里的普通用户文件。
+        val privatePrompt by lazy { if (restoringPoint) null else workspaceAlias(ctx) }
         ZipFile(file).use { zip ->
             // size() 不物化条目（OCR #823）：百万级中央目录记录先 toList 会
             // 分配数百 MB ZipEntry 直接 OOM，守卫本身成了攻击面。
@@ -709,7 +714,7 @@ object DataBackup {
                     AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
                     throw IllegalStateException("备份包含回滚点目录")
                 }
-                if (checkSpace) check(entry.size >= 0) { "无法估算导入所需空间" }
+                if (!restoringPoint) check(entry.size >= 0) { "无法估算导入所需空间" }
                 if (entry.size > 0) {
                     declaredTotal += entry.size
                     if (declaredTotal > MAX_TOTAL_BYTES) throw IllegalStateException("备份声明总量超过上限")
@@ -722,6 +727,7 @@ object DataBackup {
                     }
                     validatePrefs(readObject(zip, entry))
                 }
+                if (name == ENTRY_CLI_CONFIG) readObject(zip, entry)
                 if (name in BackupCategory.PROVIDER_ENTRIES) {
                     ProviderStore.validateRestore(name, readObject(zip, entry))
                 }
@@ -740,7 +746,7 @@ object DataBackup {
                 throw IllegalStateException("不是受支持的 Coda 备份")
             }
             // 预检和建点后、第一次写入前各核对一次；能放下压缩包并不代表能解压。
-            if (checkSpace) BackupRollback.importSpaceProblem(ctx, declaredTotal)?.let { error(it) }
+            if (!restoringPoint) BackupRollback.importSpaceProblem(ctx, declaredTotal)?.let { error(it) }
             val links = names.firstOrNull { it.name == ENTRY_SYMLINKS }
             if (links != null) {
                 if (links.size > MAX_TEXT_BYTES) throw IllegalStateException("链接清单过大")
@@ -778,21 +784,28 @@ object DataBackup {
                     }
                 }
             }
-            // 可执行位清单与链接清单同口径校验：路径必须落在 files/、databases/、
-            // no-backup/ 之内，否则 applyModes 会作用到恢复根之外（OCR #823）。
-            val modes = names.firstOrNull { it.name == ENTRY_FILE_MODES }
+            // 清单只能描述包内实际恢复的普通文件，不能单独指定本机现有目标或目录。
+            val manifests = names.filter { it.name == ENTRY_FILE_MODES }
+            check(manifests.size <= 1) { "重复的可执行位清单" }
+            val modes = manifests.singleOrNull()
             if (modes != null) {
                 if (modes.size > MAX_TEXT_BYTES) throw IllegalStateException("可执行位清单过大")
                 val text = String(zip.getInputStream(modes).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
                 text.lineSequence().filter { it.isNotBlank() }.forEach { entry ->
-                    check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "可执行位不能覆盖专属配置" }
+                    check((!BackupCategory.isPrivateAlias(entry) || legacyCliSnapshot(entry, restoringPoint)) && entry != privatePrompt) {
+                        "可执行位不能覆盖专属配置"
+                    }
+                    val packed = zip.getEntry(entry)
+                    check(packed != null && !packed.isDirectory && packed.name == entry) { "可执行位清单引用了包外文件" }
                     val destination =
                         destinationFor(ctx, entry)
                             ?: throw IllegalStateException("可执行位清单包含非法路径")
                     if (safeRelative(destination.second) == null) throw IllegalStateException("可执行位清单包含非法路径")
+                    executable += entry
                 }
             }
         }
+        return executable
     }
 
     /** 返回条目对应的恢复根目录与相对路径；无法识别时返回 null。 */
@@ -892,12 +905,16 @@ object DataBackup {
             name.startsWith(BackupCategory.DATABASES_PREFIX) ||
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX)
 
+    // 旧版回滚包曾把原始 CLI 配置当作用户文件。只有应用自己的快照可以按旧路径回放它。
+    private fun legacyCliSnapshot(name: String, restoringPoint: Boolean) = restoringPoint && name == BackupCategory.CLI_CONFIG_ALIAS
+
     private fun isOversizedText(entry: ZipEntry): Boolean =
         entry.size > MAX_TEXT_BYTES && !isFileEntry(entry.name) && BackupCategory.of(entry.name) != null
 
     private fun importPackage(
         ctx: Context,
         packageFile: File,
+        executable: Set<String>,
         onProgress: ProgressListener = NO_PROGRESS,
         journal: DataOutputStream? = null,
         restoringPoint: Boolean = false,
@@ -910,15 +927,15 @@ object DataBackup {
         val present = mutableSetOf<BackupCategory>()
         // 供应商三件套的缓冲（OCR r12）：循环内只收集，循环后单锁原子应用。
         val providerPayloads = mutableMapOf<String, String>()
-        // 两份文件清单同样缓冲：包内顺序不可信，必须等所有文件条目落盘后再应用。
-        var modesText: String? = null
+        // 链接必须等所有文件条目落盘后再应用。执行位直接跟随对应文件写入，不单独寻址。
+        var hasModes = false
         var linksText: String? = null
         // 进度节流，理由与导出侧相同：rootfs 里小文件极多，逐条回调会淹没界面。
         var lastReportAt = 0L
         var lastPercent = -1
         // 分母与包内声明的未压缩总量：在 use 块里算出，收尾 100% 回调（清单/链接
         // 应用之后）还要用，所以提升到外层作用域。
-        val privatePrompt = workspaceAlias(ctx)
+        val privatePrompt = if (restoringPoint) null else workspaceAlias(ctx)
         var toRestore = 0
         var declaredBytes = 0L
         ZipFile(packageFile).use { zip ->
@@ -926,6 +943,9 @@ object DataBackup {
             entries.forEach { e ->
                 if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
             }
+            fun shouldRestore(name: String) =
+                name != privatePrompt && (BackupCategory.shouldRestore(name, present) || legacyCliSnapshot(name, restoringPoint))
+
             // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
             // 未勾选的分类，用总数当分母会让进度条永远走不到头。
             //
@@ -942,12 +962,12 @@ object DataBackup {
                     name.startsWith(BackupCategory.DATABASES_PREFIX) ||
                     name.startsWith(BackupCategory.NO_BACKUP_PREFIX) ||
                     (name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json")) ||
+                    name == ENTRY_CLI_CONFIG ||
                     name in BackupCategory.PROVIDER_ENTRIES ||
                     name in BackupCategory.PROMPT_ENTRIES
             }
             val restorable = { e: java.util.zip.ZipEntry ->
-                !e.isDirectory && e.name != privatePrompt && e.name !in BackupCategory.ALWAYS &&
-                    BackupCategory.shouldRestore(e.name, present) && isCounted(e.name)
+                !e.isDirectory && e.name !in BackupCategory.ALWAYS && shouldRestore(e.name) && isCounted(e.name)
             }
             // 单遍统计 toRestore 与 declaredBytes：不再为它们多物化一份过滤后的
             // 列表（最多 20 万条目的引用）。包内声明的未压缩总量只算一次：放进
@@ -996,7 +1016,7 @@ object DataBackup {
             for (entry in entries) {
                 if (entry.isDirectory) continue
                 val name = entry.name
-                if (name == privatePrompt || !BackupCategory.shouldRestore(name, present)) continue
+                if (!shouldRestore(name)) continue
                 val limit = remainingEntryLimit(total)
                 zip.getInputStream(entry).use { stream ->
                     when {
@@ -1004,6 +1024,7 @@ object DataBackup {
                             val target = restoreTarget(ctx, name)
                             journal?.recordNew(name, target.path.toFile())
                             total += restoreEntry(target, stream, limit)
+                            if (name in executable) Os.chmod(target.path.toString(), 493) // 0755
                             count++
                         }
 
@@ -1023,6 +1044,14 @@ object DataBackup {
                                         if (!File("${xml.path}.bak").exists()) journal.recordNew(name, xml)
                                     }
                                     applyPrefs(ctx, pref, obj)
+                                    count++
+                                }
+
+                                name == ENTRY_CLI_CONFIG -> {
+                                    val path = BackupCategory.CLI_CONFIG_ALIAS
+                                    val target = restoreTarget(ctx, path)
+                                    journal?.recordNew(path, target.path.toFile())
+                                    restoreEntry(target, bytes.inputStream(), limit)
                                     count++
                                 }
 
@@ -1046,7 +1075,7 @@ object DataBackup {
                                 }
 
                                 name == ENTRY_FILE_MODES -> {
-                                    modesText = String(bytes, Charsets.UTF_8)
+                                    hasModes = true
                                 }
 
                                 name == ENTRY_SYMLINKS -> {
@@ -1079,15 +1108,10 @@ object DataBackup {
                 report(name)
             }
         }
-        // 清单在全部文件条目之后应用（OCR #823）：手工包可能把清单排在前面，
-        // 那样 chmod 会作用在尚不存在的路径上、链接也会随后续写入被覆盖。
-        // 先补执行位，再建链接，与导出时的写入顺序一致。
-        modesText?.let {
-            applyModes(ctx, it)
-            count++
-        }
+        // 元数据不计入进度分母，仍计入导入返回值。
+        if (hasModes) count++
         linksText?.let {
-            addLinkCategories(it, present)
+            addManifestCategories(ENTRY_SYMLINKS, it, present)
             restoreSymlinks(ctx, it, journal)
             count++
         }
@@ -1151,27 +1175,6 @@ object DataBackup {
             java.nio.file.Files
                 .isSymbolicLink(file.toPath())
         }.getOrDefault(false)
-
-    /** 恢复可执行位：zip 不保存 Unix mode，Linux 环境里的 proot 与工具全靠这一步。 */
-    private fun applyModes(
-        ctx: Context,
-        text: String,
-    ) {
-        text.lineSequence().filter { it.isNotBlank() }.forEach { entry ->
-            // 与 validatePackage 同口径：清单路径必须落在可识别的恢复根内；
-            // databases/、no-backup/ 下的执行位导出端也记录了，这里一并恢复。
-            val resolved =
-                destinationFor(ctx, entry)
-                    ?: throw IllegalStateException("可执行位清单包含非法路径：$entry")
-            val base = resolved.first.canonicalFile
-            val rel = resolved.second
-            if (safeRelative(rel) == null) throw IllegalStateException("可执行位清单包含非法路径：$entry")
-            val target = File(base, rel).canonicalFile
-            if (!inside(target, base)) throw IllegalStateException("可执行位清单包含非法路径：$entry")
-            // chmod 失败直接中止（OCR #823）：静默吞掉会让导入显示成功、工具却不可执行。
-            Os.chmod(target.absolutePath, 493) // 0755
-        }
-    }
 
     /** 重建符号链接。清单里的路径以 files/、databases/ 或 no-backup/ 开头。 */
     private fun restoreSymlinks(
@@ -1300,7 +1303,7 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
-    /** 只读中央目录，不解压超大文本；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
+    /** 只解压限长的供应商条目；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
     internal fun legacyRollbackProblem(
         file: File,
         unpinnedJournal: File?,
@@ -1312,6 +1315,14 @@ object DataBackup {
                 if (entry.isDirectory) continue
                 if (isOversizedText(entry) || (entry.name in BackupCategory.ALWAYS && entry.size > MAX_TEXT_BYTES)) {
                     return "文本条目过大（超过 ${formatBytes(MAX_TEXT_BYTES.toLong())}）"
+                }
+                if (entry.name in BackupCategory.PROVIDER_ENTRIES) {
+                    try {
+                        ProviderStore.validateRestore(entry.name, readObject(zip, entry))
+                    } catch (_: IllegalStateException) {
+                        // 只判断确定的 JSON / 结构错误；ZipFile 和流的 IOException 交给调用者重试。
+                        return "供应商配置格式无效"
+                    }
                 }
             }
         }
@@ -1400,18 +1411,21 @@ object DataBackup {
         ZipFile(file).use { zip ->
             zip.entries().asSequence().forEach { e ->
                 if (!e.isDirectory) BackupCategory.of(e.name)?.let { present.add(it) }
-                // 纯链接的分类没有普通 zip 条目，但同样需要建点。
-                if (e.name == ENTRY_SYMLINKS) {
+                // 清单引用的分类也必须在预览与建点范围内。
+                if (e.name == ENTRY_SYMLINKS || e.name == ENTRY_FILE_MODES) {
                     val text = String(zip.getInputStream(e).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
-                    addLinkCategories(text, present)
+                    addManifestCategories(e.name, text, present)
                 }
             }
         }
         return present
     }
 
-    private fun addLinkCategories(text: String, present: MutableSet<BackupCategory>) {
-        text.lineSequence().forEach { line -> BackupCategory.of(line.substringBefore('\t'))?.let { present.add(it) } }
+    private fun addManifestCategories(name: String, text: String, present: MutableSet<BackupCategory>) {
+        text.lineSequence().forEach { line ->
+            val path = if (name == ENTRY_SYMLINKS) line.substringBefore('\t') else line
+            BackupCategory.of(path)?.let { present.add(it) }
+        }
     }
 
     internal class Preview(val categories: Set<BackupCategory>, val digest: ByteArray)
@@ -1429,8 +1443,8 @@ object DataBackup {
                     val entry = zip.nextEntry ?: break
                     check(++count <= MAX_ENTRIES) { "备份条目过多" }
                     if (!entry.isDirectory) BackupCategory.of(entry.name)?.let { present.add(it) }
-                    if (entry.name == ENTRY_SYMLINKS) {
-                        addLinkCategories(String(zip.readLimited(MAX_TEXT_BYTES), Charsets.UTF_8), present)
+                    if (entry.name == ENTRY_SYMLINKS || entry.name == ENTRY_FILE_MODES) {
+                        addManifestCategories(entry.name, String(zip.readLimited(MAX_TEXT_BYTES), Charsets.UTF_8), present)
                     }
                 }
                 // nextEntry 在中央目录开头就返回 null；ZipInputStream 预读部分已经过 raw。

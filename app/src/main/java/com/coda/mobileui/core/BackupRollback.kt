@@ -50,6 +50,7 @@ internal object BackupRollback {
     private const val META_NAME = "rollback-point.json"
     private const val WORKSPACE_ROOT = "workspaceRoot"
     private const val BOUNDED_TEXT = "boundedText"
+    private const val VALIDATED_PROVIDERS = "validatedProviders"
 
     /**
      * 回滚点体积上限。
@@ -288,6 +289,7 @@ internal object BackupRollback {
                     .put("bytes", bytes)
                     .put("categories", BackupCategory.toJson(willRestore))
                     .put(BOUNDED_TEXT, true)
+                    .put(VALIDATED_PROVIDERS, true)
                     .put(WORKSPACE_ROOT, workspacePrompt?.parent)
                     .toString(),
             )
@@ -361,7 +363,7 @@ internal object BackupRollback {
     fun categories(ctx: Context): Set<BackupCategory> = categories(metadata(ctx))
 
     /** 先判整份点能否自动恢复，再允许删除清单或导回任一条目，不能在半途才发现缺少工作区。 */
-    private fun pointState(ctx: Context): PointState {
+    private fun pointState(ctx: Context, requireReadable: Boolean = false): PointState {
         val file = pointFile(ctx)
         if (!file.isFile || file.length() == 0L) return PointState.None
         if (commitFile(ctx).isFile) return PointState.Committed
@@ -371,15 +373,17 @@ internal object BackupRollback {
         // 旧版 putText 没有限长；即使只恢复全局提示词，也可能永远过不了预检。
         // 新点已在写出时限长，不必每次查状态都扫描中央目录。缺少工作区的点仍须查删除清单。
         val unpinned = BackupCategory.PROMPTS in covered && meta.isNull(WORKSPACE_ROOT)
-        if (unpinned || !meta.optBoolean(BOUNDED_TEXT)) {
+        // boundedText 版仍可能留下缺少模型规则、含重复 ID 的旧点；它们永远过不了恢复预检。
+        val uncheckedProviders = BackupCategory.PROVIDERS in covered && !meta.optBoolean(VALIDATED_PROVIDERS)
+        if (unpinned || uncheckedProviders || !meta.optBoolean(BOUNDED_TEXT)) {
             try {
                 DataBackup.legacyRollbackProblem(file, if (unpinned) journalFile(ctx) else null)?.let {
                     return PointState.Manual(it)
                 }
             } catch (e: IOException) {
-                // 无法排除写错工作区时保留供人工恢复；其余暂时的 I/O 故障仍可重试。
+                // 暂时读不到不代表内容永久无效。保留重试，但执行恢复前必须成功核对整份点。
+                if (requireReadable) throw e
                 AppLog.w(TAG, "无法检查旧回滚点：${e.message}")
-                if (unpinned) return PointState.Manual("无法核对原工作区")
             }
         }
         return PointState.Pending
@@ -427,7 +431,7 @@ internal object BackupRollback {
             // 只查 isFile 不够：包在而元信息读不出的「残局」也能通过，那样会拿
             // 一份分类未知的包去覆盖用户数据。recoverPending 目前挡在前面，
             // 但 restore 是模块内可调用的，这条不变量要留在本对象里。
-            check(pointState(ctx) == PointState.Pending) { "回滚点不可用（包缺失、元信息不完整或已提交）" }
+            check(pointState(ctx, requireReadable = true) == PointState.Pending) { "回滚点不可用（包缺失、元信息不完整或已提交）" }
             val file = pointFile(ctx)
             DataBackup.importLocal(ctx, file, onProgress, journalFile(ctx))
         }.onFailure { AppLog.w(TAG, "回滚失败：${it.message}") }

@@ -39,6 +39,7 @@ class ToolException(
  */
 object PhoneControl {
     const val PORT = 39217
+    internal const val CONFIG_PATH = "home/.zcode/cli/config.json"
     private const val PREFS = "coda_phone_control"
     private const val SERVER_NAME = "coda-mobile"
 
@@ -204,7 +205,7 @@ object PhoneControl {
             false
         }
 
-    fun configFile(ctx: Context): File = File(File(ctx.filesDir, "home"), ".zcode/cli/config.json")
+    fun configFile(ctx: Context): File = File(ctx.filesDir, CONFIG_PATH)
 
     /** 恒定时间字符串比较：长度不同直接判否，等长时始终比较全部字节。 */
     internal fun constantTimeEquals(a: String, b: String): Boolean =

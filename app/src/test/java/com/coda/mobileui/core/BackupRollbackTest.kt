@@ -7,6 +7,7 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.coda.mobileui.SettingsDetailActivity
 import com.coda.mobileui.SettingsStore
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -254,6 +255,35 @@ class BackupRollbackTest {
     }
 
     @Test
+    fun `file modes cannot chmod a local Linux file omitted from a settings backup`() {
+        val target = File(ctx.filesDir, "linux/rootfs/bin/tool").apply {
+            parentFile!!.mkdirs()
+            writeText("local")
+            assertTrue(setExecutable(false, false))
+        }
+        val path = "files/linux/rootfs/bin/tool"
+        val prefs = "prefs/$prefName.json" to "{}"
+        val modes = BackupCategory.ENTRY_FILE_MODES to path
+        setPref(key = "k", value = "before")
+        val before = Files.getPosixFilePermissions(target.toPath())
+        staged(prefs, modes).use { pkg ->
+            assertNotNull(DataBackup.validateStaged(ctx, pkg))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+            assertEquals("before", ctx.getSharedPreferences(prefName, 0).getString("k", null))
+            assertEquals(before, Files.getPosixFilePermissions(target.toPath()))
+            val expected = setOf(BackupCategory.PREFS, BackupCategory.ROOTFS)
+            assertEquals(expected, DataBackup.categoriesInStreaming(ctx, Uri.fromFile(pkg.file)))
+            assertEquals(expected, DataBackup.categoriesInStaged(pkg))
+        }
+        staged(modes, path to "new").use { pkg ->
+            assertNull(DataBackup.validateStaged(ctx, pkg))
+            assertEquals(setOf(BackupCategory.ROOTFS), DataBackup.categoriesInStaged(pkg))
+            DataBackup.importStaged(ctx, pkg)
+            assertEquals("new", target.readText())
+        }
+    }
+
+    @Test
     fun `provider rename failure fails import and keeps the rollback point until a successful retry`() {
         val target = ProviderStore.metaFileFor(ctx).apply { writeText("""{"providers":{"before":{}}}""") }
         assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Created)
@@ -314,6 +344,79 @@ class BackupRollbackTest {
             assertEquals("original", original.readText())
             assertEquals("keep", ctx.getSharedPreferences(prefName, 0).getString("old", null))
         }
+    }
+
+    @Test
+    fun `invalid kernel provider shapes fail before writer stop and leave data and rollback point unchanged`() {
+        val provider = ProviderStore.Provider("test", "test", "openai-chat-completions", "https://example.org", "secret", mutableListOf("m"))
+        assertTrue(ProviderStore.save(ctx, listOf(provider)))
+        val file = ProviderStore.fileFor(ctx)
+        val original = file.readText()
+        val first = File(ctx.filesDir, "first.txt").apply { writeText("before") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Created)
+        val point = File(ctx.noBackupFilesDir, "${BackupRollback.DIR_NAME}/rollback-point.zip")
+        val snapshot = point.readBytes()
+        val changes = listOf<(JSONObject) -> Unit>(
+            { it.put("modelConfigRules", JSONObject()) },
+            { it.getJSONObject("modelConfigRules").remove("providerModelRules") },
+            { it.getJSONObject("modelConfigRules").put("manualProviderModelRules", false) },
+            { it.remove("providerOrder") },
+            { it.put("providerOrder", JSONObject()) },
+            { it.put("providerOrder", JSONArray().put(7)) },
+            { it.getJSONObject("providerConfigRules").getJSONArray("providerRules").apply { put(getJSONObject(0)) } },
+            { it.getJSONObject("providerConfigRules").getJSONArray("providerRules").getJSONObject(0).put("enabled", "yes") },
+            { it.getJSONObject("providerConfigRules").getJSONArray("providerRules").getJSONObject(0).getJSONObject("config").put("api", true) },
+            { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).remove("modelId") },
+            { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).put("config", JSONArray()) },
+            { it.getJSONObject("modelConfigRules").getJSONArray("providerModelRules").getJSONObject(0).getJSONObject("config").put("enabled", 1) },
+            { it.getJSONObject("modelConfigRules").getJSONArray("manualProviderModelRules").put(JSONObject()) },
+        )
+        changes.forEachIndexed { index, change ->
+            val root = JSONObject(original)
+            change(root.getJSONObject("config"))
+            staged("files/first.txt" to "after", BackupCategory.ENTRY_PROVIDER_CONFIG to root.toString()).use { pkg ->
+                var rejected = false
+                assertTrue(BackupImportFlow.tryImport(ctx, Uri.fromFile(pkg.file), { rejected = true }) { error("停机: $index") })
+                assertTrue("case $index", rejected)
+                assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+            }
+            assertEquals("before", first.readText())
+            assertEquals(original, file.readText())
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+            assertArrayEquals(snapshot, point.readBytes())
+        }
+    }
+
+    @Test
+    fun `sparse personal overrides and complete manual models are valid but cannot share a model identity`() {
+        val payload = JSONObject(
+            """{
+                "schemaVersion":1,
+                "config":{
+                    "providerOrder":["p"],
+                    "defaultModelSelection":{"providerId":"p","modelId":"manual"},
+                    "providerConfigRules":{"providerRules":[{"providerId":"p","config":{"access":null}}]},
+                    "modelConfigRules":{
+                        "providerModelRules":[{"providerId":"p","modelId":"smart","config":{"enabled":null}}],
+                        "manualProviderModelRules":[{"providerId":"p","modelId":"manual","config":{
+                            "properties":{
+                                "contextWindow":1024,
+                                "inputFormat":{"supportsImage":true,"supportsVideo":false,"supportsPdf":false},
+                                "supportsJsonSchemaOutput":true,"supportsNativeWebSearch":false,"supportsMidConversationSystem":false
+                            },
+                            "optionSpecs":{"reasoningLevel":{"values":["disabled"],"map":"{}"},"maxOutputTokens":{"max":512}}
+                        }}]
+                    }
+                }
+            }""",
+        )
+        val name = BackupCategory.ENTRY_PROVIDER_CONFIG
+        ProviderStore.validateRestore(name, payload)
+        val manual = payload.getJSONObject("config").getJSONObject("modelConfigRules").getJSONArray("manualProviderModelRules").getJSONObject(0)
+        manual.put("modelId", "smart")
+        assertThrows(IllegalStateException::class.java) { ProviderStore.validateRestore(name, payload) }
+        manual.put("modelId", "manual").getJSONObject("config").remove("properties")
+        assertThrows(IllegalStateException::class.java) { ProviderStore.validateRestore(name, payload) }
     }
 
     @Test
@@ -403,6 +506,81 @@ class BackupRollbackTest {
     }
 
     @Test
+    fun `user files exclude phone control credentials including temporary and corrupt copies`() {
+        val config = PhoneControl.configFile(ctx)
+        config.parentFile!!.mkdirs()
+        config.writeText("""{"mcp":{"servers":{"other":{"url":"local-only"}}}}""")
+        val prefs = ctx.getSharedPreferences("coda_phone_control", 0)
+        assertTrue(prefs.edit().putString("token", "phone-marker").putBoolean("enabled", true).commit())
+        assertTrue(PhoneControl.syncMcpConfig(ctx, true))
+        val original = config.readText()
+        assertTrue(original.contains("Bearer phone-marker"))
+        val copies = listOf(config, File("${config.path}.corrupt-123"), File("${config.path}.coda-123.tmp"))
+        copies.drop(1).forEach { it.writeText(original) }
+        val paths = copies.map { "files/${it.relativeTo(ctx.filesDir).path}" }
+        val ordinary = File(config.parentFile, "notes.txt").apply { writeText("local") }
+        val exported = File(ctx.cacheDir, "user.zip")
+        DataBackup.export(ctx, Uri.fromFile(exported), setOf(BackupCategory.USER_FILES))
+        ZipFile(exported).use { zip ->
+            for (entry in zip.entries()) {
+                assertFalse(entry.name, entry.name in paths)
+                val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                assertFalse(entry.name, text.contains("phone-marker") || text.contains("local-only"))
+            }
+        }
+        val foreign = paths.map { it to original.replace("phone-marker", "foreign").replace("local-only", "foreign") }
+        staged("files/home/.zcode/cli/notes.txt" to "after", *foreign.toTypedArray()).use { pkg ->
+            assertEquals(setOf(BackupCategory.USER_FILES), DataBackup.categoriesInStaged(pkg))
+            assertEquals(1, DataBackup.importStaged(ctx, pkg))
+        }
+        assertEquals("after", ordinary.readText())
+        assertEquals("phone-marker", PhoneControl.token(ctx))
+        copies.forEach { assertEquals(original, it.readText()) }
+    }
+
+    @Test
+    fun `sensitive settings round trip the active CLI config and rollback restores local MCP and auth`() {
+        val prefs = ctx.getSharedPreferences("coda_phone_control", 0)
+        val config = PhoneControl.configFile(ctx)
+        config.parentFile!!.mkdirs()
+        fun setConfig(marker: String): String {
+            config.writeText("""{"mcp":{"servers":{"other":{"url":"$marker"}}},"hooks":{"other":[]}}""")
+            assertTrue(prefs.edit().putString("token", marker).putBoolean("enabled", true).commit())
+            assertTrue(PhoneControl.syncMcpConfig(ctx, true))
+            return config.readText()
+        }
+        val exported = setConfig("exported")
+        val settings = setOf(BackupCategory.PREFS)
+        val zip = File(ctx.cacheDir, "settings.zip")
+        DataBackup.export(ctx, Uri.fromFile(zip), settings)
+        val local = setConfig("local")
+        DataBackup.StagedPackage(zip).use { pkg ->
+            assertEquals(settings, DataBackup.categoriesInStreaming(ctx, Uri.fromFile(zip)))
+            assertEquals(settings, DataBackup.categoriesInStaged(pkg))
+            assertTrue(BackupRollback.create(ctx, settings) is BackupRollback.Outcome.Created)
+            DataBackup.importStaged(ctx, pkg)
+        }
+        assertEquals(exported, config.readText())
+        assertEquals("exported", PhoneControl.token(ctx))
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals(local, config.readText())
+        assertEquals("local", PhoneControl.token(ctx))
+    }
+
+    @Test
+    fun `old local rollback snapshot still restores the CLI config from its original user file path`() {
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val original = """{"mcp":{"servers":{"other":{"url":"local"}}}}"""
+        staged("files/home/.zcode/cli/config.json" to original).use { it.file.copyTo(File(dir, "rollback-point.zip")) }
+        File(dir, "rollback-point.json").writeText("""{"categories":["user_files"],"boundedText":true}""")
+        val config = PhoneControl.configFile(ctx)
+        config.parentFile!!.mkdirs()
+        config.writeText("{}")
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals(original, config.readText())
+    }
+
+    @Test
     fun `中途退出后仅清理本次导入新建的文件并恢复原有文件`() {
         val original = File(ctx.filesDir, "existing.txt").apply { writeText("before") }
         val created =
@@ -458,14 +636,14 @@ class BackupRollbackTest {
     }
 
     @Test
-    fun `冷启动切到 B 后应清理 A 新建提示词而不动 B`() = recoverWorkspaceSwitch(null)
+    fun `冷启动切到 B 后应清理 A 新建提示词并恢复 B 原文件`() = recoverWorkspaceSwitch(null)
 
     @Test
-    fun `冷启动切到 B 后应恢复 A 旧提示词而不动 B`() = recoverWorkspaceSwitch("A original")
+    fun `冷启动切到 B 后应恢复 A 旧提示词和 B 原文件`() = recoverWorkspaceSwitch("A original")
 
     private fun recoverWorkspaceSwitch(original: String?) {
-        val a = File(ctx.cacheDir, "workspace-A").apply { mkdirs() }
-        val b = File(ctx.cacheDir, "workspace-B").apply { mkdirs() }
+        val a = File(ctx.filesDir, "workspace-A").apply { mkdirs() }
+        val b = File(ctx.filesDir, "workspace-B").apply { mkdirs() }
         val promptA = File(a, "AGENTS.md")
         val promptB = File(b, "AGENTS.md").apply { writeText("B unrelated") }
         if (original != null) promptA.writeText(original)
@@ -479,13 +657,14 @@ class BackupRollbackTest {
         staged(
             "prefs/$prefName.json" to prefs.toString(),
             BackupCategory.ENTRY_WORKSPACE_PROMPT to "imported",
+            "files/workspace-B/AGENTS.md" to "B overwritten as a user file",
         ).use { pkg ->
             val point = BackupRollback.create(ctx, DataBackup.categoriesInStaged(pkg))
             assertTrue("$point", point is BackupRollback.Outcome.Created)
-            assertEquals(2, DataBackup.importStaged(ctx, pkg))
+            assertEquals(3, DataBackup.importStaged(ctx, pkg))
         }
         assertEquals("imported", promptA.readText())
-        assertEquals("B unrelated", promptB.readText())
+        assertEquals("B overwritten as a user file", promptB.readText())
         // 不 commit。模拟冷启动先按导入后的 prefs 构造 SettingsStore，并把 B 缓存在 Workspaces。
         resetProcessCaches()
         val settings = SettingsStore.get(ctx)
@@ -591,6 +770,53 @@ class BackupRollbackTest {
 
     @Test
     fun `旧版非提示词文本条目超限时也保留供人工恢复`() = oversizedLegacyPoint(startFirst = true, entry = BackupCategory.ENTRY_PROVIDER_CONFIG)
+
+    @Test
+    fun `malformed legacy provider JSON is preserved for manual recovery and never blocks startup`() =
+        malformedLegacyProvider("{}", bounded = false)
+
+    @Test
+    fun `bounded legacy provider shape rejected by new validation also needs manual recovery`() =
+        malformedLegacyProvider(
+            """{"schemaVersion":1,"config":{"providerOrder":[],"providerConfigRules":{"providerRules":[]},"modelConfigRules":{}}}""",
+            bounded = true,
+        )
+
+    private fun malformedLegacyProvider(payload: String, bounded: Boolean) {
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val archive = File(dir, "rollback-point.zip")
+        staged(BackupCategory.ENTRY_PROVIDER_CONFIG to payload).use { it.file.copyTo(archive) }
+        val meta = File(dir, "rollback-point.json").apply {
+            writeText("""{"categories":["providers"],"boundedText":$bounded}""")
+        }
+        val journal = File(dir, "rollback-created.bin")
+        DataOutputStream(journal.outputStream()).use { it.writeUTF("files/keep.txt") }
+        val before = listOf(archive, meta, journal).associateWith { it.readBytes() }
+        val keep = File(ctx.filesDir, "keep.txt").apply { writeText("keep") }
+        val current = ProviderStore.fileFor(ctx).apply { writeText("unchanged") }
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(BackupRollback.takeNotice(ctx)!!.contains("人工恢复"))
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
+        BackupRollback.discard(ctx)
+        assertEquals("keep", keep.readText())
+        assertEquals("unchanged", current.readText())
+        before.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
+    }
+
+    @Test
+    fun `legacy provider zip read failure is retryable and not mistaken for a schema error`() {
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val archive = File(dir, "rollback-point.zip").apply { writeText("unreadable zip") }
+        File(dir, "rollback-point.json").writeText("""{"categories":["providers"]}""")
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        val valid = """{"schemaVersion":1,"config":{"providerOrder":[],"providerConfigRules":{"providerRules":[]},"modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]}}}"""
+        staged(BackupCategory.ENTRY_PROVIDER_CONFIG to valid).use { it.file.copyTo(archive, overwrite = true) }
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals(valid, ProviderStore.fileFor(ctx).readText())
+    }
 
     private fun oversizedLegacyPoint(
         startFirst: Boolean,
