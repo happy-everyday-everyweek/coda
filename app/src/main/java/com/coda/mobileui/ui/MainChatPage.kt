@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -70,6 +72,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -111,6 +117,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 /** 发送模式条的几何：点列中心 x。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
@@ -158,8 +165,6 @@ fun MainChatPage(
         val contentModifier = Modifier.fillMaxSize().padding(top = topBarHeight, bottom = composerHeight)
         if (state.chatVisible) {
             MainChatList(host, state, contentModifier)
-        } else {
-            MainEmptyState(host, state, contentModifier)
         }
         // 模型面板：盖在内容区之上，但不遮顶栏（顶栏胶囊仍可点击收起）
         if (state.modelPanelOpen) {
@@ -226,12 +231,12 @@ private fun MainTopBar(
             modifier = Modifier.align(Alignment.Center).padding(horizontal = 56.dp),
         )
         IconButton(
-            onClick = { host.openWorkspace() },
+            onClick = { if (state.canPickWorkspace) host.showWorkspacePicker() else host.openWorkspace() },
             modifier = Modifier.align(Alignment.CenterEnd),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_folder),
-                contentDescription = stringResource(R.string.workspace),
+                contentDescription = stringResource(if (state.canPickWorkspace) R.string.workspace_pick_title else R.string.workspace),
                 tint = scheme.onSurfaceVariant,
             )
         }
@@ -1217,108 +1222,65 @@ private fun MainChangeCard(changes: ChangeSummary) {
     }
 }
 
-// ---------------------------------------------------------------- 空态 / 工作区选择
+// ---------------------------------------------------------------- 新会话工作区
 
-/** 空态：中间的工作区选择器（最近工作区 / 创建工作区 / 选择其他目录）。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
+/** 创建页的输入和校验都在同一张卡片上，错误不会被遮罩挡住。 */
+@Suppress("FunctionName")
 @Composable
-private fun MainEmptyState(
-    host: MainActivity,
-    state: MainUiState,
-    modifier: Modifier = Modifier,
+internal fun MainCreateWorkspaceEditor(
+    name: String,
+    error: String?,
+    onNameChange: (String) -> Unit,
+    onSubmit: () -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    val chosen = state.composerWorkspace
-    val recents =
-        remember(state.revision, chosen) {
-            if (chosen == null) host.recentWorkspaces() else emptyList()
-        }
-    Column(
-        modifier =
-            modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        if (chosen != null) {
-            Text(
-                text = java.io.File(chosen).name,
-                style = MaterialTheme.typography.titleMedium,
-                color = scheme.onSurfaceVariant,
-            )
-            MainPickerRow(host, state, stringResource(R.string.workspace_pick_title)) { host.selectWorkspace(null) }
-            return@Column
-        }
-        Spacer(Modifier.height(14.dp))
-        if (state.creatingWorkspace) {
-            // 原地换成输入框（「创建工作区」行与输入框），不另开弹层
-            MainCreateWorkspaceEditor(host, state)
-            return@Column
-        }
-        recents.forEach { path ->
-            MainPickerRow(host, state, java.io.File(path).name) { host.selectWorkspace(path) }
-        }
-        MainPickerRow(host, state, stringResource(R.string.workspace_create), accent = true) {
-            host.beginCreateWorkspace()
-        }
-        MainPickerRow(host, state, stringResource(R.string.pick_other_directory)) {
-            host.showWorkspaceBrowseSheet()
-        }
-    }
-}
-
-/** 空态里的一行可选文本。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
-@Composable
-private fun MainPickerRow(
-    host: MainActivity,
-    state: MainUiState,
-    text: String,
-    accent: Boolean = false,
-    onClick: () -> Unit,
-) {
-    Text(
-        text = text,
-        fontSize = 15.sp,
-        color = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(horizontal = 10.dp, vertical = 12.dp),
-    )
-}
-
-/** 「创建工作区」原地输入：输入框 + 创建行（与旧版原地变换一致）。 */
-@Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
-@Composable
-private fun MainCreateWorkspaceEditor(
-    host: MainActivity,
-    state: MainUiState,
-) {
-    val focus =
-        remember {
-            androidx.compose.ui.focus
-                .FocusRequester()
-        }
-    var name by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val label = stringResource(R.string.workspace_name)
     LaunchedEffect(Unit) {
         focus.requestFocus()
-        state.keyboard?.show()
+        keyboard?.show()
     }
     MainSheetTextField(
         value = name,
-        onValueChange = { name = it },
-        hint = stringResource(R.string.workspace_create),
+        onValueChange = onNameChange,
+        hint = label,
         singleLine = true,
-        onSubmit = { host.createWorkspace(name) },
-        modifier = Modifier.focusRequester(focus),
+        onSubmit = onSubmit,
+        modifier = Modifier.padding(top = 10.dp).focusRequester(focus).semantics { contentDescription = label },
     )
-    MainPickerRow(host, state, stringResource(R.string.workspace_create), accent = true) {
-        host.createWorkspace(name)
+    if (error != null) {
+        Text(
+            text = error,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
+}
+
+/** 只占用附件与发送按钮之间的空位。点击移除后，首次发送仍可使用临时工作区。 */
+@Suppress("FunctionName")
+@Composable
+private fun MainWorkspaceChip(
+    path: String,
+    onClear: () -> Unit,
+) {
+    val name = File(path).name.ifEmpty { path }
+    InputChip(
+        selected = true,
+        onClick = onClear,
+        label = { Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) },
+        leadingIcon = {
+            Icon(painterResource(R.drawable.ic_folder), contentDescription = null, modifier = Modifier.size(18.dp))
+        },
+        trailingIcon = {
+            Icon(
+                painterResource(R.drawable.ic_close_lucide),
+                contentDescription = stringResource(R.string.workspace_clear_named, name),
+                modifier = Modifier.size(18.dp),
+            )
+        },
+    )
 }
 
 // ---------------------------------------------------------------- 输入区
@@ -1385,7 +1347,13 @@ private fun MainComposer(
                             tint = scheme.onSurfaceVariant,
                         )
                     }
-                    Spacer(Modifier.weight(1f))
+                    Box(Modifier.weight(1f)) {
+                        if (state.canPickWorkspace) {
+                            state.composerWorkspace?.let { path ->
+                                MainWorkspaceChip(path) { host.selectWorkspace(null) }
+                            }
+                        }
+                    }
                     MainSendButton(state, host::defaultSendModeIndex, host::sendMessage)
                 }
             }

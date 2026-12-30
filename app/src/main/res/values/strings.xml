@@ -87,8 +87,21 @@
     <!-- 手机控制 -->
     <string name="phone_control_service_description">Coda 手机控制：允许你在对话中让 Agent 读取屏幕内容并执行点击、输入、滑动等操作。仅在本地运行，需手动开启。</string>
     <string name="phone_control_service_label">Coda 手机控制</string>
-    <string name="workspace_pick_title">工作区</string>
+    <string name="workspace_pick_title">选择工作区</string>
+    <string name="workspace_pick_hint">未选择时，首次发送将自动创建临时工作区。</string>
+    <string name="workspace_current">当前工作区：%1$s</string>
+    <string name="workspace_recent">最近工作区</string>
+    <string name="workspace_clear">清除选择</string>
+    <string name="workspace_clear_named">清除工作区选择：%1$s</string>
+    <string name="workspace_browse_title">选择工作区目录</string>
     <string name="workspace_create">创建工作区</string>
+    <string name="workspace_create_action">创建</string>
+    <string name="workspace_name">工作区名称</string>
+    <string name="workspace_name_empty">名称不能为空</string>
+    <string name="workspace_name_dot">名称不能是 . 或 ..</string>
+    <string name="workspace_name_invalid">名称不能包含 / 等路径字符</string>
+    <string name="workspace_name_taken">同名文件已存在，请换一个名称</string>
+    <string name="workspace_create_failed">创建工作区失败</string>
     <string name="readonly_banner">核心未就绪 · 正在查看本地缓存（只读）</string>
     <string name="reasoning_running">思考中</string>
     <string name="reasoning_done">已思考</string>

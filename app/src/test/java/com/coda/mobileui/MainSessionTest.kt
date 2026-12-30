@@ -5,13 +5,24 @@ import android.os.Bundle
 import android.os.Looper
 import android.os.Parcel
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import com.coda.mobileui.core.AutomationScheduler
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.CoreRuntime
 import com.coda.mobileui.core.RpcFrame
+import com.coda.mobileui.core.TempWorkspace
+import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.CodaTheme
@@ -38,6 +49,7 @@ import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStreamWriter
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -429,6 +441,97 @@ class MainSessionTest {
         assertTrue(calls("session/send").isEmpty())
         assertEquals("for A", host.ui.input)
         assertEquals("id", host.ui.composerDraft.attachments.single().id)
+    }
+
+    private fun showNewChat() {
+        host.newChat()
+        host.dismissSnack()
+        activity.resume().visible()
+        rule.waitForIdle()
+    }
+
+    private fun workspacePicker() = rule.onNodeWithContentDescription(host.getString(R.string.workspace_pick_title))
+
+    private fun waitForSheetExit() {
+        main.idleFor(Duration.ofMillis(Motion.STANDARD))
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun newChatPicksRecentFromToolbarAndClearsToTemporaryBeforeFirstSend() {
+        val dir = File(host.filesDir, "recent-project").apply { mkdirs() }
+        host.zc.sessions.add(ZSessionInfo("other", "other", "idle", "build", 1, dir.absolutePath, null))
+        showNewChat()
+        rule.onNodeWithText(dir.name).assertDoesNotExist()
+        rule.onNodeWithText(host.getString(R.string.workspace_create)).assertDoesNotExist()
+        rule.onNodeWithText(host.getString(R.string.pick_other_directory)).assertDoesNotExist()
+        rule.onNode(hasSetTextAction()).performTextInput("first message")
+        workspacePicker().assertIsDisplayed().performClick()
+        rule.onNodeWithText(host.getString(R.string.workspace_pick_title)).assertIsDisplayed()
+        rule.onNodeWithText(host.getString(R.string.workspace_recent)).assertIsDisplayed()
+        rule.onNodeWithText(dir.name).performClick()
+        waitForSheetExit()
+        assertEquals(dir.absolutePath, workspaceRoot())
+        rule.onNodeWithText(dir.name).assertIsDisplayed()
+        rule.onNodeWithContentDescription(host.getString(R.string.workspace_clear_named, dir.name)).performClick()
+        rule.onNodeWithText(dir.name).assertDoesNotExist()
+        assertNull(host.ui.composerWorkspace)
+        assertEquals("first message", host.ui.input)
+        assertTrue(host.ui.sendEnabled)
+        val root = sendNewChat().getJSONObject("workspace").getString("workspacePath")
+        assertEquals(TempWorkspace.tmpRoot(Workspaces.root(host)), File(root).parentFile)
+
+        // 首条消息绑定后，同一位置恢复为工作台入口，不允许对已有会话清除选择。
+        workspacePicker().assertDoesNotExist()
+        rule.onNodeWithContentDescription(host.getString(R.string.workspace)).performClick()
+        assertEquals(root, shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT))
+        host.selectWorkspace(null)
+        assertEquals(root, host.ui.composerWorkspace)
+    }
+
+    @Test
+    fun newChatCreatesWorkspaceInSheetAndKeepsTheMessage() {
+        showNewChat()
+        rule.onNode(hasSetTextAction()).performTextInput("draft")
+        workspacePicker().performClick()
+        rule.onNodeWithText(host.getString(R.string.workspace_create)).performClick()
+        val field = rule.onNodeWithContentDescription(host.getString(R.string.workspace_name))
+        field.assertIsFocused().performTextInput("..")
+        rule.onNodeWithText(host.getString(R.string.workspace_create_action)).performClick()
+        rule.onNodeWithText(host.getString(R.string.workspace_name_dot)).assertIsDisplayed()
+        assertNull(host.ui.composerWorkspace)
+        field.performTextReplacement("  new-project  ")
+        field.performImeAction()
+        waitForSheetExit()
+        val created = File(Workspaces.root(host), "new-project")
+        assertTrue(created.isDirectory)
+        assertEquals(created.absolutePath, host.ui.composerWorkspace)
+        rule.onNodeWithText(created.name).assertIsDisplayed()
+        rule.onNode(hasSetTextAction()).assertIsFocused()
+        assertEquals("draft", host.ui.input)
+    }
+
+    @Test
+    fun newChatCanBrowseAndClearSelectionFromSamePicker() {
+        showNewChat()
+        val dir = File(Workspaces.root(host), "other-project").apply { mkdirs() }
+        workspacePicker().performClick()
+        rule.onNodeWithText(host.getString(R.string.pick_other_directory)).performClick()
+        rule.onNodeWithText(host.getString(R.string.workspace_browse_title)).assertIsDisplayed()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText(dir.name).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText(dir.name).performClick()
+        rule.onNodeWithText("选择此目录").performClick()
+        rule.waitUntil(5_000) {
+            main.idle()
+            host.ui.composerWorkspace == dir.absolutePath
+        }
+        waitForSheetExit()
+        workspacePicker().performClick()
+        rule.onNodeWithText(host.getString(R.string.workspace_current, dir.absolutePath)).assertIsDisplayed()
+        rule.onNodeWithText(host.getString(R.string.workspace_clear)).performClick()
+        waitForSheetExit()
+        assertNull(host.ui.composerWorkspace)
+        rule.onNodeWithText(dir.name).assertDoesNotExist()
     }
 
     @Test

@@ -66,7 +66,7 @@ class MainUiState internal constructor(composer: ComposerState = ComposerState()
     /** 内容区当前页面（会话 / 设置 / 搜索 / Bot，同级换页）。 */
     var page by mutableStateOf(MainPage.CHAT)
 
-    /** 会话页是否显示聊天流；false 时显示空态（工作区选择）。 */
+    /** 会话页是否显示聊天流；false 时留空，输入区仍可用。 */
     var chatVisible by mutableStateOf(false)
 
     /** 控制器/会话快照版本号。 */
@@ -100,8 +100,8 @@ class MainUiState internal constructor(composer: ComposerState = ComposerState()
             composerDraft.workspace = value
         }
 
-    /** 空态里是否正在「创建工作区」的原地输入态。 */
-    var creatingWorkspace by mutableStateOf(false)
+    /** 已绑定的草稿即使尚未载入聊天流，也不能在顶栏换工作区。 */
+    internal val canPickWorkspace: Boolean get() = !chatVisible && composerDraft.pendingNewSession
 
     /** 半屏抽屉是否展开。 */
     var drawerOpen by mutableStateOf(false)

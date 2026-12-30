@@ -9,6 +9,7 @@ import android.view.View
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,7 +17,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
@@ -47,6 +51,7 @@ import com.coda.mobileui.core.ZWorkflowRun
 import com.coda.mobileui.ui.ComposeCodaSheet
 import com.coda.mobileui.ui.DownloadProgress
 import com.coda.mobileui.ui.MainCodeBlock
+import com.coda.mobileui.ui.MainCreateWorkspaceEditor
 import com.coda.mobileui.ui.MainPage
 import com.coda.mobileui.ui.MainScreen
 import com.coda.mobileui.ui.MainSectionLabel
@@ -1722,7 +1727,6 @@ class MainActivity : BaseActivity() {
         composer.pendingRestoreId = null
         ui.composerDraft = ComposerDraft(origin = zc.currentSessionId)
         ui.page = MainPage.CHAT
-        ui.creatingWorkspace = false
         clearSessionStream()
         ui.demoConversation = null
         showEmptyState()
@@ -2838,22 +2842,88 @@ class MainActivity : BaseActivity() {
      * 从会话列表里取：会话自带绑定的工作区，按最近更新时间排，去重后取前几个。
      * 只保留目录仍然存在的——工作区被删掉后再列出来，点进去只会报错。
      */
-    internal fun recentWorkspaces(limit: Int = 3): List<String> =
+    private fun recentWorkspaces(limit: Int = 3): List<String> =
         zc.sessions
             .sortedByDescending { it.updatedAt }
+            .asSequence()
             .mapNotNull { it.workspacePath?.takeIf { p -> p.isNotBlank() } }
             .distinct()
             .filter { File(it).isDirectory }
             .take(limit)
+            .toList()
 
-    /** 新会话的目录浏览：复用会话改绑用的同一个目录选择器。 */
-    internal fun showWorkspaceBrowseSheet() {
-        if (isFinishing || isDestroyed) return
-        val sheet = ComposeCodaSheet(this).compact().title("选择工作区").subtitle("绑定到已有的目录")
-        DirectoryPicker.attachTo(sheet, this, "选择工作区目录", Workspaces.root(this)) { picked ->
-            selectWorkspace(picked.absolutePath)
+    /** 仅从新对话顶栏进入；左滑与已有会话仍直接进入工作台。 */
+    internal fun showWorkspacePicker() {
+        if (!ui.canPickWorkspace || isFinishing || isDestroyed) return
+        ui.modelPanelOpen = false
+        ui.keyboard?.hide()
+        val owner = ui.composerDraft
+        ComposeCodaSheet(this).compact().apply { bindWorkspacePicker(owner) }.show()
+    }
+
+    private fun ComposeCodaSheet.bindWorkspacePicker(owner: ComposerDraft) {
+        val sheet = this
+        val caption = getString(R.string.workspace_pick_title)
+        val selected = owner.workspace
+        val recents = recentWorkspaces()
+
+        // 目录选择器的可写探测异步返回，关闭面板或换了草稿后不再接收结果。
+        fun choose(path: String?) {
+            if (sheet.canReceiveResults && ui.composerDraft === owner) selectWorkspace(path)
+            sheet.dismiss()
         }
-        sheet.show()
+
+        title(caption)
+        subtitle(
+            if (selected == null) getString(R.string.workspace_pick_hint) else getString(R.string.workspace_current, selected),
+        )
+        content {
+            Column(Modifier.semantics { paneTitle = caption }) {
+                if (recents.isNotEmpty()) {
+                    MainSectionLabel(getString(R.string.workspace_recent))
+                    recents.forEach { path ->
+                        MainSheetAction(File(path).name.ifEmpty { path }, hint = path) { choose(path) }
+                    }
+                }
+                MainSheetAction(getString(R.string.workspace_create), color = MaterialTheme.colorScheme.primary) {
+                    sheet.navigate { bindCreateWorkspace(owner) }
+                }
+                MainSheetAction(getString(R.string.pick_other_directory)) {
+                    val host = this@MainActivity
+                    DirectoryPicker.attachTo(sheet, host, getString(R.string.workspace_browse_title), Workspaces.root(host)) { picked ->
+                        choose(picked.absolutePath)
+                    }
+                }
+            }
+        }
+        if (selected != null) secondaryAction(getString(R.string.workspace_clear)) { choose(null) }
+    }
+
+    private fun ComposeCodaSheet.bindCreateWorkspace(owner: ComposerDraft) {
+        var name by mutableStateOf("")
+        var error by mutableStateOf<String?>(null)
+
+        fun submit() {
+            if (!canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace) return dismiss(force = true)
+            error = createWorkspace(name)
+            if (error == null) dismiss(force = true)
+        }
+
+        title(getString(R.string.workspace_create))
+        content {
+            MainCreateWorkspaceEditor(
+                name = name,
+                error = error,
+                onNameChange = {
+                    name = it
+                    error = null
+                },
+                onSubmit = ::submit,
+            )
+        }
+        onCloseRequest { navigate { bindWorkspacePicker(owner) } }
+        secondaryAction(getString(R.string.settings_back)) { it.dismiss() }
+        primaryAction(getString(R.string.workspace_create_action)) { submit() }
     }
 
     /** 选定新会话要用的工作区；传 null 表示清掉选择、回到未选状态。 */
@@ -2865,7 +2935,6 @@ class MainActivity : BaseActivity() {
             return
         }
         composerWorkspace = path
-        ui.creatingWorkspace = false
         syncHeaderPill()
         updateSendAvailability()
         if (path != null) {
@@ -2875,45 +2944,22 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 点「创建工作区」后，原地换成输入框并自动聚焦（不另开弹层）。 */
-    internal fun beginCreateWorkspace() {
-        ui.creatingWorkspace = true
-    }
-
-    /** 在工作区根下建一个同名子目录，建成后直接选中它。 */
-    internal fun createWorkspace(rawName: String) {
+    /** 在工作区根下建同名子目录并选中。失败时保留输入并在卡片内显示原因。 */
+    private fun createWorkspace(rawName: String): String? {
         val name = rawName.trim()
-        val bad =
-            when {
-                name.isEmpty() -> "名称不能为空"
-                name == "." || name == ".." -> "名称不能是 . 或 .."
-                name.contains('/') || name.contains('\u0000') -> "名称不能包含 / 等路径字符"
-                else -> null
-            }
-        if (bad != null) {
-            snack(bad)
-            return
+        when {
+            name.isEmpty() -> return getString(R.string.workspace_name_empty)
+            name == "." || name == ".." -> return getString(R.string.workspace_name_dot)
+            name.contains('/') || name.contains('\u0000') -> return getString(R.string.workspace_name_invalid)
         }
         val target = File(Workspaces.root(this), name)
-        if (target.exists()) {
-            // 同名的是文件而不是目录：不能当成工作区选中，否则内核初始化会在发送时才报错。
-            if (!target.isDirectory) {
-                snack("同名文件已存在，请换一个名称")
-                return
-            }
-            // 目录已在：直接选中，不报错。多数情况是之前建过、又被删了会话。
-            selectWorkspace(target.absolutePath)
-            return
-        }
-        val ok = runCatching { target.mkdirs() }.getOrDefault(false)
-        if (!ok) {
-            snack("创建工作区失败")
-            return
+        // 同名目录可以直接使用，但不能把同名文件当成工作区。
+        if (target.exists() && !target.isDirectory) return getString(R.string.workspace_name_taken)
+        if (!target.isDirectory && !runCatching { target.mkdirs() }.getOrDefault(false)) {
+            return getString(R.string.workspace_create_failed)
         }
         selectWorkspace(target.absolutePath)
-        // 建完就能直接说话：焦点交给下方输入框，用户不必再点一下。
-        runCatching { ui.inputFocus.requestFocus() }
-        uiHandler.post { ui.keyboard?.hide() }
+        return null
     }
 
     /**
