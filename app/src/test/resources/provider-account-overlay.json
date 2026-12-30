@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "config": {
+    "providerOrder": ["account:zai-start-plan"],
+    "defaultModelSelection": {
+      "providerId": "account:zai-start-plan",
+      "modelId": "manual",
+      "options": {"reasoningLevel": "high"}
+    },
+    "providerConfigRules": {
+      "providerRules": [{
+        "providerId": "account:zai-start-plan",
+        "providerName": null,
+        "enabled": false,
+        "config": {"personalModelIds": ["manual"], "modelOrder": ["smart", "manual"]}
+      }]
+    },
+    "modelConfigRules": {
+      "providerModelRules": [{
+        "providerId": "account:zai-start-plan",
+        "modelId": "smart",
+        "config": {"enabled": null}
+      }],
+      "manualProviderModelRules": [{
+        "providerId": "account:zai-start-plan",
+        "modelId": "manual",
+        "config": {
+          "enabled": true,
+          "properties": {
+            "contextWindow": 8192,
+            "inputFormat": {"supportsImage": true, "supportsVideo": false, "supportsPdf": false},
+            "supportsJsonSchemaOutput": true,
+            "supportsNativeWebSearch": false,
+            "supportsMidConversationSystem": false
+          },
+          "optionSpecs": {
+            "reasoningLevel": {"values": ["low", "high"], "map": "{}"},
+            "maxOutputTokens": {"max": 512}
+          }
+        }
+      }]
+    }
+  }
+}
