@@ -29,32 +29,32 @@ object Git {
     internal fun <T> serialized(
         root: File,
         work: () -> T,
-    ): () -> T = {
-        // linked worktree 各有 HEAD，但共享 refs 和 config；用公共目录而非工作树作键。
-        // 未初始化时预用将要创建的 .git，确保 init 前后仍是同一把锁。
-        val canonical = root.canonicalOrAbsolute()
-        val key = GitWorkspace.commonDir(canonical)?.canonicalOrAbsolute() ?: File(canonical, ".git")
-        val lock =
-            synchronized(repositoryLocks) {
-                // 等待者也计数，避免持有者退出时删掉仍有线程在等的锁。
-                repositoryLocks.getOrPut(key, ::RepositoryLock).also { it.users++ }
-            }
-        try {
-            synchronized(lock, work)
-        } finally {
-            synchronized(repositoryLocks) {
-                if (--lock.users == 0) repositoryLocks.remove(key)
+    ): () -> T =
+        {
+            // linked worktree 各有 HEAD，但共享 refs 和 config；用公共目录而非工作树作键。
+            // 未初始化时预用将要创建的 .git，确保 init 前后仍是同一把锁。
+            val canonical = root.canonicalOrAbsolute()
+            val key = GitWorkspace.commonDir(canonical)?.canonicalOrAbsolute() ?: File(canonical, ".git")
+            val lock =
+                synchronized(repositoryLocks) {
+                    // 等待者也计数，避免持有者退出时删掉仍有线程在等的锁。
+                    repositoryLocks.getOrPut(key, ::RepositoryLock).also { it.users++ }
+                }
+            try {
+                synchronized(lock, work)
+            } finally {
+                synchronized(repositoryLocks) {
+                    if (--lock.users == 0) repositoryLocks.remove(key)
+                }
             }
         }
-    }
 
     /** 一次 Git 命令的结果。 */
     data class Result(
         val ok: Boolean,
         val output: String,
     ) {
-        /** 按行拆分并去掉空行。 */
-        // OCR low #523：惰性逐行处理，末尾才 toList；语义与原来一致（去 \r、丢空行）。
+        /** 惰性逐行处理，去掉行末的 \r 和空行，末尾才 toList（OCR low #523）。 */
         fun lines(): List<String> =
             output
                 .lineSequence()
@@ -346,12 +346,6 @@ object Git {
         root: File,
     ): String = run(env, root, listOf("rev-parse", "--show-toplevel")).data().trim()
 
-    /** 工作区变更的行数摘要。 */
-    fun changes(
-        env: LinuxEnv,
-        root: File,
-    ): List<String> = changesOrNull(env, root) ?: emptyList()
-
     /**
      * 变更列表，读失败返回 null（OCR #825）：把失败折叠成空列表会让
      * index.lock/属主 fatal 被界面当成「工作区干净」，误导用户丢弃工作。
@@ -361,7 +355,7 @@ object Git {
         env: LinuxEnv,
         root: File,
     ): List<String>? {
-        val r = run(env, root, listOf("status", "--porcelain"))
+        val r = run(env, root, listOf("status", "--porcelain", "--", "."))
         return if (r.ok) r.output.lines().filter { it.isNotBlank() } else null
     }
 
@@ -370,9 +364,16 @@ object Git {
         env: LinuxEnv,
         root: File,
         limit: Int = 300,
-    ): List<Commit> {
+    ): List<Commit> = graphOrNull(env, root, limit).orEmpty()
+
+    internal fun graphOrNull(
+        env: LinuxEnv,
+        root: File,
+        limit: Int,
+    ): List<Commit>? {
         val format = "%H$FIELD%P$FIELD%an$FIELD%at$FIELD%d$FIELD%s$RECORD"
         val result = run(env, root, listOf("log", "--all", "--topo-order", "--pretty=format:$format", "-n", limit.toString()))
+        if (!result.ok) return null
         if (result.output.isEmpty()) return emptyList()
         return result.output.split(RECORD).mapNotNull { record ->
             val text = record.trim('\n', '\r', ' ')
@@ -392,17 +393,16 @@ object Git {
         }
     }
 
-    /** 本地分支名列表。 */
-    fun localBranches(
+    /** 两类分支都要区分「没有分支」和「无法读取」。 */
+    internal fun branchesOrNull(
         env: LinuxEnv,
         root: File,
-    ): List<String> = run(env, root, listOf("branch", "--format=%(refname:short)")).data().lines().filter { it.isNotBlank() }
-
-    /** 远端分支名列表。 */
-    fun remoteBranches(
-        env: LinuxEnv,
-        root: File,
-    ): List<String> = run(env, root, listOf("branch", "-r", "--format=%(refname:short)")).data().lines().filter { it.isNotBlank() }
+        remote: Boolean,
+    ): List<String>? {
+        val args = if (remote) listOf("branch", "-r") else listOf("branch")
+        val result = run(env, root, args + "--format=%(refname:short)")
+        return if (result.ok) result.lines() else null
+    }
 
     /**
      * 已配置的远端名（#96）。
@@ -461,7 +461,7 @@ object Git {
         hash: String,
     ): Result = run(env, root, listOf("show", "--stat", "--date=format:%Y-%m-%d %H:%M", "--pretty=format:%h %ad%n%an%n%n%s%n%n%b", hash))
 
-    /** 提交全部变更。 */
+    /** 普通提交仅限当前工作区。合并必须由冲突处理页显式完成。 */
     fun commitAll(
         env: LinuxEnv,
         root: File,
@@ -471,15 +471,16 @@ object Git {
         // 容易误以为仓库坏了。
         val trimmed = message.trim()
         if (trimmed.isEmpty()) return Result(false, "提交信息不能为空")
+        // 必须在 add 之前检查整个索引，否则 add 会把尚带冲突标记的文件直接标为已解决。
+        val merge = mergeStateOrNull(env, root) ?: return Result(false, "无法读取合并状态，已取消提交")
+        if (merge.pending) return Result(false, "请先处理未合并的文件，或完成、中止当前合并")
         val staged = addAllWithRepair(env, root)
         if (!staged.ok) return staged
-        // add -A 成功不代表真有变更：没有变更时 commit 会返回非 0 且输出
-        // 一长串提示。先判一次，给出明确的「没有可提交的变更」。
-        val pending = run(env, root, listOf("status", "--porcelain"))
-        if (pending.ok && pending.output.isBlank()) {
-            return Result(false, "没有可提交的变更")
-        }
-        return run(env, root, listOf("commit", "-m", trimmed))
+        val pending = changesOrNull(env, root) ?: return Result(false, "无法读取待提交变更")
+        if (pending.isEmpty()) return Result(false, "没有可提交的变更")
+        // 仅限定 add 不够：普通 commit 会吞掉父仓库中已经暂存的其它路径。
+        // 交由 Git 做部分提交，既不重置索引，也不丢失外部路径的部分暂存内容。
+        return run(env, root, listOf("commit", "--only", "-m", trimmed, "--", "."))
     }
 
     fun checkout(
@@ -543,7 +544,7 @@ object Git {
         if (created.ok) return created
         // 本地同名分支已存在（重复检出已 fetch 的远端分支是常态，OCR #825）：
         // 对齐 git DWIM——切到既有分支并把上游指到该远端分支。
-        if (localBranches(env, root).contains(local)) {
+        if (branchesOrNull(env, root, remote = false)?.contains(local) == true) {
             val switched = run(env, root, listOf("checkout", local))
             if (!switched.ok) return switched
             run(env, root, listOf("branch", "--set-upstream-to", remoteBranch, local))
@@ -698,12 +699,18 @@ object Git {
         root: File,
         limit: Int = 160_000,
     ): Diff {
-        val head = run(env, root, listOf("diff", "HEAD"), timeoutMs = 120_000L)
+        // 每段都与 status、add、commit 使用同一个目录范围，且不运行外部 diff 驱动。
+        fun diff(vararg args: String) =
+            run(env, root, listOf("diff", "--no-ext-diff", "--no-textconv") + args + listOf("--", "."), timeoutMs = 120_000L)
+
+        val head = diff("HEAD")
         var text = head.data()
         var failed = false
         if (!head.ok) {
-            val unstaged = run(env, root, listOf("diff"), timeoutMs = 120_000L)
-            val staged = run(env, root, listOf("diff", "--cached"), timeoutMs = 120_000L)
+            val revision = run(env, root, listOf("rev-parse", "--revs-only", "HEAD"))
+            if (!revision.ok || revision.output.isNotEmpty()) return Diff("", false, true)
+            val unstaged = diff()
+            val staged = diff("--cached")
             // exec 把 stderr 并进 stdout：失败输出不能当 diff 内容，用 data() 过滤。
             text = listOf(unstaged.data(), staged.data()).filter { it.isNotBlank() }.joinToString("\n")
             // HEAD 不存在时 head 失败属于正常；但分段命令自己也失败（index.lock、
@@ -730,19 +737,62 @@ object Git {
         return merge(env, root, source, false)
     }
 
-    /** 冲突文件列表：只列两边都改过的那些（git 的 U 状态）。 */
-    fun conflicts(
+    /** 合并中可能已没有 U 项；反过来，变基或 stash 冲突可能没有 MERGE_HEAD。 */
+    internal data class MergeState(
+        val head: String? = null,
+        val files: List<String> = emptyList(),
+    ) {
+        val pending: Boolean get() = head != null || files.isNotEmpty()
+        val canFinish: Boolean get() = head != null && files.isEmpty()
+        val localFiles: List<String> get() = files.filterNot { it.startsWith("../") }
+    }
+
+    internal fun mergeStateOrNull(
         env: LinuxEnv,
         root: File,
-    ): List<String> = conflictsOrNull(env, root) ?: emptyList()
+    ): MergeState? {
+        val files = conflictsOrNull(env, root) ?: return null
+        // 同时取对象和完整引用名；只有工作树的 MERGE_HEAD 才是合并，不能把同名 tag 或分支
+        // 当作完成合并的许可。关闭歧义提示时 Git 优先解析工作树引用，避免警告混入数据。
+        val args =
+            listOf(
+                "-c",
+                "core.warnAmbiguousRefs=false",
+                "rev-parse",
+                "--revs-only",
+                "MERGE_HEAD",
+                "--symbolic-full-name",
+                "MERGE_HEAD",
+            )
+        val head = run(env, root, args)
+        if (!head.ok) return null
+        if (head.output.isEmpty()) return MergeState(files = files)
+        val (hash, name) = head.lines().takeIf { it.size == 2 } ?: return null
+        return when {
+            name == "MERGE_HEAD" -> MergeState(hash, files)
+            name.startsWith("refs/") -> MergeState(files = files)
+            else -> null
+        }
+    }
 
     /** 冲突列表，读失败返回 null（OCR #825）：失败折叠成空会误报「没有冲突文件」。 */
     fun conflictsOrNull(
         env: LinuxEnv,
         root: File,
     ): List<String>? {
-        val r = run(env, root, listOf("diff", "--name-only", "--diff-filter=U"))
-        return if (r.ok) r.output.lines().filter { it.isNotBlank() } else null
+        // :/ 检查整个索引；ls-files 路径相对 -C，目录外的冲突可见但不可在此操作。
+        // 一个文件有多个 stage；只在首个制表符处分割，-z 保留空格、中文和换行。
+        val r = run(env, root, listOf("ls-files", "--unmerged", "-z", "--", ":/"))
+        if (!r.ok) return null
+        if (r.output.isEmpty()) return emptyList()
+        if (!r.output.endsWith('\u0000')) return null
+        val files = linkedSetOf<String>()
+        for (record in r.output.dropLast(1).split('\u0000')) {
+            val file = record.substringAfter('\t', "")
+            if (file.isEmpty()) return null
+            files += file
+        }
+        return files.toList()
     }
 
     /** 全部标记为已解决（不改变内容，只进暂存区）。 */
@@ -893,7 +943,7 @@ object Git {
         env: LinuxEnv,
         root: File,
         file: String,
-    ): Result = run(env, root, listOf("add", "--", file))
+    ): Result = run(env, root, listOf("--literal-pathspecs", "add", "--", file))
 
     /**
      * 批量标记已解决（OCR #825）：逐文件 add 每个都起一次 proot+git，
@@ -907,7 +957,7 @@ object Git {
         if (files.isEmpty()) return Result(true, "")
         var last = Result(true, "")
         for (chunk in files.chunked(64)) {
-            last = run(env, root, listOf("add", "--") + chunk)
+            last = run(env, root, listOf("--literal-pathspecs", "add", "--") + chunk)
             if (!last.ok) return last
         }
         return last
@@ -917,7 +967,14 @@ object Git {
     fun commitMerge(
         env: LinuxEnv,
         root: File,
-    ): Result = run(env, root, listOf("commit", "--no-edit"))
+        expectedHead: String? = null,
+    ): Result {
+        // 详情可能已过期（例如在另一个标签中中止了合并），不能误做一次普通提交。
+        val merge = mergeStateOrNull(env, root) ?: return Result(false, "读取合并状态失败")
+        if (!merge.canFinish) return Result(false, "合并已结束或仍有未解决的冲突")
+        if (expectedHead != null && merge.head != expectedHead) return Result(false, "合并已变化，请刷新后重试")
+        return run(env, root, listOf("commit", "--no-edit"))
+    }
 
     /**
      * 冲突时整段取一边：ours 是当前分支（合并的目标），theirs 是被合并的分支。
@@ -930,25 +987,25 @@ object Git {
         ours: Boolean,
     ): Result {
         val side = if (ours) "--ours" else "--theirs"
-        val checkout = run(env, root, listOf("checkout", side, "--", file))
+        val checkout = run(env, root, listOf("--literal-pathspecs", "checkout", side, "--", file))
         if (!checkout.ok) return checkout
-        return run(env, root, listOf("add", "--", file))
+        return addFile(env, root, file)
     }
 
     /** 读冲突文件的内容，用于在页面上直接看冲突段。 */
-    fun conflictSnippet(
+    fun conflictSnippetOrNull(
         root: File,
         file: String,
         limit: Int = 60_000,
-    ): String {
+    ): String? {
         val base = runCatching { root.canonicalFile }.getOrElse { root.absoluteFile }
-        val target = runCatching { File(root, file).canonicalFile }.getOrElse { return "路径无效：$file" }
+        val target = runCatching { File(root, file).canonicalFile }.getOrNull() ?: return null
         // 冲突文件名同样来自仓库内容；放开 `..` 就能把它变成「读任意文件」。
         if (target != base && !target.path.startsWith(base.path + File.separator)) {
-            return "路径越界：$file"
+            return null
         }
-        if (!target.isFile) return "读不到文件：$file"
-        val text = runCatching { target.readText() }.getOrElse { return "读取失败：$file" }
+        if (!target.isFile) return null
+        val text = runCatching { target.readText() }.getOrNull() ?: return null
         return if (text.length > limit) text.take(limit) + "\n\n（内容过长，已截断）" else text
     }
 
@@ -964,7 +1021,7 @@ object Git {
         // （例如 `--output=/sdcard/x..HEAD` 可让 git 以伪造 root 写任意文件），
         // 与其他 rev/分支参数一样必须先过 isSafeRef（OCR high）。
         if (!isSafeRef(from) || !isSafeRef(to)) return Diff("", false, true)
-        val result = run(env, root, listOf("diff", "$from..$to"), timeoutMs = 120_000L)
+        val result = run(env, root, listOf("diff", "--no-ext-diff", "--no-textconv", "$from..$to", "--"), timeoutMs = 120_000L)
         // 失败输出是 fatal 文本，不能当 diff 内容（OCR high）。
         val text = result.data()
         return if (text.length > limit) Diff(text.take(limit), true) else Diff(text, false, !result.ok)
