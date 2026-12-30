@@ -2,9 +2,24 @@ package com.coda.mobileui.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.util.regex.Pattern
 
 private typealias JsonShape = (Any?) -> Boolean
+
+private const val NUMBER = """(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"""
+private val HEX = Regex("[0-9A-Fa-f]{4}")
+private val MAX_SAFE_INTEGER = BigDecimal.valueOf(9_007_199_254_740_991L)
+
+// 先按原文检查范围和小数位，不能让 Double 把小数舍入成整数。限制超长字面量的解析开销。
+private fun boundedNumber(text: String): BigDecimal? {
+    if (text.length > 128) return null
+    return text.toBigDecimalOrNull()?.takeIf { it.abs() <= MAX_SAFE_INTEGER }
+}
+
+private fun parseInteger(text: String): Long? = boundedNumber(text)?.takeIf { it.stripTrailingZeros().scale() <= 0 }?.toLong()
+
+private fun safeInteger(value: Any?): Long? = (value as? Number)?.toString()?.let(::parseInteger)
 
 /**
  * 备份边界对应内核 provider-config-file-codec 和 rule-data-schema 的个人配置（v1）。
@@ -12,11 +27,13 @@ private typealias JsonShape = (Any?) -> Boolean
  * 也不能用 optString / optBoolean 把错误类型转成合法值。错误消息不带字段值（可能含密钥）。
  */
 internal object ProviderRestoreSchema {
+    fun parse(bytes: ByteArray): JSONObject = ProviderJsonReader(bytes.decodeToString(throwOnInvalidSequence = true)).read()
+
     private val string: JsonShape = { it is String }
     private val id: JsonShape = { it is String && it.isNotEmpty() }
     private val nonBlank: JsonShape = { it is String && it.isNotBlank() }
     private val bool: JsonShape = { it is Boolean }
-    private val positiveInt: JsonShape = { it is Number && it.toDouble() > 0 && it.toDouble() % 1 == 0.0 }
+    private val positiveInt: JsonShape = { (safeInteger(it) ?: 0L) > 0 }
 
     private fun optional(shape: JsonShape): JsonShape = { it == null || shape(it) }
 
@@ -149,7 +166,7 @@ internal object ProviderRestoreSchema {
     }
 
     fun validate(root: JSONObject) {
-        check(root.length() == 2 && root.opt("schemaVersion") == 1) { "供应商版本格式错误" }
+        check(root.length() == 2 && safeInteger(root.opt("schemaVersion")) == 1L) { "供应商版本格式错误" }
         val config = root.optJSONObject("config") ?: error("供应商配置缺少 config 对象")
         val fields = setOf("providerOrder", "providerConfigRules", "modelConfigRules", "defaultModelSelection")
         check(config.keys().asSequence().all { it in fields }) { "供应商配置字段错误" }
@@ -170,6 +187,104 @@ internal object ProviderRestoreSchema {
         models.rules("manualProviderModelRules", manualRule) {
             check((it.getString("providerId") to it.getString("modelId")) !in smart) { "同一模型不能同时声明智能和手动规则" }
         }
+    }
+}
+
+/**
+ * 内核直接解析恢复的原文。Android JSONTokener 会接受非标准语法、覆盖重复键并舍入数字，
+ * 因而这里单独严格读取 provider_config.json；其 v1 数值字段全部是安全整数。
+ */
+private class ProviderJsonReader(
+    private val source: String,
+) {
+    private var offset = 0
+
+    fun read(): JSONObject {
+        val root = value(0)
+        require(root is JSONObject && peek() == null)
+        return root
+    }
+
+    private fun peek(): Char? {
+        while (offset < source.length && source[offset] in " \t\r\n") offset++
+        return source.getOrNull(offset)
+    }
+
+    private fun take(c: Char): Boolean {
+        if (peek() != c) return false
+        offset++
+        return true
+    }
+
+    private fun value(depth: Int): Any {
+        require(depth <= MAX_DEPTH)
+        if (take('{')) {
+            val obj = JSONObject()
+            if (take('}')) return obj
+            do {
+                val key = string()
+                require(!obj.has(key) && take(':'))
+                obj.put(key, value(depth + 1))
+            } while (take(','))
+            require(take('}'))
+            return obj
+        }
+        if (take('[')) {
+            val array = JSONArray()
+            if (take(']')) return array
+            do {
+                array.put(value(depth + 1))
+            } while (take(','))
+            require(take(']'))
+            return array
+        }
+        if (peek() == '"') return string()
+        val token = requireNotNull(LITERAL.matchAt(source, offset)).value
+        offset += token.length
+        return when (token) {
+            "true" -> true
+            "false" -> false
+            "null" -> JSONObject.NULL
+            else -> requireNotNull(parseInteger(token))
+        }
+    }
+
+    private fun string(): String {
+        require(take('"'))
+        val result = StringBuilder()
+        while (offset < source.length) {
+            val c = source[offset++]
+            require(c >= ' ')
+            when (c) {
+                '"' -> return result.toString()
+                '\\' -> result.append(escape())
+                else -> result.append(c)
+            }
+        }
+        throw IllegalArgumentException()
+    }
+
+    private fun escape(): Char {
+        val c = requireNotNull(source.getOrNull(offset++))
+        if (c == 'u') {
+            val hex = requireNotNull(HEX.matchAt(source, offset)).value
+            offset += hex.length
+            return hex.toInt(16).toChar()
+        }
+        return when (c) {
+            '"', '\\', '/' -> c
+            'b' -> '\b'
+            'f' -> '\u000c'
+            'n' -> '\n'
+            'r' -> '\r'
+            't' -> '\t'
+            else -> throw IllegalArgumentException()
+        }
+    }
+
+    private companion object {
+        const val MAX_DEPTH = 32
+        val LITERAL = Regex("true|false|null|-?$NUMBER")
     }
 }
 
@@ -225,7 +340,11 @@ private class OptionMapParser(private val source: String, private val variable: 
             }
             "[" -> entries("]", depth)
             variable, "true", "false", "null" -> Unit
-            else -> require(current[0] in '0'..'9' && current.toDouble() <= MAX_SAFE_INTEGER)
+
+            else -> {
+                // CEL 表达式可以使用小数，不能套用配置字段的正整数限制。
+                require(current[0] in '0'..'9' && boundedNumber(current) != null)
+            }
         }
         return false
     }
@@ -302,11 +421,9 @@ private class OptionMapParser(private val source: String, private val variable: 
 
     private companion object {
         const val MAX_DEPTH = 64
-        const val MAX_SAFE_INTEGER = 9_007_199_254_740_991.0
         val BINARY = setOf("&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%")
         val TOKEN: Pattern = Pattern.compile(
-            """[a-zA-Z_][a-zA-Z_0-9]*|(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|&&|\|\||==|!=|<=|>=|.""",
+            """[a-zA-Z_][a-zA-Z_0-9]*|$NUMBER|&&|\|\||==|!=|<=|>=|.""",
         )
-        val HEX = Regex("[0-9A-Fa-f]{4}")
     }
 }

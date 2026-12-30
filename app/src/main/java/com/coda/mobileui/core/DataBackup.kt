@@ -1528,11 +1528,12 @@ object DataBackup {
         parseObject(entry.name, zip.getInputStream(entry).use { it.readLimited(MAX_TEXT_BYTES) })
 
     private fun parseObject(name: String, bytes: ByteArray): JSONObject {
-        return try {
+        try {
+            if (name == ENTRY_PROVIDERS) return ProviderRestoreSchema.parse(bytes)
             val reader = JSONTokener(String(bytes, Charsets.UTF_8))
             val obj = reader.nextValue()
             check(obj is JSONObject && reader.nextClean() == '\u0000')
-            obj
+            return obj
         } catch (_: Exception) {
             throw IllegalStateException("备份 JSON 格式错误：$name")
         }
