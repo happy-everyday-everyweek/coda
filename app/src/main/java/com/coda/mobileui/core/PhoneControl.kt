@@ -86,7 +86,21 @@ object PhoneControl {
      */
     @Synchronized
     fun startIfEnabled(ctx: Context) {
-        if (isEnabled(ctx)) startServer(ctx)
+        if (!isEnabled(ctx)) return
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val savedToken = prefs.getString("token", null)
+        val config =
+            configFile(ctx)
+                .takeIf { it.isFile }
+                ?.let { file -> runCatching { JSONObject(file.readText()) }.getOrNull() }
+        if (!isPairedMcpConfig(config, savedToken)) {
+            // Do not start a local server with a token that the CLI is not configured to use.
+            stopServer()
+            prefs.edit().remove("enabled").remove("token").commit()
+            syncMcpConfig(ctx, false)
+            return
+        }
+        startServer(ctx)
     }
 
     @Synchronized
@@ -206,6 +220,31 @@ object PhoneControl {
         }
 
     fun configFile(ctx: Context): File = File(ctx.filesDir, CONFIG_PATH)
+
+    /**
+     * coda-mobile 的 CLI 条目必须是 PhoneControl 写出的 HTTP MCP 形状，且 Authorization
+     * 里的 Bearer token 必须与 SharedPreferences 中保存的会话 token 完全一致。
+     */
+    internal fun isPairedMcpConfig(
+        root: JSONObject?,
+        token: String?,
+    ): Boolean {
+        if (root == null || token.isNullOrEmpty()) return false
+        val server =
+            root.optJSONObject("mcp")
+                ?.optJSONObject("servers")
+                ?.optJSONObject(SERVER_NAME)
+                ?: return false
+        if (server.optString("type") != "http" ||
+            server.optString("url") != "http://127.0.0.1:$PORT/mcp" ||
+            !server.optBoolean("enabled", false)
+        ) {
+            return false
+        }
+        val headers = server.optJSONObject("headers") ?: return false
+        val authorization = headers.opt("Authorization") as? String ?: return false
+        return constantTimeEquals(authorization, "Bearer $token")
+    }
 
     /** 恒定时间字符串比较：长度不同直接判否，等长时始终比较全部字节。 */
     internal fun constantTimeEquals(a: String, b: String): Boolean =
