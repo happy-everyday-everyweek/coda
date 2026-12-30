@@ -80,9 +80,8 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
-    # LLM 端点实测偏慢：拿到响应头就要 120s+，审查任务整体可能到数十分钟。
-    # 超时留足余量，避免审查还没完成就被取消（此前 30 分钟多次被取消）。
-    timeout-minutes: 180
+    # 大型集成 PR #1161 全量审查跑满 180 分钟仍未产出结果，给多批任务留足时间。
+    timeout-minutes: 360
     steps:
       - name: Get PR context
         id: pr-context
@@ -123,7 +122,7 @@ jobs:
       # $RUNNER_TEMP 里单独拉取，不污染工作区、不影响 OCR 自己的检出。
       #
       # fail-closed：默认 skip=false，任何异常（拉不到仓库、默认分支上还没有这个脚本、
-      # API 失败、合并冲突、重放 tree 不一致）都只打 ::notice:: 并照原逻辑跑完整审查，
+      # API 失败、合并冲突、重放 tree 不一致）都只打 ::notice:: 并照原逻辑跑 OCR，
       # 绝不「未审放行」。
       - name: Smart skip decision
         id: smart-skip
@@ -252,6 +251,30 @@ jobs:
           drop_git_auth
           rm -f "$DECISION_OUT" "$DEFAULT_OUT"
 
+      # OCR 在本仓库的严重级别门禁执行前就写入检查点，即使发现了 critical/high。
+      # 只允许从上次通过门禁的 head 增量审查；查询失败、重跑或手动触发一律全量。
+      - name: Check previous OCR gate
+        id: checkpoint
+        if: >-
+          steps.guard.outputs.skip != 'true' && steps.smart-skip.outputs.skip != 'true' &&
+          github.event.action == 'synchronize' && github.run_attempt == '1' && github.event.before != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # guard 或智能跳过也会得到 success，必须有对应 attempt 的结果才算审过。
+          if PRIOR=$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ocr-review.yml/runs?event=pull_request&head_sha=${BEFORE}&per_page=1" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | "\(.id)-\(.run_attempt)"') &&
+            [[ "$PRIOR" =~ ^[0-9]+-[0-9]+$ ]] &&
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PRIOR%-*}/artifacts?name=ocr-review-result-${PRIOR}" |
+              jq -e --arg name "ocr-review-result-${PRIOR}" 'any(.artifacts[]; .name == $name and .expired == false)' > /dev/null; then
+            echo "approved=${PRIOR%-*}:${BEFORE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::无法确认上次 OCR 门禁通过，本次全量审查。"
+          fi
+
       - name: Run OpenCodeReview
         id: ocr
         if: steps.guard.outputs.skip != 'true' && steps.smart-skip.outputs.skip != 'true'
@@ -264,10 +287,13 @@ jobs:
           llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           llm_model: ${{ vars.OCR_LLM_MODEL }}
           llm_use_anthropic: ${{ vars.OCR_LLM_USE_ANTHROPIC }}
-          # 单次 LLM 调用给 15 分钟（默认 300s，端点偏慢时不够），
-          # 单个审查任务给 60 分钟（默认 15）。
+          # 单次 LLM 调用给 15 分钟，单个文件审查任务给 120 分钟。
           llm_timeout: 900
-          review_task_timeout: 60
+          review_task_timeout: 120
+          # 检查点缺失、无效或无法证明祖先关系时，OCR 自动回退到全量审查。
+          sticky_summary: 'true'
+          checkpoint_range: 'true'
+          full_review: ${{ steps.checkpoint.outputs.approved == '' && 'true' || 'false' }}
           base_ref: ${{ steps.pr-context.outputs.base_ref || github.event.pull_request.base.ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
           # medium / low 路由到 PR 摘要，high / critical 保持行内评论。
@@ -280,26 +306,45 @@ jobs:
         if: steps.guard.outputs.skip != 'true' && steps.ocr.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPROVED: ${{ steps.checkpoint.outputs.approved }}
+          RANGE_MODE: ${{ steps.ocr.outputs.range_mode }}
+          CHECKPOINT: ${{ steps.ocr.outputs.source_run }}:${{ steps.ocr.outputs.range_from }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha || github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          # 必须核对实际使用的检查点，不能用其他运行（包括门禁失败的运行）缩小审查范围。
+          if [[ "$RANGE_MODE" != full && ( "$RANGE_MODE" != checkpoint || "$CHECKPOINT" != "$APPROVED" ) ]]; then
+            echo "::error::无法确认 OCR 增量审查的起点已通过门禁，请重新运行以全量审查。"
+            exit 1
+          fi
+
           # 从本次运行上传的 artifact 里取回原始 JSON 结果。
           # composite action 的 report_dir 是内部路径，外部步骤拿不到，
           # 所以走 artifact 下载这条稳定路径。
-          set -euo pipefail
-          ARTIFACT_PREFIX="ocr-review-result-"
-          mkdir -p /tmp/ocr
+          ARTIFACT_NAME="ocr-review-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           ARCHIVE_URL=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
-            --jq ".artifacts[] | select(.name | startswith(\"$ARTIFACT_PREFIX\")) | .archive_download_url" \
-            | head -1)
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=${ARTIFACT_NAME}" \
+            --jq ".artifacts[] | select(.name == \"$ARTIFACT_NAME\") | .archive_download_url")
           if [ -z "$ARCHIVE_URL" ]; then
             echo "::error::审查已成功但没找到 OCR 结果 artifact，门禁无法判定，按失败处理。"
             exit 1
           fi
-          gh api "$ARCHIVE_URL" > /tmp/ocr/result.zip
-          unzip -o -q /tmp/ocr/result.zip -d /tmp/ocr/unzipped
-          RESULT=$(find /tmp/ocr/unzipped -name 'ocr-result.json' | head -1)
+          DIR=$(mktemp -d "$RUNNER_TEMP/ocr-gate.XXXXXXXX")
+          gh api "$ARCHIVE_URL" > "$DIR/result.zip"
+          unzip -q "$DIR/result.zip" -d "$DIR/unzipped"
+          RESULT=$(find "$DIR/unzipped" -name 'ocr-result.json' | head -1)
           if [ -z "$RESULT" ]; then
             echo "::error::审查已成功但 artifact 里没有 ocr-result.json，门禁无法判定，按失败处理。"
+            exit 1
+          fi
+          # 只接受当前 head 的单份完整报告，避免空文件或部分审查被当成零问题。
+          if ! jq -se --arg head "$HEAD_SHA" '
+            length == 1 and (.[0] |
+              .status == "complete" and .manifest.terminal_state == "complete" and
+              .manifest.input.resolved_head == $head and has("comments") and
+              ((.comments | type) == "array" or (.comments == null and .summary.comments == 0)))
+          ' "$RESULT" > /dev/null; then
+            echo "::error::OCR 未返回当前 head 的完整报告，请重新运行以全量审查。"
             exit 1
           fi
           BLOCKING=$(jq -r '[.comments[]? | select(.severity == "critical" or .severity == "high")] | length' "$RESULT")
