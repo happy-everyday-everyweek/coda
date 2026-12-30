@@ -27,6 +27,7 @@ import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.BrowserControl
 import com.coda.mobileui.core.GitWorkspace
+import com.coda.mobileui.core.OAuthLogin
 import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
 import com.coda.mobileui.core.TempWorkspace
@@ -477,33 +478,7 @@ class MainActivity : BaseActivity() {
         // 共享有界池（#9）：裸 Thread 无界创建，冷启动路径统一走 Bg。
         Bg.run {
             runCatching {
-                // 先按已保存的 OAuth 供应商把网关拉起来，并回写实际端口；
-                // 再对账模型清单。端口变了就必须重启内核，否则它仍拿旧地址发请求。
-                val endpointChanged =
-                    com.coda.mobileui.core.OAuthLogin
-                        .ensureStoredGateways(this)
-                com.coda.mobileui.core.OAuthLogin
-                    .refreshStoredModels(this)
-                // 网关没起来时不能只在日志里说：用户看到 OAuth 供应商还在，但所有请求都会失败。
-                val gatewayDown =
-                    runCatching {
-                        val oauth =
-                            com.coda.mobileui.core.ProviderStore
-                                .load(this)
-                                .filter { it.origin == com.coda.mobileui.core.ProviderStore.ProviderOrigin.OAUTH }
-                        val needWb =
-                            oauth.any {
-                                com.coda.mobileui.core.OAuthProviders
-                                    .usesWorkBuddyGateway(it.id)
-                            }
-                        val needProxy =
-                            oauth.any {
-                                !com.coda.mobileui.core.OAuthProviders
-                                    .usesWorkBuddyGateway(it.id)
-                            }
-                        (needWb && !com.coda.mobileui.core.WorkBuddyGateway.isRunning) ||
-                            (needProxy && !com.coda.mobileui.core.ProxyHost.isRunning)
-                    }.getOrDefault(false)
+                val (endpointChanged, gatewayDown) = OAuthLogin.reconcileStoredGateways(applicationContext) ?: return@runCatching
                 if (gatewayDown) {
                     runOnUiThread { snack("OAuth 网关未能启动，请检查运行日志，或重新进入一次授权页") }
                 }

@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import android.system.Os
+import androidx.annotation.WorkerThread
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -9,7 +10,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 /**
@@ -117,10 +117,10 @@ object ProxyHost {
     /**
      * 守护 process/booting/activePort/loadedPlugins 的检查与置位（与 WorkBuddyGateway 同一套约定）。
      *
-     * 启动最长 45 秒，锁只覆盖开头的检查与置位，不能整段持锁：stop() 会从主线程
-     * 进来（备份导入导出），整段持锁会把主线程卡过 ANR 线。
+     * 启动、停机由备份锁互斥；持本锁时不等进程退出。
      */
     private val stateLock = Any()
+    private val shutdown = GatewayShutdown(graceMs = 3_000)
 
     /** 启动期间收到过停止请求：解包/拉起/探针之后必须放弃启动，不能让宿主继续跑。 */
     @Volatile
@@ -831,17 +831,20 @@ object ProxyHost {
      * 调用方必须在后台线程调用：整个过程含解包、进程拉起与最多 [READY_TIMEOUT_MS] 的等待。
      * 端口从候选里挑第一个能用的，挑不到就返回失败，而不是让宿主带着冲突端口起一个假活的进程。
      */
-    fun start(
+    @WorkerThread
+    internal fun start(
         ctx: Context,
         onProgress: (String) -> Unit = {},
     ): Boolean {
+        if (!shutdown.retryPending()) {
+            lastError = "旧代理网关尚未退出"
+            return false
+        }
         // 密钥必须在写配置之前就位（#19）：配置里的 secret-key 与后续请求头都取它。
         initKeys(ctx)
         // 检查与置位放进同一临界区（OCR r1 #1）：否则两个调用方都能通过 isRunning 检查，
         // 各起一个宿主，并在 process/activePort/loadedPlugins 上互相踩踏；已有启动在跑时
         // 也会掉进"停旧起新"分支，把正在启动的那个停掉再并排起第二个。
-        // 锁只覆盖这一段，启动主体（解包 + 最长 45 秒探针）不持锁：stop() 会从主线程进来，
-        // 整段持锁会把主线程卡过 ANR 线。
         val stale =
             synchronized(stateLock) {
                 if (isRunning) {
@@ -869,10 +872,6 @@ object ProxyHost {
                 process = null
                 old
             }
-        if (stale != null) {
-            onProgress("加载新增插件，重启网关…")
-            terminate(stale)
-        }
 
         fun fail(reason: String): Boolean {
             lastError = reason
@@ -885,6 +884,10 @@ object ProxyHost {
         // 整个启动主体都在 try 里：无论从哪条路径提前返回，finally 都会清掉 booting，
         // 否则一次失败会让后续所有 start() 都卡在"正在启动"。
         return try {
+            if (stale != null) {
+                if (!shutdown.terminate(stale)) return fail("旧代理网关尚未退出")
+                onProgress("加载新增插件，重启网关…")
+            }
             // 前提条件统一由 ensureRuntime 保证（环境装配 + 二进制释放），顺序与 prepare 一致。
             if (!ensureRuntime(ctx, onProgress)) return false
             // 装配期间用户可能已经点了停止：这里必须放弃启动，不能再把宿主拉起来。
@@ -1102,28 +1105,17 @@ object ProxyHost {
     /** 管理接口基址。 */
     fun baseUrl(): String = "http://127.0.0.1:$activePort"
 
-    /** 停掉宿主。销毁即走，不等待优雅退出——它的状态都落在磁盘上，重启会重新加载。 */
-    fun stop() {
+    /** 备份线程必须确认退出；主线程不等 SIGTERM 或强杀。 */
+    @WorkerThread
+    internal fun stop(): Boolean {
+        check(BackupTransaction.gate.isHeldByCurrentThread)
         val proc: Process?
         synchronized(stateLock) {
-            // 启动中也要记录停止意图：否则解包/探针走完后宿主仍会起来并常驻。
             stopRequested = true
             proc = process
             process = null
         }
-        if (proc != null) terminate(proc)
-    }
-
-    /**
-     * 结束进程；不设置停止意图（供 start 内部因插件集合变化而重启时使用）。
-     *
-     * 3 秒的等待放在锁外：start() 只短暂持有 [stateLock]，不能让它陪着一起等。
-     */
-    private fun terminate(proc: Process) {
-        runCatching {
-            proc.destroy()
-            if (!proc.waitFor(3, TimeUnit.SECONDS)) proc.destroyForcibly()
-        }
+        return shutdown.terminate(proc)
     }
 
     /**
