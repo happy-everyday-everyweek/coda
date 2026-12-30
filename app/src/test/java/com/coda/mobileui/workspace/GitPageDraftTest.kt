@@ -2,11 +2,18 @@ package com.coda.mobileui.workspace
 
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.dp
 import com.coda.mobileui.core.LinuxEnv
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import org.json.JSONObject
@@ -143,7 +150,10 @@ class GitPageDraftTest {
     @Test
     fun conflictCompletionsCannotReloadCloseOrCoverNewerCommit() {
         val pages = ReflectionHelpers.getField<GitDetailPages>(page, "pages")
-        val conflictOp = GitPage::class.java.declaredMethods.single { it.name == "conflictOp" }.apply { isAccessible = true }
+        val conflictOp =
+            GitPage::class.java.declaredMethods
+                .single { it.name == "conflictOp" }
+                .apply { isAccessible = true }
         val action: (File) -> Git.Result = { error("不应执行 Git") }
         for ((finish, ok) in listOf(false to true, true to true, false to false)) {
             compose.runOnIdle {
@@ -176,5 +186,80 @@ class GitPageDraftTest {
             visible.value = true
         }
         assertDraft()
+    }
+
+    @Test
+    fun failedRefreshDoesNotShowOldBadgeAndCanRetry() {
+        compose.runOnIdle {
+            page.onMenuItem("刷新")
+            refreshes.removeAt(0)(false)
+        }
+        compose.onNodeWithText("刷新失败，显示上次读取的结果").assertExists()
+        compose.onNodeWithText("1 项改动").assertDoesNotExist()
+        compose.onNodeWithText("重试").performClick()
+        compose.runOnIdle { assertTrue(refreshes.size == 1) }
+    }
+
+    @Test
+    fun emptyConfirmationShowsInlineErrorAndKeepsForm() {
+        typeCommit()
+        compose.onNode(hasSetTextAction()).performTextReplacement("  ")
+        compose.onNodeWithText("确定").performClick()
+        compose.onNodeWithText("不能为空").assertExists()
+        compose.runOnIdle { assertTrue(writes.isEmpty()) }
+        compose.onNode(hasSetTextAction()).performTextReplacement(draft)
+        compose.onNodeWithText("不能为空").assertDoesNotExist()
+        compose.onNodeWithText("确定").performClick()
+        compose.runOnIdle { assertTrue(writes.size == 1) }
+    }
+
+    @Test
+    fun branchRowsShowCurrentBadgeAndDispatchTheirOwnKey() {
+        var picked = ""
+        compose.runOnIdle {
+            val pages = ReflectionHelpers.getField<GitDetailPages>(page, "pages")
+            val view = pages.open("分支")
+            val entries = listOf(GitEntry("main", "b:main", badge = "当前分支"), GitEntry("feature", "b:feature"))
+            view.showRows(emptyList(), listOf(GitDetailBlock.Group("本地分支", entries, com.coda.mobileui.R.drawable.ic_branch)))
+            view.keys = entries.associate { entry -> entry.key to { picked = entry.name } }
+        }
+        compose.onNodeWithText("当前分支").assertExists()
+        compose.onNodeWithText("feature").performClick()
+        compose.runOnIdle { assertTrue(picked == "feature") }
+    }
+
+    @Test
+    fun loadFailureAndRetryNeverShowAnEmptyRepository() {
+        compose.runOnIdle {
+            ReflectionHelpers.setField(page, "snapshot", null)
+            page.onMenuItem("刷新")
+        }
+        compose.onNodeWithText("正在读取仓库").assertExists()
+        compose.runOnIdle { refreshes.removeAt(0)(false) }
+        compose.onNodeWithText("暂无提交", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("读取仓库失败").assertExists()
+        compose.onNodeWithText("重试").performClick()
+        compose.onNodeWithText("正在读取仓库").assertExists()
+    }
+
+    @Test
+    fun graphTapShowsCommitActionsAndDragCanBeResetWithoutLosingSelection() {
+        compose.runOnIdle {
+            val canvas = ReflectionHelpers.getField<GitCanvasState>(page, "canvas")
+            canvas.commits = (0..48).map { Git.Commit("c$it", listOf("c${it + 1}"), "author", 0, "", "subject $it") }
+            GitPage::class.java
+                .getDeclaredMethod("rebuildControl")
+                .apply { isAccessible = true }
+                .invoke(page)
+        }
+        val graph = compose.onNodeWithContentDescription("提交图：", substring = true)
+        graph.performTouchInput { click(Offset(center.x, 32.dp.toPx())) }
+        compose.onNodeWithText("提交 c0").assertExists()
+        compose.onNodeWithText("查看详情").assertExists()
+        graph.performTouchInput { swipeUp() }
+        compose.onNodeWithContentDescription("复位提交图").performClick()
+        compose.onNodeWithText("提交 c0").assertExists()
+        compose.onNodeWithContentDescription("取消选择").performClick()
+        compose.onNodeWithText("1 项改动").assertExists()
     }
 }
