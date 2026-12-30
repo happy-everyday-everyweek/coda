@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.SharedPreferences
+import java.io.IOException
 
 /**
  * 命令收据的持久化端口（S2-0401）。
@@ -11,6 +12,7 @@ import android.content.SharedPreferences
 interface CommandReceiptJournal {
     fun load(): List<CommandReceipts.Record>
 
+    /** 只有整份快照已同步落盘才可正常返回；写失败必须抛出异常。 */
     fun write(records: List<CommandReceipts.Record>)
 }
 
@@ -27,7 +29,24 @@ class PrefsCommandReceiptJournal(
     override fun load(): List<CommandReceipts.Record> = CommandReceipts.fromJsonArray(prefs.getString(key, null))
 
     override fun write(records: List<CommandReceipts.Record>) {
-        prefs.edit().putString(key, CommandReceipts.toJsonArray(records)).commit()
+        val previous = prefs.getString(key, null)
+        val next = CommandReceipts.toJsonArray(records)
+        try {
+            commit(next)
+        } catch (failure: Exception) {
+            // Android 先改共享的内存副本再写盘。即使 commit 返回 false，也必须撤回这次
+            // 修改，避免服务重启或别的偏好写入把未执行的命令变成 UNKNOWN。
+            try {
+                if (prefs.getString(key, null) == next) commit(previous)
+            } catch (rollback: Exception) {
+                failure.addSuppressed(rollback)
+            }
+            throw failure
+        }
+    }
+
+    private fun commit(value: String?) {
+        if (!prefs.edit().putString(key, value).commit()) throw IOException("Failed to commit command receipts")
     }
 
     companion object {

@@ -10,7 +10,7 @@ import org.junit.Test
 class CommandReceiptsTest {
     @Test
     fun firstCommandStartsRecording() {
-        val receipts = CommandReceipts()
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal())
         assertNull(receipts.begin("c1", NodeBridgeProtocol.METHOD_SESSION_NEW))
         val record = receipts.get("c1")
         assertEquals(CommandReceipts.State.STARTED, record?.state)
@@ -19,7 +19,7 @@ class CommandReceiptsTest {
 
     @Test
     fun secondBeginWithSameIdIsNotExecuted() {
-        val receipts = CommandReceipts()
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal())
         receipts.begin("c1", NodeBridgeProtocol.METHOD_TURN_SEND)
         val again = receipts.begin("c1", NodeBridgeProtocol.METHOD_TURN_SEND)
         assertNotNull(again)
@@ -28,7 +28,7 @@ class CommandReceiptsTest {
 
     @Test
     fun completedReceiptReplaysResult() {
-        val receipts = CommandReceipts()
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal())
         receipts.begin("c1", NodeBridgeProtocol.METHOD_TURN_SEND)
         receipts.complete("c1", JSONObject().put("ok", true).put("sessionId", "s1"))
         val record = receipts.get("c1")
@@ -39,7 +39,7 @@ class CommandReceiptsTest {
 
     @Test
     fun blankCommandIdIsIgnored() {
-        val receipts = CommandReceipts()
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal())
         assertNull(receipts.begin("", NodeBridgeProtocol.METHOD_TURN_SEND))
         receipts.complete("", JSONObject())
         assertEquals(0, receipts.size())
@@ -47,7 +47,7 @@ class CommandReceiptsTest {
 
     @Test
     fun leastRecentlyUsedEntryIsEvicted() {
-        val receipts = CommandReceipts(capacity = 2)
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal(), capacity = 2)
         receipts.begin("a", NodeBridgeProtocol.METHOD_TURN_SEND)
         receipts.begin("b", NodeBridgeProtocol.METHOD_TURN_SEND)
         receipts.get("a")
@@ -59,7 +59,7 @@ class CommandReceiptsTest {
 
     @Test
     fun errorReceiptKeepsCode() {
-        val receipts = CommandReceipts()
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal())
         receipts.begin("e1", NodeBridgeProtocol.METHOD_TURN_SEND)
         receipts.fail("e1", NodeBridgeProtocol.ERR_INTERNAL, "boom")
         assertEquals(NodeBridgeProtocol.ERR_INTERNAL, receipts.get("e1")?.errorCode ?: 0)
@@ -70,7 +70,7 @@ class CommandReceiptsTest {
     @Test
     fun expiredReceiptIsDropped() {
         var now = 1_000L
-        val receipts = CommandReceipts(ttlMs = 100L, clock = { now })
+        val receipts = CommandReceipts(journal = MemoryCommandReceiptJournal(), ttlMs = 100L, clock = { now })
         receipts.begin("old", NodeBridgeProtocol.METHOD_TURN_SEND)
         now += 101
         assertNull(receipts.get("old"))

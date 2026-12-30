@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 
 /**
  * 命令收据：同一个 commandId 只执行一次，重投直接返回原结果（CONTRACT §3、SPEC 11.5）。
@@ -17,9 +18,9 @@ import org.json.JSONObject
  * 收据按 [ttlMs] 过期、按 [capacity] 限量，两者都会在 [begin] 时清理并落盘。
  */
 class CommandReceipts(
+    private val journal: CommandReceiptJournal,
     private val capacity: Int = DEFAULT_CAPACITY,
     private val ttlMs: Long = DEFAULT_TTL_MS,
-    private val journal: CommandReceiptJournal? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     /**
@@ -106,18 +107,21 @@ class CommandReceipts(
         }
     }
 
-    private val entries =
+    private fun newEntries(): LinkedHashMap<String, Record> =
         object : LinkedHashMap<String, Record>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Record>): Boolean = size > capacity
         }
 
+    private var entries = newEntries()
+
     init {
+        require(capacity > 0) { "Command receipt capacity must be positive" }
         restore()
     }
 
     /** 启动时把落盘收据读回来；上次没收尾的 STARTED 一律降级为 UNKNOWN。 */
     private fun restore() {
-        val loaded = journal?.load().orEmpty()
+        val loaded = journal.load()
         if (loaded.isEmpty()) return
         val now = clock()
         var changed = false
@@ -144,6 +148,7 @@ class CommandReceipts(
     /**
      * 执行前登记。返回 null 表示这是新命令，调用方可以执行；
      * 返回非 null 表示已有记录（终态/进行中/未知），调用方不得再执行。
+     * 写盘失败抛出 [IOException]，不得执行；同一 id 可重新登记。
      */
     @Synchronized
     fun begin(
@@ -154,9 +159,12 @@ class CommandReceipts(
         prune()
         entries[commandId]?.let { return it }
         val now = clock()
-        entries[commandId] = Record(commandId = commandId, method = method, state = State.STARTED, startedAt = now, updatedAt = now)
-        // 必须在外部 I/O 之前落盘：崩在这之后，重启才能知道「这条命令可能已经发生了」。
-        persist()
+        // 写成功才发布新快照：失败时既不能留下幽灵 STARTED，也不能淘汰原有的 LRU 收据。
+        val next = newEntries()
+        next.putAll(entries)
+        next[commandId] = Record(commandId = commandId, method = method, state = State.STARTED, startedAt = now, updatedAt = now)
+        if (!persist(next)) throw IOException("Cannot persist STARTED command receipt")
+        entries = next
         return null
     }
 
@@ -171,7 +179,7 @@ class CommandReceipts(
     fun complete(
         commandId: String,
         result: JSONObject,
-    ) {
+    ): Boolean =
         update(commandId) {
             it.copy(
                 state = State.DONE,
@@ -181,14 +189,13 @@ class CommandReceipts(
                 updatedAt = clock(),
             )
         }
-    }
 
     @Synchronized
     fun fail(
         commandId: String,
         code: Int,
         message: String,
-    ) {
+    ): Boolean =
         update(commandId) {
             it.copy(
                 state = State.FAILED,
@@ -198,7 +205,6 @@ class CommandReceipts(
                 updatedAt = clock(),
             )
         }
-    }
 
     /** 上游核对成功：把 UNKNOWN 收敛成终态，之后的重投直接回原结果。 */
     @Synchronized
@@ -212,18 +218,20 @@ class CommandReceipts(
 
     @Synchronized
     fun clear() {
+        if (!persist(emptyMap())) throw IOException("Cannot clear command receipts")
         entries.clear()
-        persist()
     }
 
     private fun update(
         commandId: String,
         transform: (Record) -> Record,
-    ) {
-        if (commandId.isBlank()) return
-        val current = entries[commandId] ?: return
+    ): Boolean {
+        val current = entries[commandId] ?: return false
         entries[commandId] = transform(current)
-        persist()
+        if (persist()) return true
+        // 外部 I/O 可能已发生。不能假报终态，也不能删除收据让重投再次执行。
+        entries[commandId] = current.copy(state = State.UNKNOWN)
+        return false
     }
 
     private fun expired(
@@ -238,12 +246,14 @@ class CommandReceipts(
         if (removed) persist()
     }
 
-    private fun persist() {
-        val target = journal ?: return
-        // 落盘失败不能把连接线程带崩：记一条日志，收据退化成内存版，行为与第一阶段一致。
-        runCatching { target.write(entries.values.toList()) }
-            .onFailure { AppLog.w("CommandReceipts", "收据落盘失败：${it.message}") }
-    }
+    private fun persist(snapshot: Map<String, Record> = entries): Boolean =
+        try {
+            journal.write(snapshot.values.toList())
+            true
+        } catch (error: Exception) {
+            AppLog.w("CommandReceipts", "收据落盘失败：${error.message}")
+            false
+        }
 
     companion object {
         /** 容量按「一天内可能重投的命令数」留余量；超了淘汰最久未用的条目。 */
