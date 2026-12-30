@@ -138,7 +138,7 @@ class OverviewPage(
             }
             val env = host.env
             host.background(
-                work = {
+                work = Git.serialized(root) {
                     if (!Git.isRepo(env, root)) {
                         Snapshot(false, "", "", emptyList())
                     } else {
@@ -322,7 +322,7 @@ class OverviewPage(
         val env = host.env
         val root = host.root
         host.background(
-            work = { Git.show(env, root, commit.hash) },
+            work = Git.serialized(root) { Git.show(env, root, commit.hash) },
             then = then@{ result ->
                 // 目录已切换：不要把另一个仓库的提交详情弹到当前页。
                 if (closed || root != host.root) return@then
