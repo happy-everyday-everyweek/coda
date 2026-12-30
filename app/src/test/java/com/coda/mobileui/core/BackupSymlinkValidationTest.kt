@@ -145,6 +145,43 @@ class BackupSymlinkValidationTest {
     }
 
     @Test
+    fun `parent segments cannot collapse a link in the incoming manifest`() {
+        stagedLinks("files/d/old\tx/../target\nfiles/d/x\ttarget", "files/d/target").use { pkg ->
+            assertNotNull(DataBackup.validateStaged(ctx, pkg))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+        }
+        assertFalse(File(ctx.filesDir, "d/target").exists())
+    }
+
+    @Test
+    fun `interrupted import removes new link before replaying old parent segments`() {
+        val dir = File(ctx.filesDir, "d").apply { mkdirs() }
+        val target = File(dir, "target").apply { writeText("before") }
+        val old = File(dir, "old").toPath()
+        val x = File(dir, "x").toPath()
+        Files.createSymbolicLink(old, File("x/../target").toPath())
+        val occupied = File(dir, "occupied").apply { mkdirs() }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.USER_FILES)) is BackupRollback.Outcome.Created)
+
+        // The overwritten old link is journaled before x. Both preflight and journal replay
+        // must see x as absent, even though it is still a link when recovery starts.
+        stagedLinks("files/d/x\ttarget\nfiles/d/occupied\ttarget", "files/d/target", "files/d/old").use { pkg ->
+            assertNull(DataBackup.validateStaged(ctx, pkg))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+        }
+        assertEquals("replacement", target.readText())
+        assertEquals("replacement", old.toFile().readText())
+        assertTrue(Files.isSymbolicLink(x))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertEquals("before", target.readText())
+        assertEquals("x/../target", Files.readSymbolicLink(old).toString())
+        assertFalse(Files.exists(x, NOFOLLOW_LINKS))
+        assertTrue(occupied.isDirectory)
+    }
+
+    @Test
     fun `interrupted import restores each overwritten readlink and removes only the new link`() {
         val links = original + ("bin/dangling" to "missing")
         makeLinks(links)

@@ -1036,6 +1036,86 @@ class BackupRollbackTest {
         before.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
     }
 
+    // f90f6c5e had bounded text and versioned provider validation, but no link policy marker.
+    private fun legacyLinkMeta(dir: File): File =
+        File(dir, "rollback-point.json").apply {
+            writeText(
+                JSONObject()
+                    .put("categories", JSONArray(listOf("user_files", "rootfs")))
+                    .put("boundedText", true)
+                    .put("validatedProviders", true)
+                    .put("validatedProvidersVersion", 1)
+                    .toString(),
+            )
+        }
+
+    @Test
+    fun `legacy cross root link preserves entire point for manual recovery without blocking either startup`() {
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val archive = File(dir, "rollback-point.zip")
+        staged(
+            linuxMarker,
+            "files/linux/rootfs/lib/tool" to "guest file",
+            "files/user.txt" to "before",
+            BackupCategory.ENTRY_SYMLINKS to "files/shortcut\tlinux/rootfs",
+        ).use { pkg ->
+            assertNotNull(DataBackup.validateStaged(ctx, pkg))
+            pkg.file.copyTo(archive)
+        }
+        val meta = legacyLinkMeta(dir)
+        val journal = File(dir, "rollback-created.bin")
+        DataOutputStream(journal.outputStream()).use { it.writeUTF("files/keep.txt") }
+        val before = listOf(archive, meta, journal).associateWith { it.readBytes() }
+        val keep = File(ctx.filesDir, "keep.txt").apply { writeText("keep") }
+        val current = File(ctx.filesDir, "user.txt").apply { writeText("current") }
+
+        repeat(2) {
+            resetProcessCaches()
+            assertFalse(BackupRollback.recoverPending(ctx))
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+            assertEquals("keep", keep.readText())
+            assertEquals("current", current.readText())
+            assertFalse(Files.isSymbolicLink(File(ctx.filesDir, "shortcut").toPath()))
+        }
+        assertTrue(BackupRollback.takeNotice(ctx)!!.contains("人工恢复"))
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.USER_FILES)) is BackupRollback.Outcome.Created)
+        val newMeta = JSONObject(File(dir, "active/rollback-point.json").readText())
+        assertEquals(1, newMeta.getInt("linkPolicyVersion"))
+        BackupRollback.discard(ctx)
+        before.forEach { (file, bytes) -> assertArrayEquals(bytes, file.readBytes()) }
+    }
+
+    @Test
+    fun `legacy link read failure and unjournaled local link are retryable not permanent policy errors`() {
+        val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }
+        val archive = File(dir, "rollback-point.zip").apply { writeText("unreadable zip") }
+        legacyLinkMeta(dir)
+        val created = File(ctx.filesDir, "created").apply { writeText("imported") }
+        DataOutputStream(File(dir, "rollback-created.bin").outputStream()).use { it.writeUTF("files/created") }
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+
+        val target = File(ctx.filesDir, "target").apply { writeText("current") }
+        val x = File(ctx.filesDir, "x").toPath()
+        Files.createSymbolicLink(x, File("target").toPath())
+        staged("files/target" to "before", BackupCategory.ENTRY_SYMLINKS to "files/old\tx/../target").use { pkg ->
+            assertNotNull(DataBackup.validateStaged(ctx, pkg))
+            pkg.file.copyTo(archive, overwrite = true)
+        }
+        assertFalse(BackupRollback.recoverPending(ctx))
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+        assertTrue(Files.isSymbolicLink(x))
+        assertEquals("imported", created.readText())
+        assertEquals("current", target.readText())
+
+        Files.delete(x)
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertFalse(created.exists())
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
+        assertEquals("before", target.readText())
+        assertEquals("x/../target", Files.readSymbolicLink(File(ctx.filesDir, "old").toPath()).toString())
+    }
+
     @Test
     fun `legacy provider zip read failure is retryable and not mistaken for a schema error`() {
         val dir = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME).apply { mkdirs() }

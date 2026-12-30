@@ -61,6 +61,8 @@ object DataBackup {
     private const val ENTRY_CLI_CONFIG = BackupCategory.ENTRY_CLI_CONFIG
     private const val ENTRY_PHONE_PREFS = "${BackupCategory.PREFS_PREFIX}${PhoneControl.PREFS}.json"
 
+    private const val ROLLBACK_PATH = "${BackupCategory.NO_BACKUP_PREFIX}${BackupRollback.DIR_NAME}"
+
     private const val ENTRY_LINUX_MARKER = "${BackupCategory.ROOTFS_PREFIX}${LinuxEnv.MARKER}"
     private const val MAX_LINUX_MARKER_BYTES = 4096
 
@@ -564,7 +566,7 @@ object DataBackup {
         if (!file.isFile) throw IllegalStateException("无法读取备份文件")
         if (file.length() > MAX_TOTAL_BYTES) throw IllegalStateException("备份文件超过上限")
         // 回滚会先清除新文件腾空间，不能按正向导入的总量再拦一次。
-        val executable = validatePackage(ctx, file, restoringPoint = journal != null)
+        val executable = validatePackage(ctx, file, journal)
         // 先确认快照有效，再清除新文件腾出空间。清理失败与覆盖失败一样，保留点供下次重试。
         if (journal != null && journal.exists()) removeCreatedFiles(ctx, journal)
         return importPackage(ctx, file, executable, onProgress, restoringPoint = journal != null)
@@ -698,8 +700,9 @@ object DataBackup {
     private fun validatePackage(
         ctx: Context,
         file: File,
-        restoringPoint: Boolean = false,
+        journal: File? = null,
     ): Set<String> {
+        val restoringPoint = journal != null
         var manifest: JSONObject? = null
         val executable = mutableSetOf<String>()
         // 建点时已经排除了当时的工作区提示词。冷启动的临时偏好可能指向快照里的普通用户文件。
@@ -735,10 +738,7 @@ object DataBackup {
                 // 但里面的 backup-rollback/ 是回滚点自身的家。导出侧已把它排除，
                 // 导入侧若不拦，一个精心构造的共享包就能在导入途中覆盖掉唯一一份
                 // 回滚快照、或伪造 rollback-committed 让启动恢复放弃回滚。
-                val noBackupRel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
-                if (name.startsWith(BackupCategory.NO_BACKUP_PREFIX) &&
-                    (noBackupRel == BackupRollback.DIR_NAME || noBackupRel.startsWith("${BackupRollback.DIR_NAME}/"))
-                ) {
+                if (isRollbackPath(name)) {
                     AppLog.w("Backup", "拒绝写入回滚点目录的备份条目：$name")
                     throw IllegalStateException("备份包含回滚点目录")
                 }
@@ -778,21 +778,8 @@ object DataBackup {
             }
             // 预检和建点后、第一次写入前各核对一次；能放下压缩包并不代表能解压。
             if (!restoringPoint) BackupRollback.importSpaceProblem(ctx, declaredTotal)?.let { error(it) }
-            val linkManifests = names.filter { it.name == ENTRY_SYMLINKS }
-            check(linkManifests.size <= 1) { "重复的链接清单" }
-            linkManifests.singleOrNull()?.let { links ->
-                val text = String(zip.getInputStream(links).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
-                val manifestLinks = parseLinks(text)
-                for (entry in manifestLinks.keys) {
-                    if (entry.startsWith(BackupCategory.ROOTFS_PREFIX)) hasRootfs = true
-                    check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "链接不能覆盖专属配置" }
-                    check(zip.getEntry(entry) == null) { "链接路径与文件重复" }
-                }
-                val files =
-                    names.asSequence().filterNot { it.isDirectory }.map { it.name }.filter {
-                        isFileEntry(it) && !BackupCategory.isPrivateAlias(it) && it != privatePrompt
-                    }
-                check(restorableLinks(ctx, manifestLinks, files).size == manifestLinks.size) { "链接目标非法或不在备份中" }
+            if (zip.getEntry(ENTRY_SYMLINKS) != null && validateLinkManifest(ctx, zip, names, privatePrompt, journal)) {
+                hasRootfs = true
             }
             // 正向导入必须在停机、建点前拒绝不兼容的环境；本机回滚点则要原样还原，
             // 包括建点时尚未完成装配、没有版本标记的目录。
@@ -839,6 +826,8 @@ object DataBackup {
         check(version == wanted) { "备份中的 Linux 环境版本与当前应用不兼容，请使用匹配的应用版本恢复" }
     }
 
+    private fun isRollbackPath(name: String): Boolean = name == ROLLBACK_PATH || name.startsWith("$ROLLBACK_PATH/")
+
     /** 返回条目对应的恢复根目录与相对路径；无法识别时返回 null。 */
     private fun destinationFor(
         ctx: Context,
@@ -857,18 +846,48 @@ object DataBackup {
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
                 // 回滚点目录不可写（#1107）：validatePackage 已拦，这里再守一道，
                 // 免得将来有人绕过预检直接调导入时把回滚点覆盖掉或被伪造标记。
-                val rel = name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
-                if (rel == BackupRollback.DIR_NAME || rel.startsWith("${BackupRollback.DIR_NAME}/")) {
-                    null
-                } else {
-                    ctx.noBackupFilesDir to rel
-                }
+                if (isRollbackPath(name)) null else ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
             }
 
             else -> {
                 null
             }
         }
+
+    /** 返回清单是否含 Linux 环境条目。只有旧点兼容性检查不传 ctx，完全不查本地文件树。 */
+    private fun validateLinkManifest(
+        ctx: Context?,
+        zip: ZipFile,
+        names: List<ZipEntry>,
+        privatePrompt: String? = null,
+        journal: File? = null,
+    ): Boolean {
+        val manifests = names.filter { it.name == ENTRY_SYMLINKS }
+        check(manifests.size <= 1) { "重复的链接清单" }
+        val manifest = manifests.singleOrNull() ?: return false
+        val links = parseLinks(String(zip.getInputStream(manifest).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8))
+        for (entry in links.keys) {
+            check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "链接不能覆盖专属配置" }
+            check(zip.getEntry(entry) == null) { "链接路径与文件重复" }
+        }
+        val files =
+            names.asSequence().filterNot { it.isDirectory }.map { it.name }.filter {
+                isFileEntry(it) && !BackupCategory.isPrivateAlias(it) && it != privatePrompt
+            }
+        // 预检不能提前删文件。只记下会妨碍消解 .. 的本地链接，逐个确认它们在新建清单中；
+        // 不把整个 journal 载入内存，也不能把带 NUL 的「还原旧链接」当作删除。
+        val requiredDeletes = journal?.let { mutableSetOf<String>() }
+        check(restorableLinks(ctx, links, files, requiredDeletes).size == links.size) { "链接目标非法或不在备份中" }
+        if (journal != null && !requiredDeletes.isNullOrEmpty()) {
+            DataInputStream(journal.inputStream().buffered()).use { input ->
+                while (requiredDeletes.isNotEmpty()) {
+                    requiredDeletes.remove(input.nextJournalEntry() ?: break)
+                }
+            }
+            check(requiredDeletes.isEmpty()) { "链接目标经过未记入删除清单的本地链接" }
+        }
+        return links.keys.any { it.startsWith(BackupCategory.ROOTFS_PREFIX) }
+    }
 
     private fun parseLinks(text: String): Map<String, String> {
         val links = linkedMapOf<String, String>()
@@ -888,15 +907,15 @@ object DataBackup {
 
     /** 返回包内目标路径而非宿主 canonicalPath。只用它判断归属，清单仍保存原始 readlink。 */
     private fun resolveLink(
-        ctx: Context,
+        ctx: Context?,
         entry: String,
         target: String,
         links: Set<String> = emptySet(),
+        requiredDeletes: MutableSet<String>? = null,
     ): String? {
         if (target.length !in 1..MAX_LINK_CHARS || entry.length > MAX_LINK_CHARS) return null
         if (target.any { Character.isISOControl(it) } || entry.any { Character.isISOControl(it) }) return null
-        val (base, rel) = destinationFor(ctx, entry) ?: return null
-        if (safeRelative(rel) == null) return null
+        if (!isFileEntry(entry) || isRollbackPath(entry) || safeRelative(entry.substringAfter('/')) == null) return null
         val root = linkRoot(entry)
         if (target.startsWith("/")) {
             if (root != GUEST_ROOT || target.split('/').any { it == ".." }) return null
@@ -910,7 +929,14 @@ object DataBackup {
             if (part == "..") {
                 if (path == boundary) return null
                 // link/.. 不是普通目录的父段；不能跨过包内或本地链接做词法消解。
-                if (path in links || Files.isSymbolicLink(File(base, path.substringAfter('/')).toPath())) return null
+                if (path in links) return null
+                if (ctx != null) {
+                    val (base, rel) = destinationFor(ctx, path) ?: return null
+                    if (Files.isSymbolicLink(File(base, rel).toPath())) {
+                        if (requiredDeletes == null) return null
+                        requiredDeletes += path
+                    }
+                }
                 path = path.substringBeforeLast('/')
             } else {
                 path = "$path/$part"
@@ -921,15 +947,16 @@ object DataBackup {
 
     /** 以普通文件、合法绝对链接和它们的父目录为起点，按反向引用逐层放行。断链不会使上游误入选。 */
     private fun restorableLinks(
-        ctx: Context,
+        ctx: Context?,
         links: Map<String, String>,
         files: Sequence<String>,
+        requiredDeletes: MutableSet<String>? = null,
     ): Map<String, String> {
         if (links.isEmpty()) return emptyMap()
         val waiting = mutableMapOf<String, MutableList<String>>()
         val ready = ArrayDeque<String>()
         for ((entry, target) in links) {
-            val resolved = resolveLink(ctx, entry, target, links.keys) ?: continue
+            val resolved = resolveLink(ctx, entry, target, links.keys, requiredDeletes) ?: continue
             if (resolved.startsWith("/") || entry.startsWith("$resolved/")) {
                 // 链接自身也会创建它的父目录。
                 ready.addLast(entry)
@@ -969,23 +996,25 @@ object DataBackup {
      * 或写到恢复根之外（OCR #823）。guest 根里不存在这些宿主路径，直接拒绝。
      */
     private fun isHostAbsoluteLink(
-        ctx: Context,
+        ctx: Context?,
         target: String,
     ): Boolean {
         if (!target.startsWith("/")) return false
         val roots = mutableListOf<String>()
-        ctx.filesDir.parentFile?.let {
+        ctx?.filesDir?.parentFile?.let {
             roots += it.path
             // /data/data/<pkg> 在设备上是 /data/user/0/<pkg> 的别名，两种写法都要拦。
             roots += File("/data/data", it.name).path
         }
         roots += listOf("/sdcard", "/storage", "/mnt/sdcard", "/mnt/media_rw")
-        runCatching {
-            android.os.Environment
-                .getExternalStorageDirectory()
-                ?.path
-        }.getOrNull()
-            ?.let { roots += it }
+        if (ctx != null) {
+            runCatching {
+                android.os.Environment
+                    .getExternalStorageDirectory()
+                    ?.path
+            }.getOrNull()
+                ?.let { roots += it }
+        }
         return roots.any { target == it || target.startsWith("$it/") }
     }
 
@@ -1262,7 +1291,7 @@ object DataBackup {
         if (hasModes) count++
         linksText?.let {
             addManifestCategories(ENTRY_SYMLINKS, it, present)
-            restoreSymlinks(ctx, it, journal)
+            restoreSymlinks(ctx, parseLinks(it), journal)
             count++
         }
         // OCR r12：三件套在同一把写锁里经临时文件+改名落盘（ProviderStore
@@ -1348,10 +1377,9 @@ object DataBackup {
     /** 链接父链与普通文件用相同的不跟随检查，不能 canonical 化后写到另一目录。 */
     private fun restoreSymlinks(
         ctx: Context,
-        text: String,
+        links: Map<String, String>,
         journal: DataOutputStream?,
     ) {
-        val links = parseLinks(text)
         for ((entry, link) in links) {
             val path = restoreTarget(ctx, entry).path
             check(resolveLink(ctx, entry, link, links.keys) != null) { "链接目标非法" }
@@ -1469,7 +1497,7 @@ object DataBackup {
     private fun DataOutputStream.recordPrivateFile(ctx: Context, file: File) =
         recordNew(BackupCategory.FILES_PREFIX + file.relativeTo(ctx.filesDir).path, file)
 
-    /** 只解压限长的供应商和手机控制条目；缺少原工作区时还要检查旧点的删除记录，绝不从它推断目标。 */
+    /** 只解压限长的供应商、手机控制和链接清单；缺少原工作区时还要检查删除记录，绝不从它推断目标。 */
     internal fun legacyRollbackProblem(
         file: File,
         unpinnedJournal: File?,
@@ -1478,6 +1506,14 @@ object DataBackup {
         ZipFile(file).use { zip ->
             if (unpinnedJournal != null && zip.getEntry(ENTRY_WORKSPACE_PROMPT) != null) return missingWorkspace
             // 只把确定的内容错误转人工；读盘异常仍交给 pointState 保留重试。
+            if (zip.getEntry(ENTRY_SYMLINKS) != null) {
+                try {
+                    check(zip.size() <= MAX_ENTRIES)
+                    validateLinkManifest(null, zip, zip.entries().asSequence().toList())
+                } catch (_: IllegalStateException) {
+                    return "链接清单不符合当前恢复规则"
+                }
+            }
             try {
                 val phonePrefs = zip.getEntry(ENTRY_PHONE_PREFS)?.let { readObject(zip, it).also(::validatePrefs) }
                 val cliConfig = zip.getEntry(ENTRY_CLI_CONFIG)?.let { readObject(zip, it) }
@@ -1517,14 +1553,14 @@ object DataBackup {
         }
 
     private fun removeCreatedFiles(ctx: Context, journal: File) {
+        val previousLinks = linkedMapOf<String, String>()
         DataInputStream(journal.inputStream().buffered()).use { input ->
             while (true) {
                 val entry = input.nextJournalEntry() ?: break
                 if (isFileEntry(entry) && '\u0000' in entry) {
                     val name = entry.substringBefore('\u0000')
                     val link = entry.substringAfter('\u0000')
-                    check(resolveLink(ctx, name, link) != null) { "回滚清单包含非法链接" }
-                    replaceLink(restoreTarget(ctx, name).path, link)
+                    previousLinks[name] = link
                     continue
                 }
                 if (entry.startsWith(BackupCategory.PREFS_PREFIX) && entry.endsWith(".json")) {
@@ -1553,6 +1589,9 @@ object DataBackup {
                 Files.deleteIfExists(target.toPath())
             }
         }
+        // 旧链接的记录可以排在新链接之前。先删完再按真实文件树复检父链、目标和 ..，
+        // 即使预检时允许按清单推导，实际写入也绝不跳过本地链接保护。
+        restoreSymlinks(ctx, previousLinks, journal = null)
     }
 
     /**

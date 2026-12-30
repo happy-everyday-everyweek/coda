@@ -54,6 +54,8 @@ internal object BackupRollback {
     private const val VALIDATED_PROVIDERS = "validatedProviders"
     private const val VALIDATED_PROVIDERS_VERSION = "validatedProvidersVersion"
     private const val CURRENT_VALIDATED_PROVIDERS_VERSION = 1
+    private const val LINK_POLICY_VERSION = "linkPolicyVersion"
+    private const val CURRENT_LINK_POLICY_VERSION = 1
 
     /**
      * 回滚点体积上限。
@@ -295,6 +297,7 @@ internal object BackupRollback {
                     .put(VALIDATED_PHONE_PAIRING, true)
                     .put(VALIDATED_PROVIDERS, true)
                     .put(VALIDATED_PROVIDERS_VERSION, CURRENT_VALIDATED_PROVIDERS_VERSION)
+                    .put(LINK_POLICY_VERSION, CURRENT_LINK_POLICY_VERSION)
                     .put(WORKSPACE_ROOT, workspacePrompt?.parent)
                     .toString(),
             )
@@ -390,7 +393,10 @@ internal object BackupRollback {
         // 旧点即使已校验供应商，也可能写入与本机开关、token 不配对的 CLI 配置。
         // 这种确定无法回放的快照应转人工，不可留在 Pending 让核心反复重启。
         val uncheckedPhone = BackupCategory.PREFS in covered && !meta.optBoolean(VALIDATED_PHONE_PAIRING)
-        if (unpinned || uncheckedProviders || uncheckedPhone || !meta.optBoolean(BOUNDED_TEXT)) {
+        // 旧版允许 files/ 下的链接跨入 linux/rootfs；只按包内清单判定永久不兼容，
+        // 不能把导入中断后磁盘上临时多出的链接当成快照本身有问题。
+        val uncheckedLinks = meta.optInt(LINK_POLICY_VERSION, 0) != CURRENT_LINK_POLICY_VERSION
+        if (unpinned || uncheckedProviders || uncheckedPhone || uncheckedLinks || !meta.optBoolean(BOUNDED_TEXT)) {
             try {
                 DataBackup.legacyRollbackProblem(file, if (unpinned) journalFile(ctx) else null)?.let {
                     return PointState.Manual(it)
