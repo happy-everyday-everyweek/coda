@@ -27,6 +27,8 @@ import java.util.zip.ZipOutputStream
 class BackupSymlinkValidationTest {
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
 
+    private val linuxVersion get() = ctx.assets.open("linux/version.txt").use { it.readBytes() }
+
     @Before
     fun clean() {
         BackupRollback.discard(ctx)
@@ -43,6 +45,10 @@ class BackupSymlinkValidationTest {
     ): DataBackup.StagedPackage {
         val file = File.createTempFile("backup-symlink-validation-", ".zip", ctx.cacheDir)
         ZipOutputStream(file.outputStream()).use { zip ->
+            if (line.startsWith(BackupCategory.ROOTFS_PREFIX)) {
+                zip.putNextEntry(ZipEntry("files/linux/.installed"))
+                zip.write(linuxVersion)
+            }
             for (name in files) {
                 zip.putNextEntry(ZipEntry(name))
                 zip.write("replacement".toByteArray())
@@ -106,6 +112,7 @@ class BackupSymlinkValidationTest {
     @Test
     fun `export and restore retain parent segments directory targets and chains without dangling links`() {
         makeLinks(original + mapOf("bin/missing" to "absent", "bin/also-missing" to "missing", "bin/escape" to "../../../user"))
+        File(ctx.filesDir, "linux/.installed").writeBytes(linuxVersion)
         File(ctx.filesDir, "user").writeText("outside guest")
         val file = File(ctx.cacheDir, "links.zip")
         DataBackup.export(ctx, Uri.fromFile(file), setOf(BackupCategory.ROOTFS, BackupCategory.USER_FILES))
@@ -157,6 +164,8 @@ class BackupSymlinkValidationTest {
         assertTrue(BackupRollback.recoverPending(ctx))
         assertFalse(BackupRollback.isPendingRetryable(ctx))
         assertFalse(Files.exists(File(root, "bin/new").toPath(), NOFOLLOW_LINKS))
+        // 本地回滚点可能来自尚未装配完整的环境，仍须能回放并撤销导入的 marker。
+        assertFalse(File(ctx.filesDir, "linux/.installed").exists())
         assertLinks(links)
         assertEquals("before", File(root, "lib/tool").readText())
     }

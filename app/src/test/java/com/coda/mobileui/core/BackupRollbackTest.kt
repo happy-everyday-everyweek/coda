@@ -3,6 +3,7 @@ package com.coda.mobileui.core
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.AssetManager
 import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
@@ -235,6 +236,121 @@ class BackupRollbackTest {
         }
     }
 
+    private val linuxMarker: Pair<String, String>
+        get() = "files/linux/.installed" to ctx.assets.open("linux/version.txt").use { it.readBytes().decodeToString().trim() }
+
+    @Test
+    fun `rootfs version mismatch is rejected before stopping writers and leaves the local snapshot intact`() {
+        val linux = LinuxEnv(ctx)
+        val sentinel =
+            File(linux.rootfs, "root/keep.txt").apply {
+                parentFile!!.mkdirs()
+                writeText("local")
+            }
+        val marker = File(linux.home, ".installed").apply { writeText(linuxMarker.second) }
+        val userFile = File(ctx.filesDir, "user.txt").apply { writeText("local user data") }
+        val categories = setOf(BackupCategory.ROOTFS, BackupCategory.USER_FILES)
+        assertTrue(BackupRollback.create(ctx, categories) is BackupRollback.Outcome.Created)
+        val point = File(ctx.noBackupFilesDir, BackupRollback.DIR_NAME)
+
+        fun snapshot() = point.walk().filter { it.isFile }.associate { it.relativeTo(point) to it.readBytes().toList() }
+
+        val before = snapshot()
+        staged(
+            "files/user.txt" to "overwritten",
+            "files/linux/rootfs/root/keep.txt" to "from backup",
+            "files/linux/rootfs/root/imported.txt" to "from backup",
+            "files/linux/.installed" to "old-${linuxMarker.second}",
+        ).use { pkg ->
+            val uri = Uri.fromFile(pkg.file)
+            val preview = checkNotNull(DataBackup.preview(ctx, uri))
+            assertEquals(categories, preview.categories)
+            var reason: String? = null
+            assertTrue(BackupImportFlow.tryImport(ctx, uri, { reason = it }, preview) { error("不兼容的 Linux 环境不能停机") })
+            assertTrue(reason.orEmpty().contains("Linux"))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+        }
+        assertEquals("local", sentinel.readText())
+        assertFalse(File(linux.rootfs, "root/imported.txt").exists())
+        assertEquals(linuxMarker.second, marker.readText())
+        assertEquals("local user data", userFile.readText())
+        assertEquals(before, snapshot())
+        assertTrue(BackupRollback.isPendingRetryable(ctx))
+    }
+
+    @Test
+    fun `rootfs missing malformed and symlink markers are rejected even with a valid local marker`() {
+        val (path, version) = linuxMarker
+        val linux = LinuxEnv(ctx)
+        linux.home.mkdirs()
+        File(linux.home, ".installed").writeText(version)
+        val sentinel = "files/linux/rootfs/root/keep.txt" to "from backup"
+        val variants =
+            listOf(
+                emptyList(),
+                listOf(path to ""),
+                listOf(path to " \n"),
+                listOf(path to "$version\nother"),
+                listOf(path to "$version\u0000"),
+                listOf(path to version + " ".repeat(8192)),
+                listOf("files/linux/version" to version, BackupCategory.ENTRY_SYMLINKS to "$path\tversion"),
+            )
+        for (entries in variants) {
+            staged(sentinel, *entries.toTypedArray()).use { pkg ->
+                assertNotNull(DataBackup.validateStaged(ctx, pkg))
+                assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(ctx, pkg) }
+            }
+        }
+        assertFalse(File(linux.rootfs, "root/keep.txt").exists())
+        assertEquals(version, File(linux.home, ".installed").readText())
+    }
+
+    @Test
+    fun `rootfs import fails closed if the application version cannot be read`() {
+        val noAssets =
+            object : ContextWrapper(ctx) {
+                override fun getAssets(): AssetManager = error("版本资产丢失")
+            }
+        staged(linuxMarker, "files/linux/rootfs/root/keep.txt" to "new").use { pkg ->
+            assertNotNull(DataBackup.validateStaged(noAssets, pkg))
+            assertThrows(IllegalStateException::class.java) { DataBackup.importStaged(noAssets, pkg) }
+        }
+        staged("files/user.txt" to "new").use { assertNull(DataBackup.validateStaged(noAssets, it)) }
+    }
+
+    @Test
+    fun `rootfs matching the bundled Linux version remains usable after commit and restart`() {
+        val (path, version) = linuxMarker
+        staged(
+            "files/linux/rootfs/root/keep.txt" to "from backup",
+            "files/linux/bin/proot" to "bootstrap",
+            path to "$version\n",
+        ).use { pkg ->
+            assertTrue(
+                BackupImportFlow.tryImport(ctx, Uri.fromFile(pkg.file), { error(it) }) { staged ->
+                    assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.ROOTFS)) is BackupRollback.Outcome.Created)
+                    assertEquals(3, DataBackup.importStaged(ctx, staged))
+                    assertTrue(BackupRollback.commit(ctx))
+                    BackupRollback.discard(ctx)
+                },
+            )
+        }
+        val linux = LinuxEnv(ctx)
+        assertTrue(linux.ensureReady())
+        assertEquals("from backup", File(linux.rootfs, "root/keep.txt").readText())
+    }
+
+    @Test
+    fun `rootfs matching the asset version must not be replaced when only the bootstrap is missing`() {
+        staged(linuxMarker, "files/linux/rootfs/root/keep.txt" to "from backup").use { pkg ->
+            assertEquals(2, DataBackup.importStaged(ctx, pkg))
+        }
+        val linux = LinuxEnv(ctx)
+        assertTrue(linux.ensureReady())
+        assertTrue(File(linux.prootPath).isFile)
+        assertEquals("from backup", File(linux.rootfs, "root/keep.txt").readText())
+    }
+
     @Test
     fun `low import space rejects even a prefs first archive before writing anything`() {
         val lowSpace = object : ContextWrapper(ctx) {
@@ -258,12 +374,12 @@ class BackupRollbackTest {
     }
 
     @Test
-    fun `link only categories appear in both streaming and staged preview`() {
+    fun `link only categories appear in both previews but unversioned rootfs links cannot be imported`() {
         // 链接自身会创建父目录；不能把指向包外 target 的断链当作合法清单。
         val links = "files/linux/rootfs/bin/sh\t/bin/bash\ndatabases/alias\t."
         staged(BackupCategory.ENTRY_SYMLINKS to links).use { pkg ->
             val expected = setOf(BackupCategory.ROOTFS, BackupCategory.DATABASES)
-            assertNull(DataBackup.validateStaged(ctx, pkg))
+            assertNotNull(DataBackup.validateStaged(ctx, pkg))
             assertEquals(expected, DataBackup.categoriesInStaged(pkg))
             assertEquals(expected, DataBackup.categoriesInStreaming(ctx, Uri.fromFile(pkg.file)))
         }
@@ -290,7 +406,7 @@ class BackupRollbackTest {
             assertEquals(expected, DataBackup.categoriesInStreaming(ctx, Uri.fromFile(pkg.file)))
             assertEquals(expected, DataBackup.categoriesInStaged(pkg))
         }
-        staged(modes, path to "new").use { pkg ->
+        staged(linuxMarker, modes, path to "new").use { pkg ->
             assertNull(DataBackup.validateStaged(ctx, pkg))
             assertEquals(setOf(BackupCategory.ROOTFS), DataBackup.categoriesInStaged(pkg))
             DataBackup.importStaged(ctx, pkg)
@@ -699,6 +815,7 @@ class BackupRollbackTest {
         val created =
             listOf(
                 File(ctx.filesDir, "nested/new.txt"),
+                File(ctx.filesDir, "linux/.installed"),
                 File(ctx.filesDir, "linux/rootfs/new.txt"),
                 File(ctx.filesDir.parentFile, "databases/new.db"),
                 File(ctx.noBackupFilesDir, "new.txt"),
@@ -706,6 +823,7 @@ class BackupRollbackTest {
         staged(
             "files/existing.txt" to "after",
             "files/nested/new.txt" to "new",
+            linuxMarker,
             "files/linux/rootfs/new.txt" to "new",
             "databases/new.db" to "new",
             "no-backup/new.txt" to "new",

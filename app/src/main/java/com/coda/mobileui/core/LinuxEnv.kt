@@ -45,7 +45,7 @@ class LinuxEnv(
          */
         private val ROOTFS_ASSETS = listOf("$ASSET_ROOT/rootfs.tar", "$ASSET_ROOT/rootfs.tar.gz")
 
-        private const val MARKER = ".installed"
+        internal const val MARKER = ".installed"
         private const val LOCK = ".installing"
         private const val LINK2SYMLINK_MARK = ".link2symlink"
         private const val MINIMAL_BINDS_MARK = ".minimalbinds"
@@ -218,6 +218,8 @@ class LinuxEnv(
             false
         }
 
+    private fun isReadyFor(wanted: String): Boolean = isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
+
     /**
      * 装配环境；已装配且资产版本一致时直接返回。
      *
@@ -231,7 +233,7 @@ class LinuxEnv(
                 AppLog.e("LinuxEnv", "读取不到版本资产，无法判断环境版本")
                 return false
             }
-        if (isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted) return true
+        if (isReadyFor(wanted)) return true
         AppLog.i("LinuxEnv", "开始装配环境：wanted=$wanted，已有根文件系统=${rootfs.isDirectory}")
 
         home.mkdirs()
@@ -265,7 +267,7 @@ class LinuxEnv(
             if (!locked) {
                 // 等到的环境必须正是本次要的版本：并发装配时对方可能装的是旧资产，
                 // 只看 isReady 会启动到过期 rootfs，随后所有依赖新版本的操作都会莫名失败。
-                return isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
+                return isReadyFor(wanted)
             }
         }
 
@@ -273,6 +275,9 @@ class LinuxEnv(
             tmpDir.mkdirs()
             onProgress("释放 Linux 引导程序…")
             releaseBootstrap()
+            // 同版本备份可能只缺宿主侧的 proot。补齐引导集后再检查一次，
+            // 不能因为原先 isReady() 为假就把已恢复的用户文件连同 rootfs 一起换掉。
+            if (isReadyFor(wanted)) return true
             // 解包与四档探测是装配里耗时最长的两段：每段开始前刷新锁的时间戳，
             // 免得等待方把还在正常跑的装配误判成失效锁收回。
             touchLock()
@@ -670,7 +675,7 @@ class LinuxEnv(
 
     // ---------------------------------------------------------------- 装配
 
-    private fun assetVersion(): String? =
+    internal fun assetVersion(): String? =
         try {
             ctx.assets.open(VERSION_ASSET).use { it.readBytes().decodeToString().trim() }
         } catch (_: Throwable) {

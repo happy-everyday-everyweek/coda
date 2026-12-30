@@ -61,6 +61,9 @@ object DataBackup {
     private const val ENTRY_CLI_CONFIG = BackupCategory.ENTRY_CLI_CONFIG
     private const val ENTRY_PHONE_PREFS = "${BackupCategory.PREFS_PREFIX}${PhoneControl.PREFS}.json"
 
+    private const val ENTRY_LINUX_MARKER = "${BackupCategory.ROOTFS_PREFIX}${LinuxEnv.MARKER}"
+    private const val MAX_LINUX_MARKER_BYTES = 4096
+
     // 分类前缀 files/linux/ 下还包括宿主侧的 proot；guest 链接不得退到这一层。
     private const val GUEST_ROOT = "${BackupCategory.ROOTFS_PREFIX}rootfs/"
 
@@ -711,9 +714,11 @@ object DataBackup {
             var declaredTotal = 0L
             var phonePrefs: JSONObject? = null
             var cliConfig: JSONObject? = null
+            var hasRootfs = false
             for (entry in names) {
                 if (entry.isDirectory) continue
                 val name = entry.name
+                if (name.startsWith(BackupCategory.ROOTFS_PREFIX)) hasRootfs = true
                 if ('\n' in name || '\r' in name) {
                     throw IllegalStateException("备份条目路径不能包含换行符")
                 }
@@ -779,6 +784,7 @@ object DataBackup {
                 val text = String(zip.getInputStream(links).use { it.readLimited(MAX_TEXT_BYTES) }, Charsets.UTF_8)
                 val manifestLinks = parseLinks(text)
                 for (entry in manifestLinks.keys) {
+                    if (entry.startsWith(BackupCategory.ROOTFS_PREFIX)) hasRootfs = true
                     check(!BackupCategory.isPrivateAlias(entry) && entry != privatePrompt) { "链接不能覆盖专属配置" }
                     check(zip.getEntry(entry) == null) { "链接路径与文件重复" }
                 }
@@ -788,6 +794,9 @@ object DataBackup {
                     }
                 check(restorableLinks(ctx, manifestLinks, files).size == manifestLinks.size) { "链接目标非法或不在备份中" }
             }
+            // 正向导入必须在停机、建点前拒绝不兼容的环境；本机回滚点则要原样还原，
+            // 包括建点时尚未完成装配、没有版本标记的目录。
+            if (hasRootfs && !restoringPoint) validateLinuxVersion(ctx, zip, names)
             // 清单只能描述包内实际恢复的普通文件，不能单独指定本机现有目标或目录。
             val manifests = names.filter { it.name == ENTRY_FILE_MODES }
             check(manifests.size <= 1) { "重复的可执行位清单" }
@@ -810,6 +819,24 @@ object DataBackup {
             }
         }
         return executable
+    }
+
+    private fun validateLinuxVersion(
+        ctx: Context,
+        zip: ZipFile,
+        entries: List<ZipEntry>,
+    ) {
+        // LinuxEnv 遇到版本不符会整棵重解 rootfs。只认包内唯一的普通文件，不能用
+        // 本机的旧标记或清单里的链接代替；与启动时一样忽略首尾空白。
+        val marker =
+            entries.singleOrNull { it.name == ENTRY_LINUX_MARKER }
+                ?: error("备份缺少 Linux 环境版本标记或标记重复，无法安全恢复")
+        check(marker.size in 1L..MAX_LINUX_MARKER_BYTES.toLong()) { "备份中的 Linux 环境版本标记无效" }
+        val bytes = zip.getInputStream(marker).use { it.readLimited(MAX_LINUX_MARKER_BYTES) }
+        val version = bytes.decodeToString().trim()
+        val wanted = LinuxEnv(ctx).assetVersion()
+        check(!wanted.isNullOrBlank()) { "无法读取当前应用的 Linux 环境版本" }
+        check(version == wanted) { "备份中的 Linux 环境版本与当前应用不兼容，请使用匹配的应用版本恢复" }
     }
 
     /** 返回条目对应的恢复根目录与相对路径；无法识别时返回 null。 */
