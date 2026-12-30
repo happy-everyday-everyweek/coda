@@ -43,6 +43,8 @@ object DataBackup {
      * 代理配置都在里面，不带就无法恢复到原状。
      */
     private val SKIP_FILES_TOP = setOf("core", "tmp", "cache")
+    private val TREE_CATEGORIES =
+        setOf(BackupCategory.USER_FILES, BackupCategory.ROOTFS, BackupCategory.DATABASES, BackupCategory.NO_BACKUP)
 
     // 条目名统一由 BackupCategory 提供（OCR #918）：导出侧重抄一份字面量时，
     // 任何一次改名都会让分类判定与打包静默错位，包里的条目不再属于任何分类。
@@ -113,7 +115,7 @@ object DataBackup {
      * 进度回调；默认 [NO_PROGRESS]，旧调用点不必改签名。
      *
      * 默认值是一个具名单例而不是现造的 lambda，这样写路径可以靠引用相等
-     * （`onProgress === NO_PROGRESS`）判断「没人看进度」，省掉整棵树的预估遍历。
+     * （`onProgress === NO_PROGRESS`）判断「没人看进度」，跳过不必要的预估遍历。
      */
     fun interface ProgressListener {
         fun onProgress(progress: Progress)
@@ -140,15 +142,9 @@ object DataBackup {
             //
             // 顺序不能反：统计要遍历整棵树，可能因权限或 IO 抛错。先开输出流再统计的话，
             // 统计一抛错就再没有代码去关那个流，目标文件会留着一个没写完的句柄。
-            // 总量按需算：调用方用默认 no-op 监听时不必为它走一遍整棵树的双 stat。
-            // 但只要有监听者，就必须在开输出流**之前**求值：统计会遍历整棵树，
-            // 可能因权限/IO 抛错，而 stats 一旦推迟到 writePackage 里（首条 report
-            // 才算），异常就会在目标文件已经开了、甚至写了几个条目之后才冒出，
-            // SAF 目标就留下一个截断的半截 zip。
+            // 有任意文件树时即使没有进度监听也要先检查路径，不能先截断 SAF 目标。
             val totals = lazy(LazyThreadSafetyMode.NONE) { estimateTotals(ctx, selected) }
-            if (onProgress !== NO_PROGRESS) {
-                // 显式块而非裸表达式语句：读者一眼看出这是「强制求值，
-                // 让统计异常在开流前抛出」，也不会被误当成死代码。
+            if (onProgress !== NO_PROGRESS || selected.any { it in TREE_CATEGORIES }) {
                 totals.value
             }
             val out = ctx.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入目标文件")
@@ -192,7 +188,6 @@ object DataBackup {
         var lastPercent = -1
 
         fun report(name: String) {
-            // no-op 监听：连 totals 都不必求值，省掉整棵树的预估遍历。
             if (onProgress === NO_PROGRESS) return
             val pct =
                 when {
@@ -282,6 +277,7 @@ object DataBackup {
                 file: File,
             ) {
                 if (entry == privatePrompt) return
+                checkExportPath(entry, selected)
                 // zip 不保留符号链接：把链接当普通文件读会把目标内容复制一份。
                 // Linux 根文件系统里大量工具是链接，复制会让备份膨胀且丢语义，
                 // 所以单独记下链接目标，恢复时重建。
@@ -337,7 +333,7 @@ object DataBackup {
                 addTree("${BackupCategory.NO_BACKUP_DIR}/${child.name}", child)
             }
 
-            // 两份清单必须在所有文件条目之后写入：恢复时先落文件，再按清单补执行位与链接。
+            // 遍历完文件再写两份清单：恢复时预读执行位，最后重建链接。
             // 只收录已导出路径：部分包里留下未导出路径会造成悬空链接与 chmod 失败。
             val keptExec = BackupCategory.filterManifest(execEntries, exportedPaths)
             if (keptExec.isNotEmpty()) putText(ENTRY_FILE_MODES, keptExec.joinToString("\n"))
@@ -392,6 +388,16 @@ object DataBackup {
             )
         }
         return count
+    }
+
+    /** 执行位和链接清单都按行解析。预扫和实际打包时各检查一次，防止期间新增文件。 */
+    private fun checkExportPath(
+        entry: String,
+        selected: Set<BackupCategory>,
+    ) {
+        if ('\n' in entry || '\r' in entry) {
+            check(!BackupCategory.shouldExport(entry, selected)) { "备份路径不能包含换行符" }
+        }
     }
 
     /** 导出端上限校验：与导入端同一组上限，避免写出「能导出、不能导入」的包。 */
@@ -613,7 +619,9 @@ object DataBackup {
             file: File,
         ) {
             // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
-            if (entry == privatePrompt || isSymlink(file)) return
+            if (entry == privatePrompt) return
+            checkExportPath(entry, selected)
+            if (isSymlink(file)) return
             if (file.isFile) {
                 record(if (entry == BackupCategory.CLI_CONFIG_ALIAS) ENTRY_CLI_CONFIG else entry, file.length())
                 return
@@ -673,7 +681,7 @@ object DataBackup {
             }
         }
 
-    /** 预检整个包；返回允许在文件恢复成功后设置执行位的条目名。 */
+    /** 预检整个包；返回允许在创建文件时设置执行位的条目名。 */
     private fun validatePackage(
         ctx: Context,
         file: File,
@@ -946,6 +954,10 @@ object DataBackup {
             fun shouldRestore(name: String) =
                 name != privatePrompt && (BackupCategory.shouldRestore(name, present) || legacyCliSnapshot(name, restoringPoint))
 
+            // 旧全量包的 files/ 副本不能覆盖本机 MCP 配置。缺少配套的设置条目时，
+            // 不启用导入的令牌；用户重新开启时由 PhoneControl 生成并同步。本机回滚则原样还原。
+            val restorePhoneAuth = restoringPoint || entries.any { it.name == ENTRY_CLI_CONFIG }
+
             // 分母是**将要恢复**的条目数，不是包内条目总数：部分包里有大量
             // 未勾选的分类，用总数当分母会让进度条永远走不到头。
             //
@@ -1023,8 +1035,7 @@ object DataBackup {
                         isFileEntry(name) -> {
                             val target = restoreTarget(ctx, name)
                             journal?.recordNew(name, target.path.toFile())
-                            total += restoreEntry(target, stream, limit)
-                            if (name in executable) Os.chmod(target.path.toString(), 493) // 0755
+                            total += restoreEntry(target, stream, limit, executable = name in executable)
                             count++
                         }
 
@@ -1039,6 +1050,10 @@ object DataBackup {
                                 name.startsWith(BackupCategory.PREFS_PREFIX) && name.endsWith(".json") -> {
                                     val pref = name.removePrefix(BackupCategory.PREFS_PREFIX).removeSuffix(".json")
                                     val obj = JSONObject(String(bytes, Charsets.UTF_8))
+                                    if (pref == PhoneControl.PREFS && !restorePhoneAuth) {
+                                        obj.remove("enabled")
+                                        obj.remove("token")
+                                    }
                                     if (journal != null && pref !in PREFS) {
                                         val xml = File(ctx.filesDir.parentFile, "shared_prefs/$pref.xml")
                                         if (!File("${xml.path}.bak").exists()) journal.recordNew(name, xml)
@@ -1265,12 +1280,13 @@ object DataBackup {
         target: RestoreTarget,
         input: InputStream,
         limit: Long,
+        executable: Boolean = false,
     ): Long {
         val (rootPath, path) = target
         // databases 等恢复根可能尚未创建。根以下的每一级都相对固定的目录描述符打开。
         if (Files.notExists(rootPath, NOFOLLOW_LINKS)) Files.createDirectory(rootPath)
         return ArchiveDirectory.open(rootPath) { directory ->
-            directory.writeAtomically(path) { out ->
+            directory.writeAtomically(path, executable) { out ->
                 var total = 0L
                 val buffer = ByteArray(32 * 1024)
                 while (true) {
@@ -1380,7 +1396,7 @@ object DataBackup {
      * 只统计常规文件，符号链接按 0 算（它在包里只是一行清单）。
      * 遍历在调用线程同步执行，rootfs 大时较慢，调用方必须放后台。
      */
-    fun categorySizes(ctx: Context): Map<BackupCategory, Long> = scanTotals(ctx, BackupCategory.entries.toSet()).first
+    fun categorySizes(ctx: Context): Map<BackupCategory, Long> = scanTotals(ctx, emptySet()).first
 
     /**
      * 读一个包实际包含哪些分类，用于导入确认界面展示「会覆盖什么」。

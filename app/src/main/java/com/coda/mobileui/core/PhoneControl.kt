@@ -40,7 +40,7 @@ class ToolException(
 object PhoneControl {
     const val PORT = 39217
     internal const val CONFIG_PATH = "home/.zcode/cli/config.json"
-    private const val PREFS = "coda_phone_control"
+    internal const val PREFS = "coda_phone_control"
     private const val SERVER_NAME = "coda-mobile"
 
     @Volatile

@@ -87,10 +87,13 @@ class BackupRollbackTest {
         edit.commit()
     }
 
-    private fun staged(vararg entries: Pair<String, String>): DataBackup.StagedPackage {
+    private fun staged(
+        vararg entries: Pair<String, String>,
+        schema: Int = 3,
+    ): DataBackup.StagedPackage {
         val file = File.createTempFile("backup-import-", ".zip", ctx.cacheDir)
         ZipOutputStream(file.outputStream()).use { zip ->
-            for ((name, contents) in entries.toList() + ("manifest.json" to """{"app":"coda","schema":3}""")) {
+            for ((name, contents) in entries.toList() + ("manifest.json" to """{"app":"coda","schema":$schema}""")) {
                 zip.putNextEntry(ZipEntry(name))
                 zip.write(contents.toByteArray())
                 zip.closeEntry()
@@ -280,7 +283,54 @@ class BackupRollbackTest {
             assertEquals(setOf(BackupCategory.ROOTFS), DataBackup.categoriesInStaged(pkg))
             DataBackup.importStaged(ctx, pkg)
             assertEquals("new", target.readText())
+            assertTrue(Files.isExecutable(target.toPath()))
         }
+    }
+
+    @Test
+    fun `executable mode belongs to the temporary file before atomic replacement`() {
+        val dir = Files.createTempDirectory(ctx.cacheDir.toPath(), "modes")
+        val tool = Files.write(dir.resolve("tool"), byteArrayOf(1))
+        ArchiveDirectory.open(dir) { archive ->
+            archive.writeAtomically(tool, executable = true) { out ->
+                out.write(2)
+                val temp = Files.newDirectoryStream(dir).use { files -> files.single { it != tool } }
+                assertTrue(Files.isExecutable(temp))
+                assertFalse(Files.isExecutable(tool))
+            }
+        }
+        assertTrue(Files.isExecutable(tool))
+        assertArrayEquals(byteArrayOf(2), Files.readAllBytes(tool))
+    }
+
+    @Test
+    fun `newline paths cannot be exported or published as rollback points`() {
+        val selected = setOf(BackupCategory.USER_FILES)
+        val zip = File(ctx.cacheDir, "backup.zip").apply { writeText("keep") }
+        for (separator in listOf("\n", "\r", "\r\n")) {
+            val tool = File(ctx.filesDir, "tool${separator}name")
+            tool.writeText("script")
+            assertTrue(tool.setExecutable(true))
+            assertTrue(BackupRollback.create(ctx, selected) is BackupRollback.Outcome.Skipped)
+            assertFalse(BackupRollback.isPendingRetryable(ctx))
+            assertThrows(IllegalStateException::class.java) { DataBackup.export(ctx, Uri.fromFile(zip), selected) }
+            assertEquals("keep", zip.readText())
+            assertTrue(DataBackup.categorySizes(ctx).getValue(BackupCategory.USER_FILES) >= tool.length())
+            assertTrue(tool.delete())
+        }
+    }
+
+    @Test
+    fun `rollback rechecks file names added after its size scan`() {
+        val late = File(ctx.filesDir, "late\ntool")
+        val selected = setOf(BackupCategory.PREFS, BackupCategory.USER_FILES)
+        val result =
+            BackupRollback.create(ctx, selected) { progress ->
+                if (progress.entry.startsWith(BackupCategory.PREFS_PREFIX)) late.writeText("new")
+            }
+        assertTrue(late.isFile)
+        assertTrue(result is BackupRollback.Outcome.Skipped)
+        assertFalse(BackupRollback.isPendingRetryable(ctx))
     }
 
     @Test
@@ -578,6 +628,44 @@ class BackupRollbackTest {
         assertTrue(BackupRollback.recoverPending(ctx))
         assertEquals(local, config.readText())
         assertEquals("local", PhoneControl.token(ctx))
+    }
+
+    @Test
+    fun `legacy full import cannot start phone control with an unpaired token or replace local MCP settings`() {
+        val phone = ctx.getSharedPreferences("coda_phone_control", 0)
+        assertTrue(
+            phone
+                .edit()
+                .putString("token", "local")
+                .putBoolean("enabled", true)
+                .commit(),
+        )
+        val config = PhoneControl.configFile(ctx)
+        config.parentFile!!.mkdirs()
+        config.writeText("""{"mcp":{"servers":{"other":{"url":"local"}}},"hooks":{"other":[]}}""")
+        assertTrue(PhoneControl.syncMcpConfig(ctx, true))
+        val original = config.readText()
+        staged(
+            "prefs/coda_phone_control.json" to """{"enabled":{"t":"b","v":true},"token":{"t":"s","v":"foreign"}}""",
+            "files/home/.zcode/cli/config.json" to original.replace("local", "foreign"),
+            "files/ordinary.txt" to "restored",
+            schema = 2,
+        ).use { pkg ->
+            assertNull(DataBackup.validateStaged(ctx, pkg))
+            assertTrue(BackupRollback.create(ctx, DataBackup.categoriesInStaged(pkg)) is BackupRollback.Outcome.Created)
+            DataBackup.importStaged(ctx, pkg)
+            assertTrue(BackupRollback.commit(ctx))
+        }
+        try {
+            BackupRollback.withRecoveredSettings(ctx) { PhoneControl.startIfEnabled(ctx) }
+            assertFalse(PhoneControl.isServerRunning())
+            assertFalse(PhoneControl.isEnabled(ctx))
+            assertFalse(phone.contains("token"))
+            assertEquals(original, config.readText())
+            assertEquals("restored", File(ctx.filesDir, "ordinary.txt").readText())
+        } finally {
+            PhoneControl.stopServer()
+        }
     }
 
     @Test
