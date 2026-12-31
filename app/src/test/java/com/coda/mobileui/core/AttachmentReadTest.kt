@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,13 +23,19 @@ import org.junit.Test
 class AttachmentReadTest {
     @Test
     fun tinyAttachmentNeverAllocatesTheMaximumBuffer() {
-        val bean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
-        val kernel = FakeKernel(totalBytes = 8)
-        read(kernel, 32, 16) // warm up
-        val start = bean.currentThreadAllocatedBytes
-        assertEquals(8, read(kernel, AttachmentReader.MAX_BYTES, AttachmentReader.CHUNK_BYTES)?.size)
-        val allocated = bean.currentThreadAllocatedBytes - start
-        assertTrue("allocated $allocated bytes for 8-byte file", allocated < AttachmentReader.CHUNK_BYTES)
+        // 用真实的 20 MiB 上限读取单页小文件。直接交付原始页，不经过按上限分配的
+        // ByteArrayOutputStream 或额外拼接缓冲；旧实现即使内容正确也会返回副本。
+        val page = ByteArray(8) { it.toByte() }
+        var result: ByteArray? = null
+        AttachmentReader.read(
+            fetch = { offset, limit, reply ->
+                assertEquals(0L, offset)
+                assertEquals(AttachmentReader.CHUNK_BYTES, limit)
+                reply(AttachmentPage.Read(page, null))
+            },
+            done = { result = it },
+        )
+        assertSame("单页附件应复用原始缓冲区", page, result)
     }
 
     @Test
