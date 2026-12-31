@@ -1,5 +1,6 @@
 package com.coda.mobileui
 
+import android.Manifest
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
@@ -89,6 +90,12 @@ class MainSessionTest {
 
     private fun launch(saved: Bundle? = null) {
         activity = Robolectric.buildActivity(MainActivity::class.java)
+        // 模拟已授权的用户，避免 onCreate 的权限请求混入待断言的导航 Intent。
+        shadowOf(host).grantPermissions(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+        )
         // 让 ensureStarted 等在启动中，不解包或起进程；其余 onCreate、监听和生命周期均走真实路径。
         CoreRuntime::class.java.getDeclaredField("starting").apply {
             isAccessible = true
@@ -319,9 +326,36 @@ class MainSessionTest {
         assertFalse(host.ui.drawerOpen)
         touch(MotionEvent.ACTION_DOWN, .99f)
         touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.workspacePreview > 0f)
         ComposeCodaSheet(host).title("层切换").show()
         touch(MotionEvent.ACTION_UP, .4f)
         assertEquals(0f, host.ui.workspacePreview)
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun swipeDuringSheetExitCannotEnterWorkspaceUntilAFreshDown() {
+        activity.resume().visible()
+        rule.waitForIdle()
+        val sheet = ComposeCodaSheet(host).title("退出中")
+        sheet.show()
+        sheet.dismiss()
+        assertFalse(sheet.isShowing)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertEquals(0f, host.ui.workspacePreview)
+        waitForSheetExit()
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertNull(shadowOf(host).nextStartedActivity)
+
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .55f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertEquals(0f, host.ui.workspacePreview)
+        val intent = requireNotNull(shadowOf(host).nextStartedActivity)
+        assertEquals(WorkspaceActivity::class.java.name, intent.component?.className)
+        assertEquals(.59f, intent.getFloatExtra(WorkspaceActivity.EXTRA_START_FRACTION, 0f), .001f)
         assertNull(shadowOf(host).nextStartedActivity)
     }
 

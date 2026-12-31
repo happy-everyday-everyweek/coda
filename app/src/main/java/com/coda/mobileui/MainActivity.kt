@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
@@ -27,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -2247,9 +2245,7 @@ class MainActivity : BaseActivity() {
     private fun edgeBlocked(): Boolean {
         if (ui.modelPanelOpen || ui.previewImage != null || ui.sendMode.visible) return true
         if (ui.page == MainPage.CHAT && !ui.drawerOpen && (imeVisible || ui.inputFocused) && ui.input.isNotEmpty()) return true
-        // ComposeCodaSheet 是 decor 的直属 ComposeView，不在正文组合中；退场时也仍占有这一层。
-        val decor = window.decorView as ViewGroup
-        return (0 until decor.childCount).any { decor.getChildAt(it) is ComposeView }
+        return ComposeCodaSheet.hasAttachedOverlay(this)
     }
 
     private fun edgeStart(ev: MotionEvent): EdgeGesture? {
