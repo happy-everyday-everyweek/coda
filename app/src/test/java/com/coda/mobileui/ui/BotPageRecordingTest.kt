@@ -9,7 +9,9 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -21,6 +23,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowToast
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
@@ -61,6 +64,7 @@ class BotPageRecordingTest {
                 },
                 submitAsr = { submit(it) },
                 transcribe = { result },
+                recordingExecutor = { it.run() },
             )
         state.input = "草稿"
     }
@@ -76,6 +80,120 @@ class BotPageRecordingTest {
         assertTrue(state.recording)
         state.startVoiceInput()
         assertFalse(state.recording)
+    }
+
+    @Test
+    fun defaultRecorderStartsStopsAndCancelsOnOneNonUiWorker() {
+        val main = Thread.currentThread()
+        val stopped = CountDownLatch(1)
+        val startedAgain = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val threads = mutableListOf<Thread>()
+        val voice =
+            BotPageState(
+                host = Robolectric.buildActivity(ComponentActivity::class.java).setup().get(),
+                openDocument = {},
+                startRecording = {
+                    threads += Thread.currentThread()
+                    if (threads.size > 1) startedAgain.countDown()
+                    BotPageState.Recording(
+                        stop = {
+                            threads += Thread.currentThread()
+                            stopped.countDown()
+                            null
+                        },
+                        cancel = {
+                            threads += Thread.currentThread()
+                            cancelled.countDown()
+                        },
+                    )
+                },
+            )
+        try {
+            voice.startVoiceInput()
+            voice.startVoiceInput()
+            assertTrue(stopped.await(5, TimeUnit.SECONDS))
+            assertNotSame(main, threads.first())
+            // 暂离时 stop 结果可能仍在路上，不得污染第二轮。
+            voice.onHostPause()
+            shadowOf(Looper.getMainLooper()).idle()
+            voice.startVoiceInput()
+            assertTrue(startedAgain.await(5, TimeUnit.SECONDS))
+            voice.onHostPause()
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+            assertEquals(4, threads.size)
+            threads.forEach { assertSame(threads.first(), it) }
+        } finally {
+            voice.close()
+        }
+    }
+
+    @Test
+    fun leavingWhileStartOrStopIsInFlightReleasesEachAttemptAndNeverSubmits() {
+        val worker = ArrayDeque<Runnable>()
+        val host = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        var leaveOnStart = true
+        lateinit var voice: BotPageState
+        voice =
+            BotPageState(
+                host = host,
+                openDocument = {},
+                recordingExecutor = { worker.addLast(it) },
+                startRecording = {
+                    val wav = File.createTempFile("voice", ".wav", host.cacheDir)
+                    files.add(wav)
+                    if (leaveOnStart) voice.onHostPause()
+                    BotPageState.Recording(
+                        stop = {
+                            voice.close()
+                            wav
+                        },
+                        cancel = {
+                            cancellations++
+                            wav.delete()
+                        },
+                    )
+                },
+                submitAsr = jobs::add,
+            )
+        voice.startVoiceInput()
+        worker.removeFirst().run()
+        assertFalse(voice.recording)
+        leaveOnStart = false
+        voice.startVoiceInput()
+        while (worker.isNotEmpty()) worker.removeFirst().run()
+        assertTrue(voice.recording)
+        assertEquals(1, cancellations)
+        assertFalse(files.first().exists())
+        assertTrue(files.last().exists())
+        voice.startVoiceInput()
+        while (worker.isNotEmpty()) worker.removeFirst().run()
+        shadowOf(Looper.getMainLooper()).idleFor(60, TimeUnit.SECONDS)
+        assertTrue(jobs.isEmpty())
+        assertFalse(files.last().exists())
+        assertNull(voice.recognizerRequest)
+        assertEquals(1, cancellations)
+    }
+
+    @Test
+    fun closeBeforeWorkerStartsNeverOpensMicOrRequestsSystemSpeech() {
+        val worker = ArrayDeque<Runnable>()
+        var starts = 0
+        val voice =
+            BotPageState(
+                host = Robolectric.buildActivity(ComponentActivity::class.java).setup().get(),
+                openDocument = {},
+                recordingExecutor = { worker.addLast(it) },
+                startRecording = {
+                    starts++
+                    null
+                },
+            )
+        voice.startVoiceInput()
+        voice.close()
+        while (worker.isNotEmpty()) worker.removeFirst().run()
+        assertEquals(0, starts)
+        assertNull(voice.recognizerRequest)
     }
 
     @Test

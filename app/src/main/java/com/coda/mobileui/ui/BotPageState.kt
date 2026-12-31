@@ -20,6 +20,8 @@ import com.coda.mobileui.personal.CodaBotProfile
 import com.coda.mobileui.personal.CodaBotRuntime
 import com.coda.mobileui.personal.CodaBotStore
 import java.io.File
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 /**
  * Coda Bot 页的状态与业务逻辑（#1136 迁移）。
@@ -38,6 +40,7 @@ internal class BotPageState(
     },
     private val submitAsr: (() -> Unit) -> Boolean = Bg::tryRun,
     private val transcribe: (File) -> AsrTester.Result = ::transcribeRecording,
+    private val recordingExecutor: Executor = recordingWorker,
 ) {
     /** 已启动的录音：结束时交出 WAV，取消时由录音器自行清理。 */
     class Recording(
@@ -78,9 +81,12 @@ internal class BotPageState(
     var petVisible by mutableStateOf(true)
         private set
 
-    /** 录音中：界面据此显示「正在录音」。 */
-    var recording by mutableStateOf(false)
+    enum class VoicePhase { IDLE, STARTING, RECORDING, STOPPING, TRANSCRIBING }
+
+    var voicePhase by mutableStateOf(VoicePhase.IDLE)
         private set
+
+    val recording get() = voicePhase == VoicePhase.STARTING || voicePhase == VoicePhase.RECORDING
 
     private var runtime: CodaBotRuntime? = null
 
@@ -98,7 +104,8 @@ internal class BotPageState(
      */
     private var runtimeGeneration = 0
 
-    /** 语音转写任务的代际（#151）：页面关闭或新录音开始时作废在途结果。 */
+    /** 仅主线程换代；录音工作器和转写任务在开始耗时操作前也检查。 */
+    @Volatile
     private var asrGeneration = 0
 
     /**
@@ -116,6 +123,7 @@ internal class BotPageState(
     /** 已启动、尚未收到结果的请求。共用一个 launcher，不能被后来的请求覆盖。 */
     private var fallbackAsrGeneration: Int? = null
 
+    /** 仅在 recordingExecutor 上读写。启动、停止、取消按提交顺序独占录音器。 */
     private var recorder: Recording? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -126,12 +134,11 @@ internal class BotPageState(
     fun open() {
         // 重建即换代：上一轮页面在途的回复/转写/附件结果都不该落到这一轮（#150 #151 #152）。
         runtimeGeneration++
-        asrGeneration++
         pageGeneration++
         pendingReply = null
         // 开页前先收掉上一轮可能还在跑的录音：旧运行时会在 ensureRuntime 里重建，
         // 但录音只有 close() 收，open() 不管就会一直占着麦克风。
-        stopRecording()
+        cancelVoiceInput()
         profile = CodaBotStore.profile(host)
         petVisible = profile.petAnimation
         pet.applySkin(host, profile.avatarSkinId)
@@ -145,10 +152,8 @@ internal class BotPageState(
 
     /** 收起 Bot 页：释放运行时与录音，界面状态留待下次重建。 */
     fun close() {
-        // 录音中退出页面：先把麦克风收干净，别留下一个还在录的线程。
-        stopRecording()
-        // 在途的转写结果也要作废，否则它会写进下次重建的输入框（#151）。
-        asrGeneration++
+        // 换代作废在途转写，收麦交给同一个工作器，不能让主线程等读线程退出。
+        cancelVoiceInput()
         runtime?.let { runCatching { it.close() } }
         runtime = null
         runtimeSignature = ""
@@ -369,54 +374,96 @@ internal class BotPageState(
             finishRecording(auto = false)
             return
         }
+        if (voicePhase == VoicePhase.STOPPING) return
         // 从尝试启动就换代（包括麦克风不可用时的系统识别），不能等到停止才作废上一段。
-        asrGeneration++
-        val r = startRecording()
-        if (r == null) {
-            recognizerRequest = asrGeneration
-            return
+        val generation = ++asrGeneration
+        recognizerRequest = null
+        voicePhase = VoicePhase.STARTING
+        recordingExecutor.execute {
+            if (generation != asrGeneration) return@execute
+            val started = runCatching(startRecording).getOrNull()
+            // 即使启动过程中已经离页，也要交给排在后面的 cancel 释放。
+            recorder = started
+            host.runOnUiThread {
+                if (generation != asrGeneration || voicePhase != VoicePhase.STARTING) return@runOnUiThread
+                if (started == null) {
+                    voicePhase = VoicePhase.IDLE
+                    recognizerRequest = generation
+                } else {
+                    voicePhase = VoicePhase.RECORDING
+                    toast("正在录音，再点一下结束")
+                    handler.postDelayed(recordingTimeout, RECORDING_LIMIT_MS)
+                }
+            }
         }
-        recorder = r
-        recording = true
-        toast("正在录音，再点一下结束")
-        handler.removeCallbacks(recordingTimeout)
-        handler.postDelayed(recordingTimeout, RECORDING_LIMIT_MS)
     }
 
-    /** 结束录音并交给 ASR；auto 表示到了时长上限自动收尾。 */
-    private fun finishRecording(auto: Boolean) {
+    /** 即使在启动中按停止，也会排在 start 之后；重复点击或迟到的超时不重复 stop。 */
+    fun finishRecording(auto: Boolean = false) {
         if (!recording) return
-        recording = false
+        voicePhase = VoicePhase.STOPPING
         handler.removeCallbacks(recordingTimeout)
         val generation = asrGeneration
-        val audio = recorder?.let { it.stop() }
-        recorder = null
-        if (audio == null) {
-            toast("没有录到音频")
-            return
+        recordingExecutor.execute {
+            if (generation != asrGeneration) return@execute // 离页的 cancel 会收掉录音器
+            val current = recorder
+            recorder = null
+            // stop 包含 AudioRecord.stop、join 和 WAV 头回填，整个过程都不占用主线程。
+            val audio =
+                runCatching { current?.let { it.stop() } }
+                    .onFailure { runCatching { current?.let { it.cancel() } } }
+                    .getOrNull()
+            host.runOnUiThread {
+                if (generation != asrGeneration) {
+                    if (audio != null) discardAudio(audio)
+                    return@runOnUiThread
+                }
+                if (audio == null) {
+                    voicePhase = VoicePhase.IDLE
+                    toast("没有录到音频")
+                } else {
+                    submitRecording(audio, generation, auto)
+                }
+            }
         }
+    }
+
+    private fun discardAudio(audio: File) {
+        recordingExecutor.execute { runCatching { audio.delete() } }
+    }
+
+    private fun submitRecording(
+        audio: File,
+        generation: Int,
+        auto: Boolean,
+    ) {
+        voicePhase = VoicePhase.TRANSCRIBING
         val accepted =
             submitAsr {
                 val result =
                     try {
+                        if (generation != asrGeneration) return@submitAsr
                         transcribe(audio)
                     } catch (e: Throwable) {
                         AsrTester.Result.Fail(e.message ?: e.javaClass.simpleName)
                     } finally {
-                        // 找不到供应商或调用前抛错时，AsrTester 没机会清理 WAV。
+                        // 找不到供应商、任务过期或调用前抛错时，AsrTester 没机会清理 WAV。
                         runCatching { audio.delete() }
                     }
                 host.runOnUiThread {
-                    if (generation == asrGeneration) applyTranscription(result)
+                    if (generation != asrGeneration) return@runOnUiThread
+                    voicePhase = VoicePhase.IDLE
+                    applyTranscription(result)
                 }
             }
         // Bg.tryRun 拒绝时不会执行任务，文件仍归本次录音所有；不要改动新录音或草稿。
-        if (!accepted) runCatching { audio.delete() }
-        if (generation != asrGeneration) return
-        when {
-            !accepted -> toast("语音识别正忙，请稍后重新录音")
-            auto -> toast("已到录音上限，开始识别")
-            else -> toast("正在识别…")
+        if (!accepted) discardAudio(audio)
+        if (generation != asrGeneration || voicePhase != VoicePhase.TRANSCRIBING) return
+        if (!accepted) {
+            voicePhase = VoicePhase.IDLE
+            toast("语音识别正忙，请稍后重新录音")
+        } else if (auto) {
+            toast("已到录音上限，开始识别")
         }
     }
 
@@ -446,24 +493,27 @@ internal class BotPageState(
             }
     }
 
-    /**
-     * 宿主切到后台时收掉录音。
-     *
-     * 以前只有 close() 会清录音，按 Home 键或切到别的 App 后麦克风一直被占用。
-     */
+    /** 已经启动系统识别器也会触发暂停，不能误作废它的返回值。 */
     fun onHostPause() {
-        if (!recording) return
-        stopRecording()
-        toast("已停止录音")
+        if (voicePhase == VoicePhase.IDLE && recognizerRequest == null) return
+        val wasRecording = recording
+        cancelVoiceInput()
+        if (wasRecording) toast("已停止录音")
     }
 
-    /** 收掉正在进行的录音（不进识别）。 */
-    private fun stopRecording() {
-        if (!recording) return
-        recording = false
+    /** 先在主线程作废回调；启动未返回或停止正在等待时，清理也必须串行排队。 */
+    fun cancelVoiceInput() {
+        asrGeneration++
+        recognizerRequest = null
         handler.removeCallbacks(recordingTimeout)
-        runCatching { recorder?.let { it.cancel() } }
-        recorder = null
+        if (recording || voicePhase == VoicePhase.STOPPING) {
+            recordingExecutor.execute {
+                val current = recorder
+                recorder = null
+                runCatching { current?.let { it.cancel() } }
+            }
+        }
+        voicePhase = VoicePhase.IDLE
     }
 
     /** 失败回调与 Compose 实际启动之间可能又开始了录音；此时不能再打开系统识别器。 */
@@ -563,6 +613,12 @@ internal class BotPageState(
     private fun toast(value: String) = Toast.makeText(host, value, Toast.LENGTH_SHORT).show()
 
     companion object {
+        // 跨页面实例共用一个串行工作器，返回 Bot 时也先等上一页归还麦克风；网络转写仍走 Bg。
+        private val recordingWorker =
+            Executors.newSingleThreadExecutor { task ->
+                Thread(task, "coda-bot-recorder").apply { isDaemon = true }
+            }
+
         private fun transcribeRecording(audio: File): AsrTester.Result {
             val provider =
                 ProviderStore.builtins().firstOrNull { it.id == ProviderStore.BUILTIN_DOUBAO_ASR }

@@ -37,12 +37,14 @@ class TerminalPageTest {
     private val posted = LinkedBlockingQueue<Runnable>()
     private val lines get() = ReflectionHelpers.getField<StringBuilder>(page, "lines").toString()
     private val attached get() = ReflectionHelpers.getField<TerminalSession?>(page, "attached")
+    private val echo get() = ReflectionHelpers.getField<StringBuilder>(page, "echo").toString()
 
     // 按签名查找，避免枚举页面全部方法时加载 Content 参数里的 LayerBackdrop。
     private val type = TerminalPage::class.java
     private val lookup = MethodHandles.privateLookupIn(type, MethodHandles.lookup())
     private val attachReader = lookup.findVirtual(type, "attach", MethodType.methodType(Void.TYPE, TerminalSession::class.java))
     private val typeText = lookup.findVirtual(type, "typeText", MethodType.methodType(Void.TYPE, String::class.java))
+    private val appendChunk = lookup.findVirtual(type, "appendChunk", MethodType.methodType(Void.TYPE, String::class.java))
     private val statusText = lookup.findVirtual(type, "getStatusText", MethodType.methodType(String::class.java))
 
     @Before
@@ -92,6 +94,98 @@ class TerminalPageTest {
     private fun emit(text: String) {
         output.write(text.toByteArray())
         output.flush()
+    }
+
+    @Test
+    fun clearHistoryPreservesConfirmedAndQueuedCodePointsAndBackspaces() {
+        val shell = attach().process as TerminalSessionTest.Shell
+        shell.getOutputStream().reset()
+        typeText.invokeWithArguments(page, "中𠮷")
+        nextCallback().run()
+        page.onMenuItem("清屏")
+        assertEquals("中𠮷", echo)
+        typeText.invokeWithArguments(page, "\u007f😀")
+        val flushed = nextCallback()
+        page.onMenuItem("清屏")
+        typeText.invokeWithArguments(page, "\u007f\u007f\u007fX\n")
+        flushed.run()
+        assertEquals("中😀", echo)
+        nextCallback().run()
+        assertEquals("› X\n", lines)
+        assertEquals("中𠮷\u007f😀\u007f\u007fX\n", shell.getOutputStream().toString("UTF-8"))
+    }
+
+    @Test
+    fun clearWhileWritingHidesOldHistoryButExplicitEraseUsesTheSameFifo() {
+        val release = CountDownLatch(1)
+        val shell = attach { check(release.await(5, TimeUnit.SECONDS)) }.process as TerminalSessionTest.Shell
+        shell.getOutputStream().reset()
+        try {
+            typeText.invokeWithArguments(page, "old\n中😀")
+            page.onMenuItem("清屏")
+            page.onMenuItem("清空输入")
+            typeText.invokeWithArguments(page, "fresh\n")
+        } finally {
+            release.countDown()
+        }
+        nextCallback().run()
+        assertEquals("", lines)
+        assertEquals("中😀", echo)
+        nextCallback().run()
+        assertEquals("", echo)
+        nextCallback().run()
+        assertEquals("› fresh\n", lines)
+        assertEquals("old\n中😀\u007f\u007ffresh\n", shell.getOutputStream().toString("UTF-8"))
+    }
+
+    @Test
+    fun shortLineBurstKeepsCompleteRowsAndFiltersSplitShellWarnings() {
+        val burst = "a\n".repeat(24_000)
+        appendChunk.invokeWithArguments(page, "首行\nbash: no job con")
+        appendChunk.invokeWithArguments(page, "trol in this shell\n${burst}末尾\uD83D")
+        appendChunk.invokeWithArguments(page, "\uDE00\n")
+        assertEquals("首行\n${burst}末尾😀\n", lines)
+    }
+
+    @Test
+    fun historyClearDiscardsBufferedOutputButNotNewOutputAndResetsTruncationNotice() {
+        attach()
+        emit("old\n")
+        val pump = nextCallback()
+        page.onMenuItem("清屏")
+        pump.run()
+        assertEquals("", lines)
+        val tail = "😀" + "x".repeat(32_767)
+        repeat(2) {
+            page.onMenuItem("清屏")
+            appendChunk.invokeWithArguments(page, tail)
+            assertEquals("x".repeat(32_767), ReflectionHelpers.getField<StringBuilder>(page, "pending").toString())
+            appendChunk.invokeWithArguments(page, tail)
+            assertEquals("…（输出过多，已丢弃较早内容）\n", lines)
+        }
+        emit("\nnew\n")
+        nextCallback().run()
+        assertTrue(lines.endsWith("\nnew\n"))
+    }
+
+    @Test
+    fun hiddenTabBoundsOutputWithoutPublishingOrCopyingAndResyncsWhenShown() {
+        attach()
+        page.onShown()
+        page.onMenuItem("清屏")
+        page.onHidden()
+        val cached = ReflectionHelpers.getField<String>(page, "bodyCache")
+        // 截断位置正好落在代理对中间。
+        appendChunk.invokeWithArguments(page, "aa😀" + "a".repeat(59_997) + "\n")
+        appendChunk.invokeWithArguments(page, "b".repeat(59_998) + "\n")
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        assertSame(cached, ReflectionHelpers.getField<String>(page, "bodyCache"))
+        assertFalse(ReflectionHelpers.getField<Boolean>(page, "refreshScheduled"))
+        assertTrue(lines.length <= 120_002)
+        assertTrue(lines.none { it.isLowSurrogate() || it.isHighSurrogate() })
+        assertTrue(lines.endsWith("b".repeat(59_998) + "\n"))
+        page.onShown()
+        assertEquals(lines, ReflectionHelpers.getField<String>(page, "bodyCache"))
     }
 
     @Test
