@@ -8,13 +8,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.R
@@ -47,6 +60,7 @@ class MainSendGestureTest {
     @Before
     fun setUp() {
         sendDescription = compose.activity.getString(R.string.send)
+        state.input = "draft"
         compose.setContent {
             CodaTheme {
                 Box(
@@ -56,11 +70,75 @@ class MainSendGestureTest {
                         .onGloballyPositioned { state.rootOriginWindow = it.positionInWindow() },
                 ) {
                     Box(Modifier.align(Alignment.BottomEnd)) {
-                        MainSendButton(state, { defaultIndex }) { sent += it }
+                        MainSendButton(state, { defaultIndex }) { sent += it.mode }
                     }
                     MainSendModeStrip(state)
                 }
             }
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun keyboardScreenReaderAndModesUseTheSameEnabledAction() {
+        val button = compose.onNodeWithContentDescription(sendDescription)
+        button.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)).assertHasClickAction()
+        button.performClick()
+        button.performSemanticsAction(SemanticsActions.RequestFocus)
+        button.performKeyInput { pressKey(Key.Enter) }
+        button.performKeyInput { pressKey(Key.Spacebar) }
+        val actions = button.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        compose.runOnIdle {
+            for (mode in listOf("Yolo", "Build", "Chat")) {
+                assertTrue(actions.single { it.label.contains(mode) }.action())
+            }
+        }
+        compose.runOnIdle {
+            assertEquals(listOf("Build", "Build", "Build", "Yolo", "Build", "Chat"), sent)
+            state.input = ""
+        }
+        button.assertIsNotEnabled()
+        button.performTouchInput {
+            down(center)
+            up()
+        }
+        compose.runOnIdle { state.composerDraft.awaitingPicker = true }
+        compose.onNodeWithContentDescription("正在导入附件").assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(6, sent.size) }
+    }
+
+    @Test
+    fun downFreezesModeAndDraftEvenWhenTextIsRestoredBeforeRelease() {
+        val button = compose.onNodeWithContentDescription(sendDescription)
+        button.performTouchInput { down(center) }
+        defaultIndex = 0
+        button.performTouchInput { up() }
+        button.performTouchInput { down(center) }
+        compose.runOnIdle {
+            state.input = "edited"
+            state.input = "draft"
+        }
+        button.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf("Build"), sent) }
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun staleKeyboardAndAccessibilityIntentsCannotSendAnEditedOrReadOnlyDraft() {
+        val button = compose.onNodeWithContentDescription(sendDescription)
+        val modes = button.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        button.performSemanticsAction(SemanticsActions.RequestFocus)
+        button.performKeyInput { keyDown(Key.Enter) }
+        compose.runOnIdle { state.input = "different" }
+        button.performKeyInput { keyUp(Key.Enter) }
+        compose.runOnIdle {
+            assertFalse(modes.first().action())
+            state.sendRuntime = SendRuntime(null, readOnly = true, running = true)
+        }
+        button.assertIsNotEnabled()
+        compose.runOnIdle {
+            assertTrue(sent.isEmpty())
+            assertFalse(state.sendMode.visible)
         }
     }
 
@@ -83,7 +161,10 @@ class MainSendGestureTest {
 
     @Test
     fun replacingDraftWhileChoosingModeCancelsTheGestureEvenForTheSameSession() {
-        compose.runOnIdle { state.composerDraft = ComposerDraft("A") }
+        compose.runOnIdle {
+            state.sendRuntime = SendRuntime("A", readOnly = false, running = false)
+            state.composerDraft = ComposerDraft("A").apply { text = "draft" }
+        }
         longPress()
         val chat = dot("Chat")
         compose.onRoot().performTouchInput { moveTo(chat) }

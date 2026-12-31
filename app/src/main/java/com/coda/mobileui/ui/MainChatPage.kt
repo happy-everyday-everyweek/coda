@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -32,6 +33,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -47,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -56,10 +61,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -67,14 +78,22 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -184,6 +203,7 @@ fun MainChatPage(
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
+                    .onGloballyPositioned { state.composerTop = it.boundsInWindow().top }
                     .onSizeChanged { composerHeight = with(density) { it.height.toDp() } },
         )
         // 发送模式条（相对输入区定位，需等尺寸就绪）
@@ -1333,6 +1353,7 @@ private fun MainComposer(
                             Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp, max = 140.dp)
+                                .onFocusChanged { host.onInputFocusChanged(it.isFocused) }
                                 .focusRequester(state.inputFocus),
                     )
                 }
@@ -1340,7 +1361,7 @@ private fun MainComposer(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = { host.attachFiles() }) {
+                    IconButton(enabled = state.canAttachFiles, onClick = { host.attachFiles() }) {
                         Icon(
                             painter = painterResource(R.drawable.ic_add),
                             contentDescription = stringResource(R.string.attach),
@@ -1438,32 +1459,55 @@ private fun MainAttachChip(
 internal fun MainSendButton(
     state: MainUiState,
     defaultModeIndex: () -> Int,
-    send: (String) -> Unit,
+    send: (MainSendIntent) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val mode = state.sendMode
+    val action = state.sendAction
+    val english = LocalConfiguration.current.locales[0].language == "en"
+    val sendLabel = stringResource(R.string.send)
+    val label =
+        when (action) {
+            MainSendAction.Importing -> if (english) "Importing attachments" else "正在导入附件"
+            MainSendAction.Sending -> if (english) "Sending" else "正在发送"
+            MainSendAction.Stop -> if (english) "Stop generating" else "停止生成"
+            else -> sendLabel
+        }
+    val currentSend by rememberUpdatedState(send)
+    val defaultIndex by rememberUpdatedState(defaultModeIndex)
+    val displayed = state.sendIntent(SendModeView.MODES[defaultIndex()])
     var button by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var pressed by remember { mutableStateOf(false) }
-    // 长按 360ms 后露出模式条（按下期间没有触摸事件也会到点触发）
+    var pressed by remember { mutableStateOf<MainSendIntent?>(null) }
+    var keyPress by remember { mutableStateOf<Pair<Key, MainSendIntent>?>(null) }
+    var menu by remember(displayed) { mutableStateOf<MainSendIntent?>(null) }
+
+    fun perform(intent: MainSendIntent): Boolean {
+        if (!state.canPerform(intent)) return false
+        currentSend(intent)
+        return true
+    }
+
+    fun finishGesture() {
+        pressed = null
+        mode.hide()
+        state.sendCancelling = false
+    }
+
     LaunchedEffect(pressed) {
-        if (pressed) {
+        val intent = pressed ?: return@LaunchedEffect
+        if (intent.action == MainSendAction.Send) {
             delay(360)
-            if (pressed) {
-                mode.show(defaultModeIndex())
+            if (pressed === intent && state.canPerform(intent)) {
+                mode.show(SendModeView.MODES.indexOf(intent.mode))
                 state.sendCancelling = mode.isCancelling
             }
         }
-    }
-    fun finishGesture() {
-        pressed = false
-        mode.hide()
-        state.sendCancelling = false
     }
 
     val cancelling = state.sendCancelling
     val bg = if (cancelling) Color(0xFFD9453D) else scheme.primary
     val fg = if (cancelling) Color.White else scheme.onPrimary
-    val iconRes = if (mode.visible) R.drawable.ic_close_lucide else R.drawable.ic_arrow_up
+    val chooseLabel = if (english) "Choose send mode" else "选择发送模式"
     Box(
         modifier =
             Modifier
@@ -1471,12 +1515,51 @@ internal fun MainSendButton(
                 .onGloballyPositioned {
                     button = it
                     state.sendButtonCenterWindow = it.boundsInWindow().center
-                }.alpha(if (state.sendEnabled) 1f else 0.4f)
+                }.alpha(if (action.enabled) 1f else 0.4f)
                 .background(bg, CircleShape)
+                .semantics {
+                    contentDescription = label
+                    role = Role.Button
+                    if (!action.enabled) disabled() else onClick(label) { perform(displayed) }
+                    if (action == MainSendAction.Send) {
+                        onLongClick(chooseLabel) {
+                            menu = displayed
+                            true
+                        }
+                        customActions =
+                            SendModeView.MODES.map { name ->
+                                CustomAccessibilityAction("$sendLabel · $name") { perform(displayed.copy(mode = name)) }
+                            }
+                    }
+                }.onFocusChanged { if (!it.isFocused) keyPress = null }
+                .onKeyEvent { event ->
+                    when (event.key) {
+                        Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter -> {
+                            if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) {
+                                keyPress = event.key to displayed
+                            } else if (event.type == KeyEventType.KeyUp) {
+                                val start = keyPress
+                                keyPress = null
+                                if (start?.first == event.key && !event.nativeKeyEvent.isCanceled) perform(start.second)
+                            }
+                            true
+                        }
+
+                        Key.DirectionUp -> {
+                            if (action != MainSendAction.Send) return@onKeyEvent false
+                            if (event.type == KeyEventType.KeyDown) menu = displayed
+                            true
+                        }
+
+                        else -> {
+                            false
+                        }
+                    }
+                }.focusable(enabled = action.enabled)
                 .pointerInputSend(
-                    state = state,
+                    intent = displayed,
                     button = { button },
-                    onDown = { pressed = true },
+                    onDown = { pressed = displayed.copy(mode = SendModeView.MODES[defaultIndex()]) },
                     onMove = { point ->
                         if (mode.visible) {
                             mode.updateDrag(point)
@@ -1484,51 +1567,64 @@ internal fun MainSendButton(
                         }
                     },
                     onRelease = { point, insideButton ->
-                        // 抬手可能落在最后一次 MOVE 以外；重新命中，绝不沿用旧高亮。
-                        val label =
+                        val start = pressed
+                        val name =
                             when {
                                 mode.visible -> mode.updateDrag(point)
-                                insideButton -> SendModeView.MODES[defaultModeIndex()]
+                                insideButton -> start?.mode
                                 else -> null
                             }
                         finishGesture()
-                        if (label != null) send(label)
+                        if (start != null && name != null) perform(start.copy(mode = name))
                     },
                     onCancel = ::finishGesture,
                 ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            painter = painterResource(iconRes),
-            contentDescription = stringResource(R.string.send),
-            tint = fg,
-            modifier = Modifier.size(22.dp),
-        )
+        if (action == MainSendAction.Importing || action == MainSendAction.Sending) {
+            CircularProgressIndicator(Modifier.size(22.dp), color = fg, strokeWidth = 2.dp)
+        } else {
+            val icon =
+                when {
+                    action == MainSendAction.Stop -> R.drawable.ic_tool_stop
+                    mode.visible -> R.drawable.ic_close_lucide
+                    else -> R.drawable.ic_arrow_up
+                }
+            Icon(painterResource(icon), contentDescription = null, tint = fg, modifier = Modifier.size(22.dp))
+        }
+        menu?.takeIf { state.canPerform(it) }?.let { start ->
+            DropdownMenu(expanded = true, onDismissRequest = { menu = null }) {
+                SendModeView.MODES.forEach { name ->
+                    DropdownMenuItem(text = { Text("$sendLabel · $name") }, onClick = {
+                        menu = null
+                        perform(start.copy(mode = name))
+                    })
+                }
+            }
+        }
     }
 }
 
 /** 移动、抬手和点列统一用窗口坐标。原指针消失、被消费或按钮已卸载都只取消。 */
 private fun Modifier.pointerInputSend(
-    state: MainUiState,
+    intent: MainSendIntent,
     button: () -> LayoutCoordinates?,
     onDown: () -> Unit,
     onMove: (Offset) -> Unit,
     onRelease: (point: Offset, insideButton: Boolean) -> Unit,
     onCancel: () -> Unit,
 ): Modifier =
-    pointerInput(state) {
+    pointerInput(intent.draft, intent.version, intent.action, intent.runtime) {
+        if (!intent.action.enabled) return@pointerInput
         awaitEachGesture {
             val down = awaitFirstDown()
-            val draft = state.composerDraft
-            val sessionId = draft.sessionId
+            down.consume()
             onDown()
             var cancelled = false
             var completed = false
             var release = down.position
 
             fun onUp() {
-                // 打开会话失败可能换回空草稿，不能把这次发送变成停止旧会话。
-                if (state.composerDraft !== draft || draft.sessionId != sessionId) return onCancel()
                 val coords = button()
                 if (coords == null || !coords.isAttached) return onCancel()
                 val point = coords.localToWindow(release)

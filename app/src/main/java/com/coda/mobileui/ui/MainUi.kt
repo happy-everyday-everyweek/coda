@@ -41,11 +41,37 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.ComposerState
 import com.coda.mobileui.DrawerConversation
 
 /** 主界面内容区当前停在哪一页（#1136）。 */
 enum class MainPage { CHAT, SETTINGS, SEARCH, BOT }
+
+internal enum class MainSendAction(
+    val enabled: Boolean = false,
+) {
+    Disabled,
+    Importing,
+    Sending,
+    Send(true),
+    Stop(true),
+}
+
+internal data class SendRuntime(
+    val sessionId: String?,
+    val readOnly: Boolean,
+    val running: Boolean,
+)
+
+/** 保存按下时的意图。不能把发送改成停止、把默认模式改成 Yolo 或发送后续编辑。 */
+internal data class MainSendIntent(
+    val draft: ComposerDraft,
+    val version: Long,
+    val runtime: SendRuntime,
+    val action: MainSendAction,
+    val mode: String,
+)
 
 /** 一次轻提示（Snackbar 的 Compose 等价物）。token 区分同文本的连续提示。 */
 data class MainSnack(
@@ -62,7 +88,9 @@ data class MainSnack(
  * 数据不在状态里，而是由 [revision] / [streamRevision] 两个版本号驱动重读——
  * 控制器状态变化时 Activity 自增 [revision]，聊天流里每来一段增量自增 [streamRevision]。
  */
-class MainUiState internal constructor(composer: ComposerState = ComposerState()) {
+class MainUiState internal constructor(
+    private val composer: ComposerState = ComposerState(),
+) {
     /** 内容区当前页面（会话 / 设置 / 搜索 / Bot，同级换页）。 */
     var page by mutableStateOf(MainPage.CHAT)
 
@@ -80,6 +108,8 @@ class MainUiState internal constructor(composer: ComposerState = ComposerState()
 
     /** 文本、工作区、发送和附件共用一个所有者，切换会话时整份替换。 */
     internal var composerDraft by composer.current
+
+    internal val canAttachFiles: Boolean get() = composer.pickerOwner == null && !composerDraft.isImporting
 
     var input: String
         get() = composerDraft.text
@@ -127,8 +157,31 @@ class MainUiState internal constructor(composer: ComposerState = ComposerState()
     /** 顶栏胶囊文案（模型名 / 待确认请求数 / 默认模型）。 */
     var headerPill by mutableStateOf("")
 
-    /** 发送按钮是否可用（只读态置灰）。 */
-    var sendEnabled by mutableStateOf(true)
+    internal var sendRuntime by mutableStateOf(SendRuntime(null, readOnly = false, running = false))
+
+    internal val sendAction: MainSendAction
+        get() {
+            val draft = composerDraft
+            val runtime = sendRuntime
+            return when {
+                draft.isSending -> MainSendAction.Sending
+                draft.isImporting -> MainSendAction.Importing
+                runtime.readOnly -> MainSendAction.Disabled
+                !draft.pendingNewSession && draft.sessionId != runtime.sessionId -> MainSendAction.Disabled
+                draft.text.isNotBlank() || draft.attachments.isNotEmpty() -> MainSendAction.Send
+                !draft.pendingNewSession && runtime.running -> MainSendAction.Stop
+                else -> MainSendAction.Disabled
+            }
+        }
+
+    internal fun sendIntent(mode: String): MainSendIntent =
+        MainSendIntent(composerDraft, composerDraft.version, sendRuntime, sendAction, mode)
+
+    internal fun canPerform(intent: MainSendIntent): Boolean =
+        intent.action.enabled && intent.action == sendAction && intent.runtime === sendRuntime &&
+            intent.draft === composerDraft && intent.version == composerDraft.version
+
+    val sendEnabled: Boolean get() = sendAction.enabled
 
     /** 长按拖动发送模式条时是否处于「松手取消」位置（发送按钮变红）。 */
     var sendCancelling by mutableStateOf(false)
@@ -150,6 +203,12 @@ class MainUiState internal constructor(composer: ComposerState = ComposerState()
 
     /** 左滑工作区跟手预览的比例（0..1）。 */
     var workspacePreview by mutableFloatStateOf(0f)
+
+    /** 仅视效，松手前不切换抽屉层级。 */
+    internal var drawerPreviewPx by mutableFloatStateOf(0f)
+
+    internal var composerTop = Float.POSITIVE_INFINITY
+    internal var inputFocused = false
 
     /** 当前回合开始时间（「正在生成」指示的计时起点）。 */
     var runningSince by mutableStateOf<Long?>(null)

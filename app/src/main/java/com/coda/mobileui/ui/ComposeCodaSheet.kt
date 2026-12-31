@@ -136,6 +136,12 @@ class ComposeCodaSheet(
         /** 卡片态四周留距。 */
         private const val CARD_GAP_DP = 16f
 
+        /** 浮层直接挂在 decor 上；dismiss 后到动画收尾前仍挡住正文手势，不能只看 isShowing。 */
+        internal fun hasAttachedOverlay(activity: Activity): Boolean {
+            val decor = activity.window?.decorView as? ViewGroup ?: return false
+            return (0 until decor.childCount).any { decor.getChildAt(it) is ComposeView }
+        }
+
         /**
          * 退出收尾是否仍属于当前一代。
          *

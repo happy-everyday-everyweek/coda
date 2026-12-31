@@ -1,22 +1,31 @@
 package com.coda.mobileui
 
+import android.Manifest
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.Parcel
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.coda.mobileui.core.AutomationScheduler
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.CoreRuntime
@@ -26,6 +35,8 @@ import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.CodaTheme
+import com.coda.mobileui.ui.ComposeCodaSheet
+import com.coda.mobileui.ui.MainPage
 import com.coda.mobileui.ui.MainSendButton
 import com.coda.mobileui.workspace.WorkspaceActivity
 import org.json.JSONArray
@@ -79,6 +90,12 @@ class MainSessionTest {
 
     private fun launch(saved: Bundle? = null) {
         activity = Robolectric.buildActivity(MainActivity::class.java)
+        // 模拟已授权的用户，避免 onCreate 的权限请求混入待断言的导航 Intent。
+        shadowOf(host).grantPermissions(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+        )
         // 让 ensureStarted 等在启动中，不解包或起进程；其余 onCreate、监听和生命周期均走真实路径。
         CoreRuntime::class.java.getDeclaredField("starting").apply {
             isAccessible = true
@@ -196,6 +213,271 @@ class MainSessionTest {
         host.ui.composerDraft.attachments += ComposerDraft.Attachment("id", "/file", "file.txt", "text/plain", 12)
     }
 
+    private fun touch(
+        action: Int,
+        x: Float,
+        y: Float = 0.5f,
+    ) {
+        val decor = host.window.decorView
+        val now = android.os.SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, action, x * decor.width, y * decor.height, 0)
+        try {
+            host.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun hostOnlyTakesEdgeOnceAndNeverCommitsDrawerOnMoveOrCancel() {
+        activity.resume().visible()
+        val events = mutableListOf<Int>()
+        val recorder =
+            View(host).apply {
+                setOnTouchListener { _, ev ->
+                    events += ev.actionMasked
+                    true
+                }
+            }
+        val content = requireNotNull(host.findViewById<ViewGroup>(android.R.id.content))
+        content.addView(recorder)
+        recorder.layout(0, 0, content.width, content.height)
+        rule.waitForIdle()
+        touch(MotionEvent.ACTION_DOWN, .4f)
+        touch(MotionEvent.ACTION_MOVE, .9f)
+        touch(MotionEvent.ACTION_UP, .9f)
+        assertFalse(host.ui.drawerOpen)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP), events)
+        events.clear()
+
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        touch(MotionEvent.ACTION_MOVE, .5f)
+        touch(MotionEvent.ACTION_MOVE, .7f)
+        assertFalse(host.ui.drawerOpen)
+        assertTrue(host.ui.drawerPreviewPx > 0f)
+        touch(MotionEvent.ACTION_CANCEL, .7f)
+        assertFalse(host.ui.drawerOpen)
+        assertEquals(0f, host.ui.drawerPreviewPx)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), events)
+        events.clear()
+
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        touch(MotionEvent.ACTION_MOVE, .5f)
+        touch(MotionEvent.ACTION_UP, .7f)
+        assertTrue(host.ui.drawerOpen)
+        assertFalse(host.ui.fullDrawer)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL), events)
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        touch(MotionEvent.ACTION_MOVE, .5f)
+        assertFalse(host.ui.fullDrawer)
+        touch(MotionEvent.ACTION_UP, .5f)
+        assertTrue(host.ui.fullDrawer)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.fullDrawer)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertFalse(host.ui.fullDrawer)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.drawerOpen)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertFalse(host.ui.drawerOpen)
+        assertNull(shadowOf(host).nextStartedActivity)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        touch(MotionEvent.ACTION_UP, .9f)
+        assertEquals(0f, host.ui.workspacePreview)
+        assertNull(shadowOf(host).nextStartedActivity)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertEquals(WorkspaceActivity::class.java.name, shadowOf(host).nextStartedActivity.component?.className)
+    }
+
+    @Test
+    fun hostAbandonsVerticalChildAndLayerChangesAndClearsWorkspacePreview() {
+        activity.resume().visible()
+        rule.waitForIdle()
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        touch(MotionEvent.ACTION_MOVE, .02f, .75f)
+        touch(MotionEvent.ACTION_UP, .95f)
+        assertFalse(host.ui.drawerOpen)
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        host.ui.page = MainPage.SEARCH
+        touch(MotionEvent.ACTION_UP, .95f)
+        assertFalse(host.ui.drawerOpen)
+        host.ui.page = MainPage.CHAT
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .55f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        host.ui.modelPanelOpen = true
+        touch(MotionEvent.ACTION_MOVE, .5f)
+        assertEquals(0f, host.ui.workspacePreview)
+        host.ui.modelPanelOpen = false
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertNull(shadowOf(host).nextStartedActivity)
+
+        // 左上角菜单触摸在边缘，但不能被宿主转成抽屉拖动。
+        val menu = rule.onNodeWithContentDescription(host.getString(R.string.menu)).fetchSemanticsNode().boundsInWindow
+        val y = menu.center.y / host.window.decorView.height
+        touch(MotionEvent.ACTION_DOWN, .03f, y)
+        touch(MotionEvent.ACTION_MOVE, .6f, y)
+        touch(MotionEvent.ACTION_UP, .6f, y)
+        assertFalse(host.ui.drawerOpen)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        ComposeCodaSheet(host).title("层切换").show()
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertEquals(0f, host.ui.workspacePreview)
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun swipeDuringSheetExitCannotEnterWorkspaceUntilAFreshDown() {
+        activity.resume().visible()
+        rule.waitForIdle()
+        val sheet = ComposeCodaSheet(host).title("退出中")
+        sheet.show()
+        sheet.dismiss()
+        assertFalse(sheet.isShowing)
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertEquals(0f, host.ui.workspacePreview)
+        waitForSheetExit()
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertNull(shadowOf(host).nextStartedActivity)
+
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .55f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertEquals(0f, host.ui.workspacePreview)
+        val intent = requireNotNull(shadowOf(host).nextStartedActivity)
+        assertEquals(WorkspaceActivity::class.java.name, intent.component?.className)
+        assertEquals(.59f, intent.getFloatExtra(WorkspaceActivity.EXTRA_START_FRACTION, 0f), .001f)
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun pointerAndImeChangesCannotRearmARevokedGesture() {
+        activity.resume().visible()
+        rule.waitForIdle()
+        touch(MotionEvent.ACTION_DOWN, .99f)
+        touch(MotionEvent.ACTION_MOVE, .4f)
+        assertTrue(host.ui.workspacePreview > 0f)
+        val now = android.os.SystemClock.uptimeMillis()
+        val extra =
+            MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                2,
+                Array(2) { i -> MotionEvent.PointerProperties().apply { id = i } },
+                Array(2) {
+                    MotionEvent.PointerCoords().apply {
+                        x = 60f
+                        y = 100f
+                    }
+                },
+                0,
+                0,
+                1f,
+                1f,
+                0,
+                0,
+                0,
+                0,
+            )
+        try {
+            host.dispatchTouchEvent(extra)
+        } finally {
+            extra.recycle()
+        }
+        assertEquals(0f, host.ui.workspacePreview)
+        touch(MotionEvent.ACTION_UP, .4f)
+        assertNull(shadowOf(host).nextStartedActivity)
+        touch(MotionEvent.ACTION_DOWN, .01f)
+        for (visible in listOf(true, false)) {
+            val ime = WindowInsetsCompat.Type.ime()
+            val insets =
+                WindowInsetsCompat
+                    .Builder()
+                    .setInsets(ime, if (visible) Insets.of(0, 0, 0, 120) else Insets.NONE)
+                    .setVisible(ime, visible)
+                    .build()
+            ViewCompat.dispatchApplyWindowInsets(host.window.decorView, insets)
+        }
+        touch(MotionEvent.ACTION_UP, .7f)
+        assertFalse(host.ui.drawerOpen)
+    }
+
+    @Test
+    fun undoRejectsWorkspaceOrAttachmentChangesEvenWhenRemovedAndNeverTargetsAnotherSession() {
+        host.onInputChange("A")
+        host.newChat()
+        val firstUndo = requireNotNull(host.ui.snack?.action)
+        host.selectWorkspace(host.filesDir.absolutePath)
+        host.selectWorkspace(null)
+        firstUndo()
+        assertEquals("", host.ui.input)
+        host.onInputChange("B")
+        host.newChat()
+        val secondUndo = requireNotNull(host.ui.snack?.action)
+        addFile()
+        host.removeAttachment(
+            host.ui.composerDraft.attachments
+                .single(),
+        )
+        secondUndo()
+        assertEquals("", host.ui.input)
+        open("B")
+        secondUndo()
+        assertEquals("", host.ui.input)
+    }
+
+    @Test
+    fun switchingDuringPickerDiscardsItsResultAndReleasesTheNextDraft() {
+        host.attachFiles()
+        host.newChat()
+        assertFalse(host.ui.canAttachFiles)
+        host.attachFiles()
+        val picked = File(host.filesDir, "old.txt").apply { writeText("old") }
+        host.onDocumentsPicked(listOf(Uri.fromFile(picked)))
+        assertTrue(host.ui.canAttachFiles)
+        val draft = host.ui.composerDraft
+        assertTrue(draft.attachments.isEmpty())
+        assertFalse(host.ui.sendEnabled)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN")
+    fun importAndModeAckKeepTheButtonBusyAndLateSuccessPreservesRetypedText() {
+        host.onInputChange("same")
+        val draft = host.ui.composerDraft
+        host.attachFiles()
+        val picked = File(host.filesDir, "delayed.txt").apply { writeText("delayed") }
+        host.onDocumentsPicked(listOf(Uri.fromFile(picked), Uri.fromFile(picked)))
+        // 两个后台复制的 UI 完成回调尚未执行，不能漏掉附件发送正文。
+        host.sendMessage("Chat")
+        assertTrue(calls("session/setMode").isEmpty())
+        rule.waitUntil(5_000) {
+            main.idle()
+            draft.attachments.size == 2
+        }
+        rule.setContent { CodaTheme { MainSendButton(host.ui, host::defaultSendModeIndex, host::sendMessage) } }
+        host.sendMessage("Chat")
+        rule.onNodeWithContentDescription("正在发送").assertIsNotEnabled()
+        host.onInputChange("different")
+        host.onInputChange("same")
+        confirmChat()
+        assertEquals(2, params("session/send").getJSONArray("attachments").length())
+        rule.onNodeWithContentDescription("正在发送").assertIsNotEnabled()
+        reply("session/send", JSONObject().put("accepted", true))
+        assertEquals("same", draft.text)
+        assertTrue(draft.attachments.isEmpty())
+    }
+
     private fun selectModel(
         id: String,
         level: String,
@@ -255,6 +537,7 @@ class MainSessionTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN")
     fun failedOpenDuringSendGestureCannotStopTheRunningSession() {
         val started = JSONObject().put("sessionId", "A").put("type", "turn.started")
         receive(JSONObject().put("method", "session/event").put("params", started))
@@ -268,18 +551,37 @@ class MainSessionTest {
         assertTrue(host.zc.running)
         assertEquals("A", host.ui.composerDraft.sessionId)
         assertEquals("", host.ui.input)
-        button.performTouchInput { up() }
+        rule.onRoot().performTouchInput { up() }
         rule.waitForIdle()
         assertTrue(calls("session/stop").isEmpty())
         assertTrue(calls("session/send").isEmpty())
 
         // 新手势仍可正常停止 A。
-        button.performTouchInput {
+        rule.onNodeWithContentDescription("停止生成").performTouchInput {
             down(center)
             up()
         }
         rule.waitForIdle()
         assertEquals("A", calls("session/stop").single().getJSONObject("params").getString("sessionId"))
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN")
+    fun stopAndSendCannotMorphIntoEachOtherWhilePressed() {
+        val started = JSONObject().put("sessionId", "A").put("type", "turn.started")
+        receive(JSONObject().put("method", "session/event").put("params", started))
+        rule.setContent { CodaTheme { MainSendButton(host.ui, host::defaultSendModeIndex, host::sendMessage) } }
+        val stop = rule.onNodeWithContentDescription("停止生成")
+        stop.performTouchInput { down(center) }
+        host.onInputChange("do not send")
+        rule.onRoot().performTouchInput { up() }
+        rule.onNodeWithContentDescription(host.getString(R.string.send)).performTouchInput { down(center) }
+        host.onInputChange("")
+        rule.onRoot().performTouchInput { up() }
+        assertTrue(calls("session/stop").isEmpty())
+        assertTrue(calls("session/setMode").isEmpty())
+        stop.performClick()
+        assertEquals(1, calls("session/stop").size)
     }
 
     @Test

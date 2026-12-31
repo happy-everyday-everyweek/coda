@@ -1,5 +1,6 @@
 package com.coda.mobileui.ui
 
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,22 +11,28 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.MainActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.SessionSearchPage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -33,6 +40,45 @@ import org.robolectric.annotation.GraphicsMode
 class MainDrawerSearchTest {
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun bothDrawerButtonsOfferTextOnlyUndoWithoutOverwritingLaterEdits() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val state = host.ui
+        val label = host.getString(R.string.nav_new_chat)
+        rule.setContent { MainDrawer(host, state, wide = false) }
+        for (full in listOf(false, true)) {
+            rule.runOnIdle {
+                state.composerDraft =
+                    ComposerDraft("A").apply {
+                        text = "private"
+                        workspace = "/workspace/A"
+                        attachments += ComposerDraft.Attachment("a", "/file", "file", "text/plain", 42)
+                    }
+                state.drawerOpen = true
+                state.fullDrawer = full
+            }
+            if (full) rule.onNodeWithContentDescription(label).performClick() else rule.onNodeWithText(label).performClick()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(450))
+            rule.runOnIdle {
+                val undo = requireNotNull(state.snack?.action)
+                assertEquals("", state.input)
+                undo()
+                assertEquals("private", state.input)
+                assertTrue(state.composerDraft.attachments.isEmpty())
+                assertNull(state.composerWorkspace)
+                assertNull(state.composerDraft.sessionId)
+                host.newChat()
+                val stale = requireNotNull(state.snack?.action)
+                host.onInputChange("new draft")
+                stale()
+                assertEquals("new draft", state.input)
+                host.onInputChange("")
+                stale()
+                assertEquals("", state.input)
+            }
+        }
+    }
 
     @Test
     @Config(qualifiers = "sw360dp-w360dp-h780dp")
