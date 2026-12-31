@@ -14,6 +14,7 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
@@ -78,6 +79,7 @@ class MainSendGestureTest {
     }
 
     @Test
+    @OptIn(ExperimentalTestApi::class)
     fun keyboardScreenReaderAndModesUseTheSameEnabledAction() {
         val button = compose.onNodeWithContentDescription(sendDescription)
         button.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)).assertHasClickAction()
@@ -121,6 +123,7 @@ class MainSendGestureTest {
     }
 
     @Test
+    @OptIn(ExperimentalTestApi::class)
     fun staleKeyboardAndAccessibilityIntentsCannotSendAnEditedOrReadOnlyDraft() {
         val button = compose.onNodeWithContentDescription(sendDescription)
         val modes = button.fetchSemanticsNode().config[SemanticsActions.CustomActions]
