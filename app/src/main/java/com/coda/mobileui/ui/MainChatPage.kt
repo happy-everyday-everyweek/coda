@@ -320,8 +320,12 @@ internal fun MainChatList(
     LaunchedEffect(revision) {
         if (!isDemo) host.indexCurrentSession()
     }
-    // 控制器只在结构更新时替换消息列表。流式 tick 不订阅父列，不复制或遍历整段历史。
-    val rows = if (isDemo) emptyList() else host.zc.messages
+    // 控制器在结构变化时替换消息列表。行模型与 CornerDots 共用一份快照，
+    // 流式增量和无关的 UI 刷新不触发整段历史的复制。
+    val rows =
+        remember(host.zc.messages, sid, isDemo) {
+            if (isDemo) emptyList() else host.zc.messages.toList()
+        }
     val models =
         remember(rows, sid) {
             val occurrences = HashMap<String, Int>()
