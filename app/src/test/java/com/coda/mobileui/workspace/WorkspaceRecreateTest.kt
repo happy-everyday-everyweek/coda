@@ -134,7 +134,10 @@ class WorkspaceRecreateTest {
         launch(root).use { scenario ->
             scenario.onActivity { it.open(first, gbk) }
             compose.onNode(hasSetTextAction()).performTextReplacement("新稿") // 等长替换
-            scenario.onActivity { it.open(second) }
+            scenario.onActivity {
+                it.open(second)
+                assertEquals(second.absolutePath, it.activePage()?.subtitle())
+            }
             compose.onNode(hasSetTextAction()).performTextReplacement("# draft")
             scenario.recreate()
 
