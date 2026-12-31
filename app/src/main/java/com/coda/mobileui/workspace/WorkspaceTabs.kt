@@ -1,5 +1,9 @@
 package com.coda.mobileui.workspace
 
+import android.os.Bundle
+import android.util.JsonReader
+import android.util.JsonToken
+import android.util.JsonWriter
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.Workspaces
 import org.json.JSONArray
@@ -7,6 +11,9 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 
 /** 一个标签页：种类固定，状态由各页面自行给出。 */
 data class WorkspaceTab(
@@ -68,7 +75,15 @@ object WorkspaceTabs {
      * **阻塞 I/O，不要在主线程调用**（#572）：正常路径 readText、异常路径还会 renameTo。
      * 调用方应与 [save] 一样放到后台线程，冷启动时先渲染空壳再回填。
      */
-    fun load(root: File): Pair<MutableList<WorkspaceTab>, String?> {
+    fun load(root: File): Pair<MutableList<WorkspaceTab>, String?> =
+        try {
+            loadForRestore(root)
+        } catch (_: Exception) {
+            mutableListOf<WorkspaceTab>() to null
+        }
+
+    /** 主机要区分暂时读不到与确实没有标签；前者不能打开写盘闸门。 */
+    internal fun loadForRestore(root: File): Pair<MutableList<WorkspaceTab>, String?> {
         val file = Workspaces.stateFile(root)
         if (!file.isFile) return mutableListOf<WorkspaceTab>() to null
         return try {
@@ -97,7 +112,7 @@ object WorkspaceTabs {
             // 读取失败（存储抖动/权限等）：文件可能还是好的，保留原文件下次再试，
             // 不改名留证（OCR high）——只有解析损坏才动原文件。
             AppLog.w("WorkspaceTabs", "读取标签状态失败：${e.javaClass.simpleName}: ${e.message}")
-            mutableListOf<WorkspaceTab>() to null
+            throw e
         }
     }
 
@@ -165,6 +180,31 @@ object WorkspaceTabs {
         return payload
     }
 
+    // Activity 重建后，新旧实例各有一条写队列。按提交顺序给每个根目录换票，防止
+    // 旧实例 shutdown 后才排空的任务覆盖新实例已合并的关闭记录。主线程只换票，不等 I/O。
+    private val pendingWrites = ConcurrentHashMap<File, Any>()
+    private val writeLock = Any()
+
+    internal fun enqueueSave(
+        executor: Executor,
+        root: File,
+        tabs: List<WorkspaceTab>,
+        active: String?,
+    ) {
+        val ticket = Any()
+        pendingWrites[root] = ticket
+        try {
+            executor.execute {
+                // 旧任务若已领票开写，新任务必须等它写完再原子替换。尚未领票的旧任务直接跳过。
+                synchronized(writeLock) {
+                    if (pendingWrites.remove(root, ticket)) save(root, tabs, active)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            pendingWrites.remove(root, ticket)
+        }
+    }
+
     /** 写回落盘；失败不抛出，标签页状态丢失不应影响正在进行的操作。 */
     fun save(
         root: File,
@@ -202,6 +242,124 @@ object WorkspaceTabs {
             // 空 catch 会让「标签全没了」变成没有任何线索的静默故障（#571）。
             // 捕 Exception 而不是 Throwable：OOM/StackOverflowError 不该被吞掉（OCR high）。
             AppLog.w("WorkspaceTabs", "保存标签状态失败：${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+}
+
+/**
+ * 仅供系统实例恢复。每代使用独立随机索引，不在公开工作区、缓存或云备份里存正文。
+ * 流式读写避免同时展开多个大正文的转义副本；不用跨 Android 版本不稳定的 Parcel 格式。
+ */
+internal class WorkspaceRecovery(
+    private val directory: File,
+) {
+    private companion object {
+        const val VERSION = 1
+        const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    }
+
+    private fun file(index: String): File {
+        require(UUID.fromString(index).toString() == index)
+        return File(directory, "$index.json")
+    }
+
+    fun write(
+        index: String,
+        snapshot: Bundle,
+    ) {
+        check(directory.isDirectory || directory.mkdirs())
+        val target = file(index)
+        val temp = File.createTempFile("draft-", ".tmp", directory)
+        try {
+            temp.outputStream().use { stream ->
+                val writer = JsonWriter(stream.bufferedWriter())
+                writer
+                    .beginObject()
+                    .name("version")
+                    .value(VERSION.toLong())
+                    .name("snapshot")
+                writer.writeState(snapshot)
+                writer.endObject()
+                writer.flush()
+                stream.fd.sync()
+            }
+            check(temp.renameTo(target))
+        } finally {
+            temp.delete()
+        }
+    }
+
+    fun read(index: String): Bundle =
+        JsonReader(file(index).bufferedReader()).use { reader ->
+            reader.beginObject()
+            require(reader.nextName() == "version" && reader.nextInt() == VERSION)
+            require(reader.nextName() == "snapshot")
+            val result = reader.readState()
+            reader.endObject()
+            require(reader.peek() == JsonToken.END_DOCUMENT)
+            result
+        }
+
+    @Suppress("DEPRECATION")
+    private fun JsonWriter.writeState(state: Bundle) {
+        beginObject()
+        for (key in state.keySet()) {
+            val item = state.get(key) ?: continue
+            name(key)
+            when (item) {
+                is String -> value(item)
+                is Boolean -> value(item)
+                is Int -> value(item.toLong())
+                is Long -> value(item)
+                is Bundle -> writeState(item)
+                else -> error("未知草稿字段")
+            }
+        }
+        endObject()
+    }
+
+    private fun JsonReader.readState(draft: Boolean = false): Bundle {
+        val result = Bundle()
+        beginObject()
+        while (hasNext()) {
+            val key = nextName()
+            when (peek()) {
+                JsonToken.STRING -> {
+                    result.putString(key, nextString())
+                }
+
+                JsonToken.BOOLEAN -> {
+                    result.putBoolean(key, nextBoolean())
+                }
+
+                JsonToken.NUMBER -> {
+                    if (key == "revision") result.putLong(key, nextLong()) else result.putInt(key, nextInt())
+                }
+
+                JsonToken.BEGIN_OBJECT -> {
+                    require(!draft && key.startsWith("draft:"))
+                    result.putBundle(key, readState(draft = true))
+                }
+
+                else -> {
+                    error("草稿字段已损坏")
+                }
+            }
+        }
+        endObject()
+        require(result.getString(if (draft) "text" else "tabs") != null)
+        return result
+    }
+
+    fun delete(index: String) {
+        file(index).delete()
+    }
+
+    /** 用户直接划掉任务或写盘中进程被杀，不一定会有 finishing 回调。 */
+    fun prune(keep: String?) {
+        val cutoff = System.currentTimeMillis() - MAX_AGE_MS
+        directory.listFiles()?.forEach {
+            if (it.name != "$keep.json" && it.lastModified() < cutoff) it.delete()
         }
     }
 }

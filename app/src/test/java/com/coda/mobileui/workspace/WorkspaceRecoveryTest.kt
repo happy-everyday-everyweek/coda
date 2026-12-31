@@ -1,0 +1,346 @@
+package com.coda.mobileui.workspace
+
+import android.os.Bundle
+import android.os.Looper
+import android.os.Parcel
+import com.coda.mobileui.core.Workspaces
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.android.util.concurrent.PausedExecutorService
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
+import org.robolectric.util.ReflectionHelpers
+import java.io.File
+import java.util.concurrent.ExecutorService
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class WorkspaceRecoveryTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private lateinit var controller: ActivityController<WorkspaceActivity>
+    private lateinit var worker: PausedExecutorService
+    private lateinit var writes: PausedExecutorService
+    private val host get() = controller.get()
+    private val directory get() = File(host.noBackupFilesDir, "workspace-recovery")
+
+    private fun launch(state: Bundle? = null) {
+        val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), folder.root.absolutePath)
+        controller = Robolectric.buildActivity(WorkspaceActivity::class.java, intent)
+        worker = PausedExecutorService()
+        writes = PausedExecutorService()
+        ReflectionHelpers.setField(host, "worker", worker)
+        ReflectionHelpers.setField(host, "workspaceIo", writes)
+        ReflectionHelpers.setField(host, "envState", 1)
+        controller.create(state).start().resume()
+    }
+
+    @After
+    fun destroy() {
+        controller.pause().stop().destroy()
+    }
+
+    private fun deliver() {
+        worker.runAll()
+        shadowOf(Looper.getMainLooper()).idle()
+        writes.runAll()
+    }
+
+    private fun save(): Bundle = Bundle().also { controller.saveInstanceState(it) }
+
+    // 不使用 recreate()，也不传 lastNonConfigurationInstance：只有系统编组后的 Bundle 能到新 Activity。
+    private fun restart(
+        state: Bundle,
+        deliverNow: Boolean = true,
+        beforeDelivery: () -> Unit = {},
+    ) {
+        val parcel = Parcel.obtain()
+        val restored =
+            try {
+                parcel.writeBundle(state)
+                parcel.setDataPosition(0)
+                checkNotNull(parcel.readBundle(javaClass.classLoader))
+            } finally {
+                parcel.recycle()
+            }
+        destroy()
+        launch(restored)
+        beforeDelivery()
+        if (deliverNow) deliver()
+    }
+
+    private fun draft(
+        name: String,
+        length: Int,
+    ): File {
+        val file = folder.newFile(name).apply { writeText("a".repeat(length)) }
+        host.openEditor(file.absolutePath, preview = false, prefetched = EditorContent("a".repeat(length), Charsets.UTF_8, false, "v1"))
+        (host.activePage() as EditorPage).restoreEditorDraft(
+            Bundle().apply {
+                putString("text", "改".repeat(length))
+                putString("original", "a".repeat(length))
+                putString("charset", "GBK")
+                putString("version", "v1")
+                putString("conflict", "v2")
+                putLong("revision", 29L)
+                putInt("start", 2)
+                putInt("end", 9)
+            },
+        )
+        return file
+    }
+
+    @Test
+    fun newProcessRecoversBackgroundAndDeletedDraftWithVersionsButNeverWritesBodiesToWorkspace() {
+        launch()
+        deliver()
+        val first = draft("one.txt", 55_000)
+        val deleted = draft("two.txt", 99)
+        assertTrue(deleted.delete())
+        host.onFilesDeleted(deleted.absolutePath)
+        val state = save()
+        assertNull(state.getBundle("workspace_snapshot"))
+        assertNotNull(state.getString("workspace_recovery"))
+        assertEquals(1, directory.listFiles()!!.size)
+        writes.runAll()
+        assertFalse(Workspaces.stateFile(host.root).readText().contains("改改"))
+        restart(state)
+        val current = host.activePage() as EditorPage
+        assertEquals("two.txt", current.title)
+        assertNull(current.subtitle())
+        val removed = Bundle().also { current.saveEditorDraft(it) }
+        assertEquals("改".repeat(99), removed.getString("text"))
+        host.openEditor(first.absolutePath)
+        val restored = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
+        assertEquals("改".repeat(55_000), restored.getString("text"))
+        assertEquals(first.readText(), restored.getString("original"))
+        assertEquals(29L, restored.getLong("revision"))
+        assertEquals("v1", restored.getString("version"))
+        assertEquals("v2", restored.getString("conflict"))
+        assertEquals("GBK", restored.getString("charset"))
+        assertEquals(2, restored.getInt("start"))
+        assertEquals(9, restored.getInt("end"))
+    }
+
+    @Test
+    fun exactly96000CharactersStayInlineButOneMoreSpillsAndNextSmallSnapshotCleansUp() {
+        launch()
+        deliver()
+        host.openReadOnlyEditor("ro", "buffer")
+        val metadata = save().getBundle("workspace_snapshot")!!.getString("tabs")!!
+        val buffers = ReflectionHelpers.getField<MutableMap<String, String>>(host, "editorBuffers")
+        val key = buffers.keys.single()
+        buffers[key] = "a".repeat(96_000 - metadata.length)
+        assertNotNull(save().getBundle("workspace_snapshot"))
+        buffers[key] = buffers.getValue(key) + "b"
+        val large = save()
+        assertNull(large.getBundle("workspace_snapshot"))
+        assertNotNull(large.getString("workspace_recovery"))
+        val expected = buffers[key]
+        restart(large)
+        assertEquals(expected, host.editorBuffer(key))
+        host.closePage(checkNotNull(host.activePage()))
+        assertNotNull(save().getBundle("workspace_snapshot"))
+        deliver()
+        assertTrue(directory.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun twoIndividuallySmallDraftsSpillTogetherAndReplaceThePreviousGeneration() {
+        launch()
+        deliver()
+        val first = draft("one.txt", 28_000)
+        assertNotNull(save().getBundle("workspace_snapshot"))
+        draft("two.txt", 28_000)
+        val earlier = save()
+        val latest = save()
+        val index = checkNotNull(latest.getString("workspace_recovery"))
+        assertFalse(index == earlier.getString("workspace_recovery"))
+        assertNull(latest.getBundle("workspace_snapshot"))
+        writes.runAll()
+        assertEquals("$index.json", directory.listFiles()!!.single().name)
+        restart(latest)
+        for (name in listOf("two.txt", "one.txt")) {
+            if (name == first.name) host.openEditor(first.absolutePath)
+            val page = host.activePage() as EditorPage
+            assertEquals(name, page.title)
+            val restored = Bundle().also { page.saveEditorDraft(it) }
+            assertEquals("改".repeat(28_000), restored.getString("text"))
+        }
+    }
+
+    @Test
+    fun failedPrivateWriteAndMissingIndexAreVisibleAndNeverFallBackToLargeBinderPayload() {
+        launch()
+        deliver()
+        host.openReadOnlyEditor("ro", "b".repeat(100_000))
+        directory.delete()
+        assertTrue(directory.createNewFile())
+        val state = save()
+        assertNull(state.getBundle("workspace_snapshot"))
+        assertTrue(ShadowToast.getTextOfLatestToast().orEmpty().contains("草稿"))
+        ShadowToast.reset()
+        restart(state)
+        assertTrue(ShadowToast.getTextOfLatestToast().orEmpty().contains("草稿"))
+    }
+
+    private fun seed(
+        root: File,
+        id: String,
+    ) {
+        val overview = WorkspaceTab("$id-home", WorkspaceTabs.OVERVIEW, JSONObject())
+        val old = WorkspaceTab(id, WorkspaceTabs.FILES, JSONObject().put("path", root.absolutePath))
+        WorkspaceTabs.save(root, listOf(overview, old), old.id)
+    }
+
+    @Test
+    fun delayedLoadMergesOnlySurvivingAdditionsAndKeepsTheLiveActivePage() {
+        seed(folder.root, "old")
+        launch()
+        host.openReadOnlyEditor("closed", "discard")
+        host.closePage(checkNotNull(host.activePage()))
+        host.openReadOnlyEditor("new", "keep")
+        val live = host.activePage()
+        deliver()
+        assertSame(live, host.activePage())
+        val (tabs, active) = WorkspaceTabs.load(host.root)
+        assertEquals(listOf("old-home", "old"), tabs.take(2).map { it.id })
+        assertEquals(listOf("new"), tabs.drop(2).map { it.state.optString("name") })
+        assertEquals(tabs.last().id, active)
+        host.closePage(checkNotNull(live))
+        assertEquals(WorkspaceTabs.FILES, host.activePage()?.kind)
+    }
+
+    @Test
+    fun staleRootCannotReleaseTheNextGateAndProcessRestartBeforeDeliveryStillMerges() {
+        val next = folder.newFolder("B")
+        seed(folder.root, "old-A")
+        seed(next, "old-B")
+        launch()
+        host.switchRoot(next)
+        host.openReadOnlyEditor("new-B", "keep")
+        assertTrue(worker.runNext())
+        shadowOf(Looper.getMainLooper()).idle()
+        writes.runAll()
+        assertEquals("old-B", WorkspaceTabs.load(next).second)
+        restart(save())
+        assertEquals(next, host.root)
+        assertEquals("new-B", host.activePage()?.title)
+        val (tabs, active) = WorkspaceTabs.load(next)
+        assertEquals(listOf("old-B-home", "old-B"), tabs.take(2).map { it.id })
+        assertEquals(3, tabs.size)
+        assertEquals(tabs.last().id, active)
+        assertEquals("old-A", WorkspaceTabs.load(folder.root).second)
+    }
+
+    @Test
+    fun corruptedAtomicFileShowsAWarningAndFallsBackToOriginalMetadata() {
+        seed(folder.root, "saved")
+        launch()
+        deliver()
+        host.openReadOnlyEditor("large", "x".repeat(100_000))
+        val saved = save()
+        directory.listFiles()!!.single().writeText("truncated")
+        ShadowToast.reset()
+        restart(saved)
+        assertTrue(ShadowToast.getTextOfLatestToast().orEmpty().contains("草稿"))
+        assertEquals(WorkspaceTabs.FILES, host.activePage()?.kind)
+    }
+
+    @Test
+    fun closingOnlyAdditionBeforeDelayedReadKeepsOldActiveAndEveryOldTab() {
+        seed(folder.root, "saved")
+        launch()
+        host.openReadOnlyEditor("temporary", "closed")
+        host.closePage(checkNotNull(host.activePage()))
+        deliver()
+        assertEquals(WorkspaceTabs.FILES, host.activePage()?.kind)
+        assertEquals(listOf("saved-home", "saved"), WorkspaceTabs.load(host.root).first.map { it.id })
+        assertEquals("saved", WorkspaceTabs.load(host.root).second)
+    }
+
+    @Test
+    fun closingAPendingTabBeforeDeliveryDoesNotReviveItFromAPreviousInstancesLateWrite() {
+        seed(folder.root, "saved")
+        launch()
+        host.openPage(WorkspaceTabs.GIT)
+        val pending = save()
+        deliver() // 上一代在系统取走 Bundle 后才将新增标签合并写盘。
+        assertEquals(3, WorkspaceTabs.load(host.root).first.size)
+        restart(pending) { host.closePage(checkNotNull(host.activePage())) }
+        assertEquals(listOf("saved-home", "saved"), WorkspaceTabs.load(host.root).first.map { it.id })
+    }
+
+    @Test
+    fun previousInstanceCannotOverwriteMergedCloseWhenItsIoCompletesLast() {
+        seed(folder.root, "saved")
+        launch()
+        host.openPage(WorkspaceTabs.GIT)
+        val pending = save()
+        worker.runAll()
+        shadowOf(Looper.getMainLooper()).idle()
+        // 真实 shutdown 继续排空队列，PausedExecutorService.shutdown 却会丢弃队列。
+        // 先保留此队列，等新实例补写完才放行旧写入。
+        val delayedWrites = writes
+        val draining =
+            object : ExecutorService by delayedWrites {
+                override fun shutdown() = Unit
+            }
+        ReflectionHelpers.setField(host, "workspaceIo", draining)
+        try {
+            restart(pending) { host.closePage(checkNotNull(host.activePage())) }
+            delayedWrites.runAll()
+        } finally {
+            delayedWrites.shutdown()
+        }
+        assertEquals(listOf("saved-home", "saved"), WorkspaceTabs.load(host.root).first.map { it.id })
+    }
+
+    @Test
+    fun pendingCloseSurvivesAnotherProcessRestartBeforeDiskDelivery() {
+        seed(folder.root, "saved")
+        launch()
+        host.openPage(WorkspaceTabs.GIT)
+        val pending = save()
+        deliver()
+        restart(pending, deliverNow = false)
+        host.closePage(checkNotNull(host.activePage()))
+        // 在这次回填之前被系统回收；下一代只能看到关闭记录和最初的磁盘快照。
+        restart(save())
+        assertEquals(listOf("saved-home", "saved"), WorkspaceTabs.load(host.root).first.map { it.id })
+    }
+
+    @Test
+    fun pendingLargeProcessSnapshotDoesNotReplaceOldTabsOrDuplicateTheNewEditor() {
+        seed(folder.root, "saved")
+        launch()
+        val file = draft("pending.txt", 55_000)
+        val pending = save()
+        // 老实例也可能恰好在保存实例状态后收到读盘回调并补写合并结果。
+        deliver()
+        restart(pending)
+        val (tabs, active) = WorkspaceTabs.load(host.root)
+        assertEquals(listOf("saved-home", "saved"), tabs.take(2).map { it.id })
+        assertEquals(3, tabs.size)
+        assertEquals(tabs.last().id, active)
+        assertEquals(file.absolutePath, host.activePage()?.subtitle())
+        val draft = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
+        assertEquals("改".repeat(55_000), draft.getString("text"))
+    }
+}
