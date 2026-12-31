@@ -416,3 +416,117 @@ internal fun FilesSheetRow(
         }
     }
 }
+
+/**
+ * 编辑器的逻辑行索引。按 UTF-16 偏移、仅在 LF 之后换行，与 TextRange / 转到行一致。
+ * gap 前存绝对行首，gap 后存相对文末的行首；一次编辑不必重写后续数万行的偏移。
+ * 只在载入时遍历全文；缩进直方图仅维护受影响的逻辑行，纯文本不维护。
+ */
+internal class EditorLineIndex(
+    text: CharSequence,
+    trackIndent: Boolean = false,
+) {
+    private var starts = IntArray(32)
+    private var gapStart = 1 // 空文本也有第一行
+    private var gapEnd = starts.size
+    private var content: CharSequence = ""
+    private val indents = if (trackIndent) java.util.TreeMap<Int, Int>() else null
+
+    val totalLines: Int get() = starts.size - gapEnd + gapStart
+    val maxIndent: Int get() = indents?.lastEntry()?.key ?: 0
+
+    init {
+        update(0, 0, text)
+    }
+
+    private fun offset(index: Int): Int = if (index < gapStart) starts[index] else starts[gapEnd + (index - gapStart)] + content.length
+
+    fun startOf(line: Int): Int = offset(line.coerceIn(1, totalLines) - 1)
+
+    private fun lineAt(pos: Int): Int {
+        var low = 0
+        var high = totalLines
+        while (low + 1 < high) {
+            val mid = (low + high) ushr 1
+            if (offset(mid) <= pos) low = mid else high = mid
+        }
+        return low
+    }
+
+    fun position(caret: Int): CaretPosition {
+        val pos = caret.coerceIn(0, content.length)
+        val index = lineAt(pos)
+        return CaretPosition(index + 1, pos - offset(index) + 1, totalLines)
+    }
+
+    /** [start, oldEnd) 是旧版被替换的区间；[text] 是完整的新版正文。 */
+    fun update(
+        start: Int,
+        oldEnd: Int,
+        text: CharSequence,
+    ) {
+        val newEnd = oldEnd + text.length - content.length
+        val first = lineAt(start)
+        val last = lineAt(oldEnd)
+        if (indents != null) for (line in first..last) recordIndent(offset(line), -1)
+        while (gapStart > first + 1) starts[--gapEnd] = starts[--gapStart] - content.length
+        while (gapStart < first + 1) starts[gapStart++] = starts[gapEnd++] + content.length
+        gapEnd += last - first
+        content = text
+        for (i in start until newEnd) {
+            if (text[i] != '\n') continue
+            if (gapStart == gapEnd) {
+                val length = starts.size
+                starts = starts.copyOf(length * 2)
+                starts.copyInto(starts, gapEnd + length, gapEnd, length)
+                gapEnd += length
+            }
+            starts[gapStart++] = i + 1
+        }
+        if (indents != null) for (line in first until gapStart) recordIndent(offset(line), 1)
+    }
+
+    private fun recordIndent(
+        start: Int,
+        delta: Int,
+    ) {
+        val counts = indents ?: return
+        var spaces = 0
+        for (i in start until content.length) {
+            when (content[i]) {
+                ' ' -> {
+                    spaces++
+                }
+
+                '\t' -> {
+                    spaces += 4
+                }
+
+                '\r', '\n' -> {
+                    return
+                }
+
+                else -> {
+                    if (spaces == 0) return
+                    val count = (counts[spaces] ?: 0) + delta
+                    if (count == 0) counts.remove(spaces) else counts[spaces] = count
+                    return
+                }
+            }
+        }
+    }
+
+    /** 仅查视口内的视觉行。折行续行没有对应逻辑行首，不画号。 */
+    fun forEachVisibleNumber(
+        first: Int,
+        last: Int,
+        lineStart: (Int) -> Int,
+        draw: (Int, Int) -> Unit,
+    ) {
+        for (visual in first..last) {
+            val start = lineStart(visual)
+            val index = lineAt(start)
+            if (offset(index) == start) draw(visual, index + 1)
+        }
+    }
+}

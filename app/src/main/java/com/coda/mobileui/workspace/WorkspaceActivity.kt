@@ -318,10 +318,7 @@ class WorkspaceActivity : BaseActivity() {
         if (restorePending && tabs.singleOrNull()?.data?.kind == WorkspaceTabs.OVERVIEW) return
         outState.putString(STATE_ACTIVE, activeId)
         val snapshot = Bundle()
-        val data = tabs.map { it.data.copy(state = it.page.saveState()) }
-        val metadata = WorkspaceTabs.encode(root, data, activeId).toString()
-        snapshot.putString("tabs", metadata)
-        var chars = metadata.length.toLong()
+        var chars = 0L
         for ((tab, page) in tabs) {
             if (page !is FilesPage) continue
             val draft = Bundle()
@@ -335,6 +332,11 @@ class WorkspaceActivity : BaseActivity() {
                 chars += buffer.length
             }
         }
+        // saveEditorDraft 会同步最后一帧输入，可能把预览转为常驻；此后再快照标签状态。
+        val data = tabs.map { it.data.copy(state = it.page.saveState()) }
+        val metadata = WorkspaceTabs.encode(root, data, activeId).toString()
+        snapshot.putString("tabs", metadata)
+        chars += metadata.length
         // 多个 2 MiB 编辑器不能直接塞进同一次 Binder 调用，也不能截断正文或混入磁盘标签。
         if (chars <= MAX_SNAPSHOT_CHARS) {
             outState.putBundle(STATE_SNAPSHOT, snapshot)
@@ -648,18 +650,19 @@ class WorkspaceActivity : BaseActivity() {
         val state = JSONObject().put("path", path).put("markdown", markdown)
         // 预览标签在原位置替换，标签顺序不跳。
         val slot = if (preview) tabs.indexOfFirst { it.data.preview } else -1
-        if (slot >= 0) {
-            val old = tabs[slot]
+        val old = tabs.getOrNull(slot)
+        // hasUnsavedEditor 会同步尚未交给 snapshotFlow 的输入。若旧页因此转为常驻，就另开标签。
+        val dirtyPage = (old?.page as? FilesPage)?.takeIf { it.hasUnsavedEditor() }
+        if (old != null && old.data.preview) {
             // 被顶替的预览标签可能有未保存编辑（改动即转常驻，但 200ms 判脏去抖
             // 与在途保存都没承诺转成功）：同 closeTab 一致先问过再扔（OCR medium）。
             // 移除必须放进确认后的路径：先 remove 再问的话，用户一拒绝
             // 标签就从 tabs 里消失了，状态对不上。
-            val oldPage = old.page as? FilesPage
-            if (oldPage != null && oldPage.hasUnsavedEditor()) {
+            if (dirtyPage != null) {
                 // 保存期间文件页可能已关闭、切走，或开始了尚未交付给宿主的新预读。
                 val source = activePage()
                 val sourceGeneration = (source as? FilesPage)?.openGeneration
-                oldPage.requestLeaveEditor { canLeave ->
+                dirtyPage.requestLeaveEditor { canLeave ->
                     if (!canLeave || token != editorOpenGeneration || source !== activePage()) return@requestLeaveEditor
                     if (source is FilesPage && sourceGeneration != source.openGeneration) return@requestLeaveEditor
                     // 重新定位原标签实例，不能沿用旧 slot 或命中恢复后复用的 id。
