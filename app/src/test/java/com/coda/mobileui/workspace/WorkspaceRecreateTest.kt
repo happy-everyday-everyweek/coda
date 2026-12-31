@@ -156,7 +156,13 @@ class WorkspaceRecreateTest {
                 action("保存并关闭").assertExists()
                 action("放弃修改").assertExists()
             }
-            compose.onNodeWithText("two.md · Markdown •").assertExists()
+            // recreate 返回时，新 Activity 的编辑器可能还没进入 Compose 语义树。
+            val title = "two.md · Markdown •"
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText(title)).fetchSemanticsNodes().size == 1 &&
+                    compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size == 1
+            }
+            compose.onNodeWithText(title).assertExists()
             checkDraft(second, "# draft")
             action("放弃修改").performClick()
             checkDraft(first, "新稿")
