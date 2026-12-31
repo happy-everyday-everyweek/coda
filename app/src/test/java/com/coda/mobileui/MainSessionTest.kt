@@ -116,9 +116,22 @@ class MainSessionTest {
         singleton.set(null, previous)
     }
 
-    private fun calls(method: String): List<JSONObject> =
-        wire.toString("UTF-8").lineSequence().filter { it.isNotBlank() }.map { JSONObject(it) }
-            .filter { it.getString("method") == method }.toList()
+    private fun calls(method: String): List<JSONObject> {
+        // NDJSON 由这一代的串行写线程投递，先用队尾哨兵确认此前的帧均已 flush。
+        val queue =
+            CoreRuntime::class.java
+                .getDeclaredField("writeQueue")
+                .apply { isAccessible = true }
+                .get(host.zc.runtime) as? ThreadPoolExecutor
+        queue?.submit {}?.get(5, TimeUnit.SECONDS)
+        return wire
+            .toString("UTF-8")
+            .lineSequence()
+            .filter { it.isNotBlank() }
+            .map { JSONObject(it) }
+            .filter { it.getString("method") == method }
+            .toList()
+    }
 
     private fun params(method: String) = calls(method).last().getJSONObject("params")
 
@@ -206,6 +219,10 @@ class MainSessionTest {
 
     private fun workspaceRoot(): String? {
         host.openWorkspace()
+        rule.waitUntil(5_000) {
+            main.idle()
+            shadowOf(host).peekNextStartedActivity() != null
+        }
         return shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
     }
 
@@ -828,6 +845,7 @@ class MainSessionTest {
         rule.onNode(hasSetTextAction()).performTextInput("first message")
         workspacePicker().assertIsDisplayed().performClick()
         rule.onNodeWithText(host.getString(R.string.workspace_pick_title)).assertIsDisplayed()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText(dir.name).fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText(host.getString(R.string.workspace_recent)).assertIsDisplayed()
         rule.onNodeWithText(dir.name).performClick()
         waitForSheetExit()
@@ -862,6 +880,10 @@ class MainSessionTest {
         assertNull(host.ui.composerWorkspace)
         field.performTextReplacement("  new-project  ")
         field.performImeAction()
+        rule.waitUntil(5_000) {
+            main.idle()
+            host.ui.composerWorkspace != null
+        }
         waitForSheetExit()
         val created = File(Workspaces.root(host), "new-project")
         assertTrue(created.isDirectory)
@@ -877,7 +899,9 @@ class MainSessionTest {
         val dir = File(Workspaces.root(host), "other-project").apply { mkdirs() }
         workspacePicker().performClick()
         rule.onNodeWithText(host.getString(R.string.pick_other_directory)).performClick()
-        rule.onNodeWithText(host.getString(R.string.workspace_browse_title)).assertIsDisplayed()
+        val title = host.getString(R.string.workspace_browse_title)
+        rule.waitUntil(5_000) { rule.onAllNodesWithText(title).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText(title).assertIsDisplayed()
         rule.waitUntil(5_000) { rule.onAllNodesWithText(dir.name).fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText(dir.name).performClick()
         rule.onNodeWithText("选择此目录").performClick()
@@ -898,7 +922,7 @@ class MainSessionTest {
     fun recreatedNewChatUsesSelectedWorkspaceAndSendsOnlyAfterBOpens() {
         val dir = File(host.filesDir, "chosen").apply { mkdirs() }
         host.newChat()
-        assertNull(workspaceRoot())
+        assertEquals(Workspaces.root(host).absolutePath, workspaceRoot())
         host.selectWorkspace(dir.absolutePath)
         host.onInputChange("first B")
         addFile()

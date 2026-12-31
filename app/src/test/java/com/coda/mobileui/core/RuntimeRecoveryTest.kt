@@ -3,6 +3,7 @@ package com.coda.mobileui.core
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.coda.mobileui.CodaApp
 import org.json.JSONObject
@@ -16,15 +17,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
 
@@ -155,6 +159,127 @@ class RuntimeRecoveryTest {
     }
 
     @Test
+    fun `retryable rollback failure stops both installers before any assets are opened`() {
+        val target = ProviderStore.metaFileFor(ctx).apply { writeText("""{"providers":{"before":{}}}""") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.PROVIDERS)) is BackupRollback.Outcome.Created)
+        assertTrue(target.delete() && target.mkdir())
+        val runtime = CoreRuntime(ctx)
+        var result: Boolean? = null
+        try {
+            runtime.start { ok, _ -> result = ok }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (result == null && System.nanoTime() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(2)
+            }
+            assertEquals(false, result)
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+            assertFalse(File(ctx.filesDir, "linux").exists())
+            assertTrue(File(ctx.filesDir, "core").listFiles().orEmpty().isEmpty())
+        } finally {
+            runtime.stopCore()
+        }
+    }
+
+    @Test
+    fun `only a successful response to a pending request clears verification on retry`() {
+        val runtime = CoreRuntime(ctx)
+        val retry = CoreRuntime::class.java.getDeclaredField("verifyOnRetry").apply { isAccessible = true }
+        retry.setBoolean(runtime, true)
+        CoreRuntime::class.java.getDeclaredField("writer").apply {
+            isAccessible = true
+            set(runtime, OutputStreamWriter(ByteArrayOutputStream()))
+        }
+        val handle = CoreRuntime::class.java.getDeclaredMethod("handleFrame", JSONObject::class.java).apply { isAccessible = true }
+        try {
+            runtime.call("session/list", JSONObject()) { _, _ -> }
+            handle.invoke(runtime, JSONObject().put("id", 42).put("result", JSONObject()))
+            assertTrue(retry.getBoolean(runtime))
+            handle.invoke(runtime, JSONObject().put("id", 1).put("error", JSONObject()))
+            assertTrue(retry.getBoolean(runtime))
+            runtime.call("session/list", JSONObject()) { _, _ -> }
+            handle.invoke(runtime, JSONObject().put("id", 2).put("result", JSONObject()))
+            assertFalse(retry.getBoolean(runtime))
+        } finally {
+            runtime.stopCore()
+        }
+    }
+
+    @Test
+    fun `queue is bounded, timed out actions are skipped, stop and late replies never double complete`() {
+        val runtime = CoreRuntime(ctx)
+        val flushing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        val pipe =
+            object : ByteArrayOutputStream() {
+                override fun flush() {
+                    if (flushing.count > 0) {
+                        flushing.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                    } else {
+                        drained.countDown()
+                    }
+                }
+            }
+        CoreRuntime::class.java.getDeclaredField("writer").apply {
+            isAccessible = true
+            set(runtime, OutputStreamWriter(pipe))
+        }
+        val results = mutableListOf<Boolean>()
+        val main = shadowOf(Looper.getMainLooper())
+        try {
+            runtime.call("blocked", JSONObject()) { ok, _ -> results += ok }
+            assertTrue(flushing.await(2, TimeUnit.SECONDS))
+            runtime.call("session/send", JSONObject(), 50) { ok, _ -> results += ok }
+            main.idleFor(Duration.ofMillis(51))
+            val late = JSONObject().put("id", 2).put("result", JSONObject())
+            CoreRuntime::class.java.getDeclaredMethod("handleFrame", JSONObject::class.java).run {
+                isAccessible = true
+                invoke(runtime, late)
+            }
+            main.idle()
+            assertEquals(listOf(false), results)
+            val rejected =
+                (0..1024).firstOrNull {
+                    runtime.tryCall("queued", JSONObject(), null, null) == RpcSubmission.NOT_SENT
+                }
+            assertNotNull(rejected)
+            assertEquals(
+                RpcSubmission.NOT_SENT,
+                runtime.tryCall("session/create", JSONObject(), 100) { _, _ -> error("未受理请求不能回调") },
+            )
+            release.countDown()
+            assertTrue(drained.await(2, TimeUnit.SECONDS))
+            val queue =
+                CoreRuntime::class.java.getDeclaredField("writeQueue").run {
+                    isAccessible = true
+                    get(runtime) as ThreadPoolExecutor
+                }
+            queue.submit {}.get(5, TimeUnit.SECONDS)
+            val frames =
+                pipe
+                    .toString()
+                    .lineSequence()
+                    .filter { it.isNotBlank() }
+                    .map { JSONObject(it) }
+                    .toList()
+            assertEquals("blocked", frames.first().getString("method"))
+            assertTrue(frames.drop(1).all { it.getString("method") == "queued" })
+            assertEquals(frames.map { it.getInt("id") }.sorted(), frames.map { it.getInt("id") })
+            main.idleFor(Duration.ofMinutes(5))
+            assertEquals(listOf(false, false), results)
+            runtime.call("also pending", JSONObject()) { ok, _ -> results += ok }
+            runtime.stopCore()
+            main.idleFor(Duration.ofMinutes(5))
+            assertEquals(listOf(false, false, false), results)
+        } finally {
+            release.countDown()
+            runtime.stopCore()
+        }
+    }
+
+    @Test
     fun `blocked RPC flush cannot postpone the backup deadline or hold the gate`() =
         assertBoundedStop { runtime -> runtime.tryCall("test", JSONObject(), null, null) }
 
@@ -219,6 +344,11 @@ class RuntimeRecoveryTest {
         try {
             val writer = workers.submit { submit(runtime) }
             assertTrue(flushing.await(5, TimeUnit.SECONDS))
+            val oldQueue =
+                CoreRuntime::class.java.getDeclaredField("writeQueue").run {
+                    isAccessible = true
+                    get(runtime) as ThreadPoolExecutor
+                }
             val backup =
                 workers.submit {
                     assertThrows(IllegalStateException::class.java) {
@@ -228,7 +358,7 @@ class RuntimeRecoveryTest {
             backup.get(3, TimeUnit.SECONDS)
             assertTrue(destroyed.await(1, TimeUnit.SECONDS))
             assertTrue(forced.await(1, TimeUnit.SECONDS))
-            assertFalse(writer.isDone)
+            writer.get(1, TimeUnit.SECONDS) // 调用方已返回；堵住的只是这一代的写线程。
             assertTrue(BackupTransaction.tryRun {})
             assertThrows(IllegalStateException::class.java) {
                 BackupTransaction.withActiveProcess { runtime.stopForBackup(0) }
@@ -239,7 +369,7 @@ class RuntimeRecoveryTest {
             writerField.set(runtime, OutputStreamWriter(ByteArrayOutputStream()))
             runtime.tryCall("new", JSONObject(), null) { _, _ -> }
             release.countDown()
-            writer.get(5, TimeUnit.SECONDS)
+            assertTrue(oldQueue.awaitTermination(5, TimeUnit.SECONDS))
             val pending =
                 CoreRuntime::class.java
                     .getDeclaredField("pending")
@@ -249,6 +379,7 @@ class RuntimeRecoveryTest {
         } finally {
             exited.countDown()
             release.countDown()
+            runtime.stopCore()
         }
     }
 }

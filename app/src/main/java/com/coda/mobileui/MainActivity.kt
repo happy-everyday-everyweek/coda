@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
@@ -83,6 +84,9 @@ import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
 import com.coda.mobileui.workspace.WorkspaceGestureAction
 import com.coda.mobileui.workspace.WorkspaceGesturePolicy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -870,8 +874,9 @@ class MainActivity : BaseActivity() {
         // 建目录要落盘（mkdirs + 可写探测），放在主线程会在点发送这一帧卡住；
         // 目录建不出来时必须说清楚，否则会话建不起来，用户只看到「新建会话失败」。
         val explicit = composerWorkspace
-        val root = Workspaces.root(this)
         val accepted = Bg.tryRun {
+            // 显式目录不依赖默认根；默认根的解析、迁移与可写复核也必须在后台。
+            val root = explicit?.takeIf { it.isNotBlank() }?.let { File(it) } ?: Workspaces.root(applicationContext)
             val outcome =
                 TempWorkspace.shared.resolve(
                     explicit = explicit,
@@ -1140,7 +1145,7 @@ class MainActivity : BaseActivity() {
         }
         // 非 finishing 不再重复置后台：onPause 的 hostPaused 已按计数处理（OCR r12），
         // 这里再置一次再引入一轮迟到覆盖（OCR r11）。
-        BrowserControl.detachActivity()
+        BrowserControl.detachActivity(this)
         zListener?.let { zc.removeListener(it) }
         zListener = null
         // 清掉 Handler 上全部排队任务：streamFlush、子代理/工作流
@@ -1293,7 +1298,7 @@ class MainActivity : BaseActivity() {
             } else {
                 renderFromController()
                 // 无会话时也预取命令表：输入“/”即可看到内置命令
-                zc.refreshWorkspacePresentation(null)
+                Bg.run { zc.refreshWorkspacePresentation(null) }
             }
             // 回滚结论与启动成败无关（#1107）：recoverPending 在 runtime.start 内部
             // 已经跑完，而核心启动失败恰恰是「上次导入被中断」最常见的场景。
@@ -1550,7 +1555,7 @@ class MainActivity : BaseActivity() {
                 ZController.WorkflowWatcher { changed ->
                     if (changed == runId) {
                         // 阶段/子智能体是快照数据，需要重新取一次花名册；取回来由主流程重画卡片。
-                        zc.refreshWorkflowRuns()
+                        Bg.run { zc.refreshWorkflowRuns() }
                         revision.bump()
                     }
                 }
@@ -1860,7 +1865,16 @@ class MainActivity : BaseActivity() {
      */
     internal fun showSessionWorkspaceSheet(session: ZSessionInfo) {
         if (isFinishing || isDestroyed) return
-        val current = zc.workspacePath()
+        lifecycleScope.launch {
+            val current = Workspaces.resolve(this@MainActivity)
+            if (!isFinishing && !isDestroyed) showSessionWorkspaceSheet(session, current.absolutePath)
+        }
+    }
+
+    private fun showSessionWorkspaceSheet(
+        session: ZSessionInfo,
+        current: String,
+    ) {
         val bound = session.workspacePath?.takeIf { it.isNotEmpty() }
         val sheet =
             ComposeCodaSheet(this)
@@ -2400,7 +2414,21 @@ class MainActivity : BaseActivity() {
     internal fun openWorkspace(startFraction: Float = 0f) {
         // 新对话仍可能保留着上一次的核心订阅，不能把上一次的目录当作新草稿的工作区。
         syncComposerWorkspace()
-        startActivity(WorkspaceActivity.intent(this, ui.composerDraft.workspace, startFraction))
+        val owner = ui.composerDraft
+        val bound = owner.workspace
+        if (bound != null) {
+            startActivity(WorkspaceActivity.intent(this, bound, startFraction))
+            return
+        }
+        lifecycleScope.launch {
+            val root = Workspaces.resolve(this@MainActivity)
+            if (isFinishing || isDestroyed || ui.composerDraft !== owner || owner.workspace != null) return@launch
+            Workspaces.storageError?.let {
+                snack(it)
+                return@launch
+            }
+            startActivity(WorkspaceActivity.intent(this@MainActivity, root.absolutePath, startFraction))
+        }
     }
 
     // ------------------------------------------------------------ 页面切换
@@ -2878,7 +2906,11 @@ class MainActivity : BaseActivity() {
         val sheet = this
         val caption = getString(R.string.workspace_pick_title)
         val selected = owner.workspace
-        val recents = recentWorkspaces()
+        var recents by mutableStateOf(emptyList<String>())
+        lifecycleScope.launch {
+            recents = withContext(Dispatchers.IO) { recentWorkspaces() }
+        }
+        var browsing = false
 
         // 目录选择器的可写探测异步返回，关闭面板或换了草稿后不再接收结果。
         fun choose(path: String?) {
@@ -2899,12 +2931,21 @@ class MainActivity : BaseActivity() {
                     }
                 }
                 MainSheetAction(getString(R.string.workspace_create), color = MaterialTheme.colorScheme.primary) {
+                    browsing = false
                     sheet.navigate { bindCreateWorkspace(owner) }
                 }
                 MainSheetAction(getString(R.string.pick_other_directory)) {
                     val host = this@MainActivity
-                    DirectoryPicker.attachTo(sheet, host, getString(R.string.workspace_browse_title), Workspaces.root(host)) { picked ->
-                        choose(picked.absolutePath)
+                    if (!browsing) {
+                        browsing = true
+                        lifecycleScope.launch {
+                            val root = Workspaces.resolve(host)
+                            if (!browsing || !sheet.canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace) return@launch
+                            browsing = false
+                            DirectoryPicker.attachTo(sheet, host, getString(R.string.workspace_browse_title), root) { picked ->
+                                choose(picked.absolutePath)
+                            }
+                        }
                     }
                 }
             }
@@ -2916,10 +2957,33 @@ class MainActivity : BaseActivity() {
         var name by mutableStateOf("")
         var error by mutableStateOf<String?>(null)
 
+        var creating = false
+
         fun submit() {
             if (!canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace) return dismiss(force = true)
-            error = createWorkspace(name)
-            if (error == null) dismiss(force = true)
+            if (creating) return
+            val submitted = name
+            val trimmed = submitted.trim()
+            error = workspaceNameError(trimmed)
+            if (error != null) return
+            creating = true
+            lifecycleScope.launch {
+                val root = Workspaces.resolve(this@MainActivity)
+                if (!creating || !canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace || name != submitted) {
+                    creating = false
+                    return@launch
+                }
+                val target = File(root, trimmed)
+                val failure = withContext(Dispatchers.IO) { createWorkspace(target) }
+                if (!creating) return@launch
+                creating = false
+                if (!canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace || name != submitted) return@launch
+                error = failure
+                if (failure == null) {
+                    selectWorkspace(target.absolutePath)
+                    dismiss(force = true)
+                }
+            }
         }
 
         title(getString(R.string.workspace_create))
@@ -2934,7 +2998,10 @@ class MainActivity : BaseActivity() {
                 onSubmit = ::submit,
             )
         }
-        onCloseRequest { navigate { bindWorkspacePicker(owner) } }
+        onCloseRequest {
+            creating = false
+            navigate { bindWorkspacePicker(owner) }
+        }
         secondaryAction(getString(R.string.settings_back)) { it.dismiss() }
         primaryAction(getString(R.string.workspace_create_action)) { submit() }
     }
@@ -2957,21 +3024,22 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 在工作区根下建同名子目录并选中。失败时保留输入并在卡片内显示原因。 */
-    private fun createWorkspace(rawName: String): String? {
-        val name = rawName.trim()
+    private fun workspaceNameError(name: String): String? {
         when {
             name.isEmpty() -> return getString(R.string.workspace_name_empty)
             name == "." || name == ".." -> return getString(R.string.workspace_name_dot)
             name.contains('/') || name.contains('\u0000') -> return getString(R.string.workspace_name_invalid)
         }
-        val target = File(Workspaces.root(this), name)
+        return null
+    }
+
+    /** 在后台建同名子目录，失败时保留卡片内的输入。 */
+    private fun createWorkspace(target: File): String? {
         // 同名目录可以直接使用，但不能把同名文件当成工作区。
         if (target.exists() && !target.isDirectory) return getString(R.string.workspace_name_taken)
-        if (!target.isDirectory && !runCatching { target.mkdirs() }.getOrDefault(false)) {
+        if ((!target.isDirectory && !runCatching { target.mkdirs() }.getOrDefault(false)) || !target.canWrite()) {
             return getString(R.string.workspace_create_failed)
         }
-        selectWorkspace(target.absolutePath)
         return null
     }
 

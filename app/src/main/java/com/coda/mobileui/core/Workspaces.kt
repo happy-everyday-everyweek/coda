@@ -2,6 +2,11 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import com.coda.mobileui.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import java.io.File
 
 /**
@@ -52,35 +57,49 @@ object Workspaces {
     var storageError: String? = null
         private set
 
-    /**
-     * 上次成功解析出的非回落根目录（性能）。
-     *
-     * root() 在主线程热路径上被反复调用（ZController.workspacePath、MainActivity 文件入口、
-     * AgentPrompt.workspaceFile），每次都重走 SettingsStore + 多轮 exists/mkdirs/canonicalPath，
-     * 既慢又把所有调用方串在同一把锁后。命中时只做一次无副作用的 isDirectory + canWrite 复核，
-     * 目录被删或存储被拔掉就重新完整解析。回落到私有目录、选定目录暂不可用、迁移失败这三种
-     * 结果都不缓存，必须每次重新探测，恢复后才能自动纠正。[select] 切换工作区时整体失效。
-     * 只在 [rootOrNull] 的 monitor 内读写。
-     */
+    // 共享的迁移不属于某一个 Activity，旋转/关闭一个等待者不能取消其他等待者。
+    // 不用迁移锁登记等待者，否则即便没有在主线程复制，也会在主线程等完整棵树。
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val flightLock = Any()
+    private var flight: Deferred<File>? = null
+    private var selection = 0L
     private var cachedRoot: File? = null
 
-    /**
-     * 解析根目录；三处候选都不可写时返回 null 并记下 [storageError]。
-     *
-     * OCR #819：主线程（onCreate）与后台（WorkspaceTabs.save、ZController）会并发进来，
-     * 迁移段必须互斥，否则两个线程同时对同一棵树 rename/copy，产出交错的半份拷贝。
-     */
-    fun rootOrNull(ctx: Context): File? =
-        synchronized(this) {
-            val cached = cachedRoot
-            // 命中也要复核：目录可能已被删除、存储已卸载或变成只读。用 existsUsable
-            // （无 mkdirs 副作用）而不是 usable，避免把被删除的 brand 空建出来。
-            if (cached != null && WorkspaceRoots.existsUsable(cached)) cached else resolveRootLocked(ctx)
+    /** UI 入口。只合并在途工作，完成后下次仍在后台复核存储是否可用。 */
+    suspend fun resolve(ctx: Context): File {
+        val app = ctx.applicationContext
+        while (true) {
+            val version: Long
+            val task =
+                synchronized(flightLock) {
+                    version = selection
+                    flight?.takeUnless { it.isCompleted } ?: io.async { root(app) }.also { flight = it }
+                }
+            val result = task.await()
+            if (synchronized(flightLock) { version == selection }) return result
         }
+    }
+
+    /** 同步接口只供后台使用。迁移互斥，但 select 不等文件 IO；旧结果不能回填新选择。 */
+    @Synchronized
+    fun rootOrNull(ctx: Context): File? {
+        while (true) {
+            val (version, cached) = synchronized(flightLock) { selection to cachedRoot }
+            val result = if (cached != null && WorkspaceRoots.existsUsable(cached)) cached else resolveRootLocked(ctx)
+            synchronized(flightLock) {
+                if (selection == version) {
+                    cachedRoot = result?.takeIf { fallbackReason == null && migrationWarning == null && !temporaryRoot }
+                    return result
+                }
+            }
+        }
+    }
+
+    // 选定目录暂时不可用时不缓存替代路径，SD 卡恢复后应回到原选择。
+    private var temporaryRoot = false
 
     private fun resolveRootLocked(ctx: Context): File? {
-        // 走到完整解析说明缓存缺失或复核失败，先清掉，避免不缓存的分支把过期值留下。
-        cachedRoot = null
+        temporaryRoot = false
         val chosen = SettingsStore.get(ctx).workspaceRoot
         if (chosen.isNotEmpty() && usable(File(chosen))) {
             fallbackReason = null
@@ -88,7 +107,7 @@ object Workspaces {
             // 否则切换工作区后界面仍展示过期的「旧工作区未能迁移」。
             migrationWarning = null
             storageError = null
-            return File(chosen).also { cachedRoot = it }
+            return File(chosen)
         }
         val brand = brandDir()
         if (brand != null) {
@@ -99,7 +118,7 @@ object Workspaces {
                 // 只有没有选定目录、且本轮没有迁移失败时才缓存品牌目录：
                 // 选定目录若暂时不可用（如 SD 卡被拔），或迁移失败要保留重试机会，
                 // 都必须每次重新探测，条件恢复后才能自动纠正。
-                if (chosen.isEmpty() && migrationWarning == null) cachedRoot = dir
+                temporaryRoot = chosen.isNotEmpty()
                 return dir
             }
         }
@@ -129,7 +148,7 @@ object Workspaces {
     @Synchronized
     internal fun reloadAfterRestore(ctx: Context) {
         SettingsStore.get(ctx).reloadAfterRestore()
-        cachedRoot = null
+        synchronized(flightLock) { invalidateRoot() }
     }
 
     /** 选定工作区根目录。 */
@@ -137,12 +156,14 @@ object Workspaces {
         ctx: Context,
         path: String,
     ) {
-        // 与解析共用同一把锁：先落设置再清缓存，避免并发解析用旧设置把旧目录
-        // 重新写回缓存（反过来的顺序会留下过期缓存）。
-        synchronized(this) {
-            SettingsStore.get(ctx).workspaceRoot = File(path).absolutePath
-            cachedRoot = null
-        }
+        SettingsStore.get(ctx).workspaceRoot = File(path).absolutePath
+        synchronized(flightLock) { invalidateRoot() }
+    }
+
+    private fun invalidateRoot() {
+        selection++
+        cachedRoot = null
+        flight = null
     }
 
     fun stateDir(root: File): File = File(root, STATE_DIR)
