@@ -26,9 +26,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -60,8 +60,10 @@ import com.coda.mobileui.R
 import com.coda.mobileui.core.GitHub
 import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.ZSessionInfo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 左侧抽屉（#1136）：半屏 304dp（右缘 16dp 圆角），右滑展开成全屏（方角 + 右上角按钮 + 底部搜索框）。
@@ -174,31 +176,35 @@ private fun MainDrawerPanel(
         color = scheme.surfaceContainerLow,
     ) {
         Box(Modifier.fillMaxSize()) {
-            Column(
+            val sessions = remember(revision) { host.zc.sessions.distinctBy { it.id } }
+            val account = GitHub.loginName(host).orEmpty()
+            LazyColumn(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
                         .windowInsetsPadding(WindowInsets.systemBars)
                         .padding(top = 8.dp, bottom = 16.dp),
             ) {
                 if (!state.fullDrawer) {
-                    MainDrawerActions(host, state)
+                    item(key = "drawer-actions", contentType = "actions") { MainDrawerActions(host, state) }
                 }
                 // 搜索入口只在全屏抽屉里露出
                 if (state.fullDrawer) {
-                    MainSearchEntryRow(host)
+                    item(key = "drawer-search", contentType = "search") { MainSearchEntryRow(host) }
                 }
-                val sessions = remember(revision) { host.zc.sessions.toList() }
                 if (sessions.isNotEmpty()) {
-                    Box(Modifier.height(4.dp))
+                    item(key = "drawer-session-gap", contentType = "gap") { Box(Modifier.height(4.dp)) }
                 }
-                sessions.forEach { session ->
-                    MainSessionRow(host = host, session = session, status = host.sessionConvStatus(session))
+                items(
+                    items = sessions,
+                    key = { session -> "session:${session.id}" },
+                    contentType = { "session" },
+                ) { session ->
+                    MainSessionRow(host = host, session = session, status = host.sessionConvStatus(session), account = account)
                 }
                 // 列表底部为全屏抽屉的搜索框让出空间
                 if (state.fullDrawer) {
-                    Box(Modifier.height(96.dp))
+                    item(key = "drawer-bottom-spacer", contentType = "spacer") { Box(Modifier.height(96.dp)) }
                 }
             }
             if (state.fullDrawer) {
@@ -351,6 +357,41 @@ private fun MainFullDrawerChrome(
     }
 }
 
+/** 网络资源按账号、仓库、分支共享；路径只决定行的生命周期，不能导致重复请求。 */
+internal data class DrawerPullKey(
+    val account: String,
+    val owner: String,
+    val repo: String,
+    val branch: String,
+)
+
+internal class DrawerPullRequests {
+    private class Flight {
+        val result = CompletableDeferred<GitHub.Pull?>()
+        var waiters = 0
+    }
+
+    private val flights = HashMap<DrawerPullKey, Flight>()
+
+    // 调用和 GitHub 回调都在主线程；行离开组合时只取消自己的 await，不影响其它行。
+    suspend fun await(
+        key: DrawerPullKey,
+        fetch: ((GitHub.Pull?) -> Unit) -> Unit,
+    ): GitHub.Pull? {
+        val flight = flights.getOrPut(key) { Flight() }
+        try {
+            if (++flight.waiters == 1) {
+                runCatching { fetch { flight.result.complete(it) } }.onFailure { flight.result.complete(null) }
+            }
+            return withTimeoutOrNull(30_000L) { flight.result.await() }
+        } finally {
+            if (--flight.waiters == 0 && flights[key] === flight) flights.remove(key)
+        }
+    }
+}
+
+private val drawerPullRequests = DrawerPullRequests()
+
 /** 一条真实会话行：状态词 + 标题 + 简述（分支/路径）+ 右侧 PR 标记。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @OptIn(ExperimentalFoundationApi::class)
@@ -359,6 +400,7 @@ private fun MainSessionRow(
     host: MainActivity,
     session: ZSessionInfo,
     status: ConvStatus,
+    account: String,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -376,10 +418,13 @@ private fun MainSessionRow(
             else -> colorResource(R.color.status_done)
         }
     val cachedGit = remember(session.id, session.workspacePath) { GitWorkspace.cached(session.workspacePath) }
-    var summary by remember(session.id) { mutableStateOf(cachedGit?.branch ?: session.workspacePath ?: session.mode) }
-    var pull by remember(session.id) { mutableStateOf<GitHub.Pull?>(null) }
-    // 后台补分支名与关联 PR（与旧版 bindSessionPull 同口径：缓存未过期不查，登录后才查 PR）
-    LaunchedEffect(session.id, session.workspacePath) {
+    var summary by remember(
+        session.id,
+        session.workspacePath,
+    ) { mutableStateOf(cachedGit?.branch ?: session.workspacePath ?: session.mode) }
+    var pull by remember(session.id, session.workspacePath, account) { mutableStateOf<GitHub.Pull?>(null) }
+    // 后台补分支名与关联 PR（缓存未过期不查，且同一分支请求单飞）。
+    LaunchedEffect(session.id, session.workspacePath, account) {
         val path = session.workspacePath ?: return@LaunchedEffect
         val cached = GitWorkspace.cached(path)
         val info =
@@ -394,9 +439,11 @@ private fun MainSessionRow(
         val owner = info?.owner
         val repo = info?.repo
         val branch = info?.branch
-        if (owner.isNullOrEmpty() || repo.isNullOrEmpty() || branch.isNullOrEmpty()) return@LaunchedEffect
-        if (GitHub.loginName(host) == null) return@LaunchedEffect
-        GitHub.fetchPullForBranch(host, owner, repo, branch) { p -> if (p != null) pull = p }
+        if (owner.isNullOrEmpty() || repo.isNullOrEmpty() || branch.isNullOrEmpty() || account.isEmpty()) return@LaunchedEffect
+        if (GitHub.loginName(host) != account) return@LaunchedEffect
+        val key = DrawerPullKey(account, owner, repo, branch)
+        val result = drawerPullRequests.await(key) { done -> GitHub.fetchPullForBranch(host, owner, repo, branch, done) }
+        if (GitHub.loginName(host) == account) pull = result
     }
     Column(
         modifier =

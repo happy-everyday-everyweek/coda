@@ -2,9 +2,11 @@ package com.coda.mobileui.ui
 
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.unit.dp
 import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.MainActivity
@@ -35,6 +37,22 @@ import org.robolectric.annotation.GraphicsMode
 class MainChatStreamingTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun longHistoryComposesOnlyVisibleRowsAndCanScrollToLastMessage() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val old = host.zc.messages
+        try {
+            host.zc.messages = MutableList(500) { ZMessage("id-$it", "user").apply { parts += ZPart.Text("row-$it") } }
+            composeRule.setContent { MainChatList(host, host.ui) }
+            composeRule.onNodeWithText("row-499").assertDoesNotExist()
+            composeRule.onNode(hasScrollToIndexAction()).performScrollToIndex(499)
+            composeRule.onNodeWithText("row-499").assertExists()
+            composeRule.onNodeWithText("row-0").assertDoesNotExist()
+        } finally {
+            host.zc.messages = old
+        }
+    }
 
     @Test
     fun attachmentChipsFollowSubmittedBatchAndBothNewChatActions() {
@@ -176,12 +194,17 @@ class AttachmentThumbnailTest {
     private val reads = mutableMapOf<Int, (Boolean, ByteArray?) -> Unit>()
     private val decoded = mutableListOf<Int>()
     private val completed = mutableListOf<Int>()
+    private val cancelled = mutableListOf<Int>()
 
     private suspend fun load(index: Int) {
         loadAttachmentThumbnail(
             isImage = true,
             url = "zcode-artifact://$index",
-            readAttachment = { _, callback -> reads[index] = callback },
+            readAttachment = { _, callback ->
+                reads[index] = callback
+                val cancel: () -> Unit = { cancelled += index }
+                cancel
+            },
             decodeFile = { error("unexpected file decode") },
             decodeBytes = {
                 decoded += it.single().toInt()
@@ -192,22 +215,17 @@ class AttachmentThumbnailTest {
     }
 
     @Test
-    fun cancelledRowsKeepBothSlotsButCancelledWaitersNeverRead() =
+    fun cancellingRowsStopsReadsAndCancelledWaitersNeverRead() =
         runTest {
             val jobs = List(5) { index -> launch { load(index) } }
             runCurrent()
             assertEquals(listOf(0, 1), reads.keys.toList())
             jobs.take(3).forEach { it.cancel() }
-            // 排空当前时刻的任务（一次 yield 可能只跑到释放名额，没跑到唤醒下个读取）。
             runCurrent()
-            assertEquals(listOf(0, 1), reads.keys.toList())
-
-            reads.getValue(0)(true, byteArrayOf(0))
-            runCurrent()
-            assertEquals(listOf(0, 1, 3), reads.keys.toList())
-            reads.getValue(1)(false, null)
-            runCurrent()
+            assertEquals(setOf(0, 1), cancelled.toSet())
             assertEquals(listOf(0, 1, 3, 4), reads.keys.toList())
+            reads.getValue(0)(true, byteArrayOf(0))
+            reads.getValue(1)(false, null)
             reads.getValue(3)(true, byteArrayOf(3))
             reads.getValue(3)(true, byteArrayOf(99))
             reads.getValue(4)(false, null)
@@ -221,13 +239,12 @@ class AttachmentThumbnailTest {
         runTest {
             val jobs = List(5) { index -> launch { load(index) } }
             runCurrent()
-            jobs.first().cancel()
             advanceTimeBy(14_999)
             runCurrent()
             assertEquals(2, reads.size)
             advanceTimeBy(1)
             runCurrent()
-            assertEquals(listOf(1), completed)
+            assertEquals(listOf(0, 1), completed)
             assertEquals(listOf(0, 1, 2, 3), reads.keys.toList())
             reads.getValue(0)(true, byteArrayOf(0))
             reads.getValue(1)(true, byteArrayOf(1))
@@ -240,7 +257,7 @@ class AttachmentThumbnailTest {
             reads.getValue(4)(false, null)
             runCurrent()
             assertEquals(listOf(2), decoded)
-            assertEquals(listOf(1, 2, 3, 4), completed)
+            assertEquals(listOf(0, 1, 2, 3, 4), completed)
         }
 
     @Test

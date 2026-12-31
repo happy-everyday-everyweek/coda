@@ -20,6 +20,43 @@ import org.junit.Test
  * 给出推进后的偏移」的应答——修复要能同时扛住这两种应答。
  */
 class AttachmentReadTest {
+    @Test
+    fun tinyAttachmentNeverAllocatesTheMaximumBuffer() {
+        val bean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        val kernel = FakeKernel(totalBytes = 8)
+        read(kernel, 32, 16) // warm up
+        val start = bean.currentThreadAllocatedBytes
+        assertEquals(8, read(kernel, AttachmentReader.MAX_BYTES, AttachmentReader.CHUNK_BYTES)?.size)
+        val allocated = bean.currentThreadAllocatedBytes - start
+        assertTrue("allocated $allocated bytes for 8-byte file", allocated < AttachmentReader.CHUNK_BYTES)
+    }
+
+    @Test
+    fun rejectsGapsAndOversizedPagesWithoutReadingAgain() {
+        for (page in listOf(AttachmentPage.Read(byteArrayOf(1), 3), AttachmentPage.Read(ByteArray(5), null))) {
+            var calls = 0
+            AttachmentReader.read(10, 4, fetch = { _, _, reply ->
+                calls++
+                reply(page)
+            }, done = { assertNull(it) })
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test
+    fun cancellingPagedReadDropsLateResponsesAndCompletesOnce() {
+        val pages = mutableListOf<(AttachmentPage) -> Unit>()
+        val results = mutableListOf<ByteArray?>()
+        val handle = AttachmentReader.read(16, 4, fetch = { _, _, reply -> pages += reply }, done = { results += it })
+        pages.first()(AttachmentPage.Read(ByteArray(4), 4))
+        handle.cancel()
+        handle.cancel()
+        pages.last()(AttachmentPage.Read(ByteArray(4), 8))
+        assertEquals(2, pages.size)
+        assertEquals(1, results.size)
+        assertNull(results.single())
+    }
+
     /** 假内核：按 [totalBytes] 切块。 */
     private class FakeKernel(
         private val totalBytes: Int,

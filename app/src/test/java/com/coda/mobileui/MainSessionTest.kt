@@ -153,8 +153,7 @@ class MainSessionTest {
     }
 
     private fun subscribe(id: String, mode: String = "build", root: String = "/workspace/$id") {
-        val result = JSONObject().put("sessionId", id).put("eventSeq", 0).put("events", JSONArray())
-        reply("session/subscribe", result.put("snapshot", snapshot(id, mode, root = root)))
+        reply("session/read", snapshot(id, mode, root = root))
     }
 
     private fun open(id: String, mode: String = "build") {
@@ -163,6 +162,76 @@ class MainSessionTest {
         host.openSession(session)
         subscribe(id, mode)
         assertEquals(id, host.zc.currentSessionId)
+    }
+
+    @Test
+    fun rotatingSessionsNeverPinsLegacyStreamsOrClosesSessions() {
+        // session/subscribe 在内核永久设置 legacyStreamSubscribed，没有对应的 unsubscribe；
+        // 客户端只能释放 UI owner，不能用 session/close 误杀活跃任务。
+        repeat(20) { open("session-$it") }
+        host.zc.openSession("late", null)
+        val late = calls("session/read").last().get("id")
+        open("new")
+        reply("session/read", snapshot("late"), id = late)
+        assertEquals("new", host.zc.currentSessionId)
+        assertTrue(calls("session/subscribe").isEmpty())
+        assertEquals("desktop-continuous", params("session/read").getString("deliveryKind"))
+        val params = JSONObject().put("type", "model.streaming").put("sessionId", "late")
+            .put("payload", JSONObject().put("kind", "text_delta").put("delta", "late").put("assistantMessageId", "same"))
+        receive(JSONObject().put("method", "session/event").put("params", params))
+        assertNull(host.liveText["same"])
+        assertTrue(calls("session/close").isEmpty())
+    }
+
+    @Test
+    fun textStreamDoesNotPollHistoryOrSubagents() {
+        val agents = calls("session/subagents").size
+        val messages = calls("session/messages").size
+        val payload = JSONObject().put("kind", "text_delta").put("delta", "x").put("assistantMessageId", "answer")
+        val params = JSONObject().put("type", "model.streaming").put("sessionId", "A").put("payload", payload)
+        repeat(20) {
+            receive(JSONObject().put("method", "session/event").put("params", params))
+            main.idleFor(Duration.ofMillis(500))
+        }
+        assertEquals("x".repeat(20), host.liveText["answer"].toString())
+        assertEquals("answer", host.zc.messages.last().id)
+        assertEquals(messages, calls("session/messages").size)
+        assertEquals(agents, calls("session/subagents").size)
+    }
+
+    @Test
+    fun terminalEventReconcilesOnceAndToolRefreshIsBounded() {
+        fun event(type: String) {
+            val params = JSONObject().put("sessionId", "A").put("type", type)
+                .put("payload", JSONObject().put("kind", "result"))
+            receive(JSONObject().put("method", "session/event").put("params", params))
+        }
+        repeat(10) { event("tool.updated") }
+        main.idleFor(Duration.ofSeconds(2))
+        assertEquals(1, calls("session/messages").size)
+        assertTrue(params("session/messages").getInt("limit") in 1..64)
+        val reads = calls("session/read").size
+        event("turn.completed")
+        assertEquals(reads + 1, calls("session/read").size)
+        assertEquals(1, calls("session/messages").size)
+    }
+
+    @Test
+    fun attachmentConsumersShareOneReadAndLateTimeoutDoesNotSettleRetry() {
+        val ref = "zcode-artifact://a"
+        val results = mutableListOf<Boolean>()
+        val cancel = host.zc.readAttachment(ref) { _, _ -> error("cancelled waiter") }
+        host.zc.readAttachment(ref) { ok, _ -> results += ok }
+        cancel()
+        val old = calls("v4/attachment/read").single().get("id")
+        main.idleFor(Duration.ofSeconds(25))
+        assertEquals(listOf(false), results)
+        host.zc.readAttachment(ref) { ok, _ -> results += ok }
+        reply("v4/attachment/read", JSONObject().put("dataBase64", "YQ=="), id = old)
+        assertEquals(listOf(false), results)
+        assertEquals(2, calls("v4/attachment/read").size)
+        open("B")
+        assertEquals(listOf(false, false), results)
     }
 
     private fun refresh(vararg sessions: JSONObject) {
@@ -547,7 +616,7 @@ class MainSessionTest {
         rule.setContent { CodaTheme { MainSendButton(host.ui, host::defaultSendModeIndex, host::sendMessage) } }
         val button = rule.onNodeWithContentDescription(rule.activity.getString(R.string.send))
         button.performTouchInput { down(center) }
-        reply("session/subscribe", JSONObject().put("message", "denied"), error = true)
+        reply("session/read", JSONObject().put("message", "denied"), error = true)
         assertTrue(host.zc.running)
         assertEquals("A", host.ui.composerDraft.sessionId)
         assertEquals("", host.ui.input)
@@ -738,12 +807,12 @@ class MainSessionTest {
         assertNull(host.zc.currentSessionId)
         activity.recreate()
         assertSame(saved, host.ui.composerDraft)
-        assertTrue(calls("session/subscribe").isEmpty())
+        assertTrue(calls("session/read").isEmpty())
         refresh(snapshot("A"))
-        assertEquals("A", params("session/subscribe").getString("sessionId"))
+        assertEquals("A", params("session/read").getString("sessionId"))
         activity.recreate()
         refresh(snapshot("A"))
-        assertEquals(1, calls("session/subscribe").size)
+        assertEquals(1, calls("session/read").size)
         subscribe("A")
         assertSame(saved, host.ui.composerDraft)
         host.sendMessage("Chat")
@@ -938,8 +1007,8 @@ class MainSessionTest {
         recreate(cold = true)
         assertEquals(root, workspaceRoot())
         refresh(snapshot("A"))
-        assertEquals("B", params("session/subscribe").getString("sessionId"))
-        reply("session/subscribe", JSONObject().put("code", -32004).put("message", "Session is not active: B"), error = true)
+        assertEquals("B", params("session/read").getString("sessionId"))
+        reply("session/read", JSONObject().put("code", -32004).put("message", "Session is not active: B"), error = true)
         assertFalse(params("session/resume").has("workspace"))
         assertEquals("B", params("session/resume").getString("sessionId"))
         reply("session/resume", snapshot("B", root = root))

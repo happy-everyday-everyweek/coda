@@ -8,18 +8,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.MainActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.SessionSearchPage
+import com.coda.mobileui.core.GitHub
+import com.coda.mobileui.core.ZSessionInfo
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -40,6 +47,24 @@ import java.time.Duration
 class MainDrawerSearchTest {
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun largeDrawerDoesNotMountAllSessions() {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val sessions = host.zc.sessions
+        val before = sessions.toList()
+        try {
+            sessions.clear()
+            repeat(300) { sessions.add(ZSessionInfo("s$it", "row-$it", "idle", "build", 0, null, null)) }
+            rule.setContent { MainDrawer(host, host.ui, wide = true) }
+            rule.onNodeWithText("row-299").assertDoesNotExist()
+            rule.onNode(hasScrollToIndexAction()).performScrollToIndex(301)
+            rule.onNodeWithText("row-299").assertExists()
+        } finally {
+            sessions.clear()
+            sessions.addAll(before)
+        }
+    }
 
     @Test
     fun bothDrawerButtonsOfferTextOnlyUndoWithoutOverwritingLaterEdits() {
@@ -137,5 +162,31 @@ class MainDrawerSearchTest {
         } finally {
             search.release()
         }
+    }
+}
+
+class DrawerPullRequestsTest {
+    @Test
+    fun duplicateBranchesJoinButCancelledRowsAndOldAccountsCannotPublish() = runTest {
+        val key = DrawerPullKey("alice", "owner", "repo", "branch")
+        val requests = DrawerPullRequests()
+        val fetches = mutableListOf<(GitHub.Pull?) -> Unit>()
+        val published = mutableListOf<String>()
+        fun row(path: String, account: String) = launch(start = CoroutineStart.UNDISPATCHED) {
+            requests.await(key.copy(account = account)) { fetches += it }
+            published += path
+        }
+        val old = row("old/path", "alice")
+        val duplicate = row("other/path", "alice")
+        assertEquals(1, fetches.size)
+        old.cancel()
+        row("new/path", "bob")
+        assertEquals(2, fetches.size)
+        fetches.first()(null)
+        duplicate.join()
+        assertEquals(listOf("other/path"), published)
+        fetches.last()(null)
+        testScheduler.runCurrent()
+        assertEquals(listOf("other/path", "new/path"), published)
     }
 }
