@@ -35,9 +35,15 @@ tools/build-core-payload.sh
 可选环境变量：`SKIP_INSTALL=1` 跳过依赖安装，`DRY_RUN=1` 只打印将执行的命令，
 `CODA_NODE_BASE` 指定其他基础镜像，`CODA_SEA_TARGET` 改目标名。
 
-回填时会一并写出 `assets/core/payload.txt`。应用解包后按这份清单核对字节数与 sha256，清单一变
-就重新解包，因此换了载荷不会继续沿用上一版解出来的内核二进制，半截文件也会在启动前被发现。
-清单本身是构建产物，不入库。
+回填时会一并写出 `assets/core/payload.txt`，每行都是“相对文件名、字节数、SHA-256”；应用以它为随包
+载荷的事实清单。解包目录中的 `.ready` 以 `m8` 记录格式版本，并为每个托管文件记录版本、大小、
+摘要与 mtime：缺失或不匹配时，只对对应文件先写临时文件，校验大小和 SHA-256 后再原子替换，校验或
+替换失败就不发布坏文件。首次安装以及上次启动未收到健康响应后的重试会做完整摘要校验；旧清单移除的
+托管文件才会清理，目录内不在清单中的其它文件不会被删。
+
+直接从源码构建的 APK 可能没有 `payload.txt`，这时应用按 APK 资产计算一次清单并缓存到
+`cache/core-payload.txt`；APK 的路径、大小或 mtime 变化时会重新计算。`payload.txt` 本身仍是构建产物，
+不入库。
 
 仓库跟踪的 Android 版 `zcode` 只用于 `app-server --stdio`。完整 SEA 超出 GitHub 单文件
 限制，入库时从 `dist/sea-config-linux-arm64.json` 的 `assets` 中去掉 `zcode-tui-runtime/`

@@ -8,6 +8,9 @@ This is by an automated agent, not a human.
 
 ---
 
+> **历史口径说明**：第 1–8 节保留为 #1102 修复前的审计快照，其中的计数与“待修复”状态
+> 不代表当前代码；当前实现、计数和收尾状态统一见第 9 节。
+
 ## 1. 三类缺陷总表（可直接贴回 #1102）
 
 只列三类：(a) 一方调用、另一方不存在或签名不匹配；(b) 后端有设置项、前端未暴露且用户需要调；(c) 字段类型 / 可空性错配。桌面端专有、设备上无意义的内容不在此表。
@@ -134,13 +137,13 @@ This is by an automated agent, not a human.
 
 ---
 
-## 5. 配置项对照：后端 63 段 vs 前端 6 个设置页
+## 5. 配置项对照（修复前快照：后端 63 段 vs 前端 6 个设置页；当前 5 页见第 9 节）
 
 后端 `kernel/maibot-lite/config/bot_config.toml` 共 **63 个 section**、**340 个唯一键**（389 处叶子赋值）。模型侧 `model_config.toml` 另有 `[inner]`、`[web]`、`[[models]]`、`[[api_providers]]`、`[model_task_config.*]` 5 类段。
 
-前端 CodaBot 设置入口：`SettingsData.kt:117-147` 六个分类（外观/人设/提示词/记忆/模型/聊天），实际落到 `CodaBotProfile` 的 **15 个偏好键**（`CodaBotStore.kt:100-112`）：名称、头像皮肤、头像图、人设、系统提示词、用户称呼、用户背景、规划供应商/模型、回复供应商/模型、气泡样式、动画形象、转发 Coding 事件。
+前端 CodaBot 设置入口（**修复前快照**）：`SettingsData.kt:117-147` 六个分类（外观/人设/提示词/记忆/模型/聊天），实际落到 `CodaBotProfile` 的 **15 个偏好键**（`CodaBotStore.kt:100-112`）：名称、头像皮肤、头像图、人设、系统提示词、用户称呼、用户背景、规划供应商/模型、回复供应商/模型、气泡样式、动画形象、转发 Coding 事件。
 
-即：**后端 340 个键，前端暴露 15 个**。其中桥真正写进内核的只有 3 个——`bot.nickname`、`personality.personality`、`personality.behavior_style`（`lite_android_bridge.py:261-274`）；其余 12 个是纯 UI 偏好。
+即（**修复前快照**）：**后端 340 个键，前端暴露 15 个**。其中桥真正写进内核的只有 3 个——`bot.nickname`、`personality.personality`、`personality.behavior_style`（`lite_android_bridge.py:261-274`）；其余 12 个是纯 UI 偏好。当前字段与桥接键见第 9 节。
 
 ### 未暴露但用户需要调（分 3 批）
 
@@ -249,12 +252,21 @@ Python 侧类型转换风险：
 4. **`params.toolName` 的真实形态未验证**：`CodaBotRuntime.kt:93` 的 `params` 来自 `ZController.Listener.onSessionPermissionRequest`，其上游是内核 bundle（`app/src/main/assets/core/zcode.cjs`），未反查该 JSON 是否会带 `null`。C2 因此标为「缺陷」而非「现网故障」，需抓一次真实审批事件确认。
 5. **未覆盖 `app/src/main/java/com/coda/mobileui/core/` 全量**：`ZController.kt`、`ZCodeModels.kt`、`ProviderStore.kt`、`WebUiHost.kt` 只审了与 CodaBot 桥接相关的部分；其余 `opt*` 用法（`ZCodeModels` 有 30+ 处）未逐条核对。
 6. **模板漂移的 6 处只做了值比较**，未确认是否有 `legacy_migration.py` 覆盖（该文件存在 `keyword_reaction` 迁移逻辑，`:320-321`），可能有未读到的迁移路径。
-7. **本文引用的计数**：WebUI 路由 376；`bot_config.toml` 63 段 / 340 唯一键；pydantic schema 字段 388；前端 CodaBot 偏好 15 个、设置页 6 个；Listener 方法 11 个（7 个被调用 / 2 个回调 / 2 个死接口）；`personal` 包 `opt*` 用法 10 处；缺陷 14 项。
+7. **本文引用的计数（修复前快照）**：WebUI 路由 376；`bot_config.toml` 63 段 / 340 唯一键；pydantic schema 字段 388；前端 CodaBot 偏好 15 个、设置页 6 个；Listener 方法 11 个（7 个被调用 / 2 个回调 / 2 个死接口）；`personal` 包 `opt*` 用法 10 处；缺陷 14 项。当前计数见第 9 节。
 8. **未验证 `a_memorix` 是否真的完全不工作**：`maisaka/memory/heuristic_injector.py:64,176,296` 等确实读 `global_config.a_memorix.integration`，若这些路径在插件关闭时仍被调用，行为是「读了配置但功能不可用」，需要运行期确认。
 
 ---
 
 ## 9. 修复状态（#1102 收尾）
+
+### 当前代码计数
+
+以下计数以当前源码为准，不回写第 1–8 节的历史快照：
+
+- `SettingsData.kt:117-148` 的 Coda Bot 一级设置页为 **5 个**：形象与名称、人设与提示词、了解你、规划与回复模型、聊天与数据；系统提示词已并入“人设与提示词”，内核调试日志在通用“日志”页。
+- `CodaBotProfile` 当前有 **17 个字段**（`name`、`avatarSkinId`、`avatarUri`、`persona`、`systemPrompt`、`userName`、`userAbout`、规划/回复供应商与模型各两项、`bubbleStyle`、`petAnimation`、`privateContextSize`、`replyStyle`、`privateReplyPaused`、`kernelDebugLog`）；`forward_coding_events` 仍是独立偏好，不是 profile 字段。
+- `create_android_bridge` 在 `instance_dir` 与 host 之外接收 **10 个** profile-derived 桥接参数；当前桥向内核写入的独立配置键为 **9 个**：`bot.nickname`、`personality.personality`、`personality.behavior_style`、`chat.max_private_context_size`、`personality.reply_style`、`chat.reply_timing.private_reply_paused`、`log.log_level`、`log.console_log_level`、`log.file_log_level`。
+- `CodaBotRuntime.Listener` 当前为 **9 个方法**：7 个工具调用（session、model、审批、文件、终端）与 2 个回调（`onMessage`、`onError`）；`sendToSession` / `stopSession` 已不在接口内。
 
 审计的 14 项已按第 7 节的批次全部处理，分三个 PR：
 

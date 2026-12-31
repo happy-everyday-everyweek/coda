@@ -1,8 +1,8 @@
 # 第三方代码：material-color-utilities（色板算法）
 
-`app/src/main/java/com/coda/palette/` 下的 34 个 `.java` 文件不是本项目的代码，而是
-Google 的 [material-color-utilities](https://github.com/material-foundation/material-color-utilities)
-`java/` 目录的裁剪副本，用来在 View 体系里由任意种子色生成完整 MD3 色板（见 issue #1104）。
+`app/src/main/java/com/coda/palette/` 下的 34 个上游 `.java` 文件，加上 3 个本地等价注解文件（共 37 个），
+不是本项目原创代码，而是 Google 的 [material-color-utilities](https://github.com/material-foundation/material-color-utilities)
+`java/` 目录的裁剪副本及其注解替代，用来在 View 体系里由任意种子色生成完整 MD3 色板（见 issue #1104）。
 
 ## 出处
 
@@ -29,7 +29,7 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 
 ## 改了什么
 
-改动分两类：机械改动 4 处，外加 1 处有意的行为修正（见第 5 条）。**算法本身一行未改**——
+改动分两类：机械改动 4 类，外加 6 项有意的行为/结构偏离（第 5–10 条）。**算法本身一行未改**——
 
 下面是机械改动：
 
@@ -110,7 +110,8 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 
 ## 升级方式
 
-上游更新时，重新拉 `java/`，重复上面 4 步机械改动，并确认第 5 条修正与「上游既有问题」
-表里两处已修改是否已被上游采纳（采纳了就退回上游写法），然后跑
+上游更新时，重新拉 `java/`，重复上面 4 步机械改动，并逐项确认第 5–10 条有意偏离以及
+「上游既有问题」表里两处已修改是否已被上游采纳（采纳了就退回上游写法）；这些修正均不应改变
+golden 色值。然后跑
 `./gradlew :app:testDebugUnitTest --tests 'com.coda.palette.*'`。golden 表来自 AAR 而非
 vendor 副本，所以升级若带来色值变化，测试会直接失败并指出是哪个角色变了。

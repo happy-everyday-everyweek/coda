@@ -2,7 +2,8 @@
 
 ## 1. 目标与约束
 
-目标是让 Coda 在设备内自带一套完整 Linux 用户空间：离线可起 shell，能跑 git、gh、curl、python3 这类常用工具，且沿用现有"拓展 + 终端分类"的契约，不推倒重来。
+目标是让 Coda 在设备内自带一套完整 Linux 用户空间：离线可起 shell，预装 git、gh、curl 等常用工具；
+其他工具（例如 python3）可在联网后通过 `apk add` 安装，且沿用现有"拓展 + 终端分类"的契约，不推倒重来。
 
 几条硬约束决定了实现手段：
 
@@ -32,7 +33,9 @@ rootfs 是一个 proot-distro 格式的预置镜像 `ubuntu-noble-aarch64-pd-v4.
 
 `alpine-minirootfs-3.24.2-aarch64.tar.gz` 为 3.8 MB，小到可以直接进 APK 资源，实现真正的"内置、离线可用"，这是 Ubuntu 路线做不到的。
 
-包可用性已核实：main 仓库的 `APKINDEX` 里有 apk-tools、bash、ca-certificates、coreutils、curl、git、nano、openssh、python3、tar；community 仓库有 github-cli。也就是说目标工具全都能用 apk 装。
+包可用性已核实：main 仓库的 `APKINDEX` 里有 apk-tools、bash、ca-certificates、coreutils、curl、git、nano、
+openssh、python3、tar；community 仓库有 github-cli。当前归档只预装 git、gh、curl 等清单中的工具，
+python3 不在离线 rootfs 里，联网后才可用 `apk add python3` 安装。
 
 代价是 musl libc，glibc-only 的预编译二进制跑不了。gh 是 Go 静态二进制，不受影响；git 走 apk 装。这个代价可以接受。
 
@@ -63,7 +66,11 @@ proot 内置了两个默认 loader 路径（`/data/data/com.termux/files/usr/lib
 
 ### 4.2 首次装配
 
-rootfs 解压到 `files/linux/rootfs/`，照 Operit 的安装流程做：目录锁加 pid 互斥、解压到临时目录再整体 `mv`、写 `.installed` 标记。解压用 Android 自带的 `GZIPInputStream` 加一段 tar 解析即可，不引入依赖。装配只在首次发生，之后每次开终端都跳过。
+rootfs 解压到 `files/linux/rootfs/`，装配先用目录锁互斥；归档写入临时目录，完成后整体换入，并写
+`.rootfs-version` 记录已解压的版本。随后按 `--link2symlink` 与完整/最小绑定集的四种组合依次做真实
+启动探测，只有某一档探测成功后才写 `.installed`（它是探测成功和备份协议就绪标记）。探测失败会保留
+已解压的 rootfs 与用户文件；下次重试复用提取结果，并按每文件清单校验/修复引导集，不会因失败探测
+清空用户 rootfs。
 
 解压后注入三样东西。`etc/resolv.conf` 写公共 DNS。`etc/apk/repositories` 指向国内镜像，供后续 `apk add`。`root/.bashrc` 与 `/etc/profile.d/` 里设好 PATH、TERM、PS1。再按 Operit 的做法预置 fake sysdata。
 
@@ -101,17 +108,18 @@ Alpine 基础镜像本身已经很小，可裁的部分是文档与初始化设�
 
 引导集四个文件合计 313,648 B。最终镜像 `rootfs.tar.gz` 为 27,240,987 B（sha256 `57a8e58e…b9226708`），内含 1910 个成员：1015 个常规文件、141 个目录、754 个符号链接。
 
-装配解压在首次启动完成，之后每次开终端是 `execve(proot)` 加 proot 自身的 ptrace 初始化。
+版本未变且 `.installed` 对应的启动探测成功时跳过解压，之后每次开终端是 `execve(proot)` 加 proot
+自身的 ptrace 初始化；如果探测失败，则保留用户 rootfs，下一次启动只复用解压结果并重试探测。
 
 ## 7. 改动清单（已落地）
 
-宿主侧（Kotlin）。新增 `app/src/main/java/com/coda/mobileui/core/LinuxEnv.kt`，负责装配与启动参数生成：释放引导集、解归档 rootfs、探测 proot 与 `--link2symlink`、逐项绑定宿主目录、写 `root/.config/gh/hosts.yml` 与 `root/.gitconfig`、输出注入内核的环境变量。`CoreRuntime.kt` 的注入段改为"优先内置 Linux 环境，装配或自检失败退回拓展声明的终端"。`app/src/main/assets/linux/` 放入 `bin/proot`、`bin/loader`、`lib/libtalloc.so.2`、`lib/libandroid-shmem.so`、`rootfs.tar.gz`、`version.txt`。原先的 busybox 终端拓展 `app/src/main/assets/extensions/coda.terminal` 已删除。
+宿主侧（Kotlin）。新增 `app/src/main/java/com/coda/mobileui/core/LinuxEnv.kt`，负责装配与启动参数生成：在目录锁内释放引导集、解归档 rootfs、探测 proot 与 `--link2symlink`、逐项绑定宿主目录、写 `root/.config/gh/hosts.yml` 与 `root/.gitconfig`、输出注入内核的环境变量。引导集按每文件清单记录的大小、SHA-256 与 mtime 校验并修复；版本未变且探测成功时复用已解压结果，探测失败则保留 rootfs 和用户文件并在下次启动重试。`CoreRuntime.kt` 的注入段改为"优先内置 Linux 环境，装配或自检失败退回拓展声明的终端"。`app/src/main/assets/linux/` 放入 `bin/proot`、`bin/loader`、`lib/libtalloc.so.2`、`lib/libandroid-shmem.so`、`rootfs.tar.gz`、`version.txt`。原先的 busybox 终端拓展 `app/src/main/assets/extensions/coda.terminal` 已删除。
 
 内核侧。`bash-shell-provider.ts` 增加启动器解析与 `prefixArgs`/`entryArgs`；`execution-command.ts` 把 argv 形状显式化成 `ResolvedShellLaunch`，`setResolvedShellLoginMode` 与 `applyResolvedShellCommand` 不再靠 `args[0] === "-c"` 反推；`node-execution-adapter-process.ts` 对启动器包裹的 shell 跳过终端初始化快照；`terminalService.ts` 的 `spawnTerminalProcess` 接受 args，并在容器化启动时清空 `LD_LIBRARY_PATH`。
 
 ## 8. 已定决策
 
-rootfs 预装 git、gh、curl、openssh-client、ca-certificates、bash、tzdata、nano、less、xz，零网络依赖，首次装配不需要联网。
+rootfs 预装 git、gh、curl、openssh-client、ca-certificates、bash、tzdata、nano、less、xz，零网络依赖，首次装配不需要联网；python3 等未随包预装的工具，联网后可在容器内用 `apk add` 安装。
 
 内置 Linux 环境直接替换 busybox 终端拓展，不并存。终端分类不再提供 busybox 终端，`assets/extensions/coda.terminal` 已删除；保留的拓展兜底分支只在装配或自检失败时生效。
 
