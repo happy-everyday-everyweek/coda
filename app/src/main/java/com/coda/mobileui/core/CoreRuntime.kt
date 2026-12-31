@@ -3,18 +3,22 @@ package com.coda.mobileui.core
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.system.Os
 import com.coda.mobileui.ext.Extensions
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileOutputStream
+import java.io.FileNotFoundException
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -60,6 +64,13 @@ class CoreRuntime(
 
     private val startLock = Object()
 
+    // 每代一条写队列。队列与 pending 的登记/退役由 startLock 保护，锁内绝不写管道。
+    private var writeQueue: ThreadPoolExecutor? = null
+    private var healthy = false
+
+    @Volatile
+    private var verifyOnRetry = false
+
     @Volatile
     private var starting = false
 
@@ -97,10 +108,6 @@ class CoreRuntime(
     private val logLock = Object()
     private val logBuf = StringBuilder()
 
-    /** 本次进程是否已经跑过内核自检；见 start() 里的说明。 */
-    @Volatile
-    private var selfChecked = false
-
     @Volatile
     private var logFile: File? = null
 
@@ -136,186 +143,44 @@ class CoreRuntime(
         }
     }
 
-    /**
-     * 复用前的低成本核对：清单里每一项都要在、且大小对得上。
-     *
-     * 只看 `.ready` 与 zcode 的话，用户清掉 `lib/` 或写入中断留下半截文件时，
-     * 内核会被直接启动进损坏状态。这里不做全量 sha256——每次启动都读几十 MB
-     * 代价太大；存在性与大小足以挡住「缺文件 / 半截文件」这两类真实故障。
-     *
-     * @return null 表示可以复用；否则是不能复用的原因。
-     */
-    private fun reuseBlocker(manifest: Map<String, Pair<Long, String>>): String? {
-        for ((name, expected) in manifest) {
-            val file = File(coreDir, name)
-            if (!file.isFile) return "$name 缺失"
-            if (file.length() != expected.first) {
-                return "$name 大小 ${file.length()} 与清单 ${expected.first} 不符"
+    /** 清单来自签名 APK；不能用解析成功的半份清单验收整套载荷。 */
+    private val payloadManifest by lazy {
+        val names = mutableSetOf("zcode", "zcode.cjs", "node", "rg", "provider/zcode-builtin.json")
+
+        fun libraries(path: String) {
+            for (entry in ctx.assets.list("core/$path").orEmpty()) {
+                if (".so" in entry) names += "$path/$entry" else libraries("$path/$entry")
             }
         }
-        return null
-    }
-
-    /** 解包内置载荷（幂等）。 */
-    fun ensureExtracted(): Boolean {
-        if (!::coreDir.isInitialized) initDirs()
-        val marker = File(coreDir, ".ready")
-        val bin = File(coreDir, "zcode")
-        val builtin = File(coreDir, "provider/zcode-builtin.json")
-        val manifest = payloadManifest
-        val stamp = payloadStamp(manifest)
-        val declared = manifest["zcode"]
-        // 清单里每一项都要核对：只看 .ready 与 zcode 的话，lib/ 被清掉或写半截时
-        // 内核会被启动进损坏状态，而且不会重新解包。
-        val blocker = reuseBlocker(manifest)
-        // 清单为空说明读取失败（见 readPayloadManifest），此时无法校验任何文件，
-        // 必须重新解包，而不是凭裸 MARKER 复用可能残缺的旧结果。
-        val reuse =
-            manifest.isNotEmpty() &&
-                blocker == null &&
-                runCatching { marker.readText().trim() }.getOrNull() == stamp &&
-                bin.isFile && bin.length() > 10_000_000L && builtin.isFile &&
-                (declared == null || declared.first == bin.length())
-        if (blocker != null) log("载荷不完整，重新解包：$blocker")
-        if (reuse) {
-            log(
-                "载荷解包结果复用：戳记=$stamp，内核二进制=${bin.length()}B" +
-                    (declared?.let { "，清单声明=${it.first}B" } ?: "，清单无 zcode 条目"),
-            )
-            return true
-        }
-
-        log("开始解包内置载荷，首次约需 1-2 分钟...")
-        repeat(2) { attempt ->
-            deleteRecursive(coreDir)
-            coreDir.mkdirs()
+        libraries("lib")
+        check("lib/libz.so.1" in names)
+        val manifest =
             try {
-                copyAssetDir("core", coreDir)
-            } catch (t: Throwable) {
-                log("!! 解包失败: $t")
-                return false
+                ctx.assets.open(PAYLOAD_MANIFEST)
+            } catch (_: FileNotFoundException) {
+                null
             }
-            chmodTree(coreDir)
-            val bad = verifyPayload(manifest)
-            if (bad == null) {
-                marker.writeText(stamp)
-                log("解包完成：戳记=$stamp，内核二进制=${bin.length()}B")
-                return true
-            }
-            log("!! 第 ${attempt + 1} 次解包校验未通过：$bad")
-        }
-        log("!! 载荷校验始终未通过，内核无法启动，需要重装应用以重新解包")
-        return false
-    }
-
-    /**
-     * 载荷清单：记录各载荷文件的大小与 sha256。
-     *
-     * 用它判断 files/core 里的解包结果是否就是当前 APK 携带的那一份。载荷重建过，或者上一版
-     * 解包出来的文件不完整，都会在这里被发现并重新解包，不会拿着旧二进制或半截文件去启动内核。
-     */
-    private val payloadManifest: Map<String, Pair<Long, String>> by lazy { readPayloadManifest() }
-
-    private fun readPayloadManifest(): Map<String, Pair<Long, String>> =
-        try {
-            ctx.assets
-                .open(PAYLOAD_MANIFEST)
-                .use { input ->
-                    String(input.readBytes(), Charsets.UTF_8)
-                }.lineSequence()
-                .mapNotNull { line ->
-                    val parts = line.trim().split(' ').filter { it.isNotEmpty() }
-                    val size = parts.getOrNull(1)?.toLongOrNull()
-                    if (parts.size >= 3 && size != null) parts[0] to (size to parts[2].lowercase()) else null
-                }.toMap()
-        } catch (t: Throwable) {
-            // 不能把读取失败当成「空清单」静默放行：空清单会让戳记退化成裸 MARKER，
-            // reuseBlocker/verifyPayload 的循环也全部空转，缺文件或半截文件会被当成
-            // 校验通过而直接复用。这里如实记日志，并由 ensureExtracted 在清单不可用时
-            // 强制重新解包（从当前 APK 重新拷贝），而不是复用可能残缺的旧结果。
-            log("!! 载荷清单读取失败，将强制重新解包: $t")
-            emptyMap()
-        }
-
-    /** 解包标记：清单内容一变，标记跟着变，上一版的解包结果自然失效。 */
-    private fun payloadStamp(manifest: Map<String, Pair<Long, String>>): String {
-        if (manifest.isEmpty()) return MARKER
-        val text =
-            manifest.entries
-                .sortedBy { it.key }
-                .joinToString("\n") { "${it.key} ${it.value.first} ${it.value.second}" }
-        val hex =
-            MessageDigest
-                .getInstance("SHA-256")
-                .digest(text.toByteArray(Charsets.UTF_8))
-                .joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
-        return "$MARKER-${hex.take(16)}"
-    }
-
-    /** 校验解包结果与清单是否一致；全部一致返回 null，否则返回第一处不一致。 */
-    private fun verifyPayload(manifest: Map<String, Pair<Long, String>>): String? {
-        for ((name, expected) in manifest) {
-            val file = File(coreDir, name)
-            if (!file.isFile) return "$name 缺失"
-            if (file.length() != expected.first) {
-                return "$name 大小 ${file.length()} 与清单 ${expected.first} 不符"
-            }
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buffer = ByteArray(1 shl 16)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    digest.update(buffer, 0, read)
+        val files =
+            if (manifest != null) {
+                manifest.bufferedReader().useLines { parsePayloadManifest(it, names) }
+            } else {
+                // 直接从源码构建的 APK 可能没有生成 payload.txt；不要每次冷启动都读完所有资产。
+                localPayloadManifest(File(ctx.cacheDir, "core-payload.txt"), File(ctx.applicationInfo.sourceDir), names) {
+                    ctx.assets.open("core/$it")
                 }
             }
-            val actual =
-                digest
-                    .digest()
-                    .joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
-            if (actual != expected.second) return "$name 内容摘要不符"
-        }
-        return null
+        check(files.getValue("zcode").first > 10_000_000L)
+        files
     }
 
-    private fun copyAssetDir(
-        assetPath: String,
-        dest: File,
-    ) {
-        val am = ctx.assets
-        val children = am.list(assetPath)
-        if (children == null || children.isEmpty()) {
-            dest.parentFile?.mkdirs()
-            am.open(assetPath).use { input ->
-                FileOutputStream(dest).use { out -> input.copyTo(out, 512 * 1024) }
-            }
-            return
+    fun ensureExtracted(): Boolean {
+        if (!::coreDir.isInitialized) initDirs()
+        return try {
+            CorePayload(coreDir, { ctx.assets.open("core/$it") }, ::log).install(payloadManifest, verifyOnRetry)
+        } catch (e: Exception) {
+            log("!! 载荷清单或解包失败: $e")
+            false
         }
-        if (!dest.exists()) dest.mkdirs()
-        for (child in children.sorted()) {
-            copyAssetDir("$assetPath/$child", File(dest, child))
-        }
-    }
-
-    /** 给整棵目录树加可执行位（0755 的十进制写法，Kotlin 不支持八进制字面量）。 */
-    private fun chmodTree(f: File) {
-        if (f.isDirectory) {
-            f.listFiles()?.forEach { chmodTree(it) }
-            try {
-                Os.chmod(f.absolutePath, 493)
-            } catch (_: Throwable) {
-            }
-        } else {
-            try {
-                Os.chmod(f.absolutePath, 493)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun deleteRecursive(f: File) {
-        if (f.isDirectory) f.listFiles()?.forEach { deleteRecursive(it) }
-        f.delete()
     }
 
     // ---------------------------------------------------------------- 启动/停止
@@ -337,7 +202,7 @@ class CoreRuntime(
                 startSeq.incrementAndGet() to stopGen.get()
             }
         if (launch == null) {
-            // 回调可能同步发送 RPC 并卡在 flush，不能占着 stopCore 启动看门狗所需的锁。
+            // 不持锁回调，避免与 stopCore 的看门狗争锁。
             if (stopping) onResult(false, "核心正在停止，请稍候再启动") else onResult(true, "已在运行")
             return
         }
@@ -389,36 +254,37 @@ class CoreRuntime(
                 // 不是可重试点，recoverPending 设计上永不对它重试——拿它拦启动
                 // 应用就会永远起不来，「请重启应用重试」也永远无效。残局走到
                 // 这里时按正常启动，用户会在界面上看到 rememberNotice 的告知。
-                if (!recovered && BackupRollback.isPendingRetryable(ctx)) {
-                    msg = "上次导入未完成，自动回滚失败；请重启应用重试"
-                } else if (!ensureExtracted()) {
+                check(recovered || !BackupRollback.isPendingRetryable(ctx)) {
+                    "上次导入未完成，自动回滚失败；请重启应用重试"
+                }
+                val linux = LinuxEnv(ctx)
+                val (extracted, linuxReady) =
+                    prepareRuntimeFiles(::ensureExtracted) {
+                        try {
+                            linux.ensureReady { log("[linux] $it") }
+                        } catch (t: Throwable) {
+                            log("!! Linux 环境装配异常: $t")
+                            false
+                        }
+                    }
+                if (!extracted) {
                     msg = "载荷解包失败"
                 } else {
+                    check(stopGen.get() == gen) { "已停止" }
                     val declaredZcode = payloadManifest["zcode"]
                     log(
                         "[core] 内核二进制=" + File(coreDir, "zcode").length() + "B 载荷戳记=" +
-                            runCatching { File(coreDir, ".ready").readText().trim() }.getOrNull() +
+                            runCatching { File(coreDir, ".ready").bufferedReader().use { it.readLine() } }.getOrNull() +
                             " 清单=" + (
                                 declaredZcode?.let { "${it.first}B/${it.second.take(12)}" } ?: "无"
                             ),
                     )
-                    // 每次进程运行只自检一次。用内存标志而不是磁盘标记：磁盘标记会跨安装保留，
-                    // 覆盖安装后就不自检了，正好把最需要的那条结论省掉。
-                    if (!selfChecked) {
-                        selfChecked = true
-                        runSelfCheck(File(coreDir, "zcode"))
-                    }
+                    // 只启动正式服务，首个成功响应即健康证据。额外拉一次 SEA 也会解包 runtime tools。
                     val cmd = listOf(File(coreDir, "zcode").absolutePath, "app-server", "--stdio")
                     val pb = ProcessBuilder(cmd)
                     pb.directory(workDir)
                     pb.redirectErrorStream(false)
                     val env = pb.environment()
-                    env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
-                    env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
-                    env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
-                        File(coreDir, "provider/zcode-builtin.json").absolutePath
-                    env["HOME"] = homeDir.absolutePath
-                    env["TMPDIR"] = tmpDir.absolutePath
                     env["PATH"] = "/system/bin:/system/xbin:/vendor/bin:/product/bin"
                     // 内核二进制带着 Termux 的默认 openssl.cnf 路径，应用无权读取；
                     // 显式指向空配置，避免 OpenSSL 在启动阶段直接退出（code 13）。
@@ -428,14 +294,6 @@ class CoreRuntime(
                     // 终端由内置 Linux 环境提供：随包携带的 PRoot 引导集加 Alpine 根文件系统，
                     // 首次装配完成后，每次开终端只是 execve(proot)。
                     // 装配或自检失败时退回拓展声明的终端，保证终端面板不会因为环境问题整体不可用。
-                    val linux = LinuxEnv(ctx)
-                    val linuxReady =
-                        try {
-                            linux.ensureReady { log("[linux] $it") }
-                        } catch (t: Throwable) {
-                            log("!! Linux 环境装配异常: $t")
-                            false
-                        }
                     if (linuxReady) {
                         linux.syncGitHubCredentials()
                         for ((key, value) in linux.env()) env[key] = value
@@ -460,6 +318,13 @@ class CoreRuntime(
                     // "CANNOT LINK EXECUTABLE ... library libz.so.1 not found" 退出（#880）。
                     // 终端进程的清理由 LinuxEnv.builder()/probe() 各自负责，不依赖这里。
                     env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
+                    env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
+                    env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
+                    env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
+                        File(coreDir, "provider/zcode-builtin.json").absolutePath
+                    env["HOME"] = homeDir.absolutePath
+                    env["TMPDIR"] = tmpDir.absolutePath
+                    verifyOnRetry = true
                     val p = pb.start()
                     launched = p
                     // 发布进程与 stopCore 互斥：否则本线程可能在 stopCore 清掉引用之后
@@ -467,6 +332,9 @@ class CoreRuntime(
                     val published =
                         synchronized(startLock) {
                             if (stopGen.get() == gen) {
+                                // 上代可能已死但 wait 线程尚未处理，不能让它的队列或回调跨代。
+                                retireWriter("核心进程已退出")
+                                healthy = false
                                 process = p
                                 writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
                                 true
@@ -493,13 +361,13 @@ class CoreRuntime(
                                 } catch (_: Throwable) {
                                     -1
                                 }
-                            val isCurrent = process === p
-                            if (isCurrent) {
-                                process = null
-                                writer = null
-                                // 退出时把在途请求全部失败，否则调用方永久停在加载中。
-                                failAllPending("核心进程已退出")
-                            }
+                            val isCurrent =
+                                synchronized(startLock) {
+                                    if (process !== p) return@synchronized false
+                                    process = null
+                                    retireWriter("核心进程已退出")
+                                    true
+                                }
                             log(
                                 "[core] 进程退出，" + describeExit(code) +
                                     if (isCurrent) "" else "（非当前进程，忽略）",
@@ -525,12 +393,11 @@ class CoreRuntime(
                             dying = leaked
                             if (process === leaked) {
                                 process = null
-                                writer = null
+                                retireWriter("核心启动失败")
                             }
                         }
                         leaked.destroy()
                         if (leaked.isAlive) leaked.destroyForcibly()
-                        failAllPending("核心启动失败")
                     }
                 }
             } finally {
@@ -569,7 +436,7 @@ class CoreRuntime(
                 val cur = process
                 process = null
                 val curWriter = writer
-                writer = null
+                retireWriter("核心已停止")
                 // 引用已清空但进程可能还活着：记下来，start() 在它退干净前不拉新进程。
                 if (cur != null) dying = cur
                 cur to curWriter
@@ -588,8 +455,6 @@ class CoreRuntime(
         // 却还占着资源，随后的 start() 就会拉起第二个内核。这里起一条看门狗线程
         // 等它退出，超时升级 destroyForcibly；不阻塞调用线程（stopCore 会从主线程调用）。
         if (p != null) {
-            // 与自检超时共用同一个量级：停止看门狗没有自己的常量，别引用不存在的
-            // STOP_TIMEOUT_MS（编译错误）。
             val stopTimeoutMs = 10_000L
             Thread({
                 try {
@@ -606,9 +471,6 @@ class CoreRuntime(
                 }
             }, "zcore-stop-watchdog").start()
         }
-        // 进程已停，所有在途请求都不会再有响应；不失败它们，调用方的
-        // refreshing/loading 标志会永久停在 true。
-        failAllPending("核心已停止")
         // OCR #819：LogSink 的 worker 只在 close() 时退出——不关就每个实例漏一条
         // 常驻线程，且缓冲里最后几千行（正是崩溃诊断）随进程死掉丢失。
         // stopCore 必须关旧 sink；logFile 一并复位，重启后能开新文件。
@@ -622,8 +484,14 @@ class CoreRuntime(
         runCatching { sink?.close() }
     }
 
-    /** 把全部在途请求以失败回调结束并清空，避免 UI 永久等待。 */
-    private fun failAllPending(reason: String) {
+    /** 只在 startLock 内调用。清队列但不等待旧 flush，由 stopCore 看门狗负责终止进程。 */
+    private fun retireWriter(reason: String) {
+        writer = null
+        writeQueue?.run {
+            queue.clear()
+            shutdown()
+        }
+        writeQueue = null
         for (id in pending.keys.toList()) failPending(id, reason)
     }
 
@@ -634,64 +502,6 @@ class CoreRuntime(
         val cb = pending.remove(id) ?: return
         val error = JSONObject().put("message", reason)
         mainHandler.post { cb(false, JSONObject().put("error", error)) }
-    }
-
-    // ---------------------------------------------------------------- 自检
-
-    /**
-     * 内核自检：单独跑一次 `--version`，把退出码与输出记进日志。
-     *
-     * node 若扫不到自己的 SEA blob，会在这一步就无声地被信号杀死（退出码 139），
-     * 与后面 app-server 阶段的崩在日志里区分开：有信号的是自检，没信号还起不来的是另一回事。
-     */
-    private fun runSelfCheck(binary: File) {
-        val started = System.currentTimeMillis()
-        try {
-            val pb = ProcessBuilder(binary.absolutePath, "--version")
-            pb.directory(workDir)
-            pb.redirectErrorStream(true)
-            val env = pb.environment()
-            env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
-            env["HOME"] = homeDir.absolutePath
-            env["TMPDIR"] = tmpDir.absolutePath
-            env["PATH"] = "/system/bin:/system/xbin:/vendor/bin:/product/bin"
-            env["OPENSSL_CONF"] = "/dev/null"
-            val process = pb.start()
-            // 读输出必须放后台：readText 会一直阻塞到进程退出，若内核在这一步挂住
-            // （等输入、死锁），启动线程就永久停在这里，界面停在「启动中」。
-            val holder = arrayOf("")
-            val reader =
-                Thread {
-                    holder[0] =
-                        runCatching {
-                            process.inputStream.bufferedReader().use { it.readText() }
-                        }.getOrDefault("")
-                }.apply { isDaemon = true }
-            reader.start()
-            val finished = process.waitFor(SELF_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                // 只发 SIGTERM 时卡在系统调用里的内核会活下来（OCR low #827）：
-                // 与 LinuxEnv.exec 同一套「先礼后兵」，日志也要如实反映结果。
-                process.destroy()
-                val gone = runCatching { process.waitFor(500, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-                if (!gone) runCatching { process.destroyForcibly() }
-                log(
-                    if (gone) {
-                        "[core] 自检超时（${SELF_CHECK_TIMEOUT_MS}ms），已终止子进程"
-                    } else {
-                        "[core] 自检超时（${SELF_CHECK_TIMEOUT_MS}ms），SIGTERM 无响应，已强制终止"
-                    },
-                )
-            }
-            runCatching { reader.join(500) }
-            val code = if (finished) process.exitValue() else -1
-            log(
-                "[core] 自检 --version：" + describeExit(code) + "，耗时 " +
-                    (System.currentTimeMillis() - started) + "ms，输出=" + holder[0].trim().take(160),
-            )
-        } catch (e: Exception) {
-            log("!! 自检异常: $e")
-        }
     }
 
     // ---------------------------------------------------------------- 帧收发
@@ -710,6 +520,7 @@ class CoreRuntime(
                         continue
                     }
                     try {
+                        if (process !== p) break
                         handleFrame(obj)
                     } catch (t: Throwable) {
                         log("!! 帧处理异常: $t")
@@ -749,7 +560,16 @@ class CoreRuntime(
                 // id 不一定是数字：字符串 id 用 optInt 解析会落到兜底值，与 pending 的 key
                 // 对不上，回调永不触发、条目永久泄漏。统一按归一化后的字符串 key 关联。
                 val key = RpcFrame.idKey(obj.opt("id"))
-                val cb = key?.let { pending.remove(it) }
+                val cb =
+                    synchronized(startLock) {
+                        val callback = key?.let { pending.remove(it) }
+                        if (callback != null && !healthy && obj.has("result") && !RpcFrame.isError(obj)) {
+                            healthy = true
+                            verifyOnRetry = false
+                            log("[core] app-server 已收到首个成功响应")
+                        }
+                        callback
+                    }
                 if (cb != null) {
                     // 按「字段存在且非 null」判成败，不按「能否解析成 JSONObject」：
                     // 非对象的 error 之前会被当成 null，失败响应被伪装成成功。
@@ -804,11 +624,15 @@ class CoreRuntime(
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             return handler.onInteractiveReverse(id, method, params)
         }
-        val result = java.util.concurrent.atomic.AtomicBoolean(false)
+        val result =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
         val latch = java.util.concurrent.CountDownLatch(1)
         // OCR #819：超时后默认应答已经发出，迟到的 runnable 不能再调宿主——
         // 否则会对同一 id 再弹一次权限框/再缓存一份 pending，用户决策变成第二帧应答。
-        val expired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val expired =
+            java.util.concurrent.atomic
+                .AtomicBoolean(false)
         val task =
             Runnable {
                 if (expired.get()) return@Runnable
@@ -832,9 +656,6 @@ class CoreRuntime(
         }
         return settled && result.get()
     }
-
-    /** 等宿主处理交互式反向请求的上限：超时后走默认应答，不堵死 reader 线程。 */
-
 
     /** 已知反向请求的默认应答（与桌面端一致）。 */
     fun defaultReverseResult(method: String): JSONObject? =
@@ -966,34 +787,75 @@ class CoreRuntime(
     ): RpcSubmission {
         val w = writer ?: return RpcSubmission.NOT_SENT
         val id = nextId.getAndIncrement()
-        // id 就是本地自增的 Int（OCR low #827）：直接用它做键，不必再走 idKey 的
-        // Number 归一化，也就不需要非空断言。
         val key = id.toString()
-        if (cb != null) pending.register(key, timeoutMs, cb)
-        writeFrame(JSONObject().put("id", id).put("method", method).put("params", params), w, key)
+        // JSONObject 可由调用方继续修改；入队前冻结帧，写入与 flush 只在后台执行。
+        val frame =
+            JSONObject()
+                .put("id", id)
+                .put("method", method)
+                .put("params", params)
+                .toString()
+        synchronized(startLock) {
+            if (writer !== w) return RpcSubmission.NOT_SENT
+            // 普通请求洪峰时仍给权限/交互式反向应答留出位置。
+            if ((writeQueue?.queue?.remainingCapacity() ?: WRITE_CAPACITY) <= REVERSE_RESERVE) return RpcSubmission.NOT_SENT
+            if (cb != null) pending.register(key, timeoutMs ?: RPC_TIMEOUT_MS, cb)
+            if (!enqueue(w, frame, if (cb != null) key else null)) {
+                // 只有未交给写线程、且还未发生超时回调时，才可承诺 NOT_SENT。
+                if (cb == null || pending.remove(key) != null) return RpcSubmission.NOT_SENT
+            }
+        }
         return RpcSubmission.ATTEMPTED
     }
 
-    private fun writeFrame(
-        obj: JSONObject,
-        w: OutputStreamWriter? = writer,
-        requestId: String? = null,
-    ) {
-        if (w == null) {
-            failAllPending("核心未运行，请求未发送")
-            return
+    private fun writeFrame(obj: JSONObject) {
+        val w = writer ?: return
+        val frame = obj.toString()
+        synchronized(startLock) {
+            if (writer === w && !enqueue(w, frame, null)) log("!! 写队列已满，反向应答未发送")
         }
-        try {
-            synchronized(w) {
-                w.write(obj.toString())
-                w.write("\n")
-                w.flush()
+    }
+
+    private fun enqueue(
+        w: OutputStreamWriter,
+        frame: String,
+        key: String?,
+    ): Boolean {
+        val queue =
+            writeQueue ?: ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(WRITE_CAPACITY),
+                java.util.concurrent.ThreadFactory { Thread(it, "zcore-in").apply { isDaemon = true } },
+            ).also {
+                it.allowCoreThreadTimeOut(true)
+                writeQueue = it
             }
-        } catch (t: Throwable) {
-            log("!! 发送失败: $t")
-            // 停机不再等 flush；旧管道的延迟异常不能把新内核的请求也清掉。
-            val reason = "写请求失败：${t.message ?: t.javaClass.simpleName}"
-            if (writer === w) failAllPending(reason) else requestId?.let { failPending(it, reason) }
+        return try {
+            queue.execute {
+                // 还没轮到就已经超时/退出的请求不能再发送，尤其是 create、send 等副作用请求。
+                if (writer !== w || (key != null && !pending.isWaiting(key))) return@execute
+                try {
+                    w.write(frame)
+                    w.write("\n")
+                    w.flush()
+                } catch (t: Throwable) {
+                    log("!! 发送失败: $t")
+                    // 已尝试的帧可能只写了一半，不重试，不让损坏管道再收请求。
+                    val broken =
+                        synchronized(startLock) {
+                            if (writer !== w) return@execute
+                            retireWriter("写请求失败：${t.message ?: t.javaClass.simpleName}")
+                            process
+                        }
+                    runCatching { broken?.destroyForcibly() }
+                }
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
         }
     }
 
@@ -1023,7 +885,7 @@ class CoreRuntime(
         }
         logWriter = LogSink(f).also { it.start() }
         log("[log] 日志文件: ${f.absolutePath}")
-        log("[log] 应用版本 ${appVersion()}，载荷标记 $MARKER")
+        log("[log] 应用版本 ${appVersion()}，载荷标记 ${CorePayload.MARKER}")
     }
 
     /** 版本名与 versionCode。装错包时，这一行就能看出来，不必再比对行为猜版本。 */
@@ -1070,23 +932,15 @@ class CoreRuntime(
     fun logSnapshot(): String = synchronized(logLock) { logBuf.toString() }
 
     companion object {
-        /** 自检最多等这么久：内核在这步挂住时，不能让启动线程无限等下去。 */
-        private const val SELF_CHECK_TIMEOUT_MS = 10_000L
+        private const val RPC_TIMEOUT_MS = 120_000L
+        private const val WRITE_CAPACITY = 128
+        private const val REVERSE_RESERVE = 8
 
-        /** 交互式代理回执的等待上限；与自检超时同一组常量（OCR low #827）。 */
+        /** 交互式代理回执的等待上限。 */
         private const val INTERACTIVE_DELEGATE_TIMEOUT_MS = 120_000L
 
         /** 交互式应答归属表的上限：超过后清掉已应答条目，避免长期驻留。 */
         private const val INTERACTIVE_CLAIM_KEEP = 256
-
-        /**
-         * 解包标记前缀。清单内容一变，标记跟着变，上一版的解包结果自然失效。
-         *
-         * 前缀本身在需要强制重解包时手动递增：m6 那批包不带载荷清单，解包标记只会是裸的 m6，
-         * 新旧包之间看不出差别，设备上很容易继续跑旧解出来的内核二进制（症状就是启动即被信号杀死）。
-         * 提到 m7 后，之前所有解包结果一律失效，装上新包必然重解一次。
-         */
-        private const val MARKER = "m7"
 
         /** 载荷清单：由 tools/build-core-payload.sh 生成，记录各载荷文件的大小与摘要。 */
         private const val PAYLOAD_MANIFEST = "core/payload.txt"
@@ -1114,6 +968,199 @@ class CoreRuntime(
                     else -> ""
                 }
             return if (name.isEmpty()) "退出码=$code" else "退出码=$code，被 $name 终止"
+        }
+    }
+}
+
+/** 两套独立目录只共享启动事务。即使主分支失败/被中断也必须等装配线程退出再放行备份。 */
+internal fun prepareRuntimeFiles(
+    core: () -> Boolean,
+    linux: () -> Boolean,
+): Pair<Boolean, Boolean> {
+    check(BackupTransaction.gate.isHeldByCurrentThread)
+    val task = FutureTask { linux() }
+    val worker = thread(name = "zcore-linux", isDaemon = true) { task.run() }
+    val extracted =
+        try {
+            core()
+        } finally {
+            var interrupted = false
+            while (worker.isAlive) {
+                try {
+                    worker.join()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    return extracted to task.get()
+}
+
+internal fun InputStream.payloadFingerprint(): Pair<Long, String> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(64 * 1024)
+    var size = 0L
+    while (true) {
+        val count = read(buffer)
+        if (count < 0) break
+        digest.update(buffer, 0, count)
+        size += count
+    }
+    return size to digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+}
+
+private fun parsePayloadManifest(
+    lines: Sequence<String>,
+    names: Set<String>,
+): Map<String, Pair<Long, String>> {
+    val files = mutableMapOf<String, Pair<Long, String>>()
+    for (line in lines.filter { it.isNotBlank() }) {
+        val fields = line.trim().split(' ')
+        require(fields.size == 3 && fields[0] !in files)
+        val size = fields[1].toLong()
+        require(size > 0 && fields[2].matches(Regex("[a-fA-F0-9]{64}")))
+        files[fields[0]] = size to fields[2].lowercase()
+    }
+    check(files.keys == names)
+    return files
+}
+
+/** 仅用于无内置清单的本地包。缓存绑定安装路径及 APK 元数据，截断、损坏或换包后从 APK 重算。 */
+internal fun localPayloadManifest(
+    cache: File,
+    apk: File,
+    names: Set<String>,
+    open: (String) -> InputStream,
+): Map<String, Pair<Long, String>> {
+    val identity = "${apk.absolutePath} ${apk.length()} ${apk.lastModified()}"
+
+    fun checksum(body: String) = "$identity\n$body".byteInputStream().payloadFingerprint().second
+    if (apk.isFile && cache.isFile && cache.length() <= 64 * 1024) {
+        runCatching {
+            val text = cache.readText()
+            val body = text.substringAfter('\n')
+            if (checksum(body) == text.substringBefore('\n')) return parsePayloadManifest(body.lineSequence(), names)
+        }
+    }
+    val files = names.associateWith { name -> open(name).use { it.payloadFingerprint() } }
+    val body = files.entries.joinToString("\n") { (name, info) -> "$name ${info.first} ${info.second}" }
+    // 缓存不可写不影响本次安装。中途退出留下的半份清单不会通过 checksum。
+    runCatching { cache.writeText("${checksum(body)}\n$body") }
+    return files
+}
+
+/** 每个文件独立版本化；只有已从磁盘读回并通过 SHA-256 的文件才可获得复用记录。 */
+internal class CorePayload(
+    private val root: File,
+    private val open: (String) -> InputStream,
+    private val log: (String) -> Unit,
+    private val markerName: String = ".ready",
+) {
+    companion object {
+        const val MARKER = "m8"
+        private val RECORD = Regex("""[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)* [0-9]+ [0-9a-f]{64} [0-9]+""")
+    }
+
+    private val marker = File(root, markerName)
+    private val canonicalRoot by lazy { root.canonicalFile }
+
+    private fun records(): List<String> {
+        if (!marker.isFile || marker.length() > 64 * 1024) return emptyList()
+        val lines = marker.readLines()
+        if (lines.firstOrNull() != MARKER) return emptyList()
+        return lines.drop(1).filter { RECORD.matches(it) && safeName(it.substringBefore(' ')) }
+    }
+
+    private fun record(
+        name: String,
+        expected: Pair<Long, String>,
+        file: File,
+    ) = "$name ${expected.first} ${expected.second} ${file.lastModified()}"
+
+    /** 装配锁外的只读快速路径，绝不在这里修改文件。 */
+    fun isCurrent(manifest: Map<String, Pair<Long, String>>): Boolean {
+        val previous = records().toSet()
+        return manifest.isNotEmpty() &&
+            manifest.all { (name, expected) ->
+                val file = target(name)
+                file.isFile && file.canExecute() && file.length() == expected.first && record(name, expected, file) in previous
+            }
+    }
+
+    fun install(
+        manifest: Map<String, Pair<Long, String>>,
+        verifyAll: Boolean = false,
+    ): Boolean {
+        return try {
+            require(manifest.isNotEmpty())
+            val previous = records()
+            val entries = previous.toSet()
+            val updated = mutableListOf<String>()
+            for ((name, expected) in manifest) {
+                require(expected.first > 0 && expected.second.length == 64)
+                val file = target(name)
+                val verified =
+                    file.isFile && file.length() == expected.first &&
+                        (
+                            (!verifyAll && record(name, expected, file) in entries) ||
+                                file.inputStream().use { it.payloadFingerprint() } == expected
+                        )
+                if (!verified && !replace(file, name, expected)) return false
+                if (!file.canExecute()) check(file.setExecutable(true, false))
+                updated += record(name, expected, file)
+            }
+            // 只删除旧清单明确管理、此版本已移除的文件，绝不递归清空 core/。
+            for (record in previous) {
+                val name = record.substringBefore(' ')
+                if (markerName == ".ready" && name !in manifest) {
+                    val obsolete = target(name)
+                    check(!obsolete.isFile || obsolete.delete())
+                }
+            }
+            if (previous != updated) {
+                val tmp = File(root, "$markerName.tmp")
+                tmp.delete()
+                tmp.writeText(updated.joinToString("\n", prefix = "$MARKER\n"))
+                check(tmp.renameTo(marker))
+            }
+            true
+        } catch (e: Exception) {
+            log("!! 载荷解包失败: $e")
+            false
+        }
+    }
+
+    private fun safeName(name: String) = name.split('/').all { it.isNotEmpty() && !it.startsWith('.') }
+
+    private fun target(name: String): File {
+        require(safeName(name))
+        val file = File(root, name)
+        check(file.canonicalFile == File(canonicalRoot, name))
+        return file
+    }
+
+    private fun replace(
+        file: File,
+        name: String,
+        expected: Pair<Long, String>,
+    ): Boolean {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, ".${file.name}.tmp")
+        tmp.delete()
+        try {
+            repeat(2) {
+                log("释放载荷：$name")
+                open(name).use { input -> tmp.outputStream().use { input.copyTo(it, 512 * 1024) } }
+                if (tmp.length() == expected.first && tmp.inputStream().use { it.payloadFingerprint() } == expected) {
+                    check(tmp.setExecutable(true, false) && tmp.renameTo(file))
+                    return true
+                }
+                log("!! $name 大小或摘要校验失败")
+            }
+            return false
+        } finally {
+            tmp.delete()
         }
     }
 }

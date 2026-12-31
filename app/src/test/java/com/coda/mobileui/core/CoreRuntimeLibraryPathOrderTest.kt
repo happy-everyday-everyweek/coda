@@ -107,6 +107,23 @@ class CoreRuntimeLibraryPathOrderTest {
     }
 
     @Test
+    fun `only the real app server starts SEA and it uses the app storage and data roots`() {
+        val code = code(requireNotNull(source("app/src/main/java/com/coda/mobileui/core/CoreRuntime.kt")))
+        assertTrue("--version also unpacks the SEA tools", !code.contains("\"--version\""))
+        val body = code.substring(requireNotNull(functionBody(code, "fun start(")))
+        assertTrue(body.contains("\"app-server\", \"--stdio\""))
+        for ((name, path) in mapOf(
+            "ZCODE_STORAGE_DIR" to "storageDir",
+            "ZCODE_DATA_BASE_DIR" to "dataDir",
+            "HOME" to "homeDir",
+            "TMPDIR" to "tmpDir",
+        )) {
+            val assignment = body.indexOf("env[\"$name\"] = $path.absolutePath")
+            assertTrue(name, assignment in 0 until body.indexOf("pb.start()"))
+        }
+    }
+
+    @Test
     fun `LD_LIBRARY_PATH 在合并终端环境之后设置`() {
         val text = source("app/src/main/java/com/coda/mobileui/core/CoreRuntime.kt")
         assumeTrue("找不到 CoreRuntime.kt 源码，跳过源码级守卫", text != null)

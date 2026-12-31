@@ -17,7 +17,9 @@ internal class PendingRpc(
     )
 
     private val entries = ConcurrentHashMap<String, Entry>()
-    val keys get() = entries.keys
+    val keys: Set<String> get() = entries.keys
+
+    fun isWaiting(id: String): Boolean = entries.containsKey(id)
 
     fun register(
         id: String,
