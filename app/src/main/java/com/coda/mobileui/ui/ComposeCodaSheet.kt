@@ -39,7 +39,9 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -640,11 +642,8 @@ class ComposeCodaSheet(
         // 应用是 edge-to-edge，Android 11 起 adjustResize 不再缩小窗口，键盘弹起时
         // 必须自己把整张卡片抬到 IME 上面。
         val insetsDensity = LocalDensity.current
-        val imeBottom = WindowInsets.ime.getBottom(insetsDensity)
-        val navBottom = WindowInsets.navigationBars.getBottom(insetsDensity)
         // statusBars 类型的 inset 只有 top 分量（getBottom 恒为 0）：取 getTop 才能正确避让状态栏。
         val safeTop = WindowInsets.statusBars.getTop(insetsDensity)
-        val density = insetsDensity
 
         if (!visible && overlay == null) return
 
@@ -680,11 +679,13 @@ class ComposeCodaSheet(
                 onDismissRequest = { dismiss() },
             )
             // 面板：底部对齐，底下让出键盘高度。
+            // Edge-to-edge 下 IME 通常包含导航栏，但分屏/短屏设备并不总是如此；
+            // 统一扣除两者的较大值，避免页脚落在导航栏或键盘后面。
             Box(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .padding(bottom = with(density) { imeBottom.toDp() }),
+                        .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
             ) {
                 // 面板本身不随换页重建；只让 AnimatedContent 按 navKey 切换内容与过渡。
                 SheetPanel(
@@ -692,7 +693,6 @@ class ComposeCodaSheet(
                     spec = spec,
                     compact = compact,
                     dock = dock,
-                    navBottomPx = navBottom,
                     safeTopPx = safeTop,
                     onDismissRequest = { dismiss() },
                     invoke = { block -> if (isShowing) block(this@ComposeCodaSheet) },
@@ -774,7 +774,6 @@ class ComposeCodaSheet(
         spec: PageSpec,
         compact: Boolean,
         dock: DockState,
-        navBottomPx: Int,
         safeTopPx: Int,
         onDismissRequest: () -> Unit,
         invoke: (ComposeCodaSheet.() -> Unit) -> Unit,
@@ -799,15 +798,20 @@ class ComposeCodaSheet(
             val minPx = cardPx * 0.42f
             val spanPx = (fullPx - cardPx).coerceAtLeast(1f)
             val fullDp = fullPx / density.density
+            // IME/分屏后可用高度很小时，半屏/紧凑卡片都会把正文压成零高；
+            // 直接切换为全高面板，正文继续滚动且至少能显示一项输入。
+            val usableDp = (fullPx - safeTopPx) / density.density
+            val shortScreen = usableDp < 500f * density.fontScale.coerceAtLeast(1f) || maxWidth < 320.dp
+            val layoutCompact = compact && !shortScreen
             val dockProgress = dock.dockProgress
+            val visualDockProgress = if (shortScreen) 1f else dockProgress
             val shape =
-                RoundedCornerShape(panelCornerDp(cornerBaseDp, dockProgress, compact))
-            val gapDp = panelGapDp(dockProgress, compact)
+                RoundedCornerShape(panelCornerDp(cornerBaseDp, visualDockProgress, layoutCompact))
+            val gapDp = panelGapDp(visualDockProgress, layoutCompact)
             val topSafeDp = with(density) { (safeTopPx + dp(4f)).toDp() }
-            val footerBottomDp = with(density) { (dp(24f) + navBottomPx * dockProgress).toDp() }
             // 拖拽挂把手区（把手行 + 头部操作行），与旧 CodaSheet 的 dragArea 一致。
             val dragModifier =
-                Modifier.pointerInput(compact, fullPx, cardPx) {
+                Modifier.pointerInput(compact, shortScreen, fullPx, cardPx) {
                     var dragY = 0f
                     var startTrans = 0f
                     var startH = 0f
@@ -821,7 +825,7 @@ class ComposeCodaSheet(
                             dock.interrupt()
                             dragY = 0f
                             startTrans = dock.dragOffset
-                            startH = if (compact) 0f else cardPx + spanPx * dock.dockProgress - startTrans
+                            startH = if (compact || shortScreen) 0f else cardPx + spanPx * dock.dockProgress - startTrans
                             lastH = startH
                             val now = SystemClock.uptimeMillis()
                             prevRawY = 0f
@@ -833,7 +837,7 @@ class ComposeCodaSheet(
                             change.consume()
                             // 面板本身会随手指移动，不能把新旧两帧的局部 y 直接相减。
                             dragY += amount
-                            if (compact) {
+                            if (compact || shortScreen) {
                                 // 紧凑模式：仅向下拖（关），向上阻尼。
                                 var t = startTrans + dragY
                                 if (t < 0f) t = t * 0.3f
@@ -862,7 +866,7 @@ class ComposeCodaSheet(
                                     .let { if (now - lastMoveAt > 80L) 0f else it }
                             val flingDown = vy > flingThreshold * 1.1f
                             val flingUp = vy < -flingThreshold * 1.1f
-                            if (compact) {
+                            if (compact || shortScreen) {
                                 if (compactShouldDismiss(dock.dragOffset, flingDown, ::dp)) {
                                     onDismissRequest()
                                 } else {
@@ -896,10 +900,10 @@ class ComposeCodaSheet(
                         // 透传给下层同级 Scrim 的 clickable，点卡片正文就把整张卡片关了（OCR high）。
                         .pointerInput(Unit) { detectTapGestures { } }
                         .then(
-                            if (compact) {
+                            if (layoutCompact) {
                                 Modifier.heightIn(max = compactMaxHeightDp(fullDp))
                             } else {
-                                Modifier.height(panelHeightDp(fullDp, dockProgress, compact = false))
+                                Modifier.height(panelHeightDp(fullDp, visualDockProgress, compact = false))
                             },
                         ).graphicsLayer {
                             // 取实测面板高度，全屏退出也能完全滑出，紧凑卡片不再从半屏外飞入。
@@ -908,18 +912,28 @@ class ComposeCodaSheet(
                         },
                 shape = shape,
                 color = BottomSheetDefaults.ContainerColor,
-                shadowElevation = BottomSheetDefaults.Elevation * (1f - dockProgress),
+                shadowElevation = BottomSheetDefaults.Elevation * (1f - visualDockProgress),
             ) {
-                Column(if (compact) Modifier.fillMaxWidth() else Modifier.fillMaxSize()) {
+                // 短屏只有一个有界滚动区，连标题、操作与页脚一起滚动；否则固定区域会先
+                // 吃光高度，正文的 weight(1f) 只能分到 0。切换时保持正文在同一个组合位置。
+                val panelModifier =
+                    when {
+                        shortScreen -> Modifier.fillMaxSize().padding(top = topSafeDp).verticalScroll(rememberScrollState())
+                        layoutCompact -> Modifier.fillMaxWidth()
+                        else -> Modifier.fillMaxSize()
+                    }
+                Column(panelModifier) {
                     // 拖拽区：把手行 + 可选头部操作行。
                     Column(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .then(dragModifier)
-                                .padding(top = if (compact) 0.dp else topSafeDp * dockProgress),
+                                .then(if (shortScreen) Modifier else dragModifier)
+                                .padding(top = if (compact || shortScreen) 0.dp else topSafeDp * visualDockProgress),
                     ) {
-                        SheetHandle(compact, dock, onDismissRequest)
+                        Box(if (shortScreen) dragModifier else Modifier) {
+                            SheetHandle(compact || shortScreen, dock, onDismissRequest)
+                        }
                         if (!spec.headerActionText.isNullOrEmpty()) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = insetH),
@@ -938,9 +952,7 @@ class ComposeCodaSheet(
                     }
                     // 内容滚动区：标题/副标题 + 调用方内容（换页时整体淡出淡入）。
                     val contentModifier =
-                        Modifier
-                            .weight(1f, fill = !compact)
-                            .fillMaxWidth()
+                        if (shortScreen) Modifier.fillMaxWidth() else Modifier.weight(1f, fill = !layoutCompact).fillMaxWidth()
                     AnimatedContent(
                         targetState = spec,
                         // 只有 navigate 换页（navKey 变）才播淡出淡入；refreshContent/title()
@@ -958,7 +970,7 @@ class ComposeCodaSheet(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
-                                    .verticalScroll(rememberScrollState())
+                                    .then(if (shortScreen) Modifier else Modifier.verticalScroll(rememberScrollState()))
                                     .padding(start = insetH, end = insetH, bottom = 20.dp),
                         ) {
                             if (!page.title.isNullOrEmpty()) {
@@ -982,34 +994,52 @@ class ComposeCodaSheet(
                     }
                     // 页脚按钮（可选：单主按钮，或 副+主 双按钮）
                     if (spec.primaryText != null || spec.secondaryText != null) {
-                        Row(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = insetH,
-                                        end = insetH,
-                                        top = 8.dp,
-                                        bottom = footerBottomDp,
-                                    ),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (spec.secondaryText != null) {
-                                SheetFooterButton(
-                                    label = spec.secondaryText,
-                                    filled = false,
-                                    onClick = { invoke { spec.secondaryBlock?.invoke(this) } },
-                                    modifier = Modifier.weight(1f),
-                                )
+                        val footerModifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = insetH, end = insetH, top = 8.dp, bottom = 24.dp)
+                        if (shortScreen) {
+                            // 短屏/IME 下按钮文本不能再被两列各自压缩；垂直堆叠并保留触摸高度。
+                            Column(modifier = footerModifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (spec.secondaryText != null) {
+                                    SheetFooterButton(
+                                        label = spec.secondaryText,
+                                        filled = false,
+                                        onClick = { invoke { spec.secondaryBlock?.invoke(this) } },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (spec.primaryText != null) {
+                                    SheetFooterButton(
+                                        label = spec.primaryText,
+                                        filled = true,
+                                        onClick = { invoke { spec.primaryBlock?.invoke(this) } },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
-                            if (spec.primaryText != null) {
-                                SheetFooterButton(
-                                    label = spec.primaryText,
-                                    filled = true,
-                                    onClick = { invoke { spec.primaryBlock?.invoke(this) } },
-                                    modifier = Modifier.weight(1f),
-                                )
+                        } else {
+                            Row(
+                                modifier = footerModifier,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (spec.secondaryText != null) {
+                                    SheetFooterButton(
+                                        label = spec.secondaryText,
+                                        filled = false,
+                                        onClick = { invoke { spec.secondaryBlock?.invoke(this) } },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (spec.primaryText != null) {
+                                    SheetFooterButton(
+                                        label = spec.primaryText,
+                                        filled = true,
+                                        onClick = { invoke { spec.primaryBlock?.invoke(this) } },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }

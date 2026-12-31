@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 状态与增删小字在最深的浅色容器 md3_surface_container_highest 上也要达到 4.5:1。 -->
     <!-- diff 增删行色：随深浅色各自取值，不再在代码里写死 ARGB（#501）。 -->
-    <color name="diff_added">#1E7F52</color>
+    <color name="diff_added">#19673F</color>
     <color name="diff_removed">#B3261E</color>
 
     <!-- MD3 静态回退色板（浅色，黑白中性）：主题色为近黑，去掉暖调。 -->
-    <color name="tool_state_done">#2E7B4F</color>
-    <color name="tool_state_failed">#C0392B</color>
+    <color name="tool_state_done">#27673F</color>
+    <color name="tool_state_failed">#AB3024</color>
     <color name="md3_primary">#1B1B1B</color>
     <color name="md3_on_primary">#FFFFFF</color>
     <color name="md3_primary_container">#E4E4E4</color>
@@ -35,12 +36,12 @@
     <color name="ic_launcher_background">#111111</color>
 
     <!-- 会话状态与 PR 状态（浅色） -->
-    <color name="status_working">#6F6F6F</color>
-    <color name="status_waiting">#8A6100</color>
-    <color name="status_done">#2E7B4F</color>
+    <color name="status_working">#616161</color>
+    <color name="status_waiting">#795400</color>
+    <color name="status_done">#27673F</color>
     <color name="pr_merged">#6A4CA8</color>
 
     <!-- 变更摘要：增加用绿、减少用红 -->
-    <color name="change_added">#2E7B4F</color>
-    <color name="change_removed">#C0392B</color>
+    <color name="change_added">#27673F</color>
+    <color name="change_removed">#AB3024</color>
 </resources>

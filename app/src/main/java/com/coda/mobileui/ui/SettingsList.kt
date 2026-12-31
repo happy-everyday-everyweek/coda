@@ -567,11 +567,12 @@ private fun BlurStrengthSlider(
                     text = level.title,
                     style = MaterialTheme.typography.labelLarge,
                     textAlign = TextAlign.Center,
-                    color = if (active == index) colors.primary else colors.onSurfaceVariant,
+                    color = if (active == index) colors.onSecondaryContainer else colors.onSurfaceVariant,
                     modifier =
                         Modifier
                             .weight(1f)
                             .clip(MaterialTheme.shapes.medium)
+                            .background(if (active == index) colors.secondaryContainer else Color.Transparent)
                             .selectable(selected = active == index, enabled = enabled, role = Role.RadioButton) {
                                 onPick(level.key)
                             }.heightIn(min = 48.dp)

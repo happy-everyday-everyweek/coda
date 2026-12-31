@@ -20,10 +20,13 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -38,28 +41,42 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.password
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,6 +85,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.coda.mobileui.Motion
 import com.coda.mobileui.PaletteStyleLabels
 import com.coda.mobileui.R
@@ -374,12 +394,70 @@ fun SettingsSheetField(
     minLines: Int = 1,
     keyboardType: KeyboardType = KeyboardType.Text,
     password: Boolean = false,
+    allowReveal: Boolean = false,
+    errorText: String? = null,
+    focusRequest: Int? = null,
 ) {
+    val focus = remember { FocusRequester() }
+    val bring = remember { BringIntoViewRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var focused by remember { mutableStateOf(false) }
+    // 只记在本次组合，不写入 SavedState；换页、失焦、权限弹窗或切到后台都重新遮盖。
+    var revealed by remember { mutableStateOf(false) }
+    if (password && allowReveal) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        DisposableEffect(lifecycle) {
+            val observer =
+                LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) revealed = false
+                }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
+        val windowFocused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(windowFocused) { if (!windowFocused) revealed = false }
+    }
+    LaunchedEffect(focusRequest) {
+        if (focusRequest != null && enabled) {
+            focus.requestFocus()
+            keyboard?.show()
+        }
+    }
+    val bottomInset = WindowInsets.ime.union(WindowInsets.systemBars).getBottom(LocalDensity.current)
+    LaunchedEffect(focused, focusRequest, bottomInset) {
+        if (focused) {
+            // 等 supportingText 参与测量，再把整项（含错误）滚入视口。重复提交也要重新定位。
+            withFrameNanos { }
+            bring.bringIntoView()
+        }
+    }
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
-        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .focusRequester(focus)
+                .bringIntoViewRequester(bring)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (!focused) revealed = false
+                }.semantics {
+                    if (password) {
+                        password()
+                        // 遮盖时，编辑语义和可见字符保持一致。
+                        this[SemanticsProperties.EditableText] =
+                            AnnotatedString(if (!revealed) "•".repeat(value.length) else value)
+                    }
+                    if (errorText != null) error(errorText)
+                },
         enabled = enabled,
+        isError = errorText != null,
+        supportingText =
+            errorText?.let { message ->
+                { Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+            },
         shape = MaterialTheme.shapes.medium,
         label =
             if (placeholder.isNotEmpty()) {
@@ -389,8 +467,32 @@ fun SettingsSheetField(
             },
         singleLine = singleLine,
         minLines = if (singleLine) 1 else minLines,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions =
+            if (password) {
+                KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
+            } else {
+                KeyboardOptions(keyboardType = keyboardType)
+            },
+        visualTransformation = if (password && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
+        trailingIcon =
+            if (password && allowReveal) {
+                {
+                    val description =
+                        stringResource(if (revealed) R.string.settings_hide_secret else R.string.settings_show_secret, placeholder)
+                    TextButton(
+                        modifier = Modifier.semantics { contentDescription = description },
+                        enabled = enabled,
+                        onClick = {
+                            if (!revealed) focus.requestFocus()
+                            revealed = !revealed
+                        },
+                    ) {
+                        Text(stringResource(if (revealed) R.string.settings_hide else R.string.settings_show))
+                    }
+                }
+            } else {
+                null
+            },
     )
 }
 

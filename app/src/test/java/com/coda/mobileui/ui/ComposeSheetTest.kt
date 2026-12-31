@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -20,13 +21,19 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.coda.mobileui.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -537,6 +544,81 @@ class ComposeSheetTest {
             ComposeCodaSheet.panelHeightDp(1000f, 0f, compact = true) ==
                 androidx.compose.ui.unit.Dp.Unspecified,
         )
+    }
+
+    @Test
+    fun shortCompactSheetScrollsFocusedInputAndBothActionsAboveIme() {
+        checkShortSheet(compact = true)
+    }
+
+    @Test
+    fun shortRegularSheetScrollsHeaderInputAndStackedActionsAboveIme() {
+        checkShortSheet(compact = false)
+    }
+
+    private fun checkShortSheet(compact: Boolean) {
+        val activity = launch()
+        val dm = activity.resources.displayMetrics
+        lateinit var view: View
+        val clicks = mutableListOf<String>()
+        val primary = "提交这份回答并继续完成任务"
+        val secondary = "拒绝这次请求并返回上一页"
+        val sheet =
+            ComposeCodaSheet(activity)
+                .title("请填写补充信息")
+                .headerAction("编辑选项") { clicks += "edit" }
+                .content {
+                    view = LocalView.current
+                    repeat(4) { Text("问题 $it") }
+                    SettingsSheetField("", {}, placeholder = "自由回答")
+                }.primaryAction(primary) { clicks += "submit" }
+                .secondaryAction(secondary) { clicks += "reject" }
+        if (compact) sheet.compact()
+        sheet.show()
+        layout(activity)
+        val field = composeRule.onNodeWithText("自由回答")
+        field.performScrollTo().performClick().assertIsFocused()
+        for (remaining in listOf(220, 170, 160)) {
+            val top = (24 * dm.density).toInt()
+            val bottom = top + (remaining * dm.density).toInt()
+            val insets =
+                WindowInsetsCompat
+                    .Builder()
+                    .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, top, 0, 0))
+                    .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, (48 * dm.density).toInt()))
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, view.height - bottom))
+                    .setVisible(WindowInsetsCompat.Type.ime(), true)
+                    .build()
+            composeRule.runOnIdle { ViewCompat.dispatchApplyWindowInsets(view, insets) }
+            settle()
+            val bounds =
+                field
+                    .assertIsFocused()
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+                    .boundsInRoot
+            assertTrue("$remaining dp: $bounds", bounds.height >= 56 * dm.density)
+            assertTrue("input clear of bars and IME: $bounds", bounds.top >= top - 1 && bounds.bottom <= bottom + 1)
+        }
+        composeRule
+            .onNodeWithText("编辑选项")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        val reject = composeRule.onNodeWithText(secondary)
+        val submit = composeRule.onNodeWithText(primary)
+        reject
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        submit
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        assertTrue(reject.fetchSemanticsNode().boundsInRoot.bottom <= submit.fetchSemanticsNode().boundsInRoot.top)
+        assertEquals(listOf("edit", "reject", "submit"), clicks)
     }
 
     @Test
