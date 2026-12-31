@@ -9,6 +9,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,10 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,20 +76,46 @@ fun MainDrawer(
     wide: Boolean,
 ) {
     val visible = wide || state.drawerOpen
+    val drag = state.drawerPreviewPx
+    if (!visible && drag > 0f) {
+        // 仅预览面板宽度。提交前不加载会话行的 Git 信息，也不发布可访问动作。
+        Box(
+            Modifier
+                .fillMaxHeight()
+                .width(with(LocalDensity.current) { drag.toDp().coerceAtMost(304.dp) })
+                .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)),
+        )
+    }
     // 半屏抽屉遮罩（大屏不用）
     if (!wide && state.drawerOpen) {
         Box(
             Modifier
                 .fillMaxSize()
                 .background(Color(0x99000000))
-                .clickable(
-                    interactionSource =
-                        remember {
-                            androidx.compose.foundation.interaction
-                                .MutableInteractionSource()
-                        },
-                    indication = null,
-                ) { host.closeDrawer() },
+                // 遮罩是空白起始区：只响应轻点，不消耗 DOWN，也不能把纵向滑动当关闭。
+                .semantics {
+                    onClick {
+                        host.closeDrawer()
+                        true
+                    }
+                }.pointerInput(host) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        while (true) {
+                            val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                            if (change.id != down.id || change.isConsumed ||
+                                (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                            ) {
+                                break
+                            }
+                            if (!change.pressed) {
+                                change.consume()
+                                host.closeDrawer()
+                                break
+                            }
+                        }
+                    }
+                },
         )
     }
     AnimatedVisibility(
@@ -123,20 +155,21 @@ private fun MainDrawerPanel(
         } else {
             RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
         }
+    val drag = with(LocalDensity.current) { state.drawerPreviewPx.toDp() }
+    val previewWidth =
+        when {
+            state.fullDrawer && drag < 0.dp -> (screenWidthDp + drag).coerceAtLeast(304.dp)
+            state.drawerOpen && drag > 0.dp -> (304.dp + drag).coerceAtMost(screenWidthDp)
+            else -> width
+        }
     Surface(
         modifier =
             Modifier
                 .fillMaxHeight()
-                .width(width)
-                // 吃掉面板空白处的点击，避免穿透到下面的页面
-                .clickable(
-                    interactionSource =
-                        remember {
-                            androidx.compose.foundation.interaction
-                                .MutableInteractionSource()
-                        },
-                    indication = null,
-                ) {},
+                .width(previewWidth)
+                .graphicsLayer {
+                    if (!state.fullDrawer) translationX = state.drawerPreviewPx.coerceAtMost(0f)
+                },
         shape = shape,
         color = scheme.surfaceContainerLow,
     ) {
@@ -209,8 +242,8 @@ private fun MainDrawerActionRow(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 40.dp)
-                .clickable(onClick = onClick)
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 16.dp)
+                .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -237,8 +270,9 @@ private fun MainSearchEntryRow(host: MainActivity) {
         modifier =
             Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 16.dp)
                 .clickable { host.showSearchPage() }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -273,7 +307,7 @@ private fun MainFullDrawerChrome(
         MainCircleIconButton(
             iconRes = R.drawable.ic_new_chat,
             contentDescription = stringResource(R.string.nav_new_chat),
-            onClick = { host.newChatFromFullDrawer() },
+            onClick = { host.newChat() },
             modifier = Modifier.size(48.dp),
             tint = scheme.onSurface,
         )
@@ -368,10 +402,12 @@ private fun MainSessionRow(
         modifier =
             modifier
                 .fillMaxWidth()
+                // 两侧 16dp 留给边缘起划；会话行自己命中的 DOWN 一律交给行。
+                .padding(horizontal = 16.dp)
                 .combinedClickable(
                     onClick = { host.openSession(session) },
                     onLongClick = { host.showSessionWorkspaceSheet(session) },
-                ).padding(horizontal = 16.dp, vertical = 8.dp),
+                ).padding(vertical = 8.dp),
     ) {
         if (statusLabel != null) {
             Text(

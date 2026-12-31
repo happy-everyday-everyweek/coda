@@ -6,11 +6,17 @@ import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -19,6 +25,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -55,6 +64,8 @@ import com.coda.mobileui.ui.MainCreateWorkspaceEditor
 import com.coda.mobileui.ui.MainPage
 import com.coda.mobileui.ui.MainScreen
 import com.coda.mobileui.ui.MainSectionLabel
+import com.coda.mobileui.ui.MainSendAction
+import com.coda.mobileui.ui.MainSendIntent
 import com.coda.mobileui.ui.MainSheetAction
 import com.coda.mobileui.ui.MainSheetRevision
 import com.coda.mobileui.ui.MainSheetText
@@ -68,6 +79,7 @@ import com.coda.mobileui.ui.MainWorkflowTimeline
 import com.coda.mobileui.ui.ProgressLog
 import com.coda.mobileui.ui.ProgressLogState
 import com.coda.mobileui.ui.SendModeView
+import com.coda.mobileui.ui.SendRuntime
 import com.coda.mobileui.ui.StrengthSliderView
 import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
@@ -440,7 +452,22 @@ class MainActivity : BaseActivity() {
         }
         setupEdgeToEdge()
         setCodaContent { backdrop ->
-            MainScreen(host = this, state = ui, backdrop = backdrop)
+            // 子控件的 DOWN / 滚动消费优先，宿主只在起始边缘保留候选，不抢占触摸。
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                        if (down.isConsumed) childClaimedTouch()
+                        while (edgeGesture != null && !edgeExclusive) {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                            if (event.changes.any { it.isConsumed }) childClaimedTouch()
+                            if (event.changes.none { it.pressed }) break
+                        }
+                    }
+                },
+            ) {
+                MainScreen(host = this@MainActivity, state = ui, backdrop = backdrop)
+            }
         }
         ui.inputRenderEnabled = SettingsStore.get(this).inputMarkdownPreview
         onBackPressedDispatcher.addCallback(
@@ -507,16 +534,18 @@ class MainActivity : BaseActivity() {
             }
         }
         updateSendAvailability()
-        // 跟踪输入法可见性：收起即视为失焦，右滑手势立刻恢复
+        // 键盘升降改变了输入区边界。已经开始的手势不能随之改派。
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
             val visible =
                 insets.isVisible(
                     WindowInsetsCompat.Type
                         .ime(),
                 )
-            if (visible != imeVisible) {
+            val bottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            if (visible != imeVisible || bottom != imeBottom) {
                 imeVisible = visible
-                updateSwipeIntercept()
+                imeBottom = bottom
+                cancelEdgeGesture()
             }
             insets
         }
@@ -767,7 +796,12 @@ class MainActivity : BaseActivity() {
     /** 输入框文本变化：同步状态并刷新手势拦截。 */
     internal fun onInputChange(text: String) {
         ui.input = text
-        updateSwipeIntercept()
+        cancelEdgeGesture()
+    }
+
+    internal fun onInputFocusChanged(focused: Boolean) {
+        if (ui.inputFocused != focused) cancelEdgeGesture()
+        ui.inputFocused = focused
     }
 
     /** 斜杠命令选中：记入最近使用并把命令填进输入框。 */
@@ -776,50 +810,57 @@ class MainActivity : BaseActivity() {
         ui.input = "/$name "
         ui.inputSelectionEndTick++
         runCatching { ui.inputFocus.requestFocus() }
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 选择附件（SAF 多选，任意类型）。 */
     internal fun attachFiles() {
-        ui.composerDraft.awaitingPicker = true
-        attachPicker.launch(arrayOf("*/*"))
+        val draft = ui.composerDraft
+        if (!ui.canAttachFiles) return
+        composer.pickerOwner = draft
+        draft.awaitingPicker = true
+        try {
+            attachPicker.launch(arrayOf("*/*"))
+        } catch (e: android.content.ActivityNotFoundException) {
+            composer.pickerOwner = null
+            draft.awaitingPicker = false
+            snack("无法打开文件选择器")
+        }
     }
 
     internal fun onDocumentsPicked(uris: List<android.net.Uri>?) {
         // 只有发起选择的草稿带着标记。结果跨重建仍然有效，切走后则丢弃。
-        if (!ui.composerDraft.awaitingPicker) return
-        ui.composerDraft.awaitingPicker = false
+        val owner = composer.pickerOwner ?: return
+        composer.pickerOwner = null
+        if (ui.composerDraft !== owner) {
+            owner.awaitingPicker = false
+            return
+        }
+        owner.beginImports(uris?.size ?: 0)
         uris?.forEach { importAttachment(it) }
     }
 
     /** 移除待发送附件。 */
     internal fun removeAttachment(att: ComposerDraft.Attachment) {
-        ui.composerDraft.attachments.remove(att)
+        ui.composerDraft.attachments -= att
     }
 
-    /** 发送输入框内容：交给运行时；空输入时若正在运行则变成“停止”。 */
-    internal fun sendMessage(mode: String) {
-        val text = ui.input.trim()
-        if (text.isEmpty() && ui.composerDraft.attachments.isEmpty()) {
-            if (!pendingNewSession && ui.composerDraft.sessionId == zc.currentSessionId && zc.running) {
-                zc.stop { ok, msg ->
-                    if (!ok) snack("停止失败: $msg")
-                }
+    internal fun sendMessage(mode: String) = sendMessage(ui.sendIntent(mode))
+
+    /** 与按钮共用一次判定；即使控制器刚刷新、界面还没重组也不能改派动作。 */
+    internal fun sendMessage(intent: MainSendIntent) {
+        updateSendAvailability()
+        if (!ui.canPerform(intent)) return
+        if (intent.action == MainSendAction.Stop) {
+            zc.stop { ok, msg ->
+                if (!ok && ui.composerDraft === intent.draft) snack("停止失败: $msg")
             }
             return
         }
-        // 只读态：界面内容是本地缓存，发的任何请求都会失败，直接说明白。
-        if (zc.cacheOnly) {
-            snack("核心未就绪，正在查看本地缓存（只读）")
-            return
-        }
-        val protocolMode = SendModes.toProtocol(mode)
+        val text = intent.draft.text.trim()
+        val protocolMode = SendModes.toProtocol(intent.mode)
         // 新会话不再强制先选工作区（#1098）：没选就落到临时工作区
         // `Coda/Workspace/tmp/{时间戳-UUID}`，显式选择仍然优先。
-        if (!pendingNewSession && ui.composerDraft.sessionId != zc.currentSessionId) {
-            snack("会话尚未打开")
-            return
-        }
         val request = if (pendingNewSession) zc.prepareNewSession(protocolMode) else null
         val submission = ui.composerDraft.beginSend(text, request) ?: return
         zc.setDefaultMode(protocolMode)
@@ -925,37 +966,46 @@ class MainActivity : BaseActivity() {
     /** 附件导入：复制到应用缓存目录（内核进程可直接读取 localPath），加入待发送列表。 */
     private fun importAttachment(uri: android.net.Uri) {
         val owner = ui.composerDraft
-        Bg.run {
-            try {
-                var name = "attachment"
-                var declaredSize = -1L
-                contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        val hi = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (hi >= 0) name = c.getString(hi) ?: name
-                        val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                        if (si >= 0) declaredSize = c.getLong(si)
+        val accepted =
+            Bg.tryRun {
+                try {
+                    var name = "attachment"
+                    var declaredSize = -1L
+                    contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val hi = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                            if (hi >= 0) name = c.getString(hi) ?: name
+                            val si = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                            if (si >= 0) declaredSize = c.getLong(si)
+                        }
+                    }
+                    val mime = contentResolver.getType(uri) ?: guessMime(name)
+                    val dir = File(cacheDir, "attach").apply { mkdirs() }
+                    val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_").take(60)
+                    val id = UUID.randomUUID().toString()
+                    val dest = File(dir, "${id}_$safe")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    } ?: throw IllegalStateException("无法读取所选文件")
+                    val size = if (declaredSize > 0) declaredSize else dest.length()
+                    runOnUiThread {
+                        owner.finishImport()
+                        if (owner !== ui.composerDraft) {
+                            Bg.run { dest.delete() }
+                            return@runOnUiThread
+                        }
+                        owner.attachments += ComposerDraft.Attachment(id, dest.absolutePath, name, mime, size)
+                    }
+                } catch (e: Throwable) {
+                    runOnUiThread {
+                        owner.finishImport()
+                        if (owner === ui.composerDraft) snack("添加附件失败: ${e.message}")
                     }
                 }
-                val mime = contentResolver.getType(uri) ?: guessMime(name)
-                val dir = File(cacheDir, "attach").apply { mkdirs() }
-                val safe = name.replace(Regex("[^\\w.\\-\\u4e00-\\u9fa5]"), "_").take(60)
-                val id = UUID.randomUUID().toString()
-                val dest = File(dir, "${id}_$safe")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
-                } ?: throw IllegalStateException("无法读取所选文件")
-                val size = if (declaredSize > 0) declaredSize else dest.length()
-                runOnUiThread {
-                    if (owner !== ui.composerDraft) {
-                        Bg.run { dest.delete() }
-                        return@runOnUiThread
-                    }
-                    owner.attachments += ComposerDraft.Attachment(id, dest.absolutePath, name, mime, size)
-                }
-            } catch (e: Throwable) {
-                runOnUiThread { if (owner === ui.composerDraft) snack("添加附件失败: ${e.message}") }
             }
+        if (!accepted) {
+            owner.finishImport()
+            snack("添加附件失败：后台队列繁忙，请重试")
         }
     }
 
@@ -1048,6 +1098,7 @@ class MainActivity : BaseActivity() {
     // ------------------------------------------------------------ 生命周期
 
     override fun onPause() {
+        cancelEdgeGesture()
         // OCR r12：计数必须与 onResume 成对——onStop 可能在从未 onResume 的实例上
         // 触发（onStart 后即被遮挡 / API 28+ onCreate 里 finish），在 onStop 减计数
         // 会把别的仍在 resumed 的实例误判成后台。onPause 与 onResume 严格配对，
@@ -1058,6 +1109,7 @@ class MainActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        finishEdgeGesture()
         // 旋转等销毁路径可能没有先调用半屏的 dismiss()。
         workflowWatchers.forEach { zc.removeWorkflowWatcher(it) }
         workflowWatchers.clear()
@@ -1657,11 +1709,13 @@ class MainActivity : BaseActivity() {
 
     /** 打开抽屉（顶栏菜单按钮 / 设置页菜单按钮）。 */
     internal fun openDrawer() {
+        cancelEdgeGesture()
         ui.drawerOpen = true
     }
 
     /** 收起抽屉。 */
     internal fun closeDrawer() {
+        cancelEdgeGesture()
         ui.drawerOpen = false
         ui.fullDrawer = false
     }
@@ -1697,29 +1751,26 @@ class MainActivity : BaseActivity() {
         )
     }
 
-    /** 抽屉里的「新对话」：回到空态，不立刻建会话。 */
+    /** 两个入口都立即切换所有者。撤销只复制文本，不复活旧的附件、目录、会话或回调。 */
     internal fun newChat() {
-        ui.drawerOpen = false
-        startNewChatDraft()
-    }
-
-    /** 全屏抽屉里的「新对话」：先留一份草稿，给一次撤销机会。 */
-    internal fun newChatFromFullDrawer() {
         val text = ui.input
-        // 点击时就作废旧的订阅和发送回调，不能等收起动画结束。
         startNewChatDraft()
         val draft = ui.composerDraft
+        val version = draft.version
+
+        fun untouched() = ui.composerDraft === draft && draft.canRestoreText(version)
         collapseFullDrawerThen {
-            if (text.isNotBlank() && ui.composerDraft === draft) {
+            if (text.isNotEmpty() && untouched()) {
                 snackWithAction("已清空输入", "撤销") {
-                    if (ui.composerDraft !== draft) return@snackWithAction
-                    ui.input = text
-                    updateSendAvailability()
-                    updateSwipeIntercept()
+                    if (!untouched()) return@snackWithAction
+                    onInputChange(text)
+                    ui.inputSelectionEndTick++
                 }
             }
         }
     }
+
+    internal fun newChatFromFullDrawer() = newChat()
 
     /** 新对话的公共收尾：清流式状态、回到空态、刷新胶囊。 */
     private fun startNewChatDraft() {
@@ -2140,174 +2191,179 @@ class MainActivity : BaseActivity() {
 
     // ------------------------------------------------------------ 手势 / 抽屉开合
 
-    /** 是否拦截右滑手势：由模型面板是否打开、输入框是否正在输入共同决定。 */
-    private var interceptSwipe = false
+    private data class EdgeGesture(
+        val side: WorkspaceGesturePolicy.Edge,
+        val pointer: Int,
+        val x: Float,
+        val y: Float,
+        val slop: Int,
+        val page: MainPage,
+        val draft: ComposerDraft,
+        val version: Long,
+        val inputFocused: Boolean,
+        val selectionTick: Int,
+        val context: WorkspaceGesturePolicy.Context,
+    )
 
-    /**
-     * 本次手势是否已经在 ACTION_MOVE 里被处理过。
-     *
-     * 抽屉是跟手拖动的，阈值一到就会在 MOVE 阶段被关掉；若抬手时再按"抽屉是否打开"重判一次，
-     * 同一个左滑就会被当成"主界面左滑"而打开工作区。所以一次手势只消费一次。
-     */
-    private var swipeConsumed = false
-
-    /** 本次手势是否已经在拖工作区预览：置位后整个手势归工作区，反向移动只回弹。 */
-    private var workspaceDragActive = false
-
-    /** 当前跟手预览占屏幕的比例，用于判断是否刚跨过提交阈值。 */
-    private var workspaceDragFraction = 0f
-
-    /** 判定手势所需的当前状态。 */
-    private fun gestureContext(): WorkspaceGesturePolicy.Context =
-        WorkspaceGesturePolicy.Context(
-            // 设置页、Bot 页、搜索结果页都不属于会话页：只允许开抽屉，不允许进工作区。
-            outsideSessionPage = ui.page != MainPage.CHAT,
-            fullDrawerVisible = ui.fullDrawer,
-            drawerOpen = ui.drawerOpen,
-            workspaceDragActive = workspaceDragActive,
-            dragStartPx = dp(WorkspaceGesturePolicy.DRAG_START_DP),
-            edgePx = dp(WorkspaceGesturePolicy.EDGE_DP),
-            screenWidth = resources.displayMetrics.widthPixels,
-        )
-
-    /** 输入法是否正在显示：收起即视为失焦（不看控件的真实焦点）。 */
     private var imeVisible = false
+    private var imeBottom = 0
+    private var edgeGesture: EdgeGesture? = null
 
-    /** 面板开合、输入框焦点变化都走这里，保证状态随时是最新的。 */
-    private fun updateSwipeIntercept() {
-        val panelOpen = ui.modelPanelOpen
-        // 输入状态以输入法是否显示为准：键盘收起就算失焦，拦截随之解除
-        val typing = imeVisible && ui.input.isNotEmpty()
-        interceptSwipe = panelOpen || typing
+    // 一旦 CANCEL 已发给子树，即使候选作废，余下事件也必须独占到本轮结束。
+    private var edgeExclusive = false
+    private val edgeLayoutChanged =
+        android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            // 同窗口 Sheet 直接附着在 decorView 上，不会触发 onWindowFocusChanged。
+            edgeGesture?.let { if (!validEdge(it)) cancelEdgeGesture() }
+        }
+
+    private fun childClaimedTouch() {
+        if (!edgeExclusive && edgeGesture != null) cancelEdgeGesture()
     }
+
+    private fun cancelEdgeGesture() {
+        if (edgeGesture == null) return
+        edgeGesture = null
+        window.decorView.viewTreeObserver.removeOnGlobalLayoutListener(edgeLayoutChanged)
+        ui.workspacePreview = 0f
+        ui.drawerPreviewPx = 0f
+    }
+
+    private fun finishEdgeGesture() {
+        cancelEdgeGesture()
+        edgeExclusive = false
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) cancelEdgeGesture()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        cancelEdgeGesture()
+        super.onConfigurationChanged(newConfig)
+    }
+
+    private fun edgeBlocked(): Boolean {
+        if (ui.modelPanelOpen || ui.previewImage != null || ui.sendMode.visible) return true
+        if (ui.page == MainPage.CHAT && !ui.drawerOpen && (imeVisible || ui.inputFocused) && ui.input.isNotEmpty()) return true
+        // ComposeCodaSheet 是 decor 的直属 ComposeView，不在正文组合中；退场时也仍占有这一层。
+        val decor = window.decorView as ViewGroup
+        return (0 until decor.childCount).any { decor.getChildAt(it) is ComposeView }
+    }
+
+    private fun edgeStart(ev: MotionEvent): EdgeGesture? {
+        if (ev.pointerCount != 1) return null
+        val width = window.decorView.width
+        val side = WorkspaceGesturePolicy.startEdge(ev.x, width, dp(WorkspaceGesturePolicy.START_ZONE_DP)) ?: return null
+        if (edgeBlocked() || ev.y < topSafeInset() + dp(56)) return null
+        if (!ui.drawerOpen && ui.page == MainPage.CHAT && ev.y >= ui.composerTop) return null
+        if (isWideLayout() && (side == WorkspaceGesturePolicy.Edge.Left || ui.drawerOpen)) return null
+        val context =
+            WorkspaceGesturePolicy.Context(
+                outsideSessionPage = ui.page != MainPage.CHAT,
+                fullDrawerVisible = ui.fullDrawer,
+                drawerOpen = ui.drawerOpen,
+                workspaceDragActive = false,
+                dragStartPx = dp(WorkspaceGesturePolicy.DRAG_START_DP),
+                edgePx = dp(WorkspaceGesturePolicy.EDGE_DP),
+                screenWidth = width,
+            )
+        return EdgeGesture(
+            side,
+            ev.getPointerId(0),
+            ev.x,
+            ev.y,
+            ViewConfiguration.get(this).scaledTouchSlop,
+            ui.page,
+            ui.composerDraft,
+            ui.composerDraft.version,
+            ui.inputFocused,
+            ui.inputSelectionEndTick,
+            context,
+        )
+    }
+
+    private fun validEdge(start: EdgeGesture): Boolean =
+        ui.page == start.page && ui.drawerOpen == start.context.drawerOpen && ui.fullDrawer == start.context.fullDrawerVisible &&
+            ui.composerDraft === start.draft && start.draft.version == start.version && ui.inputFocused == start.inputFocused &&
+            ui.inputSelectionEndTick == start.selectionTick && window.decorView.width == start.context.screenWidth && !edgeBlocked()
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        // 每次触摸前重算：面板收起或输入框失焦后，拦截立即解除
-        updateSwipeIntercept()
-        val blocked = interceptSwipe
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                edgeSwipeStartX = ev.x
-                edgeSwipeStartY = ev.y
-                // 上一轮可能异常结束（被父容器拦截等），先清掉残留的跟手预览。
-                finishWorkspaceDrag(0, cancelled = true)
-                workspaceDragActive = false
-                workspaceDragFraction = 0f
-                // 一次手势只允许被消费一次。抽屉在 ACTION_MOVE 里就被关掉之后，
-                // 如果 ACTION_UP 再判一遍，此时抽屉已是关闭态，同一个左滑会落进
-                // "左滑进工作台"分支——这就是左滑关抽屉偶发打开工作区的原因。
-                swipeConsumed = false
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                if (blocked || swipeConsumed) return super.dispatchTouchEvent(ev)
-                val dx = ev.x - edgeSwipeStartX
-                val dy = kotlin.math.abs(ev.y - edgeSwipeStartY)
-                when (WorkspaceGesturePolicy.decideMove(dx, dy, gestureContext())) {
-                    WorkspaceGestureAction.DragWorkspace -> {
-                        // 一旦开始拖工作区，本次手势就锁定给工作区：反向移动只回弹，
-                        // 不会又命中抽屉分支，也就不会出现「预览还留着，抽屉又开了」。
-                        workspaceDragActive = true
-                        val fraction = WorkspaceGesturePolicy.fractionOf(dx, resources.displayMetrics.widthPixels)
-                        if (WorkspaceGesturePolicy.crossedCommit(workspaceDragFraction, fraction)) {
-                            // 跨过提交阈值给一次触觉反馈：松手前就知道「现在放手会进去」，
-                            // 不必靠猜 60dp 与 28% 之间那段死区。
-                            window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        workspaceDragFraction = fraction
-                        showWorkspaceDragPreview((-dx).toInt())
-                    }
-
-                    WorkspaceGestureAction.CancelWorkspace -> {
-                        // 不清 workspaceDragActive（OCR #822）：策略文档明确
-                        // 「拖拽一旦开始就锁定给工作区」，清了之后同一手势继续
-                        // 右移会命中 OpenDrawer，预览还留着抽屉又开了。
-                        // 旗标只在 DOWN/UP/CANCEL 复位；CancelWorkspace 幂等。
-                        workspaceDragFraction = 0f
-                        finishWorkspaceDrag(0, cancelled = true)
-                    }
-
-                    WorkspaceGestureAction.OpenDrawer -> {
-                        openDrawer()
-                        swipeConsumed = true
-                    }
-
-                    WorkspaceGestureAction.ShowFullDrawer -> {
-                        showFullDrawer()
-                        swipeConsumed = true
-                    }
-
-                    WorkspaceGestureAction.HideFullDrawer -> {
-                        hideFullDrawer()
-                        swipeConsumed = true
-                    }
-
-                    WorkspaceGestureAction.CloseDrawer -> {
-                        closeDrawer()
-                        swipeConsumed = true
-                    }
-
-                    WorkspaceGestureAction.None, WorkspaceGestureAction.CommitWorkspace -> {
-                        // 抬手阶段才决定是否提交，MOVE 阶段不做任何事。
-                    }
-                }
-            }
-
-            MotionEvent.ACTION_CANCEL -> {
-                // 系统取消（来电、通知栏下拉、父容器拦截）：只收起预览，绝不提交。
-                swipeConsumed = false
-                workspaceDragActive = false
-                workspaceDragFraction = 0f
-                finishWorkspaceDrag(0, cancelled = true)
-            }
-
-            MotionEvent.ACTION_UP -> {
-                if (blocked) return super.dispatchTouchEvent(ev)
-                // 本手势已在 MOVE 阶段处理过（开/关抽屉、进/出全屏），抬手不再重复判定
-                if (swipeConsumed) {
-                    swipeConsumed = false
-                    workspaceDragActive = false
-                    workspaceDragFraction = 0f
-                    finishWorkspaceDrag(0, cancelled = true)
-                    return super.dispatchTouchEvent(ev)
-                }
-                val dx = ev.x - edgeSwipeStartX
-                val dy = kotlin.math.abs(ev.y - edgeSwipeStartY)
-                when (WorkspaceGesturePolicy.decideUp(dx, dy, gestureContext())) {
-                    WorkspaceGestureAction.CommitWorkspace -> {
-                        finishWorkspaceDrag((-dx).toInt(), cancelled = false)
-                    }
-
-                    WorkspaceGestureAction.OpenDrawer -> {
-                        openDrawer()
-                    }
-
-                    WorkspaceGestureAction.ShowFullDrawer -> {
-                        showFullDrawer()
-                    }
-
-                    WorkspaceGestureAction.HideFullDrawer -> {
-                        hideFullDrawer()
-                    }
-
-                    WorkspaceGestureAction.CloseDrawer -> {
-                        closeDrawer()
-                    }
-
-                    // 其余分支都是回弹：统一从这里收尾，预览不会残留。
-                    else -> {
-                        finishWorkspaceDrag(0, cancelled = true)
-                    }
-                }
-                workspaceDragActive = false
-                workspaceDragFraction = 0f
-            }
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            finishEdgeGesture()
+            edgeGesture = edgeStart(ev)
+            if (edgeGesture != null) window.decorView.viewTreeObserver.addOnGlobalLayoutListener(edgeLayoutChanged)
+            return super.dispatchTouchEvent(ev)
         }
-        return super.dispatchTouchEvent(ev)
+        val up = action == MotionEvent.ACTION_UP
+        val end = up || action == MotionEvent.ACTION_CANCEL
+        try {
+            val start = edgeGesture
+            if (start != null) {
+                val dx = ev.x - start.x
+                val dy = ev.y - start.y
+                if ((!up && action != MotionEvent.ACTION_MOVE) || ev.pointerCount != 1 || ev.getPointerId(0) != start.pointer ||
+                    !validEdge(start) || WorkspaceGesturePolicy.rejected(start.side, dx, dy, start.slop)
+                ) {
+                    cancelEdgeGesture()
+                } else {
+                    dispatchEdge(start, ev, dx, dy, up)
+                }
+            }
+            return edgeExclusive || super.dispatchTouchEvent(ev)
+        } finally {
+            if (end) finishEdgeGesture()
+        }
     }
 
-    private var edgeSwipeStartX = 0f
-    private var edgeSwipeStartY = 0f
+    private fun dispatchEdge(
+        start: EdgeGesture,
+        ev: MotionEvent,
+        dx: Float,
+        dy: Float,
+        up: Boolean,
+    ) {
+        val context = if (edgeExclusive && ui.workspacePreview > 0f) start.context.copy(workspaceDragActive = true) else start.context
+        val action = if (up) WorkspaceGesturePolicy.decideUp(dx, dy, context) else WorkspaceGesturePolicy.decideMove(dx, dy, context)
+        if (action == WorkspaceGestureAction.None || action == WorkspaceGestureAction.CancelWorkspace) {
+            ui.workspacePreview = 0f
+            ui.drawerPreviewPx = 0f
+            return
+        }
+        if (!edgeExclusive) {
+            edgeExclusive = true
+            val cancel = MotionEvent.obtain(ev)
+            try {
+                cancel.action = MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+            } finally {
+                cancel.recycle()
+            }
+            if (edgeGesture !== start || !validEdge(start)) return cancelEdgeGesture()
+        }
+        val fraction = WorkspaceGesturePolicy.fractionOf(dx, context.screenWidth)
+        if (!up) {
+            if (action == WorkspaceGestureAction.DragWorkspace) {
+                if (WorkspaceGesturePolicy.crossedCommit(ui.workspacePreview, fraction)) {
+                    window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                }
+                ui.workspacePreview = fraction
+            } else {
+                ui.drawerPreviewPx = dx
+            }
+            return
+        }
+        when (action) {
+            WorkspaceGestureAction.CommitWorkspace -> openWorkspace(fraction)
+            WorkspaceGestureAction.OpenDrawer -> openDrawer()
+            WorkspaceGestureAction.ShowFullDrawer -> showFullDrawer()
+            WorkspaceGestureAction.HideFullDrawer -> hideFullDrawer()
+            WorkspaceGestureAction.CloseDrawer -> closeDrawer()
+            else -> Unit
+        }
+    }
 
     override fun onResume() {
         super.onResume()
@@ -2351,45 +2407,6 @@ class MainActivity : BaseActivity() {
         startActivity(WorkspaceActivity.intent(this, ui.composerDraft.workspace, startFraction))
     }
 
-    /** 当前拖拽预览的代号：延迟移除只对同一轮的预览生效。 */
-    private var workspacePreviewToken = 0
-
-    /**
-     * 主界面左滑时的跟手预览。
-     *
-     * 抽屉是自己跟手动的；工作区是一个 Activity，无法在本地真正拖动它，
-     * 所以这里在窗口上叠一层与工作区同底色的卡片，宽度跟着手指走；
-     * 松手时把比例交给 WorkspaceActivity，让它从该宽度继续展开，观感是连续的。
-     */
-    private fun showWorkspaceDragPreview(distance: Int) {
-        val screen = resources.displayMetrics.widthPixels
-        if (screen <= 0) return
-        // 新一轮手势开始：让上一轮残留的延迟移除失效，否则它会在拖动中途删掉这块预览。
-        workspacePreviewToken++
-        val width = distance.coerceIn(0, screen)
-        ui.workspacePreview = width.toFloat() / screen
-    }
-
-    /** 收尾：取消或提交都从这里走，保证预览一定被移除，不会永久盖住界面。 */
-    private fun finishWorkspaceDrag(
-        distance: Int,
-        cancelled: Boolean,
-    ) {
-        val screen = resources.displayMetrics.widthPixels.coerceAtLeast(1)
-        val fraction = if (cancelled) 0f else (distance.toFloat() / screen).coerceIn(0f, 1f)
-        val token = ++workspacePreviewToken
-        // 提交时留一小段让工作区先画出来；用代号避免把下一轮手势的预览删掉。
-        uiHandler.postDelayed(
-            {
-                if (token == workspacePreviewToken) ui.workspacePreview = 0f
-            },
-            120,
-        )
-        if (!cancelled && fraction >= WorkspaceGesturePolicy.COMMIT_FRACTION) {
-            openWorkspace(fraction)
-        }
-    }
-
     // ------------------------------------------------------------ 页面切换
 
     /** 返回键：设置 / 搜索 / Bot 页先收页回到会话页。 */
@@ -2409,7 +2426,7 @@ class MainActivity : BaseActivity() {
         ui.drawerOpen = false
         // 设置页不是会话页：手势必须按"设置页"那套判定（见 dispatchTouchEvent），
         // 否则在设置页右滑会被当成主界面手势，误开工作区。
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 切回会话时把设置页收起（内容页统一走这里）。 */
@@ -2420,7 +2437,7 @@ class MainActivity : BaseActivity() {
         // 设置页里可能改过输入框 Markdown 渲染开关，设置页是主区域内换页、不触发 onResume
         ui.inputRenderEnabled = SettingsStore.get(this).inputMarkdownPreview
         // 回到会话页，手势拦截规则随之恢复
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 设置页点分类：打开对应的二级设置页。 */
@@ -2609,7 +2626,7 @@ class MainActivity : BaseActivity() {
         // 三个页共用内容区：进来之前先把另外两个收掉。
         hideSettingsPage()
         ui.page = MainPage.SEARCH
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 退出搜索页：回到原来的会话或空态。 */
@@ -2617,7 +2634,7 @@ class MainActivity : BaseActivity() {
         if (ui.page != MainPage.SEARCH) return
         ui.page = MainPage.CHAT
         // 之前没开过会话且没有消息：回到空态（chatVisible 已为 false）
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 搜索结果点选：收起搜索页并切到那条会话。 */
@@ -2633,7 +2650,7 @@ class MainActivity : BaseActivity() {
         ui.chatVisible = true
         ui.demoConversation = null
         if (ui.page == MainPage.SETTINGS) hideSettingsPage()
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /**
@@ -2824,14 +2841,14 @@ class MainActivity : BaseActivity() {
         hideSearchPage()
         ui.drawerOpen = false
         ui.page = MainPage.BOT
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 退出 Bot 页：回到原来的会话或空态，仍停在主界面。 */
     internal fun hideBotPage() {
         if (ui.page != MainPage.BOT) return
         ui.page = MainPage.CHAT
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     // ------------------------------------------------------------ 工作区选择
@@ -2962,14 +2979,9 @@ class MainActivity : BaseActivity() {
         return null
     }
 
-    /**
-     * 发送按钮的可用状态。
-     *
-     * 只有只读态（核心未就绪、看的是本地缓存）才置灰：未选工作区不再拦发送
-     * （#1098），首次发送会自动落到临时工作区，用户不必先想「代码放哪」。
-     */
+    /** 控制器不是 Compose 状态；草稿和这个快照一起决定发送按钮的唯一动作。 */
     private fun updateSendAvailability() {
-        ui.sendEnabled = !zc.cacheOnly
+        ui.sendRuntime = SendRuntime(zc.currentSessionId, zc.cacheOnly, zc.running)
     }
 
     // ------------------------------------------------------------ 顶部胶囊 / 模型面板
@@ -3046,7 +3058,7 @@ class MainActivity : BaseActivity() {
         if (ui.modelPanelOpen) {
             ui.modelPanelOpen = false
             ui.modelPanelModels = false
-            updateSwipeIntercept()
+            cancelEdgeGesture()
             return
         }
         ui.modelPanelOpen = true
@@ -3055,7 +3067,7 @@ class MainActivity : BaseActivity() {
         ui.strengthHint = false
         ui.modelRevision++
         ensureModelOptions()
-        updateSwipeIntercept()
+        cancelEdgeGesture()
     }
 
     /** 按当前状态刷新胶囊文案：运行位置固定为本机，胶囊始终显示模型。 */

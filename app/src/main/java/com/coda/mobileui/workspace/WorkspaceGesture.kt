@@ -37,6 +37,31 @@ internal enum class WorkspaceGestureAction {
  * 设置页、搜索结果页这类非会话页永远不进入工作区。
  */
 internal object WorkspaceGesturePolicy {
+    /** 只有从窗口物理边缘向内起划才参与竞争。位移阈值不是命中区。 */
+    const val START_ZONE_DP = 24
+
+    enum class Edge { Left, Right }
+
+    fun startEdge(
+        x: Float,
+        width: Int,
+        zone: Int,
+    ): Edge? =
+        when {
+            width <= 2 * zone || x < 0f || x >= width -> null
+            x < zone -> Edge.Left
+            x >= width - zone -> Edge.Right
+            else -> null
+        }
+
+    /** 首次明确的纵向或反向移动永久让出手势，不能在 UP 时重新认领。 */
+    fun rejected(
+        edge: Edge,
+        dx: Float,
+        dy: Float,
+        slop: Int,
+    ): Boolean = (abs(dy) > slop && abs(dy) >= abs(dx)) || (if (edge == Edge.Left) dx < -slop else dx > slop)
+
     /** 抽屉开合与工作区提交共用的边缘阈值（dp）。 */
     const val EDGE_DP = 48
 

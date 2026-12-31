@@ -2,6 +2,7 @@ package com.coda.mobileui.workspace
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,6 +14,20 @@ import org.junit.Test
  */
 class WorkspaceGesturePolicyTest {
     private val screen = 1000
+
+    @Test
+    fun `edge starts are narrow and reject vertical or outward movement after slop`() {
+        val left = requireNotNull(WorkspaceGesturePolicy.startEdge(8f, screen, 24))
+        val right = requireNotNull(WorkspaceGesturePolicy.startEdge(980f, screen, 24))
+        assertNull(WorkspaceGesturePolicy.startEdge(25f, screen, 24))
+        assertNull(WorkspaceGesturePolicy.startEdge(974f, screen, 24))
+        assertNull(WorkspaceGesturePolicy.startEdge(0f, 0, 24))
+        assertFalse(WorkspaceGesturePolicy.rejected(left, 0f, 2f, 8))
+        assertFalse(WorkspaceGesturePolicy.rejected(right, -40f, 8f, 8))
+        assertTrue(WorkspaceGesturePolicy.rejected(left, 10f, -20f, 8))
+        assertTrue(WorkspaceGesturePolicy.rejected(left, -12f, 2f, 8))
+        assertTrue(WorkspaceGesturePolicy.rejected(right, 12f, 2f, 8))
+    }
 
     private fun ctx(
         outsideSessionPage: Boolean = false,

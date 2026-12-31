@@ -2,7 +2,7 @@ package com.coda.mobileui
 
 import android.os.Bundle
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.MutableLiveData
@@ -10,10 +10,13 @@ import androidx.lifecycle.ViewModel
 import com.coda.mobileui.core.NewSessionRequest
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 
 /** 配置变更沿用同一份草稿和在途回调；进程重建才从 Bundle 恢复，不重放发送。 */
 internal class ComposerState : ViewModel() {
     val current = mutableStateOf(ComposerDraft())
+    var pickerOwner by mutableStateOf<ComposerDraft?>(null)
     var pendingRestoreId: String? = null
     val sendFailure = MutableLiveData<String?>()
     private var initialized = false
@@ -26,6 +29,7 @@ internal class ComposerState : ViewModel() {
         if (initialized) return
         initialized = true
         current.value = if (saved == null) ComposerDraft(activeSessionId) else ComposerDraft.restore(saved)
+        pickerOwner = current.value.takeIf { it.awaitingPicker }
         pendingRestoreId = current.value.sessionId?.takeIf { it != activeSessionId }
     }
 
@@ -40,14 +44,59 @@ internal class ComposerDraft(
     sessionId: String? = null,
     val origin: String? = null,
 ) {
-    var sessionId = sessionId
+    // 同一帧内改动后又改回原值也必须令旧手势、旧撤销失效（不能仅比较最终内容）。
+    var version by mutableLongStateOf(0L)
+        private set
+    private var textVersion = 0L
+
+    private fun <T> tracked(
+        initial: T,
+        onChange: () -> Unit = {},
+    ): ReadWriteProperty<ComposerDraft, T> =
+        object : ReadWriteProperty<ComposerDraft, T> {
+            private var current by mutableStateOf(initial)
+
+            override fun getValue(
+                thisRef: ComposerDraft,
+                property: KProperty<*>,
+            ): T = current
+
+            override fun setValue(
+                thisRef: ComposerDraft,
+                property: KProperty<*>,
+                value: T,
+            ) {
+                if (current == value) return
+                current = value
+                version++
+                onChange()
+            }
+        }
+
+    var sessionId by tracked(sessionId)
         private set
     val pendingNewSession: Boolean get() = sessionId == null
-    var text by mutableStateOf("")
-    var workspace by mutableStateOf<String?>(null)
-    var awaitingPicker = false
-    val attachments = mutableStateListOf<Attachment>()
-    private var sending: Submission? = null
+    var text by tracked("") { textVersion++ }
+    var workspace by tracked<String?>(null)
+    var awaitingPicker by tracked(false)
+    var attachments by tracked(emptyList<Attachment>())
+    private var pendingImports by tracked(0)
+    private var sending by tracked<Submission?>(null)
+    val isSending: Boolean get() = sending != null
+    val isImporting: Boolean get() = awaitingPicker || pendingImports > 0
+
+    fun beginImports(count: Int) {
+        pendingImports += count
+        awaitingPicker = false
+    }
+
+    fun finishImport() {
+        pendingImports--
+    }
+
+    fun canRestoreText(expectedVersion: Long): Boolean =
+        version == expectedVersion && pendingNewSession && text.isEmpty() && workspace == null &&
+            attachments.isEmpty() && !isImporting && !isSending
 
     // 只存缓存文件的句柄，不存文件本身；与文本一样，限制跨进程传递的元数据大小。
     fun save(): Bundle =
@@ -116,6 +165,7 @@ internal class ComposerDraft(
 
     class Submission(
         val text: String,
+        val textVersion: Long,
         private val existingSessionId: String?,
         val newSession: NewSessionRequest?,
         attachments: List<Attachment>,
@@ -130,8 +180,8 @@ internal class ComposerDraft(
         text: String,
         newSession: NewSessionRequest?,
     ): Submission? {
-        if (sending != null) return null
-        return Submission(text, sessionId, newSession, attachments).also { sending = it }
+        if (isSending || isImporting) return null
+        return Submission(text, textVersion, sessionId, newSession, attachments).also { sending = it }
     }
 
     fun owns(submission: Submission): Boolean = sending === submission
@@ -145,8 +195,8 @@ internal class ComposerDraft(
         sending = null
         if (success) {
             // 等待确认时用户可以继续编辑，只清掉刚发出的那段文本。
-            if (text.trim() == submission.text) text = ""
-            attachments.removeAll { it.id in submission.attachmentIds }
+            if (textVersion == submission.textVersion && text.trim() == submission.text) text = ""
+            attachments = attachments.filterNot { it.id in submission.attachmentIds }
         }
         return true
     }
