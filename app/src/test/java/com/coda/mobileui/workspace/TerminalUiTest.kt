@@ -25,6 +25,7 @@ import androidx.compose.ui.test.performTextInput
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -107,9 +108,40 @@ class TerminalUiTest {
         other.onClosed()
         shell.destroyForcibly()
         awaitText("会话已结束")
+        compose.runOnIdle { page.onMenuItem("刷新") }
         compose.onNodeWithContentDescription("重开会话").assertIsEnabled()
         compose.onNodeWithContentDescription("粘贴").assertDoesNotExist()
         assertTrue(page.subtitle().startsWith("$label · 会话已结束"))
+    }
+
+    @Test
+    fun refreshKeepsLiveShellAndOnlyExplicitRestartAsksForConfirmation() {
+        val shell = connect()
+        compose.onNode(hasSetTextAction()).performTextInput("未完成😀")
+        awaitText("未完成😀")
+        compose.runOnIdle { page.onMenuItem("刷新") }
+        assertTrue(shell.isAlive)
+        compose.onNodeWithText("未完成😀", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("确认重开会话？").assertDoesNotExist()
+        compose.runOnIdle { page.onMenuItem("重开会话") }
+        compose.onNodeWithText("确认重开会话？").assertIsDisplayed()
+        assertTrue(shell.isAlive)
+        compose.onNodeWithText("取消").performClick()
+        assertTrue(shell.isAlive)
+        compose.onNodeWithText("未完成😀", substring = true).assertIsDisplayed()
+        assertEquals(2, shell.flushes.get())
+
+        // 停在 ensureEnv，不启动真实 shell。只有按下确认才释放旧进程并重置输入。
+        compose.runOnIdle {
+            ReflectionHelpers.setField(host, "envState", 1)
+            page.onMenuItem("重开会话")
+        }
+        compose.onNodeWithText("重开会话").performClick()
+        assertFalse(shell.isAlive)
+        compose.onNodeWithText("未完成😀", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("正在启动会话").assertIsDisplayed()
+        compose.runOnIdle { page.onMenuItem("刷新") }
+        assertEquals(1, ReflectionHelpers.getField<List<*>>(host, "envWaiters").size)
     }
 
     @Test
@@ -146,9 +178,15 @@ class TerminalUiTest {
         assertTrue(checkNotNull(clip.description.extras).getBoolean(ClipDescription.EXTRA_IS_SENSITIVE))
         compose.onNodeWithContentDescription("清屏").performClick()
         compose.onNodeWithText("已清屏").assertIsDisplayed()
-        compose.onNodeWithText(command, substring = true).assertDoesNotExist()
+        compose.onNodeWithText(command, substring = true).assertIsDisplayed()
         compose.onNodeWithContentDescription("复制全部输出").performClick()
-        compose.onNodeWithText("暂无输出").assertIsDisplayed()
+        assertEquals(
+            "› $command",
+            clipboard.primaryClip
+                ?.getItemAt(0)
+                ?.text
+                .toString(),
+        )
         assertEquals(2, shell.flushes.get())
     }
 
@@ -167,7 +205,7 @@ class TerminalUiTest {
     }
 
     @Test
-    fun clearDuringPasteDiscardsLateEchoAndSuccessFeedback() {
+    fun clearDuringPasteKeepsTheEditLineButDiscardsLateSuccessFeedback() {
         val release = CountDownLatch(1)
         connect { check(release.await(10, TimeUnit.SECONDS)) }
         try {
@@ -181,7 +219,7 @@ class TerminalUiTest {
         // 下一次输入回显时，前一次粘贴的写入回调必然已经处理完。
         compose.onNode(hasSetTextAction()).performTextInput("fresh input")
         awaitText("fresh input")
-        compose.onNodeWithText("late paste", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("› late pastefresh input", substring = true).assertIsDisplayed()
         compose.onNodeWithText("已粘贴").assertDoesNotExist()
         compose.onNodeWithText("已清屏").assertIsDisplayed()
     }

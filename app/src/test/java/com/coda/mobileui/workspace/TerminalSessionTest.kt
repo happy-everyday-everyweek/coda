@@ -65,6 +65,21 @@ class TerminalSessionTest {
     }
 
     @Test
+    fun `连续输出溢出只保留完整的最新字符且只唤醒一次`() {
+        val session = TerminalSession()
+        assertTrue(session.bufferOutput("旧输出"))
+        repeat(128) { assertFalse(session.bufferOutput("ab".repeat(1024))) }
+        assertFalse(session.bufferOutput("😀"))
+        assertFalse(session.bufferOutput("末".repeat(65_535)))
+        assertEquals("末".repeat(65_535), session.takeOutput())
+        assertTrue(session.bufferOutput("新输出"))
+        assertEquals("新输出", session.takeOutput())
+        assertTrue(session.bufferOutput("\uD83D"))
+        assertFalse(session.bufferOutput("\uDE00" + "x".repeat(65_535)))
+        assertEquals("x".repeat(65_535), session.takeOutput())
+    }
+
+    @Test
     fun `管道和销毁阻塞时入队与关闭仍能返回且排队有界`() {
         val session = TerminalSession()
         val writing = CountDownLatch(1)

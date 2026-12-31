@@ -110,18 +110,27 @@ internal class TerminalSession : AutoCloseable {
     fun bufferOutput(chunk: String): Boolean {
         if (closed || chunk.isEmpty()) return false
         val schedule = incoming.isEmpty()
-        incoming.append(chunk)
-        // 主线程忙时只保留最新输出，截断时不拆开代理对。
-        if (incoming.length > MAX_INCOMING) {
-            var cut = incoming.length - MAX_INCOMING
-            if (Character.isHighSurrogate(incoming[cut - 1])) cut++
-            incoming.delete(0, cut)
+        // 主线程忙或标签隐藏时，只在攒满两批时压缩一次，避免每次 read 都搬动整块缓冲。
+        if (chunk.length > MAX_INCOMING) {
+            incoming.setLength(0)
+        } else if (incoming.length + chunk.length > MAX_INCOMING * 2) {
+            incoming.delete(0, retainedStart(incoming))
         }
+        incoming.append(chunk, retainedStart(chunk), chunk.length)
         return schedule
     }
 
+    private fun retainedStart(text: CharSequence): Int {
+        val cut = text.length - MAX_INCOMING
+        if (cut <= 0) return 0
+        return if (text[cut].isLowSurrogate()) cut + 1 else cut
+    }
+
     @Synchronized
-    fun takeOutput(): String = incoming.toString().also { incoming.setLength(0) }
+    fun takeOutput(): String = incoming.substring(retainedStart(incoming)).also { incoming.setLength(0) }
+
+    @Synchronized
+    fun discardOutput() = incoming.setLength(0)
 
     override fun close() {
         val (shell, writing) =

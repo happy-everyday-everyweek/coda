@@ -116,6 +116,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStreamReader
+import java.util.regex.Pattern
 import kotlin.concurrent.thread
 
 /**
@@ -147,16 +148,25 @@ class TerminalPage(
     private val pending = StringBuilder()
     private val echo = StringBuilder()
     private var queuedLineLength = 0
-    private var clearVersion = 0
+    private var historyVersion = 0
 
     // 每次启动用独立的所有者，异步回调只认当前这一个。
     private val lifecycle = TerminalLifecycle()
     private var attached: TerminalSession? = null
+    private var restartRequest by mutableStateOf<TerminalSession?>(null)
 
     // 只在主线程记账：flush 已成功但回显还在消息队列里的写入也算在内。
     private var pendingWrites = 0
     private var readerEnded = false
+
+    @Volatile
+    private var visible = true
     private var refreshScheduled = false
+    private val refresh =
+        Runnable {
+            refreshScheduled = false
+            render()
+        }
 
     /** 是否跟随输出滚动到底部；用户往上翻时关掉。 */
     private var follow by mutableStateOf(true)
@@ -186,12 +196,22 @@ class TerminalPage(
 
     override fun onShown() {
         if (lifecycle.closed) return
+        visible = true
         start()
+        resync()
         // 打开终端就直接把焦点与键盘备好，不必先点一下屏幕才开始能打字。
         focusTick++
     }
 
+    override fun onHidden() {
+        visible = false
+        restartRequest = null
+        main.removeCallbacks(refresh)
+        refreshScheduled = false
+    }
+
     override fun onClosed() {
+        onHidden()
         lifecycle.close()
         attached = null
         // 本页独有的 Handler：清理输出泵和延迟渲染。
@@ -208,25 +228,45 @@ class TerminalPage(
         JSONObject()
             .put("cwd", runCatching { host.env.guestPath(host.root.absolutePath) }.getOrDefault(""))
 
-    override fun menuItems(): List<String> = listOf("清屏", "重开会话", "发送中断")
+    override fun menuItems(): List<String> = listOf("清屏", "清空输入", "重开会话", "发送中断")
 
     override fun onMenuItem(label: String) {
-        // 切根后旧菜单和刷新动画的回调仍可能到达。
+        // 切根后旧菜单的回调仍可能到达。
         if (lifecycle.closed) return
         when (label) {
+            "刷新" -> {
+                resync()
+            }
+
             "清屏" -> {
-                clear()
+                clearHistory()
                 notifyAction("已清屏")
             }
 
-            "重开会话", "刷新" -> {
-                start(restart = true)
+            "清空输入" -> {
+                // 不是本地清空：连尚未确认的字符一起，通过同一 FIFO 按码点退格。
+                if (queuedLineLength > 0) submitText(BACKSPACE.repeat(queuedLineLength))
+            }
+
+            "重开会话" -> {
+                val current = lifecycle.current
+                if (current != null && (attached != null || statusText == STARTING)) {
+                    restartRequest = current
+                } else {
+                    start(restart = true)
+                }
             }
 
             "发送中断" -> {
                 writeRaw("\u0003")
             }
         }
+    }
+
+    /** 工作区的「刷新当前标签」只追上已有输出，不启动、重开或清空会话。 */
+    private fun resync() {
+        attached?.let { drainOutput(it) }
+        render()
     }
 
     // ---------------------------------------------------------------- 界面（Compose）
@@ -244,6 +284,24 @@ class TerminalPage(
                 if (parent.surface.luminance() < 0.5f) parent else darkColorScheme(primary = parent.inversePrimary)
             }
         MaterialTheme(colorScheme = colors) {
+            restartRequest?.let { owner ->
+                AlertDialog(
+                    onDismissRequest = { restartRequest = null },
+                    title = { Text("确认重开会话？") },
+                    text = { Text("当前进程将被终止，终端输出和未完成的输入将被清空。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (restartRequest === owner && lifecycle.current === owner) {
+                                restartRequest = null
+                                start(restart = true)
+                            }
+                        }) { Text("重开会话") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { restartRequest = null }) { Text("取消") }
+                    },
+                )
+            }
             BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
                 // 横屏弹出键盘后只留一条可横滑的工具带，不挤掉输出与输入法节点。
                 val compact = maxHeight < 224.dp
@@ -902,25 +960,33 @@ class TerminalPage(
                         else -> {
                             appendCodePoint(code)
                             if (code >= ' '.code) lineLength++
+                            // 即使分批输入也限制单行长度，保证可以整行入队退格。
+                            if (lineLength > TerminalSession.MAX_INPUT_BYTES) {
+                                appendNote("输入行过长，这次输入没有发送。")
+                                return false
+                            }
                         }
                     }
                 }
             }
         if (input.isEmpty()) return false
-        val version = clearVersion
+        val version = historyVersion
         val accepted =
             writeRaw(input) {
-                if (version == clearVersion) {
-                    confirmInput(input)
-                    onConfirmed?.invoke()
-                }
+                // 清屏只丢弃旧历史和过期的粘贴提示。未换行的输入仍在 shell 中，必须照常结算。
+                val current = version == historyVersion
+                confirmInput(input, keepHistory = current)
+                if (current) onConfirmed?.invoke()
             }
         if (accepted) queuedLineLength = lineLength
         return accepted
     }
 
     /** 只有写成功才更新回显和转录（OCR #821），控制字符不进回显，退格按完整码点删除。 */
-    private fun confirmInput(text: String) {
+    private fun confirmInput(
+        text: String,
+        keepHistory: Boolean,
+    ) {
         for (char in text) {
             when (char) {
                 '\u007f' -> {
@@ -928,8 +994,10 @@ class TerminalPage(
                 }
 
                 '\n' -> {
-                    lines.append(PROMPT).append(echo).append('\n')
-                    bodyDirty = true
+                    if (keepHistory) {
+                        lines.append(PROMPT).append(echo).append('\n')
+                        bodyDirty = true
+                    }
                     echo.setLength(0)
                 }
 
@@ -955,7 +1023,12 @@ class TerminalPage(
         val owner = lifecycle.open(restart) ?: return
         if (restart) {
             attached = null
-            clear()
+            pendingWrites = 0
+            readerEnded = false
+            queuedLineLength = 0
+            echo.setLength(0)
+            consumeModifiers()
+            clearHistory()
         }
         feedback = null
         statusText = STARTING
@@ -1023,10 +1096,10 @@ class TerminalPage(
                     if (read <= 0) break
                     if (owner.process !== shell) break
                     if (owner.bufferOutput(String(buffer, 0, read))) {
-                        main.post {
-                            if (attached !== owner || owner.process !== shell) return@post
-                            drainOutput(owner)
-                        }
+                        // 后台标签合批消费，切回时 resync 主动提取，不等延迟任务。
+                        main.postDelayed({
+                            if (attached === owner && owner.process === shell) drainOutput(owner)
+                        }, if (visible) 0L else 250L)
                     }
                 }
             }
@@ -1044,8 +1117,8 @@ class TerminalPage(
         if (readerEnded) {
             // 没有换行的最后一段输出也要排在结束提示之前，而不是留在尾部。
             if (pending.isNotEmpty()) {
-                if (!noise(pending.toString())) lines.append(pending).append('\n')
-                pending.setLength(0)
+                pending.append('\n')
+                commitLines()
             }
             appendNote("会话已结束。")
             feedback = null
@@ -1060,14 +1133,14 @@ class TerminalPage(
         writeRaw("cd '" + guest.replace("'", "'\\''") + "'\n")
     }
 
-    private fun clear() {
+    private fun clearHistory() {
         follow = true
-        clearVersion++
-        queuedLineLength = 0
+        historyVersion++
+        attached?.discardOutput()
         lines.setLength(0)
         bodyDirty = true
         pending.setLength(0)
-        echo.setLength(0)
+        truncatedNoticeShown = false
         render()
     }
 
@@ -1106,34 +1179,42 @@ class TerminalPage(
     // ---------------------------------------------------------------- 输出
 
     private fun appendChunk(chunk: String) {
-        pending.append(chunk)
-        // 一直不出现换行（例如二进制输出）时 pending 会无限长，先截断再继续。
+        // 只对末尾未成行的部分限长。多行短输出即使合批超过 MAX_PENDING 也不能提前丢掉。
+        val tail = chunk.lastIndexOf('\n') + 1
+        if (tail > 0) {
+            pending.append(chunk, 0, tail)
+            commitLines()
+        }
+        pending.append(chunk, tail, chunk.length)
         if (pending.length > MAX_PENDING) {
+            // 未换行的输出只保留后缀；截断点不能拆开 UTF-16 代理对。
             var cut = pending.length - MAX_PENDING
-            // 不切代理对（OCR r1）：截断点落在高代理后会让保留区以孤儿低代理开头，
-            // 与 reader 侧清 incoming 时的截断口径保持一致。
-            if (cut > 0 && cut < pending.length && Character.isHighSurrogate(pending[cut - 1])) cut++
+            if (pending[cut].isLowSurrogate()) cut++
             pending.delete(0, cut)
-            // 提示只加一次（OCR low #828）：二进制输出每泵一次都会超限，逐次追加会把
-            // 转录刷满同一句话。等有正常行流过（消费到换行）再允许下一次提示。
             if (!truncatedNoticeShown) {
                 lines.append("…（输出过多，已丢弃较早内容）\n")
                 truncatedNoticeShown = true
                 bodyDirty = true
             }
         }
-        var index = pending.indexOf("\n")
-        while (index >= 0) {
-            val lineText = pending.substring(0, index)
-            pending.delete(0, index + 1)
-            if (!noise(lineText)) {
-                lines.append(lineText).append('\n')
-                bodyDirty = true
-            }
-            truncatedNoticeShown = false
-            index = pending.indexOf("\n")
-        }
         schedule()
+    }
+
+    /** pending 此时以换行结尾。仅在遇到 shell 启动告警时切段，正常整批只追加一次。 */
+    private fun commitLines() {
+        val warnings = SHELL_WARNING.matcher(pending)
+        var cursor = 0
+        while (warnings.find()) {
+            if (warnings.start() < cursor) continue
+            var start = warnings.start()
+            while (start > cursor && pending[start - 1] != '\n') start--
+            lines.append(pending, cursor, start)
+            cursor = pending.indexOf("\n", warnings.end()) + 1
+        }
+        lines.append(pending, cursor, pending.length)
+        pending.setLength(0)
+        bodyDirty = true
+        truncatedNoticeShown = false
     }
 
     /** 上一次「输出过多」提示之后还没有正常行流过，避免重复刷屏。 */
@@ -1145,23 +1226,11 @@ class TerminalPage(
         schedule()
     }
 
-    /** 无伪终端时 shell 会打出的启动告警，不展示。 */
-    private fun noise(lineText: String): Boolean {
-        val text = lineText.trim()
-        if (text.isEmpty()) return false
-        return text.contains("job control") ||
-            text.contains("terminal process group") ||
-            text.contains("can't access tty") ||
-            text.contains("Inappropriate ioctl")
-    }
-
     private fun schedule() {
-        if (refreshScheduled) return
+        trimHistory()
+        if (!visible || refreshScheduled) return
         refreshScheduled = true
-        main.postDelayed({
-            refreshScheduled = false
-            render()
-        }, 50)
+        main.postDelayed(refresh, 50)
     }
 
     /**
@@ -1176,23 +1245,22 @@ class TerminalPage(
 
     /** 内容变了：自增版本号让 Compose 重组；跟随滚动由界面侧负责。 */
     private fun render() {
+        trimHistory()
+        if (!visible) return
         refreshBodyCache()
         transcriptVersion++
     }
 
-    /**
-     * 按需重建正文缓存。
-     *
-     * blink 也会走到这里（OCR low #828）：appendChunk 刚定稿的行
-     * 只置脏不重建，若这 50ms 窗口里正好有一次闪烁，尾部会配上一份过期的正文，
-     * 新定稿的行在下一帧前看起来像是丢了，MAX_CHARS 的裁剪也会被跳过。
-     */
+    /** 隐藏的标签也要裁剪模型，但不重建正文快照、不触发重组。 */
+    private fun trimHistory() {
+        if (lines.length <= MAX_CHARS) return
+        var cut = lines.length - MAX_CHARS + 2 // 为省略号和换行留位
+        if (lines[cut].isLowSurrogate()) cut++
+        lines.replace(0, cut, "…\n")
+        bodyDirty = true
+    }
+
     private fun refreshBodyCache() {
-        if (lines.length > MAX_CHARS) {
-            lines.delete(0, lines.length - MAX_CHARS)
-            lines.insert(0, "…\n")
-            bodyDirty = true
-        }
         if (bodyDirty) {
             bodyCache = lines.toString()
             bodyDirty = false
@@ -1235,6 +1303,7 @@ class TerminalPage(
         const val CURSOR = "\u2588"
         const val BLINK_MS = 530L
         const val MAX_CHARS = 120_000
+        val SHELL_WARNING: Pattern = Pattern.compile("job control|terminal process group|can't access tty|Inappropriate ioctl")
 
         /** 等输入框拿到焦点的上限（毫秒）：超时后仍尝试弹键盘，不能永远挂起（OCR medium）。 */
         const val FOCUS_WAIT_MS = 500L

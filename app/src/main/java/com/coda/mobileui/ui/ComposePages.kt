@@ -39,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -426,10 +427,42 @@ private fun BotPetBar(state: BotPageState) {
     }
 }
 
-/** 输入区：附件加号 + 圆角输入框（Markdown 即时渲染）+ 语音 / 发送按钮。 */
+/** 录音操作与草稿分开：输入、引用或附加文件都不能让停止/取消入口消失。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun BotComposer(state: BotPageState) {
+internal fun BotComposer(state: BotPageState) {
+    Column(Modifier.fillMaxWidth()) {
+        val phase = state.voicePhase
+        val status =
+            when (phase) {
+                BotPageState.VoicePhase.STARTING -> "正在启动录音…"
+                BotPageState.VoicePhase.RECORDING -> "正在录音"
+                BotPageState.VoicePhase.STOPPING -> "正在停止录音…"
+                BotPageState.VoicePhase.TRANSCRIBING -> "正在识别…"
+                BotPageState.VoicePhase.IDLE -> null
+            }
+        if (status != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(status, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary)
+                TextButton(onClick = state::cancelVoiceInput) {
+                    Text(if (phase == BotPageState.VoicePhase.TRANSCRIBING) "取消识别" else "取消录音")
+                }
+                if (state.recording) {
+                    TextButton(onClick = { state.finishRecording() }) { Text("停止并转写") }
+                }
+            }
+        }
+        BotInputRow(state)
+    }
+}
+
+/** 输入区：附件加号 + 圆角输入框（Markdown 即时渲染）+ 语音 / 发送按钮。 */
+@Suppress("FunctionName")
+@Composable
+private fun BotInputRow(state: BotPageState) {
     val scheme = MaterialTheme.colorScheme
     Row(
         modifier =
@@ -488,7 +521,8 @@ private fun BotComposer(state: BotPageState) {
                                 .heightIn(max = 110.dp),
                     )
                 }
-                if (state.input.isNotBlank()) {
+                val showAction = !state.recording && state.voicePhase != BotPageState.VoicePhase.STOPPING
+                if (showAction && state.input.isNotBlank()) {
                     Box(
                         modifier =
                             Modifier
@@ -506,7 +540,7 @@ private fun BotComposer(state: BotPageState) {
                             modifier = Modifier.size(24.dp),
                         )
                     }
-                } else {
+                } else if (showAction) {
                     Box(
                         modifier =
                             Modifier
