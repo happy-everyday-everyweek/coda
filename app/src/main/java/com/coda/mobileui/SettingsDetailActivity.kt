@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -111,6 +112,240 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+
+/** 可聚焦的供应商字段；提交失败时由表单把第一个错误项滚入视口。 */
+internal enum class ProviderFormField {
+    ID,
+    API_KEY,
+    MODELS,
+    CONTEXT_WINDOW,
+}
+
+/** 供应商编辑表单状态。状态与持久化回调分离，便于在卡片内校验并保留草稿。 */
+internal class ProviderFormState(
+    existing: ProviderStore.Provider?,
+    apiType: String,
+    kind: ProviderStore.ProviderKind,
+) {
+    val kindOfRecord: ProviderStore.ProviderKind = existing?.kind ?: kind
+    private val origin: ProviderStore.ProviderOrigin? = existing?.origin
+    val typeOfRecord = mutableStateOf(existing?.apiType ?: apiType)
+    val id = mutableStateOf(existing?.id ?: "")
+    val name = mutableStateOf(existing?.name ?: "")
+    val baseUrl = mutableStateOf(existing?.baseUrl ?: "")
+    val apiKey = mutableStateOf(existing?.apiKey ?: "")
+    val models = mutableStateOf(existing?.models?.joinToString(",") ?: "")
+    val contextWindow = mutableStateOf((existing?.contextWindow ?: 200000).toString())
+    val supportsImage = mutableStateOf(existing?.supportsImage ?: true)
+    val supportsVideo = mutableStateOf(existing?.supportsVideo ?: false)
+    val supportsAudio = mutableStateOf(existing?.supportsAudio ?: false)
+    val supportsPdf = mutableStateOf(existing?.supportsPdf ?: true)
+    val supportsToolCall = mutableStateOf(existing?.supportsToolCall ?: true)
+    val idEditable: Boolean = existing == null
+
+    // 只存资源 ID，避免把服务端回显、异常详情或密钥带入提示。
+    private val errors = mutableStateOf<Map<ProviderFormField, Int>>(emptyMap())
+    private val focusTarget = mutableStateOf<ProviderFormField?>(null)
+    private val focusGeneration = mutableStateOf(0)
+
+    fun errorFor(field: ProviderFormField): Int? = errors.value[field]
+
+    fun focusFor(field: ProviderFormField): Int? = if (focusTarget.value == field) focusGeneration.value else null
+
+    private fun showErrors(messages: Map<ProviderFormField, Int>) {
+        errors.value = messages
+        focusTarget.value = messages.keys.firstOrNull()
+        focusGeneration.value += 1
+    }
+
+    private fun clearError(field: ProviderFormField) {
+        errors.value = errors.value - field
+        if (focusTarget.value == field) focusTarget.value = null
+    }
+
+    fun updateId(value: String) {
+        id.value = value
+        clearError(ProviderFormField.ID)
+    }
+
+    fun updateModels(value: String) {
+        models.value = value
+        clearError(ProviderFormField.MODELS)
+        clearError(ProviderFormField.API_KEY)
+    }
+
+    fun updateContextWindow(value: String) {
+        contextWindow.value = value
+        clearError(ProviderFormField.CONTEXT_WINDOW)
+    }
+
+    fun updateApiKey(value: String) {
+        apiKey.value = value
+        clearError(ProviderFormField.API_KEY)
+    }
+
+    fun updateBaseUrl(value: String) {
+        baseUrl.value = value
+        clearError(ProviderFormField.API_KEY)
+    }
+
+    /** 一次标出全部错误，按表单顺序定位首项。ASR 表单没有上下文输入框。 */
+    private fun validate(): ProviderStore.Provider? {
+        val idValue = id.value.trim()
+        val modelList =
+            models.value
+                .split(',', '，')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toMutableList()
+        val context =
+            contextWindow.value
+                .trim()
+                .toIntOrNull()
+                ?.takeIf { it > 0 }
+        val messages =
+            buildMap {
+                if (idValue.isEmpty()) put(ProviderFormField.ID, R.string.provider_id_required)
+                if (modelList.isEmpty()) put(ProviderFormField.MODELS, R.string.provider_models_required)
+                if (kindOfRecord == ProviderStore.ProviderKind.LLM && context == null) {
+                    put(ProviderFormField.CONTEXT_WINDOW, R.string.provider_context_invalid)
+                }
+            }
+        showErrors(messages)
+        if (messages.isNotEmpty()) return null
+        return ProviderStore.Provider(
+            id = idValue,
+            name = name.value.trim().ifEmpty { idValue },
+            apiType = typeOfRecord.value.ifEmpty { "openai-chat-completions" },
+            baseUrl = ProviderStore.normalizeBaseUrl(baseUrl.value, typeOfRecord.value),
+            // 内核的 access.apiKey 是非空必填；无鉴权本地网关也必须有占位字符串。
+            apiKey = apiKey.value.trim().ifEmpty { "coda-no-key" },
+            models = modelList,
+            contextWindow = context ?: 200000,
+            supportsImage = supportsImage.value,
+            supportsVideo = supportsVideo.value,
+            supportsAudio = supportsAudio.value,
+            supportsPdf = supportsPdf.value,
+            supportsToolCall = supportsToolCall.value,
+            kind = kindOfRecord,
+            origin = origin ?: ProviderStore.ProviderOrigin.MANUAL,
+        )
+    }
+
+    /** 校验并尝试落盘；失败时保留草稿、显示卡片内错误，不把敏感值带入文案。 */
+    fun submit(persist: (ProviderStore.Provider) -> Boolean): ProviderStore.Provider? {
+        val record = validate() ?: return null
+        val persisted =
+            try {
+                persist(record)
+            } catch (_: Exception) {
+                false
+            }
+        if (!persisted) {
+            // 修改现有配置时 ID 不可编辑，定位到两个表单共有、可聚焦的最后一项。
+            showErrors(mapOf(ProviderFormField.MODELS to R.string.provider_save_failed))
+            return null
+        }
+        return record
+    }
+
+    fun markTestFailed(message: Int = R.string.provider_test_failed) {
+        showErrors(mapOf(ProviderFormField.API_KEY to message))
+    }
+}
+
+/** 供应商表单字段；所有校验错误都留在 Sheet 内，并且 API key 默认使用密码语义。 */
+@Composable
+@Suppress("FunctionName")
+internal fun ProviderFormFields(
+    state: ProviderFormState,
+    onSaveAndTest: (() -> Unit)? = null,
+    onTypeClick: () -> Unit,
+) {
+    val isLlm = state.kindOfRecord == ProviderStore.ProviderKind.LLM
+    val isAsr = state.kindOfRecord == ProviderStore.ProviderKind.ASR
+    Text(
+        text = stringResource(R.string.provider_type, state.typeOfRecord.value),
+        color = MaterialTheme.colorScheme.onSurface,
+        fontSize = 13.sp,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onTypeClick)
+                .heightIn(min = 48.dp)
+                .padding(vertical = 12.dp),
+    )
+    SettingsSheetField(
+        value = state.id.value,
+        onValueChange = state::updateId,
+        placeholder = stringResource(R.string.provider_id_hint),
+        enabled = state.idEditable,
+        errorText = state.errorFor(ProviderFormField.ID)?.let { stringResource(it) },
+        focusRequest = state.focusFor(ProviderFormField.ID),
+    )
+    SettingsSheetField(
+        value = state.name.value,
+        onValueChange = { state.name.value = it },
+        placeholder = stringResource(R.string.provider_name_hint),
+    )
+    SettingsSheetField(
+        value = state.baseUrl.value,
+        onValueChange = state::updateBaseUrl,
+        placeholder = stringResource(if (isAsr) R.string.provider_asr_endpoint_hint else R.string.provider_endpoint_hint),
+        keyboardType = KeyboardType.Uri,
+    )
+    SettingsSheetField(
+        value = state.apiKey.value,
+        onValueChange = state::updateApiKey,
+        placeholder = stringResource(R.string.provider_api_key_hint),
+        password = true,
+        allowReveal = true,
+        errorText = state.errorFor(ProviderFormField.API_KEY)?.let { stringResource(it) },
+        focusRequest = state.focusFor(ProviderFormField.API_KEY),
+    )
+    SettingsSheetField(
+        value = state.models.value,
+        onValueChange = state::updateModels,
+        placeholder = stringResource(if (isAsr) R.string.provider_asr_models_hint else R.string.provider_models_hint),
+        errorText = state.errorFor(ProviderFormField.MODELS)?.let { stringResource(it) },
+        focusRequest = state.focusFor(ProviderFormField.MODELS),
+    )
+    if (isLlm) {
+        SettingsSheetField(
+            value = state.contextWindow.value,
+            onValueChange = state::updateContextWindow,
+            placeholder = stringResource(R.string.provider_context_window_hint),
+            keyboardType = KeyboardType.Number,
+            errorText = state.errorFor(ProviderFormField.CONTEXT_WINDOW)?.let { stringResource(it) },
+            focusRequest = state.focusFor(ProviderFormField.CONTEXT_WINDOW),
+        )
+        SettingsSheetCheckbox(
+            stringResource(R.string.provider_supports_image),
+            state.supportsImage.value,
+        ) { state.supportsImage.value = it }
+        SettingsSheetCheckbox(
+            stringResource(R.string.provider_supports_video),
+            state.supportsVideo.value,
+        ) { state.supportsVideo.value = it }
+        SettingsSheetCheckbox(
+            stringResource(R.string.provider_supports_audio),
+            state.supportsAudio.value,
+        ) { state.supportsAudio.value = it }
+        SettingsSheetCheckbox(stringResource(R.string.provider_supports_pdf), state.supportsPdf.value) { state.supportsPdf.value = it }
+        SettingsSheetCheckbox(stringResource(R.string.provider_supports_tools), state.supportsToolCall.value) {
+            state.supportsToolCall.value =
+                it
+        }
+    }
+    if (isAsr && onSaveAndTest != null) {
+        SettingsSheetText(
+            text = stringResource(R.string.provider_test_note),
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+        SettingsSheetOutlinedButton(label = stringResource(R.string.provider_save_and_test), onClick = onSaveAndTest)
+    }
+}
 
 /**
  * 设置的二级页面（Compose 版，#1136）。
@@ -3829,7 +4064,7 @@ class SettingsDetailActivity :
                                 "add_openai_responses" -> "openai-responses"
                                 else -> "openai-chat-completions"
                             }
-                        showProviderEditor(sheet, null, t, providerKind)
+                        editProvider(null, t, providerKind, into = sheet)
                     }
 
                     "add_oauth" -> {
@@ -3881,182 +4116,9 @@ class SettingsDetailActivity :
         }
     }
 
-    /** 供应商表单的输入状态（替代旧版直接持有的 EditText / CheckBox）。 */
-    private class ProviderFormState(
-        existing: ProviderStore.Provider?,
-        apiType: String,
-        kind: ProviderStore.ProviderKind,
-    ) {
-        val kindOfRecord: ProviderStore.ProviderKind = existing?.kind ?: kind
-        private val origin: ProviderStore.ProviderOrigin? = existing?.origin
-        val typeOfRecord = mutableStateOf(existing?.apiType ?: apiType)
-        val id = mutableStateOf(existing?.id ?: "")
-        val name = mutableStateOf(existing?.name ?: "")
-        val baseUrl = mutableStateOf(existing?.baseUrl ?: "")
-        val apiKey = mutableStateOf(existing?.apiKey ?: "")
-        val models = mutableStateOf(existing?.models?.joinToString(",") ?: "")
-        val contextWindow = mutableStateOf((existing?.contextWindow ?: 200000).toString())
-        val supportsImage = mutableStateOf(existing?.supportsImage ?: true)
-        val supportsVideo = mutableStateOf(existing?.supportsVideo ?: false)
-        val supportsAudio = mutableStateOf(existing?.supportsAudio ?: false)
-        val supportsPdf = mutableStateOf(existing?.supportsPdf ?: true)
-        val supportsToolCall = mutableStateOf(existing?.supportsToolCall ?: true)
-        val idEditable: Boolean = existing == null
-
-        /** 按当前输入组装一条供应商记录；ID 或模型为空时返回 null（调用方提示）。 */
-        fun buildRecord(): ProviderStore.Provider? {
-            val idValue = id.value.trim()
-            val modelList =
-                models.value
-                    .split(',', '，')
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .toMutableList()
-            if (idValue.isEmpty() || modelList.isEmpty()) return null
-            return ProviderStore.Provider(
-                id = idValue,
-                name =
-                    name.value
-                        .trim()
-                        .ifEmpty { idValue },
-                apiType = typeOfRecord.value.ifEmpty { "openai-chat-completions" },
-                baseUrl = ProviderStore.normalizeBaseUrl(baseUrl.value, typeOfRecord.value),
-                // 内核的 access.apiKey 是非空必填：留空会让整条供应商在注册阶段被跳过，
-                // 模型随之消失。无鉴权的本地网关也必须有字符串占位。
-                apiKey =
-                    apiKey.value
-                        .trim()
-                        .ifEmpty { "coda-no-key" },
-                models = modelList,
-                contextWindow =
-                    contextWindow.value
-                        .trim()
-                        .toIntOrNull()
-                        ?.coerceAtLeast(1)
-                        ?: 200000,
-                supportsImage = supportsImage.value,
-                supportsVideo = supportsVideo.value,
-                supportsAudio = supportsAudio.value,
-                supportsPdf = supportsPdf.value,
-                supportsToolCall = supportsToolCall.value,
-                kind = kindOfRecord,
-                origin = origin ?: ProviderStore.ProviderOrigin.MANUAL,
-            )
-        }
-    }
-
-    /** 供应商表单字段（接口类型、ID、名称、端点、Key、模型、上下文与输入能力）。 */
-    @Composable
-    @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
-    private fun ProviderFormFields(
-        state: ProviderFormState,
-        onSaveAndTest: (() -> Unit)? = null,
-        onTypeChanged: (String) -> Unit = {},
-        // 表单 ↔ 接口类型选择器同卡换页（#1097）：由宿主传入「打开选择器」的动作；
-        // 不传时（未接线）退回旧行为——另开一张选择器卡片。
-        onTypeClick: (() -> Unit)? = null,
-    ) {
-        val isLlm = state.kindOfRecord == ProviderStore.ProviderKind.LLM
-        val isAsr = state.kindOfRecord == ProviderStore.ProviderKind.ASR
-        // 接口类型不再让用户手填：路由已经按类型决定了，多一个输入框只会被填错。
-        // 仍然留一行可切换的展示，方便排查与创建后修正。
-        Text(
-            text = "接口类型：${state.typeOfRecord.value}（点击切换）",
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 13.sp,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { onTypeClick?.invoke() ?: showProviderTypePicker(state, onTypeChanged) }
-                    .padding(top = 6.dp, bottom = 2.dp),
-        )
-        SettingsSheetField(
-            value = state.id.value,
-            onValueChange = { state.id.value = it },
-            placeholder = "供应商 ID，仅英文，如 myai",
-            enabled = state.idEditable,
-        )
-        SettingsSheetField(
-            value = state.name.value,
-            onValueChange = { state.name.value = it },
-            placeholder = "显示名称",
-        )
-        SettingsSheetField(
-            value = state.baseUrl.value,
-            onValueChange = { state.baseUrl.value = it },
-            placeholder =
-                if (isAsr) {
-                    "转写端点，如 https://api.example.com/v1"
-                } else {
-                    "API 端点，如 https://api.example.com/v1"
-                },
-            keyboardType = KeyboardType.Uri,
-        )
-        SettingsSheetField(
-            value = state.apiKey.value,
-            onValueChange = { state.apiKey.value = it },
-            placeholder = "API Key",
-        )
-        SettingsSheetField(
-            value = state.models.value,
-            onValueChange = { state.models.value = it },
-            placeholder =
-                if (isAsr) {
-                    "转写模型名，如 whisper-1；多个用英文逗号分隔"
-                } else {
-                    "模型名，多个用英文逗号分隔"
-                },
-        )
-        if (isLlm) {
-            SettingsSheetField(
-                value = state.contextWindow.value,
-                onValueChange = { state.contextWindow.value = it },
-                placeholder = "上下文窗口（tokens），如 128000；默认 200000",
-                keyboardType = KeyboardType.Number,
-            )
-            SettingsSheetCheckbox(
-                label = "支持图片输入",
-                checked = state.supportsImage.value,
-                onCheckedChange = { state.supportsImage.value = it },
-            )
-            SettingsSheetCheckbox(
-                label = "支持视频输入",
-                checked = state.supportsVideo.value,
-                onCheckedChange = { state.supportsVideo.value = it },
-            )
-            SettingsSheetCheckbox(
-                label = "支持音频输入",
-                checked = state.supportsAudio.value,
-                onCheckedChange = { state.supportsAudio.value = it },
-            )
-            SettingsSheetCheckbox(
-                label = "支持 PDF 输入",
-                checked = state.supportsPdf.value,
-                onCheckedChange = { state.supportsPdf.value = it },
-            )
-            SettingsSheetCheckbox(
-                label = "支持工具调用",
-                checked = state.supportsToolCall.value,
-                onCheckedChange = { state.supportsToolCall.value = it },
-            )
-        }
-        if (isAsr && onSaveAndTest != null) {
-            // ASR 供应商多一个测试入口：录一段音直接打这个端点，
-            // 把识别结果或失败原因就地显示。聊天框不接这条通路，
-            // 所以这是唯一能验证配置是否可用的地方。
-            SettingsSheetText(
-                text = "填完保存后可用下方测试验证端点与密钥是否可用。",
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-            SettingsSheetOutlinedButton(label = "保存并测试", onClick = onSaveAndTest)
-        }
-    }
-
     /** 接口类型选择器：允许创建后再切换，避免选错一次就只能删掉重建。 */
     private fun showProviderTypePicker(
         state: ProviderFormState,
-        onTypeChanged: (String) -> Unit = {},
         // 从供应商表单进来时传那张卡：选择器在同一张卡片里换页（#1097）。
         // [back] 用来把那张卡换回表单页；为空时选完/关闭即关闭整张卡（旧行为）。
         into: ComposeCodaSheet? = null,
@@ -4083,7 +4145,6 @@ class SettingsDetailActivity :
                         selected = value == currentType,
                         onClick = {
                             state.typeOfRecord.value = value
-                            onTypeChanged(value)
                             // 选完回到表单那一页，同一张卡片换页（#1097）。
                             if (back != null) back(sheet) else sheet.dismiss()
                         },
@@ -4097,61 +4158,6 @@ class SettingsDetailActivity :
             sheet.pickPage()
             sheet.show()
         }
-    }
-
-    /**
-     * 供应商编辑器，在同一张卡片里换页（沿用 navigate 的过渡动画）。
-     *
-     * 与 editProvider 的区别只有承载方式：这里不 new 一张新卡片，而是复用调用方的
-     * 卡片换页；表单字段与保存逻辑完全一致，避免两套实现漂移。
-     */
-    private fun showProviderEditor(
-        sheet: ComposeCodaSheet,
-        existing: ProviderStore.Provider?,
-        apiType: String,
-        kind: ProviderStore.ProviderKind,
-    ) {
-        val state = ProviderFormState(existing, apiType, kind)
-        // 表单页的描述：首屏与「接口类型选择器返回」共用同一份（#1097）。
-        // 写成局部 lambda 而不是成员扩展：state 是这次编辑的局部对象。
-        lateinit var formPage: ComposeCodaSheet.() -> Unit
-        formPage = {
-            title(
-                when {
-                    existing != null -> "编辑供应商"
-                    state.kindOfRecord == ProviderStore.ProviderKind.ASR -> "添加 ASR 供应商"
-                    else -> "添加 LLM 供应商"
-                },
-            )
-            subtitle("接口类型：${state.typeOfRecord.value}")
-            secondaryAction("取消") { it.dismiss() }
-            content {
-                ProviderFormFields(
-                    state = state,
-                    onTypeChanged = { newType -> sheet.subtitle("接口类型：$newType") },
-                    onTypeClick = {
-                        // 表单 ↔ 接口类型选择器同卡换页（#1097）。
-                        // 选完退回表单页时由 formPage 现读 state 里的类型，不需要先改字幕。
-                        showProviderTypePicker(
-                            state = state,
-                            into = sheet,
-                            back = { self -> self.navigate { formPage() } },
-                        )
-                    },
-                )
-            }
-            primaryAction("保存") { s ->
-                val record = state.buildRecord()
-                if (record == null) {
-                    snack("供应商 ID 与至少一个模型名不能为空")
-                } else {
-                    saveProviderRecord(record)
-                    s.dismiss()
-                    applyProviderChange()
-                }
-            }
-        }
-        sheet.navigate { formPage() }
     }
 
     /**
@@ -4177,13 +4183,13 @@ class SettingsDetailActivity :
     }
 
     /** 供应商记录落盘（同 ID 覆盖），并作废列表快照。 */
-    private fun saveProviderRecord(record: ProviderStore.Provider) {
-        val list = ProviderStore.load(this)
-        list.removeAll { it.id == record.id }
-        list.add(record)
-        ProviderStore.save(this, list)
-        // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
-        SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
+    private fun saveProviderRecord(record: ProviderStore.Provider): Boolean {
+        val ok = ProviderStore.update(this) { ProviderStore.upsert(it, record) }
+        if (ok) {
+            // 写盘后作废快照，否则页面会继续显示旧列表（#615）。
+            SettingsData.invalidateSnapshots(SnapshotKeys.PROVIDERS)
+        }
+        return ok
     }
 
     /**
@@ -4247,23 +4253,24 @@ class SettingsDetailActivity :
         existing: ProviderStore.Provider?,
         apiType: String = "openai-chat-completions",
         kind: ProviderStore.ProviderKind = ProviderStore.ProviderKind.LLM,
+        into: ComposeCodaSheet? = null,
     ) {
         // 编辑已有供应商时，沿用它的类型；新增时用调用方指定的类型。
         val state = ProviderFormState(existing, apiType, kind)
-        val sheet = ComposeCodaSheet(this)
+        val sheet = into ?: ComposeCodaSheet(this)
         // 表单页的描述：首屏与「接口类型选择器返回」共用同一份（#1097）。
         lateinit var formPage: ComposeCodaSheet.() -> Unit
         formPage = {
             title(
                 when {
-                    existing != null -> "编辑供应商"
-                    state.kindOfRecord == ProviderStore.ProviderKind.ASR -> "添加 ASR 供应商"
-                    else -> "添加 LLM 供应商"
+                    existing != null -> getString(R.string.provider_edit)
+                    state.kindOfRecord == ProviderStore.ProviderKind.ASR -> getString(R.string.provider_add_asr)
+                    else -> getString(R.string.provider_add_llm)
                 },
             )
-            secondaryAction("取消") { it.dismiss() }
+            secondaryAction(getString(android.R.string.cancel)) { it.dismiss() }
             if (existing != null) {
-                headerAction("删除") { s ->
+                headerAction(getString(R.string.provider_delete)) { s ->
                     // 就地换页到确认页，复用标准卡片切换动画。
                     confirmDeleteProvider(existing, into = s)
                 }
@@ -4274,12 +4281,12 @@ class SettingsDetailActivity :
                     onSaveAndTest = {
                         // 先落库再测：用户在表单里改过的端点/密钥应该立即生效，
                         // 否则测的还是旧配置，结论没有意义。
-                        val record = state.buildRecord()
-                        if (record == null) {
-                            snack("供应商 ID 与至少一个模型名不能为空")
-                        } else {
-                            saveProviderRecord(record)
-                            startAsrTest(record)
+                        state.submit(::saveProviderRecord)?.let { record ->
+                            startAsrTest(record, into = sheet) { message ->
+                                // 录音页已替换表单。失败时回同一份草稿，并定位到密钥字段。
+                                state.markTestFailed(message)
+                                sheet.navigate(formPage)
+                            }
                         }
                     },
                     onTypeClick = {
@@ -4293,19 +4300,19 @@ class SettingsDetailActivity :
                     },
                 )
             }
-            primaryAction("保存") { s ->
-                val record = state.buildRecord()
-                if (record == null) {
-                    snack("供应商 ID 与至少一个模型名不能为空")
-                } else {
-                    saveProviderRecord(record)
+            primaryAction(getString(R.string.provider_save)) { s ->
+                if (state.submit(::saveProviderRecord) != null) {
                     s.dismiss()
                     applyProviderChange()
                 }
             }
         }
-        sheet.formPage()
-        sheet.show()
+        if (into != null) {
+            into.navigate(formPage)
+        } else {
+            sheet.formPage()
+            sheet.show()
+        }
     }
 
     // ------------------------------------------------------------ ASR 测试
@@ -4395,6 +4402,8 @@ class SettingsDetailActivity :
     /** 权限申请返回后要接着用的那张卡（#1097：从入口页换页进来，权限返回后继续同一张卡）。 */
     private var pendingAsrSheet: ComposeCodaSheet? = null
 
+    private var pendingAsrFailure: ((Int) -> Unit)? = null
+
     /** 识别任务的身份标记（#1097 OCR high）：卡片复用后 onDismiss 链会叠加，旧闭包不能取消新一轮的 asrJob。 */
     private var asrRunToken: Any? = null
 
@@ -4410,9 +4419,10 @@ class SettingsDetailActivity :
         live: Boolean = false,
         // 从入口页（菜单 / 结果页「重测」）换页进来时传那张卡（#1097）。
         into: ComposeCodaSheet? = null,
+        onFormFailure: ((Int) -> Unit)? = null,
     ) {
         if (asrJob?.isActive == true) {
-            snack("已有一个录音正在进行")
+            reportAsrFailure(provider, into, onFormFailure, R.string.provider_test_busy)
             return
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
@@ -4421,7 +4431,8 @@ class SettingsDetailActivity :
             pendingAsrTest = provider
             pendingAsrLive = live
             // 权限弹窗期间卡片仍开着：记下来，返回后接着在同一张卡里换页（#1097）。
-            pendingAsrSheet = into?.takeIf { it.isShowing }
+            pendingAsrSheet = into
+            pendingAsrFailure = onFormFailure
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_ASR_AUDIO)
             return
         }
@@ -4435,8 +4446,21 @@ class SettingsDetailActivity :
             )
             return
         }
-        AppLog.i("AsrUi", "启动测试：provider=${provider.id} live=$live model=$model")
-        if (live) startLiveAsr(provider, into) else startOnceAsr(provider, model, into)
+        if (live) startLiveAsr(provider, into) else startOnceAsr(provider, model, into, onFormFailure)
+    }
+
+    /** 不显示服务端返回或异常原文；仍在编辑时回到表单，不在浮层背后发提示。 */
+    private fun reportAsrFailure(
+        provider: ProviderStore.Provider,
+        sheet: ComposeCodaSheet?,
+        onFormFailure: ((Int) -> Unit)?,
+        message: Int,
+    ) {
+        when {
+            sheet?.canReceiveResults != true -> snack(getString(message))
+            onFormFailure != null -> onFormFailure(message)
+            else -> showAsrResult(provider, provider.models.firstOrNull().orEmpty(), AsrTester.Result.Fail(getString(message)), sheet)
+        }
     }
 
     /** 一次性模式：录成 wav，停止后上传或推流。 */
@@ -4444,6 +4468,7 @@ class SettingsDetailActivity :
         provider: ProviderStore.Provider,
         model: String,
         into: ComposeCodaSheet? = null,
+        onFormFailure: ((Int) -> Unit)? = null,
     ) {
         // 传进来的卡已被关掉时不能依赖 navigate（空操作），改新开一张（与旧 CodaSheet 同口径）。
         val showIn = into?.takeIf { it.isShowing }
@@ -4528,7 +4553,11 @@ class SettingsDetailActivity :
                 if (asrJob === self) asrJob = null
                 if (isFinishing || isDestroyed) return@launch
                 // 结果页复用同一张卡片（「正在识别」→ 结果），卡片全程不关（#1097）。
-                showAsrResult(provider, model, result, into = sheet)
+                if (result is AsrTester.Result.Fail) {
+                    reportAsrFailure(provider, sheet, onFormFailure, R.string.provider_test_failed)
+                } else {
+                    showAsrResult(provider, model, result, into = sheet)
+                }
             }
     }
 
@@ -4605,12 +4634,12 @@ class SettingsDetailActivity :
                     // 用户主动结束，不是错误。
                     AppLog.i("AsrUi", "实时识别由用户结束，已定稿 ${settled.length} 字")
                 } catch (e: Throwable) {
-                    AppLog.i("AsrUi", "实时识别出错：${e.javaClass.simpleName}: ${e.message}")
+                    AppLog.i("AsrUi", "实时识别出错：${e.javaClass.simpleName}")
                     if (!isFinishing && !isDestroyed) {
                         showAsrResult(
                             provider,
                             model,
-                            AsrTester.Result.Fail(e.message ?: e.javaClass.simpleName),
+                            AsrTester.Result.Fail(getString(R.string.provider_test_failed)),
                             into = sheet,
                         )
                     }
@@ -4625,6 +4654,10 @@ class SettingsDetailActivity :
         result: AsrTester.Result,
         into: ComposeCodaSheet? = null,
     ) {
+        if (into?.canReceiveResults == false && result is AsrTester.Result.Fail) {
+            snack(getString(R.string.provider_test_failed))
+            return
+        }
         val body: String
         val meta: String
         when (result) {
@@ -4635,7 +4668,7 @@ class SettingsDetailActivity :
 
             is AsrTester.Result.Fail -> {
                 body = result.reason
-                meta = "端点 ${AsrTester.endpoint(provider.baseUrl)}"
+                meta = ""
             }
         }
         val resultPage: ComposeCodaSheet.() -> Unit = {
@@ -4650,7 +4683,7 @@ class SettingsDetailActivity :
                         modifier = Modifier.padding(vertical = 8.dp),
                     )
                 }
-                SettingsSheetText(text = meta, fontSize = 12.sp)
+                if (meta.isNotEmpty()) SettingsSheetText(text = meta, fontSize = 12.sp)
             }
             primaryAction("知道了") { it.dismiss() }
             if (result is AsrTester.Result.Ok) {
@@ -4686,17 +4719,13 @@ class SettingsDetailActivity :
                 grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
         val into = pendingAsrSheet
         pendingAsrSheet = null
+        val onFormFailure = pendingAsrFailure
+        pendingAsrFailure = null
         if (granted) {
-            startAsrTest(target, pendingAsrLive, into?.takeIf { it.isShowing })
+            // 授权期间已关闭，不能在用户离开后启动录音。
+            if (into?.canReceiveResults != false) startAsrTest(target, pendingAsrLive, into, onFormFailure)
         } else {
-            showAsrResult(
-                target,
-                target.models.firstOrNull().orEmpty(),
-                AsrTester.Result.Fail(
-                    "没有录音权限。测试必须现场录音，请在系统设置里允许本应用录音后重试。",
-                ),
-                into = into?.takeIf { it.isShowing },
-            )
+            reportAsrFailure(target, into, onFormFailure, R.string.provider_test_permission)
         }
     }
 
@@ -5096,6 +5125,7 @@ class SettingsDetailActivity :
         val matcherInput = mutableStateOf("")
         val commandInput = mutableStateOf("")
         val timeoutInput = mutableStateOf("")
+        val timeoutError = mutableStateOf<Int?>(null)
         val sheet = into ?: ComposeCodaSheet(this)
         val formPage: ComposeCodaSheet.() -> Unit = {
             title("添加钩子 · $event")
@@ -5115,7 +5145,12 @@ class SettingsDetailActivity :
                 )
                 SettingsSheetField(
                     value = timeoutInput.value,
-                    onValueChange = { timeoutInput.value = it },
+                    onValueChange = {
+                        timeoutInput.value = it
+                        timeoutError.value = null
+                    },
+                    errorText = timeoutError.value?.let { stringResource(R.string.settings_positive_timeout) },
+                    focusRequest = timeoutError.value,
                     placeholder = "超时毫秒，可选，默认 60000",
                     keyboardType = KeyboardType.Number,
                 )
@@ -5128,10 +5163,12 @@ class SettingsDetailActivity :
                         .trim()
                         .takeIf { it.isNotEmpty() }
                 val command = commandInput.value.trim()
-                val timeout =
-                    timeoutInput.value
-                        .trim()
-                        .toLongOrNull()
+                val rawTimeout = timeoutInput.value.trim()
+                val timeout = rawTimeout.toLongOrNull()
+                if (rawTimeout.isNotEmpty() && (timeout == null || timeout <= 0)) {
+                    timeoutError.value = (timeoutError.value ?: 0) + 1
+                    return@primaryAction
+                }
                 val err =
                     HooksCore.addHook(
                         ZController.get(this@SettingsDetailActivity).workspacePath(),
