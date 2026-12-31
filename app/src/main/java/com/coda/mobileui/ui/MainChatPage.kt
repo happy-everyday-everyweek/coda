@@ -29,10 +29,13 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,12 +48,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -126,12 +129,9 @@ import com.coda.mobileui.formatCharCount
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -310,66 +310,121 @@ internal fun MainChatList(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
     val store = remember(host) { SettingsStore.get(host) }
     val demo = state.demoConversation
-    // 订阅版本号：控制器状态 / 流式增量变化时重组
-    val streamTick = state.streamRevision
     val revision = state.revision
-    val nearThreshold = with(LocalDensity.current) { 200.dp.roundToPx() }
-    var lastForcedScroll by remember { mutableIntStateOf(0) }
-    // 内容变化后的自动跟随（可在设置里关闭 chatAutoScroll）：发送时强制到底，否则只在近底时跟随
-    LaunchedEffect(revision, streamTick, state.followRevision, state.scrollToBottom) {
-        if (!store.chatAutoScroll) return@LaunchedEffect
-        val force = state.scrollToBottom != lastForcedScroll
-        lastForcedScroll = state.scrollToBottom
-        // 等这一帧布局完，maxValue 才是新内容的高度
-        withFrameNanos { }
-        val nearBottom = scrollState.maxValue - scrollState.value <= nearThreshold
-        if (force || nearBottom) scrollState.animateScrollTo(scrollState.maxValue)
-    }
-    // 主会话消息变化时增量写搜索索引（子代理会话由半屏自己渲染、不写）
+    val sid = host.zc.currentSessionId
+    val isDemo = demo != null && sid == null
+    MainChatFollow(listState, state, store.chatAutoScroll)
     LaunchedEffect(revision) {
-        if (demo == null || host.zc.currentSessionId != null) host.indexCurrentSession()
+        if (!isDemo) host.indexCurrentSession()
     }
-    val messagesOrDemo =
-        if (demo != null && host.zc.currentSessionId == null) {
-            emptyList()
-        } else {
-            host.zc.messages.toList()
+    // 控制器在结构变化时替换消息列表。行模型与 CornerDots 共用一份快照，
+    // 流式增量和无关的 UI 刷新不触发整段历史的复制。
+    val rows =
+        remember(host.zc.messages, sid, isDemo) {
+            if (isDemo) emptyList() else host.zc.messages.toList()
         }
-    Column(
-        modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(top = 8.dp, bottom = 8.dp),
+    val models =
+        remember(rows, sid) {
+            val occurrences = HashMap<String, Int>()
+            rows.map { message ->
+                val ordinal = occurrences.merge(message.id, 1, Int::plus)
+                ChatRow("message:$sid:$ordinal:${message.id}", message)
+            }
+        }
+    val running = host.zc.running
+    val activity by remember(rows, running, revision) {
+        derivedStateOf {
+            state.streamRevision
+            cornerDotsActivityForTurn(rows, running, host.liveReasoning)
+        }
+    }
+    val todos = remember(rows, host.zc.todos, running, sid) { if (isDemo) emptyList() else host.effectiveTodos() }
+    val dots = activity
+    LazyColumn(
+        modifier.fillMaxSize().padding(top = 8.dp, bottom = 8.dp),
+        state = listState,
     ) {
-        if (demo != null && host.zc.currentSessionId == null) {
-            MainDemoConversation(demo)
+        if (demo != null && isDemo) {
+            item(key = "demo-conversation", contentType = "demo") { MainDemoConversation(demo) }
         } else {
-            // 当前回合只扫描一次，复用本次重组的消息快照；历史行不再复制或扫描消息列表。
-            val running = host.zc.running
-            val activity = cornerDotsActivityForTurn(messagesOrDemo, running, host.liveReasoning)
-            messagesOrDemo.forEach { message ->
-                // 仅父层订阅了 streamRevision；把每条消息的增量转成不可变参数，否则同一
-                // ZMessage 实例会让 Compose 跳过行重组，思考块和正文都停留在第一笔增量。
+            items(
+                items = models,
+                key = { it.key },
+                contentType = { it.message.role },
+            ) { model ->
+                val message = model.message
+                // 只有可见行读取自己的增量版本；长度和实例不变时跳过整行重组与 toString。
+                val dirty by remember(host, message.id) {
+                    derivedStateOf {
+                        state.streamRevision
+                        state.revision
+                        val text = host.liveText[message.id]
+                        val reasoning = host.liveReasoning[message.id]
+                        RowDelta(text, reasoning)
+                    }
+                }
+                val live = dirty
                 MainRealMessage(
                     host,
                     state,
                     message,
-                    liveText = host.liveText[message.id]?.toString(),
-                    liveReasoning = host.liveReasoning[message.id]?.toString(),
+                    revision,
+                    liveText = remember(live.text, live.textLength) { live.text?.toString() },
+                    liveReasoning = remember(live.reasoning, live.reasoningLength) { live.reasoning?.toString() },
                     running = running,
-                    dotsState = if (activity?.reasoningMessageId == message.id) activity.state else null,
+                    dotsState = if (dots?.reasoningMessageId == message.id) dots.state else null,
                     contentColor = scheme.onSurface,
                 )
             }
-            host.effectiveTodos().takeIf { it.isNotEmpty() }?.let { todos ->
-                MainTodoCard(todos)
+            todos.takeIf { it.isNotEmpty() }?.let { todos ->
+                item(key = "todos", contentType = "todos") { MainTodoCard(todos) }
             }
-            if (activity != null && activity.reasoningMessageId == null) {
-                MainRunningIndicator(host, state, scheme.onSurfaceVariant, activity.state)
+            if (dots != null && dots.reasoningMessageId == null) {
+                item(key = "running-indicator", contentType = "running") {
+                    MainRunningIndicator(host, state, scheme.onSurfaceVariant, dots.state)
+                }
             }
+        }
+    }
+}
+
+private data class ChatRow(
+    val key: String,
+    val message: ZMessage,
+)
+
+private data class RowDelta(
+    val text: StringBuilder?,
+    val reasoning: StringBuilder?,
+    val textLength: Int = text?.length ?: 0,
+    val reasoningLength: Int = reasoning?.length ?: 0,
+)
+
+@Suppress("FunctionName")
+@Composable
+private fun MainChatFollow(
+    listState: LazyListState,
+    state: MainUiState,
+    autoScroll: Boolean,
+) {
+    val threshold = with(LocalDensity.current) { 200.dp.roundToPx() }
+    var lastForcedScroll by remember { mutableIntStateOf(0) }
+    LaunchedEffect(state.revision, state.streamRevision, state.followRevision, state.scrollToBottom) {
+        if (!autoScroll) return@LaunchedEffect
+        val force = state.scrollToBottom != lastForcedScroll
+        lastForcedScroll = state.scrollToBottom
+        withFrameNanos { }
+        val layout = listState.layoutInfo
+        val last = layout.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+        val nearBottom =
+            last.index == layout.totalItemsCount - 1 &&
+                last.offset + last.size - layout.viewportEndOffset <= threshold
+        if (force || nearBottom) {
+            // 超高流式行必须滚到末尾而不是滚到行首。
+            listState.scrollToItem(layout.totalItemsCount - 1, Int.MAX_VALUE / 2)
         }
     }
 }
@@ -428,6 +483,7 @@ private fun MainRealMessage(
     host: MainActivity,
     state: MainUiState,
     message: ZMessage,
+    revision: Int,
     liveText: String?,
     liveReasoning: String?,
     running: Boolean,
@@ -435,11 +491,11 @@ private fun MainRealMessage(
     contentColor: Color,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val display = mainDisplayText(message.text(), liveText)
-    val tools = message.parts.filterIsInstance<ZPart.ToolPart>()
-    val partReasoning = message.parts.filterIsInstance<ZPart.Reasoning>().joinToString("") { it.text }
+    val display = mainDisplayText(remember(message, revision) { message.text() }, liveText)
+    val tools = remember(message, revision) { message.parts.filterIsInstance<ZPart.ToolPart>() }
+    val partReasoning = remember(message, revision) { message.parts.filterIsInstance<ZPart.Reasoning>().joinToString("") { it.text } }
     val displayReasoning = mainDisplayText(partReasoning, liveReasoning)
-    val files = message.parts.filterIsInstance<ZPart.FilePart>()
+    val files = remember(message, revision) { message.parts.filterIsInstance<ZPart.FilePart>() }
     // 消息已到、parts 尚空时，首笔增量也要显示。
     if (display.isEmpty() && tools.isEmpty() && displayReasoning.isEmpty() && files.isEmpty()) return
     if (message.role == "user") {
@@ -1061,7 +1117,7 @@ private const val THUMBNAIL_READ_TIMEOUT_MS = 15_000L
 internal suspend fun loadAttachmentThumbnail(
     isImage: Boolean,
     url: String,
-    readAttachment: (String, (Boolean, ByteArray?) -> Unit) -> Unit,
+    readAttachment: (String, (Boolean, ByteArray?) -> Unit) -> (() -> Unit),
     decodeFile: suspend (String) -> Bitmap?,
     decodeBytes: suspend (ByteArray) -> Bitmap?,
 ): Bitmap? {
@@ -1070,15 +1126,14 @@ internal suspend fun loadAttachmentThumbnail(
         val row = currentCoroutineContext()
         row.ensureActive()
         if (!url.startsWith("zcode-artifact://")) return@withPermit decodeFile(url)
-        // 排队和解码仍跟随行的生命周期。控制器一旦开始读取就不能取消，只有回调或超时
-        // 才能归还名额；把一次性结果挂在超时任务下，重复或迟到的 complete 不会生效。
         val bytes =
-            withContext(NonCancellable) {
-                withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
-                    val result = CompletableDeferred<ByteArray?>(coroutineContext.job)
-                    row.ensureActive()
-                    readAttachment(url) { ok, data -> result.complete(if (ok) data else null) }
+            withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
+                val result = CompletableDeferred<ByteArray?>()
+                val cancel = readAttachment(url) { ok, data -> result.complete(if (ok) data else null) }
+                try {
                     result.await()
+                } finally {
+                    cancel()
                 }
             }
         row.ensureActive()
@@ -1096,8 +1151,9 @@ private fun MainAttachmentRow(
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
     val isImage = f.mime.startsWith("image/")
-    var bitmap by remember(f.url, isImage) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(f.url, isImage) {
+    val sid = host.zc.currentSessionId
+    var bitmap by remember(sid, f.url, isImage) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(sid, f.url, isImage) {
         bitmap =
             loadAttachmentThumbnail(
                 isImage = isImage,
@@ -1797,36 +1853,25 @@ private fun MainImagePreview(
     state: MainUiState,
     f: ZPart.FilePart,
 ) {
-    var bitmap by remember(f.url) { mutableStateOf<Bitmap?>(null) }
-    var message by remember(f.url) { mutableStateOf("正在加载图片…") }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(f.url) {
-        suspend fun decode(bytes: ByteArray?): Bitmap? {
-            if (bytes == null) {
-                message = "图片不可用，可能已过期或未妥善保存"
-                return null
-            }
-            val target = maxOf(host.resources.displayMetrics.widthPixels, host.resources.displayMetrics.heightPixels)
-            // 大图采样解码放 IO 线程，避免主线程卡顿（OCR medium）。
-            val bmp = withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull() }
-            if (bmp == null) message = "图片解码失败"
-            return bmp
-        }
-        val url = f.url
-        if (url.startsWith("zcode-artifact://")) {
-            host.zc.readAttachment(url) { ok, bytes ->
-                scope.launch {
-                    val bmp = decode(if (ok) bytes else null)
-                    if (bmp != null) bitmap = bmp
-                }
-            }
-        } else if (java.io.File(url).exists()) {
-            val bytes = withContext(Dispatchers.IO) { runCatching { java.io.File(url).readBytes() }.getOrNull() }
-            val bmp = decode(bytes)
-            if (bmp != null) bitmap = bmp
-        } else {
-            message = "图片不可用，本地文件已清理"
-        }
+    val sid = host.zc.currentSessionId
+    var bitmap by remember(sid, f.url) { mutableStateOf<Bitmap?>(null) }
+    var message by remember(sid, f.url) { mutableStateOf("正在加载图片…") }
+    LaunchedEffect(sid, f.url) {
+        val target = maxOf(host.resources.displayMetrics.widthPixels, host.resources.displayMetrics.heightPixels)
+        bitmap =
+            loadAttachmentThumbnail(
+                isImage = true,
+                url = f.url,
+                readAttachment = host.zc::readAttachment,
+                decodeFile = { path ->
+                    // 本地文件直接采样，不在主线程读取原图或先分配整份字节数组。
+                    withContext(Dispatchers.IO) { runCatching { host.decodeSampledFile(path, target) }.getOrNull() }
+                },
+                decodeBytes = { bytes ->
+                    withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull() }
+                },
+            )
+        if (bitmap == null) message = "图片不可用，可能已过期或未妥善保存"
     }
     Dialog(
         onDismissRequest = { host.closeImagePreview() },
