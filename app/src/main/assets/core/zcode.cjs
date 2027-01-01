@@ -41650,13 +41650,13 @@ var init_model_selection_types = __esm({
 
 // ../../../../packages/shared/src/model-selection-key.ts
 function fnv1a32(value2, seed = 2166136261) {
-  let hash2 = seed >>> 0;
+  let hash3 = seed >>> 0;
   for (const char of value2) {
-    hash2 ^= char.codePointAt(0) ?? 0;
-    hash2 = Math.imul(hash2, 16777619);
-    hash2 >>>= 0;
+    hash3 ^= char.codePointAt(0) ?? 0;
+    hash3 = Math.imul(hash3, 16777619);
+    hash3 >>>= 0;
   }
-  return hash2 >>> 0;
+  return hash3 >>> 0;
 }
 function hash12(value2) {
   const high = fnv1a32(value2, 2166136261).toString(16).padStart(8, "0");
@@ -74665,7 +74665,7 @@ var init_context = __esm({
 
 // ../adapters/dist/exec/bash-shell-provider.js
 function resolveEffectiveBashShellSelection(options2) {
-  const snapshotResolution = resolveShellSnapshotSelection(options2.override);
+  const snapshotResolution = resolveShellSnapshotSelection(options2);
   if (snapshotResolution) {
     return snapshotResolution;
   }
@@ -74734,8 +74734,16 @@ function resolveExtensionShellSelection(options2) {
   if (!shellPath) {
     return void 0;
   }
+  const prefix = parseArgv(options2.env[EXTENSION_LAUNCH_PREFIX]);
+  const entry = parseArgv(options2.env[EXTENSION_LAUNCH_ENTRY]);
+  const file3 = options2.env[EXTENSION_LAUNCH_EXEC]?.trim();
+  const wrapped = prefix.length > 0 || entry.length > 0;
+  if (file3 && !wrapped)
+    return void 0;
   const dialect = options2.env[EXTENSION_DIALECT]?.trim().toLowerCase();
   if (dialect === "cmd") {
+    if (wrapped)
+      return void 0;
     const cmdPath = resolveWindowsCmdOverridePath(shellPath, options2.exists);
     if (!cmdPath) {
       return void 0;
@@ -74752,8 +74760,8 @@ function resolveExtensionShellSelection(options2) {
       })
     };
   }
-  const launcher = resolveExtensionLauncher(options2.env, options2.exists);
-  const execPath = launcher?.file ?? shellPath;
+  const execPath = file3 || shellPath;
+  const launcher = wrapped ? { entry, file: execPath, prefix } : void 0;
   if (!isExecutableCandidate(execPath, options2.exists)) {
     return void 0;
   }
@@ -74761,27 +74769,18 @@ function resolveExtensionShellSelection(options2) {
   const gitBash = dialect === "git-bash";
   const guestShell = launcher?.entry.at(-1);
   const name21 = (0, import_node_path16.basename)(guestShell ?? shellPath) || (gitBash ? "bash" : "sh");
+  const id = launcher ? `extension:${name21}:${(0, import_node_crypto14.hash)("sha256", JSON.stringify([shellPath, prefix, entry, loginShell]))}` : `extension:${name21}`;
   return {
     provider: gitBash ? createGitBashProvider(shellPath, loginShell, launcher) : createPosixShellProvider(shellPath, loginShell, launcher),
     selection: shellSelection({
       dialect: gitBash ? "git-bash" : "posix",
       displayName: name21,
-      id: `extension:${name21}`,
+      id,
       label: `\u7EC8\u7AEF\u62D3\u5C55\uFF1A${execPath}`,
       path: execPath,
       source: "extension"
     })
   };
-}
-function resolveExtensionLauncher(env, exists) {
-  const prefix = parseArgv(env[EXTENSION_LAUNCH_PREFIX]);
-  const entry = parseArgv(env[EXTENSION_LAUNCH_ENTRY]);
-  if (prefix.length === 0 && entry.length === 0)
-    return void 0;
-  const file3 = env[EXTENSION_LAUNCH_EXEC]?.trim() || env[EXTENSION_SHELL]?.trim() || "";
-  if (!file3 || !isExecutableCandidate(file3, exists))
-    return void 0;
-  return { entry, file: file3, prefix };
 }
 function parseArgv(raw) {
   const text3 = raw?.trim();
@@ -74796,9 +74795,17 @@ function parseArgv(raw) {
     return [];
   }
 }
-function resolveShellSnapshotSelection(selection2) {
+function resolveShellSnapshotSelection(options2) {
+  const selection2 = options2.override;
   if (!selection2 || selection2.source === "user-config") {
     return void 0;
+  }
+  if (selection2.source === "extension") {
+    const current = resolveExtensionShellSelection(options2);
+    if (!current || current.selection.path !== selection2.path || current.selection.dialect !== selection2.dialect || current.selection.id !== selection2.id) {
+      throw new Error("Session terminal extension is unavailable or has changed. Start a new session.");
+    }
+    return { provider: current.provider, selection: selection2 };
   }
   return {
     provider: createShellProviderFromSelection(selection2),
@@ -74808,15 +74815,14 @@ function resolveShellSnapshotSelection(selection2) {
 function createShellProviderFromSelection(selection2) {
   if (!selection2.path)
     return void 0;
-  const launcher = selection2.source === "extension" ? resolveExtensionLauncher(process.env) : void 0;
   if (selection2.dialect === "git-bash") {
-    return createGitBashProvider(selection2.path, void 0, launcher);
+    return createGitBashProvider(selection2.path);
   }
   if (selection2.dialect === "cmd") {
     return createWindowsCmdProvider(selection2.path);
   }
   if (selection2.dialect === "posix") {
-    return createPosixShellProvider(selection2.path, void 0, launcher);
+    return createPosixShellProvider(selection2.path);
   }
   return void 0;
 }
@@ -74897,10 +74903,11 @@ function isExecutableCandidate(path6, exists) {
     return false;
   }
 }
-var import_node_fs8, import_node_path16, EXTENSION_SHELL, EXTENSION_DIALECT, EXTENSION_LOGIN, EXTENSION_LAUNCH_EXEC, EXTENSION_LAUNCH_PREFIX, EXTENSION_LAUNCH_ENTRY;
+var import_node_crypto14, import_node_fs8, import_node_path16, EXTENSION_SHELL, EXTENSION_DIALECT, EXTENSION_LOGIN, EXTENSION_LAUNCH_EXEC, EXTENSION_LAUNCH_PREFIX, EXTENSION_LAUNCH_ENTRY;
 var init_bash_shell_provider = __esm({
   "../adapters/dist/exec/bash-shell-provider.js"() {
     "use strict";
+    import_node_crypto14 = require("node:crypto");
     import_node_fs8 = require("node:fs");
     import_node_path16 = require("node:path");
     EXTENSION_SHELL = "ZCODE_TERMINAL_SHELL";
@@ -75327,7 +75334,7 @@ function resolveExecutionCommand(command, options2 = {}) {
     }
     if (command.shellProfile === "posix-bash") {
       const resolution = resolveEffectiveBashShellSelection({
-        env,
+        env: options2.shellSelectionEnv ?? env,
         exists: options2.exists,
         override: command.shellOverride,
         platform: platform4
@@ -76025,8 +76032,8 @@ function materializeBashInternalSourceScript(script, options2) {
     return void 0;
   const sessionDir = (0, import_node_path21.join)(options2.rootDir, "bash-startup", sanitizePathSegment2(options2.sessionId));
   (0, import_node_fs12.mkdirSync)(sessionDir, { recursive: true });
-  const hash2 = hashContent(script.content);
-  const fileName = `${sanitizePathSegment2(script.id)}-${hash2}.sh`;
+  const hash3 = hashContent(script.content);
+  const fileName = `${sanitizePathSegment2(script.id)}-${hash3}.sh`;
   const path6 = (0, import_node_path21.join)(sessionDir, fileName);
   if (!(0, import_node_fs12.existsSync)(path6) || (0, import_node_fs12.readFileSync)(path6, "utf8") !== script.content) {
     (0, import_node_fs12.writeFileSync)(path6, script.content, { encoding: "utf8", mode: 384 });
@@ -76051,7 +76058,7 @@ function supportsBashSourceScripts(shellDialect) {
   return shellDialect === "posix" || shellDialect === "git-bash";
 }
 function hashContent(content) {
-  return (0, import_node_crypto14.createHash)("sha256").update(content).digest("hex").slice(0, 16);
+  return (0, import_node_crypto15.createHash)("sha256").update(content).digest("hex").slice(0, 16);
 }
 function sanitizePathSegment2(value2) {
   return value2.replace(/[^A-Za-z0-9._-]+/gu, "-").replace(/^-+|-+$/gu, "") || "unknown";
@@ -76067,11 +76074,11 @@ function shellQuoteAlways(value2) {
 function quoteSourcePath(materialized) {
   return materialized.path === materialized.shellPath ? shellQuoteAlways(materialized.shellPath) : shellQuote3(materialized.shellPath);
 }
-var import_node_crypto14, import_node_fs12, import_node_path21;
+var import_node_crypto15, import_node_fs12, import_node_path21;
 var init_bash_startup_script = __esm({
   "../adapters/dist/exec/bash-startup-script.js"() {
     "use strict";
-    import_node_crypto14 = require("node:crypto");
+    import_node_crypto15 = require("node:crypto");
     import_node_fs12 = require("node:fs");
     import_node_path21 = require("node:path");
     init_dist();
@@ -76626,7 +76633,7 @@ function createBashResourceTelemetry(options2) {
         };
         options2.onComplete({
           // 多连接和多窗口可能重复转发同一事实；在命令封口后只生成一次，供 main 按身份去重。
-          completionToken: (0, import_node_crypto15.randomUUID)(),
+          completionToken: (0, import_node_crypto16.randomUUID)(),
           platform: platform4,
           toolName: "bash",
           durationMs,
@@ -76640,11 +76647,11 @@ function createBashResourceTelemetry(options2) {
     }
   };
 }
-var import_node_crypto15, import_node_os9, BYTES_PER_KB;
+var import_node_crypto16, import_node_os9, BYTES_PER_KB;
 var init_bash_resource_telemetry = __esm({
   "../adapters/dist/exec/bash-resource-telemetry.js"() {
     "use strict";
-    import_node_crypto15 = require("node:crypto");
+    import_node_crypto16 = require("node:crypto");
     import_node_os9 = require("node:os");
     init_src3();
     init_process_probe();
@@ -77673,23 +77680,24 @@ var init_node_execution_adapter_process = __esm({
           platform: this.platform,
           processEnv: this.processEnv
         });
-        const resolvedCommand = resolveExecutionCommand(request.command, {
+        const commandOptions = {
           cwd: request.cwd,
           env,
-          platform: this.platform
-        });
+          platform: this.platform,
+          shellSelectionEnv: this.processEnv
+        };
+        const resolvedCommand = resolveExecutionCommand(request.command, commandOptions);
         const rootDir = this.options.outputRootDir ?? resolveDefaultOutputRootDir(this.options.processEnv);
         const sessionId = sanitizePathSegment3(String(request.trace?.sessionId ?? "unknown-session"));
         const snapshotEnv = resolvedCommand.envOverlay ? { ...env, ...resolvedCommand.envOverlay } : env;
-        const shellInitSnapshot = request.command.mode === "shell" && request.command.shellProfile === "posix-bash" && resolvedCommand.shell === false && // 启动器包裹的 shell（PRoot 之类）不能用 file + ["-c", ...] 直接跑，快照会失败。
+        const shellInitSnapshot = request.command.mode === "shell" && request.command.shellProfile === "posix-bash" && resolvedCommand.shell === false && resolvedCommand.shellLaunch?.login !== false && // 启动器包裹的 shell（PRoot 之类）不能用 file + ["-c", ...] 直接跑，快照会失败。
         !isLauncherShell(resolvedCommand) && supportsShellInitSnapshot(resolvedCommand.cwdDialect) ? await revalidateShellInitSnapshotForExecution(await this.shellInitSnapshots.getOrCreate({
           env: snapshotEnv,
           rootDir,
           shellDialect: resolvedCommand.cwdDialect,
           shellPath: resolvedCommand.file
         })) : void 0;
-        const useLoginShell = shellInitSnapshot ? false : true;
-        const resolvedShell = setResolvedShellLoginMode(resolvedCommand, useLoginShell);
+        const resolvedShell = shellInitSnapshot ? setResolvedShellLoginMode(resolvedCommand, false) : resolvedCommand;
         const requestWithSources = applyBashSourcesToExecutionRequest(request, {
           leadingSources: shellInitSnapshot ? [
             {
@@ -77706,12 +77714,7 @@ var init_node_execution_adapter_process = __esm({
           dialect: resolvedCommand.cwdDialect,
           platform: this.platform
         });
-        const command = capturePlan.command === requestWithSources.command ? requestWithSources.command.mode === "shell" ? applyResolvedShellCommand(resolvedShell, requestWithSources.command.command) : resolvedShell : resolveExecutionCommand(capturePlan.command, {
-          cwd: request.cwd,
-          env,
-          platform: this.platform,
-          resolvedShell
-        });
+        const command = capturePlan.command === requestWithSources.command ? requestWithSources.command.mode === "shell" ? applyResolvedShellCommand(resolvedShell, requestWithSources.command.command) : resolvedShell : resolveExecutionCommand(capturePlan.command, { ...commandOptions, resolvedShell });
         const spawnEnv = command.envOverlay ? { ...env, ...command.envOverlay } : env;
         const baseOptions2 = {
           cwd: request.cwd,
@@ -79718,12 +79721,12 @@ var require_common = __commonJS({
       createDebug12.skips = [];
       createDebug12.formatters = {};
       function selectColor(namespace) {
-        let hash2 = 0;
+        let hash3 = 0;
         for (let i2 = 0; i2 < namespace.length; i2++) {
-          hash2 = (hash2 << 5) - hash2 + namespace.charCodeAt(i2);
-          hash2 |= 0;
+          hash3 = (hash3 << 5) - hash3 + namespace.charCodeAt(i2);
+          hash3 |= 0;
         }
-        return createDebug12.colors[Math.abs(hash2) % createDebug12.colors.length];
+        return createDebug12.colors[Math.abs(hash3) % createDebug12.colors.length];
       }
       createDebug12.selectColor = selectColor;
       function createDebug12(namespace) {
@@ -84779,25 +84782,25 @@ var init_data = __esm({
     init_notmodified();
     debug5 = (0, import_debug5.default)("get-uri:data");
     DataReadable = class extends import_stream.Readable {
-      constructor(hash2, buf) {
+      constructor(hash3, buf) {
         super();
         this.push(buf);
         this.push(null);
-        this.hash = hash2;
+        this.hash = hash3;
       }
     };
     data = async ({ href: uri }, { cache } = {}) => {
       const shasum = (0, import_crypto.createHash)("sha1");
       shasum.update(uri);
-      const hash2 = shasum.digest("hex");
-      debug5('generated SHA1 hash for "data:" URI: %o', hash2);
-      if (cache?.hash === hash2) {
-        debug5("got matching cache SHA1 hash: %o", hash2);
+      const hash3 = shasum.digest("hex");
+      debug5('generated SHA1 hash for "data:" URI: %o', hash3);
+      if (cache?.hash === hash3) {
+        debug5("got matching cache SHA1 hash: %o", hash3);
         throw new NotModifiedError();
       } else {
         debug5('creating Readable stream from "data:" URI buffer');
         const { buffer } = dataUriToBuffer(uri);
-        return new DataReadable(hash2, Buffer.from(buffer));
+        return new DataReadable(hash3, Buffer.from(buffer));
       }
     };
   }
@@ -105153,8 +105156,8 @@ var init_dist10 = __esm({
             QuickJS.create(),
             this.loadPacFile()
           ]);
-          const hash2 = crypto2.createHash("sha1").update(code).digest("hex");
-          if (this.resolver && this.resolverHash === hash2) {
+          const hash3 = crypto2.createHash("sha1").update(code).digest("hex");
+          if (this.resolver && this.resolverHash === hash3) {
             debug10("Same sha1 hash for code - contents have not changed, reusing previous proxy resolver");
             qjs.dispose();
             return this.resolver;
@@ -105165,7 +105168,7 @@ var init_dist10 = __esm({
           this.qjs = qjs;
           debug10("Creating new proxy resolver instance");
           this.resolver = createPacResolver(qjs, code, this.opts);
-          this.resolverHash = hash2;
+          this.resolverHash = hash3;
           return this.resolver;
         } catch (err) {
           if (this.resolver && err.code === "ENOTMODIFIED") {
@@ -133736,13 +133739,13 @@ var init_phash = __esm({
           }
         }
         const avg = total / (this.smallerSize * this.smallerSize);
-        let hash2 = "";
+        let hash3 = "";
         for (let x3 = 0; x3 < this.smallerSize; x3++) {
           for (let y3 = 0; y3 < this.smallerSize; y3++) {
-            hash2 += dctVals[x3][y3] > avg ? "1" : "0";
+            hash3 += dctVals[x3][y3] > avg ? "1" : "0";
           }
         }
-        return hash2;
+        return hash3;
       }
     };
     c = [];
@@ -168319,7 +168322,7 @@ function normalizeOpenAIResponsesJson(value2) {
     if (message.id === void 0 && responseId) {
       normalizedMessage = {
         ...normalizedMessage,
-        id: `msg_${(0, import_node_crypto16.randomUUID)()}`
+        id: `msg_${(0, import_node_crypto17.randomUUID)()}`
       };
       changed = true;
     }
@@ -168359,11 +168362,11 @@ function asRecord3(value2) {
   }
   return value2;
 }
-var import_node_crypto16;
+var import_node_crypto17;
 var init_openai_responses_json_compat = __esm({
   "../adapters/dist/model/openai-responses-json-compat.js"() {
     "use strict";
-    import_node_crypto16 = require("node:crypto");
+    import_node_crypto17 = require("node:crypto");
   }
 });
 
@@ -189915,7 +189918,7 @@ function canonicalOptional(value2) {
   return value2 === void 0 ? ["unset"] : ["set", value2];
 }
 function sha256(value2) {
-  return (0, import_node_crypto17.createHash)("sha256").update(JSON.stringify(value2)).digest("hex");
+  return (0, import_node_crypto18.createHash)("sha256").update(JSON.stringify(value2)).digest("hex");
 }
 function deepFreeze2(value2) {
   if (value2 && typeof value2 === "object" && !Object.isFrozen(value2)) {
@@ -189924,10 +189927,10 @@ function deepFreeze2(value2) {
   }
   return value2;
 }
-var import_node_crypto17, import_node_path34;
+var import_node_crypto18, import_node_path34;
 var init_workspace_hook_digest = __esm({
   "../../../../packages/shared/src/workspace-hook-digest.ts"() {
-    import_node_crypto17 = require("node:crypto");
+    import_node_crypto18 = require("node:crypto");
     import_node_path34 = require("node:path");
     init_workspace_hook_config();
   }
@@ -194039,7 +194042,7 @@ async function resolveHttpZipSource(input2) {
       signal: input2.signal,
       url: input2.url
     });
-    const actualSha256 = (0, import_node_crypto18.createHash)("sha256").update(zipBytes).digest("hex");
+    const actualSha256 = (0, import_node_crypto19.createHash)("sha256").update(zipBytes).digest("hex");
     if (input2.sha256 !== void 0 && actualSha256 !== input2.sha256.toLowerCase()) {
       throw new Error(`Plugin zip sha256 mismatch: expected=${input2.sha256.toLowerCase()}, actual=${actualSha256}`);
     }
@@ -194346,11 +194349,11 @@ function throwIfAborted8(signal) {
     throw error62;
   }
 }
-var import_node_crypto18, import_promises35, import_node_os17, import_node_path47, yauzl, ZIP_DOWNLOAD_MAX_BYTES, ZIP_EXTRACT_MAX_BYTES, ZIP_MAX_ENTRIES, ZIP_MAX_SINGLE_FILE_BYTES, ZIP_MAX_REDIRECTS, ZIP_DOWNLOAD_TIMEOUT_MS, ZIP_TEMP_PREFIX, ZIP_DENIED_HEADERS, ZIP_REQUIRED_SHA256_PATTERN, PluginZipDownloadError;
+var import_node_crypto19, import_promises35, import_node_os17, import_node_path47, yauzl, ZIP_DOWNLOAD_MAX_BYTES, ZIP_EXTRACT_MAX_BYTES, ZIP_MAX_ENTRIES, ZIP_MAX_SINGLE_FILE_BYTES, ZIP_MAX_REDIRECTS, ZIP_DOWNLOAD_TIMEOUT_MS, ZIP_TEMP_PREFIX, ZIP_DENIED_HEADERS, ZIP_REQUIRED_SHA256_PATTERN, PluginZipDownloadError;
 var init_zip_source = __esm({
   "../adapters/dist/plugins/zip-source.js"() {
     "use strict";
-    import_node_crypto18 = require("node:crypto");
+    import_node_crypto19 = require("node:crypto");
     import_promises35 = require("node:fs/promises");
     import_node_os17 = require("node:os");
     import_node_path47 = require("node:path");
@@ -194522,7 +194525,7 @@ async function activateDirectoryAtomically(input2) {
   const stagedPath = (0, import_node_path48.join)(stagingContainer, "content");
   const { backupPath, transactionPath } = getAtomicRecoveryPaths(input2.targetPath);
   const targetKey = (0, import_node_path48.resolve)(input2.targetPath);
-  const transactionId = (0, import_node_crypto19.randomUUID)();
+  const transactionId = (0, import_node_crypto20.randomUUID)();
   let targetMoved = false;
   let committed = false;
   let transactionWritten = false;
@@ -194647,9 +194650,9 @@ async function writeFileAtomically(path6, data2) {
   const name21 = (0, import_node_path48.basename)(path6);
   await (0, import_promises36.mkdir)(parent, { recursive: true });
   recoverAtomicTargetSync(path6);
-  const temporaryPath = (0, import_node_path48.join)(parent, `.${name21}.stage-${(0, import_node_crypto19.randomUUID)()}`);
+  const temporaryPath = (0, import_node_path48.join)(parent, `.${name21}.stage-${(0, import_node_crypto20.randomUUID)()}`);
   const { backupPath, transactionPath } = getAtomicRecoveryPaths(path6);
-  const transactionId = (0, import_node_crypto19.randomUUID)();
+  const transactionId = (0, import_node_crypto20.randomUUID)();
   let targetMoved = false;
   let committed = false;
   try {
@@ -194714,16 +194717,16 @@ function throwIfAborted9(signal) {
   error62.name = "AbortError";
   throw error62;
 }
-var import_node_crypto19, import_node_fs29, import_promises36, import_node_path48, atomicProcessOwnerId, activeAtomicReservations, activeAtomicTargets;
+var import_node_crypto20, import_node_fs29, import_promises36, import_node_path48, atomicProcessOwnerId, activeAtomicReservations, activeAtomicTargets;
 var init_atomic_directory = __esm({
   "../adapters/dist/plugins/atomic-directory.js"() {
     "use strict";
-    import_node_crypto19 = require("node:crypto");
+    import_node_crypto20 = require("node:crypto");
     import_node_fs29 = require("node:fs");
     import_promises36 = require("node:fs/promises");
     import_node_path48 = require("node:path");
     init_helpers2();
-    atomicProcessOwnerId = (0, import_node_crypto19.randomUUID)();
+    atomicProcessOwnerId = (0, import_node_crypto20.randomUUID)();
     activeAtomicReservations = /* @__PURE__ */ new Set();
     activeAtomicTargets = /* @__PURE__ */ new Map();
   }
@@ -196817,9 +196820,9 @@ function splitRef(input2) {
   return { url: input2.slice(0, index), ref: input2.slice(index + 1) };
 }
 function splitGitHubShorthand(input2) {
-  const hash2 = input2.lastIndexOf("#");
+  const hash3 = input2.lastIndexOf("#");
   const at = input2.lastIndexOf("@");
-  const index = Math.max(hash2, at);
+  const index = Math.max(hash3, at);
   if (index <= 0)
     return { url: input2 };
   return { url: input2.slice(0, index), ref: input2.slice(index + 1) };
@@ -199809,7 +199812,7 @@ function createCliOAuthClient(options2) {
   };
 }
 function createCliOAuthPollToken() {
-  return (0, import_node_crypto20.randomBytes)(POLL_TOKEN_BYTES).toString("hex");
+  return (0, import_node_crypto21.randomBytes)(POLL_TOKEN_BYTES).toString("hex");
 }
 function normalizeBaseUrl(baseUrl) {
   return baseUrl.replace(/\/+$/u, "");
@@ -199911,11 +199914,11 @@ function asRecord11(value2) {
 function readString5(value2) {
   return typeof value2 === "string" && value2.trim() ? value2.trim() : void 0;
 }
-var import_node_crypto20, DEFAULT_ZCODE_OAUTH_BASE_URL, POLL_TOKEN_BYTES, JSON_CONTENT_TYPE2, CliOAuthError;
+var import_node_crypto21, DEFAULT_ZCODE_OAUTH_BASE_URL, POLL_TOKEN_BYTES, JSON_CONTENT_TYPE2, CliOAuthError;
 var init_cli_oauth = __esm({
   "../adapters/dist/auth/cli-oauth.js"() {
     "use strict";
-    import_node_crypto20 = require("node:crypto");
+    import_node_crypto21 = require("node:crypto");
     DEFAULT_ZCODE_OAUTH_BASE_URL = "https://zcode.z.ai/api/v1";
     POLL_TOKEN_BYTES = 32;
     JSON_CONTENT_TYPE2 = "application/json";
@@ -199956,7 +199959,7 @@ function createZCodeCredentialCipher(options2 = {}) {
         throw new Error("Credential decrypt failed: invalid auth tag length");
       }
       try {
-        const decipher = (0, import_node_crypto21.createDecipheriv)(CREDENTIAL_CIPHER_ALGORITHM, key2, iv);
+        const decipher = (0, import_node_crypto22.createDecipheriv)(CREDENTIAL_CIPHER_ALGORITHM, key2, iv);
         decipher.setAuthTag(authTag);
         const plainText = Buffer.concat([decipher.update(cipherText), decipher.final()]);
         return plainText.toString("utf-8");
@@ -199967,8 +199970,8 @@ function createZCodeCredentialCipher(options2 = {}) {
       }
     },
     encrypt(value2) {
-      const iv = (0, import_node_crypto21.randomBytes)(CREDENTIAL_CIPHER_IV_BYTES);
-      const cipher = (0, import_node_crypto21.createCipheriv)(CREDENTIAL_CIPHER_ALGORITHM, key2, iv);
+      const iv = (0, import_node_crypto22.randomBytes)(CREDENTIAL_CIPHER_IV_BYTES);
+      const cipher = (0, import_node_crypto22.createCipheriv)(CREDENTIAL_CIPHER_ALGORITHM, key2, iv);
       const encrypted = Buffer.concat([cipher.update(value2, "utf-8"), cipher.final()]);
       const authTag = cipher.getAuthTag();
       return [
@@ -199986,7 +199989,7 @@ function isEncryptedZCodeCredentialValue(value2) {
   return value2.startsWith(ENCRYPTED_VALUE_PREFIX);
 }
 function deriveCipherKey(secret) {
-  return (0, import_node_crypto21.createHash)("sha256").update(secret).digest();
+  return (0, import_node_crypto22.createHash)("sha256").update(secret).digest();
 }
 function resolveCredentialSecret(env) {
   const configuredSecret = env[CREDENTIAL_SECRET_ENV_KEY]?.trim();
@@ -200000,11 +200003,11 @@ function resolveCredentialSecret(env) {
   }
   return `zcode-credential-fallback:${(0, import_node_os19.platform)()}:${(0, import_node_os19.homedir)()}:${username}`;
 }
-var import_node_crypto21, import_node_os19, ENCRYPTED_VALUE_PREFIX, CREDENTIAL_CIPHER_ALGORITHM, CREDENTIAL_CIPHER_IV_BYTES, CREDENTIAL_CIPHER_AUTH_TAG_BYTES, CREDENTIAL_SECRET_ENV_KEY;
+var import_node_crypto22, import_node_os19, ENCRYPTED_VALUE_PREFIX, CREDENTIAL_CIPHER_ALGORITHM, CREDENTIAL_CIPHER_IV_BYTES, CREDENTIAL_CIPHER_AUTH_TAG_BYTES, CREDENTIAL_SECRET_ENV_KEY;
 var init_credential_cipher = __esm({
   "../adapters/dist/auth/credential-cipher.js"() {
     "use strict";
-    import_node_crypto21 = require("node:crypto");
+    import_node_crypto22 = require("node:crypto");
     import_node_os19 = require("node:os");
     ENCRYPTED_VALUE_PREFIX = "enc:v1:";
     CREDENTIAL_CIPHER_ALGORITHM = "aes-256-gcm";
@@ -201220,11 +201223,11 @@ var init_request = __esm({
 });
 
 // ../adapters/dist/browser/session.js
-var import_node_crypto22, DEFAULT_VIEWPORT, ManagedCdpSession;
+var import_node_crypto23, DEFAULT_VIEWPORT, ManagedCdpSession;
 var init_session = __esm({
   "../adapters/dist/browser/session.js"() {
     "use strict";
-    import_node_crypto22 = require("node:crypto");
+    import_node_crypto23 = require("node:crypto");
     DEFAULT_VIEWPORT = { width: 1280, height: 720 };
     ManagedCdpSession = class {
       context;
@@ -201316,7 +201319,7 @@ var init_session = __esm({
         const existing = this.tabForPage(page);
         if (existing)
           return existing;
-        const tab = { id: `tab:${(0, import_node_crypto22.randomUUID)()}`, page };
+        const tab = { id: `tab:${(0, import_node_crypto23.randomUUID)()}`, page };
         this.#tabs.set(tab.id, tab);
         this.#activeTabId ??= tab.id;
         page.on("dialog", (dialog) => this.#dialogs.set(tab.id, dialog));
@@ -201363,11 +201366,11 @@ function waitForPromise2(promise2, timeoutMs2) {
     void promise2.then(() => finish(true), () => finish(true));
   });
 }
-var import_node_crypto23, DEFAULT_BROWSER_CLOSE_TIMEOUT_MS, ManagedCdpBrowserControlPort;
+var import_node_crypto24, DEFAULT_BROWSER_CLOSE_TIMEOUT_MS, ManagedCdpBrowserControlPort;
 var init_browser2 = __esm({
   "../adapters/dist/browser/index.js"() {
     "use strict";
-    import_node_crypto23 = require("node:crypto");
+    import_node_crypto24 = require("node:crypto");
     init_descriptor();
     init_executable();
     init_page_command();
@@ -201377,7 +201380,7 @@ var init_browser2 = __esm({
     init_page_command();
     DEFAULT_BROWSER_CLOSE_TIMEOUT_MS = 1500;
     ManagedCdpBrowserControlPort = class {
-      #browserId = `cdp:${(0, import_node_crypto23.randomUUID)()}`;
+      #browserId = `cdp:${(0, import_node_crypto24.randomUUID)()}`;
       #loadPlaywright;
       #options;
       #closeTimeoutMs;
@@ -201403,7 +201406,7 @@ var init_browser2 = __esm({
         if (input2.browserId !== this.#browserId || input2.browserGeneration !== this.#generation) {
           return this.errorResult("backend_unavailable", `Browser backend '${input2.browserId}' generation ${input2.browserGeneration} is stale`, startedAt2);
         }
-        const requestId = (0, import_node_crypto23.randomUUID)();
+        const requestId = (0, import_node_crypto24.randomUUID)();
         const controller = new AbortController();
         const forwardAbort = () => controller.abort(input2.signal?.reason ?? abortError());
         input2.signal?.addEventListener("abort", forwardAbort, { once: true });
@@ -208351,9 +208354,9 @@ var init_ajvProvider_97rDpkRx = __esm({
       const codegen_1 = require_codegen();
       const code_1 = require_code$1();
       function toHash(arr) {
-        const hash2 = {};
-        for (const item of arr) hash2[item] = true;
-        return hash2;
+        const hash3 = {};
+        for (const item of arr) hash3[item] = true;
+        return hash3;
       }
       exports2.toHash = toHash;
       function alwaysValidSchema(it, schema) {
@@ -220251,7 +220254,7 @@ function createConnectionContext(input2) {
   const mcpIsolation = input2.config.isolation === "workspace" ? "workspace" : "session";
   const workspaceKey2 = resolveWorkspaceKey2(input2.connectOptions);
   return {
-    mcpConnectionId: (0, import_node_crypto24.randomUUID)(),
+    mcpConnectionId: (0, import_node_crypto25.randomUUID)(),
     mcpIsolation,
     ...workspaceKey2 ? { workspaceKey: workspaceKey2 } : {},
     ...mcpIsolation === "session" && input2.sessionId ? { sessionId: input2.sessionId } : {}
@@ -220272,31 +220275,31 @@ function stableStringify(value2) {
   const record3 = value2;
   return `{${Object.keys(record3).toSorted().filter((key2) => record3[key2] !== void 0).map((key2) => `${JSON.stringify(key2)}:${stableStringify(record3[key2])}`).join(",")}}`;
 }
-var import_node_crypto24, DEFAULT_IDLE_GRACE_MS;
+var import_node_crypto25, DEFAULT_IDLE_GRACE_MS;
 var init_pool = __esm({
   "../adapters/dist/mcp/pool.js"() {
     "use strict";
-    import_node_crypto24 = require("node:crypto");
+    import_node_crypto25 = require("node:crypto");
     DEFAULT_IDLE_GRACE_MS = 3e4;
   }
 });
 
 // ../adapters/dist/mcp/oauth.js
 function createCredentialKeyPrefix(serverName, serverUrl, config2) {
-  const hash2 = (0, import_node_crypto25.createHash)("sha256").update([
+  const hash3 = (0, import_node_crypto26.createHash)("sha256").update([
     serverName,
     serverUrl,
     config2.clientId ?? "",
     config2.scope ?? "",
     config2.redirectPath ?? ""
   ].join("\n")).digest("hex").slice(0, 24);
-  return `mcp:oauth:${hash2}`;
+  return `mcp:oauth:${hash3}`;
 }
-var import_node_crypto25;
+var import_node_crypto26;
 var init_oauth2 = __esm({
   "../adapters/dist/mcp/oauth.js"() {
     "use strict";
-    import_node_crypto25 = require("node:crypto");
+    import_node_crypto26 = require("node:crypto");
   }
 });
 
@@ -220383,13 +220386,13 @@ function mcpOAuthCredentialKey(keyPrefix, name21) {
   return `${keyPrefix}:${name21}`;
 }
 function createCredentialGeneration() {
-  return (0, import_node_crypto26.randomBytes)(16).toString("hex");
+  return (0, import_node_crypto27.randomBytes)(16).toString("hex");
 }
 function resolveCredentialGeneration(canonical, raw) {
   if (typeof canonical.generation === "string" && canonical.generation.length > 0) {
     return canonical.generation;
   }
-  return `legacy-${(0, import_node_crypto26.createHash)("sha256").update(raw).digest("hex").slice(0, 32)}`;
+  return `legacy-${(0, import_node_crypto27.createHash)("sha256").update(raw).digest("hex").slice(0, 32)}`;
 }
 function isCanonicalCredentials(value2) {
   if (!isRecord22(value2) || typeof value2.version !== "number" || !MCP_OAUTH_SUPPORTED_CREDENTIAL_VERSIONS.has(value2.version)) {
@@ -220533,11 +220536,11 @@ function parseJson2(raw) {
     return void 0;
   }
 }
-var import_node_crypto26, import_node_util7, MCP_OAUTH_CANONICAL_CREDENTIALS_KEY, MCP_OAUTH_LEGACY_CLIENT_KEY, MCP_OAUTH_LEGACY_TOKENS_KEY, MCP_OAUTH_CREDENTIALS_VERSION, MCP_OAUTH_SUPPORTED_CREDENTIAL_VERSIONS, MCP_OAUTH_EXPIRY_SKEW_MS;
+var import_node_crypto27, import_node_util7, MCP_OAUTH_CANONICAL_CREDENTIALS_KEY, MCP_OAUTH_LEGACY_CLIENT_KEY, MCP_OAUTH_LEGACY_TOKENS_KEY, MCP_OAUTH_CREDENTIALS_VERSION, MCP_OAUTH_SUPPORTED_CREDENTIAL_VERSIONS, MCP_OAUTH_EXPIRY_SKEW_MS;
 var init_oauth_credentials = __esm({
   "../adapters/dist/mcp/oauth-credentials.js"() {
     "use strict";
-    import_node_crypto26 = require("node:crypto");
+    import_node_crypto27 = require("node:crypto");
     import_node_util7 = require("node:util");
     MCP_OAUTH_CANONICAL_CREDENTIALS_KEY = "authorization_credentials";
     MCP_OAUTH_LEGACY_CLIENT_KEY = "client_information";
@@ -220560,7 +220563,7 @@ async function tryAcquireAuthorizationLease(input2) {
   try {
     const release2 = await acquireFileLock(leasePath, AUTHORIZATION_LEASE_RETRY_DELAYS_MS, AUTHORIZATION_LEASE_OWNERLESS_GRACE_MS, AUTHORIZATION_LEASE_MAX_WAIT_MS);
     return {
-      attemptId: (0, import_node_crypto27.randomBytes)(16).toString("hex"),
+      attemptId: (0, import_node_crypto28.randomBytes)(16).toString("hex"),
       release: release2
     };
   } catch (error62) {
@@ -220626,11 +220629,11 @@ function getErrorCode5(error62) {
   const code = error62.code;
   return typeof code === "string" ? code : void 0;
 }
-var import_node_crypto27, import_node_path55, MCP_OAUTH_PENDING_AUTHORIZATION_KEY, AUTHORIZATION_LEASE_MAX_WAIT_MS, AUTHORIZATION_LEASE_RETRY_DELAYS_MS, AUTHORIZATION_LEASE_OWNERLESS_GRACE_MS;
+var import_node_crypto28, import_node_path55, MCP_OAUTH_PENDING_AUTHORIZATION_KEY, AUTHORIZATION_LEASE_MAX_WAIT_MS, AUTHORIZATION_LEASE_RETRY_DELAYS_MS, AUTHORIZATION_LEASE_OWNERLESS_GRACE_MS;
 var init_oauth_lease = __esm({
   "../adapters/dist/mcp/oauth-lease.js"() {
     "use strict";
-    import_node_crypto27 = require("node:crypto");
+    import_node_crypto28 = require("node:crypto");
     import_node_path55 = require("node:path");
     init_node();
     init_src3();
@@ -220795,7 +220798,7 @@ async function runMcpInteractiveAuthorization(input2) {
   }
 }
 async function leadAuthorization(input2, context3) {
-  const state = (0, import_node_crypto28.randomBytes)(24).toString("base64url");
+  const state = (0, import_node_crypto29.randomBytes)(24).toString("base64url");
   const callbackPath = normalizeCallbackPath(input2.config.redirectPath, input2.serverName);
   let callbackServer;
   try {
@@ -220908,14 +220911,14 @@ function logContext(input2, state) {
     adapterInstanceId: input2.adapterInstanceId,
     credentialKeyPrefix: input2.keyPrefix,
     mcpServerName: input2.serverName,
-    ...state ? { oauthStateId: (0, import_node_crypto28.createHash)("sha256").update(state).digest("hex").slice(0, 16) } : {},
+    ...state ? { oauthStateId: (0, import_node_crypto29.createHash)("sha256").update(state).digest("hex").slice(0, 16) } : {},
     processId: process.pid
   };
 }
 function hashIdentifier(value2) {
   if (!value2)
     return void 0;
-  return (0, import_node_crypto28.createHash)("sha256").update(value2).digest("hex").slice(0, 12);
+  return (0, import_node_crypto29.createHash)("sha256").update(value2).digest("hex").slice(0, 12);
 }
 function sleep7(durationMs, signal) {
   return new Promise((resolve55) => {
@@ -220930,11 +220933,11 @@ function sleep7(durationMs, signal) {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
-var import_node_crypto28, MCP_OAUTH_AUTHORIZATION_TRANSACTION_TTL_MS, FOLLOWER_POLL_INTERVAL_MS, InteractiveAuthorizationProvider;
+var import_node_crypto29, MCP_OAUTH_AUTHORIZATION_TRANSACTION_TTL_MS, FOLLOWER_POLL_INTERVAL_MS, InteractiveAuthorizationProvider;
 var init_oauth_interactive = __esm({
   "../adapters/dist/mcp/oauth-interactive.js"() {
     "use strict";
-    import_node_crypto28 = require("node:crypto");
+    import_node_crypto29 = require("node:crypto");
     init_dist23();
     init_localhost_callback();
     init_oauth_credentials();
@@ -220976,7 +220979,7 @@ var init_oauth_interactive = __esm({
         this.requestedScope = input2.requestedScope;
         this.serverName = input2.serverName;
         this.stateValue = input2.state;
-        this.transactionId = (0, import_node_crypto28.createHash)("sha256").update(input2.state).digest("hex");
+        this.transactionId = (0, import_node_crypto29.createHash)("sha256").update(input2.state).digest("hex");
         this.transactionTtlMs = input2.transactionTtlMs;
       }
       get redirectUrl() {
@@ -221756,7 +221759,7 @@ function createMcpResourceTelemetry(options2) {
   const probe = options2.processProbe ?? createProcessProbe({ platform: options2.platform });
   const logicalCpuCount = options2.logicalCpuCount ?? Math.max(1, (0, import_node_os21.cpus)().length);
   const totalMemoryGb = options2.totalMemoryGb ?? Math.round((0, import_node_os21.totalmem)() / 1024 ** 3);
-  const instanceToken = (0, import_node_crypto29.randomUUID)();
+  const instanceToken = (0, import_node_crypto30.randomUUID)();
   const timer = options2.timer ?? {
     setInterval: (callback, intervalMs) => setInterval(callback, intervalMs),
     clearInterval: (handle2) => clearInterval(handle2)
@@ -221872,11 +221875,11 @@ function createMcpResourceTelemetry(options2) {
     }
   };
 }
-var import_node_crypto29, import_node_os21;
+var import_node_crypto30, import_node_os21;
 var init_resource_telemetry = __esm({
   "../adapters/dist/mcp/resource-telemetry.js"() {
     "use strict";
-    import_node_crypto29 = require("node:crypto");
+    import_node_crypto30 = require("node:crypto");
     import_node_os21 = require("node:os");
     init_src3();
     init_process_probe();
@@ -221888,7 +221891,7 @@ function createMcpTelemetryTracker(options2) {
   const arch2 = options2.arch ?? process.arch;
   const now2 = options2.now ?? Date.now;
   const platform4 = options2.platform ?? process.platform;
-  const randomId = options2.randomId ?? import_node_crypto30.randomUUID;
+  const randomId = options2.randomId ?? import_node_crypto31.randomUUID;
   const connections = /* @__PURE__ */ new Map();
   const emit = (event) => {
     try {
@@ -222081,7 +222084,7 @@ function resolveMcpId(serverName, source, idSalt) {
     const publicName = serverName.startsWith(PLUGIN_MCP_NAMESPACE_PREFIX) ? serverName.slice(PLUGIN_MCP_NAMESPACE_PREFIX.length) : serverName;
     return `${BUILTIN_MCP_ID_PREFIX}${publicName.split(":").map(encodeMcpIdSegment).join(":")}`;
   }
-  const digest = (0, import_node_crypto30.createHmac)("sha256", idSalt).update(serverName).digest("hex").slice(0, 12);
+  const digest = (0, import_node_crypto31.createHmac)("sha256", idSalt).update(serverName).digest("hex").slice(0, 12);
   return `${source}:${digest}`;
 }
 function encodeMcpIdSegment(value2) {
@@ -222092,12 +222095,12 @@ function encodeMcpIdSegment(value2) {
   }
   return encoded;
 }
-var import_node_buffer, import_node_crypto30, BUILTIN_MCP_ID_PREFIX, BUILTIN_NODE_REPL_SERVER_NAME, MCP_ID_SAFE_CHARACTER_PATTERN, PLUGIN_MCP_NAMESPACE_PREFIX;
+var import_node_buffer, import_node_crypto31, BUILTIN_MCP_ID_PREFIX, BUILTIN_NODE_REPL_SERVER_NAME, MCP_ID_SAFE_CHARACTER_PATTERN, PLUGIN_MCP_NAMESPACE_PREFIX;
 var init_telemetry4 = __esm({
   "../adapters/dist/mcp/telemetry.js"() {
     "use strict";
     import_node_buffer = require("node:buffer");
-    import_node_crypto30 = require("node:crypto");
+    import_node_crypto31 = require("node:crypto");
     init_resource_telemetry();
     BUILTIN_MCP_ID_PREFIX = "builtin:";
     BUILTIN_NODE_REPL_SERVER_NAME = "node_repl";
@@ -222256,11 +222259,11 @@ function isPeerAnsweredError(error62) {
     return true;
   return isRecord24(error62) && typeof error62.code === "number";
 }
-var import_node_crypto31, import_node_path57, import_node_util8, DEFAULT_MCP_TIMEOUT_MS, MCP_PING_TIMEOUT_MS, MAX_MCP_VERSION_PROBE_TIMEOUT_MS, MCP_STDIO_STDERR_LOG_MAX_CHARS, MAX_TRACKED_SERVER_REQUEST_IDS, NodeMcpAdapter;
+var import_node_crypto32, import_node_path57, import_node_util8, DEFAULT_MCP_TIMEOUT_MS, MCP_PING_TIMEOUT_MS, MAX_MCP_VERSION_PROBE_TIMEOUT_MS, MCP_STDIO_STDERR_LOG_MAX_CHARS, MAX_TRACKED_SERVER_REQUEST_IDS, NodeMcpAdapter;
 var init_mcp3 = __esm({
   "../adapters/dist/mcp/index.js"() {
     "use strict";
-    import_node_crypto31 = require("node:crypto");
+    import_node_crypto32 = require("node:crypto");
     import_node_path57 = require("node:path");
     import_node_util8 = require("node:util");
     init_dist23();
@@ -222288,7 +222291,7 @@ var init_mcp3 = __esm({
     MCP_STDIO_STDERR_LOG_MAX_CHARS = 4e3;
     MAX_TRACKED_SERVER_REQUEST_IDS = 64;
     NodeMcpAdapter = class {
-      adapterInstanceId = (0, import_node_crypto31.randomUUID)();
+      adapterInstanceId = (0, import_node_crypto32.randomUUID)();
       clientName;
       clientVersion;
       connectionContext;
@@ -223443,7 +223446,7 @@ async function writeJsonFile2(path6, value2, signal) {
 async function writeTextFile(path6, content, signal) {
   throwIfAborted10(signal, "Workflow file write cancelled");
   await (0, import_promises40.mkdir)((0, import_node_path58.dirname)(path6), { recursive: true });
-  const tempPath = `${path6}.${(0, import_node_crypto32.randomUUID)()}.tmp`;
+  const tempPath = `${path6}.${(0, import_node_crypto33.randomUUID)()}.tmp`;
   await (0, import_promises40.writeFile)(tempPath, content, "utf8");
   await (0, import_promises40.rename)(tempPath, path6);
 }
@@ -223470,11 +223473,11 @@ function throwIfAborted10(signal, message) {
 function isNodeError5(error62) {
   return error62 instanceof Error && "code" in error62;
 }
-var import_node_crypto32, import_promises40, import_node_os22, import_node_path58, DEFAULT_WORKFLOW_ROOT, WORKFLOW_DEFINITION_FILE_EXTENSION, NodeWorkflowStore, NodeWorkflowDefinitionStore;
+var import_node_crypto33, import_promises40, import_node_os22, import_node_path58, DEFAULT_WORKFLOW_ROOT, WORKFLOW_DEFINITION_FILE_EXTENSION, NodeWorkflowStore, NodeWorkflowDefinitionStore;
 var init_workflow3 = __esm({
   "../adapters/dist/workflow/index.js"() {
     "use strict";
-    import_node_crypto32 = require("node:crypto");
+    import_node_crypto33 = require("node:crypto");
     import_promises40 = require("node:fs/promises");
     import_node_os22 = require("node:os");
     import_node_path58 = require("node:path");
@@ -228022,19 +228025,19 @@ function resolveProjectMemoryRoot(input2) {
   const workspaceIdentity = input2.workspaceIdentity?.trim();
   const normalizedWorkspacePath = (0, import_node_path60.resolve)(input2.workspacePath);
   const keySource = workspaceIdentity || (process.platform === "win32" ? normalizedWorkspacePath.toLowerCase() : normalizedWorkspacePath);
-  const hash2 = (0, import_node_crypto33.createHash)("sha256").update(keySource).digest("hex").slice(0, 16);
+  const hash3 = (0, import_node_crypto34.createHash)("sha256").update(keySource).digest("hex").slice(0, 16);
   const slug = workspaceIdentity ? "project" : sanitizeProjectSlug((0, import_node_path60.basename)(normalizedWorkspacePath) || "project");
-  return (0, import_node_path60.join)(input2.cliStorageRoot, "memories", "projects", `${slug}-${hash2}`, "memory");
+  return (0, import_node_path60.join)(input2.cliStorageRoot, "memories", "projects", `${slug}-${hash3}`, "memory");
 }
 function sanitizeProjectSlug(value2) {
   const slug = value2.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
   return slug.length > 0 ? slug : "project";
 }
-var import_node_crypto33, import_node_path60;
+var import_node_crypto34, import_node_path60;
 var init_project_root = __esm({
   "../core/dist/memory/project-root.js"() {
     "use strict";
-    import_node_crypto33 = require("node:crypto");
+    import_node_crypto34 = require("node:crypto");
     import_node_path60 = require("node:path");
   }
 });
@@ -236652,13 +236655,13 @@ function digestSummary(value2) {
   return value2.length <= 12 ? value2 : value2.slice(0, 12);
 }
 function workspaceIdentitySummary(value2) {
-  return (0, import_node_crypto34.createHash)("sha256").update(value2).digest("hex").slice(0, 12);
+  return (0, import_node_crypto35.createHash)("sha256").update(value2).digest("hex").slice(0, 12);
 }
-var import_node_crypto34, MAX_TELEMETRY_ERROR_MESSAGE_LENGTH;
+var import_node_crypto35, MAX_TELEMETRY_ERROR_MESSAGE_LENGTH;
 var init_workspace_hook_telemetry = __esm({
   "../core/dist/hooks/workspace-hook-telemetry.js"() {
     "use strict";
-    import_node_crypto34 = require("node:crypto");
+    import_node_crypto35 = require("node:crypto");
     MAX_TELEMETRY_ERROR_MESSAGE_LENGTH = 300;
   }
 });
@@ -249942,15 +249945,15 @@ function elapsedMsSince(startedAt2) {
   return roundNonNegativeMs(Date.now() - startedAt2);
 }
 function commandHash(command) {
-  const hash2 = (0, import_node_crypto35.createHash)("sha256");
-  hash2.update(String(command.length));
-  hash2.update("\0");
-  hash2.update(command.slice(0, COMMAND_HASH_EDGE_CHARS));
+  const hash3 = (0, import_node_crypto36.createHash)("sha256");
+  hash3.update(String(command.length));
+  hash3.update("\0");
+  hash3.update(command.slice(0, COMMAND_HASH_EDGE_CHARS));
   if (command.length > COMMAND_HASH_EDGE_CHARS) {
-    hash2.update("\0");
-    hash2.update(command.slice(-COMMAND_HASH_EDGE_CHARS));
+    hash3.update("\0");
+    hash3.update(command.slice(-COMMAND_HASH_EDGE_CHARS));
   }
-  return hash2.digest("hex").slice(0, COMMAND_HASH_LENGTH);
+  return hash3.digest("hex").slice(0, COMMAND_HASH_LENGTH);
 }
 function classifyCommand(command) {
   const normalized = command.slice(0, COMMAND_CLASSIFY_PREFIX_CHARS).trimStart().toLowerCase();
@@ -250039,11 +250042,11 @@ function attachToolExecutionTelemetry(output2, perf2) {
 function basename24(value2) {
   return value2.split(/[\\/]/u).at(-1) ?? "";
 }
-var import_node_crypto35, COMMAND_HASH_LENGTH, COMMAND_HASH_EDGE_CHARS, COMMAND_CLASSIFY_PREFIX_CHARS, MAX_COMMAND_IDENTITY_PARSE_CHARS;
+var import_node_crypto36, COMMAND_HASH_LENGTH, COMMAND_HASH_EDGE_CHARS, COMMAND_CLASSIFY_PREFIX_CHARS, MAX_COMMAND_IDENTITY_PARSE_CHARS;
 var init_tool_perf = __esm({
   "../core/dist/tool/handlers/tool-perf.js"() {
     "use strict";
-    import_node_crypto35 = require("node:crypto");
+    import_node_crypto36 = require("node:crypto");
     init_bash_command_parser();
     init_bash_command_registry();
     COMMAND_HASH_LENGTH = 16;
@@ -282804,16 +282807,16 @@ var require_typescript2 = __commonJS({
         }
         const set2 = {
           has(element) {
-            const hash2 = getHashCode(element);
-            if (!multiMap.has(hash2)) return false;
-            const candidates = multiMap.get(hash2);
+            const hash3 = getHashCode(element);
+            if (!multiMap.has(hash3)) return false;
+            const candidates = multiMap.get(hash3);
             if (isArray(candidates)) return contains(candidates, element, equals);
             return equals(candidates, element);
           },
           add(element) {
-            const hash2 = getHashCode(element);
-            if (multiMap.has(hash2)) {
-              const values = multiMap.get(hash2);
+            const hash3 = getHashCode(element);
+            if (multiMap.has(hash3)) {
+              const values = multiMap.get(hash3);
               if (isArray(values)) {
                 if (!contains(values, element, equals)) {
                   values.push(element);
@@ -282822,27 +282825,27 @@ var require_typescript2 = __commonJS({
               } else {
                 const value2 = values;
                 if (!equals(value2, element)) {
-                  multiMap.set(hash2, [value2, element]);
+                  multiMap.set(hash3, [value2, element]);
                   size++;
                 }
               }
             } else {
-              multiMap.set(hash2, element);
+              multiMap.set(hash3, element);
               size++;
             }
             return this;
           },
           delete(element) {
-            const hash2 = getHashCode(element);
-            if (!multiMap.has(hash2)) return false;
-            const candidates = multiMap.get(hash2);
+            const hash3 = getHashCode(element);
+            if (!multiMap.has(hash3)) return false;
+            const candidates = multiMap.get(hash3);
             if (isArray(candidates)) {
               for (let i2 = 0; i2 < candidates.length; i2++) {
                 if (equals(candidates[i2], element)) {
                   if (candidates.length === 1) {
-                    multiMap.delete(hash2);
+                    multiMap.delete(hash3);
                   } else if (candidates.length === 2) {
-                    multiMap.set(hash2, candidates[1 - i2]);
+                    multiMap.set(hash3, candidates[1 - i2]);
                   } else {
                     unorderedRemoveItemAt(candidates, i2);
                   }
@@ -282853,7 +282856,7 @@ var require_typescript2 = __commonJS({
             } else {
               const candidate = candidates;
               if (equals(candidate, element)) {
-                multiMap.delete(hash2);
+                multiMap.delete(hash3);
                 size--;
                 return true;
               }
@@ -288519,9 +288522,9 @@ ${lanes.join("\n")}
             }
           }
           function createSHA256Hash(data2) {
-            const hash2 = _crypto.createHash("sha256");
-            hash2.update(data2);
-            return hash2.digest("hex");
+            const hash3 = _crypto.createHash("sha256");
+            hash3.update(data2);
+            return hash3.digest("hex");
           }
         }
         let sys2;
@@ -496912,13 +496915,13 @@ function canonicalJson(value2) {
   return `{${parts.join(",")}}`;
 }
 function fnv1a(input2) {
-  let hash2 = 2166136261;
+  let hash3 = 2166136261;
   for (let i2 = 0; i2 < input2.length; i2++) {
-    hash2 ^= input2.charCodeAt(i2) & 255;
-    hash2 ^= input2.charCodeAt(i2) >> 8 & 255;
-    hash2 = Math.imul(hash2, 16777619);
+    hash3 ^= input2.charCodeAt(i2) & 255;
+    hash3 ^= input2.charCodeAt(i2) >> 8 & 255;
+    hash3 = Math.imul(hash3, 16777619);
   }
-  return (hash2 >>> 0).toString(16).padStart(8, "0");
+  return (hash3 >>> 0).toString(16).padStart(8, "0");
 }
 function inputHash(value2) {
   return fnv1a(canonicalJson(value2));
@@ -497196,7 +497199,7 @@ function matchImportedActor(cache, spec) {
     return void 0;
   return new ImportedActorState(candidate);
 }
-function importedAskRecord(runId, instance, actor, seq, hash2, entry) {
+function importedAskRecord(runId, instance, actor, seq, hash3, entry) {
   const record3 = {
     runId,
     siteId: instance.siteId,
@@ -497205,7 +497208,7 @@ function importedAskRecord(runId, instance, actor, seq, hash2, entry) {
     actorSiteId: actor.siteId,
     actorOrdinal: actor.ordinal,
     actorSeq: seq,
-    inputHash: hash2,
+    inputHash: hash3,
     status: "completed",
     result: entry.result,
     messageBoundary: entry.messageBoundary
@@ -497241,12 +497244,12 @@ var init_imported_cache = __esm({
        *
        * 本方法只在导入缓存**开着**时被调用（关门后走 {@link takeIfPure}），所以未命中时可以谈续跑。
        */
-      take(seq, hash2) {
+      take(seq, hash3) {
         if (this.diverged)
           return void 0;
         const entry = this.candidate.entries[seq];
-        if (entry === void 0 || entry.inputHash !== hash2) {
-          this.diverge(seq, hash2, true);
+        if (entry === void 0 || entry.inputHash !== hash3) {
+          this.diverge(seq, hash3, true);
           return void 0;
         }
         this.consumed = seq + 1;
@@ -497260,12 +497263,12 @@ var init_imported_cache = __esm({
        *
        * 关门后同样不续跑在飞 ask：那半场转录里全是前驱对**旧工作区**的观察，与带工具的条目同理。
        */
-      takeIfPure(seq, hash2) {
+      takeIfPure(seq, hash3) {
         if (this.diverged)
           return void 0;
         const entry = this.candidate.entries[seq];
-        if (entry === void 0 || entry.inputHash !== hash2 || entry.stats?.worldToolCalls !== 0) {
-          this.diverge(seq, hash2, false);
+        if (entry === void 0 || entry.inputHash !== hash3 || entry.stats?.worldToolCalls !== 0) {
+          this.diverge(seq, hash3, false);
           return void 0;
         }
         this.consumed = seq + 1;
@@ -497334,9 +497337,9 @@ var init_imported_cache = __esm({
        * 前缀之后（在飞 ask 的位置）、整个前缀都已消费、指令哈希与在飞 ask 相符。`cacheOpen`
        * 是第五个：关门之后那半场转录只是对旧工作区的观察，不比缓存的 world 读取更可信。
        */
-      diverge(seq, hash2, cacheOpen) {
+      diverge(seq, hash3, cacheOpen) {
         const inFlight = this.candidate.inFlight;
-        if (cacheOpen && inFlight !== void 0 && seq === this.candidate.entries.length && this.consumed === seq && inFlight.inputHash === hash2) {
+        if (cacheOpen && inFlight !== void 0 && seq === this.candidate.entries.length && this.consumed === seq && inFlight.inputHash === hash3) {
           this.carriedSeq = seq;
         }
         this.diverged = true;
@@ -497358,15 +497361,15 @@ var init_imported_cache = __esm({
         this.world = world;
       }
       /** 取该内容哈希的下一条记录，耗尽或从未记录即 undefined（调用方转 live）。 */
-      take(hash2) {
-        const queue = this.world.get(hash2);
+      take(hash3) {
+        const queue = this.world.get(hash3);
         if (queue === void 0)
           return void 0;
-        const cursor = this.cursors.get(hash2) ?? 0;
+        const cursor = this.cursors.get(hash3) ?? 0;
         const entry = queue[cursor];
         if (entry === void 0)
           return void 0;
-        this.cursors.set(hash2, cursor + 1);
+        this.cursors.set(hash3, cursor + 1);
         return entry;
       }
     };
@@ -497640,12 +497643,12 @@ var init_scheduler2 = __esm({
         const actor = this.actors.get(actorId);
         const ordinal = this.host.nextOrdinal(siteId);
         const instance = { siteId, ordinal };
-        const hash2 = inputHash(instructions);
+        const hash3 = inputHash(instructions);
         const deferred = defer();
         const recorded = this.journal.getNode(this.host.runId, siteId, ordinal);
         if (recorded !== void 0) {
-          if (recorded.inputHash !== hash2) {
-            const err = hashMismatch(instance, recorded.inputHash, hash2);
+          if (recorded.inputHash !== hash3) {
+            const err = hashMismatch(instance, recorded.inputHash, hash3);
             this.host.failRun(err);
             return Promise.reject(err);
           }
@@ -497654,7 +497657,7 @@ var init_scheduler2 = __esm({
           if (recorded.status === "running") {
             actor.pendingRecorded.set(seq, () => {
               reconcile();
-              this.admitLive(instance, actor, seq, instructions, hash2, spec, deferred, true);
+              this.admitLive(instance, actor, seq, instructions, hash3, spec, deferred, true);
             });
           } else {
             actor.pendingRecorded.set(seq, () => {
@@ -497667,10 +497670,10 @@ var init_scheduler2 = __esm({
         }
         actor.pendingLive.push(() => {
           const seq = actor.nextAdmitSeq++;
-          if (this.tryImportedSettle(instance, actor, seq, hash2, deferred))
+          if (this.tryImportedSettle(instance, actor, seq, hash3, deferred))
             return;
           const carried = actor.imported?.carriedAt(seq) === true;
-          this.admitLive(instance, actor, seq, instructions, hash2, spec, deferred, carried);
+          this.admitLive(instance, actor, seq, instructions, hash3, spec, deferred, carried);
         });
         this.drainAdmission(actor);
         this.pumpAll();
@@ -497682,7 +497685,7 @@ var init_scheduler2 = __esm({
        * `priorTranscript` 为真表示这一条不是从空转录开跑的（续跑前驱在飞 ask，或 resume 据 running
        * 行重新派发）——它只影响 stats 怎么落库，见 {@link journaledStats}。
        */
-      admitLive(instance, actor, seq, instructions, hash2, spec, deferred, priorTranscript = false) {
+      admitLive(instance, actor, seq, instructions, hash3, spec, deferred, priorTranscript = false) {
         if (priorTranscript)
           this.priorTranscriptAsks.add(refToString(instance));
         const instructionsHead = headOfInstructions(instructions);
@@ -497691,7 +497694,7 @@ var init_scheduler2 = __esm({
           actor,
           actorSeq: seq,
           instructions,
-          hash: hash2,
+          hash: hash3,
           spec,
           deferred,
           repairsRemaining: REPAIR_ATTEMPTS,
@@ -497709,7 +497712,7 @@ var init_scheduler2 = __esm({
           actorSiteId: actor.ref.siteId,
           actorOrdinal: actor.ref.ordinal,
           actorSeq: seq,
-          inputHash: hash2,
+          inputHash: hash3,
           status: "running"
         });
         actor.liveQueue.push(node2);
@@ -497730,11 +497733,11 @@ var init_scheduler2 = __esm({
        * {@link releaseCachedAsk} 同一副姿态：不发 node-queued / node-dispatched，
        * 不入 liveQueue，不建会话，不占 `actor.current`。
        */
-      tryImportedSettle(instance, actor, seq, hash2, deferred) {
-        const entry = this.host.importCacheClosed() ? actor.imported?.takeIfPure(seq, hash2) : actor.imported?.take(seq, hash2);
+      tryImportedSettle(instance, actor, seq, hash3, deferred) {
+        const entry = this.host.importCacheClosed() ? actor.imported?.takeIfPure(seq, hash3) : actor.imported?.take(seq, hash3);
         if (entry === void 0)
           return false;
-        this.journal.putNode(importedAskRecord(this.host.runId, instance, actor.ref, seq, hash2, entry));
+        this.journal.putNode(importedAskRecord(this.host.runId, instance, actor.ref, seq, hash3, entry));
         this.host.record({ type: "node-settled", instance, outcome: "ok", cached: true });
         deferred.resolve(entry.result);
         return true;
@@ -498317,11 +498320,11 @@ function publishContentArtifact(state, siteId, op, args) {
   if (primaryOption !== void 0 && typeof primaryOption !== "boolean") {
     return Promise.reject(new WorkflowError("DriverError", `artifact.${op}: opts.primary must be a boolean (at ${refToString(instance)}).`));
   }
-  const hash2 = inputHash({ args, id, op });
+  const hash3 = inputHash({ args, id, op });
   const recorded = state.journal.getNode(state.runId, siteId, ordinal);
   if (recorded !== void 0) {
-    if (recorded.inputHash !== hash2) {
-      const err = hashMismatch(instance, recorded.inputHash, hash2);
+    if (recorded.inputHash !== hash3) {
+      const err = hashMismatch(instance, recorded.inputHash, hash3);
       state.failRun(err);
       return Promise.reject(err);
     }
@@ -498342,19 +498345,19 @@ function publishContentArtifact(state, siteId, op, args) {
   const primary = primaryOption === true || idState?.primary === true;
   const admission = admitArtifact(state, id, op, primary);
   if (admission !== void 0) {
-    return Promise.reject(settleArtifactFailure(state, instance, hash2, { id, op }, admission));
+    return Promise.reject(settleArtifactFailure(state, instance, hash3, { id, op }, admission));
   }
   const version4 = (idState?.versions ?? 0) + 1;
   const publish = state.driver.executeArtifactPublish;
   if (publish === void 0) {
-    return Promise.reject(settleArtifactFailure(state, instance, hash2, { id, op }, new WorkflowError("ArtifactStoreUnavailable", `Cannot publish "${id}": this host has no artifact store (at ${refToString(instance)}).`)));
+    return Promise.reject(settleArtifactFailure(state, instance, hash3, { id, op }, new WorkflowError("ArtifactStoreUnavailable", `Cannot publish "${id}": this host has no artifact store (at ${refToString(instance)}).`)));
   }
   state.journal.putNode({
     runId: state.runId,
     siteId,
     ordinal,
     kind: "artifact",
-    inputHash: hash2,
+    inputHash: hash3,
     status: "running",
     artifactId: id
   });
@@ -498368,11 +498371,11 @@ function publishContentArtifact(state, siteId, op, args) {
     ...op === "file" ? { path: payload } : { content: payload },
     ...args[2] === void 0 ? {} : { opts: args[2] }
   };
-  return publish.call(state.driver, request).then((record3) => settleArtifactPublish(state, instance, hash2, { id, op, version: version4, primary }, record3), (cause) => {
+  return publish.call(state.driver, request).then((record3) => settleArtifactPublish(state, instance, hash3, { id, op, version: version4, primary }, record3), (cause) => {
     const err = cause instanceof WorkflowError ? cause : new WorkflowError("DriverError", `Artifact publish failed: ${op} "${id}".`, {
       cause
     });
-    throw settleArtifactFailure(state, instance, hash2, { id, op }, err);
+    throw settleArtifactFailure(state, instance, hash3, { id, op }, err);
   });
 }
 function declarePresetArtifact(state, siteId, op, args) {
@@ -498386,11 +498389,11 @@ function declarePresetArtifact(state, siteId, op, args) {
     return;
   }
   const spec = args[1];
-  const hash2 = inputHash({ args, id, op });
+  const hash3 = inputHash({ args, id, op });
   const recorded = state.journal.getNode(state.runId, siteId, ordinal);
   if (recorded !== void 0) {
-    if (recorded.inputHash !== hash2) {
-      state.failRun(hashMismatch(instance, recorded.inputHash, hash2));
+    if (recorded.inputHash !== hash3) {
+      state.failRun(hashMismatch(instance, recorded.inputHash, hash3));
       return;
     }
     return;
@@ -498434,7 +498437,7 @@ function declarePresetArtifact(state, siteId, op, args) {
     siteId,
     ordinal,
     kind: "artifact",
-    inputHash: hash2,
+    inputHash: hash3,
     status: "completed",
     result: record3,
     artifactId: id
@@ -498458,12 +498461,12 @@ function admitArtifact(state, id, op, primary) {
   }
   return void 0;
 }
-function settleArtifactPublish(state, instance, hash2, issued, record3) {
+function settleArtifactPublish(state, instance, hash3, issued, record3) {
   if (state.isRunSettled())
     throw state.runError();
   const holder = primaryConflict(state, issued.id, issued.primary);
   if (holder !== void 0) {
-    throw settleArtifactFailure(state, instance, hash2, issued, new WorkflowError("ArtifactPrimaryConflict", primaryConflictMessage(issued.id, holder, `publish "${issued.id}" without primary`, instance)));
+    throw settleArtifactFailure(state, instance, hash3, issued, new WorkflowError("ArtifactPrimaryConflict", primaryConflictMessage(issued.id, holder, `publish "${issued.id}" without primary`, instance)));
   }
   const stored = issued.primary ? { ...record3, primary: true } : record3;
   state.journal.putNode({
@@ -498471,7 +498474,7 @@ function settleArtifactPublish(state, instance, hash2, issued, record3) {
     siteId: instance.siteId,
     ordinal: instance.ordinal,
     kind: "artifact",
-    inputHash: hash2,
+    inputHash: hash3,
     status: "completed",
     result: stored,
     artifactId: issued.id
@@ -498484,14 +498487,14 @@ function settleArtifactPublish(state, instance, hash2, issued, record3) {
   state.record({ type: "artifact-published", instance, artifact: stored });
   return { id: issued.id, version: issued.version };
 }
-function settleArtifactFailure(state, instance, hash2, issued, error62) {
+function settleArtifactFailure(state, instance, hash3, issued, error62) {
   const json3 = error62.toJSON();
   state.journal.putNode({
     runId: state.runId,
     siteId: instance.siteId,
     ordinal: instance.ordinal,
     kind: "artifact",
-    inputHash: hash2,
+    inputHash: hash3,
     status: "failed",
     error: json3,
     artifactId: issued.id
@@ -498563,11 +498566,11 @@ function publishReport(state, siteId, item, artifactId) {
   const serialized = probeReportItem(state, instance, item);
   if (serialized === void 0)
     return;
-  const hash2 = inputHash(item);
+  const hash3 = inputHash(item);
   const recorded = state.journal.getNode(state.runId, siteId, ordinal);
   if (recorded !== void 0) {
-    if (recorded.inputHash !== hash2) {
-      state.failRun(hashMismatch(instance, recorded.inputHash, hash2));
+    if (recorded.inputHash !== hash3) {
+      state.failRun(hashMismatch(instance, recorded.inputHash, hash3));
       return;
     }
     return;
@@ -498583,7 +498586,7 @@ function publishReport(state, siteId, item, artifactId) {
     siteId,
     ordinal,
     kind: "report",
-    inputHash: hash2,
+    inputHash: hash3,
     status: "completed",
     result: item,
     // 打了标签的 report 行是「看板 = journal 的投影」这条不变式的落点：一个看板的每个点
@@ -498685,12 +498688,12 @@ function readWorld(state, siteId, op, args) {
     return Promise.reject(state.runError());
   const ordinal = state.nextOrdinal(siteId);
   const instance = { siteId, ordinal };
-  const hash2 = inputHash({ op, args });
+  const hash3 = inputHash({ op, args });
   const input2 = boundWorldReadInput(op, args);
   const recorded = state.journal.getNode(state.runId, siteId, ordinal);
   if (recorded !== void 0) {
-    if (recorded.inputHash !== hash2) {
-      const err = hashMismatch(instance, recorded.inputHash, hash2);
+    if (recorded.inputHash !== hash3) {
+      const err = hashMismatch(instance, recorded.inputHash, hash3);
       state.failRun(err);
       return Promise.reject(err);
     }
@@ -498714,14 +498717,14 @@ function readWorld(state, siteId, op, args) {
     }
   }
   const kind = op === "run" ? "world-run" : "world-read";
-  const imported = state.importClosed() ? void 0 : state.importedWorld.take(hash2);
+  const imported = state.importClosed() ? void 0 : state.importedWorld.take(hash3);
   if (imported !== void 0) {
     state.journal.putNode({
       runId: state.runId,
       siteId,
       ordinal,
       kind,
-      inputHash: hash2,
+      inputHash: hash3,
       input: input2,
       status: "completed",
       result: imported.result
@@ -498738,23 +498741,23 @@ function readWorld(state, siteId, op, args) {
     siteId,
     ordinal,
     kind,
-    inputHash: hash2,
+    inputHash: hash3,
     input: input2,
     status: "running"
   });
   state.record({ type: "node-queued", instance, kind });
   state.record({ type: "node-dispatched", instance });
-  return state.driver.executeWorldRead(op, args).then((value2) => settleWorldRead(state, instance, kind, hash2, input2, { status: "completed", result: value2 }), (cause) => {
+  return state.driver.executeWorldRead(op, args).then((value2) => settleWorldRead(state, instance, kind, hash3, input2, { status: "completed", result: value2 }), (cause) => {
     const err = cause instanceof WorkflowError ? cause : new WorkflowError("DriverError", `World read failed: ${op} ${canonicalJson(args)}.`, {
       cause
     });
-    return settleWorldRead(state, instance, kind, hash2, input2, {
+    return settleWorldRead(state, instance, kind, hash3, input2, {
       status: "failed",
       error: err.toJSON()
     });
   });
 }
-function settleWorldRead(state, instance, kind, hash2, input2, outcome) {
+function settleWorldRead(state, instance, kind, hash3, input2, outcome) {
   if (state.isRunSettled())
     throw state.runError();
   state.journal.putNode({
@@ -498762,7 +498765,7 @@ function settleWorldRead(state, instance, kind, hash2, input2, outcome) {
     siteId: instance.siteId,
     ordinal: instance.ordinal,
     kind,
-    inputHash: hash2,
+    inputHash: hash3,
     input: input2,
     status: outcome.status,
     ...outcome.status === "completed" ? { result: outcome.result } : { error: outcome.error }
@@ -506342,11 +506345,11 @@ function dedupeWorkflowNodeChanges(changes) {
   }
   return [...byNodeId.values()];
 }
-var import_node_crypto36, ExpertWorkflowRuntimeContext;
+var import_node_crypto37, ExpertWorkflowRuntimeContext;
 var init_runtime_context = __esm({
   "../core/dist/workflow/expert/runtime-context.js"() {
     "use strict";
-    import_node_crypto36 = require("node:crypto");
+    import_node_crypto37 = require("node:crypto");
     init_dist();
     init_definition();
     init_ids2();
@@ -506365,8 +506368,8 @@ var init_runtime_context = __esm({
         this.definition = WorkflowDefinitionSchema.parse(deps.definition ?? createExpertWorkflowDefinition());
         this.phaseDefinitions = workflowDefinitionPhaseMap(this.definition);
         this.agentRunner = deps.agentRunner;
-        this.createActivityId = deps.createActivityId ?? (() => `act_${(0, import_node_crypto36.randomUUID)()}`);
-        this.createRunId = deps.createRunId ?? (() => `wf_${safeRunIdSegment(this.definition.kind)}_${(0, import_node_crypto36.randomUUID)()}`);
+        this.createActivityId = deps.createActivityId ?? (() => `act_${(0, import_node_crypto37.randomUUID)()}`);
+        this.createRunId = deps.createRunId ?? (() => `wf_${safeRunIdSegment(this.definition.kind)}_${(0, import_node_crypto37.randomUUID)()}`);
         this.now = deps.now ?? (() => /* @__PURE__ */ new Date());
         this.onWorkflowEvent = deps.onWorkflowEvent;
         this.store = deps.store;
@@ -516067,7 +516070,7 @@ async function startSavedWorkflowRun(input2) {
   }
   await this.ensureContextInitialized(traceContext);
   await this.ensureSessionPersisted(found.name, traceContext);
-  const toolCallId = `launch-${(0, import_node_crypto37.randomUUID)()}`;
+  const toolCallId = `launch-${(0, import_node_crypto38.randomUUID)()}`;
   const hasArgs = Object.keys(validated.args).length > 0;
   const launchInputId = uuidv72();
   const launchGraph = boundGraphOfAnalysis(analysis);
@@ -516168,11 +516171,11 @@ function boundedCompileDiagnostics(heading, diagnostics) {
 function describeError4(error62) {
   return error62 instanceof Error ? error62.message : String(error62);
 }
-var import_node_crypto37, COMPILE_DIAGNOSTICS_MAX_CHARS;
+var import_node_crypto38, COMPILE_DIAGNOSTICS_MAX_CHARS;
 var init_dynamic_workflow_run_start = __esm({
   "../core/dist/runtime/methods/dynamic-workflow-run-start.js"() {
     "use strict";
-    import_node_crypto37 = require("node:crypto");
+    import_node_crypto38 = require("node:crypto");
     init_dist();
     init_saved_workflows();
     init_workflow_analysis_display();
@@ -516413,7 +516416,7 @@ async function amendWorkflowRunSettings(input2) {
     name: resolveWorkflowDraftName(snapshot2.name, graph),
     source: script
   }))?.path;
-  const toolCallId = `settings-${(0, import_node_crypto38.randomUUID)()}`;
+  const toolCallId = `settings-${(0, import_node_crypto39.randomUUID)()}`;
   const phaseNames = createWorkflowPhaseNames(graph);
   const phaseAlongside = phaseNames === void 0 ? void 0 : createWorkflowPhaseAlongside(graph);
   const subagentModel = parseWorkflowSubagentModel(next.subagentModel);
@@ -516501,7 +516504,7 @@ async function amendWorkflowRunSettings(input2) {
 }
 function retunedSettings(options2) {
   const { answer, name: name21, runId, traceContext } = options2;
-  const toolCallId = `settings-${(0, import_node_crypto38.randomUUID)()}`;
+  const toolCallId = `settings-${(0, import_node_crypto39.randomUUID)()}`;
   const amend = {
     maxConcurrency: fromTo(answer.previous === answer.ceiling ? void 0 : answer.previous, answer.maxConcurrency === answer.ceiling ? void 0 : answer.maxConcurrency),
     ceiling: answer.ceiling
@@ -516539,11 +516542,11 @@ function displayNameOfSnapshot(snapshot2) {
   const trimmed = snapshot2.name?.trim();
   return trimmed === void 0 || trimmed.length === 0 ? void 0 : trimmed;
 }
-var import_node_crypto38;
+var import_node_crypto39;
 var init_dynamic_workflow_run_settings = __esm({
   "../core/dist/runtime/methods/dynamic-workflow-run-settings.js"() {
     "use strict";
-    import_node_crypto38 = require("node:crypto");
+    import_node_crypto39 = require("node:crypto");
     init_dist();
     init_amend_workflow_resolve();
     init_amend_workflow_source();
@@ -519653,7 +519656,7 @@ var init_tool_event_mirror = __esm({
 function createCoordinatorResponsePort(options2) {
   return {
     respond(request) {
-      const responseId = options2.createResponseId?.() ?? `response_${(0, import_node_crypto39.randomUUID)()}`;
+      const responseId = options2.createResponseId?.() ?? `response_${(0, import_node_crypto40.randomUUID)()}`;
       try {
         options2.enqueue({
           responseId,
@@ -519682,11 +519685,11 @@ function createCoordinatorResponsePort(options2) {
     }
   };
 }
-var import_node_crypto39;
+var import_node_crypto40;
 var init_coordinator_response = __esm({
   "../core/dist/subagent/coordinator-response.js"() {
     "use strict";
-    import_node_crypto39 = require("node:crypto");
+    import_node_crypto40 = require("node:crypto");
   }
 });
 
@@ -529289,10 +529292,10 @@ function createForkIdentityMap(options2) {
         addTurn(part.anchorTurnId);
         if (part.timelineType === "goal_verification") {
           if (!targetIds.has(part.targetId)) {
-            targetIds.set(part.targetId, `fork_target_${(0, import_node_crypto40.randomUUID)()}`);
+            targetIds.set(part.targetId, `fork_target_${(0, import_node_crypto41.randomUUID)()}`);
           }
           if (!verificationIds.has(part.verificationId)) {
-            verificationIds.set(part.verificationId, `fork_verify_${(0, import_node_crypto40.randomUUID)()}`);
+            verificationIds.set(part.verificationId, `fork_verify_${(0, import_node_crypto41.randomUUID)()}`);
           }
         }
       }
@@ -529302,14 +529305,14 @@ function createForkIdentityMap(options2) {
   }
   for (const goal of options2.goalSnapshots) {
     if (!targetIds.has(goal.targetID)) {
-      targetIds.set(goal.targetID, `fork_target_${(0, import_node_crypto40.randomUUID)()}`);
+      targetIds.set(goal.targetID, `fork_target_${(0, import_node_crypto41.randomUUID)()}`);
     }
   }
   for (const entry of options2.entries) {
-    verifierEntryIds.set(entry.id, `fork_goal_verify_${(0, import_node_crypto40.randomUUID)()}`);
+    verifierEntryIds.set(entry.id, `fork_goal_verify_${(0, import_node_crypto41.randomUUID)()}`);
     const payload = asRecord20(asRecord20(entry.data).payload);
     if (typeof payload.verificationId === "string" && !verificationIds.has(payload.verificationId)) {
-      verificationIds.set(payload.verificationId, `fork_verify_${(0, import_node_crypto40.randomUUID)()}`);
+      verificationIds.set(payload.verificationId, `fork_verify_${(0, import_node_crypto41.randomUUID)()}`);
     }
     addTurn(payload.anchorTurnId);
   }
@@ -529369,7 +529372,7 @@ function cloneVerifierEntryForAtomicFork(entry, identities) {
       sessionID: identities.childSessionId,
       data: {
         ...data2,
-        eventId: (0, import_node_crypto40.randomUUID)(),
+        eventId: (0, import_node_crypto41.randomUUID)(),
         payload: nextPayload,
         forkOrigin: {
           entryId: entry.id,
@@ -530087,7 +530090,7 @@ function cloneGoalVerificationEntryForFork(entry, options2) {
     clonedPayloadRecord.originAnchorTurnId = payload.anchorTurnId;
   }
   const clonedPayload = clonedPayloadRecord;
-  const eventId = (0, import_node_crypto40.randomUUID)();
+  const eventId = (0, import_node_crypto41.randomUUID)();
   return {
     entry: {
       ...entry,
@@ -530172,11 +530175,11 @@ function buildForkHistoryMessages(parentMessages, forkSourceMessages, targetInde
   }
   return [compactedParentUserMessage, ...forkHistoryMessages];
 }
-var import_node_crypto40, MODEL_SELECTION_ENTRY_SUFFIX, SELECTION_SIDE_CHAT_BOUNDARY;
+var import_node_crypto41, MODEL_SELECTION_ENTRY_SUFFIX, SELECTION_SIDE_CHAT_BOUNDARY;
 var init_session_fork = __esm({
   "../core/dist/runtime/methods/session-fork.js"() {
     "use strict";
-    import_node_crypto40 = require("node:crypto");
+    import_node_crypto41 = require("node:crypto");
     init_src3();
     init_execution_state2();
     init_dist();
@@ -530973,7 +530976,7 @@ function hashContent2(content) {
   if (content === null) {
     return "missing";
   }
-  return (0, import_node_crypto41.createHash)("sha256").update(content).digest("hex");
+  return (0, import_node_crypto42.createHash)("sha256").update(content).digest("hex");
 }
 function isIgnoredShellTool(toolName) {
   const normalized = toolName.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -531070,11 +531073,11 @@ function toPreview(plan) {
     unsafeFiles: plan.unsafeFiles
   };
 }
-var import_node_crypto41, import_node_path90;
+var import_node_crypto42, import_node_path90;
 var init_file_rewind = __esm({
   "../core/dist/runtime/methods/file-rewind.js"() {
     "use strict";
-    import_node_crypto41 = require("node:crypto");
+    import_node_crypto42 = require("node:crypto");
     import_node_path90 = require("node:path");
     init_libesm();
     init_deps();
@@ -545453,23 +545456,23 @@ var require_HashMap = __commonJS({
       _valueMap = /* @__PURE__ */ new Map();
       _keyMap = /* @__PURE__ */ new Map();
       _hash;
-      constructor(hash2) {
-        this._hash = hash2;
+      constructor(hash3) {
+        this._hash = hash3;
       }
       get(key2, hashCode) {
         hashCode ??= this._hash(key2);
         return this._valueMap.get(hashCode);
       }
       getOrDefault(key2, defaultFactory) {
-        const hash2 = this._hash(key2);
-        if (this._valueMap.has(hash2)) {
-          return this._valueMap.get(hash2);
+        const hash3 = this._hash(key2);
+        if (this._valueMap.has(hash3)) {
+          return this._valueMap.get(hash3);
         }
         const val = defaultFactory();
-        if (!this._keyMap.has(hash2)) {
-          this._keyMap.set(hash2, key2);
+        if (!this._keyMap.has(hash3)) {
+          this._keyMap.set(hash3, key2);
         }
-        this._valueMap.set(hash2, val);
+        this._valueMap.set(hash3, val);
         return val;
       }
       set(key2, value2, hashCode) {
@@ -545677,13 +545680,13 @@ var require_TemporalMetricProcessor = __commonJS({
         const iterator = current.entries();
         let next = iterator.next();
         while (next.done !== true) {
-          const [key2, record3, hash2] = next.value;
-          if (last.has(key2, hash2)) {
-            const lastAccumulation = last.get(key2, hash2);
+          const [key2, record3, hash3] = next.value;
+          if (last.has(key2, hash3)) {
+            const lastAccumulation = last.get(key2, hash3);
             const accumulation = aggregator.merge(lastAccumulation, record3);
-            result.set(key2, accumulation, hash2);
+            result.set(key2, accumulation, hash3);
           } else {
-            result.set(key2, record3, hash2);
+            result.set(key2, record3, hash3);
           }
           next = iterator.next();
         }
@@ -545694,8 +545697,8 @@ var require_TemporalMetricProcessor = __commonJS({
        * the new stream to be the initial observation time unchanged.
        */
       static calibrateStartTime(last, current, lastCollectionTime) {
-        for (const [key2, hash2] of last.keys()) {
-          const currentAccumulation = current.get(key2, hash2);
+        for (const [key2, hash3] of last.keys()) {
+          const currentAccumulation = current.get(key2, hash3);
           currentAccumulation?.setStartTime(lastCollectionTime);
         }
         return current;
@@ -547742,12 +547745,12 @@ var require_longbits = __commonJS({
       return util3.Long ? new util3.Long(this.lo | 0, this.hi | 0, Boolean(unsigned)) : { low: this.lo | 0, high: this.hi | 0, unsigned: Boolean(unsigned) };
     };
     var charCodeAt = String.prototype.charCodeAt;
-    LongBits.fromHash = function fromHash(hash2) {
-      if (hash2 === zeroHash)
+    LongBits.fromHash = function fromHash(hash3) {
+      if (hash3 === zeroHash)
         return zero;
       return new LongBits(
-        (charCodeAt.call(hash2, 0) | charCodeAt.call(hash2, 1) << 8 | charCodeAt.call(hash2, 2) << 16 | charCodeAt.call(hash2, 3) << 24) >>> 0,
-        (charCodeAt.call(hash2, 4) | charCodeAt.call(hash2, 5) << 8 | charCodeAt.call(hash2, 6) << 16 | charCodeAt.call(hash2, 7) << 24) >>> 0
+        (charCodeAt.call(hash3, 0) | charCodeAt.call(hash3, 1) << 8 | charCodeAt.call(hash3, 2) << 16 | charCodeAt.call(hash3, 3) << 24) >>> 0,
+        (charCodeAt.call(hash3, 4) | charCodeAt.call(hash3, 5) << 8 | charCodeAt.call(hash3, 6) << 16 | charCodeAt.call(hash3, 7) << 24) >>> 0
       );
     };
     LongBits.prototype.toHash = function toHash() {
@@ -547853,8 +547856,8 @@ var require_minimal = __commonJS({
     util3.longToHash = function longToHash(value2) {
       return value2 ? util3.LongBits.from(value2).toHash() : util3.LongBits.zeroHash;
     };
-    util3.longFromHash = function longFromHash(hash2, unsigned) {
-      var bits = util3.LongBits.fromHash(hash2);
+    util3.longFromHash = function longFromHash(hash3, unsigned) {
+      var bits = util3.LongBits.fromHash(hash3);
       if (util3.Long)
         return util3.Long.fromBits(bits.lo, bits.hi, unsigned);
       return bits.toNumber(Boolean(unsigned));
@@ -560524,7 +560527,7 @@ async function createPreparedOwner(env, options2) {
     productVersion: normalizeVersion(options2.productVersion ?? env.ZCODE_APP_VERSION),
     runtimeDistribution: options2.runtimeDistribution ?? resolveRuntimeDistribution(env.ZCODE_TELEMETRY_RUNTIME_DISTRIBUTION),
     runtimeSurface: options2.runtimeSurface ?? resolveRuntimeSurface(env.ZCODE_TELEMETRY_RUNTIME_SURFACE),
-    serviceInstanceId: (0, import_node_crypto42.randomUUID)(),
+    serviceInstanceId: (0, import_node_crypto43.randomUUID)(),
     serviceName: env.OTEL_SERVICE_NAME?.trim() || "zcode-cli-agent"
   };
   try {
@@ -560583,9 +560586,9 @@ async function resolveStandaloneDeviceMidFromFile(stateFile) {
       const lockedExisting = deviceMidFromState(state);
       if (lockedExisting)
         return lockedExisting;
-      const deviceMid = (0, import_node_crypto42.randomUUID)();
+      const deviceMid = (0, import_node_crypto43.randomUUID)();
       state.deviceMid = deviceMid;
-      const temporary = `${stateFile}.${process.pid}.${(0, import_node_crypto42.randomUUID)()}.tmp`;
+      const temporary = `${stateFile}.${process.pid}.${(0, import_node_crypto43.randomUUID)()}.tmp`;
       await (0, import_promises49.writeFile)(temporary, JSON.stringify(state, null, 2), "utf8");
       await (0, import_promises49.rename)(temporary, stateFile);
       return deviceMid;
@@ -560716,11 +560719,11 @@ function safeDecode3(value2) {
     return value2;
   }
 }
-var import_node_crypto42, import_promises49, import_node_os27, import_node_path92, TELEMETRY_STATE_LOCK_STALE_MS, TELEMETRY_ID_PATTERN, BUILD_COMMIT_PATTERN, pendingStandaloneDeviceMidByStateFile, preparedOwner, preparingOwner, noopExecution;
+var import_node_crypto43, import_promises49, import_node_os27, import_node_path92, TELEMETRY_STATE_LOCK_STALE_MS, TELEMETRY_ID_PATTERN, BUILD_COMMIT_PATTERN, pendingStandaloneDeviceMidByStateFile, preparedOwner, preparingOwner, noopExecution;
 var init_bootstrap = __esm({
   "../telemetry/dist/bootstrap.js"() {
     "use strict";
-    import_node_crypto42 = require("node:crypto");
+    import_node_crypto43 = require("node:crypto");
     import_promises49 = require("node:fs/promises");
     import_node_os27 = require("node:os");
     import_node_path92 = require("node:path");
@@ -561552,14 +561555,14 @@ function attachmentWithoutInlineContent(attachment) {
   return rest;
 }
 function attachmentArtifactCallId(attachment, index) {
-  const digest = (0, import_node_crypto43.createHash)("sha256").update(attachment.content).digest("hex").slice(0, 16);
+  const digest = (0, import_node_crypto44.createHash)("sha256").update(attachment.content).digest("hex").slice(0, 16);
   return `prompt-attachment-${index + 1}-${digest}`;
 }
-var import_node_crypto43;
+var import_node_crypto44;
 var init_prompt_input = __esm({
   "../bootstrap/dist/app/prompt-input.js"() {
     "use strict";
-    import_node_crypto43 = require("node:crypto");
+    import_node_crypto44 = require("node:crypto");
   }
 });
 
@@ -562873,16 +562876,16 @@ function uniquePaths(paths) {
   return paths.filter((path6, index) => paths.indexOf(path6) === index);
 }
 function hashBytes(bytes) {
-  return (0, import_node_crypto44.createHash)("sha256").update(bytes).digest("hex");
+  return (0, import_node_crypto45.createHash)("sha256").update(bytes).digest("hex");
 }
 function hashText(text3) {
   return hashBytes(Buffer.from(text3));
 }
-var import_node_crypto44, import_node_fs43, import_node_path99, OFFICIAL_PLUGIN_MARKETPLACE, SEA_PLUGIN_ASSET_PREFIX, SEA_PLUGIN_MANIFEST_ASSET_KEY, SEED_MARKER_FILE, SEED_LOCK_TOTAL_BUDGET_MS, includedTopLevelPaths;
+var import_node_crypto45, import_node_fs43, import_node_path99, OFFICIAL_PLUGIN_MARKETPLACE, SEA_PLUGIN_ASSET_PREFIX, SEA_PLUGIN_MANIFEST_ASSET_KEY, SEED_MARKER_FILE, SEED_LOCK_TOTAL_BUDGET_MS, includedTopLevelPaths;
 var init_bundled_plugins = __esm({
   "../bootstrap/dist/app/bundled-plugins.js"() {
     "use strict";
-    import_node_crypto44 = require("node:crypto");
+    import_node_crypto45 = require("node:crypto");
     import_node_fs43 = require("node:fs");
     import_node_path99 = require("node:path");
     init_dist24();
@@ -565244,7 +565247,7 @@ function templateBody(key2) {
 function templateBaselineDigests() {
   const out = {};
   for (const key2 of Object.keys(SYSTEM_PROMPT_FILES)) {
-    out[SYSTEM_PROMPT_FILES[key2]] = (0, import_node_crypto45.createHash)("sha256").update(templateBody(key2), "utf8").digest("hex");
+    out[SYSTEM_PROMPT_FILES[key2]] = (0, import_node_crypto46.createHash)("sha256").update(templateBody(key2), "utf8").digest("hex");
   }
   return out;
 }
@@ -565317,11 +565320,11 @@ function loadSystemPromptTemplates(homeDir) {
   }
   return any2 ? resolved : void 0;
 }
-var import_node_crypto45, import_node_fs44, import_node_path102, SYSTEM_PROMPT_BASELINE_FILE;
+var import_node_crypto46, import_node_fs44, import_node_path102, SYSTEM_PROMPT_BASELINE_FILE;
 var init_system_prompt_files = __esm({
   "../bootstrap/dist/app/system-prompt-files.js"() {
     "use strict";
-    import_node_crypto45 = require("node:crypto");
+    import_node_crypto46 = require("node:crypto");
     import_node_fs44 = require("node:fs");
     import_node_path102 = require("node:path");
     init_dist26();
@@ -565566,7 +565569,7 @@ async function materializeSeaBundledSkillPack(options2) {
   const targetRoot = (0, import_node_path103.join)(packsRoot, manifest.hash);
   if (await isSeedComplete(targetRoot, manifest.hash))
     return targetRoot;
-  const temporaryRoot = `${targetRoot}.tmp-${process.pid}-${(0, import_node_crypto46.randomUUID)()}`;
+  const temporaryRoot = `${targetRoot}.tmp-${process.pid}-${(0, import_node_crypto47.randomUUID)()}`;
   try {
     await (0, import_promises51.mkdir)(temporaryRoot, { recursive: true });
     for (const file3 of manifest.files) {
@@ -565644,13 +565647,13 @@ function getSeaModule3() {
   }
 }
 function hashBytes2(bytes) {
-  return (0, import_node_crypto46.createHash)("sha256").update(bytes).digest("hex");
+  return (0, import_node_crypto47.createHash)("sha256").update(bytes).digest("hex");
 }
-var import_node_crypto46, import_promises51, import_node_path103, BUNDLED_SKILL_PACK_DIRECTORY_NAME, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY, BUNDLED_SKILL_PACK_REQUIRED_PATHS, BUNDLED_SKILL_PACK_ROOT_CANDIDATES, SEA_BUNDLED_SKILL_ASSET_PREFIX, SEA_BUNDLED_SKILL_MANIFEST_ASSET_KEY, SEED_MARKER_FILE2, BUNDLED_SKILL_ROOT_PRIORITY;
+var import_node_crypto47, import_promises51, import_node_path103, BUNDLED_SKILL_PACK_DIRECTORY_NAME, BUNDLED_SKILL_PACK_SKILLS_DIRECTORY, BUNDLED_SKILL_PACK_REQUIRED_PATHS, BUNDLED_SKILL_PACK_ROOT_CANDIDATES, SEA_BUNDLED_SKILL_ASSET_PREFIX, SEA_BUNDLED_SKILL_MANIFEST_ASSET_KEY, SEED_MARKER_FILE2, BUNDLED_SKILL_ROOT_PRIORITY;
 var init_bundled_skills = __esm({
   "../bootstrap/dist/app/bundled-skills.js"() {
     "use strict";
-    import_node_crypto46 = require("node:crypto");
+    import_node_crypto47 = require("node:crypto");
     import_promises51 = require("node:fs/promises");
     import_node_path103 = require("node:path");
     init_dist();
@@ -566660,7 +566663,7 @@ async function readWorkflowScriptDocument(input2) {
 }
 function stableHash(value2) {
   const content = typeof value2 === "string" ? value2 : stableStringify2(value2);
-  return (0, import_node_crypto47.createHash)("sha256").update(content).digest("hex");
+  return (0, import_node_crypto48.createHash)("sha256").update(content).digest("hex");
 }
 function stableStringify2(value2) {
   if (Array.isArray(value2)) {
@@ -566774,12 +566777,12 @@ function scanBlockComment(source, start) {
     throw new Error("Workflow meta block comment is not closed.");
   return index + 1;
 }
-var import_node_child_process12, import_node_crypto47, import_node_path108, META_EXPORT_PATTERN, META_EVAL_TIMEOUT_MS, MAX_META_EVAL_OUTPUT_BYTES, SCRIPT_READ_MAX_BYTES, META_EVAL_SOURCE;
+var import_node_child_process12, import_node_crypto48, import_node_path108, META_EXPORT_PATTERN, META_EVAL_TIMEOUT_MS, MAX_META_EVAL_OUTPUT_BYTES, SCRIPT_READ_MAX_BYTES, META_EVAL_SOURCE;
 var init_script_workflow_meta = __esm({
   "../bootstrap/dist/app/script-workflow-meta.js"() {
     "use strict";
     import_node_child_process12 = require("node:child_process");
-    import_node_crypto47 = require("node:crypto");
+    import_node_crypto48 = require("node:crypto");
     import_node_path108 = require("node:path");
     init_dist();
     META_EXPORT_PATTERN = /export\s+const\s+meta\s*=/;
@@ -572006,7 +572009,7 @@ async function persistActorSession(input2) {
   if (deps.taskLinkStore) {
     await deps.taskLinkStore.createSessionTaskLink({
       childSessionId: sessionId,
-      id: `tasklink_${(0, import_node_crypto48.randomUUID)()}`,
+      id: `tasklink_${(0, import_node_crypto49.randomUUID)()}`,
       // rootWorkflowRunId 刻意留空。**经验证的事实**（不是猜测）：该列声明为
       // `root_workflow_run_id text references workflow_run(id)`（migration 0007，
       // 见 session_task_link 建表），指向 **legacy** workflow_run 表，而 workflow run 的记录在
@@ -572098,11 +572101,11 @@ function actorSessionRefOf(event) {
     return event.actor;
   return void 0;
 }
-var import_node_crypto48, validateFn;
+var import_node_crypto49, validateFn;
 var init_dynamic_workflow_run_launch = __esm({
   "../bootstrap/dist/app/dynamic-workflow-run-launch.js"() {
     "use strict";
-    import_node_crypto48 = require("node:crypto");
+    import_node_crypto49 = require("node:crypto");
     init_dist();
     init_model_selection();
     init_dist25();
@@ -573464,17 +573467,17 @@ function compileProgram(scriptText, workflow) {
     // 若让 harness 哈希「它看到的文本」，lowered 路径落库的就是 lowered 函数体的哈希，
     // 而 resume 比对的是作者原文 —— 比对对象会静默错位。本函数从同一次编译里同时产出
     // lowered 与 hash，两者按构造自洽。
-    scriptHash: (0, import_node_crypto49.createHash)("sha256").update(scriptText, "utf8").digest("hex")
+    scriptHash: (0, import_node_crypto50.createHash)("sha256").update(scriptText, "utf8").digest("hex")
   };
 }
 function mintRunId() {
-  return `dwfrun-${(0, import_node_crypto49.randomUUID)()}`;
+  return `dwfrun-${(0, import_node_crypto50.randomUUID)()}`;
 }
-var import_node_crypto49, RESUME_DIAGNOSTICS_MAX_CHARS;
+var import_node_crypto50, RESUME_DIAGNOSTICS_MAX_CHARS;
 var init_dynamic_workflow_run_submit = __esm({
   "../bootstrap/dist/app/dynamic-workflow-run-submit.js"() {
     "use strict";
-    import_node_crypto49 = require("node:crypto");
+    import_node_crypto50 = require("node:crypto");
     init_dist25();
     init_model_selection();
     init_dynamic_workflow_import();
@@ -574149,7 +574152,7 @@ function createDynamicWorkflowSnippetService(deps) {
         cwd: request.cwd,
         declaredRunCommands: new Set(worldRun2.commands)
       };
-      const runId = `dwfeval-${(0, import_node_crypto50.randomUUID)()}`;
+      const runId = `dwfeval-${(0, import_node_crypto51.randomUUID)()}`;
       const childSpawn = dynamicWorkflowChildSpawn();
       const settlement = await runWorkflowScript({
         askSpecs,
@@ -574240,11 +574243,11 @@ function createSnippetDriver(worldReadDeps, onEvent) {
     emit: onEvent
   };
 }
-var import_node_crypto50, MAX_LOGS, MAX_LOG_CHARS, MAX_ARTIFACT_BYTES, validateFn2;
+var import_node_crypto51, MAX_LOGS, MAX_LOG_CHARS, MAX_ARTIFACT_BYTES, validateFn2;
 var init_dynamic_workflow_snippet_service = __esm({
   "../bootstrap/dist/app/dynamic-workflow-snippet-service.js"() {
     "use strict";
-    import_node_crypto50 = require("node:crypto");
+    import_node_crypto51 = require("node:crypto");
     init_dist25();
     init_dist29();
     init_dynamic_workflow_run_launch();
@@ -574412,7 +574415,7 @@ var init_workflow_actor_tools = __esm({
 // ../bootstrap/dist/app/node-repl-browser-broker.js
 function createNodeReplBrowserBroker(input2) {
   const socketPath = createSocketPath(input2.platform ?? process.platform);
-  const token2 = (0, import_node_crypto51.randomBytes)(32).toString("hex");
+  const token2 = (0, import_node_crypto52.randomBytes)(32).toString("hex");
   const server2 = (0, import_node_net3.createServer)((socket) => {
     handleSocket(socket, { ...input2, token: token2 }).catch((error62) => {
       input2.logger.warn("Node REPL browser broker request failed", {
@@ -574464,13 +574467,13 @@ function injectNodeReplBrowserBroker(servers, broker) {
   };
 }
 function createSocketPath(platform4) {
-  const id = (0, import_node_crypto51.randomUUID)();
+  const id = (0, import_node_crypto52.randomUUID)();
   return platform4 === "win32" ? `\\\\.\\pipe\\zcode-node-repl-${id}` : (0, import_node_path115.join)((0, import_node_os32.tmpdir)(), `znr-${id}.sock`);
 }
 async function handleSocket(socket, input2) {
   const abortController = new AbortController();
   let completed = false;
-  let requestId = (0, import_node_crypto51.randomUUID)();
+  let requestId = (0, import_node_crypto52.randomUUID)();
   socket.on("error", (error62) => {
     if (!completed)
       abortController.abort();
@@ -574517,7 +574520,7 @@ function respond(socket, response) {
 function authorizeRequest(request, input2) {
   const actual = Buffer.from(request.token);
   const expected = Buffer.from(input2.token);
-  if (actual.length !== expected.length || !(0, import_node_crypto51.timingSafeEqual)(actual, expected)) {
+  if (actual.length !== expected.length || !(0, import_node_crypto52.timingSafeEqual)(actual, expected)) {
     throw new Error("Node REPL browser broker request is not authorized");
   }
   if (request.runtimeScope === "subagent") {
@@ -574587,11 +574590,11 @@ async function closeServer2(server2) {
     server2.close((error62) => error62 ? reject(error62) : resolve55());
   });
 }
-var import_node_crypto51, import_promises54, import_node_net3, import_node_os32, import_node_path115, NODE_REPL_MCP_SERVER_NAME, MAX_REQUEST_BYTES, UUID_PATTERN2;
+var import_node_crypto52, import_promises54, import_node_net3, import_node_os32, import_node_path115, NODE_REPL_MCP_SERVER_NAME, MAX_REQUEST_BYTES, UUID_PATTERN2;
 var init_node_repl_browser_broker = __esm({
   "../bootstrap/dist/app/node-repl-browser-broker.js"() {
     "use strict";
-    import_node_crypto51 = require("node:crypto");
+    import_node_crypto52 = require("node:crypto");
     import_promises54 = require("node:fs/promises");
     import_node_net3 = require("node:net");
     import_node_os32 = require("node:os");
@@ -576903,7 +576906,7 @@ function createStandaloneAccountIdentityFromSecret(secret) {
   const normalized = secret.trim();
   if (!normalized)
     throw new Error("Standalone Account Secret \u4E0D\u80FD\u4E3A\u7A7A");
-  return `key-${(0, import_node_crypto52.createHash)("sha256").update(normalized).digest("hex").slice(0, 24)}`;
+  return `key-${(0, import_node_crypto53.createHash)("sha256").update(normalized).digest("hex").slice(0, 24)}`;
 }
 async function readStandaloneAccountProviderConfigSnapshot(credentialStore, env, config2) {
   const catalog = await readStandaloneCodingPlanCatalog(env, config2);
@@ -576974,11 +576977,11 @@ function createStandaloneProviderRuntimeHeadersPort(credentialStore, env) {
     }
   };
 }
-var import_node_crypto52;
+var import_node_crypto53;
 var init_standalone_account_provider_runtime = __esm({
   "../bootstrap/dist/app/standalone-account-provider-runtime.js"() {
     "use strict";
-    import_node_crypto52 = require("node:crypto");
+    import_node_crypto53 = require("node:crypto");
     init_src2();
     init_src4();
   }
@@ -577444,8 +577447,8 @@ var init_process_provider_registry_runtime = __esm({
 
 // ../bootstrap/dist/zcode-protocol/storage-startup.js
 async function openProtocolStartupStorage(options2) {
-  const attemptId = (0, import_node_crypto53.randomUUID)();
-  const databaseId = (0, import_node_crypto53.createHash)("sha256").update(options2.dbPath).digest("hex");
+  const attemptId = (0, import_node_crypto54.randomUUID)();
+  const databaseId = (0, import_node_crypto54.createHash)("sha256").update(options2.dbPath).digest("hex");
   let sequence = 0;
   let failedReported = false;
   const report = async (progress) => {
@@ -577529,8 +577532,8 @@ async function prepareProtocolStartupStorage(options2) {
         method: "startup/storageState",
         params: {
           schemaVersion: 1,
-          attemptId: (0, import_node_crypto53.randomUUID)(),
-          databaseId: (0, import_node_crypto53.createHash)("sha256").update(options2.dbPath).digest("hex"),
+          attemptId: (0, import_node_crypto54.randomUUID)(),
+          databaseId: (0, import_node_crypto54.createHash)("sha256").update(options2.dbPath).digest("hex"),
           databaseKind: "session",
           sequence: 1,
           phase: "failed",
@@ -577553,11 +577556,11 @@ async function prepareProtocolStartupStorage(options2) {
     }
   }
 }
-var import_node_crypto53;
+var import_node_crypto54;
 var init_storage_startup = __esm({
   "../bootstrap/dist/zcode-protocol/storage-startup.js"() {
     "use strict";
-    import_node_crypto53 = require("node:crypto");
+    import_node_crypto54 = require("node:crypto");
     init_storage2();
     init_src3();
   }
@@ -578977,7 +578980,7 @@ var init_conversation_telemetry_facts = __esm({
 });
 
 // ../bootstrap/dist/zcode-protocol-v4/local-ttft.js
-var import_node_crypto54, LocalTtftRecorder;
+var import_node_crypto55, LocalTtftRecorder;
 var init_local_ttft = __esm({
   "../bootstrap/dist/zcode-protocol-v4/local-ttft.js"() {
     "use strict";
@@ -578985,13 +578988,13 @@ var init_local_ttft = __esm({
     init_local_ttft_clock();
     init_dist();
     init_conversation_telemetry_facts();
-    import_node_crypto54 = require("node:crypto");
+    import_node_crypto55 = require("node:crypto");
     init_zcode_protocol_v4();
     LocalTtftRecorder = class {
       now;
       onDrop;
       onCheckpoint;
-      instanceId = (0, import_node_crypto54.randomUUID)();
+      instanceId = (0, import_node_crypto55.randomUUID)();
       clockWatch;
       preparationSubscriptions = /* @__PURE__ */ new Map();
       normalizer = new ConversationTelemetryFactNormalizer();
@@ -579341,11 +579344,11 @@ function sameBytes(left, right) {
   }
   return true;
 }
-var import_node_crypto55, AttachmentUploadRegistry;
+var import_node_crypto56, AttachmentUploadRegistry;
 var init_attachment_upload_registry = __esm({
   "../bootstrap/dist/zcode-protocol-v4/attachment-upload-registry.js"() {
     "use strict";
-    import_node_crypto55 = require("node:crypto");
+    import_node_crypto56 = require("node:crypto");
     init_zcode_protocol_v4();
     AttachmentUploadRegistry = class {
       options;
@@ -579499,10 +579502,10 @@ var init_attachment_upload_registry = __esm({
         if (upload.chunks.length !== upload.metadata.totalChunks || upload.receivedBytes !== upload.metadata.totalBytes) {
           throw new Error("fault.attachment.uploadIncomplete");
         }
-        const hash2 = (0, import_node_crypto55.createHash)("sha256");
+        const hash3 = (0, import_node_crypto56.createHash)("sha256");
         for (const chunk of upload.chunks)
-          hash2.update(chunk);
-        if (`sha256:${hash2.digest("hex")}` !== upload.metadata.checksum) {
+          hash3.update(chunk);
+        if (`sha256:${hash3.digest("hex")}` !== upload.metadata.checksum) {
           throw new Error("fault.attachment.checksumMismatch");
         }
         const bytes = new Uint8Array(upload.metadata.totalBytes);
@@ -591797,7 +591800,7 @@ function createProviderRuntimeHeadersPort(context3, workspace) {
       return true;
     },
     async refreshBeforeModelRequest(input2) {
-      const requestId = `${input2.sessionId}:provider-runtime-headers:${(0, import_node_crypto56.randomUUID)()}`;
+      const requestId = `${input2.sessionId}:provider-runtime-headers:${(0, import_node_crypto57.randomUUID)()}`;
       let result;
       try {
         result = await context3.requestClient(zcodeProtocolMethods.interactionRequestProviderRuntimeHeaders, {
@@ -591842,11 +591845,11 @@ function createProviderRuntimeHeadersPort(context3, workspace) {
     }
   };
 }
-var import_node_crypto56, PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS, CLIENT_REQUEST_TIMEOUT_CODE;
+var import_node_crypto57, PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS, CLIENT_REQUEST_TIMEOUT_CODE;
 var init_provider_runtime_headers = __esm({
   "../bootstrap/dist/zcode-protocol/provider-runtime-headers.js"() {
     "use strict";
-    import_node_crypto56 = require("node:crypto");
+    import_node_crypto57 = require("node:crypto");
     init_src3();
     init_server_types();
     PROVIDER_RUNTIME_HEADERS_TIMEOUT_MS = 18e4;
@@ -592955,7 +592958,7 @@ function buildBrowserRequestContext(context3, input2) {
   const remoteSessionId = record3.workspace.remoteSessionId?.trim() || void 0;
   const workspacePath = record3.workspace.workspacePath;
   return {
-    requestId: (0, import_node_crypto57.randomUUID)(),
+    requestId: (0, import_node_crypto58.randomUUID)(),
     sessionId: input2.sessionId,
     ...input2.turnId ?? input2.traceContext?.turnId ? { turnId: String(input2.turnId ?? input2.traceContext?.turnId) } : {},
     // workspacePath 可能在不同 remote workspace 中相同，隔离 key 必须优先使用
@@ -592974,11 +592977,11 @@ function buildRequestOptions(traceContext, signal) {
     ...traceContext ? { trace: protocolTraceFromTraceContext(traceContext) } : {}
   };
 }
-var import_node_crypto57;
+var import_node_crypto58;
 var init_browser_control_broker = __esm({
   "../bootstrap/dist/zcode-protocol/browser-control-broker.js"() {
     "use strict";
-    import_node_crypto57 = require("node:crypto");
+    import_node_crypto58 = require("node:crypto");
     init_src3();
     init_server_types();
   }
@@ -602814,7 +602817,7 @@ var init_runtime_cleanup = __esm({
 
 // ../bootstrap/dist/process-resource-sampler.js
 function resolveProcessInstanceToken() {
-  processInstanceToken ??= (0, import_node_crypto58.randomBytes)(8).toString("hex");
+  processInstanceToken ??= (0, import_node_crypto59.randomBytes)(8).toString("hex");
   return processInstanceToken;
 }
 function roundResourceMetric(value2) {
@@ -602918,11 +602921,11 @@ function createZCodeProcessResourceSampler(options2) {
     }
   };
 }
-var import_node_crypto58, import_node_os34, ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS, processInstanceToken, defaultTimer;
+var import_node_crypto59, import_node_os34, ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS, processInstanceToken, defaultTimer;
 var init_process_resource_sampler = __esm({
   "../bootstrap/dist/process-resource-sampler.js"() {
     "use strict";
-    import_node_crypto58 = require("node:crypto");
+    import_node_crypto59 = require("node:crypto");
     import_node_os34 = require("node:os");
     init_src3();
     ZCODE_PROCESS_RESOURCE_SAMPLE_INTERVAL_MS = ZCODE_CLI_RESOURCE_SAMPLE_INTERVAL_MS;
@@ -606017,7 +606020,7 @@ async function emitLoginAuthorizeMessage(options2, authorizeUrl, providerName, s
   const onEvent = options2.onEvent;
   if (!onEvent) return;
   await onEvent({
-    id: `local-login-authorize-${(0, import_node_crypto59.randomUUID)()}`,
+    id: `local-login-authorize-${(0, import_node_crypto60.randomUUID)()}`,
     payload: {
       content: [
         `Open this URL to sign in with ${providerName}:`,
@@ -606045,12 +606048,12 @@ function parseApiKeyLoginArgs(args) {
     providerId: kind.startsWith("bigmodel") ? "bigmodel" : "zai"
   };
 }
-var import_node_crypto59;
+var import_node_crypto60;
 var init_login_flow = __esm({
   "src/command-center/login-flow.ts"() {
     "use strict";
     init_dist27();
-    import_node_crypto59 = require("node:crypto");
+    import_node_crypto60 = require("node:crypto");
   }
 });
 
@@ -606442,8 +606445,8 @@ async function ensureSeaPlaywrightRuntime(sea) {
   for (const file3 of manifest.files) {
     assertSafeRuntimePath(file3.path);
     const bytes = Buffer.from(sea.getRawAsset(`${ASSET_PREFIX}${file3.path}`));
-    const hash2 = (0, import_node_crypto60.createHash)("sha256").update(bytes).digest("hex");
-    if (hash2 !== file3.sha256) {
+    const hash3 = (0, import_node_crypto61.createHash)("sha256").update(bytes).digest("hex");
+    if (hash3 !== file3.sha256) {
       throw new Error(`SEA Playwright asset hash mismatch for ${file3.path}`);
     }
     const outputPath = (0, import_node_path129.join)(temporaryDirectory, file3.path);
@@ -606501,11 +606504,11 @@ function cacheBaseDirectory() {
     "sea-assets"
   );
 }
-var import_node_crypto60, import_node_fs48, import_promises59, import_node_module2, import_node_os35, import_node_path129, ASSET_PREFIX, MANIFEST_ASSET_KEY, MARKER_FILE, PACKAGE_JSON_PATH;
+var import_node_crypto61, import_node_fs48, import_promises59, import_node_module2, import_node_os35, import_node_path129, ASSET_PREFIX, MANIFEST_ASSET_KEY, MARKER_FILE, PACKAGE_JSON_PATH;
 var init_sea_playwright_runtime = __esm({
   "src/sea-playwright-runtime.ts"() {
     "use strict";
-    import_node_crypto60 = require("node:crypto");
+    import_node_crypto61 = require("node:crypto");
     import_node_fs48 = require("node:fs");
     import_promises59 = require("node:fs/promises");
     import_node_module2 = require("node:module");
@@ -608987,11 +608990,11 @@ var init_tui_prompt_handler = __esm({
 });
 
 // src/tui-runtime-loader.ts
-var import_node_crypto61, import_node_fs49, import_promises61, import_node_os37, import_node_path132, import_node_url4, assetPrefix2, manifestAssetKey2, packageEntryPath, manifestFileName, loadTuiRuntime, ensureSeaTuiRuntime, readManifest4, isCacheCurrent3, cacheBaseDirectory2, markerPathForDirectory, modeForPath;
+var import_node_crypto62, import_node_fs49, import_promises61, import_node_os37, import_node_path132, import_node_url4, assetPrefix2, manifestAssetKey2, packageEntryPath, manifestFileName, loadTuiRuntime, ensureSeaTuiRuntime, readManifest4, isCacheCurrent3, cacheBaseDirectory2, markerPathForDirectory, modeForPath;
 var init_tui_runtime_loader = __esm({
   "src/tui-runtime-loader.ts"() {
     "use strict";
-    import_node_crypto61 = require("node:crypto");
+    import_node_crypto62 = require("node:crypto");
     import_node_fs49 = require("node:fs");
     import_promises61 = require("node:fs/promises");
     import_node_os37 = require("node:os");
@@ -609032,7 +609035,7 @@ var init_tui_runtime_loader = __esm({
       for (const file3 of manifest.files) {
         const asset = sea.getRawAsset(`${assetPrefix2}${file3.path}`);
         const bytes = Buffer.from(asset);
-        const actualHash = (0, import_node_crypto61.createHash)("sha256").update(bytes).digest("hex");
+        const actualHash = (0, import_node_crypto62.createHash)("sha256").update(bytes).digest("hex");
         if (actualHash !== file3.sha256) {
           throw new Error(`SEA TUI asset hash mismatch for ${file3.path}`);
         }
