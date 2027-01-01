@@ -3,11 +3,42 @@ package com.coda.mobileui.core
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+enum class ImportSessionOutcome { CREATED, FAILED_NOT_SENT, OUTCOME_UNKNOWN }
+
+/** 一批导入共用；主线程取消只唤醒等待者，写线程在领取帧时独立检查。 */
+class ImportCancelToken {
+    @Volatile
+    private var cancelled = false
+    val isCancelled: Boolean get() = cancelled
+    private val waiters = mutableSetOf<CountDownLatch>()
+
+    fun cancel() {
+        synchronized(waiters) {
+            cancelled = true
+            waiters.forEach { it.countDown() }
+            waiters.clear()
+        }
+    }
+
+    internal fun attach(latch: CountDownLatch) {
+        synchronized(waiters) {
+            if (isCancelled) latch.countDown() else waiters.add(latch)
+        }
+    }
+
+    internal fun detach(latch: CountDownLatch) {
+        synchronized(waiters) { waiters.remove(latch) }
+    }
+}
 
 /**
  * 会话与消息状态控制器：把协议能力封装成 UI 可直接调用的一组操作。
@@ -216,6 +247,7 @@ class ZController private constructor(
     private class SubscriptionLease(
         val sessionId: String,
         val token: Long,
+        val generation: Long,
     ) {
         var scheduled: Runnable? = null
         var refreshing = false
@@ -230,7 +262,8 @@ class ZController private constructor(
     @Volatile
     private var subscriptionLease: SubscriptionLease? = null
 
-    private fun owns(owner: SubscriptionLease): Boolean = subscriptionLease === owner && switchGuard.accepts(owner.token, owner.sessionId)
+    private fun owns(owner: SubscriptionLease): Boolean =
+        owner.generation == runtime.generation && subscriptionLease === owner && switchGuard.accepts(owner.token, owner.sessionId)
 
     private class AttachmentFlight {
         val waiters = mutableListOf<(Boolean, ByteArray?) -> Unit>()
@@ -280,8 +313,7 @@ class ZController private constructor(
     private val stateLock = Any()
 
     @Volatile
-    private var started = false
-    private val startWaiters = mutableListOf<(Boolean, String) -> Unit>()
+    private var startedGeneration = -1L
 
     /** 连续意外退出计数（稳定运行超 2 分钟后重置）。 */
     @Volatile
@@ -291,9 +323,8 @@ class ZController private constructor(
     @Volatile
     private var lastStartAt = 0L
 
-    /** 是否已安排自动重启（防重复安排）。 */
-    @Volatile
-    private var autoRestartScheduled = false
+    /** 已安排自动重启的退出代际。旧代任务不得阻止新一轮恢复。 */
+    private var autoRestartGeneration = -1L
 
     fun addListener(l: Listener) {
         if (!listeners.contains(l)) listeners += l
@@ -375,6 +406,7 @@ class ZController private constructor(
                 copy
             }
         for (d in pending) {
+            if (!runtime.isReversePending(d.requestId)) continue
             if (d.method == "interaction/requestUserInput") {
                 notif { onUserInputRequest(d.requestId, d.params) }
             } else {
@@ -400,47 +432,40 @@ class ZController private constructor(
     // ---------------------------------------------------------------- 启动
 
     fun ensureStarted(cb: (Boolean, String) -> Unit) {
-        if (started && runtime.isRunning) {
-            cb(true, "ok")
-            return
-        }
-        synchronized(stateLock) { startWaiters += cb }
+        // 只有 CoreRuntime 持有启动等待者。控制器再合并一次会把重启后的请求并入已取消的一代。
         runtime.events = runtimeEvents()
         runtime.start { ok, msg ->
-            started = ok
-            if (ok) lastStartAt = System.currentTimeMillis()
+            val generation = runtime.generation
             post {
-                val ws =
-                    synchronized(stateLock) {
-                        val snapshot = startWaiters.toList()
-                        startWaiters.clear()
-                        snapshot
-                    }
-                ws.forEach { it(ok, msg) }
-            }
-            if (ok) {
-                refreshSessions { ok2 -> if (ok2) refreshModelOptions() }
-                AutomationScheduler.start(this)
+                val ready = ok && generation == runtime.generation && runtime.isRunning
+                val initialize = ready && startedGeneration != generation
+                if (initialize) {
+                    startedGeneration = generation
+                    lastStartAt = System.currentTimeMillis()
+                }
+                cb(ready, if (ok && !ready) "核心已停止" else msg)
+                if (initialize && generation == runtime.generation) {
+                    refreshSessions { ok2 -> if (ok2) refreshModelOptions() }
+                    AutomationScheduler.start(this)
+                }
             }
         }
     }
 
     fun restartCore(cb: (Boolean, String) -> Unit) {
         runtime.stopCore()
-        started = false
         running = false
         exitCount = 0
-        // 稍等旧进程完全退出，避免新旧进程短暂共存后再启动。
-        main.postDelayed({
-            ensureStarted { ok, msg ->
-                if (ok) {
-                    currentSessionId?.let { openSession(it, null) }
-                    // 配置变更后立即可见：刷新可用模型列表（无会话时读最近快照）。
-                    refreshModelOptions()
-                }
-                cb(ok, msg)
+        switchGuard.begin(null)
+        releaseSubscriptionOwner()
+        // 启动线程按实际的子进程退出与装配门排队，不再猜测停止需要多少毫秒。
+        ensureStarted { ok, msg ->
+            if (ok) {
+                currentSessionId?.let { openSession(it, null) }
+                refreshModelOptions()
             }
-        }, 600)
+            cb(ok, msg)
+        }
     }
 
     private fun runtimeEvents(): CoreRuntime.Events =
@@ -464,7 +489,6 @@ class ZController private constructor(
             }
 
             override fun onExit(code: Int) {
-                started = false
                 running = false
                 switchGuard.begin(null)
                 childLoading.clear()
@@ -491,11 +515,12 @@ class ZController private constructor(
                 // 刚拉起就被信号带走的进程，重启只会把同样的退出再演一遍，几秒里刷出十几次相同记录，
                 // 真正的原因反被淹没。第二次起不再自动重启，把原因留在提示与日志里。
                 val hopeless = ranFor >= 0L && ranFor <= 10_000L && code > 128 && attempt >= 2
-                if (attempt <= 5 && !autoRestartScheduled && !hopeless) {
-                    autoRestartScheduled = true
+                val exitGeneration = runtime.generation
+                if (attempt <= 5 && autoRestartGeneration != exitGeneration && !hopeless) {
+                    autoRestartGeneration = exitGeneration
                     notif { onNotice("核心进程意外退出：$reason，正在自动重启…") }
                     main.postDelayed({
-                        autoRestartScheduled = false
+                        if (exitGeneration != runtime.generation) return@postDelayed
                         ensureStarted { ok, msg ->
                             if (ok) {
                                 notif { onNotice("核心已自动重启") }
@@ -965,6 +990,7 @@ class ZController private constructor(
         prior: List<ZMessage>? = null,
         done: (MutableList<ZMessage>?) -> Unit,
     ) {
+        val generation = runtime.generation
         val array = root.optJSONArray("messages") ?: return done(null)
         if (array.length() == 0) return done(mutableListOf())
         if (!Bg.tryRun {
@@ -979,7 +1005,7 @@ class ZController private constructor(
                             mergeMessageTail(prior, rows, TAIL_ROWS)
                         }
                     }.getOrNull()
-                post { done(parsed) }
+                post { done(parsed.takeIf { generation == runtime.generation }) }
             }
         ) {
             done(null)
@@ -1169,6 +1195,7 @@ class ZController private constructor(
         // 被合并的调用方必须登记回调，否则它永远收不到结果、UI 停在「加载中」（#468）。
         // 登记与排空必须互斥（OCR #819）：后台线程过 add 检查后、真正 add
         // 回调前，settle 可能已在主线程 remove 掉整组——该回调永远没人调。
+        val generation = runtime.generation
         val token = childLoadSeq.incrementAndGet()
         synchronized(childLoading) {
             if (!childLoading.add(childSessionId)) {
@@ -1195,6 +1222,11 @@ class ZController private constructor(
                             null
                         }
                     }
+                if (generation != runtime.generation || childLoadTokens.containsKey(childSessionId)) {
+                    drained?.toList()?.forEach { waiter -> runCatching { waiter(null) } }
+                    cb?.invoke(null)
+                    return@post
+                }
                 drained?.let { waiters ->
                     val copy = synchronized(waiters) { waiters.toList() }
                     for (w in copy) runCatching { w(msgs) }
@@ -1209,6 +1241,7 @@ class ZController private constructor(
             }
         }
         readChildMessages(childSessionId) { msgs ->
+            if (generation != runtime.generation) return@readChildMessages settle(null)
             if (msgs != null) {
                 settle(msgs)
                 return@readChildMessages
@@ -1395,8 +1428,13 @@ class ZController private constructor(
 
     fun refreshSessions(cb: ((Boolean) -> Unit)?) {
         // session/list 的 workspace 是精确过滤器，传默认目录会排除自选和临时工作区。
+        val generation = runtime.generation
         val params = JSONObject().put("includeArchived", false)
         runtime.call("session/list", params) { ok, body ->
+            if (generation != runtime.generation) {
+                cb?.invoke(false)
+                return@call
+            }
             if (ok) {
                 val list = ZParse.parseSessionInfos(body)
                 // 拿到了真实列表：说明内核在线，退出只读态，并把这份快照存下来
@@ -1907,8 +1945,9 @@ class ZController private constructor(
     internal fun newSession(
         workspaceOverride: String? = null,
         request: NewSessionRequest = prepareNewSession(),
+        deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + 120_000L,
         cb: (Boolean, String) -> Unit,
-    ) {
+    ): RpcHandle {
         val wp = workspaceOverride?.takeIf { it.isNotBlank() } ?: workspacePath()
         val params =
             JSONObject()
@@ -1917,7 +1956,7 @@ class ZController private constructor(
                 .put("titleGenerationEnabled", false)
         val sel = buildModelSelection()
         if (sel != null) params.put("model", sel)
-        runtime.call("session/create", params) { ok, body ->
+        return runtime.call("session/create", params, deadlineElapsedRealtimeMs = deadlineElapsedRealtimeMs) { ok, body ->
             if (ok) {
                 post {
                     addSessionToList(body, wp)
@@ -1930,20 +1969,25 @@ class ZController private constructor(
         }
     }
 
-    /**
-     * 用一份导入历史建会话（#733）。
-     *
-     * 内核 `session/create` 支持 `importedHistory`，会话会带上这段历史真实落地，
-     * 出现在会话列表里且可继续对话——不是写只读的 SessionCache。
-     *
-     * 同步阻塞等结果：导入是逐会话串行的后台流程，调用方已在后台线程。
-     * [timeoutMs] 到点仍未返回就判失败，不让整批卡死在一个会话上。
-     */
+    /** 兼容旧导入器。只有收到确认成功才返回 true；false 不保证未落库。 */
     fun createImportedSession(
         history: JSONObject,
         workspaceOverride: String? = null,
         timeoutMs: Long = 30_000,
-    ): Boolean {
+    ): Boolean = createImportedSessionDetailed(history, workspaceOverride, timeoutMs) == ImportSessionOutcome.CREATED
+
+    /** 仅在导入后台线程调用。等待与写队列共用同一个截止时间，结果未知时不能自动重试。 */
+    fun createImportedSessionDetailed(
+        history: JSONObject,
+        workspaceOverride: String? = null,
+        timeoutMs: Long = 30_000,
+        cancelToken: ImportCancelToken? = null,
+    ): ImportSessionOutcome {
+        val now = SystemClock.elapsedRealtime()
+        if (timeoutMs <= 0L || cancelToken?.isCancelled == true || Thread.currentThread().isInterrupted) {
+            return ImportSessionOutcome.FAILED_NOT_SENT
+        }
+        val deadline = now + timeoutMs.coerceAtMost(Long.MAX_VALUE - now)
         val wp = workspaceOverride?.takeIf { it.isNotBlank() } ?: workspacePath()
         val params =
             JSONObject()
@@ -1952,37 +1996,37 @@ class ZController private constructor(
                 .put("titleGenerationEnabled", false)
                 .put("importedHistory", history)
         buildModelSelection()?.let { params.put("model", it) }
-        val latch = java.util.concurrent.CountDownLatch(1)
-        var ok = false
-        // 超时后 RPC 仍在途（OCR #819）：迟到成功不能再 applyImportedSession，
-        // 否则导入已按失败计数继续跑，列表却中途多出一条、快照被改。
-        val settled =
-            java.util.concurrent.atomic
-                .AtomicBoolean(false)
-        runtime.call("session/create", params) { success, body ->
-            if (!settled.compareAndSet(false, true)) {
-                if (success) AppLog.w("ChatImport", "导入会话创建迟到成功，已按超时丢弃")
-                return@call
+        val latch = CountDownLatch(1)
+        var outcome: ImportSessionOutcome? = null
+        val handle =
+            runtime.call("session/create", params, deadlineElapsedRealtimeMs = deadline, cancelToken = cancelToken) { success, body ->
+                synchronized(latch) {
+                    if (outcome != null) return@call
+                    outcome =
+                        when {
+                            success -> ImportSessionOutcome.CREATED
+                            body is RpcFailure && !body.attempted -> ImportSessionOutcome.FAILED_NOT_SENT
+                            else -> ImportSessionOutcome.OUTCOME_UNKNOWN
+                        }
+                    latch.countDown()
+                }
+                // 成功只插入列表，不切换用户当前打开的会话。运行时已在主线程复核代际。
+                if (success) addSessionToList(body, wp)
             }
-            ok = success
-            if (success) {
-                // 只把新会话插进列表，不动 currentSessionId/mode/running/messages
-                // （#816）：applySnapshot 会无条件切当前会话，批量导入后
-                // 用户的「当前会话」变成最后一个导入项，后续发送/刷新全打错地方。
-                post { addSessionToList(body, wp) }
-            } else {
-                AppLog.w("ChatImport", "建导入会话失败：${errMsg(body)}")
-            }
-            latch.countDown()
-        }
-        return try {
-            val awaited = latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-            if (!awaited) settled.set(true)
-            awaited && ok
-        } catch (e: InterruptedException) {
+        cancelToken?.attach(latch)
+        try {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining > 0) latch.await(remaining, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            settled.set(true)
-            false
+        } finally {
+            cancelToken?.detach(latch)
+        }
+        return synchronized(latch) {
+            outcome ?: when (handle.cancelIfUnattempted()) {
+                CancelResult.CANCELLED_NOT_SENT -> ImportSessionOutcome.FAILED_NOT_SENT
+                CancelResult.ALREADY_ATTEMPTED -> ImportSessionOutcome.OUTCOME_UNKNOWN
+            }.also { outcome = it }
         }
     }
 
@@ -2002,11 +2046,13 @@ class ZController private constructor(
     ) {
         releaseSubscriptionOwner()
 
+        val generation = runtime.generation
+
         // 切换失败时界面仍停在原会话，恢复一个新代际而不是复活旧回调。
         fun finish(opened: Boolean) {
             val previous = currentSessionId
-            if (!opened && !cacheOnly && previous != null && switchGuard.accepts(token, sessionId)) {
-                subscriptionLease = SubscriptionLease(previous, switchGuard.begin(previous)).apply { pending = null }
+            if (!opened && !cacheOnly && previous != null && generation == runtime.generation && switchGuard.accepts(token, sessionId)) {
+                subscriptionLease = SubscriptionLease(previous, switchGuard.begin(previous), generation).apply { pending = null }
             }
             cb?.invoke(opened)
         }
@@ -2017,6 +2063,7 @@ class ZController private constructor(
             return
         }
         subscribeSession(sessionId, token) { ok, msg ->
+            if (generation != runtime.generation) return@subscribeSession finish(false)
             if (ok) {
                 finish(true)
                 return@subscribeSession
@@ -2057,11 +2104,11 @@ class ZController private constructor(
             cb?.invoke(false, null)
             return
         }
-        val owner = SubscriptionLease(sessionId, token)
+        val owner = SubscriptionLease(sessionId, token, runtime.generation)
         val params = JSONObject().put("sessionId", sessionId).put("deliveryKind", "desktop-continuous")
         runtime.call("session/read", params, 30_000L) { ok, body ->
             val snapshot = body.optJSONObject("snapshot") ?: body
-            if (!switchGuard.accepts(token, sessionId)) {
+            if (owner.generation != runtime.generation || !switchGuard.accepts(token, sessionId)) {
                 releaseSubscriptionOwner(owner)
                 cb?.invoke(false, null)
             } else if (!ok) {

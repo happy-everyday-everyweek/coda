@@ -1062,6 +1062,8 @@ object AutomationHost {
     ): Boolean {
         if (!method.startsWith("automation/")) return false
         BackupTransaction.submitAutomation {
+            // 等待后台执行期间可能已停核、重启或被默认应答抢先结算；不得再写宿主库。
+            if (!rt.isReversePending(id)) return@submitAutomation
             try {
                 when (method) {
                     "automation/create" -> {
@@ -1524,6 +1526,7 @@ class AutomationScheduler private constructor(
         claim: AutomationDispatchClaim,
     ) {
         val runtime = ctrl.runtime
+        val generation = runtime.generation
 
         fun call(
             method: String,
@@ -1534,6 +1537,10 @@ class AutomationScheduler private constructor(
                 // RPC 回调来自主线程，认领校验与结算必须切回后台。
                 val accepted =
                     BackupTransaction.submitAutomation {
+                        if (runtime.generation != generation) {
+                            store.stopRenewing(claim)
+                            return@submitAutomation
+                        }
                         try {
                             callback(ok, body)
                         } catch (e: Exception) {

@@ -3,6 +3,7 @@ package com.coda.mobileui.core
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.coda.mobileui.ext.Extensions
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -16,20 +17,26 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 
 /**
  * 核心进程运行环境：载荷解包、app-server 启动（NDJSON over stdio）、
  * 请求/响应关联、反向请求默认应答、日志落盘。
  */
-class CoreRuntime(
+class CoreRuntime internal constructor(
     private val ctx: Context,
+    private val processFactory: (() -> Process)?,
+    private val healthTimeoutMs: Long = 15_000L,
 ) {
+    constructor(ctx: Context) : this(ctx, null)
+
     interface Events {
         /** 服务端通知（无 id）。 */
         fun onNotification(
@@ -62,7 +69,7 @@ class CoreRuntime(
     @Volatile
     private var writer: OutputStreamWriter? = null
 
-    private val startLock = Object()
+    private val startLock = Any()
 
     // 每代一条写队列。队列与 pending 的登记/退役由 startLock 保护，锁内绝不写管道。
     private var writeQueue: ThreadPoolExecutor? = null
@@ -74,19 +81,33 @@ class CoreRuntime(
     @Volatile
     private var starting = false
 
-    /** 停止代际：stopCore 自增，启动线程发布进程前核对，避免停止后仍在跑的启动线程再发布进程。 */
-    private val stopGen = AtomicInteger(0)
+    /** 每次真正启动、显式停核或意外退出都会换代。后台解析与延迟任务也必须持有此凭据。 */
+    @Volatile
+    internal var generation = 0L
+        private set
+
+    private class Health(
+        val key: String,
+        val deadline: Long,
+    ) {
+        val done = CountDownLatch(1)
+        var accepted = false
+    }
+
+    private var handshake: Health? = null
 
     /** 正在退出的旧进程：stopCore 已清掉运行引用但进程尚未确认死亡，start() 等它退干净再拉新进程。 */
     @Volatile
     private var dying: Process? = null
 
     private val startObservers = mutableListOf<(Boolean, String) -> Unit>()
-    private val startSeq = AtomicInteger(0)
 
     private val nextId = AtomicInteger(1)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val pending = PendingRpc(mainHandler::postDelayed, mainHandler::removeCallbacks)
+    private val pending =
+        PendingRpc(mainHandler::postDelayed, mainHandler::removeCallbacks) { key ->
+            synchronized(startLock) { failPending(key, "内核请求超时") }
+        }
 
     lateinit var coreDir: File
         private set
@@ -116,7 +137,7 @@ class CoreRuntime(
     private var logWriter: LogSink? = null
 
     val isRunning: Boolean
-        get() = process?.isAlive == true
+        get() = synchronized(startLock) { !starting && writer != null && process?.isAlive == true }
 
     /** 是否正在启动（启动线程运行中，覆盖解包与进程拉起阶段）。 */
     val isStarting: Boolean
@@ -187,40 +208,26 @@ class CoreRuntime(
 
     /** 启动 app-server；并发调用只会启动一次，结果通知所有等待者。 */
     fun start(onResult: (Boolean, String) -> Unit) {
-        val stopping: Boolean
-        val launch =
+        val gen =
             synchronized(startLock) {
-                // 上一轮停止的进程可能还在退出中：此时拉新进程会出现两个内核同时跑。
-                stopping = dying?.isAlive == true
-                if (stopping || isRunning) return@synchronized null
-                if (starting) {
-                    startObservers += onResult
-                    return
-                }
+                if (isRunning) return@synchronized null
+                startObservers.add(onResult)
+                if (starting) return
                 starting = true
-                // 代际与 starting 一起在锁内取：stopCore 自增后本次启动必定看到新值。
-                startSeq.incrementAndGet() to stopGen.get()
+                // 上代可能已退出但 wait 线程尚未清理。不可让旧回调或旧队列混入下一代。
+                process?.let { if (it.isAlive) dying = it }
+                process = null
+                retireWriter("核心进程已退出")
+                ++generation
             }
-        if (launch == null) {
-            // 不持锁回调，避免与 stopCore 的看门狗争锁。
-            if (stopping) onResult(false, "核心正在停止，请稍候再启动") else onResult(true, "已在运行")
+        if (gen == null) {
+            onResult(true, "已在运行")
             return
         }
-        val (seq, gen) = launch
-        Thread({
-            var ok = false
-            var msg = "启动失败"
-            // 本线程拉起的进程：异常清理只收自己这一个，不能误清后续代际发布的进程。
-            var launched: Process? = null
-            // 在启动线程而非 UI / startLock 内等待。恢复检查到发布进程之间也不能插入备份，
-            // 否则可能在刚停好的运行环境里重新拉起写入方。
-            BackupTransaction.gate.lock()
-            try {
-                // 等锁时导入可能已决定重启：此时连启动回滚也不能在旧进程里跑。
-                BackupTransaction.checkActive()
-                check(stopGen.get() == gen) { "等待备份期间核心已停止" }
+        thread(name = "zcore-start") {
+            fun launch(): Process {
                 log(
-                    "[core] start #$seq 来源: " +
+                    "[core] start #$gen 来源: " +
                         Throwable().stackTrace.take(7).joinToString(" < ") {
                             "${it.className.substringAfterLast('.')}.${it.methodName}"
                         },
@@ -267,155 +274,189 @@ class CoreRuntime(
                             false
                         }
                     }
-                if (!extracted) {
-                    msg = "载荷解包失败"
+                check(extracted) { "载荷解包失败" }
+                check(generation == gen) { "已停止" }
+                val declaredZcode = payloadManifest["zcode"]
+                log(
+                    "[core] 内核二进制=" + File(coreDir, "zcode").length() + "B 载荷戳记=" +
+                        runCatching { File(coreDir, ".ready").bufferedReader().use { it.readLine() } }.getOrNull() +
+                        " 清单=" + (
+                            declaredZcode?.let { "${it.first}B/${it.second.take(12)}" } ?: "无"
+                        ),
+                )
+                // 只启动正式服务，首个成功响应即健康证据。额外拉一次 SEA 也会解包 runtime tools。
+                val cmd = listOf(File(coreDir, "zcode").absolutePath, "app-server", "--stdio")
+                val pb = ProcessBuilder(cmd)
+                pb.directory(workDir)
+                pb.redirectErrorStream(false)
+                val env = pb.environment()
+                env["PATH"] = "/system/bin:/system/xbin:/vendor/bin:/product/bin"
+                // 内核二进制带着 Termux 的默认 openssl.cnf 路径，应用无权读取；
+                // 显式指向空配置，避免 OpenSSL 在启动阶段直接退出（code 13）。
+                env["OPENSSL_CONF"] = "/dev/null"
+                env["TERM"] = "xterm-256color"
+                env["LANG"] = "C.UTF-8"
+                // 终端由内置 Linux 环境提供：随包携带的 PRoot 引导集加 Alpine 根文件系统，
+                // 首次装配完成后，每次开终端只是 execve(proot)。
+                // 装配或自检失败时退回拓展声明的终端，保证终端面板不会因为环境问题整体不可用。
+                if (linuxReady) {
+                    linux.syncGitHubCredentials()
+                    for ((key, value) in linux.env()) env[key] = value
                 } else {
-                    check(stopGen.get() == gen) { "已停止" }
-                    val declaredZcode = payloadManifest["zcode"]
-                    log(
-                        "[core] 内核二进制=" + File(coreDir, "zcode").length() + "B 载荷戳记=" +
-                            runCatching { File(coreDir, ".ready").bufferedReader().use { it.readLine() } }.getOrNull() +
-                            " 清单=" + (
-                                declaredZcode?.let { "${it.first}B/${it.second.take(12)}" } ?: "无"
-                            ),
-                    )
-                    // 只启动正式服务，首个成功响应即健康证据。额外拉一次 SEA 也会解包 runtime tools。
-                    val cmd = listOf(File(coreDir, "zcode").absolutePath, "app-server", "--stdio")
-                    val pb = ProcessBuilder(cmd)
-                    pb.directory(workDir)
-                    pb.redirectErrorStream(false)
-                    val env = pb.environment()
-                    env["PATH"] = "/system/bin:/system/xbin:/vendor/bin:/product/bin"
-                    // 内核二进制带着 Termux 的默认 openssl.cnf 路径，应用无权读取；
-                    // 显式指向空配置，避免 OpenSSL 在启动阶段直接退出（code 13）。
-                    env["OPENSSL_CONF"] = "/dev/null"
-                    env["TERM"] = "xterm-256color"
-                    env["LANG"] = "C.UTF-8"
-                    // 终端由内置 Linux 环境提供：随包携带的 PRoot 引导集加 Alpine 根文件系统，
-                    // 首次装配完成后，每次开终端只是 execve(proot)。
-                    // 装配或自检失败时退回拓展声明的终端，保证终端面板不会因为环境问题整体不可用。
-                    if (linuxReady) {
-                        linux.syncGitHubCredentials()
-                        for ((key, value) in linux.env()) env[key] = value
-                    } else {
-                        val terminal =
-                            try {
-                                Extensions.terminal(ctx)
-                            } catch (_: Throwable) {
-                                null
-                            }
-                        if (terminal != null) {
-                            for ((key, value) in terminal.env()) env[key] = value
-                            val entries = terminal.pathEntries
-                            if (entries.isNotEmpty()) {
-                                env["PATH"] = (entries + (env["PATH"] ?: "")).joinToString(":")
-                            }
+                    val terminal =
+                        try {
+                            Extensions.terminal(ctx)
+                        } catch (_: Throwable) {
+                            null
                         }
-                    }
-                    // 必须在终端环境合并之后设置：LinuxEnv.env() 会显式把 LD_LIBRARY_PATH
-                    // 置空（防止 proot/终端继承内核库目录），先设置会被这份空值覆盖。内核
-                    // 自己要用 core/lib 解析 libz.so.1 等随包 .so，空掉会让它启动即
-                    // "CANNOT LINK EXECUTABLE ... library libz.so.1 not found" 退出（#880）。
-                    // 终端进程的清理由 LinuxEnv.builder()/probe() 各自负责，不依赖这里。
-                    env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
-                    env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
-                    env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
-                    env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
-                        File(coreDir, "provider/zcode-builtin.json").absolutePath
-                    env["HOME"] = homeDir.absolutePath
-                    env["TMPDIR"] = tmpDir.absolutePath
-                    verifyOnRetry = true
-                    val p = pb.start()
-                    launched = p
-                    // 发布进程与 stopCore 互斥：否则本线程可能在 stopCore 清掉引用之后
-                    // 才把进程挂上去，形成「已停止却还在运行」的状态。
-                    val published =
-                        synchronized(startLock) {
-                            if (stopGen.get() == gen) {
-                                // 上代可能已死但 wait 线程尚未处理，不能让它的队列或回调跨代。
-                                retireWriter("核心进程已退出")
-                                healthy = false
-                                process = p
-                                writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
-                                true
-                            } else {
-                                dying = p
-                                false
-                            }
+                    if (terminal != null) {
+                        for ((key, value) in terminal.env()) env[key] = value
+                        val entries = terminal.pathEntries
+                        if (entries.isNotEmpty()) {
+                            env["PATH"] = (entries + (env["PATH"] ?: "")).joinToString(":")
                         }
-                    if (!published) {
-                        // 启动过程中收到停止：不发布，直接收掉刚拉起的进程，避免留下孤儿内核。
-                        log("[core] 启动过程中收到停止，丢弃新进程")
-                        runCatching {
-                            p.destroy()
-                            if (p.isAlive) p.destroyForcibly()
-                        }
-                        msg = "已停止"
-                    } else {
-                        Thread({ readLoop(p) }, "zcore-out").start()
-                        Thread({ errLoop(p) }, "zcore-err").start()
-                        Thread({
-                            val code =
-                                try {
-                                    p.waitFor()
-                                } catch (_: Throwable) {
-                                    -1
-                                }
-                            val isCurrent =
-                                synchronized(startLock) {
-                                    if (process !== p) return@synchronized false
-                                    process = null
-                                    retireWriter("核心进程已退出")
-                                    true
-                                }
-                            log(
-                                "[core] 进程退出，" + describeExit(code) +
-                                    if (isCurrent) "" else "（非当前进程，忽略）",
-                            )
-                            if (isCurrent) mainHandler.post { events?.onExit(code) }
-                        }, "zcore-wait").start()
-                        ok = true
-                        msg = "已启动"
-                        log("[core] app-server 已启动")
                     }
                 }
-            } catch (t: Throwable) {
-                log("!! 启动失败: $t")
-                msg = "启动失败: ${t.message}"
-                // pb.start() 之后的任何一步抛异常（writer 创建、线程启动）都会留下一个
-                // 活着的内核进程：isRunning 为 true 但所有 call 都失败，状态与能力不一致。
-                // 这里把本线程拉起的进程收掉并清空引用，让状态回到「没在运行」；只动自己
-                // 发布的进程，避免清掉后续代际已发布的进程。
+                // 必须在终端环境合并之后设置：LinuxEnv.env() 会显式把 LD_LIBRARY_PATH
+                // 置空（防止 proot/终端继承内核库目录），先设置会被这份空值覆盖。内核
+                // 自己要用 core/lib 解析 libz.so.1 等随包 .so，空掉会让它启动即
+                // "CANNOT LINK EXECUTABLE ... library libz.so.1 not found" 退出（#880）。
+                // 终端进程的清理由 LinuxEnv.builder()/probe() 各自负责，不依赖这里。
+                env["LD_LIBRARY_PATH"] = File(coreDir, "lib").absolutePath
+                env["ZCODE_STORAGE_DIR"] = storageDir.absolutePath
+                env["ZCODE_DATA_BASE_DIR"] = dataDir.absolutePath
+                env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] =
+                    File(coreDir, "provider/zcode-builtin.json").absolutePath
+                env["HOME"] = homeDir.absolutePath
+                env["TMPDIR"] = tmpDir.absolutePath
+                verifyOnRetry = true
+                return pb.start()
+            }
+
+            val failure =
                 runCatching {
-                    val leaked = launched
-                    if (leaked != null) {
-                        synchronized(startLock) {
-                            dying = leaked
-                            if (process === leaked) {
-                                process = null
-                                retireWriter("核心启动失败")
+                    // 装配、恢复与发布同属一个备份事务。取消后由下一代重新排门，不复用旧观察者。
+                    val probe =
+                        BackupTransaction.gate.withLock {
+                            BackupTransaction.checkActive()
+                            check(generation == gen) { "等待备份期间核心已停止" }
+                            val old = dying
+                            if (old != null && old.isAlive) {
+                                check(old.waitFor(12, TimeUnit.SECONDS) && !old.isAlive) { "核心进程尚未退出" }
                             }
+                            check(generation == gen) { "已停止" }
+                            val child = processFactory?.invoke() ?: launch()
+                            publish(gen, child)
                         }
-                        leaked.destroy()
-                        if (leaked.isAlive) leaked.destroyForcibly()
-                    }
+                    // 不持 startLock 或备份门、不依赖主线程计时器；由 reader / wait / stop 唤醒。
+                    val remaining = probe.deadline - SystemClock.elapsedRealtime()
+                    check(probe.done.await(remaining, TimeUnit.MILLISECONDS)) { "核心健康检查超时" }
+                    check(probe.accepted) { "核心健康检查失败" }
+                }.exceptionOrNull()
+            if (failure != null) log("!! 启动失败: $failure")
+            finishStart(gen, failure)
+        }
+    }
+
+    /** 只发布传输通道。唯一允许的首帧是只读 session/list，不创建会话或订阅。 */
+    private fun publish(
+        gen: Long,
+        child: Process,
+    ): Health {
+        val id = nextId.getAndIncrement()
+        val probe = Health(id.toString(), deadlineAfter(healthTimeoutMs))
+        val frame =
+            JSONObject()
+                .put("id", id)
+                .put("method", "session/list")
+                .put("params", JSONObject().put("limit", 1))
+                .toString()
+        val out =
+            try {
+                val stream = OutputStreamWriter(child.outputStream, Charsets.UTF_8)
+                synchronized(startLock) {
+                    check(generation == gen && child.isAlive) { "启动已取消或核心已退出" }
+                    process = child
+                    writer = stream
+                    handshake = probe
+                    check(enqueue(stream, frame, Ticket(probe.key, probe.deadline, false))) { "健康请求未入队" }
                 }
-            } finally {
-                BackupTransaction.gate.unlock()
+                stream
+            } catch (t: Throwable) {
+                // pb.start 与发布之间也可被 stop；释放备份门之前必须登记这一个未发布的子进程。
+                synchronized(startLock) {
+                    if (process === child) {
+                        process = null
+                        retireWriter("核心启动失败")
+                    }
+                    dying = child
+                }
+                terminate(child, null)
+                throw t
             }
-            val rok = ok
-            val rmsg = msg
-            val observers: List<(Boolean, String) -> Unit>
-            synchronized(startLock) {
-                starting = false
-                observers = startObservers.toList()
-                startObservers.clear()
+        log("[core] app-server 等待健康响应")
+        thread(name = "zcore-out") { readLoop(child, out) }
+        thread(name = "zcore-err") { errLoop(child) }
+        thread(name = "zcore-wait") {
+            val code = runCatching { child.waitFor() }.getOrDefault(-1)
+            log("[core] 进程退出，${describeExit(code)}")
+            val exitGen =
+                synchronized(startLock) {
+                    if (process !== child) return@thread
+                    process = null
+                    retireWriter("核心进程已退出")
+                    if (starting) return@thread // 只由启动线程结算启动失败，不触发自动重启。
+                    ++generation
+                }
+            mainHandler.post { if (generation == exitGen) events?.onExit(code) }
+        }
+        return probe
+    }
+
+    private fun finishStart(
+        gen: Long,
+        failure: Throwable?,
+    ) {
+        val observers: List<(Boolean, String) -> Unit>
+        val ok: Boolean
+        var failedChild: Process? = null
+        var failedWriter: OutputStreamWriter? = null
+        synchronized(startLock) {
+            if (generation != gen) return // stop 已取走本代等待者，绝不能结算新一轮。
+            ok = failure == null && handshake?.accepted == true && process?.isAlive == true && writer != null
+            handshake = null
+            if (ok) {
+                healthy = true
+                verifyOnRetry = false
+            } else {
+                failedChild = process
+                failedWriter = writer
+                if (failedChild != null) dying = failedChild
+                process = null
+                retireWriter("核心启动失败")
             }
-            mainHandler.post {
-                onResult(rok, rmsg)
-                for (o in observers) o(rok, rmsg)
+            starting = false
+            observers = startObservers.toList()
+            startObservers.clear()
+        }
+        terminate(failedChild, failedWriter)
+        notifyStart(gen, observers, ok, failure?.message ?: "核心已退出")
+    }
+
+    private fun notifyStart(
+        gen: Long,
+        observers: List<(Boolean, String) -> Unit>,
+        ok: Boolean,
+        reason: String,
+    ) {
+        if (observers.isEmpty()) return
+        mainHandler.post {
+            for (observer in observers) {
+                val ready = ok && synchronized(startLock) { generation == gen && isRunning }
+                runCatching { observer(ready, if (ready) "已启动" else "启动失败: $reason") }
+                    .onFailure { log("!! 启动回调异常: $it") }
             }
-        }, "zcore-start").start()
+        }
     }
 
     /** 只在持备份锁的后台线程调用。stopCore 清空运行引用并不表示旧进程已退出。 */
@@ -432,7 +473,10 @@ class CoreRuntime(
         val (p, w) =
             synchronized(startLock) {
                 // 停止代际自增：在途启动线程发布进程前会核对，本方法执行后它不会再挂上新进程。
-                stopGen.incrementAndGet()
+                generation++
+                starting = false
+                notifyStart(generation, startObservers.toList(), false, "核心已停止")
+                startObservers.clear()
                 val cur = process
                 process = null
                 val curWriter = writer
@@ -441,6 +485,14 @@ class CoreRuntime(
                 if (cur != null) dying = cur
                 cur to curWriter
             }
+        terminate(p, w)
+        closeLogSink()
+    }
+
+    private fun terminate(
+        p: Process?,
+        w: OutputStreamWriter?,
+    ) {
         // 写线程可能正堵在 flush 并持有 writer 的锁；close 也会刷新，甚至 destroy
         // 本身也可能关闭管道。先发终止信号，在独立线程回收 fd，不阻塞主线程、备份锁或看门狗。
         if (p != null || w != null) {
@@ -471,10 +523,6 @@ class CoreRuntime(
                 }
             }, "zcore-stop-watchdog").start()
         }
-        // OCR #819：LogSink 的 worker 只在 close() 时退出——不关就每个实例漏一条
-        // 常驻线程，且缓冲里最后几千行（正是崩溃诊断）随进程死掉丢失。
-        // stopCore 必须关旧 sink；logFile 一并复位，重启后能开新文件。
-        closeLogSink()
     }
 
     private fun closeLogSink() {
@@ -487,6 +535,12 @@ class CoreRuntime(
     /** 只在 startLock 内调用。清队列但不等待旧 flush，由 stopCore 看门狗负责终止进程。 */
     private fun retireWriter(reason: String) {
         writer = null
+        healthy = false
+        handshake?.done?.countDown()
+        handshake = null
+        reversePending.values.forEach { it.delegated.countDown() }
+        reversePending.clear()
+        reverseAnswered.clear()
         writeQueue?.run {
             queue.clear()
             shutdown()
@@ -500,13 +554,15 @@ class CoreRuntime(
         reason: String,
     ) {
         val cb = pending.remove(id) ?: return
-        val error = JSONObject().put("message", reason)
-        mainHandler.post { cb(false, JSONObject().put("error", error)) }
+        mainHandler.post { cb(false, RpcFailure(reason, false)) }
     }
 
     // ---------------------------------------------------------------- 帧收发
 
-    private fun readLoop(p: Process) {
+    private fun readLoop(
+        p: Process,
+        out: OutputStreamWriter,
+    ) {
         // 用 use{} 收口 reader：循环 break、解析异常或进程结束时都要关掉底层 fd，
         // 否则内核每次自动重启都泄漏一条管道，累计到进程 fd 上限后 MCP 通信直接中断。
         try {
@@ -521,7 +577,7 @@ class CoreRuntime(
                     }
                     try {
                         if (process !== p) break
-                        handleFrame(obj)
+                        handleFrame(obj, out)
                     } catch (t: Throwable) {
                         log("!! 帧处理异常: $t")
                     }
@@ -544,16 +600,26 @@ class CoreRuntime(
     }
 
     private fun handleFrame(obj: JSONObject) {
+        handleFrame(obj, writer ?: return)
+    }
+
+    private fun handleFrame(
+        obj: JSONObject,
+        out: OutputStreamWriter,
+    ) {
+        if (writer !== out) return
         val hasId = obj.has("id")
         val method = obj.optString("method", "")
         when {
             method.isNotEmpty() && hasId -> {
-                handleReverse(obj)
+                handleReverse(obj, out)
             }
 
             method.isNotEmpty() -> {
                 val params = obj.optJSONObject("params") ?: JSONObject()
-                mainHandler.post { events?.onNotification(method, params) }
+                mainHandler.post {
+                    if (synchronized(startLock) { writer === out && handshake == null }) events?.onNotification(method, params)
+                }
             }
 
             hasId -> {
@@ -562,6 +628,15 @@ class CoreRuntime(
                 val key = RpcFrame.idKey(obj.opt("id"))
                 val cb =
                     synchronized(startLock) {
+                        if (writer !== out) return
+                        handshake?.let { probe ->
+                            if (key == probe.key && probe.done.count > 0) {
+                                probe.accepted = !RpcFrame.isError(obj) && obj.optJSONObject("result")?.optJSONArray("sessions") != null &&
+                                    SystemClock.elapsedRealtime() < probe.deadline
+                                probe.done.countDown()
+                            }
+                            return
+                        }
                         val callback = key?.let { pending.remove(it) }
                         if (callback != null && !healthy && obj.has("result") && !RpcFrame.isError(obj)) {
                             healthy = true
@@ -588,14 +663,23 @@ class CoreRuntime(
         }
     }
 
-    private fun handleReverse(obj: JSONObject) {
-        val id: Any = obj.get("id")
+    private fun handleReverse(
+        obj: JSONObject,
+        out: OutputStreamWriter,
+    ) {
+        val raw = obj.get("id")
+        val key = RpcFrame.idKey(raw) ?: return
+        val id =
+            synchronized(startLock) {
+                if (writer !== out || key in reversePending || key in reverseAnswered) return
+                ReverseClaim(raw, key, generation, out).also { reversePending[key] = it }
+            }
         val method = obj.optString("method")
         val params = obj.optJSONObject("params") ?: JSONObject()
         // onInteractiveReverse 是弹对话框、请求权限这类 UI 钩子，必须在主线程执行。
         // 这里跑在 reader 线程（zcore-out），直接调会让宿主在非主线程操作 UI。
         // 用 latch 等结果：反向请求要拿到决策才能应答，不能异步放行。
-        val delegated = delegateInteractive(id, method, params)
+        val delegated = synchronized(startLock) { handshake == null } && delegateInteractive(id, method, params)
         if (delegated) return
         val def = defaultReverseResult(method)
         if (def != null) {
@@ -613,21 +697,19 @@ class CoreRuntime(
      * 那会让整个内核输出停止读取。超时按「未委托」处理，走默认应答。
      */
     private fun delegateInteractive(
-        id: Any,
+        id: ReverseClaim,
         method: String,
         params: JSONObject,
     ): Boolean {
         val handler = events ?: return false
-        // 先登记应答归属，再交给宿主：宿主在回调里直接 respond() 或超时后迟到应答，
-        // 都必须落在这张表的判定里，避免同一 id 出现两帧应答。
-        registerInteractiveClaim(id)
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        if (!isReversePending(id)) return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             return handler.onInteractiveReverse(id, method, params)
         }
         val result =
             java.util.concurrent.atomic
                 .AtomicBoolean(false)
-        val latch = java.util.concurrent.CountDownLatch(1)
+        val latch = id.delegated
         // OCR #819：超时后默认应答已经发出，迟到的 runnable 不能再调宿主——
         // 否则会对同一 id 再弹一次权限框/再缓存一份 pending，用户决策变成第二帧应答。
         val expired =
@@ -635,8 +717,8 @@ class CoreRuntime(
                 .AtomicBoolean(false)
         val task =
             Runnable {
-                if (expired.get()) return@Runnable
                 try {
+                    if (expired.get() || !isReversePending(id)) return@Runnable
                     result.set(handler.onInteractiveReverse(id, method, params))
                 } catch (t: Throwable) {
                     log("!! 交互式反向回调异常: $t")
@@ -691,104 +773,133 @@ class CoreRuntime(
 
     // ---------------------------------------------------------------- 交互式反向请求应答归属
 
-    /**
-     * 交互式反向请求的应答归属表：同一 id 只允许第一帧应答落地。
-     *
-     * 宿主可能在 delegateInteractive 超时、已按默认应答之后才返回并调用 respond()；
-     * 没有归属判定时同一 id 会收到默认 + 宿主两帧，触发第二次弹窗/决策。
-     * 值 0=等待应答，1=已应答；只淘汰已应答条目以限制驻留。
-     */
-    private val interactiveClaims = HashMap<String, Int>()
+    /** 只在进程内传递不透明凭据；SheetRequests 按对象身份、Bot 按 toString 去重，线上仍用原 id。 */
+    private class ReverseClaim(
+        val raw: Any,
+        val key: String,
+        val generation: Long,
+        val out: OutputStreamWriter,
+    ) {
+        val delegated = CountDownLatch(1)
 
-    private val interactiveClaimLock = Object()
-
-    /** 登记一条交由宿主应答的交互式反向请求（幂等，已应答的 id 不会重新打开）。 */
-    private fun registerInteractiveClaim(id: Any) {
-        val key = RpcFrame.idKey(id) ?: return
-        synchronized(interactiveClaimLock) {
-            if (interactiveClaims[key] != 1) interactiveClaims[key] = 0
-            if (interactiveClaims.size > INTERACTIVE_CLAIM_KEEP) {
-                // 只清已应答的：等待中的条目是挡住迟到应答的闸门，不能被清掉。
-                interactiveClaims.entries.removeAll { it.value == 1 }
-            }
-        }
+        override fun toString() = "$generation:$key"
     }
 
-    /** 抢占某条交互式请求的应答权：未登记过的 id 一律放行（respond 也用于非交互式反向请求）。 */
-    private fun claimInteractiveResponse(id: Any): Boolean {
-        val key = RpcFrame.idKey(id) ?: return true
-        synchronized(interactiveClaimLock) {
-            return when (interactiveClaims[key]) {
-                null -> {
-                    true
-                }
+    private val reversePending = mutableMapOf<String, ReverseClaim>()
+    private val reverseAnswered = linkedSetOf<String>()
 
-                0 -> {
-                    interactiveClaims[key] = 1
-                    true
-                }
-
-                else -> {
-                    false
-                }
-            }
+    internal fun isReversePending(id: Any): Boolean =
+        synchronized(startLock) {
+            id is ReverseClaim && id.generation == generation && writer === id.out && reversePending[id.key] === id
         }
-    }
 
     fun respond(
         id: Any,
         result: JSONObject,
     ) {
-        if (!claimInteractiveResponse(id)) {
-            log("[proto] 交互式反向请求 $id 已有应答，忽略重复应答")
-            return
-        }
-        writeFrame(JSONObject().put("id", id).put("result", result))
+        answer(id, "result", result)
     }
 
-    /** 错误应答（JSON-RPC 风格 error 对象）。 */
     fun respondError(
         id: Any,
         code: Int,
         message: String,
     ) {
-        if (!claimInteractiveResponse(id)) {
-            log("[proto] 交互式反向请求 $id 已有应答，忽略重复错误应答")
-            return
-        }
-        writeFrame(
-            JSONObject().put("id", id).put(
-                "error",
-                JSONObject().put("code", code).put("message", message),
-            ),
-        )
+        answer(id, "error", JSONObject().put("code", code).put("message", message))
     }
 
+    private fun answer(
+        id: Any,
+        kind: String,
+        body: JSONObject,
+    ) {
+        if (id !is ReverseClaim) return
+        val frame = JSONObject().put("id", id.raw).put(kind, body).toString()
+        synchronized(startLock) {
+            if (!isReversePending(id)) return
+            reversePending.remove(id.key)
+            reverseAnswered.add(id.key)
+            if (reverseAnswered.size > INTERACTIVE_CLAIM_KEEP) reverseAnswered.remove(reverseAnswered.first())
+            if (!enqueue(id.out, frame, null)) log("!! 写队列已满，反向应答未发送")
+        }
+    }
+
+    /** 绝对截止时间优先于相对超时，涵盖序列化、排队和等待应答的全部时间。 */
     fun call(
         method: String,
         params: JSONObject,
         timeoutMs: Long? = null,
+        deadlineElapsedRealtimeMs: Long? = null,
+        cancelToken: ImportCancelToken? = null,
         cb: ((Boolean, JSONObject) -> Unit)? = null,
-    ) {
-        if (tryCall(method, params, timeoutMs, cb) == RpcSubmission.NOT_SENT && cb != null) {
-            // 内核没起或刚退出：请求写不出去，必须立即失败回调，
-            // 否则调用方的 refreshing/loading 标志会永久卡住。
-            val error = JSONObject().put("error", JSONObject().put("message", "核心未运行"))
-            mainHandler.post { cb(false, error) }
-        }
+    ): RpcHandle {
+        val deadline = deadlineElapsedRealtimeMs ?: deadlineAfter(timeoutMs)
+        submit(method, params, deadline, cb, cancelToken)?.let { return it }
+        if (cb != null) mainHandler.post { cb(false, RpcFailure("核心未运行、队列已满或请求已过期", false)) }
+        return RpcHandle { CancelResult.CANCELLED_NOT_SENT }
     }
 
-    /** NOT_SENT 同步返回且不再回调。固定本次 writer，避免登记后改写到重启的新进程。 */
+    /** NOT_SENT 同步返回且不再回调。入队后只凭返回值不能推断是否已写；以最终回调为准。 */
     internal fun tryCall(
         method: String,
         params: JSONObject,
         timeoutMs: Long?,
         cb: ((Boolean, JSONObject) -> Unit)?,
-    ): RpcSubmission {
-        val w = writer ?: return RpcSubmission.NOT_SENT
+    ): RpcSubmission = if (submit(method, params, deadlineAfter(timeoutMs), cb) == null) RpcSubmission.NOT_SENT else RpcSubmission.ATTEMPTED
+
+    private fun deadlineAfter(timeoutMs: Long?): Long {
+        val now = SystemClock.elapsedRealtime()
+        return now + (timeoutMs ?: RPC_TIMEOUT_MS).coerceIn(0, Long.MAX_VALUE - now)
+    }
+
+    /** cancel、超时、退役、取应答与最后一次写许可判断都在 startLock 下线性化；IO 不持锁。 */
+    private inner class Ticket(
+        val key: String,
+        val deadline: Long,
+        val expectsReply: Boolean,
+        val cancelToken: ImportCancelToken? = null,
+    ) : RpcHandle {
+        var attempted = false
+        var cancelled = false
+
+        override fun cancel(): CancelResult =
+            synchronized(startLock) {
+                cancelled = true
+                failPending(key, "请求已取消")
+                if (attempted) CancelResult.ALREADY_ATTEMPTED else CancelResult.CANCELLED_NOT_SENT
+            }
+
+        fun beginWrite(): Boolean {
+            if (cancelled || (expectsReply && !pending.isWaiting(key))) return false
+            if (cancelToken?.isCancelled == true) {
+                failPending(key, "请求已取消")
+                return false
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                failPending(key, "内核请求超时")
+                return false
+            }
+            attempted = true
+            return true
+        }
+    }
+
+    private fun submit(
+        method: String,
+        params: JSONObject,
+        deadline: Long,
+        cb: ((Boolean, JSONObject) -> Unit)?,
+        cancelToken: ImportCancelToken? = null,
+    ): Ticket? {
+        if (cancelToken?.isCancelled == true || Thread.currentThread().isInterrupted ||
+            SystemClock.elapsedRealtime() >= deadline
+        ) {
+            return null
+        }
+        val w = writer ?: return null
         val id = nextId.getAndIncrement()
         val key = id.toString()
-        // JSONObject 可由调用方继续修改；入队前冻结帧，写入与 flush 只在后台执行。
+        val ticket = Ticket(key, deadline, cb != null, cancelToken)
         val frame =
             JSONObject()
                 .put("id", id)
@@ -796,30 +907,44 @@ class CoreRuntime(
                 .put("params", params)
                 .toString()
         synchronized(startLock) {
-            if (writer !== w) return RpcSubmission.NOT_SENT
+            val now = SystemClock.elapsedRealtime()
+            if (writer !== w || handshake != null || now >= deadline || cancelToken?.isCancelled == true ||
+                Thread.currentThread().isInterrupted
+            ) {
+                return null
+            }
             // 普通请求洪峰时仍给权限/交互式反向应答留出位置。
-            if ((writeQueue?.queue?.remainingCapacity() ?: WRITE_CAPACITY) <= REVERSE_RESERVE) return RpcSubmission.NOT_SENT
-            if (cb != null) pending.register(key, timeoutMs ?: RPC_TIMEOUT_MS, cb)
-            if (!enqueue(w, frame, if (cb != null) key else null)) {
-                // 只有未交给写线程、且还未发生超时回调时，才可承诺 NOT_SENT。
-                if (cb == null || pending.remove(key) != null) return RpcSubmission.NOT_SENT
+            if ((writeQueue?.queue?.remainingCapacity() ?: WRITE_CAPACITY) <= REVERSE_RESERVE) return null
+            if (cb != null) {
+                pending.register(key, deadline - now) { ok, body ->
+                    // 已从 pending 取出不代表已交付。旧代的成功也必须以失败恰好结算一次。
+                    val error =
+                        synchronized(startLock) {
+                            val reason =
+                                when {
+                                    ticket.cancelled || cancelToken?.isCancelled == true -> "请求已取消"
+                                    body is RpcFailure -> body.reason
+                                    writer !== w -> "核心已停止"
+                                    SystemClock.elapsedRealtime() >= deadline -> "内核请求超时"
+                                    else -> null
+                                }
+                            reason?.let { RpcFailure(it, ticket.attempted) }
+                        }
+                    if (error == null) cb(ok, body) else cb(false, error)
+                }
+            }
+            if (!enqueue(w, frame, ticket)) {
+                pending.remove(key)
+                return null
             }
         }
-        return RpcSubmission.ATTEMPTED
-    }
-
-    private fun writeFrame(obj: JSONObject) {
-        val w = writer ?: return
-        val frame = obj.toString()
-        synchronized(startLock) {
-            if (writer === w && !enqueue(w, frame, null)) log("!! 写队列已满，反向应答未发送")
-        }
+        return ticket
     }
 
     private fun enqueue(
         w: OutputStreamWriter,
         frame: String,
-        key: String?,
+        ticket: Ticket?,
     ): Boolean {
         val queue =
             writeQueue ?: ThreadPoolExecutor(
@@ -836,7 +961,9 @@ class CoreRuntime(
         return try {
             queue.execute {
                 // 还没轮到就已经超时/退出的请求不能再发送，尤其是 create、send 等副作用请求。
-                if (writer !== w || (key != null && !pending.isWaiting(key))) return@execute
+                synchronized(startLock) {
+                    if (writer !== w || ticket?.beginWrite() == false) return@execute
+                }
                 try {
                     w.write(frame)
                     w.write("\n")
