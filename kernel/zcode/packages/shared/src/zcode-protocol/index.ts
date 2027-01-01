@@ -1539,7 +1539,7 @@ export const zcodeSessionRebindWorkspaceResultSchema = z
     session: zcodeSessionInfoSchema,
     /** 改绑前的 workspaceKey，供 Host 收敛旧工作区视图。 */
     previousWorkspaceKey: nonEmptyString,
-    /** 已激活会话在改绑前被拆除：runtime 不允许继续留在旧工作区上。 */
+    /** 归属确认后是否拆除了旧 runtime；同工作区重入保留已匹配的会话。 */
     closedActiveSession: z.boolean(),
   })
   .strict();

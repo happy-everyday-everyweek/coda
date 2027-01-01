@@ -1692,6 +1692,8 @@ export async function rebindSessionWorkspace(
       `Session store does not support workspace rebind: ${params.sessionId}`,
     );
   }
+  const live = context.sessions.get(sessionId);
+  const expectedPersistence = live?.persistence;
   const persisted = await store.getSession(sessionId);
   if (!persisted) {
     throw new ProtocolRequestError(
@@ -1705,43 +1707,64 @@ export async function rebindSessionWorkspace(
   const previousWorkspaceKey =
     persisted.workspaceID?.trim() || persisted.path || persisted.directory;
 
-  // 运行中的回合与待应答交互不能被改绑顺手打断，先让用户停掉再重试。
-  const live = context.sessions.get(sessionId);
   let closedActiveSession = false;
-  if (live) {
+  const needsRebind = previousWorkspaceKey !== targetKey;
+  // 其他进程可能已改绑成功。本地重试只回收仍属于旧工作区的 runtime，不再写库。
+  if (needsRebind || (live && live.workspace.workspaceKey !== targetKey)) {
     const facts = context.sessionResidentPool?.readResidencyFacts(sessionId);
-    if (facts?.hasResidencyBlockingWork || facts?.hasPendingInteractions) {
+    if (
+      facts?.hasResidencyBlockingWork ||
+      facts?.hasPendingInteractions ||
+      facts?.hasQueuedCommands
+    ) {
       throw new ProtocolRequestError(
         zcodeProtocolErrorCodes.sessionUnavailable,
-        `Session is busy: ${params.sessionId}`,
+        `Session is busy: ${sessionId}`,
       );
     }
-    const closed = await closeSession(context, {
-      sessionId: params.sessionId,
-      expectedPersistence: live.persistence,
-    });
-    closedActiveSession = closed.closed;
-  }
-
-  if (previousWorkspaceKey !== targetKey) {
-    const updated = await rebind({
-      sessionID: sessionId,
-      expectedWorkspaceID: persisted.workspaceID ?? null,
-      expectedDirectory: persisted.directory,
-      expectedPath: persisted.path ?? null,
-      projectID: projectIdFromDirectory(target.workspacePath),
-      workspaceID: targetKey as WorkspaceId,
-      workspacePath: target.workspacePath,
-      timeUpdated: Date.now(),
-    });
-    if (!updated) {
+    // 条件关闭的拒绝必须前移到提交前。独占租约覆盖读行、CAS 和旧代清理，禁止跨代关闭。
+    if (
+      live !== context.sessions.get(sessionId) ||
+      (live && !shouldCloseSessionForExpectedPersistence(live.persistence, expectedPersistence))
+    ) {
       throw new ProtocolRequestError(
         zcodeProtocolErrorCodes.sessionUnavailable,
-        `Session workspace changed concurrently: ${params.sessionId}`,
+        `Session runtime changed concurrently: ${sessionId}`,
       );
     }
+    if (needsRebind) {
+      // CAS 是提交点：失败时不能先退订或关闭尚可用的会话。
+      const updated = await rebind({
+        sessionID: sessionId,
+        expectedWorkspaceID: persisted.workspaceID ?? null,
+        expectedDirectory: persisted.directory,
+        expectedPath: persisted.path ?? null,
+        projectID: projectIdFromDirectory(target.workspacePath),
+        workspaceID: targetKey as WorkspaceId,
+        workspacePath: target.workspacePath,
+        timeUpdated: Date.now(),
+      });
+      if (!updated) {
+        throw new ProtocolRequestError(
+          zcodeProtocolErrorCodes.sessionUnavailable,
+          `Session workspace changed concurrently: ${params.sessionId}`,
+        );
+      }
+    }
+    if (live) {
+      try {
+        await closeSessionRecord(context, sessionId, live);
+        closedActiveSession = true;
+      } catch (error) {
+        // 已提交的归属不能因清理失败被覆盖回旧值，调用方可重试同键并冷恢复。
+        throw new ProtocolRequestError(
+          zcodeProtocolErrorCodes.sessionUnavailable,
+          `Workspace rebind committed but runtime cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
-  const session = (await store.getSession(sessionId)) ?? persisted;
+  const session = needsRebind ? (await store.getSession(sessionId)) ?? persisted : persisted;
   return {
     session: mapSessionInfo({
       session,
@@ -2807,16 +2830,38 @@ export async function closeSession(context: ZCodeProtocolAgentServerContext, raw
     // immediate；条件关闭必须在 Agent record 上原子判断，不能依赖 renderer 的旧快照。
     return { closed: false };
   }
-  record.unsubscribe?.();
-  await record.app.close?.();
-  // v4 通道：会话关闭同时清 publisher / 订阅调度；重开会话走 snapshot 冷启动。
-  // dispose 必须先于注册表删除——gateway 靠 getSessionWorkspaceId
-  // （读 context.sessions）定位 workspace 才能推 session.removed 给 sessions-index 订阅者。
-  context.v4Gateway?.disposeSession(params.sessionId);
-  context.sessions.delete(params.sessionId);
-  // 内存 event store 随 record 释放。
-  await record.eventStore.deleteSession(params.sessionId as SessionId);
+  await closeSessionRecord(context, params.sessionId, record);
   return { closed: true };
+}
+
+async function closeSessionRecord(
+  context: ZCodeProtocolAgentServerContext,
+  sessionId: string,
+  record: ZCodeProtocolSessionRecord,
+): Promise<void> {
+  // 关闭不可回滚。即使某个资源释放失败，也要移除失效的旧代，不能留下已退订的半关闭会话。
+  const failures: unknown[] = [];
+  try {
+    record.unsubscribe?.();
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await record.app.close?.();
+  } catch (error) {
+    failures.push(error);
+  }
+  if (context.sessions.get(sessionId) === record) {
+    // gateway 仍需从注册表读取旧 workspace，先通知 sessions-index 再删除。
+    try {
+      context.v4Gateway?.disposeSession(sessionId);
+    } catch (error) {
+      failures.push(error);
+    }
+    context.sessions.delete(sessionId);
+  }
+  await record.eventStore.deleteSession(sessionId as SessionId);
+  if (failures.length) throw failures[0];
 }
 
 function shouldCloseSessionForExpectedPersistence(
