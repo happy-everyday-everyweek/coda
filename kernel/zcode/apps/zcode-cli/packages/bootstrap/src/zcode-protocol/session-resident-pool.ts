@@ -61,6 +61,7 @@ export class SessionResidentPool {
   private readonly targetCount: number;
   private readonly eligibleSinceAt = new Map<string, number>();
   private readonly lastTouchedAt = new Map<string, number>();
+  private readonly exclusiveOperations = new Set<string>();
   private readonly operationLeaseCounts = new Map<string, number>();
   private readonly inFlightDeactivations = new Map<string, Promise<void>>();
   private activeOperationCount = 0;
@@ -94,7 +95,10 @@ export class SessionResidentPool {
    * 获取协议请求租约。全进程计数防跨 session 的 async workspace 操作与 sampler
    * 回收并发；按 session 计数表达精确所有权并参与该 session 的 eligibility。
    */
-  async acquireOperation(sessionIdsInput?: string | readonly string[]): Promise<() => void> {
+  async acquireOperation(
+    sessionIdsInput?: string | readonly string[],
+    mode: "shared" | "exclusive" = "shared",
+  ): Promise<(() => void) | undefined> {
     const sessionIds = [
       ...new Set(
         (typeof sessionIdsInput === "string" ? [sessionIdsInput] : (sessionIdsInput ?? [])).filter(
@@ -102,8 +106,15 @@ export class SessionResidentPool {
         ),
       ),
     ];
+    // 改绑会在 CAS 后销毁旧代。普通引用计数只挡 sampler，挡不住并发 resume/send/close。
+    // 同步检查并占有全部目标，冲突时不取部分租约，也不让旧工作区的请求排到新代执行。
+    for (const id of sessionIds) {
+      if (this.exclusiveOperations.has(id)) return undefined;
+      if (mode === "exclusive" && this.operationLeaseCounts.has(id)) return undefined;
+    }
     this.activeOperationCount += 1;
     for (const sessionId of sessionIds) {
+      if (mode === "exclusive") this.exclusiveOperations.add(sessionId);
       this.operationLeaseCounts.set(sessionId, (this.operationLeaseCounts.get(sessionId) ?? 0) + 1);
     }
 
@@ -113,6 +124,7 @@ export class SessionResidentPool {
       released = true;
       for (const sessionId of sessionIds) {
         this.touch(sessionId);
+        if (mode === "exclusive") this.exclusiveOperations.delete(sessionId);
         const next = (this.operationLeaseCounts.get(sessionId) ?? 1) - 1;
         if (next <= 0) this.operationLeaseCounts.delete(sessionId);
         else this.operationLeaseCounts.set(sessionId, next);
