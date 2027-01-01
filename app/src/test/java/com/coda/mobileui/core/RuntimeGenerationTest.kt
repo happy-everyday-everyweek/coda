@@ -200,6 +200,44 @@ class RuntimeGenerationTest {
     }
 
     @Test
+    fun `cancelling a claimed import while flush is blocked is unknown and never retries`() {
+        val ctrl = controller()
+        val token = ImportCancelToken()
+        val flushing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pipe =
+            object : ByteArrayOutputStream() {
+                override fun flush() {
+                    flushing.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                }
+            }
+        ctrl.runtime.install(pipe)
+        try {
+            val task = FutureTask { ctrl.createImportedSessionDetailed(JSONObject(), cancelToken = token) }
+            Thread(task).start()
+            assertTrue(flushing.await(5, TimeUnit.SECONDS))
+            token.cancel()
+            assertEquals(ImportSessionOutcome.OUTCOME_UNKNOWN, task.get(5, TimeUnit.SECONDS))
+            assertTrue(ctrl.runtime.pendingKeys().isEmpty())
+            release.countDown()
+            main.idleFor(Duration.ofMinutes(1))
+            ctrl.runtime.drain()
+            val onlyFrame =
+                pipe
+                    .toString()
+                    .lineSequence()
+                    .filter(String::isNotBlank)
+                    .single()
+            assertEquals("session/create", JSONObject(onlyFrame).getString("method"))
+        } finally {
+            release.countDown()
+            token.cancel()
+            ctrl.runtime.stopCore()
+        }
+    }
+
+    @Test
     fun `interrupt after claim is unknown and late success cannot update sessions`() {
         val ctrl = controller()
         val written = CountDownLatch(1)

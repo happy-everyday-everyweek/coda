@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 
 enum class ImportSessionOutcome { CREATED, FAILED_NOT_SENT, OUTCOME_UNKNOWN }
 
-/** 一批导入共用；主线程取消只唤醒等待者，写线程在领取帧时独立检查。 */
+/** 一批导入共用；取消与领取写许可互斥，不等待管道 IO。 */
 class ImportCancelToken {
     @Volatile
     private var cancelled = false
@@ -28,6 +28,9 @@ class ImportCancelToken {
             waiters.clear()
         }
     }
+
+    /** 仅由写线程在 startLock 内调用；锁内只复核截止时间并标记已尝试。 */
+    internal fun tryClaim(claim: () -> Boolean): Boolean = synchronized(waiters) { !cancelled && claim() }
 
     internal fun attach(latch: CountDownLatch) {
         synchronized(waiters) {

@@ -878,14 +878,13 @@ class CoreRuntime internal constructor(
 
         fun beginWrite(): Boolean {
             if (cancelled || (expectsReply && !pending.isWaiting(key))) return false
-            if (cancelToken?.isCancelled == true) {
-                failPending(key, "请求已取消")
-                return false
-            }
-            if (SystemClock.elapsedRealtime() >= deadline) {
-                failPending(key, "内核请求超时")
-                return false
-            }
+            val claimed = cancelToken?.tryClaim(::claimBeforeDeadline) ?: claimBeforeDeadline()
+            if (!claimed) failPending(key, if (cancelToken?.isCancelled == true) "请求已取消" else "内核请求超时")
+            return claimed
+        }
+
+        private fun claimBeforeDeadline(): Boolean {
+            if (SystemClock.elapsedRealtime() >= deadline) return false
             attempted = true
             return true
         }
