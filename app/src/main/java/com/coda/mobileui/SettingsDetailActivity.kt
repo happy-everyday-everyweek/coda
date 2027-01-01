@@ -4282,6 +4282,8 @@ class SettingsDetailActivity :
                         // 先落库再测：用户在表单里改过的端点/密钥应该立即生效，
                         // 否则测的还是旧配置，结论没有意义。
                         state.submit(::saveProviderRecord)?.let { record ->
+                            // 同卡测试不一定触发 onResume，落盘后就刷新宿主列表；ASR 无需重启内核。
+                            renderPage()
                             startAsrTest(record, into = sheet) { message ->
                                 // 录音页已替换表单。失败时回同一份草稿，并定位到密钥字段。
                                 state.markTestFailed(message)
