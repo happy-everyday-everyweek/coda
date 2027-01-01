@@ -1,12 +1,19 @@
 package com.coda.mobileui.ui
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import com.coda.mobileui.ComposerDraft
 import com.coda.mobileui.MainActivity
@@ -55,6 +62,139 @@ class MainChatStreamingTest {
     }
 
     @Test
+    fun streamingBodyGrowingByThreeLinesKeepsFollowingEvenWhenFooterLeavesViewport() =
+        withRunningHistory { host, assistant ->
+            val body = showTallAnswerAtBottom(host, assistant)
+            // 两次约 66dp 的增量足以移走 36dp 的 footer；最后一批还会超过 200dp 阈值。
+            for (lines in listOf(3, 3, 12)) {
+                updateChat {
+                    body.append("\nmore".repeat(lines))
+                    host.ui.streamRevision++
+                }
+                composeRule.onNodeWithText("正在生成…", substring = true).assertIsDisplayed()
+            }
+        }
+
+    @Test
+    fun scrollingBackCancelsFollowUntilReturningTowardsTheOffscreenFooter() =
+        withRunningHistory { host, assistant ->
+            val body = showTallAnswerAtBottom(host, assistant)
+            val footer = composeRule.onNodeWithText("正在生成…", substring = true)
+
+            fun drag(distanceDp: Int) {
+                composeRule.onNode(hasScrollToIndexAction()).performTouchInput {
+                    down(center)
+                    moveBy(Offset(0f, distanceDp.dp.toPx()))
+                    moveBy(Offset.Zero, delayMillis = 250)
+                    up()
+                }
+                composeRule.mainClock.advanceTimeBy(240)
+            }
+
+            drag(24)
+            footer.assertIsDisplayed()
+            updateChat {
+                body.append("\none\ntwo\nthree")
+                host.ui.streamRevision++
+            }
+            footer.assertIsNotDisplayed()
+
+            // 用户向下滚回 200dp 内，生成行仍完全在视口外。
+            drag(-30)
+            footer.assertIsNotDisplayed()
+            updateChat {
+                body.append("\nfour\nfive\nsix")
+                host.ui.streamRevision++
+            }
+            footer.assertIsDisplayed()
+        }
+
+    private fun updateChat(update: () -> Unit) {
+        composeRule.runOnIdle {
+            update()
+            // 指示器离屏后不再有动画帧，手动时钟推进前先通知重组。
+            Snapshot.sendApplyNotifications()
+        }
+        composeRule.mainClock.advanceTimeBy(160)
+    }
+
+    private fun showTallAnswerAtBottom(
+        host: MainActivity,
+        assistant: ZMessage,
+    ): StringBuilder {
+        val body = StringBuilder("line\n".repeat(30) + "answer")
+        host.liveText[assistant.id] = body
+        composeRule.setContent { MainChatList(host, host.ui, Modifier.height(240.dp)) }
+        composeRule.mainClock.advanceTimeBy(160)
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToIndex(host.zc.messages.size)
+        composeRule.mainClock.advanceTimeBy(160)
+        composeRule.onNodeWithText("正在生成…", substring = true).assertIsDisplayed()
+        return body
+    }
+
+    @Test
+    fun offscreenReasoningStopsWhenSnapshotCatchesUpBeforeReturningToRow() =
+        withRunningHistory { host, assistant ->
+            val start = System.currentTimeMillis() - 3500L
+            host.reasoningStart[assistant.id] = start
+            host.liveReasoning[assistant.id] = StringBuilder("live thought")
+            composeRule.setContent { MainChatList(host, host.ui) }
+            val clock = composeRule.mainClock
+            clock.advanceTimeBy(160)
+            val chat = composeRule.onNode(hasScrollToIndexAction())
+            val thinking = composeRule.onNodeWithText(composeRule.activity.getString(R.string.reasoning_running))
+            chat.performScrollToIndex(host.zc.messages.lastIndex)
+            clock.advanceTimeBy(160)
+            thinking.assertIsDisplayed()
+            chat.performScrollToIndex(0)
+            clock.advanceTimeBy(160)
+            thinking.assertDoesNotExist()
+            assertNull(host.reasoningDone[assistant.id])
+
+            updateChat {
+                val snapshot = ZMessage(assistant.id, "assistant").apply { parts += ZPart.Reasoning("live thought") }
+                host.zc.messages =
+                    host.zc.messages
+                        .toMutableList()
+                        .apply { this[lastIndex] = snapshot }
+                host.ui.revision++
+            }
+            composeRule.onNodeWithText("row-0").assertIsDisplayed()
+            composeRule.onNodeWithText("row-1").assertIsDisplayed()
+            val doneAt = host.reasoningDone.getValue(assistant.id)
+            clock.advanceTimeBy(3000)
+            chat.performScrollToIndex(host.zc.messages.lastIndex)
+            clock.advanceTimeBy(160)
+            composeRule.onNodeWithText(composeRule.activity.getString(R.string.reasoning_done)).assertIsDisplayed()
+            composeRule.onNodeWithText(host.fmtDur(doneAt - start), useUnmergedTree = true).assertIsDisplayed()
+            assertEquals(doneAt, host.reasoningDone[assistant.id])
+        }
+
+    private fun withRunningHistory(test: (MainActivity, ZMessage) -> Unit) {
+        val host = Robolectric.buildActivity(MainActivity::class.java).get()
+        val oldMessages = host.zc.messages
+        val oldRunning = host.zc.running
+        val running =
+            host.zc.javaClass
+                .getDeclaredField("running")
+                .apply { isAccessible = true }
+        composeRule.mainClock.autoAdvance = false
+        try {
+            running.setBoolean(host.zc, true)
+            val assistant = ZMessage("tail", "assistant")
+            // 相邻历史行刻意复用 id，覆盖同一快照内的 LazyColumn key 隔离。
+            host.zc.messages =
+                MutableList(60) { ZMessage("id-${it / 2}", "user").apply { parts += ZPart.Text("row-$it") } }.apply {
+                    add(assistant)
+                }
+            test(host, assistant)
+        } finally {
+            host.zc.messages = oldMessages
+            running.setBoolean(host.zc, oldRunning)
+        }
+    }
+
+    @Test
     fun attachmentChipsFollowSubmittedBatchAndBothNewChatActions() {
         val host = Robolectric.buildActivity(MainActivity::class.java).get()
         val draft = host.ui.composerDraft
@@ -93,7 +233,10 @@ class MainChatStreamingTest {
         val message = ZMessage("handoff", "assistant")
         val oldMessages = host.zc.messages
         val oldRunning = host.zc.running
-        val running = host.zc.javaClass.getDeclaredField("running").apply { isAccessible = true }
+        val running =
+            host.zc.javaClass
+                .getDeclaredField("running")
+                .apply { isAccessible = true }
         val start = System.currentTimeMillis() - 3500L
         val thinking = composeRule.activity.getString(R.string.reasoning_running)
         val done = composeRule.activity.getString(R.string.reasoning_done)

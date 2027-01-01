@@ -316,7 +316,6 @@ internal fun MainChatList(
     val revision = state.revision
     val sid = host.zc.currentSessionId
     val isDemo = demo != null && sid == null
-    MainChatFollow(listState, state, store.chatAutoScroll)
     LaunchedEffect(revision) {
         if (!isDemo) host.indexCurrentSession()
     }
@@ -343,6 +342,19 @@ internal fun MainChatList(
     }
     val todos = remember(rows, host.zc.todos, running, sid) { if (isDemo) emptyList() else host.effectiveTodos() }
     val dots = activity
+    val footer = dots?.takeIf { it.reasoningMessageId == null && !isDemo }
+    var footerHeight by remember(sid, footer != null, LocalDensity.current) { mutableIntStateOf(0) }
+    MainChatFollow(listState, state, store.chatAutoScroll, footerHeight)
+    // 思考行可能已经离屏。用列表收到的同一次指示器交接计时，不等 LazyColumn 再组合该行。
+    var previousReasoningId by remember(host, sid, isDemo) { mutableStateOf<String?>(null) }
+    SideEffect {
+        val previous = previousReasoningId
+        val current = dots?.reasoningMessageId
+        if (previous != null && previous != current) {
+            host.reasoningDone.getOrPut(previous) { System.currentTimeMillis() }
+        }
+        previousReasoningId = current
+    }
     LazyColumn(
         modifier.fillMaxSize().padding(top = 8.dp, bottom = 8.dp),
         state = listState,
@@ -382,9 +394,15 @@ internal fun MainChatList(
             todos.takeIf { it.isNotEmpty() }?.let { todos ->
                 item(key = "todos", contentType = "todos") { MainTodoCard(todos) }
             }
-            if (dots != null && dots.reasoningMessageId == null) {
+            if (footer != null) {
                 item(key = "running-indicator", contentType = "running") {
-                    MainRunningIndicator(host, state, scheme.onSurfaceVariant, dots.state)
+                    MainRunningIndicator(
+                        host,
+                        state,
+                        scheme.onSurfaceVariant,
+                        footer.state,
+                        Modifier.onSizeChanged { footerHeight = it.height },
+                    )
                 }
             }
         }
@@ -403,29 +421,62 @@ private data class RowDelta(
     val reasoningLength: Int = reasoning?.length ?: 0,
 )
 
+private data class ChatFollowAnchor(
+    val index: Int,
+    val offset: Int,
+)
+
+private fun LazyListState.nearBottomAnchor(
+    threshold: Int,
+    footerHeight: Int,
+): ChatFollowAnchor? {
+    val layout = layoutInfo
+    val last = layout.visibleItemsInfo.lastOrNull() ?: return null
+    if (isScrollInProgress || (canScrollForward && lastScrolledBackward)) return null
+    // 向下滚回近底区域时，可能只剩已测量的生成行不可见；不能把未知高度的消息当成短行。
+    val hiddenHeight =
+        when (layout.totalItemsCount - 1 - last.index) {
+            0 -> 0
+            1 -> footerHeight.takeIf { it > 0 } ?: return null
+            else -> return null
+        }
+    if (last.offset + last.size + hiddenHeight - layout.viewportEndOffset > threshold) return null
+    return ChatFollowAnchor(firstVisibleItemIndex, firstVisibleItemScrollOffset)
+}
+
 @Suppress("FunctionName")
 @Composable
 private fun MainChatFollow(
     listState: LazyListState,
     state: MainUiState,
     autoScroll: Boolean,
+    footerHeight: Int,
 ) {
     val threshold = with(LocalDensity.current) { 200.dp.roundToPx() }
     var lastForcedScroll by remember { mutableIntStateOf(0) }
-    LaunchedEffect(state.revision, state.streamRevision, state.followRevision, state.scrollToBottom) {
+    val revision = state.revision
+    val stream = state.streamRevision
+    val follow = state.followRevision
+    val scroll = state.scrollToBottom
+    // 在新内容测量前取位置：正文只增长几行也足以把整个「正在生成」行推出视口。
+    val anchor = remember(revision, stream, follow, scroll) { listState.nearBottomAnchor(threshold, footerHeight) }
+    LaunchedEffect(revision, stream, follow, scroll) {
         if (!autoScroll) return@LaunchedEffect
-        val force = state.scrollToBottom != lastForcedScroll
-        lastForcedScroll = state.scrollToBottom
+        val force = scroll != lastForcedScroll
+        lastForcedScroll = scroll
         withFrameNanos { }
-        val layout = listState.layoutInfo
-        val last = layout.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
-        val nearBottom =
-            last.index == layout.totalItemsCount - 1 &&
-                last.offset + last.size - layout.viewportEndOffset <= threshold
-        if (force || nearBottom) {
-            // 超高流式行必须滚到末尾而不是滚到行首。
-            listState.scrollToItem(layout.totalItemsCount - 1, Int.MAX_VALUE / 2)
+        val lastIndex = listState.layoutInfo.totalItemsCount - 1
+        if (lastIndex < 0 || listState.isScrollInProgress) return@LaunchedEffect
+        if (!force) {
+            // 首次布局还没有旧锚点。等待布局期间若用户已上翻，也不能再拉回底部。
+            val before = anchor ?: listState.nearBottomAnchor(threshold, footerHeight) ?: return@LaunchedEffect
+            val first = listState.firstVisibleItemIndex
+            if (first < before.index || (first == before.index && listState.firstVisibleItemScrollOffset < before.offset)) {
+                return@LaunchedEffect
+            }
         }
+        // 超高流式行必须滚到末尾而不是滚到行首。
+        listState.scrollToItem(lastIndex, Int.MAX_VALUE / 2)
     }
 }
 
@@ -607,8 +658,7 @@ private fun MainReasoningBlock(
         remember(messageId) {
             host.reasoningStart.getOrPut(messageId) { host.reasoningStartFallback() }
         }
-    // 完成时间只在思考结束后记（与旧版「完成态首次渲染时 getOrPut」同口径，OCR medium）：
-    // 流式期间就写会把开始时间当成完成时间，最终「思考完成 X.Xs」显示成 ~0s。
+    // 优先复用列表记录的交接时刻；只见过完成态的历史消息仍在首次显示时兜底。
     val doneAt =
         if (streaming) {
             null
@@ -696,6 +746,7 @@ private fun MainRunningIndicator(
     state: MainUiState,
     neutral: Color,
     dotsState: CornerDotsState,
+    modifier: Modifier = Modifier,
 ) {
     val since = remember(state.runningSince) { state.runningSince ?: host.reasoningStartFallback() }
     val elapsed by
@@ -706,7 +757,7 @@ private fun MainRunningIndicator(
             }
         }
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        modifier = modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CornerDots(state = dotsState, modifier = Modifier.padding(end = 8.dp), color = neutral)
