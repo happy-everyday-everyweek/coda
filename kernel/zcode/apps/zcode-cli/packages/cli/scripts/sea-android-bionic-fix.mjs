@@ -7,8 +7,8 @@
 // 上同一份二进制正常，只有安卓会崩。
 //
 // 这里把回调改成不依赖遍历顺序：用一条跳转替换回调里的 mov 指令，跳到 .text 中的
-// 零填充区，在那段代码里用 getauxval 取 AT_PHDR 与 AT_PHNUM，由程序头表首项的
-// p_vaddr 反推主程序基址，直接填出 dl_phdr_info 再返回 1。
+// 零填充区。用 getauxval 取 AT_PHDR（程序头表地址）与 AT_PHNUM（程序头数量），
+// 由首项 PT_PHDR 的 p_vaddr 反推主程序基址，直接填出 dl_phdr_info 再返回 1。
 //
 // 落点按固定布局定位，写入前逐项断言原始字节。基础镜像或注入布局变化会直接抛错，
 // 不会产出半成品二进制。
@@ -32,8 +32,6 @@ const EXPECT_PATCH_ORIGINAL = 0xaa0003e8; // mov x8, x0
 const EXPECT_STUB_LDR = 0xf944da11; // ldr x17, [x16, #2480]
 const EXPECT_STUB_ADD = 0x9126c210; // add x16, x16, #0x9b0
 
-const CAVE_BYTES = 0x4c;
-
 const encodeBranch = (pc, target, opcode) => {
   const delta = target - pc;
   if (delta % 4 !== 0) {
@@ -55,17 +53,16 @@ const buildCaveCode = (cave, getauxvalPlt) => {
     0x52800060, // mov w0, #3        取 AT_PHDR
     null, // bl getauxval
     0xaa0003f4, // mov x20, x0
-    // 这里取的是 auxv 第 4 项（AT_PHENT，程序头表项大小），与首次移植落地并被真机验证
-    // 通过的那版补丁逐字节一致。它跟 AT_PHNUM（第 5 项）都能让 node 扫到 PT_NOTE，
-    // 但真机上唯一跑通过的是这一版，所以按原有实现对齐，不自创写法。
-    0x52800080,
+    // 调用方以 dlpi_phnum 为遍历上限，每步另加 56 字节。旧版误取 AT_PHENT（单项
+    // 字节数），即使能提前命中 PT_NOTE，未命中时也可能遍历到程序头表之外。
+    0x528000a0, // mov w0, #5        取 AT_PHNUM
     null, // bl getauxval
     0x2a0003ec, // mov w12, w0
     0xf9400a8a, // ldr x10, [x20, #16]  程序头表首项的 p_vaddr
     0xcb0a028b, // sub x11, x20, x10    主程序基址
     0xf900026b, // str x11, [x19]
-    0xf9000a74, // str x20, [x19, #16]
-    0x7900326c, // strh w12, [x19, #24]
+    0xf9000a74, // str x20, [x19, #16]  dlpi_phdr
+    0x7900326c, // strh w12, [x19, #24] dlpi_phnum
     0x52800020, // mov w0, #1
     0xf9400bfe, // ldr x30, [sp, #16]
     0xa8c253f3, // ldp x19, x20, [sp], #32
@@ -113,19 +110,30 @@ export const applyAndroidBionicFix = async ({ binaryPath }) => {
   }
 
   const patchedInstruction = encodeBranch(patchPc, cave, 0x14000000);
+  const caveCode = buildCaveCode(cave, getauxvalPlt);
+  const currentCave = data.subarray(cave, cave + caveCode.length);
   if (data.readUInt32LE(patchPc) === patchedInstruction) {
-    console.log("[sea] 安卓 bionic 修复已存在，跳过");
-    return;
-  }
-  if (data.readUInt32LE(patchPc) !== EXPECT_PATCH_ORIGINAL) {
-    throw new Error("回调第二条指令不是预期内容，补丁定位失效");
-  }
-  if (data.subarray(cave, cave + CAVE_BYTES).some((byte) => byte !== 0)) {
-    throw new Error("代码洞已被占用，无法写入安卓兼容修复");
+    if (currentCave.equals(caveCode)) {
+      console.log("[sea] 安卓 bionic 修复已存在，跳过");
+      return;
+    }
+    // 旧补丁的跳板相同。仅当差异恰好是第二次 getauxval 的参数时才允许原位升级。
+    const legacyCode = Buffer.from(caveCode);
+    legacyCode.writeUInt32LE(0x52800080, 7 * 4); // mov w0, #4 (AT_PHENT)
+    if (!currentCave.equals(legacyCode)) {
+      throw new Error("已有安卓兼容修复的代码洞与预期不符，拒绝覆盖");
+    }
+  } else {
+    if (data.readUInt32LE(patchPc) !== EXPECT_PATCH_ORIGINAL) {
+      throw new Error("回调第二条指令不是预期内容，补丁定位失效");
+    }
+    if (currentCave.some((byte) => byte !== 0)) {
+      throw new Error("代码洞已被占用，无法写入安卓兼容修复");
+    }
   }
 
   data.writeUInt32LE(patchedInstruction, patchPc);
-  buildCaveCode(cave, getauxvalPlt).copy(data, cave);
+  caveCode.copy(data, cave);
   await writeFile(binaryPath, data);
   console.log(`[sea] 安卓 bionic 修复：跳板 0x${patchPc.toString(16)} -> 0x${cave.toString(16)}`);
 };
