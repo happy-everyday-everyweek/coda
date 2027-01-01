@@ -82,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.lifecycleScope
 import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.bottomSafeInsetPx
@@ -94,7 +95,11 @@ import com.coda.mobileui.setupEdgeToEdge
 import com.coda.mobileui.topSafeInsetPx
 import com.coda.mobileui.ui.ComposeCodaSheet
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -259,26 +264,61 @@ class WorkspaceActivity : BaseActivity() {
     // 发过 CANCEL 就必须独占到序列结束，即使其间已经撤销导航。
     private var edgeExclusive = false
 
+    private var pendingState: Bundle? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Intent 只代表入口目录，用户可能已在这个 Activity 中切换过工作区。
+        setupEdgeToEdge()
+        // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
+        // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
+        overridePendingTransition(0, 0)
+        pendingState = savedInstanceState
+        // 上次可能已切根。直接重建也必须先等恢复，不能先挂概览页触发终端或安装。
         val savedRoot = savedInstanceState?.getString(EXTRA_ROOT)
-        if (savedRoot != null || intent.hasExtra(EXTRA_ROOT)) {
-            // 会话目录已失效时不能回落，否则 Git 和终端会在另一个目录执行。
-            val requested = (savedRoot ?: intent.getStringExtra(EXTRA_ROOT))?.let { File(it) }
-            if (requested == null || !requested.isAbsolute || !requested.isDirectory) {
+        val explicit = savedRoot != null || intent.hasExtra(EXTRA_ROOT)
+        val requested = savedRoot ?: intent.getStringExtra(EXTRA_ROOT)
+        lifecycleScope.launch {
+            val target =
+                try {
+                    if (explicit) {
+                        Workspaces.awaitRecovery(this@WorkspaceActivity)
+                        val directory =
+                            withContext(Dispatchers.IO) {
+                                requested?.let(::File)?.takeIf { it.isAbsolute && it.isDirectory }
+                            }
+                        BackupTransaction.checkActive()
+                        directory
+                    } else {
+                        val directory = Workspaces.resolve(this@WorkspaceActivity)
+                        Workspaces.storageError?.let { error(it) }
+                        directory
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!isFinishing && !isDestroyed) {
+                        toast("工作区不可用：${e.message}")
+                        finish()
+                    }
+                    return@launch
+                }
+            if (isFinishing || isDestroyed) return@launch
+            if (target == null) {
                 toast("工作区目录无效或无法访问，请重新选择")
                 finish()
-                return
+                return@launch
             }
-            root = requested
-        } else {
-            root = Workspaces.root(this)
-            // 存储彻底不可写时给出可见说明而不是崩溃（#764）。
-            Workspaces.storageError?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+            openRoot(target, savedInstanceState)
         }
+    }
+
+    private fun openRoot(
+        target: File,
+        savedInstanceState: Bundle?,
+    ) {
+        pendingState = null
+        root = target
         tabOwner = WorkspaceTabs.claim(root)
-        setupEdgeToEdge()
         env = LinuxEnv(this)
         setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         recoveryIndex = savedInstanceState?.getString(STATE_RECOVERY)
@@ -287,9 +327,7 @@ class WorkspaceActivity : BaseActivity() {
         if (savedInstanceState == null || !restoreSnapshot(savedInstanceState)) {
             restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
         }
-        // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
-        // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
-        overridePendingTransition(0, 0)
+        recreation.largeSnapshot = null
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -324,13 +362,22 @@ class WorkspaceActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
-        // 原 Activity 从后台直接回来（没有重建）也要释放上次保存的大正文。
-        recreation.largeSnapshot = null
+        // 等待恢复期间还可能需要 ViewModel 中的大正文。
+        if (::root.isInitialized) recreation.largeSnapshot = null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (!::root.isInitialized) return
+        if (!::root.isInitialized) {
+            // 连续旋转时只转交尚未消费的工作台字段，不覆盖系统刚保存的新状态。
+            pendingState?.let { saved ->
+                for (key in listOf(EXTRA_ROOT, STATE_RECOVERY, STATE_ACTIVE)) {
+                    saved.getString(key)?.let { outState.putString(key, it) }
+                }
+                saved.getBundle(STATE_SNAPSHOT)?.let { outState.putBundle(STATE_SNAPSHOT, it) }
+            }
+            return
+        }
         outState.putString(EXTRA_ROOT, root.absolutePath)
         recreation.largeSnapshot = null
         // 只有占位时没有增量；有真实操作则连同「仍需合并」的标志存入快照。

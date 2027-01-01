@@ -878,6 +878,12 @@ class MainActivity : BaseActivity() {
         // 目录建不出来时必须说清楚，否则会话建不起来，用户只看到「新建会话失败」。
         val explicit = composerWorkspace
         val accepted = Bg.tryRun {
+            try {
+                Workspaces.requireRecovered(applicationContext)
+            } catch (e: Exception) {
+                runOnUiThread { startNewSession(submission, TempWorkspace.Outcome(null, e.message)) }
+                return@tryRun
+            }
             // 显式目录不依赖默认根；默认根的解析、迁移与可写复核也必须在后台。
             val root = explicit?.takeIf { it.isNotBlank() }?.let { File(it) } ?: Workspaces.root(applicationContext)
             val outcome =
@@ -1885,7 +1891,7 @@ class MainActivity : BaseActivity() {
     internal fun showSessionWorkspaceSheet(session: ZSessionInfo) {
         if (isFinishing || isDestroyed) return
         lifecycleScope.launch {
-            val current = Workspaces.resolve(this@MainActivity)
+            val current = resolveDefaultWorkspace() ?: return@launch
             if (!isFinishing && !isDestroyed) showSessionWorkspaceSheet(session, current.absolutePath)
         }
     }
@@ -2433,6 +2439,16 @@ class MainActivity : BaseActivity() {
         }
     }
 
+    private suspend fun resolveDefaultWorkspace(): File? =
+        try {
+            Workspaces.resolve(this)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            snack("工作区不可用：${e.message}")
+            null
+        }
+
     // 只在主线程换票。取消等待者不取消共享迁移；已消费的票到下一次 onResume 才释放。
     private var workspaceLaunch: Job? = null
     private var workspaceAway = false
@@ -2452,6 +2468,7 @@ class MainActivity : BaseActivity() {
         val launch =
             lifecycleScope.launch(start = CoroutineStart.LAZY) {
                 try {
+                    if (bound != null) Workspaces.awaitRecovery(this@MainActivity)
                     val root = bound ?: Workspaces.resolve(this@MainActivity).absolutePath
                     if (isFinishing || isDestroyed || ui.page != MainPage.CHAT || ui.composerDraft !== owner ||
                         owner.sessionId != session || owner.workspace != bound
@@ -2983,7 +3000,11 @@ class MainActivity : BaseActivity() {
                     if (!browsing) {
                         browsing = true
                         lifecycleScope.launch {
-                            val root = Workspaces.resolve(host)
+                            val root = resolveDefaultWorkspace()
+                            if (root == null) {
+                                browsing = false
+                                return@launch
+                            }
                             if (!browsing || !sheet.canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace) return@launch
                             browsing = false
                             DirectoryPicker.attachTo(sheet, host, getString(R.string.workspace_browse_title), root) { picked ->
@@ -3012,8 +3033,10 @@ class MainActivity : BaseActivity() {
             if (error != null) return
             creating = true
             lifecycleScope.launch {
-                val root = Workspaces.resolve(this@MainActivity)
-                if (!creating || !canReceiveResults || ui.composerDraft !== owner || !ui.canPickWorkspace || name != submitted) {
+                val root = resolveDefaultWorkspace()
+                if (root == null || !creating || !canReceiveResults || ui.composerDraft !== owner ||
+                    !ui.canPickWorkspace || name != submitted
+                ) {
                     creating = false
                     return@launch
                 }

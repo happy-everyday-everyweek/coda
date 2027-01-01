@@ -62,8 +62,27 @@ object Workspaces {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flightLock = Any()
     private var flight: Deferred<File>? = null
+    private var recovery: Deferred<Unit>? = null
     private var selection = 0L
     private var cachedRoot: File? = null
+
+    // 复用核心和服务的恢复门。只允许后台等待，且必须先取门再取迁移锁；回滚自身会调用 root。
+    internal fun requireRecovered(ctx: Context) {
+        var recovered = false
+        BackupRollback.withRecoveredSettings(ctx) { recovered = true }
+        check(recovered) { "上次导入尚未恢复，无法打开工作区，请重启应用重试" }
+    }
+
+    // 不缓存成功或失败：下一次打开可能已经跨过另一轮导入，也可能是用户修复后的重试。
+    internal suspend fun awaitRecovery(ctx: Context) {
+        val app = ctx.applicationContext
+        val task =
+            synchronized(flightLock) {
+                recovery?.takeUnless { it.isCompleted } ?: io.async { requireRecovered(app) }.also { recovery = it }
+            }
+        task.await()
+        BackupTransaction.checkActive()
+    }
 
     /** UI 入口。只合并在途工作，完成后下次仍在后台复核存储是否可用。 */
     suspend fun resolve(ctx: Context): File {
@@ -73,9 +92,14 @@ object Workspaces {
             val task =
                 synchronized(flightLock) {
                     version = selection
-                    flight?.takeUnless { it.isCompleted } ?: io.async { root(app) }.also { flight = it }
+                    flight?.takeUnless { it.isCompleted } ?: io
+                        .async {
+                            awaitRecovery(app)
+                            root(app)
+                        }.also { flight = it }
                 }
             val result = task.await()
+            BackupTransaction.checkActive()
             if (synchronized(flightLock) { version == selection }) return result
         }
     }

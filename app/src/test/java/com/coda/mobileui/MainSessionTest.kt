@@ -27,6 +27,9 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.coda.mobileui.core.AutomationScheduler
+import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupRollback
+import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.CoreRuntime
 import com.coda.mobileui.core.RpcFrame
@@ -1056,6 +1059,62 @@ class MainSessionTest {
         assertEquals("/workspace/B", host.ui.composerWorkspace)
     }
 
+    @Test
+    fun workspaceWaitsForRollbackAndNeverLaunchesWithTransientRoot() {
+        activity.resume()
+        host.newChat()
+        val app = host.applicationContext
+        // Robolectric 会复用进程内单例，回滚点和冷启动快照必须来自本用例的 Application。
+        SettingsStore::class.java.getDeclaredField("instance").apply {
+            isAccessible = true
+            set(null, null)
+        }
+        val original = File(app.cacheDir, "A").apply { mkdirs() }
+        val transient = File(app.cacheDir, "B").apply { mkdirs() }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val rollback =
+            java.util.concurrent.FutureTask {
+                BackupTransaction.withActiveProcess {
+                    Workspaces.select(app, original.absolutePath)
+                    val prefs = app.getSharedPreferences("zcode_ui_settings", 0)
+                    assertEquals(original.absolutePath, prefs.getString("workspace_root", null))
+                    assertTrue(BackupRollback.create(app, setOf(BackupCategory.PREFS)) is BackupRollback.Outcome.Created)
+                    Workspaces.select(app, transient.absolutePath)
+                    assertEquals(transient.absolutePath, SettingsStore.get(app).workspaceRoot)
+                    entered.countDown()
+                    check(release.await(20, TimeUnit.SECONDS))
+                    val recovered = BackupRollback.recoverPending(app)
+                    assertEquals(original.absolutePath, prefs.getString("workspace_root", null))
+                    assertEquals(original.absolutePath, SettingsStore.get(app).workspaceRoot)
+                    recovered
+                }
+            }
+        Thread(rollback).start()
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            host.openWorkspace()
+            rule.waitUntil(5_000) {
+                main.idle()
+                BackupTransaction.gate.hasQueuedThreads() || shadowOf(host).peekNextStartedActivity() != null
+            }
+            assertNull(shadowOf(host).peekNextStartedActivity())
+        } finally {
+            release.countDown()
+            assertTrue(rollback.get(15, TimeUnit.SECONDS))
+        }
+        assertEquals(original.absolutePath, awaitWorkspaceIntent().getStringExtra(WorkspaceActivity.EXTRA_ROOT))
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    private fun awaitWorkspaceIntent(): android.content.Intent {
+        rule.waitUntil(5_000) {
+            main.idle()
+            shadowOf(host).peekNextStartedActivity() != null
+        }
+        return requireNotNull(shadowOf(host).nextStartedActivity)
+    }
+
     private fun withSlowWorkspace(whileChecking: () -> Unit) {
         activity.resume()
         host.newChat()
@@ -1094,7 +1153,7 @@ class MainSessionTest {
     @Test
     fun slowWorkspaceLaunchIsConsumedOnceUntilReturn() {
         withSlowWorkspace { repeat(8) { host.openWorkspace() } }
-        val root = shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
+        val root = awaitWorkspaceIntent().getStringExtra(WorkspaceActivity.EXTRA_ROOT)
         assertEquals(File(host.cacheDir, "slow").absolutePath, root)
         host.selectWorkspace(host.filesDir.absolutePath)
         host.openWorkspace()
@@ -1102,7 +1161,7 @@ class MainSessionTest {
         activity.pause().resume()
         host.openWorkspace()
         host.openWorkspace()
-        assertEquals(host.filesDir.absolutePath, shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT))
+        assertEquals(host.filesDir.absolutePath, awaitWorkspaceIntent().getStringExtra(WorkspaceActivity.EXTRA_ROOT))
         assertNull(shadowOf(host).nextStartedActivity)
     }
 
@@ -1130,11 +1189,7 @@ class MainSessionTest {
     private fun workspaceRoot(): String? {
         if (host.lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) activity.resume()
         host.openWorkspace()
-        rule.waitUntil(5_000) {
-            main.idle()
-            shadowOf(host).peekNextStartedActivity() != null
-        }
-        val root = shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
+        val root = awaitWorkspaceIntent().getStringExtra(WorkspaceActivity.EXTRA_ROOT)
         activity.pause().resume()
         return root
     }
@@ -1221,7 +1276,7 @@ class MainSessionTest {
         assertNull(shadowOf(host).nextStartedActivity)
         touch(MotionEvent.ACTION_DOWN, .99f)
         touch(MotionEvent.ACTION_UP, .4f)
-        assertEquals(WorkspaceActivity::class.java.name, shadowOf(host).nextStartedActivity.component?.className)
+        assertEquals(WorkspaceActivity::class.java.name, awaitWorkspaceIntent().component?.className)
     }
 
     @Test
@@ -1283,7 +1338,7 @@ class MainSessionTest {
         assertTrue(host.ui.workspacePreview > 0f)
         touch(MotionEvent.ACTION_UP, .4f)
         assertEquals(0f, host.ui.workspacePreview)
-        val intent = requireNotNull(shadowOf(host).nextStartedActivity)
+        val intent = awaitWorkspaceIntent()
         assertEquals(WorkspaceActivity::class.java.name, intent.component?.className)
         assertEquals(.59f, intent.getFloatExtra(WorkspaceActivity.EXTRA_START_FRACTION, 0f), .001f)
         assertNull(shadowOf(host).nextStartedActivity)
@@ -1777,7 +1832,7 @@ class MainSessionTest {
         // 首条消息绑定后，同一位置恢复为工作台入口，不允许对已有会话清除选择。
         workspacePicker().assertDoesNotExist()
         rule.onNodeWithContentDescription(host.getString(R.string.workspace)).performClick()
-        assertEquals(root, shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT))
+        assertEquals(root, awaitWorkspaceIntent().getStringExtra(WorkspaceActivity.EXTRA_ROOT))
         host.selectWorkspace(null)
         assertEquals(root, host.ui.composerWorkspace)
     }

@@ -56,7 +56,9 @@ class WorkspaceRecreateTest {
     fun tearDown() = ActivityLifecycleMonitorRegistry.getInstance().removeLifecycleCallback(skipInstall)
 
     private fun launch(root: File): ActivityScenario<WorkspaceActivity> =
-        ActivityScenario.launch(WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), root.absolutePath))
+        ActivityScenario
+            .launch<WorkspaceActivity>(WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), root.absolutePath))
+            .onActivity { it.awaitWorkspaceStart() }
 
     private fun WorkspaceActivity.open(
         file: File,
@@ -87,7 +89,7 @@ class WorkspaceRecreateTest {
                 it.switchRoot(b)
                 it.open(file)
             }
-            scenario.recreate()
+            scenario.recreate().onActivity { it.awaitWorkspaceStart() }
             scenario.onActivity {
                 assertEquals(b, it.root)
                 assertEquals(file.absolutePath, it.activePage()?.subtitle())
@@ -111,7 +113,7 @@ class WorkspaceRecreateTest {
                 assertTrue(file.delete())
                 it.onFilesDeleted(file.absolutePath)
             }
-            scenario.recreate()
+            scenario.recreate().onActivity { it.awaitWorkspaceStart() }
             scenario.onActivity {
                 val page = it.activePage() as EditorPage
                 assertEquals(file.name, page.title)
@@ -139,7 +141,7 @@ class WorkspaceRecreateTest {
                 assertEquals(second.absolutePath, it.activePage()?.subtitle())
             }
             compose.onNode(hasSetTextAction()).performTextReplacement("# draft")
-            scenario.recreate()
+            scenario.recreate().onActivity { it.awaitWorkspaceStart() }
 
             // 上一张卡片退场时，其按钮仍在语义树里，但已禁用。
             fun action(label: String) = compose.onNode(hasText(label) and isEnabled())

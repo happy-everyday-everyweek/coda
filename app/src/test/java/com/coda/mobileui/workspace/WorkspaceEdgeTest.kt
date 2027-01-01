@@ -78,6 +78,7 @@ class WorkspaceEdgeTest {
         ReflectionHelpers.setField(host, "worker", worker)
         ReflectionHelpers.setField(host, "envState", 1)
         controller.create().start().resume()
+        host.awaitWorkspaceStart()
         worker.runAll()
         shadowOf(Looper.getMainLooper()).idle()
     }

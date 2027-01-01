@@ -40,6 +40,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
+internal fun WorkspaceActivity.awaitWorkspaceStart() {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+    while (!isFinishing && activePage() == null) {
+        check(System.nanoTime() < deadline) { "工作台未交付启动结果" }
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.yield()
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class WorkspaceRecoveryTest {
@@ -52,7 +61,10 @@ class WorkspaceRecoveryTest {
     private val host get() = controller.get()
     private val directory get() = File(host.noBackupFilesDir, "workspace-recovery")
 
-    private fun launch(state: Bundle? = null) {
+    private fun launch(
+        state: Bundle? = null,
+        waitForRoot: Boolean = true,
+    ) {
         val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), folder.root.absolutePath)
         controller = Robolectric.buildActivity(WorkspaceActivity::class.java, intent)
         worker = PausedExecutorService()
@@ -61,6 +73,7 @@ class WorkspaceRecoveryTest {
         ReflectionHelpers.setField(host, "workspaceIo", writes)
         ReflectionHelpers.setField(host, "envState", 1)
         controller.create(state).start().resume()
+        if (waitForRoot) host.awaitWorkspaceStart()
     }
 
     @After
@@ -80,6 +93,7 @@ class WorkspaceRecoveryTest {
     private fun restart(
         state: Bundle,
         deliverNow: Boolean = true,
+        waitForRoot: Boolean = true,
         beforeDelivery: () -> Unit = {},
     ) {
         val parcel = Parcel.obtain()
@@ -92,7 +106,7 @@ class WorkspaceRecoveryTest {
                 parcel.recycle()
             }
         destroy()
-        launch(restored)
+        launch(restored, waitForRoot)
         beforeDelivery()
         if (deliverNow) deliver()
     }
@@ -169,6 +183,7 @@ class WorkspaceRecoveryTest {
         ReflectionHelpers.setField(peer.get(), "worker", PausedExecutorService())
         ReflectionHelpers.setField(peer.get(), "envState", 1)
         peer.create().start().resume()
+        peer.get().awaitWorkspaceStart()
         try {
             io.runAll()
             assertTrue(snapshot.isFile)
@@ -255,7 +270,17 @@ class WorkspaceRecoveryTest {
                     }
                 }
             assertTrue(lockHeld.await(30, TimeUnit.SECONDS))
-            restart(saved, deliverNow = false)
+            restart(saved, deliverNow = false, waitForRoot = false)
+            val startupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+            while (!BackupTransaction.gate.hasQueuedThreads() && System.nanoTime() < startupDeadline) Thread.yield()
+            assertTrue(BackupTransaction.gate.hasQueuedThreads())
+            assertNull(host.activePage())
+            assertFalse(worker.runNext())
+            assertEquals("partial", sentinel.readText())
+            release.countDown()
+            blocker.get(30, TimeUnit.SECONDS)
+            host.awaitWorkspaceStart()
+            assertEquals("original", sentinel.readText())
             val restored = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
             assertEquals("改".repeat(55_000), restored.getString("text"))
             ReflectionHelpers.setField(host, "envState", 0)
@@ -267,13 +292,18 @@ class WorkspaceRecoveryTest {
                     sentinel.readText()
                 }, { seen = it })
             }
-            val install = pool.submit { worker.runAll() }
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-            while (!BackupTransaction.gate.hasQueuedThreads() && !install.isDone && System.nanoTime() < deadline) Thread.yield()
-            assertTrue(BackupTransaction.gate.hasQueuedThreads())
-            assertEquals("partial", sentinel.readText())
-            release.countDown()
-            blocker.get(30, TimeUnit.SECONDS)
+            // 首次检查通过后排队的安装仍必须重取门，覆盖另一轮被打断的导入。
+            val install =
+                BackupTransaction.withActiveProcess {
+                    assertTrue(BackupRollback.create(host, setOf(BackupCategory.NO_BACKUP)) is BackupRollback.Outcome.Created)
+                    sentinel.writeText("partial")
+                    val queued = pool.submit { worker.runAll() }
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+                    while (!BackupTransaction.gate.hasQueuedThreads() && !queued.isDone && System.nanoTime() < deadline) Thread.yield()
+                    assertTrue(BackupTransaction.gate.hasQueuedThreads())
+                    assertEquals("partial", sentinel.readText())
+                    queued
+                }
             install.get(30, TimeUnit.SECONDS)
             shadowOf(Looper.getMainLooper()).idle()
             deliver()
@@ -433,6 +463,24 @@ class WorkspaceRecoveryTest {
         assertEquals(3, WorkspaceTabs.load(host.root).first.size)
         restart(pending) { host.closePage(checkNotNull(host.activePage())) }
         assertEquals(listOf("saved-home", "saved"), WorkspaceTabs.load(host.root).first.map { it.id })
+    }
+
+    @Test
+    fun retryableRollbackFailureBlocksDirectRecreationBeforeAnyPageOrLinuxTask() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val blocked = File(ctx.filesDir, "blocked").apply { writeText("before") }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.USER_FILES)) is BackupRollback.Outcome.Created)
+        assertTrue(blocked.delete() && blocked.mkdir())
+        try {
+            launch(Bundle().apply { putString(WorkspaceActivity.EXTRA_ROOT, folder.root.absolutePath) })
+            assertTrue(host.isFinishing)
+            assertNull(host.activePage())
+            assertFalse(worker.runNext())
+            assertTrue(BackupRollback.isPendingRetryable(ctx))
+        } finally {
+            blocked.delete()
+            BackupRollback.discard(ctx)
+        }
     }
 
     @Test

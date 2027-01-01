@@ -42,6 +42,7 @@ class WorkspaceRestoreStateTest {
             val controller = Robolectric.buildActivity(WorkspaceActivity::class.java, intent).create()
             try {
                 val host = controller.get()
+                host.awaitWorkspaceStart()
                 assertTrue(path, host.isFinishing)
                 assertNull(host.activePage())
                 assertEquals("工作区目录无效或无法访问，请重新选择", ShadowToast.getTextOfLatestToast())
