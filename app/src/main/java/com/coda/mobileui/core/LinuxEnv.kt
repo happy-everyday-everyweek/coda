@@ -243,6 +243,22 @@ class LinuxEnv(
      */
     fun ensureReady(onProgress: (String) -> Unit = {}): Boolean = install(onProgress, ::extractRootfs, ::probe)
 
+    /**
+     * 工作台可能先于核心启动。只在独立入口取恢复门，直到同步解包和探测全部结束。
+     * 核心走 [ensureReady]：父线程已经持门并 join 装配线程，子线程不可再次取门。
+     */
+    internal fun ensureWorkspaceReady(
+        onProgress: (String) -> Unit,
+        extract: () -> Unit = ::extractRootfs,
+        probe: (LaunchPlan) -> Boolean = ::probe,
+    ): Boolean {
+        var ready = false
+        BackupRollback.withRecoveredSettings(ctx) {
+            ready = install(onProgress, extract, probe)
+        }
+        return ready
+    }
+
     internal fun install(
         onProgress: (String) -> Unit,
         extract: () -> Unit,

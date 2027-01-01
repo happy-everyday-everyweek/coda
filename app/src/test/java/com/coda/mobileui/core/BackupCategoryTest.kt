@@ -46,6 +46,21 @@ class BackupCategoryTest {
     }
 
     @Test
+    fun `workspace recovery is never a backup category but similarly named files remain eligible`() {
+        val path = "no-backup/workspace-recovery"
+        val selected = setOf(BackupCategory.NO_BACKUP)
+        for (name in listOf(path, "$path/", "$path/a.json", "$path/draft-1.tmp", "$path/nested/other")) {
+            assertNull(name, BackupCategory.of(name))
+            assertFalse(name, BackupCategory.shouldExport(name, BackupCategory.DEFAULT))
+            assertFalse(name, BackupCategory.shouldRestore(name, selected))
+        }
+        for (name in listOf("$path-other", "no-backup/keys/workspace-recovery", "no-backup/draft-1.tmp")) {
+            assertTrue(name, BackupCategory.shouldExport(name, selected))
+            assertTrue(name, BackupCategory.shouldRestore(name, selected))
+        }
+    }
+
+    @Test
     fun `Linux rootfs 单列一项而不是混在用户文件里`() {
         assertEquals(BackupCategory.ROOTFS, BackupCategory.of("files/linux/rootfs/bin/sh"))
         assertEquals(BackupCategory.USER_FILES, BackupCategory.of("files/workspaces/a.txt"))
