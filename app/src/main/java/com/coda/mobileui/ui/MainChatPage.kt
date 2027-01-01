@@ -46,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
@@ -56,6 +57,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -121,6 +123,7 @@ import com.coda.mobileui.R
 import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.ToolCall
 import com.coda.mobileui.ToolState
+import com.coda.mobileui.core.StreamProjection
 import com.coda.mobileui.core.ZMessage
 import com.coda.mobileui.core.ZPart
 import com.coda.mobileui.core.ZWorkflowKit
@@ -132,11 +135,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.WeakHashMap
 
 /** 发送模式条的几何：点列中心 x。 */
 private const val SEND_STRIP_DOT_CENTER_X_DP = 192f
@@ -325,14 +330,7 @@ internal fun MainChatList(
         remember(host.zc.messages, sid, isDemo) {
             if (isDemo) emptyList() else host.zc.messages.toList()
         }
-    val models =
-        remember(rows, sid) {
-            val occurrences = HashMap<String, Int>()
-            rows.map { message ->
-                val ordinal = occurrences.merge(message.id, 1, Int::plus)
-                ChatRow("message:$sid:$ordinal:${message.id}", message)
-            }
-        }
+    val models = remember(rows, sid) { chatRows(sid, rows) }
     val running = host.zc.running
     val activity by remember(rows, running, revision) {
         derivedStateOf {
@@ -344,7 +342,15 @@ internal fun MainChatList(
     val dots = activity
     val footer = dots?.takeIf { it.reasoningMessageId == null && !isDemo }
     var footerHeight by remember(sid, footer != null, LocalDensity.current) { mutableIntStateOf(0) }
-    MainChatFollow(listState, state, store.chatAutoScroll, footerHeight)
+    val owner = host.zc.liveStream
+    val model =
+        remember(models, sid, owner, todos.isNotEmpty(), footer != null) {
+            ChatListModel(sid, owner, models, todos.isNotEmpty(), footer != null)
+        }
+    // 在读取 rows 的同一层订阅请求号，避免 ACK 单独触发跟随时仍拿到旧模型。
+    MainChatFollow(listState, state, state.scrollToBottom, model, store.chatAutoScroll, footerHeight) {
+        host.zc.currentSessionId == sid && host.zc.liveStream === owner && store.chatAutoScroll
+    }
     // 思考行可能已经离屏。用列表收到的同一次指示器交接计时，不等 LazyColumn 再组合该行。
     var previousReasoningId by remember(host, sid, isDemo) { mutableStateOf<String?>(null) }
     SideEffect {
@@ -363,11 +369,11 @@ internal fun MainChatList(
             item(key = "demo-conversation", contentType = "demo") { MainDemoConversation(demo) }
         } else {
             items(
-                items = models,
+                items = model.rows,
                 key = { it.key },
-                contentType = { it.message.role },
-            ) { model ->
-                val message = model.message
+                contentType = { model.contentType(it.message.role) },
+            ) { row ->
+                val message = row.message
                 // 只有可见行读取自己的增量版本；长度和实例不变时跳过整行重组与 toString。
                 val dirty by remember(host, message.id) {
                     derivedStateOf {
@@ -392,10 +398,10 @@ internal fun MainChatList(
                 )
             }
             todos.takeIf { it.isNotEmpty() }?.let { todos ->
-                item(key = "todos", contentType = "todos") { MainTodoCard(todos) }
+                item(key = "todos", contentType = model.contentType("todos")) { MainTodoCard(todos) }
             }
             if (footer != null) {
-                item(key = "running-indicator", contentType = "running") {
+                item(key = "running-indicator", contentType = model.contentType("running")) {
                     MainRunningIndicator(
                         host,
                         state,
@@ -409,10 +415,58 @@ internal fun MainChatList(
     }
 }
 
-private data class ChatRow(
+internal data class ChatRow(
     val key: String,
     val message: ZMessage,
 )
+
+internal fun chatRows(
+    sid: String?,
+    rows: List<ZMessage>,
+): List<ChatRow> {
+    val occurrences = HashMap<String, Int>()
+    return rows.map { message ->
+        val ordinal = occurrences.merge(message.id, 1, Int::plus)
+        ChatRow("message:$sid:$ordinal:${message.id}", message)
+    }
+}
+
+/**
+ * 同样的行数和可见 key 也可能来自旧尾窗。用测量结果携带的 contentType 区分模型，
+ * 不要求离屏的目标行已经组合，也不把整个历史挂在可复用的布局槽上。
+ */
+internal class ChatListModel(
+    val sid: String?,
+    val owner: StreamProjection?,
+    val rows: List<ChatRow>,
+    val hasTodos: Boolean,
+    val hasFooter: Boolean,
+) {
+    private data class ContentType(
+        val stamp: Any,
+        val role: String,
+    )
+
+    private val stamp = Any()
+    private val count = rows.size + (if (hasTodos) 1 else 0) + (if (hasFooter) 1 else 0)
+    val lastUserKey = rows.lastOrNull { it.message.role == "user" }?.key
+
+    fun contentType(role: String): Any = ContentType(stamp, role)
+
+    private fun keyAt(index: Int): String? =
+        when {
+            index in rows.indices -> rows[index].key
+            hasTodos && index == rows.size -> "todos"
+            hasFooter && index == count - 1 -> "running-indicator"
+            else -> null
+        }
+
+    fun measuredBy(state: LazyListState): Boolean {
+        val layout = state.layoutInfo
+        return layout.totalItemsCount == count && layout.viewportSize.height > 0 && layout.visibleItemsInfo.isNotEmpty() &&
+            layout.visibleItemsInfo.all { it.key == keyAt(it.index) && (it.contentType as? ContentType)?.stamp === stamp }
+    }
+}
 
 private data class RowDelta(
     val text: StringBuilder?,
@@ -424,7 +478,12 @@ private data class RowDelta(
 private data class ChatFollowAnchor(
     val index: Int,
     val offset: Int,
-)
+) {
+    fun movedBack(state: LazyListState): Boolean {
+        val first = state.firstVisibleItemIndex
+        return first < index || (first == index && state.firstVisibleItemScrollOffset < offset)
+    }
+}
 
 private fun LazyListState.nearBottomAnchor(
     threshold: Int,
@@ -444,37 +503,106 @@ private fun LazyListState.nearBottomAnchor(
     return ChatFollowAnchor(firstVisibleItemIndex, firstVisibleItemScrollOffset)
 }
 
+// 离开聊天页会销毁 remember，回来时不能把旧请求发给新会话。仅在主线程记录离页时的序号，
+// 不持有 Activity、租约或消息；首次进入前刚发布的请求仍然有效。
+private val detachedScrolls = WeakHashMap<MainUiState, Int>()
+
+/** 每个请求号只建一次。模型可以追上发布或追加助手行，但不能换成另一条 user。 */
+internal class SentRowScroll(
+    model: ChatListModel,
+    state: LazyListState,
+) {
+    private val sid = model.sid
+    private var owner = model.owner
+    private var userKey = model.lastUserKey
+    private val origin = ChatFollowAnchor(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
+    val pending get() = owner != null
+
+    suspend fun awaitLayout(
+        model: ChatListModel,
+        state: LazyListState,
+    ): Boolean {
+        val key = model.lastUserKey
+        if (model.sid != sid || model.owner !== owner || (key != null && userKey != null && key != userKey)) return false
+        if (userKey == null) userKey = key
+        withFrameNanos { }
+        // 旧布局（甚至空布局）可能持续多帧。重组取消的是本轮等待，不是请求。
+        return snapshotFlow {
+            when {
+                state.isScrollInProgress && state.lastScrolledBackward -> false
+                state.layoutInfo.visibleItemsInfo.isNotEmpty() && origin.movedBack(state) -> false
+                key != null && model.measuredBy(state) && !state.isScrollInProgress -> true
+                else -> null
+            }
+        }.first { it != null } == true
+    }
+
+    fun cancel() {
+        owner = null
+    }
+
+    suspend fun perform(scrollToItem: suspend () -> Unit) {
+        if (!pending || userKey == null) return
+        scrollToItem()
+        currentCoroutineContext().ensureActive()
+        owner = null
+    }
+}
+
 @Suppress("FunctionName")
 @Composable
-private fun MainChatFollow(
+internal fun MainChatFollow(
     listState: LazyListState,
     state: MainUiState,
+    scroll: Int,
+    model: ChatListModel,
     autoScroll: Boolean,
     footerHeight: Int,
+    stillCurrent: () -> Boolean,
 ) {
     val threshold = with(LocalDensity.current) { 200.dp.roundToPx() }
-    var lastForcedScroll by remember { mutableIntStateOf(0) }
     val revision = state.revision
     val stream = state.streamRevision
     val follow = state.followRevision
-    val scroll = state.scrollToBottom
+    val detachedAt = remember(state) { detachedScrolls[state] ?: 0 }
+    DisposableEffect(state) {
+        onDispose { detachedScrolls[state] = state.scrollToBottom }
+    }
+    val request =
+        remember(state, scroll) {
+            if (scroll == detachedAt || model.sid == null || model.owner == null) {
+                null
+            } else {
+                SentRowScroll(model, listState)
+            }
+        }
     // 在新内容测量前取位置：正文只增长几行也足以把整个「正在生成」行推出视口。
     val anchor = remember(revision, stream, follow, scroll) { listState.nearBottomAnchor(threshold, footerHeight) }
-    LaunchedEffect(revision, stream, follow, scroll) {
-        if (!autoScroll) return@LaunchedEffect
-        val force = scroll != lastForcedScroll
-        lastForcedScroll = scroll
+    LaunchedEffect(revision, stream, follow, scroll, model, autoScroll) {
+        if (!autoScroll) {
+            request?.cancel()
+            return@LaunchedEffect
+        }
+        if (request != null && request.pending) {
+            if (!request.awaitLayout(model, listState) || !stillCurrent()) {
+                request.cancel()
+                return@LaunchedEffect
+            }
+            // 新版本已经写入但尚未重组，等下一轮拿到包含新尾项的模型。
+            if (state.scrollToBottom != scroll || state.revision != revision || state.streamRevision != stream ||
+                state.followRevision != follow
+            ) {
+                return@LaunchedEffect
+            }
+            request.perform { listState.scrollToItem(listState.layoutInfo.totalItemsCount - 1, Int.MAX_VALUE / 2) }
+            return@LaunchedEffect
+        }
         withFrameNanos { }
         val lastIndex = listState.layoutInfo.totalItemsCount - 1
         if (lastIndex < 0 || listState.isScrollInProgress) return@LaunchedEffect
-        if (!force) {
-            // 首次布局还没有旧锚点。等待布局期间若用户已上翻，也不能再拉回底部。
-            val before = anchor ?: listState.nearBottomAnchor(threshold, footerHeight) ?: return@LaunchedEffect
-            val first = listState.firstVisibleItemIndex
-            if (first < before.index || (first == before.index && listState.firstVisibleItemScrollOffset < before.offset)) {
-                return@LaunchedEffect
-            }
-        }
+        // 首次布局还没有旧锚点。等待布局期间若用户已上翻，也不能再拉回底部。
+        val before = anchor ?: listState.nearBottomAnchor(threshold, footerHeight) ?: return@LaunchedEffect
+        if (before.movedBack(listState)) return@LaunchedEffect
         // 超高流式行必须滚到末尾而不是滚到行首。
         listState.scrollToItem(lastIndex, Int.MAX_VALUE / 2)
     }
