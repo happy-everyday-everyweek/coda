@@ -56,11 +56,14 @@ Linux 上正常，问题只在 Android 上出现。
 修复写在内核自己的 SEA 构建里，位于 `kernel/zcode/apps/zcode-cli/packages/cli/scripts/`：
 `sea-android-bionic-fix.mjs` 负责写入，`build-sea.mjs` 在 postject 注入之后、签名之前调用它，
 且只对 `linux-arm64` 目标生效。它用一条跳转替换回调里的 `mov` 指令，跳到 `.text` 中的零填充区，
-在那段代码里用 `getauxval` 取 `AT_PHDR` 与 `AT_PHNUM`，并由程序头表首项的 `p_vaddr` 反推
-主程序基址，直接填出 `dl_phdr_info`，不再依赖遍历顺序。注入会把基础镜像内容整体后移一页，
-模块按入口地址换算落点，写入前逐项断言原始字节，基础镜像或布局变化会直接抛错，不会产出
-半成品二进制，重复执行则跳过。重建后 `tools/verify-sea-payload.py` 会确认跳板与修复代码
-确实写进了产物。
+用 `getauxval` 取 `AT_PHDR`（程序头表地址）和 `AT_PHNUM`（程序头数量），并由首项 `PT_PHDR`
+的 `p_vaddr` 反推主程序基址。回调将数量写入 `dl_phdr_info.dlpi_phnum`，作为遍历上限；
+`AT_PHENT` 是单项字节数，不能作为数量。
+
+注入会把基础镜像内容整体后移一页，模块按入口地址换算落点，写入前逐项断言原始字节。
+已有跳板时，完整匹配当前补丁则跳过；仅第二次调用误用 `AT_PHENT` 的旧版补丁可原位修正，
+其他不匹配则报错。`tools/verify-sea-payload.py` 只核对跳板和代码洞入口等结构，不能验证
+`getauxval` 参数或代替 Android 真机启动测试。
 
 ## 为什么目标名是 linux-arm64
 
