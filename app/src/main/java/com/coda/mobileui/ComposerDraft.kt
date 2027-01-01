@@ -9,6 +9,7 @@ import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import com.coda.mobileui.core.NewSessionRequest
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
@@ -125,17 +126,34 @@ internal class ComposerDraft(
                 text = boundedMainInputDraft(saved.getString("text"))
                 workspace = saved.getString("workspace")
                 awaitingPicker = saved.getBoolean("picker")
-                saved.getStringArrayList("files")?.forEach { encoded ->
-                    val file = JSONObject(encoded)
-                    attachments += Attachment(
-                        file.getString("id"),
-                        file.getString("localPath"),
-                        file.getString("filename"),
-                        file.getString("mimeType"),
-                        file.getLong("sizeBytes"),
-                    )
-                }
+                val handles: List<*> = saved.getStringArrayList("files").orEmpty()
+                attachments = handles.mapNotNull(::restoreAttachment)
             }
+
+        private fun restoreAttachment(encoded: Any?): Attachment? {
+            if (encoded !is String) return null
+            val file =
+                try {
+                    JSONObject(encoded)
+                } catch (_: JSONException) {
+                    return null
+                }
+            // Android 的 getString/getLong 会强制转换错误类型，只接受 save 写出的字符串和整数。
+            val size =
+                when (val bytes = file.opt("sizeBytes")) {
+                    is Int -> bytes.toLong()
+                    is Long -> bytes
+                    else -> return null
+                }
+            if (size < 0) return null
+            return Attachment(
+                file.opt("id") as? String ?: return null,
+                file.opt("localPath") as? String ?: return null,
+                file.opt("filename") as? String ?: return null,
+                file.opt("mimeType") as? String ?: return null,
+                size,
+            )
+        }
     }
 
     class Attachment(
