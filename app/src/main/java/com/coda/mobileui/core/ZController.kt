@@ -1,6 +1,9 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -9,12 +12,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -357,7 +367,12 @@ class ZController private constructor(
 
     /** 主线程持有的图片预览单飞表。解码/拼接在后台，完成后按 flight 身份发布。 */
     private val attachmentFlights = HashMap<Pair<String, String>, AttachmentFlight>()
-    private val attachmentCache = AttachmentByteCache(24 * 1024 * 1024)
+    private var attachmentCache = AttachmentByteCache(IMAGE_CACHE_BYTES)
+    private val previewSlots = Semaphore(2)
+    private val previewDecoder = Mutex()
+
+    @Volatile
+    private var previewEpoch = 0L
 
     private val listeners = CopyOnWriteArrayList<Listener>()
 
@@ -909,7 +924,10 @@ class ZController private constructor(
 
     private fun releaseSubscriptionOwner(owner: SubscriptionLease? = subscriptionLease) {
         // 空白草稿也可能有默认工作区的摘要，不得带到下一个订阅。
-        if (owner == null) return clearWorkflowRequest()
+        if (owner == null) {
+            resetImagePreviews()
+            return clearWorkflowRequest()
+        }
         owner.scheduled?.let(main::removeCallbacks)
         owner.pending = null
         owner.live.clear()
@@ -917,10 +935,13 @@ class ZController private constructor(
         if (subscriptionLease !== owner) return
         subscriptionLease = null
         clearWorkflowRequest()
-        failAttachmentFlights()
+        resetImagePreviews()
     }
 
-    private fun failAttachmentFlights() {
+    private fun resetImagePreviews() {
+        // 重新订阅可能复用 sid、runtime.generation 甚至 switch token；缓存也必须跟着租约换代。
+        previewEpoch++
+        attachmentCache = AttachmentByteCache(IMAGE_CACHE_BYTES)
         val flights = attachmentFlights.values.toList()
         attachmentFlights.clear()
         for (flight in flights) {
@@ -1090,6 +1111,7 @@ class ZController private constructor(
     /** 非空历史只在后台解析。发布前仍需校验 owner 和请求序号；空历史无需调度。 */
     private fun parseHistory(
         root: JSONObject,
+        sessionId: String,
         prior: List<ZMessage>? = null,
         done: (MutableList<ZMessage>?) -> Unit,
     ) {
@@ -1099,7 +1121,7 @@ class ZController private constructor(
         if (!Bg.tryRun {
                 val parsed =
                     runCatching {
-                        val rows = ZParse.parseMessages(root)
+                        val rows = ZParse.parseMessages(root, sessionId)
                         if (rows.size != array.length()) {
                             null
                         } else if (prior == null) {
@@ -1189,7 +1211,7 @@ class ZController private constructor(
             // 解析也可能跨过下一轮的 started / terminal；旧快照不能最后写回 running。
             val pending = EventBuffer(maxOf(owner.eventSeq, seq))
             owner.pending = pending
-            parseHistory(root) { list ->
+            parseHistory(root, sessionId = owner.sessionId) { list ->
                 if (!owns(owner) || serial != owner.sequence) return@parseHistory
                 owner.pending = null
                 owner.refreshing = false
@@ -1241,7 +1263,7 @@ class ZController private constructor(
         runtime.call("session/messages", params, 30_000L) { ok, body ->
             if (!owns(owner) || owner.sequence != serial) return@call
             // 已发布的 messages 不原地修改，后台可以安全复用旧前缀。
-            parseHistory(if (ok) body else JSONObject(), if (full) null else messages) { merged ->
+            parseHistory(if (ok) body else JSONObject(), owner.sessionId, if (full) null else messages) { merged ->
                 if (!owns(owner) || owner.sequence != serial) return@parseHistory
                 owner.refreshing = false
                 if (merged == null && !full) {
@@ -1480,7 +1502,7 @@ class ZController private constructor(
         cb: (List<ZMessage>?) -> Unit,
     ) {
         runtime.call("session/messages", JSONObject().put("sessionId", childSessionId)) { ok, body ->
-            if (ok) parseHistory(body, done = cb) else cb(null)
+            if (ok) parseHistory(body, sessionId = childSessionId, done = cb) else cb(null)
         }
     }
 
@@ -2390,7 +2412,7 @@ class ZController private constructor(
                 cb?.invoke(false, "订阅返回的会话或投递方式不匹配")
             } else {
                 owner.eventSeq = snapshot.eventSeq()
-                parseHistory(snapshot) { history ->
+                parseHistory(snapshot, sessionId = sessionId) { history ->
                     if (!owns(owner)) {
                         releaseSubscriptionOwner(owner)
                         cb?.invoke(false, null)
@@ -2630,6 +2652,88 @@ class ZController private constructor(
         }
     }
 
+    /** 两个预览入口共同使用的轻量 UI 身份。不能只按 sid/url remember：同路径多轮、离线转在线都会命中旧值。 */
+    @androidx.annotation.MainThread
+    internal fun imagePreviewKey(file: ZPart.FilePart): ImagePreviewKey? {
+        val sid = currentSessionId ?: return null
+        val token = switchGuard.currentToken()
+        if (file.sessionId != sid || !switchGuard.accepts(token, sid) || (!cacheOnly && liveOwner(sid) == null)) return null
+        val source = file.imageSource ?: return null
+        val identity =
+            when (source) {
+                is ImageSource.Artifact -> source.ref
+                is ImageSource.Inline -> source.id
+                is ImageSource.Local -> source.path
+            }
+        val fallback = (source as? ImageSource.Artifact)?.fallback?.id
+        return ImagePreviewKey(sid, runtime.generation, token, previewEpoch, cacheOnly, file.messageId, file.partIndex, identity, fallback)
+    }
+
+    /** 在主线程 LaunchedEffect 中调用。页面退出即取消；分页和完整解码后都要复核租约。 */
+    @androidx.annotation.MainThread
+    internal suspend fun loadImagePreview(
+        file: ZPart.FilePart,
+        key: ImagePreviewKey,
+        targetPx: Int,
+    ): Bitmap? =
+        previewSlots.withPermit {
+            currentCoroutineContext().ensureActive()
+            if (targetPx <= 0 || key != imagePreviewKey(file)) return@withPermit null
+            val source = file.imageSource ?: return@withPermit null
+            if (!containsImage(key, source)) return@withPermit null
+            val artifact =
+                if (source is ImageSource.Artifact && !key.cacheOnly) {
+                    suspendCancellableCoroutine<ByteArray?> { continuation ->
+                        val cancel = readAttachment(source.ref) { ok, bytes -> continuation.resume(bytes.takeIf { ok }) }
+                        continuation.invokeOnCancellation { cancel() }
+                    }
+                } else {
+                    null
+                }
+            // 两个在途请求共享 artifact 单飞；解码串行，避免两份大图和内联 base64 临时数组同时分配。
+            previewDecoder.withLock {
+                currentCoroutineContext().ensureActive()
+                if (key != imagePreviewKey(file)) return@withLock null
+                val inline =
+                    when (source) {
+                        is ImageSource.Inline -> source
+                        is ImageSource.Artifact -> source.fallback
+                        is ImageSource.Local -> null
+                    }
+                val cacheKey = inline?.let { key.sid to it.id }
+                val cached = cacheKey?.let { attachmentCache[it] }
+                var decoded: ByteArray? = null
+                val bitmap =
+                    withContext(Dispatchers.IO) {
+                        // 同会话 artifact 也可能已清理或损坏；只回退快照内容，不重读可能被覆盖的原路径。
+                        if (artifact != null) decodeImagePreview(artifact, null, targetPx)?.let { return@withContext it }
+                        if (source is ImageSource.Local) return@withContext decodeImagePreview(null, source.path, targetPx)
+                        if (inline == null) return@withContext null
+                        val bytes =
+                            cached ?: decodeInlineImage(inline) {
+                                key.epoch == previewEpoch && key.generation == runtime.generation && switchGuard.isCurrent(key.token)
+                            }?.also { decoded = it } ?: return@withContext null
+                        decodeImagePreview(bytes, null, targetPx)
+                    } ?: return@withLock null
+                currentCoroutineContext().ensureActive()
+                if (key != imagePreviewKey(file) || !containsImage(key, source)) {
+                    bitmap.recycle()
+                    return@withLock null
+                }
+                if (cacheKey != null) decoded?.let { attachmentCache[cacheKey] = it }
+                bitmap
+            }
+        }
+
+    // 同一租约内全量/尾窗也可能替换同一条消息；只发布仍在展示的来源。
+    private fun containsImage(
+        key: ImagePreviewKey,
+        source: ImageSource,
+    ): Boolean =
+        messages.asReversed().any { row ->
+            row.id == key.messageId && row.parts.any { it is ZPart.FilePart && it.partIndex == key.partIndex && it.imageSource == source }
+        }
+
     /**
      * 读取会话附件内容（v4/attachment/read 分块拼接）。
      * 用于消息里图片附件的预览；回调在主线程，bytes 为 null 表示失败。
@@ -2641,7 +2745,10 @@ class ZController private constructor(
     ): () -> Unit {
         val sid = currentSessionId
         val owner = liveOwner(sid)
-        if (sid == null || ref.isBlank() || owner == null) {
+        // 保留旧的不带路径的 opaque ref；带 authority/path 的必须精确匹配当前 sid。
+        if (sid == null || owner == null || !ref.isArtifactUrl() ||
+            (ref.substringAfter("://").contains("/") && !ref.isSessionArtifact(sid))
+        ) {
             cb(false, null)
             return {}
         }
@@ -2658,15 +2765,17 @@ class ZController private constructor(
             main.postDelayed(flight.timeout, ATTACHMENT_READ_TIMEOUT_MS)
             flight.handle =
                 AttachmentReader.read(
-                    fetch = { offset, limit, onPage -> fetchAttachmentPage(sid, ref, offset, limit, onPage) },
+                    fetch = { offset, limit, onPage ->
+                        if (owns(owner)) fetchAttachmentPage(sid, ref, offset, limit, onPage) else onPage(AttachmentPage.Failed)
+                    },
                     done = { bytes ->
                         post {
                             if (attachmentFlights[key] !== flight) return@post
                             attachmentFlights.remove(key)
                             main.removeCallbacks(flight.timeout)
-                            if (bytes != null && owns(owner)) attachmentCache[key] = bytes
+                            if (bytes != null && liveOwner(sid) === owner) attachmentCache[key] = bytes
                             for (callback in flight.waiters) {
-                                val data = bytes?.takeIf { owns(owner) }
+                                val data = bytes?.takeIf { liveOwner(sid) === owner }
                                 runCatching { callback(data != null, data) }
                             }
                             flight.waiters.clear()
@@ -3163,6 +3272,119 @@ object SendModes {
             "plan" -> 2
             else -> 1
         }
+}
+
+internal data class ImagePreviewKey(
+    val sid: String,
+    val generation: Long,
+    val token: Long,
+    val epoch: Long,
+    val cacheOnly: Boolean,
+    val messageId: String,
+    val partIndex: Int,
+    val identity: String,
+    val fallback: String?,
+)
+
+private const val IMAGE_CACHE_BYTES = 24 * 1024 * 1024
+private const val MAX_INLINE_BYTES = 15 * 1024 * 1024
+private const val MAX_PREVIEW_EDGE = 2048
+private const val MAX_PREVIEW_PIXELS = MAX_PREVIEW_EDGE * MAX_PREVIEW_EDGE
+
+/** 拒绝非法字符、段中 padding、截断与超限。分块解码，避免对整个 url 做 substring/toByteArray。 */
+private suspend fun decodeInlineImage(
+    source: ImageSource.Inline,
+    current: () -> Boolean,
+): ByteArray? {
+    val url = source.url
+    val count = url.length - source.offset
+    if (count <= 0 || count % 4 != 0) return null
+    val padding =
+        if (url.endsWith("==")) {
+            2
+        } else if (url.endsWith("=")) {
+            1
+        } else {
+            0
+        }
+    val size = count / 4 * 3 - padding
+    if (size !in 1..MAX_INLINE_BYTES) return null
+    if (!current()) return null
+    val result =
+        try {
+            ByteArray(size)
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
+    var written = 0
+    val decoder = Base64.getDecoder()
+    for (start in source.offset until url.length step IMAGE_CHUNK_CHARS) {
+        currentCoroutineContext().ensureActive()
+        if (!current()) return null
+        val end = minOf(start + IMAGE_CHUNK_CHARS, url.length)
+        val chunk =
+            try {
+                decoder.decode(url.substring(start, end))
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+        if (chunk.size != minOf(IMAGE_CHUNK_CHARS / 4 * 3, size - written)) return null
+        chunk.copyInto(result, written)
+        written += chunk.size
+    }
+    return result.takeIf { written == size }
+}
+
+/** 以实际图片头为准，先卡源图（64 Mi 像素）再卡目标；长条图、取整和乘法溢出都要考虑。 */
+internal fun previewSampleSize(
+    width: Int,
+    height: Int,
+    targetPx: Int,
+): Int? {
+    if (targetPx <= 0 || width !in 1..32768 || height !in 1..32768 || width.toLong() * height > 64L * 1024 * 1024) return null
+    val edge = (targetPx.coerceAtMost(MAX_PREVIEW_EDGE) * 2).coerceAtMost(MAX_PREVIEW_EDGE)
+    var sample = 1
+    while (maxOf(width, height) > edge * sample) sample *= 2
+    return sample
+}
+
+private suspend fun decodeImagePreview(
+    bytes: ByteArray?,
+    path: String?,
+    targetPx: Int,
+): Bitmap? {
+    currentCoroutineContext().ensureActive()
+    if (bytes == null && path == null) return null
+
+    fun decode(options: BitmapFactory.Options): Bitmap? =
+        if (bytes != null) {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } else {
+            BitmapFactory.decodeFile(path, options)
+        }
+    return try {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        decode(options)
+        options.inSampleSize = previewSampleSize(options.outWidth, options.outHeight, targetPx) ?: return null
+        options.inJustDecodeBounds = false
+        options.inScaled = false
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888
+        options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        currentCoroutineContext().ensureActive()
+        val bitmap = decode(options) ?: return null
+        if (bitmap.allocationByteCount > MAX_PREVIEW_PIXELS * 4) {
+            bitmap.recycle()
+            null
+        } else {
+            bitmap
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: RuntimeException) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
 }
 
 private const val TAIL_ROWS = 32
