@@ -2,7 +2,11 @@ package com.coda.mobileui.core
 
 import android.content.Context
 import androidx.annotation.WorkerThread
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 
 /**
  * OAuth 授权登录。
@@ -466,7 +470,15 @@ object OAuthLogin {
         // 插件按自家前缀注册模型；网关里同时挂着别家账号时不能全收。
         // 归属按最长前缀判定：`trae-` 是 `traework-` 的前缀，只判 startsWith 会互相吞并。
         val prefixes = OAuthProviders.all.map { it.id to OAuthProviders.modelPrefix(it) }
-        val mine = raw.filter { OAuthProviders.ownerOf(it, prefixes) == provider.id }
+        return filterModelsForProvider(raw, provider.id, prefixes)
+    }
+
+    internal fun filterModelsForProvider(
+        raw: List<String>,
+        providerId: String,
+        prefixes: List<Pair<String, String>>,
+    ): List<String> {
+        val mine = raw.filter { OAuthProviders.ownerOf(it, prefixes) == providerId }
         if (mine.isNotEmpty()) return mine
         // 有些插件本来就不带前缀。但要先确认网关里这批名字不是别家的：
         // 只要有一条命中某家的前缀，就宁可返回空，也不要把别家模型写进这条配置。
@@ -742,6 +754,90 @@ object OAuthLogin {
         return changed
     }
 
+    private const val STARTUP_MODEL_REFRESH_BUDGET_MS = 3_000L
+    private const val STARTUP_MODEL_REQUEST_TIMEOUT_MS = 2_000L
+
+    // 只供启动对账使用，不缩短手动登录/轮询时限；复用客户端，同步请求不另起任务。
+    private val startupClient by lazy {
+        OkHttpClient
+            .Builder()
+            .proxy(Proxy.NO_PROXY)
+            .followRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    /** 连接和每次读取分别限时仍挡不住持续慢速回包，按整次调用的截止时间取消。 */
+    internal fun requestStartupModels(
+        baseUrl: String,
+        key: String,
+        timeoutMillis: Long,
+    ): List<String>? {
+        if (timeoutMillis <= 0L) return null
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+        return try {
+            val request =
+                Request
+                    .Builder()
+                    .url("$baseUrl/v1/models")
+                    .header("Authorization", "Bearer $key")
+                    .header("Connection", "close")
+                    .build()
+            val call = startupClient.newCall(request)
+            if (System.nanoTime() >= deadline) return null
+            call.timeout().deadlineNanoTime(deadline)
+            call.execute().use { response ->
+                if (!response.isSuccessful) return null
+                readModelIds(JSONObject(response.body?.string() ?: return null))
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "启动模型请求失败，保留原值：${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun startupModelsForGateway(
+        workBuddy: Boolean,
+        timeoutMillis: Long,
+    ): List<String>? {
+        if (workBuddy) {
+            if (!WorkBuddyGateway.isRunning) return null
+            return requestStartupModels(WorkBuddyGateway.baseUrl(), WorkBuddyGateway.apiKey(), timeoutMillis)
+        }
+        if (!ProxyHost.isRunning) return null
+        return requestStartupModels(ProxyHost.baseUrl(), ProxyHost.clientKey(), timeoutMillis)
+    }
+
+    /** 每个运行中的网关只取一次原始清单；失败不影响另一个网关，超时不采纳迟到结果。 */
+    internal fun collectStartupModelUpdates(
+        providers: List<ProviderStore.Provider>,
+        fetch: (workBuddy: Boolean, timeoutMillis: Long) -> List<String>?,
+        clockMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+        budgetMillis: Long = STARTUP_MODEL_REFRESH_BUDGET_MS,
+    ): Map<String, List<String>> {
+        val deadline = clockMillis() + budgetMillis
+        val oauth = providers.filter { it.kind == ProviderStore.ProviderKind.LLM && OAuthProviders.byId(it.id) != null }
+        if (oauth.isEmpty()) return emptyMap()
+        val allPrefixes = OAuthProviders.all.map { it.id to OAuthProviders.modelPrefix(it) }
+        val live = mutableMapOf<String, List<String>>()
+        for ((workBuddy, grouped) in oauth.groupBy { OAuthProviders.usesWorkBuddyGateway(it.id) }) {
+            val start = clockMillis()
+            val timeout = minOf(STARTUP_MODEL_REQUEST_TIMEOUT_MS, deadline - start)
+            if (timeout <= 0L) break
+            val raw = fetch(workBuddy, timeout) ?: continue
+            if (clockMillis() - start >= timeout) continue
+            for (p in grouped) {
+                val provider = OAuthProviders.byId(p.id) ?: continue
+                val models = filterModelsForProvider(raw, p.id, allPrefixes)
+                if (clockMillis() >= deadline) return live
+                if (needsModelRefresh(p.models, models, OAuthProviders.modelPrefix(provider), allPrefixes)) {
+                    live[p.id] = models.distinct()
+                }
+            }
+        }
+        return live
+    }
+
     /**
      * 把网关上此刻真实可用的模型回填进 ProviderStore。
      *
@@ -749,29 +845,12 @@ object OAuthLogin {
      * 会是空数组；之后不刷新，内核的 modelConfigRules 里就永远没有这家供应商的模型，
      * 面板表现就是「供应商在、模型列表空」。手动兼容供应商不受影响。
      *
-     * 只回填空模型列表，已有列表不覆盖：用户可能手动改过名字/顺序。
+     * 只回填空清单或纠正历史串号，已有的本家列表不覆盖：用户可能手动改过名字/顺序。
      * 返回被回填的供应商数量。
      */
     private fun refreshStoredModels(ctx: Context): Int {
-        val list = ProviderStore.load(ctx)
-        // 锁外只做 HTTP 与判定，收集「该改成什么」；回写在锁内基于最新数据做字段级合并。
-        val live = mutableMapOf<String, List<String>>()
-        for (p in list) {
-            if (p.kind != ProviderStore.ProviderKind.LLM) continue
-            val provider = OAuthProviders.byId(p.id) ?: continue
-            val models = modelsFor(ctx, provider)
-            if (models.isEmpty()) continue
-            val prefix = OAuthProviders.modelPrefix(provider)
-            // 两种要修：空清单；以及历史串号留下的「别家前缀」清单。
-            // 后者是真实踩过的坑：两个网关同时在跑时，旧 models() 永远问 CodeBuddy，
-            // 于是 Cursor/ZCode 的配置里存了一批 cb- 开头的模型，内核一条也注册不上。
-            // 传入全部前缀按最长归属判（OCR #820）：嵌套前缀（workbuddy- 与
-            // workbuddy-ai-）互相污染时 startsWith 全部误判为匹配。
-            val allPrefixes = OAuthProviders.all.map { it.id to OAuthProviders.modelPrefix(it) }
-            if (needsModelRefresh(p.models, models, prefix, allPrefixes)) {
-                live[p.id] = models.distinct()
-            }
-        }
+        // HTTP 不持有 ProviderStore 锁；恢复/备份 gate 仍覆盖读取、请求和字段级合并。
+        val live = collectStartupModelUpdates(ProviderStore.load(ctx), ::startupModelsForGateway)
         if (live.isEmpty()) return 0
         var changed = 0
         // 整份快照回写会覆盖刷新期间 save()/ensureStoredGateways() 的改动（#318）。

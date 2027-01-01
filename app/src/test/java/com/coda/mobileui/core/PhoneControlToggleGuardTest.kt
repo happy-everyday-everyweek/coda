@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Modifier
@@ -40,5 +41,16 @@ class PhoneControlToggleGuardTest {
     ) {
         val method = PhoneControl::class.java.getDeclaredMethod(name, *types)
         assertTrue("$name 必须整体进入 @Synchronized 临界区", Modifier.isSynchronized(method.modifiers))
+    }
+
+    @Test
+    fun missingOrUnreadableConfigIsRetryableWithoutCallingItMismatch() {
+        assertEquals(PhoneControl.PairingCheck.UNVERIFIABLE, PhoneControl.classifyPairedConfig(null, "token"))
+    }
+
+    @Test
+    fun validConfigMismatchIsConfirmed() {
+        val root = org.json.JSONObject().put("mcp", org.json.JSONObject())
+        assertEquals(PhoneControl.PairingCheck.MISMATCH, PhoneControl.classifyPairedConfig(root, "token"))
     }
 }

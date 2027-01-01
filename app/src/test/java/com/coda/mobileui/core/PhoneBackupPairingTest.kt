@@ -1,8 +1,11 @@
 package com.coda.mobileui.core
 
+import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -17,11 +20,15 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = Application::class)
 class PhoneBackupPairingTest {
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
 
@@ -37,6 +44,128 @@ class PhoneBackupPairingTest {
             .clear()
             .commit()
         PhoneControl.configFile(ctx).delete()
+    }
+
+    private fun startPairedPhone() {
+        localPhone(cliConfig("local"))
+        PhoneControl.startIfEnabled(ctx)
+        assertTrue(PhoneControl.isServerRunning())
+    }
+
+    private fun assertRetryableStartup(context: Context = ctx) {
+        val prefs = ctx.getSharedPreferences(PhoneControl.PREFS, Context.MODE_PRIVATE)
+        val before = prefs.all
+        val file = PhoneControl.configFile(ctx)
+        val files = file.parentFile!!.listFiles()!!.associate { it.name to it.readText() }
+
+        PhoneControl.startIfEnabled(context)
+
+        assertFalse(PhoneControl.isServerRunning())
+        assertEquals(before, prefs.all)
+        assertEquals(files, file.parentFile!!.listFiles()!!.associate { it.name to it.readText() })
+        assertTrue(PhoneControl.statusText(ctx).contains("重试"))
+    }
+
+    @Test
+    fun `startup missing config stops service but keeps enabled pairing for retry`() {
+        startPairedPhone()
+        assertTrue(PhoneControl.configFile(ctx).delete())
+        assertRetryableStartup()
+        assertRetryableStartup()
+        assertFalse(PhoneControl.configFile(ctx).exists())
+    }
+
+    @Test
+    fun `startup config access exception stops service without invalidating pairing`() {
+        startPairedPhone()
+        val unavailable =
+            object : ContextWrapper(ctx) {
+                override fun getFilesDir(): File = throw IOException("storage unavailable")
+            }
+        assertRetryableStartup(unavailable)
+        PhoneControl.startIfEnabled(ctx)
+        assertTrue(PhoneControl.isServerRunning())
+    }
+
+    @Test
+    fun `bad JSON is left untouched until the complete pair can be verified again`() {
+        startPairedPhone()
+        val file = PhoneControl.configFile(ctx)
+        file.writeText("{not-json")
+        assertRetryableStartup()
+        file.writeText(cliConfig("local"))
+        PhoneControl.startIfEnabled(ctx)
+        assertTrue(PhoneControl.isServerRunning())
+        assertFalse(PhoneControl.statusText(ctx).contains("重试"))
+    }
+
+    @Test
+    fun `startup rechecks recovered config and removes only confirmed mismatch`() {
+        startPairedPhone()
+        val file = PhoneControl.configFile(ctx)
+        file.writeText("")
+        assertRetryableStartup()
+        val mismatch = JSONObject(cliConfig("different")).put("other", 7)
+        file.writeText(mismatch.toString())
+
+        PhoneControl.startIfEnabled(ctx)
+
+        assertFalse(PhoneControl.isEnabled(ctx))
+        assertNull(ctx.getSharedPreferences(PhoneControl.PREFS, Context.MODE_PRIVATE).getString("token", null))
+        assertFalse(PhoneControl.isServerRunning())
+        val root = JSONObject(file.readText())
+        assertFalse(root.getJSONObject("mcp").getJSONObject("servers").has("coda-mobile"))
+        assertEquals(7, root.getInt("other"))
+    }
+
+    @Test
+    fun `a matching token alone cannot keep a misconfigured listener running`() {
+        startPairedPhone()
+        PhoneControl.configFile(ctx).writeText(cliConfig("local").replace("/mcp", "/wrong"))
+        PhoneControl.startIfEnabled(ctx)
+        assertFalse(PhoneControl.isServerRunning())
+        assertFalse(PhoneControl.isEnabled(ctx))
+    }
+
+    @Test
+    fun `explicit disable racing retry cannot leave a listener running`() {
+        localPhone(null)
+        assertRetryableStartup()
+        PhoneControl.configFile(ctx).writeText(cliConfig("local"))
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val disabling = CountDownLatch(1)
+        val watched =
+            object : ContextWrapper(ctx) {
+                override fun getFilesDir(): File {
+                    reading.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return super.getFilesDir()
+                }
+            }
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val retry = workers.submit { PhoneControl.startIfEnabled(watched) }
+            assertTrue(reading.await(5, TimeUnit.SECONDS))
+            val disable =
+                workers.submit<String?> {
+                    disabling.countDown()
+                    PhoneControl.applyEnabled(ctx, false)
+                }
+            assertTrue(disabling.await(5, TimeUnit.SECONDS))
+            assertFalse(disable.isDone)
+            release.countDown()
+            retry.get(5, TimeUnit.SECONDS)
+            assertNull(disable.get(5, TimeUnit.SECONDS))
+            PhoneControl.startIfEnabled(ctx)
+            assertFalse(PhoneControl.isEnabled(ctx))
+            assertFalse(PhoneControl.isServerRunning())
+            assertFalse(PhoneControl.configFile(ctx).readText().contains("coda-mobile"))
+        } finally {
+            release.countDown()
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test
