@@ -122,6 +122,26 @@ class WorkspaceLinuxGateTest {
     }
 
     @Test
+    fun `workspace retries probes without extracting and core repairs bootstrap inside the parent gate`() {
+        assertFalse(linux.ensureWorkspaceReady({}, ::extract) { false })
+        val user = File(linux.rootfs, "user").apply { writeText("keep") }
+        assertTrue(linux.ensureWorkspaceReady({}, { error("already extracted") }) { BackupTransaction.gate.isHeldByCurrentThread })
+        val loader = File(linux.home, "bin/loader")
+        val expected = loader.inputStream().use { it.payloadFingerprint() }
+        assertTrue(loader.delete())
+        val ready =
+            executor.submit<Pair<Boolean, Boolean>> {
+                BackupTransaction.withActiveProcess {
+                    prepareRuntimeFiles({ true }) { LinuxEnv(ctx).ensureReady() }
+                }
+            }
+        assertEquals(true to true, ready.get(timeout, TimeUnit.SECONDS))
+        assertEquals(expected, loader.inputStream().use { it.payloadFingerprint() })
+        assertTrue(File(linux.home, ".bootstrap").isFile)
+        assertEquals("keep", user.readText())
+    }
+
+    @Test
     fun `queued terminal launch has to reacquire the active gate when the worker actually runs`() {
         val host = Robolectric.buildActivity(WorkspaceActivity::class.java).get()
         val io = PausedExecutorService()

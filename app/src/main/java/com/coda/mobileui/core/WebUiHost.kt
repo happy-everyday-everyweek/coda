@@ -1119,7 +1119,10 @@ object WebUiHost {
             return true
         }
 
-        fun fail(t: Throwable, fallback: String) {
+        fun fail(
+            t: Throwable,
+            fallback: String,
+        ) {
             respond { host.respondJson(output, JSONObject().put("error", t.message ?: fallback), 502) }
         }
 

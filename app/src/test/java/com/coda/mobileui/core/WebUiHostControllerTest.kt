@@ -2,6 +2,7 @@ package com.coda.mobileui.core
 
 import android.app.Application
 import android.content.Context
+import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import org.json.JSONArray
@@ -52,11 +53,17 @@ class WebUiHostControllerTest {
         val process =
             object : Process() {
                 override fun getOutputStream() = pipe
+
                 override fun getInputStream() = ByteArrayInputStream(byteArrayOf())
+
                 override fun getErrorStream() = inputStream
+
                 override fun isAlive() = true
+
                 override fun exitValue() = throw IllegalThreadStateException()
+
                 override fun waitFor() = 0
+
                 override fun destroy() = Unit
             }
         with(controller.runtime) {
@@ -84,7 +91,9 @@ class WebUiHostControllerTest {
         // 首次 RPC 之前写队列尚未创建，正好验证 HTTP 线程没有抢跑。
         val queue = runtime.field("writeQueue").get(runtime) as ThreadPoolExecutor?
         queue?.submit {}?.get(5, TimeUnit.SECONDS)
-        return pipe.toString().lineSequence()
+        return pipe
+            .toString()
+            .lineSequence()
             .filter { it.isNotBlank() }
             .map { JSONObject(it) }
             .filter { it.getString("method") == method }
@@ -124,8 +133,11 @@ class WebUiHostControllerTest {
         val socket =
             object : Socket() {
                 override fun setSoTimeout(timeout: Int) = Unit
+
                 override fun getInputStream() = request.byteInputStream()
+
                 override fun getOutputStream() = output
+
                 override fun close() = response.run()
             }
         val worker =
@@ -167,12 +179,12 @@ class WebUiHostControllerTest {
         controller.openSession("A", null)
         reply(frames("session/read").single(), "A")
         main.idle()
-        controller.openSession("B", null)
-        val b = frames("session/read").last()
         val response = post("send", """{"text":"hello"}""")
         assertTrue(frames("session/send").isEmpty())
-        // B 的快照紧跟在 send 之后入队；如果拆成两次派发，将会拿到 B 的模型。
-        reply(b, "B")
+        // openSession 在发起时就撤销 A 的租约。把切换本身排在 send 后，拆成两次派发就会丢失 A。
+        Handler(Looper.getMainLooper()).post { controller.openSession("B", null) }
+        main.idle()
+        reply(frames("session/read").last(), "B")
         main.idle()
         assertEquals("B", controller.currentSessionId)
         assertEquals("model-B", controller.currentModel?.second)
@@ -184,6 +196,29 @@ class WebUiHostControllerTest {
         main.idle()
         assertTrue(response.get(5, TimeUnit.SECONDS).contains("\"ok\":true"))
         assertSame(Looper.getMainLooper(), writes.submittedOn)
+        assertFalse(controller.running)
+    }
+
+    @Test
+    fun `send cannot use retired A or drift to B when the switch is already pending`() {
+        controller.openSession("A", null)
+        reply(frames("session/read").single(), "A")
+        main.idle()
+        controller.openSession("B", null)
+        val b = frames("session/read").last()
+        assertEquals("A", controller.currentSessionId)
+        assertFalse(controller.hasLiveOwner)
+        val response = post("send", """{"text":"hello"}""")
+        assertTrue(frames("session/send").isEmpty())
+        reply(b, "B")
+        main.idle()
+        val result = response.get(5, TimeUnit.SECONDS)
+        assertTrue(result.startsWith("HTTP/1.1 502"))
+        assertTrue(result.contains("会话未就绪或已切换"))
+        assertSame(Looper.getMainLooper(), writes.submittedOn)
+        assertTrue(frames("session/send").isEmpty())
+        assertEquals("B", controller.currentSessionId)
+        assertTrue(controller.hasLiveOwner)
         assertFalse(controller.running)
     }
 
