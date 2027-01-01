@@ -228,6 +228,7 @@ internal class WorkspaceBackDrag(
     private var peak = x
     private var previous = x
     private var previousTime = 0L
+    private var lastHorizontalTime = 0L
     private var velocity = 0f
 
     enum class Result { Pass, Cancel, Take, Commit }
@@ -242,9 +243,13 @@ internal class WorkspaceBackDrag(
         val dy = nowY - y
         if (WorkspaceGesturePolicy.rejected(WorkspaceGesturePolicy.Edge.Left, dx, dy, slop)) return Result.Cancel
         // 最后一次 MOVE → UP 也可能反向；不能沿用只统计到 MOVE 的整段平均速度。
-        if (previous != nowX || time - previousTime > 100L) {
+        // 纯纵向抖动仍是下次测速的起点，但不能给上一次横向速度续期。
+        if (previous != nowX) {
             val speed = 1000f * (nowX - previous) / (time - previousTime).coerceAtLeast(1L)
             velocity = speed.coerceIn(-maxVelocity.toFloat(), maxVelocity.toFloat())
+            lastHorizontalTime = time
+        } else if (time - lastHorizontalTime > 100L) {
+            velocity = 0f
         }
         previous = nowX
         previousTime = time

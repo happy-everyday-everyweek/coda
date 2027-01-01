@@ -6,6 +6,7 @@ import android.os.Looper
 import android.view.MotionEvent
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.State
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -33,6 +34,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowActivity
 import org.robolectric.util.ReflectionHelpers
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w393dp-h873dp-mdpi")
@@ -253,25 +255,37 @@ class WorkspaceEdgeTest {
         assertFalse(host.isFinishing)
     }
 
+    // 返回由 Activity 直接写入快照。0× 入场结束后可能已经没有待绘制的帧，不能依赖
+    // 全局写观察者恰好在下一帧前唤醒重组。先派发变更，再逐帧同步 Compose 与主 Looper。
+    private fun advanceFrame() {
+        val clock = compose.mainClock
+        val before = clock.currentTime
+        Snapshot.sendApplyNotifications()
+        clock.advanceTimeByFrame()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(clock.currentTime - before))
+    }
+
+    private fun advanceAnimationBy(millis: Long) {
+        val end = compose.mainClock.currentTime + millis
+        while (compose.mainClock.currentTime < end) advanceFrame()
+    }
+
     @Test
     @Config(shadows = [FinishCounter::class])
     fun doubleDurationScaleWaitsForExitCompletionEvenWhenEntranceWasInterrupted() {
         scale.scaleFactor = 2f
-        val clock = compose.mainClock
-        clock.autoAdvance = false
+        compose.mainClock.autoAdvance = false
         controller.visible()
-        clock.advanceTimeBy(120)
+        advanceAnimationBy(120)
         swipe()
         assertTrue(exiting)
         host.onBackPressedDispatcher.onBackPressed()
-        // 输入来自 Activity 而非测试时钟；先派发快照变更，再推进 Compose 帧。
-        shadowOf(Looper.getMainLooper()).idle()
-        clock.advanceTimeBy(460)
+        advanceAnimationBy(460)
         val counter = shadowOf(host) as FinishCounter
         assertEquals(0, counter.calls)
-        clock.advanceTimeBy(128)
+        advanceAnimationBy(128)
         assertEquals(1, counter.calls)
-        clock.advanceTimeBy(600)
+        advanceAnimationBy(600)
         assertEquals(1, counter.calls)
     }
 
@@ -279,19 +293,17 @@ class WorkspaceEdgeTest {
     @Config(shadows = [FinishCounter::class])
     fun zeroScaleBackFinishesOnTheNextFramesJustOnce() {
         scale.scaleFactor = 0f
-        val clock = compose.mainClock
-        clock.autoAdvance = false
+        compose.mainClock.autoAdvance = false
         controller.visible()
-        clock.advanceTimeBy(100)
+        advanceAnimationBy(100)
         host.onBackPressedDispatcher.onBackPressed()
         swipe()
         assertTrue(exiting)
         val counter = shadowOf(host) as FinishCounter
         assertEquals(0, counter.calls)
-        shadowOf(Looper.getMainLooper()).idle()
-        repeat(3) { clock.advanceTimeByFrame() }
+        repeat(3) { advanceFrame() }
         assertEquals(1, counter.calls)
-        clock.advanceTimeBy(600)
+        advanceAnimationBy(600)
         assertEquals(1, counter.calls)
     }
 }

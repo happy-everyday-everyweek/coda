@@ -29,6 +29,30 @@ class WorkspaceGesturePolicyTest {
         assertTrue(WorkspaceGesturePolicy.rejected(right, 12f, 2f, 8))
     }
 
+    @Test
+    fun `vertical jitter neither extends a reverse fling nor hides the next one`() {
+        fun release(
+            frames: Int,
+            heldX: Float = 106f,
+            upX: Float = heldX,
+        ): WorkspaceBackDrag.Result {
+            val drag = WorkspaceBackDrag(pointer = 0, x = 1f, y = 150f, slop = 8, distance = 72, minVelocity = 50, maxVelocity = 8000)
+            drag.update(110f, 150f, 1000L, up = false)
+            drag.update(heldX, 150f, 1016L, up = false)
+            repeat(frames) { i ->
+                drag.update(heldX, if (i % 2 == 0) 151f else 149f, 1032L + i * 16L, up = false)
+            }
+            return drag.update(upX, 150f, 1032L + frames * 16L, up = true)
+        }
+
+        // 横向只回撤 4px，不足 slop。纯纵向 MOVE 不续期，96ms 时反向速度有效，112ms 时已失效。
+        assertEquals(WorkspaceBackDrag.Result.Cancel, release(frames = 5))
+        assertEquals(WorkspaceBackDrag.Result.Commit, release(frames = 6))
+        // 新的反甩仍按最后一帧计速；超过 slop 的回撤不随速度过期。
+        assertEquals(WorkspaceBackDrag.Result.Cancel, release(frames = 6, upX = 103f))
+        assertEquals(WorkspaceBackDrag.Result.Cancel, release(frames = 6, heldX = 100f))
+    }
+
     private fun ctx(
         outsideSessionPage: Boolean = false,
         fullDrawerVisible: Boolean = false,
