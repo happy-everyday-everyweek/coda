@@ -46,9 +46,63 @@ class BackupCategoryTest {
     }
 
     @Test
+    fun `workspace recovery is never a backup category but similarly named files remain eligible`() {
+        val path = "no-backup/workspace-recovery"
+        val selected = setOf(BackupCategory.NO_BACKUP)
+        for (name in listOf(path, "$path/", "$path/a.json", "$path/draft-1.tmp", "$path/nested/other")) {
+            assertNull(name, BackupCategory.of(name))
+            assertFalse(name, BackupCategory.shouldExport(name, BackupCategory.DEFAULT))
+            assertFalse(name, BackupCategory.shouldRestore(name, selected))
+        }
+        for (name in listOf("$path-other", "no-backup/keys/workspace-recovery", "no-backup/draft-1.tmp")) {
+            assertTrue(name, BackupCategory.shouldExport(name, selected))
+            assertTrue(name, BackupCategory.shouldRestore(name, selected))
+        }
+    }
+
+    @Test
     fun `Linux rootfs 单列一项而不是混在用户文件里`() {
         assertEquals(BackupCategory.ROOTFS, BackupCategory.of("files/linux/rootfs/bin/sh"))
         assertEquals(BackupCategory.USER_FILES, BackupCategory.of("files/workspaces/a.txt"))
+    }
+
+    @Test
+    fun `凭据和隐藏临时文件只排除内核对应路径`() {
+        val cli = "files/home/.zcode/cli/"
+        val v2 = "files/zcode-data/.zcode/v2/"
+        assertNull(BackupCategory.of("${v2}credentials.json"))
+        assertNull(BackupCategory.of("${v2}.credentials.json"))
+        assertNull(BackupCategory.of("${cli}.config.json.123.tmp"))
+        assertNull(BackupCategory.of("${v2}.provider_config.json.123.tmp"))
+        for (path in listOf(
+            "${cli}.config.json.notes", "${v2}.provider_config.json.notes",
+            "${cli}.config.json.other/mcp.tmp", "${v2}credentials.jsonl",
+            "files/workspace/credentials.json", "files/workspace/.config.json.123.tmp",
+        )) {
+            assertEquals(path, BackupCategory.USER_FILES, BackupCategory.of(path))
+        }
+    }
+
+    @Test
+    fun `Android 原子写残留只在敏感配置目录排除导出和恢复`() {
+        val temp = ".coda-12345678-9abc-4def-8012-3456789abcde.tmp"
+        val userFiles = setOf(BackupCategory.USER_FILES)
+        for (dir in listOf("files/home/.zcode/cli/", "files/zcode-data/.zcode/v2/", "files/coda-bot-kernel/config/")) {
+            val path = dir + temp
+            assertNull(path, BackupCategory.of(path))
+            assertFalse(path, BackupCategory.shouldExport(path, userFiles))
+            assertFalse(path, BackupCategory.shouldRestore(path, userFiles))
+        }
+        // 其他目录的同名文件和配置目录内非 UUID 的用户文件保持正常备份和恢复。
+        for (path in listOf(
+            "files/workspace/$temp",
+            "files/home/.zcode/cli/sub/$temp",
+            "files/zcode-data/.zcode/v2/.coda-notes.tmp",
+        )) {
+            assertEquals(path, BackupCategory.USER_FILES, BackupCategory.of(path))
+            assertTrue(path, BackupCategory.shouldExport(path, userFiles))
+            assertTrue(path, BackupCategory.shouldRestore(path, userFiles))
+        }
     }
 
     @Test

@@ -1,6 +1,7 @@
 import { querySessionDebug } from "./session-debug.js";
 import {
   zcodePluginsCancelOperationParamsSchema,
+  zcodeProtocolErrorCodes,
   zcodeProtocolMethods,
   zcodeWorkspaceCancelGenerateTextParamsSchema,
   zcodeWorkspaceHookTrustGrantParamsSchema,
@@ -442,9 +443,19 @@ export class ZCodeProtocolAgentServer {
       // subscribe hydration、workspace 配置与 resume 都可能跨 await。若只看
       // session 当前状态，sampler 会在 handler 持有旧 record 时把它关闭。进程级 lease
       // 覆盖整个 request；能识别的 sessionIds 额外用于冷恢复闸门与 LRU touch。
-      releaseResidencyOperation = await this.context.sessionResidentPool?.acquireOperation(
-        collectResidencySessionIds(request.params),
-      );
+      const pool = this.context.sessionResidentPool;
+      if (pool) {
+        releaseResidencyOperation = await pool.acquireOperation(
+          collectResidencySessionIds(request.params),
+          request.method === zcodeProtocolMethods.sessionRebindWorkspace ? "exclusive" : "shared",
+        );
+        if (!releaseResidencyOperation) {
+          throw new ProtocolRequestError(
+            zcodeProtocolErrorCodes.sessionUnavailable,
+            "Session is busy during workspace rebind",
+          );
+        }
+      }
       const result = await this.dispatchRequest(request);
       return this.ok(request.id, result);
     } catch (error) {

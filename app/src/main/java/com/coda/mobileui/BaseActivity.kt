@@ -3,14 +3,66 @@ package com.coda.mobileui
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
+import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.coda.mobileui.ui.CodaTheme
+import com.coda.mobileui.ui.SheetScrimHost
+import com.coda.mobileui.ui.codaSheetScrim
 import com.google.android.material.color.DynamicColors
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
 /**
  * 全部页面的公共基类，负责把用户设置真正作用到界面上：
  * 界面字号、自定义主色、自动取色、深浅主题。
  */
-open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
+open class BaseActivity :
+    androidx.appcompat.app.AppCompatActivity(),
+    SheetScrimHost {
+    /**
+     * 当前页面的 backdrop 图层（#1136）。
+     *
+     * Compose 根节点把整页内容录进这个 LayerBackdrop，CodaSheet 遮罩与顶栏/底部栏的
+     * 玻璃/模糊（backdrop 库）都从它采样；在 setCodaContent 第一次组合时赋值。
+     */
+    internal var codaBackdrop: LayerBackdrop? by mutableStateOf(null)
+        private set
+
+    @Composable
+    override fun sheetScrimModifier(): Modifier = codaSheetScrim(codaBackdrop)
+
+    /**
+     * 以 Compose 承载页面内容（#1136）。
+     *
+     * 保留 BaseActivity 的字体缩放、主题/动态取色、种子色色板初始化，只把 View 层换成
+     * Compose：根节点套 CodaTheme 与 Surface（背景色来自 ColorScheme），并用
+     * `layerBackdrop` 把内容录进 [codaBackdrop] 供模糊/玻璃采样。
+     */
+    protected fun setCodaContent(content: @Composable (LayerBackdrop) -> Unit) {
+        setContent {
+            CodaTheme {
+                val backdrop = rememberLayerBackdrop()
+                SideEffect { codaBackdrop = backdrop }
+                Surface(
+                    modifier = Modifier.fillMaxSize().layerBackdrop(backdrop),
+                    color = MaterialTheme.colorScheme.background,
+                ) {
+                    content(backdrop)
+                }
+            }
+        }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         val store = SettingsStore.get(newBase)
         val config = Configuration(newBase.resources.configuration)
@@ -18,9 +70,9 @@ open class BaseActivity : androidx.appcompat.app.AppCompatActivity() {
         // 还原成应用预设，依赖大字号阅读的用户进应用后字反而变小。
         config.fontScale =
             newBase.resources.configuration.fontScale *
-                SettingsStore.FONT_SCALES[
-                    store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
-                ]
+            SettingsStore.FONT_SCALES[
+                store.fontScaleIndex.coerceIn(SettingsStore.FONT_SCALES.indices),
+            ]
         super.attachBaseContext(newBase.createConfigurationContext(config))
     }
 

@@ -1,6 +1,7 @@
 package com.coda.mobileui.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -101,6 +102,62 @@ class PetSkinsAssetReadTest {
                 stream.consumed < huge.size,
             )
             assertTrue("最多只该读到上限加一个缓冲块，实际 ${stream.consumed} B", stream.consumed <= limit + 8192)
+        }
+    }
+
+    @Test
+    fun customFingerprintHashesBytesButSkipsOversizeFiles() {
+        val file = File.createTempFile("pet", ".json")
+        try {
+            val original = payload(limit)
+            file.writeBytes(original)
+            assertEquals(original.contentHashCode(), PetSkins.fingerprintContent(file))
+            original[limit - 1] = -1
+            file.writeBytes(original)
+            assertEquals(original.contentHashCode(), PetSkins.fingerprintContent(file))
+            file.appendBytes(byteArrayOf(0))
+            assertNull(PetSkins.fingerprintContent(file))
+            // 模拟 stat 后文件变大：即便长度检查落空，也要在读取过程中截住。
+            val growing =
+                object : File(file.path) {
+                    override fun length(): Long = 1L
+                }
+            try {
+                PetSkins.fingerprintContent(growing)
+                fail("检查文件长度后仍要限制实际读取量")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains(file.name))
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun disappearingAndGrowingFilesDoNotAbortOtherFingerprints() {
+        val dir = java.nio.file.Files.createTempDirectory("pet-signature").toFile()
+        try {
+            val missing = File(dir, "a.json")
+            val growing =
+                object : File(dir, "b.json") {
+                    override fun length(): Long = 1L
+                }
+            growing.writeBytes(payload(limit + 1))
+            val valid = File(dir, "c.json").apply { writeText("小鲸") }
+            val files = arrayOf(missing, growing, valid)
+            val first = PetSkins.signatureOf(files)
+            assertTrue(first.endsWith(":" + "小鲸".toByteArray().contentHashCode()))
+            // 其他文件仍能检测到等长、同时间戳的内容变化，出错的文件恢复后也会重新解析。
+            val modified = valid.lastModified()
+            valid.writeText("小芽")
+            assertTrue(valid.setLastModified(modified))
+            val second = PetSkins.signatureOf(files)
+            assertTrue(first != second)
+            missing.writeText("{}")
+            growing.writeText("{}")
+            assertTrue(second != PetSkins.signatureOf(files))
+        } finally {
+            dir.deleteRecursively()
         }
     }
 

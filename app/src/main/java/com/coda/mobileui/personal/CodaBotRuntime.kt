@@ -4,18 +4,20 @@ import android.content.Context
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
-import com.coda.mobileui.core.Bg
+import com.coda.mobileui.core.AppLog
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.ProviderStore
 import com.coda.mobileui.core.ZController
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Kotlin 与 MaiBot Lite 之间的唯一桥；Python 线程负责全部模型调用。 */
 class CodaBotRuntime(
-    private val context: Context,
+    hostContext: Context,
     private val profile: CodaBotProfile,
-    private val onMessage: (CodaBotMessage) -> Unit,
+    onMessage: (CodaBotMessage) -> Unit,
 ) {
     interface Listener {
         fun onMessage(id: String, text: String)
@@ -29,14 +31,16 @@ class CodaBotRuntime(
         fun runTerminal(command: String, timeoutSeconds: Int): String
     }
 
+    private val context = hostContext.applicationContext
+    private val attachments = CodaBotAttachments.References()
+    private val bridge = bridgeQueue.Generation(onReleased = attachments::clear, create = ::createBridge)
+
     @Volatile
-    private var bridge: PyObject? = null
+    private var onMessage: ((CodaBotMessage) -> Unit)? = onMessage
 
     /** 最近一次 send 的错误回调：桥只创建一次，异步错误要投递给当前调用方。 */
     @Volatile
     private var currentErrorCallback: ((String) -> Unit)? = null
-    /** 串行化对 Python 桥的发送调用，避免同一实例并发重入。 */
-    private val sendLock = Any()
     private val codingAgent by lazy { ZController.get(context) }
 
     /** 待应答的审批请求：标识 + 到达时间。 */
@@ -100,37 +104,34 @@ class CodaBotRuntime(
         codingAgent.addListener(hostListener)
     }
 
+    @Synchronized
     fun send(
         text: String,
         replyToId: String = "",
         messageId: String = "",
+        replyToText: String = "",
         errorCallback: (String) -> Unit,
     ) {
+        if (onMessage == null) return
         if (profile.plannerModel.isBlank() || profile.replyModel.isBlank()) {
             errorCallback("请先在 Coda Bot 设置中选择规划模型和回复模型")
             return
         }
         // 桥只创建一次，后续 send 的异步错误也要投递给当前调用方。
         currentErrorCallback = errorCallback
-        Bg.run {
-            try {
-                synchronized(sendLock) {
-                    ensureBridgeLocked().callAttr("send", text, replyToId, messageId)
-                }
-            } catch (t: Throwable) {
-                errorCallback(t.message ?: t.javaClass.simpleName)
-            }
+        // Python 入队返回不代表工具已读完文件，直到事件循环退出才放开路径。
+        attachments.retain(text)
+        attachments.retain(replyToText)
+        bridge.submit(onFailure = { currentErrorCallback?.invoke(it.message ?: it.javaClass.simpleName) }) {
+            it.callAttr("send", text, replyToId, messageId)
         }
     }
 
     /**
-     * 取（必要时创建）Python 桥，必须持有 [sendLock] 调用。
-     *
-     * 宿主事件可能早于第一次 send 到达，按需创建可避免 notify_event 被静默丢弃；
-     * 与 close() 共用 [sendLock] 后，创建/赋值不会和关闭交错。
+     * 仅在 [bridgeQueue] 上按需创建桥。宿主事件可能早于第一次 send 到达，
+     * 不能静默丢弃 notify_event（尤其是审批）。
      */
-    private fun ensureBridgeLocked(): PyObject {
-        bridge?.let { return it }
+    private fun createBridge(): PyObject {
         val module = ensurePython().getModule("src.lite_android_bridge")
         val created =
             module.callAttr(
@@ -138,7 +139,7 @@ class CodaBotRuntime(
                 File(context.filesDir, "coda-bot-kernel").absolutePath,
                 object : Listener {
                     override fun onMessage(id: String, text: String) {
-                        onMessage(CodaBotMessage(id = id, fromUser = false, text = text))
+                        this@CodaBotRuntime.onMessage?.invoke(CodaBotMessage(id = id, fromUser = false, text = text))
                     }
 
                     override fun onError(message: String) {
@@ -147,8 +148,7 @@ class CodaBotRuntime(
                         if (callback != null) {
                             callback(message)
                         } else {
-                            com.coda.mobileui.core.AppLog
-                                .w("CodaBot", "Python 回调错误：$message")
+                            AppLog.w("CodaBot", "Python 回调错误：$message")
                         }
                     }
 
@@ -188,7 +188,6 @@ class CodaBotRuntime(
                 // #1102 B4：内核日志级别（排障开关）。
                 profile.kernelDebugLog,
             )
-        bridge = created
         return created
     }
 
@@ -206,7 +205,7 @@ class CodaBotRuntime(
         try {
             block()
         } catch (e: Exception) {
-            com.coda.mobileui.core.AppLog.w("CodaBot", "$tool 回调失败：${e.javaClass.simpleName}: ${e.message}")
+            AppLog.w("CodaBot", "$tool 回调失败：${e.javaClass.simpleName}: ${e.message}")
             result(false, "$tool 失败：${e.message ?: e.javaClass.simpleName}")
         }
 
@@ -490,19 +489,15 @@ class CodaBotRuntime(
     }
 
     private fun sendEvent(body: String) {
-        Bg.run {
-            runCatching {
-                // 与 send 共用同一把锁（#118）：两者都会触发 Python 侧的 start()，
-                // 并发进去会撞 register_driver（Broker 已启动时直接 raise），
-                // 本次事件或消息就失败了。Bg 是共享线程池，不保证顺序。
-                // 宿主事件可能早于首次 send 到达：按需创建桥，别把事件（尤其审批）丢掉。
-                synchronized(sendLock) { ensureBridgeLocked().callAttr("notify_event", body) }
-            }.onFailure { error ->
-                com.coda.mobileui.core.AppLog.w(
+        bridge.submit(
+            onFailure = { error ->
+                AppLog.w(
                     "CodaBot",
                     "宿主事件注入失败：${error.message ?: error.javaClass.simpleName}",
                 )
-            }
+            },
+        ) {
+            it.callAttr("notify_event", body)
         }
     }
 
@@ -577,17 +572,38 @@ class CodaBotRuntime(
     }
 
     fun close() {
+        // Python 的 _host 可能在 close 超时后仍然存活。先断开两条页面引用，
+        // 同步 send 防止晚到的任务重新装回错误回调；已在途的回调由 UI 代际兜底。
+        synchronized(this) {
+            onMessage = null
+            currentErrorCallback = null
+        }
         codingAgent.removeListener(hostListener)
         expiryHandler.removeCallbacks(expiryTick)
         denyPendingPermissions()
-        Bg.run {
-            runCatching {
-                // 与 send/notify_event 同一把锁（#118）：否则可能正在发送时把桥关掉。
-                synchronized(sendLock) {
-                    bridge?.callAttr("close")
-                    bridge = null
-                }
-            }
+        synchronized(eventLock) {
+            mergedRunnables.values.forEach { expiryHandler.removeCallbacks(it) }
+            mergedRunnables.clear()
+            mergedEvents.clear()
         }
+        bridge.close { error ->
+            AppLog.w("CodaBot", "关闭 Python 桥失败：${error.message ?: error.javaClass.simpleName}")
+        }
+    }
+
+    private companion object {
+        // 所有代际共享 FIFO：close 是下一次建桥前的屏障，等旧 Python 循环退出，
+        // 再改进程级模型配置和控制器。不能用每个实例各自的锁，也不能阻塞 UI。
+        private val executor =
+            Executors.newSingleThreadScheduledExecutor { task ->
+                Thread(task, "coda-bot-bridge").apply { isDaemon = true }
+            }
+        val bridgeQueue =
+            CodaBotBridgeQueue<PyObject>(
+                executor = executor,
+                scheduleRecheck = { executor.schedule(it, 30, TimeUnit.SECONDS) },
+                closeBridge = { it.callAttr("close") },
+                isTerminated = { it.callAttr("is_terminated").toBoolean() },
+            )
     }
 }

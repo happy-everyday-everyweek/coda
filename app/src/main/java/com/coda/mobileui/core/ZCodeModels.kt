@@ -2,6 +2,10 @@ package com.coda.mobileui.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * 会话摘要（session/list 与快照通用）。
@@ -45,6 +49,99 @@ data class ZSlashCommand(
     val inputHint: String?,
 )
 
+/** 快照里 url 可能是临时回填的 data URL，不能当路径，也不能直接作为 UI 或缓存键。 */
+sealed interface ImageSource {
+    data class Artifact(
+        val ref: String,
+        val fallback: Inline?,
+    ) : ImageSource
+
+    data class Local(
+        val path: String,
+    ) : ImageSource
+
+    /** 只在 parseHistory 后台线程计算一次内容身份；不让 data URL 进入结构比较、日志或 LRU 键。 */
+    class Inline internal constructor(
+        internal val url: String,
+        internal val offset: Int,
+    ) : ImageSource {
+        internal val id: String
+
+        init {
+            val digest = MessageDigest.getInstance("SHA-256")
+            for (start in offset until url.length step IMAGE_CHUNK_CHARS) {
+                val end = minOf(start + IMAGE_CHUNK_CHARS, url.length)
+                digest.update(url.substring(start, end).toByteArray(Charsets.US_ASCII))
+            }
+            id = "inline:" + Base64.getEncoder().encodeToString(digest.digest())
+        }
+
+        override fun equals(other: Any?): Boolean = other is Inline && id == other.id
+
+        override fun hashCode(): Int = id.hashCode()
+    }
+}
+
+private const val ARTIFACT_SCHEME = "zcode-artifact://"
+
+// 与 session-mapper.ts 的 SNAPSHOT_INLINE_IMAGE_DATA_URL_MAX_BYTES 对齐。只支持 ASCII base64。
+private const val MAX_IMAGE_URL_CHARS = 20 * 1024 * 1024
+internal const val IMAGE_CHUNK_CHARS = 64 * 1024
+private val imageHeader = Regex("^data:image/[a-z0-9.+_-]+;base64,", RegexOption.IGNORE_CASE)
+
+private fun encodeComponent(value: String): String =
+    URLEncoder
+        .encode(value, "UTF-8")
+        .replace("+", "%20")
+        .replace("%21", "!")
+        .replace("%27", "'")
+        .replace("%28", "(")
+        .replace("%29", ")")
+        .replace("%7E", "~")
+
+internal fun String.isArtifactUrl(): Boolean = length > ARTIFACT_SCHEME.length && length <= 4096 && startsWith(ARTIFACT_SCHEME)
+
+/** 内核写入的是 encodeURIComponent(sessionId)/encodeURIComponent(artifactId)，读权限仍由 v4 检查。 */
+internal fun String.isSessionArtifact(sid: String): Boolean {
+    if (sid.length !in 1..1024 || sid.isBlank() || length > 4096) return false
+    val prefix = "$ARTIFACT_SCHEME${encodeComponent(sid)}/"
+    if (!startsWith(prefix)) return false
+    val encoded = substring(prefix.length)
+    val id =
+        try {
+            URLDecoder.decode(encoded, "UTF-8")
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+    return id.isNotBlank() && id != "." && id != ".." && id.none { it == '/' || it == '\\' || it.isISOControl() } &&
+        encodeComponent(id) == encoded
+}
+
+private fun imageSource(
+    url: String,
+    metadata: JSONObject?,
+    sid: String?,
+): ImageSource? {
+    val inline =
+        if (url.length <= MAX_IMAGE_URL_CHARS && url.startsWith("data:", ignoreCase = true)) {
+            val offset = imageHeader.find(url.take(96))?.value?.length
+            if (offset != null && offset < url.length) ImageSource.Inline(url, offset) else null
+        } else {
+            null
+        }
+
+    fun validRef(value: String) = value.isArtifactUrl() && (sid == null || value.isSessionArtifact(sid))
+
+    val ref = metadata?.opt("artifactUri") as? String
+    return when {
+        ref != null && validRef(ref) -> ImageSource.Artifact(ref, inline)
+        validRef(url) -> ImageSource.Artifact(url, null)
+        url.startsWith("data:", ignoreCase = true) -> inline
+        url.length <= 4096 && "://" !in url -> ImageSource.Local(url)
+        else -> null
+    }
+}
+
 /**
  * 消息部件。
  *
@@ -72,7 +169,7 @@ sealed class ZPart {
         val parentToolUseId: String? = null,
     ) : ZPart()
 
-    /** 附件部件（用户消息）：文件名 / MIME / 内容引用（本地路径或 zcode-artifact://）/ 大小与图片尺寸。 */
+    /** 图片的 url 仅保留可供旧调用方使用的路径或 artifact；仅内联时为空，预览使用 imageSource。 */
     data class FilePart(
         val filename: String,
         val mime: String,
@@ -81,6 +178,10 @@ sealed class ZPart {
         val width: Int,
         val height: Int,
         val previewReady: Boolean,
+        val imageSource: ImageSource? = null,
+        val sessionId: String? = null,
+        val messageId: String = "",
+        val partIndex: Int = -1,
     ) : ZPart()
 }
 
@@ -102,7 +203,12 @@ object ZParse {
     @Volatile
     private var lastSyntheticWarnAt = 0L
 
-    fun parseMessages(result: JSONObject): List<ZMessage> {
+    fun parseMessages(result: JSONObject): List<ZMessage> = parseMessages(result, parseSessionIdFromSnapshot(result))
+
+    internal fun parseMessages(
+        result: JSONObject,
+        sessionId: String?,
+    ): List<ZMessage> {
         val arr = result.optJSONArray("messages") ?: return emptyList()
         val out = ArrayList<ZMessage>(arr.length())
         // 合成 id 的 (role, createdAt) 序号计数，作用域限于本次解析：同一份
@@ -149,7 +255,7 @@ object ZParse {
             if (parts != null) {
                 for (j in 0 until parts.length()) {
                     val p = parts.optJSONObject(j) ?: continue
-                    parsePart(p, id, j)?.let { msg.parts += it }
+                    parsePart(p, id, j, sessionId)?.let { msg.parts += it }
                 }
             }
             out += msg
@@ -161,6 +267,7 @@ object ZParse {
         o: JSONObject,
         messageId: String,
         partIndex: Int,
+        sessionId: String?,
     ): ZPart? =
         when (val t = o.optString("type")) {
             "text" -> {
@@ -248,11 +355,23 @@ object ZParse {
                 } else {
                     val meta = o.optJSONObject("metadata")
                     val img = meta?.optJSONObject("image")
+                    val mime = normalizeMime(o.optString("mime"))
+                    val image = mime.startsWith("image/")
+                    val source = if (image) imageSource(url, meta, sessionId) else null
                     ZPart.FilePart(
                         // filename 只做展示兜底：显式 JSON null 不能落字面量 "null"（OCR r1）。
                         filename = o.optString("filename").takeIf { it.isNotEmpty() && !o.isNull("filename") } ?: "附件",
-                        mime = normalizeMime(o.optString("mime")),
-                        url = url,
+                        mime = mime,
+                        url =
+                            when (source) {
+                                is ImageSource.Artifact -> source.ref
+                                is ImageSource.Local -> source.path
+                                else -> if (image) "" else url
+                            },
+                        imageSource = source,
+                        sessionId = sessionId,
+                        messageId = messageId,
+                        partIndex = partIndex,
                         sizeBytes = meta?.optLong("sizeBytes", 0L) ?: 0L,
                         width = img?.optInt("width", 0) ?: 0,
                         height = img?.optInt("height", 0) ?: 0,
@@ -342,6 +461,7 @@ object ZParse {
             "application/pdf", "application/json", "application/zip",
             "application/octet-stream",
             -> m
+
             else -> "application/octet-stream"
         }
     }

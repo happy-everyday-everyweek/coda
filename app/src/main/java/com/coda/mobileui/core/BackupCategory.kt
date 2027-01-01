@@ -23,7 +23,7 @@ enum class BackupCategory(
     val sensitive: Boolean = false,
     val bulky: Boolean = false,
 ) {
-    /** 界面与核心设置：全部 SharedPreferences，不只内置两份。 */
+    /** 界面与核心设置：全部 SharedPreferences 和含 MCP 凭据的 CLI 配置。 */
     PREFS("prefs", "界面与核心设置", sensitive = true),
 
     /** 模型供应商：config + meta + ASR 三件套绑为一组，不拆散。 */
@@ -68,12 +68,21 @@ enum class BackupCategory(
         const val DATABASES_PREFIX = "$DATABASES_DIR/"
         const val NO_BACKUP_PREFIX = "$NO_BACKUP_DIR/"
 
+        // 仅供系统恢复活跃的工作台实例，不是凭据或缓存；目录里的临时件也包含完整正文。
+        internal const val WORKSPACE_RECOVERY_DIR = "workspace-recovery"
+        private const val WORKSPACE_RECOVERY_PATH = "$NO_BACKUP_PREFIX$WORKSPACE_RECOVERY_DIR"
+
+        internal fun isWorkspaceRecovery(name: String): Boolean =
+            name == WORKSPACE_RECOVERY_PATH || name.startsWith("$WORKSPACE_RECOVERY_PATH/")
+
         /** Linux rootfs 在包内的路径前缀；它落在 `files/` 之下，判定时必须先于 USER_FILES。 */
         const val ROOTFS_PREFIX = "${FILES_PREFIX}linux/"
 
         const val ENTRY_MANIFEST = "manifest.json"
         const val ENTRY_SYMLINKS = "symlinks.txt"
         const val ENTRY_FILE_MODES = "file-modes.txt"
+        const val ENTRY_CLI_CONFIG = "zcode-cli-config.json"
+        internal const val CLI_CONFIG_ALIAS = "$FILES_PREFIX${PhoneControl.CONFIG_PATH}"
         const val ENTRY_PROVIDER_CONFIG = "provider_config.json"
         const val ENTRY_PROVIDER_META = "coda-provider-meta.json"
         const val ENTRY_ASR_PROVIDERS = "coda-asr-providers.json"
@@ -86,11 +95,42 @@ enum class BackupCategory(
         internal val PROMPT_ENTRIES = setOf(ENTRY_GLOBAL_PROMPT, ENTRY_WORKSPACE_PROMPT)
         private val EMPTY_ENTRIES = emptySet<String>()
 
+        // 旧包会在 files/ 下重复收录专属条目，甚至收录含明文密钥的派生配置。
+        // 只接受独立的 provider / prompt 条目；Bot 启动时会用所选模型重新生成 TOML。
+        private const val CONFIG_DIR = "${FILES_PREFIX}zcode-data/.zcode/v2/"
+        private const val BOT_CONFIG_DIR = "${FILES_PREFIX}coda-bot-kernel/config/"
+        private val PRIVATE_ALIASES = PROVIDER_ENTRIES.map { CONFIG_DIR + it } + listOf(
+            // MCP / OAuth 共享凭据及其隐藏临时件、损坏备份都不属于用户文件。
+            "${CONFIG_DIR}credentials.json",
+            "${CONFIG_DIR}.credentials.json",
+            "${BOT_CONFIG_DIR}model_config.toml",
+            // 包含手机控制的 Authorization 和用户自己的 MCP 配置。旧包的 files/ 副本不能
+            // 反过来把用户文件包升级成设置包；只认敏感分类的专属条目，不收临时件和损坏备份。
+            CLI_CONFIG_ALIAS,
+            "${FILES_PREFIX}home/.zcode/AGENTS.md",
+            "${FILES_PREFIX}workspace/AGENTS.md",
+        )
+
+        // 内核原子写入时在同目录生成 .<原文件名>.<随机后缀>.tmp，内容仍是明文。
+        private val PRIVATE_CONFIG_TEMPS = listOf(CLI_CONFIG_ALIAS, CONFIG_DIR + ENTRY_PROVIDER_CONFIG).map { path ->
+            val hidden = "${path.substringBeforeLast('/')}/.${path.substringAfterLast('/')}"
+            Regex("""${Regex.escape(hidden)}\.[^/]+\.tmp""")
+        } + listOf(CLI_CONFIG_ALIAS.substringBeforeLast('/') + "/", CONFIG_DIR, BOT_CONFIG_DIR).map { dir ->
+            // ArchiveDirectory.writeAtomically 的临时文件不含原文件名，只排除敏感配置目录下的直接子文件。
+            Regex("""${Regex.escape(dir)}\.coda-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\.tmp""")
+        }
+
+        internal fun isPrivateAlias(name: String): Boolean =
+            PRIVATE_ALIASES.any { alias ->
+                // 原子写临时文件、损坏原件备份也可能含有同样的密钥。
+                name.startsWith(alias) && (name.length == alias.length || name[alias.length] == '.')
+            } || (name.endsWith(".tmp") && PRIVATE_CONFIG_TEMPS.any { it.matches(name) })
+
         /** 默认全选：保持现有全量备份行为不变。 */
         val DEFAULT: Set<BackupCategory> = entries.toSet()
 
         /** 必须始终写入的元数据条目，不受勾选影响。 */
-        private val ALWAYS = setOf(ENTRY_MANIFEST, ENTRY_SYMLINKS, ENTRY_FILE_MODES)
+        internal val ALWAYS = setOf(ENTRY_MANIFEST, ENTRY_SYMLINKS, ENTRY_FILE_MODES)
 
         /**
          * 条目属于哪个分类；元数据与未知条目返回 null。
@@ -101,13 +141,13 @@ enum class BackupCategory(
         fun of(entryName: String): BackupCategory? =
             when {
                 entryName.isEmpty() || entryName in ALWAYS -> null
-                entryName.startsWith(PREFS_PREFIX) -> PREFS
+                entryName.startsWith(PREFS_PREFIX) || entryName == ENTRY_CLI_CONFIG -> PREFS
                 entryName in PROVIDERS.entriesInPackage -> PROVIDERS
                 entryName.startsWith(PROMPTS_PREFIX) -> PROMPTS
                 entryName.startsWith(ROOTFS_PREFIX) -> ROOTFS
-                entryName.startsWith(FILES_PREFIX) -> USER_FILES
+                entryName.startsWith(FILES_PREFIX) -> if (isPrivateAlias(entryName)) null else USER_FILES
                 entryName.startsWith(DATABASES_PREFIX) -> DATABASES
-                entryName.startsWith(NO_BACKUP_PREFIX) -> NO_BACKUP
+                entryName.startsWith(NO_BACKUP_PREFIX) -> if (isWorkspaceRecovery(entryName)) null else NO_BACKUP
                 else -> null
             }
 

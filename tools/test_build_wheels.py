@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import io
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,6 @@ import unittest
 import zipfile
 
 TOOLS = pathlib.Path(__file__).resolve().parent
-ROOT = TOOLS.parent
 
 
 def load(name):
@@ -30,23 +30,42 @@ def load(name):
     return module
 
 
-def run_script(name, *args, cwd=None):
-    return subprocess.run(
-        [sys.executable, str(TOOLS / f"{name}.py"), *map(str, args)],
-        capture_output=True,
-        text=True,
-        cwd=str(cwd or ROOT),
-    )
-
-
 def read_record(zf, dist_info):
     rows = list(csv.reader(io.StringIO(zf.read(f"{dist_info}/RECORD").decode())))
     return {row[0]: row for row in rows if row}
 
 
-class RpdsWheelTest(unittest.TestCase):
+class WheelTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="rpds-test-"))
+        tmp = tempfile.TemporaryDirectory(prefix="wheel-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name).resolve()
+
+    def run_script(self, src, cwd=None):
+        # 组装脚本以 __file__ 为锚点，单独切换 cwd 不能隔离 app/wheels。
+        # 在临时仓库中运行原脚本，同时保留默认输出路径的覆盖。
+        tools = self.tmp / "tools"
+        tools.mkdir(exist_ok=True)
+        for name in (self.script, "wheel_helpers.py"):
+            shutil.copyfile(TOOLS / name, tools / name)
+        return subprocess.run(
+            [sys.executable, str(tools / self.script), str(src)],
+            capture_output=True, text=True, cwd=cwd or self.tmp,
+        )
+
+    def build(self, src=None, cwd=None):
+        result = self.run_script(src or self.src, cwd=cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(target.parent, self.tmp / "app" / "wheels")
+        return target
+
+
+class RpdsWheelTest(WheelTestCase):
+    script = "build-rpds-wheel.py"
+
+    def setUp(self):
+        super().setUp()
         self.src = self.tmp / "rpds"
         (self.src / "sub").mkdir(parents=True)
         (self.src / "__init__.py").write_text("VERSION = 1\n", encoding="utf-8")
@@ -54,23 +73,16 @@ class RpdsWheelTest(unittest.TestCase):
         (self.src / "__pycache__").mkdir()
         (self.src / "__pycache__" / "junk.pyc").write_bytes(b"junk")
 
-    def build(self, cwd=None):
-        result = run_script("build-rpds-wheel", self.src, cwd=cwd)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
-        self.addCleanup(target.unlink, missing_ok=True)
-        return target
-
     def test_missing_source_fails_with_actionable_message(self):
         missing = self.tmp / "nowhere"
-        result = run_script("build-rpds-wheel", missing)
+        result = self.run_script(missing)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(missing), result.stderr)
 
     def test_source_without_init_is_rejected(self):
         empty = self.tmp / "empty"
         empty.mkdir()
-        result = run_script("build-rpds-wheel", empty)
+        result = self.run_script(empty)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(empty), result.stderr)
 
@@ -97,8 +109,7 @@ class RpdsWheelTest(unittest.TestCase):
     def test_output_is_anchored_to_repo_root_not_cwd(self):
         other = self.tmp / "elsewhere"
         other.mkdir()
-        target = self.build(cwd=other)
-        self.assertEqual(target.parent, ROOT / "app" / "wheels")
+        self.build(cwd=other)
         self.assertFalse((other / "app" / "wheels").exists())
 
     def test_build_is_reproducible(self):
@@ -107,9 +118,11 @@ class RpdsWheelTest(unittest.TestCase):
         self.assertEqual(first, second)
 
 
-class JiterWheelTest(unittest.TestCase):
+class JiterWheelTest(WheelTestCase):
+    script = "build-jiter-wheel.py"
+
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="jiter-test-"))
+        super().setUp()
         self.src = self.tmp / "jiter-0.18.0"
         release = self.src / "target" / "aarch64-linux-android" / "release"
         release.mkdir(parents=True)
@@ -117,17 +130,13 @@ class JiterWheelTest(unittest.TestCase):
 
     def test_missing_so_fails_with_expected_path(self):
         (self.src / "target" / "aarch64-linux-android" / "release" / "libjiter_python.so").unlink()
-        result = run_script("build-jiter-wheel", self.src)
+        result = self.run_script(self.src)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("libjiter_python.so", result.stderr)
         self.assertNotIn("StopIteration", result.stderr)
 
     def test_record_hashes_have_sha256_prefix_and_output_sorted(self):
-        result = run_script("build-jiter-wheel", self.src)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
-        self.addCleanup(target.unlink, missing_ok=True)
-        self.assertEqual(target.parent, ROOT / "app" / "wheels")
+        target = self.build()
         with zipfile.ZipFile(target) as zf:
             names = zf.namelist()
             rows = read_record(zf, "jiter-0.18.0.dist-info")
@@ -138,16 +147,15 @@ class JiterWheelTest(unittest.TestCase):
     def test_version_comes_from_source_dir(self):
         renamed = self.tmp / "jiter-0.19.1"
         self.src.rename(renamed)
-        result = run_script("build-jiter-wheel", renamed)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
-        self.addCleanup(target.unlink, missing_ok=True)
+        target = self.build(renamed)
         self.assertIn("jiter-0.19.1-", target.name)
 
 
-class PydanticWheelTest(unittest.TestCase):
+class PydanticWheelTest(WheelTestCase):
+    script = "build-pydantic-wheel.py"
+
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="pydantic-test-"))
+        super().setUp()
         self.src = self.tmp / "pydantic_core-2.50.2"
         release = self.src / "target" / "aarch64-linux-android" / "release"
         release.mkdir(parents=True)
@@ -156,16 +164,9 @@ class PydanticWheelTest(unittest.TestCase):
         pkg.mkdir(parents=True)
         (pkg / "__init__.py").write_text("from ._pydantic_core import *\n", encoding="utf-8")
 
-    def build(self):
-        result = run_script("build-pydantic-wheel", self.src)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
-        self.addCleanup(target.unlink, missing_ok=True)
-        return target
-
     def test_missing_so_fails_with_expected_path(self):
         (self.src / "target" / "aarch64-linux-android" / "release" / "libpydantic_core.so").unlink()
-        result = run_script("build-pydantic-wheel", self.src)
+        result = self.run_script(self.src)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("aarch64-linux-android", result.stderr)
         self.assertNotIn("StopIteration", result.stderr)
@@ -173,10 +174,7 @@ class PydanticWheelTest(unittest.TestCase):
     def test_version_derived_from_source_dir_everywhere(self):
         renamed = self.tmp / "pydantic_core-2.51.0"
         self.src.rename(renamed)
-        result = run_script("build-pydantic-wheel", renamed)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = pathlib.Path(result.stdout.strip().splitlines()[-1])
-        self.addCleanup(target.unlink, missing_ok=True)
+        target = self.build(renamed)
         self.assertIn("pydantic_core-2.51.0-", target.name)
         with zipfile.ZipFile(target) as zf:
             names = zf.namelist()
@@ -189,7 +187,7 @@ class PydanticWheelTest(unittest.TestCase):
         self.assertTrue(entry[1].startswith("sha256="), entry)
 
 
-class WheelHelpersTest(unittest.TestCase):
+class WheelHelpersTest(WheelTestCase):
     def test_record_line_uses_pep376_format(self):
         helpers = load("wheel_helpers")
         line = helpers.record_line("pkg/mod.py", b"data")
@@ -200,18 +198,16 @@ class WheelHelpersTest(unittest.TestCase):
 
     def test_single_artifact_reports_missing_path(self):
         helpers = load("wheel_helpers")
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix="helper-test-"))
         with self.assertRaises(SystemExit) as ctx:
-            helpers.single_so(tmp, "libfoo.so")
+            helpers.single_so(self.tmp, "libfoo.so")
         self.assertIn("libfoo.so", str(ctx.exception))
 
     def test_single_artifact_rejects_ambiguous_candidates(self):
         helpers = load("wheel_helpers")
-        tmp = pathlib.Path(tempfile.mkdtemp(prefix="helper-test-"))
-        (tmp / "a.so").write_bytes(b"a")
-        (tmp / "b.so").write_bytes(b"b")
+        (self.tmp / "a.so").write_bytes(b"a")
+        (self.tmp / "b.so").write_bytes(b"b")
         with self.assertRaises(SystemExit) as ctx:
-            helpers.single_so(tmp, "*.so")
+            helpers.single_so(self.tmp, "*.so")
         self.assertIn("2", str(ctx.exception))
 
 

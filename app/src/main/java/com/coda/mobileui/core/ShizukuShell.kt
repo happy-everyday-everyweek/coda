@@ -44,9 +44,7 @@ object ShizukuShell {
             grantResults.isNotEmpty() &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED
 
-    /** 本应用的无障碍服务组件名，供启停时精确定位。 */
-    // 组件名由包名派生（OCR low #827）：写死字符串时，改 applicationId 或加后缀
-    // 会让「关闭自己的无障碍服务」变成静默无效——它要删的组件根本不存在。
+    /** 启停使用同一组件名：斜杠前是当前渠道的 applicationId，后面是服务类全名。 */
     val SELF_ACCESSIBILITY: String
         get() = "${com.coda.mobileui.BuildConfig.APPLICATION_ID}/${PhoneAccessibilityService::class.java.name}"
 
@@ -174,8 +172,8 @@ object ShizukuShell {
     /** 当前已启用的无障碍服务列表（过滤掉非法项，避免把设置里的脏数据拼进命令）。 */
     private fun readEnabledAccessibility(): Result<List<String>> = readRawEnabledAccessibility().map { parseEnabledAccessibility(it) }
 
-    /** 打开指定无障碍服务，参数形如 `com.coda.mobileui/com.coda.mobileui.XxxService`。 */
-    fun enableAccessibility(service: String): Result<String> {
+    /** 默认打开本应用的无障碍服务。 */
+    fun enableAccessibility(service: String = SELF_ACCESSIBILITY): Result<String> {
         if (!COMPONENT.matches(service)) {
             return Result.failure(IllegalArgumentException("非法的服务组件名：$service"))
         }

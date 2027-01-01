@@ -5,7 +5,6 @@ import androidx.annotation.WorkerThread
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.TimeUnit
 
 /**
  * WorkBuddy / CodeBuddy 渠道的独立网关。
@@ -82,6 +81,7 @@ object WorkBuddyGateway {
 
     /** 守护生命周期字段的检查与置位；启动耗时长，不能整段持锁。 */
     private val stateLock = Any()
+    private val shutdown = GatewayShutdown(graceMs = 1_500)
 
     /** 启动期间收到过停止请求：探针返回后必须放弃启动。 */
     @Volatile
@@ -269,13 +269,17 @@ object WorkBuddyGateway {
                     .redirectOutput(File(tmp.parentFile, "bootstrap.out"))
                     .start()
             // 它生成配置后会立刻尝试监听；给它一点时间拿到文件即可。
-            val deadline = System.currentTimeMillis() + 8_000
-            while (System.currentTimeMillis() < deadline) {
-                if (parseJsonFile(tmp) != null) break
-                if (!proc.isAlive) break
-                Thread.sleep(200)
+            try {
+                val deadline = System.currentTimeMillis() + 8_000
+                while (System.currentTimeMillis() < deadline) {
+                    if (parseJsonFile(tmp) != null) break
+                    if (!proc.isAlive) break
+                    Thread.sleep(200)
+                }
+            } finally {
+                // 引导进程也会写 rootfs；生成异常或被中断时同样要跟踪到退出。
+                check(shutdown.terminate(proc)) { "初始化网关进程尚未退出" }
             }
-            runCatching { terminate(proc) }
             // 读失败/生成中断都表现为「解析不出」：空内容或半截内容一旦被当成配置
             // 写下去，原始文件就没了，错误只会拖到以后才出现。
             val generated =
@@ -318,17 +322,22 @@ object WorkBuddyGateway {
      *
      * 【调用线程约束】必须放在后台线程调用（OCR r1 #6）：全程同步阻塞——
      * generateDefaultConfig 最多 8 秒（轮询 sleep）、探针 READY_TIMEOUT_MS 最多
-     * 30 秒（阻塞 HTTP + sleep）、terminate 还可能再加 ~1.5 秒，主线程直接调用
+     * 30 秒（阻塞 HTTP + sleep）、终止和排空日志还可能再等 6 秒，主线程直接调用
      * 必然越过 5 秒 ANR 线。两个现有调用方都满足：OAuthLogin.prepare 跑在
      * OAuthSheet 的后台 Thread 里，ensureStoredGateways 跑在 MainActivity 的
      * Bg 线程池里。不做 suspend 改造：会连锁波及 prepare 的全部调用方。
      */
     @WorkerThread
-    fun start(
+    internal fun start(
         ctx: Context,
         onProgress: (String) -> Unit = {},
     ): Boolean {
+        if (!shutdown.retryPending()) {
+            lastError = "旧 WorkBuddy 网关尚未退出"
+            return false
+        }
         // 检查与置位放在同一临界区：否则两个入口都能通过检查，各起一个网关。
+        val stale: Process?
         synchronized(stateLock) {
             if (isRunning) return true
             if (booting) {
@@ -337,12 +346,17 @@ object WorkBuddyGateway {
             }
             booting = true
             stopRequested = false
-            ready = false
+            // 自行退出的进程也可能还有未落盘的输出，重启前先排空，不能覆盖旧进程引用。
+            stale = claimLocked(process)
             lastError = null
         }
-        // 网关（重）启动后插件加载状态可能变化，能力探测缓存失效（#748）。
-        OAuthAccounts.invalidateCapabilities()
         try {
+            if (stale != null && !shutdown.terminate(stale)) {
+                lastError = "旧 WorkBuddy 网关尚未退出"
+                return false
+            }
+            // 网关（重）启动后插件加载状态可能变化，能力探测缓存失效（#748）。
+            OAuthAccounts.invalidateCapabilities()
             if (!ensureInstalled(ctx, onProgress)) return false
             // 安装/配置期间用户可能已经点了停止：这里必须放弃启动。
             if (stopRequested) return false
@@ -392,8 +406,7 @@ object WorkBuddyGateway {
             AppLog.i("WorkBuddyGateway", "进程已拉起")
             // 发布后立即复查：发布窗口里进来的 stop() 已置位 stopRequested，再等
             // 30 秒探针只会让孤儿进程活得更久。
-            // stop() 必须在锁外调（复核 r1-1 #2）：它内部 destroy + waitFor(1.5s)，
-            // 持锁执行会把并发的 stop()（主线程备份路径）/start() 卡在监视器上。
+            // 终止和确认退出都在 stateLock 外做。
             if (stopRequested) {
                 stop()
                 return false
@@ -404,10 +417,10 @@ object WorkBuddyGateway {
             if (!readyOk) {
                 val tail = logTail(log)
                 val alive = proc.isAlive
-                // 先认领再终止（OCR #940）：terminate 会阻塞到 1.5s，先杀后清字段
+                // 先认领再终止（OCR #940）：终止要等待进程退出，先杀后清字段
                 // 的窗口里 stop() 还能读到同一个引用并再杀一次。字段即所有权令牌，
                 // 取走它的那一方负责终止，另一方什么都不做。
-                claimForTermination(proc)?.let { terminate(it) }
+                claimForTermination(proc)?.let { shutdown.terminate(it) }
                 val msg = (if (alive) "网关启动超时（30 秒内未应答）" else "网关进程退出") + tail
                 lastError = msg
                 AppLog.i(
@@ -432,7 +445,7 @@ object WorkBuddyGateway {
         } catch (t: Throwable) {
             // 认领与终止分离（OCR #940）：先在同一把锁里取走引用并清状态，再在锁外
             // 终止——否则 stop() 可能已经认领并 terminate 了同一个进程，这里再杀一次。
-            claimForTermination(process)?.let { terminate(it) }
+            claimForTermination(process)?.let { shutdown.terminate(it) }
             val msg = "网关启动失败：${t.message ?: t.javaClass.simpleName}"
             lastError = msg
             AppLog.e("WorkBuddyGateway", "启动抛异常：$msg", t)
@@ -443,7 +456,9 @@ object WorkBuddyGateway {
         }
     }
 
-    fun stop() {
+    @WorkerThread
+    internal fun stop(): Boolean {
+        check(BackupTransaction.gate.isHeldByCurrentThread)
         val proc: Process?
         synchronized(stateLock) {
             // 停止意图与所有权认领必须在同一个临界区：否则启动线程可能刚发布进程、
@@ -451,13 +466,13 @@ object WorkBuddyGateway {
             stopRequested = true
             proc = claimLocked(process)
         }
-        if (proc != null) terminate(proc)
+        return shutdown.terminate(proc)
     }
 
     /**
      * 认领 [expected] 的所有权：返回非 null 时，调用方是唯一负责终止它的线程。
      *
-     * OCR #940：`process` 字段就是所有权令牌。终止动作（destroy + waitFor 1.5s）
+     * OCR #940：`process` 字段就是所有权令牌。终止动作（destroy + waitFor）
      * 必须发生在锁外，否则并发的 stop()/start() 会卡在监视器上；但「读引用」和
      * 「清字段」若不在同一个临界区，两方都能读到同一个引用、各自 terminate 一次。
      * 所以这里一次性完成「比对身份 → 清字段 → 清就绪」，之后双方最多只有一方
@@ -474,25 +489,6 @@ object WorkBuddyGateway {
         val claimed = ProcessOwnership.claim(process, expected) ?: return null
         process = null
         return claimed
-    }
-
-    /**
-     * 先礼后兵地结束进程。
-     *
-     * OCR #819：stop() 会从主线程进来（备份导入导出），destroy 3s + 强杀再等 3s
-     * 最坏 6s，顽固 proot 子进程能把主线程推过 5s ANR 线。SIGTERM 后只等 1.5s；
-     * 强杀后的确认等待放后台线程，主线程最多阻塞 ~1.5s。
-     */
-    private fun terminate(proc: Process) {
-        runCatching {
-            proc.destroy()
-            if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                proc.destroyForcibly()
-                Thread({
-                    runCatching { proc.waitFor(3, TimeUnit.SECONDS) }
-                }, "gateway-force-kill-wait").apply { isDaemon = true }.start()
-            }
-        }
     }
 
     fun port(): Int = activePort
@@ -616,7 +612,7 @@ object WorkBuddyGateway {
             name: String,
             run: () -> java.io.InputStream,
         ) {
-            Thread {
+            shutdown.startLogPump(name) {
                 runCatching {
                     // 逐行写盘：整段 joinToString 会等到进程结束才落盘，失败时日志永远是空的。
                     run().bufferedReader().forEachLine { line ->
@@ -628,10 +624,7 @@ object WorkBuddyGateway {
                         }
                     }
                 }
-            }.apply {
-                isDaemon = true
-                this.name = name
-            }.start()
+            }
         }
         drain("wb-gw-out") { proc.inputStream }
         drain("wb-gw-err") { proc.errorStream }

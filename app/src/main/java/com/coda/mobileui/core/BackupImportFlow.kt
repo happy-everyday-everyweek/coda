@@ -1,5 +1,8 @@
 package com.coda.mobileui.core
 
+import android.content.Context
+import android.net.Uri
+
 /**
  * 导入备份的两处决策。
  *
@@ -24,6 +27,39 @@ internal object BackupImportFlow {
 
     /** 按预检结果决定是否收运行环境。失败原因非空即拒绝，且原样带回给界面提示。 */
     fun precheck(failure: String?): Precheck = if (failure == null) Precheck.CanStopRuntime else Precheck.Reject(failure)
+
+    /**
+     * 同一后台线程从打开 Uri 一直持锁到临时包清理、导入收尾。忙时直接拒绝，连复制也不开始；
+     * 否则前一次导入的延时重启可能杀在第二次暂存途中，留下几个 GB 的半包。
+     * 预检前不允许停核心。调用方可在写完后提前 close 腾出回滚空间，use 兜住异常和早退。
+     */
+    fun tryImport(
+        ctx: Context,
+        uri: Uri,
+        onRejected: (String) -> Unit,
+        preview: DataBackup.Preview? = null,
+        importValidated: (DataBackup.StagedPackage) -> Unit,
+    ): Boolean =
+        BackupTransaction.tryRun {
+            val staged =
+                runCatching { DataBackup.stage(ctx, uri, preview) }.getOrElse {
+                    onRejected(it.message ?: "无法读取备份文件")
+                    return@tryRun
+                }
+            staged.use {
+                when (val check = precheck(DataBackup.validateStaged(ctx, it))) {
+                    is Precheck.Reject -> onRejected(check.reason)
+                    Precheck.CanStopRuntime -> {
+                        // 流式预览读本地文件头，导入读中央目录；两份清单的分类也必须一致。
+                        if (preview != null && runCatching { DataBackup.categoriesInStaged(it) }.getOrNull() != preview.categories) {
+                            onRejected("备份分类与确认内容不符，请重新选择")
+                        } else {
+                            importValidated(it)
+                        }
+                    }
+                }
+            }
+        }
 
     /** 导入收尾：要不要重启应用。 */
     sealed interface Finish {

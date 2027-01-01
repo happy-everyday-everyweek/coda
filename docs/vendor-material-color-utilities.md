@@ -1,8 +1,9 @@
 # 第三方代码：material-color-utilities（色板算法）
 
-`app/src/main/java/com/coda/palette/` 下的 34 个 `.java` 文件不是本项目的代码，而是
+[色板目录](../app/src/main/java/com/coda/palette/) 中有 **37 个 Java 文件**：34 个取自
 Google 的 [material-color-utilities](https://github.com/material-foundation/material-color-utilities)
-`java/` 目录的裁剪副本，用来在 View 体系里由任意种子色生成完整 MD3 色板（见 issue #1104）。
+`java/`，另有 3 个本地等价注解声明。此数不含 3 个 Kotlin 文件：`PaletteStyle.kt`、
+`SeedPalette.kt` 和 `SeedPaletteGenerator.kt`。应用用它们从种子色生成 MD3 色板（#1104）。
 
 ## 出处
 
@@ -10,53 +11,50 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
 | --- | --- |
 | 上游仓库 | `material-foundation/material-color-utilities` |
 | 上游提交 | `e7dd2e6b54aa20d9a820aa11598a020e04ff9aa1` |
-| 上游路径 | `java/` |
+| 上游路径 | [固定提交的 java 目录](https://github.com/material-foundation/material-color-utilities/tree/e7dd2e6b54aa20d9a820aa11598a020e04ff9aa1/java) |
 | 许可证 | Apache License 2.0（每个文件保留原始版权头） |
 
-上游**不发布 Maven 制品**（Maven Central 与 Google Maven 均无该 artifact），只发源码，
-因此只能 vendor。
+本项目选择固定源码版本，避免让 AAR 内部实现的变化隐式改变应用配色。
 
 ## 为什么不直接用 `com.google.android.material:material` 里那份
 
 `material:1.13.0` 的 AAR 里已经打包了同源的 `com.google.android.material.color.utilities.*`
 （38 个顶层类），但它有三个问题：
 
-1. **全部标注 `@RestrictTo(LIBRARY_GROUP)`**。Android Lint 的 `RestrictedApi` 是 ERROR 级
-   检查，本项目没有 lint baseline，直接用会新增 38 处告警。
-2. **API 停在 2021 年那套**：没有 `ColorSpec` / `ColorSpecs` / `SpecVersion`，规范档位被
-   锁死；后续升级 material 会静默改变色板输出。
+1. 这 38 个顶层类均标注 `@RestrictTo(LIBRARY_GROUP)`，跨库调用有 `RestrictedApi` 风险。
+   类数不是实际 Lint 报告数。
+2. 没有 `ColorSpec` / `ColorSpecs` / `SpecVersion` 这套规范选择接口。
 3. 依赖 AAR 内部实现，等同于依赖库作者没有承诺过的接口。
 
 ## 改了什么
 
-改动分两类：机械改动 4 处，外加 1 处有意的行为修正（见第 5 条）。**算法本身一行未改**——
+改动分两类：机械改动 4 类，外加 6 项有意的行为/结构偏离（第 5–10 条）。目标是保持受支持的
+SPEC_2021 色值计算结果，不是保证文件与上游逐字相同。
 
 下面是机械改动：
 
 1. **重命名包**：`blend` / `contrast` / `dislike` / `dynamiccolor` / `hct` / `palettes` /
    `scheme` / `temperature` / `utils` → `com.coda.palette.*` 下同名子包。
-   必须改：留在原包名会和 AAR 里的同名类撞车（构建期 duplicate class）。
+   本地命名空间与 AAR 的 `com.google.android.material.color.utilities` 分开；短类名相同不等于全限定名冲突。
 2. **删掉 `quantize/` 与 `score/`**：那是从图片里抠主题色用的，本需求不需要。
-3. **删掉 `ColorSpec2025` / `ColorSpec2026` / `SchemeCmf`**，第一期只上 SPEC_2021
-   （2025/2026 规范仍在变动），这一步省掉约 125 KB。配套的 `ColorSpecs` /
+3. **删掉 `ColorSpec2025` / `ColorSpec2026` / `SchemeCmf`**，第一期只上 SPEC_2021。
+   配套的 `ColorSpecs` /
    `DynamicScheme` / `MaterialDynamicColors` 改为：只服务 SPEC_2021，其余请求直接报错，
-   详见下面「有意偏离上游」的说明。
+   详见第 10 条后的规范说明。
 4. **`com.google.errorprone.annotations` 的 3 个注解**改成本仓库
-   `com.coda.palette.annotations` 下的等价声明（errorprone 只是静态分析提示，不在 app
-   编译类路径上）。
+   `com.coda.palette.annotations` 下的 `CanIgnoreReturnValue`、`CheckReturnValue`、`Var`。
+   三者只替代这里需要的源码标注（`RetentionPolicy.SOURCE`），不提供 Error Prone 分析能力。
 
-另有一组**有意偏离上游**（都在评审中确认过的缺陷，逐条改写并保留注释）：
+以下是 6 项**有意偏离上游**，不含前述裁剪的配套改动：
 
 5. **`scheme/Scheme.java` 的 `hashCode()`** 不再用 `System.identityHashCode(this)` 起头，
    改为常量种子加参与 `equals()` 的 29 个颜色字段。上游这版违反 equals/hashCode 契约
-   （字段相同的两个实例哈希不同），放进 `HashMap`/`HashSet` 里按等值查不到。该文件上游
+   （字段相同的实例可能得到不同哈希），可能导致 `HashMap`/`HashSet` 按等值查找失败。该文件上游
    标着「automatically generated. Do not modify it」，所以偏离必须记在这里。
-   改动不涉及算法与色值，golden 断言不受影响。`Scheme` 目前在本仓库无人引用，生成器走的
-   是按身份比较的 `DynamicScheme` 体系。
+   生成器走 `DynamicScheme`，不用遗留 `Scheme`；后者仍有专门的等值和哈希测试。
 6. **`scheme/Scheme.java` 的 `equals()`** 由 `instanceof Scheme` 改为 `getClass() != object.getClass()`：
-   上游写法下 `base.equals(sub) == true` 而 `sub.equals(base) == false`，违反对称性；改为同类比较后
-   与字段型 `hashCode()` 一致，也不会让子类实例与父类实例互相「等值」。
-7. **9 个 `scheme/Scheme*` 子类的列表构造器**：`super(...)` 参数里原先把 `sourceColorHctList.get(0)`
+   明确排除父子类跨类型相等，避免子类另定等值规则时可能出现的不对称；同类实例仍按字段比较。
+7. **`scheme/` 下 9 个 `DynamicScheme` 子类的列表构造器**：`super(...)` 参数里原先把 `sourceColorHctList.get(0)`
    直接写进各 `get*Palette(...)` 调用，Java 先求值参数再进父类构造器，空列表会先抛
    `IndexOutOfBoundsException`，绕过 `DynamicScheme` 构造器里的空列表校验。现在统一调用
    `DynamicScheme.requireSourceColorHct(sourceColorHctList)`（先校验 null/空，抛
@@ -68,49 +66,51 @@ Google 的 [material-color-utilities](https://github.com/material-foundation/mat
    `while (index < 0)` 永远进不去（是从逆时针循环抄过来的），删掉该死循环；保留 `index >= size`
    的取模归一。
 10. **`dynamiccolor/DynamicColor.java`**：删掉 `Builder.extendSpecVersion(...)` 与
-     `validateExtendedColor(...)`——本期只保留 SPEC_2021 规范，这两个方法只会被已删掉的
+    `validateExtendedColor(...)`——本期只保留 SPEC_2021 规范，这两个方法只会被已删掉的
     2025/2026 规范调用，本仓库没有任何调用方，留着是死代码（同时去掉不再使用的 `SpecVersion` import）。
 
 配合第 3 条，`dynamiccolor/ColorSpecs.java`、`dynamiccolor/DynamicScheme.java` 与
 `dynamiccolor/MaterialDynamicColors.java` 都只服务 SPEC_2021：请求非 `SPEC_2021` 的规范版本、
-或使用只存在于 2025/2026 的 `Variant.CMF`，都在入口直接抛 `IllegalArgumentException`，
+向 `ColorSpecs.get` 传 `isExtendedFidelity = true` 或在 `DynamicScheme` 选 `Variant.CMF`，
+都会抛 `IllegalArgumentException`，
 而不是静默按 2021 算出一套错误颜色；`MaterialDynamicColors` 也改走 `ColorSpecs.get()`，
-让「用哪版规范」只留一个出处。
+让「用哪版规范」只留一个出处。早期本地裁剪版（`9eb65288`）的 `ColorSpecs.get` 曾忽略入参、
+恒返回 SPEC_2021；这是本地裁剪造成的问题，已在 `07ffb7c0` 修正，不是上游既有问题。
 
-## 上游既有问题（不修，但已评估影响）
+## 上游既有问题（含已修改项）
 
-这些是上游 `e7dd2e6` 就存在的缺陷，不是本次移植引入的。是否修，看它对本仓库有没有影响：
-**不影响就不改**（保持与上游逐字一致这件事本身是本期验收的锚点）。已向上游提交报告：
-<https://github.com/material-foundation/material-color-utilities/issues/208>。
+按当前生成器的调用范围评估。表内两处已改项分别对应第 8、5 条，不重复计入偏离数。
+相关上游报告：<https://github.com/material-foundation/material-color-utilities/issues/208>。
 
 | 位置 | 上游问题 | 对本仓库的影响 | 处理 |
 | --- | --- | --- | --- |
-| `ColorSpec2021.getTone` 的 `aIsNearer` | `DARKER` 与 `LIGHTER` 都写 `!scheme.isDark`，两者不可区分；`RELATIVE_*` 不匹配任何分支 | **无**。27 个角色用到的 `ToneDeltaPair` 只有 `NEARER` 与（仅 `*Fixed` 系列的）`LIGHTER`，没有 `DARKER`/`RELATIVE_*`；`NEARER` 走第一支、恒为 true | 不改，代码注释里写明 |
+| `ColorSpec2021.getTone` 的 `aIsNearer` | `DARKER` 与 `LIGHTER` 都写 `!scheme.isDark`，两者不可区分；`RELATIVE_*` 不匹配任何分支 | **无**。所取 27 个角色中用到的 `ToneDeltaPair` 只有 `NEARER`；`LIGHTER` 只出现在未取的 `*Fixed` 系列 | 不改，代码注释里写明 |
 | `TonalPalette.KeyColor.maxChroma` | `newChroma != null` 是对 `double` 自动装箱的死判断 | 无（无害） | **已改**（见第 8 条，直接 put） |
-| `DynamicColor.hctCache` | 普通 `HashMap`，`getHct` 里 get→clear→put 无同步 | **无**。`MaterialDynamicColors` 每个访问器都 new 新实例，生成器每次 `generate()` 的实例互不共享，缓存不跨线程复用 | 不改，注释写明 |
+| `DynamicColor.hctCache` | 普通 `HashMap`，`getHct` 里 get→clear→put 无同步 | **无**。生成器共享 `MaterialDynamicColors`，但取用的角色访问器返回新 `DynamicColor`，不跨调用复用其缓存 | 不改，注释写明 |
 | `Cam16.tempArray` | 实例级可变缓冲 | **无**。所有内部调用点都是局部 `Cam16`，从不跨线程共享 | 不改，注释写明 |
 | `ColorSpec2021.onSecondaryFixed` | 缺 `isMonochrome` 分支（其他 `on*Fixed` 都有） | **无**。27 个角色不包含它，只有 `*Fixed` 系列会用 | 不改，注释写明 |
-| `MaterialDynamicColors.allDynamicColors` | SPEC_2021 下 4 个 `*Dim` 为 null | **无**。生成器只调具体 27 个角色访问器，不遍历这张表 | 不改，注释写明 |
-| `ColorSpecs.get(SpecVersion, boolean)` | 静默忽略入参、恒返回 SPEC_2021 | 有（会让请求 2025 的调用方拿到错颜色） | **已改**：非 `SPEC_2021` 或 `isExtendedFidelity` 直接抛 `IllegalArgumentException`；`DynamicScheme` 固定 SPEC_2021 并拒绝 `Variant.CMF` |
-| `Scheme.hashCode()` | 用 `identityHashCode` 起头，违反 equals/hashCode 契约 | 有（放进 HashMap 查不到） | **已改**：常量种子 + 29 个比较字段 |
+| `MaterialDynamicColors.allDynamicColors` | SPEC_2021 下 `primaryDim`、`secondaryDim`、`tertiaryDim`、`errorDim` 的供应函数返回 null | **无**。生成器只调具体 27 个角色访问器，不遍历这张表 | 不改，注释写明 |
+| `Scheme.hashCode()` | 用 `identityHashCode` 起头，违反 equals/hashCode 契约 | 遗留类按等值查找可能失败，生成器不用它 | **已改**：常量种子 + 29 个比较字段 |
 
-结论：`ColorSpecs`、`Scheme.hashCode`/`equals` 与 `Scheme*` 空列表校验影响本仓库或属明确缺陷，
-已改（第 5–7 条）；`TonalPalette`、`TemperatureCache`、`DynamicColor.extendSpecVersion` 三处是
-不改色值的死代码/空操作，也一并清理（第 8–10 条）。其余几处不影响，不改，理由写在各处代码注释里。
+## 正确性与覆盖边界
 
-## 正确性
+[SeedPaletteGolden.kt](../app/src/test/java/com/coda/palette/SeedPaletteGolden.kt) 记录的参考值来自
+`material:1.13.0` AAR 的官方字节码，不是从本地副本回读。矩阵只覆盖种子 `#3A7BD5`、
+标准对比度 0、9 种风格、明暗 2 档、27 个角色，共 **486 个色值**。
+[SeedPaletteGeneratorTest.kt](../app/src/test/java/com/coda/palette/SeedPaletteGeneratorTest.kt)
+逐值比较，并独立断言 `#6750A4` 在 TonalSpot 浅色下的主色为 `#65558F`。
 
-`app/src/test/java/com/coda/palette/SeedPaletteGolden.kt` 里的 486 个参考色值**不是**从
-这份 vendor 副本回读的，而是用 `material:1.13.0` AAR 里 Google 官方发布的字节码实际跑出来
-的。`SeedPaletteGeneratorTest` 逐值断言两边一致，因此验的是「这份裁剪副本没有偏离官方
-实现」，而不是自证。
-
-此外还有一条独立外部锚点：MD3 基线种子 `#6750A4` 在 TonalSpot 浅色下的主色必须是公开
-可查的 `#65558F`，该断言不依赖上面那张 golden 表。
+预期上述偏离不改变这组 golden：生成器不走第 5–6 条的遗留 `Scheme`，有效种子不触发第 7 条
+的异常路径，第 8–9 条去掉死判断和空操作，第 10 条删除的是本地未调用的扩展方法。
+这是源码层面的理由，不是本次运行测试的结果，也不能外推到任意种子、对比度或规范。
 
 ## 升级方式
 
-上游更新时，重新拉 `java/`，重复上面 4 步机械改动，并确认第 5 条修正与「上游既有问题」
-表里两处已修改是否已被上游采纳（采纳了就退回上游写法），然后跑
-`./gradlew :app:testDebugUnitTest --tests 'com.coda.palette.*'`。golden 表来自 AAR 而非
-vendor 副本，所以升级若带来色值变化，测试会直接失败并指出是哪个角色变了。
+1. 记录新上游提交，重做第 1–4 条，复核包名、文件清单、注解、版权头和规范边界，特别是
+   `ColorSpecs` 拒绝不支持的参数、`DynamicScheme` 拒绝 `Variant.CMF` 的行为。
+2. 逐项核对第 5–10 条及上表，检查两处已修改项是否已由上游修正；等价修复不重复移植。
+   若增加角色或共享缓存，也需重新评估表中未改项。
+3. 运行 `./gradlew :app:testDebugUnitTest --tests 'com.coda.palette.*'`。除色值外，检查规范选择、
+   `Scheme` 哈希和等值，以及 [SchemeBehaviorTest.kt](../app/src/test/java/com/coda/palette/SchemeBehaviorTest.kt)
+   的父子类比较与 9 个空列表构造器断言。若色值变化，先核对角色映射、规范和独立参考来源，
+   不要用待测副本的输出直接覆盖 golden。

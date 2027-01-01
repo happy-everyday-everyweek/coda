@@ -1,7 +1,9 @@
 """单用户 Android 嵌入入口，不创建网络服务或插件子进程。"""
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, List, Optional, Set
 from uuid import uuid4
 
 import asyncio
@@ -20,6 +22,9 @@ ErrorListener = Callable[[str], None]
 PLATFORM = "android"
 ACCOUNT_ID = "assistant"
 USER_ID = "local_user"
+_STOP_TIMEOUT_SECONDS = 30
+# Bridge construction must never hold a Kotlin queue forever while Runner initializes.
+_STARTUP_TIMEOUT_SECONDS = 30
 
 
 class AndroidLiteDriver(PlatformIODriver):
@@ -56,30 +61,55 @@ class AndroidLiteDriver(PlatformIODriver):
         )
 
 
-# start 的串行锁（#118）。send 与 notify_event 可能落在不同协程，
-# 但注册 driver / 启动 Broker 这些动作对整个进程只能做一次。
-# 按事件循环惰性创建（OCR #824）：模块级 asyncio.Lock 绑定首个 await 它的
-# loop，而每个 LiteRuntimeBridge 自建 loop，Bot 页重入后第二个实例在新 loop
-# 上 await 会抛「bound to a different event loop」，Personal Agent 直到进程
-# 重启都起不来。
-_START_LOCKS: "Dict[asyncio.AbstractEventLoop, asyncio.Lock]" = {}
-_START_LOCKS_GUARD = __import__("threading").Lock()
-
-def _start_lock() -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    with _START_LOCKS_GUARD:
-        lock = _START_LOCKS.get(loop)
-        if lock is None:
-            lock = asyncio.Lock()
-            _START_LOCKS[loop] = lock
-        # 防泄漏：已关闭 loop 的锁不再有用，顺手清掉。
-        for dead in [l for l in _START_LOCKS if l.is_closed()]:
-            _START_LOCKS.pop(dead, None)
-        return lock
+# 注册 driver / 启停 Broker 必须进程内串行（#118、#824）。每座桥有自己的
+# 事件循环，不能共用 asyncio.Lock，也不能各锁各的。线程锁只保护屏障的交接，
+# 等待时让出事件循环，否则旧实例在自己的循环上就无法完成关停。
+_LIFECYCLE_GUARD = threading.Lock()
+_LIFECYCLE_DONE: Optional[Future[None]] = None
+_RETIRING_THREADS: Set[threading.Thread] = set()
 
 # 当前活动的运行时实例（#119）。旧实例的异步 stop 据此判断自己是否还拥有
 # heartflow / platform io 这些模块级单例，不拥有就只清理自己的资源。
 _ACTIVE_RUNTIME: "LiteRuntime | None" = None
+
+
+def _begin_retirement(thread: threading.Thread) -> bool:
+    # 每个线程只请求一次 stop，尤其不能在清理默认执行器时再次停循环。
+    with _LIFECYCLE_GUARD:
+        if thread in _RETIRING_THREADS:
+            return False
+        _RETIRING_THREADS.add(thread)
+        return True
+
+
+def _check_retired_threads() -> None:
+    # 守护线程退出前还会等默认执行器；stop 完成不等于线程已经退出。
+    with _LIFECYCLE_GUARD:
+        _RETIRING_THREADS.difference_update([t for t in _RETIRING_THREADS if not t.is_alive()])
+        if _RETIRING_THREADS:
+            raise RuntimeError("上一个 MaiBot Lite 事件循环尚未退出")
+
+
+@asynccontextmanager
+async def _lifecycle_lock() -> AsyncIterator[None]:
+    global _LIFECYCLE_DONE
+    while True:
+        with _LIFECYCLE_GUARD:
+            pending = _LIFECYCLE_DONE
+            if pending is None:
+                _LIFECYCLE_DONE = done = Future()
+                break
+        # 取消某个等待者不能提前释放其他等待者共用的屏障。
+        await asyncio.shield(asyncio.wrap_future(pending))
+    try:
+        yield
+    finally:
+        with _LIFECYCLE_GUARD:
+            # Publish completion before opening the next handoff slot. Otherwise a
+            # new runtime can observe None and start while the previous teardown
+            # waiters are still being released.
+            done.set_result(None)
+            _LIFECYCLE_DONE = None
 
 
 class LiteRuntime:
@@ -102,6 +132,9 @@ class LiteRuntime:
         self._plugin_manager: Any = None
         self._prompt_manager: Any = None
         self._driver: Optional[AndroidLiteDriver] = None
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._bridge_thread: Optional[threading.Thread] = None
+        self._teardown: Optional[Future[None]] = None
         self._started = False
 
     @property
@@ -140,35 +173,35 @@ class LiteRuntime:
 
     async def start(self) -> None:
         """初始化聊天、持久化和进程内路由，不启动原项目 MainSystem。"""
-        if self._started:
+        if self._started and self._teardown is None:
             return
         # start 必须串行（#118）：_started 要到函数末尾才置 True，
         # send 与 notify_event 并发进来会两次执行 register_driver，
         # Broker 已启动时那里直接 raise，本次消息/事件就失败了。
-        async with _start_lock():
-            if self._started:
+        async with _lifecycle_lock():
+            if self._started and self._teardown is None:
                 return
             global _ACTIVE_RUNTIME
-            # 新实例启动前先送走旧实例（OCR #824）：旧 stop 是异步的，可能
-            # 晚于新 start；Broker 还在跑时 register_driver 直接 raise，
-            # 或 android.local 重复注册 ValueError。这里主动 await 旧实例
-            # 的 stop（它仍认领全局，会做完整 teardown），再启动自己。
+            # 新实例启动前先送走旧实例（OCR #824）。已持有交接锁，不能调用
+            # 会再次取锁的 stop()；旧心流和任务必须在创建它们的循环上释放。
             previous = _ACTIVE_RUNTIME
-            if previous is not None and previous is not self:
-                # 先清指针再 stop：否则 previous.stop() 会 await 同一把
-                # 非重入锁，自死锁。指针清空后它的 owns_globals 判 False，
-                # 只停自己的 hook dispatcher；全局单例由下面的 reset/start
-                # 幂等接管（heartflow reset、remove+add driver、start 幂等）。
-                _ACTIVE_RUNTIME = None
-                try:
-                    await previous.stop()
-                except Exception:  # noqa: BLE001 - 旧实例清理失败不能拦住新实例
-                    pass
+            if previous is not None:
+                await previous._stop_owner_locked()
+            _check_retired_threads()
+            self._teardown = None
             await self._start_locked()
             # 所有权在锁内认领（OCR #824）：锁外赋值时旧 stop 可能已把
             # 指针判成 None/旧值并认领全局，await 间隙新实例启动后，
             # 旧 stop 恢复执行会把新实例的单例一起拆掉。
-            _ACTIVE_RUNTIME = self
+            with _LIFECYCLE_GUARD:
+                if self._bridge_thread not in _RETIRING_THREADS:
+                    self._owner_loop = asyncio.get_running_loop()
+                    _ACTIVE_RUNTIME = self
+                    return
+            # close 可能在等交接锁时超时。不能发布即将退出的 owner，也不能
+            # 再等 stop 取锁；趁还在所属循环并持有交接锁，直接回滚本次启动。
+            await self._stop_locked()
+            raise asyncio.CancelledError
 
     async def _start_locked(self) -> None:
         self._prepare_configuration()
@@ -277,6 +310,42 @@ class LiteRuntime:
         否则 driver 留在 platform io 里，下次 start 会重复注册同一 id。
         """
 
+        # 即便还没置 _started，也要等正在进行的 start 完成后再判断。
+        async with _lifecycle_lock():
+            await self._stop_owner_locked()
+
+    async def _stop_owner_locked(self) -> None:
+        # 屏障属于旧实例而不是发起交接的等待者。即使 B.start 被取消，C 也只能
+        # 等同一次 A.stop；不能看见 _started=False 就重新注册 android.local。
+        thread = self._bridge_thread
+        if thread is threading.current_thread():
+            thread = None
+        if self._teardown is None:
+            if not self._started:
+                return
+            owner = self._owner_loop
+            if owner is None or not owner.is_running():
+                raise RuntimeError("MaiBot Lite 所属事件循环不可用")
+            # 仅桥拥有的循环随跨循环交接退出，不能停止外部调用方自己的循环。
+            if thread is not None and not _begin_retirement(thread):
+                raise RuntimeError("MaiBot Lite 事件循环正在关闭")
+            self._teardown = asyncio.run_coroutine_threadsafe(self._stop_locked(), owner)
+            if thread is not None:
+                self._teardown.add_done_callback(lambda _: owner.call_soon_threadsafe(owner.stop))
+        waiter = asyncio.wrap_future(self._teardown)
+        try:
+            async with asyncio.timeout(_STOP_TIMEOUT_SECONDS):
+                await asyncio.shield(waiter)
+        except (asyncio.CancelledError, TimeoutError):
+            # 等待者离开后也要消费本地包装 Future 的异常；原始结果仍由旧实例持有。
+            waiter.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+        if thread is not None:
+            await asyncio.to_thread(thread.join, _STOP_TIMEOUT_SECONDS)
+            if thread.is_alive():
+                raise TimeoutError("MaiBot Lite 事件循环未能按时退出")
+
+    async def _stop_locked(self) -> None:
         if not self._started:
             return
         global _ACTIVE_RUNTIME
@@ -290,35 +359,70 @@ class LiteRuntime:
         # 所有权判定与全局 teardown 都进锁（OCR #824）：锁外读指针时新
         # start 可能正在赋值，判成 owns 后 await 间隙指针易主，全局
         # teardown 会拆掉新实例。持锁期间新 start 进不来，天然串行。
-        async with _start_lock():
-            owns_globals = _ACTIVE_RUNTIME is self or _ACTIVE_RUNTIME is None
-            if owns_globals:
-                _ACTIVE_RUNTIME = None
+        owns_globals = _ACTIVE_RUNTIME is self or _ACTIVE_RUNTIME is None
 
-            # 第三个元素标明该步骤是否只影响本实例（OCR low #832）：
-            # 原来用 label 字符串做判定，改文案或增删步骤时会静默改变释放范围。
-            steps = (
-                ("heartflow shutdown", heartflow_manager.shutdown, False),
-                ("remove android driver", lambda: get_platform_io_manager().remove_driver("android.local"), False),
-                ("stop platform io", get_platform_io_manager().stop, False),
-                ("stop hook dispatcher", self._plugin_manager._hook_dispatcher.stop, True),
-            )
-            failures: List[str] = []
-            for label, step, instance_local in steps:
-                # 不是当前活动实例时，只停自己的 hook dispatcher，不动全局单例。
-                if not owns_globals and not instance_local:
-                    continue
+        # 第三个元素标明该步骤是否只影响本实例（OCR low #832）：
+        # 原来用 label 字符串做判定，改文案或增删步骤时会静默改变释放范围。
+        steps = (
+            ("heartflow shutdown", heartflow_manager.shutdown, False),
+            ("remove android driver", lambda: get_platform_io_manager().remove_driver("android.local"), False),
+            ("stop platform io", get_platform_io_manager().stop, False),
+            ("stop hook dispatcher", self._plugin_manager._hook_dispatcher.stop, True),
+        )
+        failures: List[str] = []
+        draining: List[asyncio.Task[Any]] = []
+        step_timeout = _STOP_TIMEOUT_SECONDS / (len(steps) + 1)
+        cancelled = timed_out = False
+        for label, step, instance_local in steps:
+            # 不是当前活动实例时，只停自己的 hook dispatcher，不动全局单例。
+            if not owns_globals and not instance_local:
+                continue
+            try:
+                # 给后续每一步留出时间；外层超时取消也不能跳过驱动和监听器的释放。
+                task = asyncio.create_task(step())
                 try:
-                    await step()
-                except Exception as exc:  # noqa: BLE001 - 清理阶段要把异常汇总而不是中断后续清理
-                    failures.append(f"{label}: {exc}")
+                    async with asyncio.timeout(step_timeout):
+                        await asyncio.shield(task)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        draining.append(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except TimeoutError:
+                timed_out = True
+                failures.append(f"{label}: timeout")
+            except Exception as exc:  # noqa: BLE001 - 清理阶段要把异常汇总而不是中断后续清理
+                failures.append(f"{label}: {exc}")
         self._driver = None
-        # 关停结束就要把入口重新打开：管理器是单例，退出 Bot 页只是停一次运行时，
-        # 下一次进入必须还能创建会话。这里放在最后，避免和 reset() 抢时序。
-        self._stopping = False
+        # 拖延响应取消的步骤不能拦住后续清理，也不能越过交接屏障去动新实例。
+        try:
+            if draining:
+                # 仅即将退出的桥有线程退出屏障。给取消处理留最后一份预算；
+                # 外部循环则必须等任务真正结束。
+                with _LIFECYCLE_GUARD:
+                    retiring = self._bridge_thread in _RETIRING_THREADS
+                drain = asyncio.gather(*draining, return_exceptions=True)
+                if retiring:
+                    await asyncio.wait([drain], timeout=step_timeout)
+                    # Runner 和启动回滚的取消可能在任务恢复前合并，只收到一次
+                    # CancelledError。宽限期后再取消仍然挂起的步骤。
+                    for task in draining:
+                        if not task.done():
+                            task.cancel()
+                else:
+                    await drain
+        finally:
+            # 关停结束就要把入口重新打开：管理器是单例，退出 Bot 页只是停一次运行时，
+            # 下一次进入必须还能创建会话。这里放在最后，避免和 reset() 抢时序。
+            self._stopping = False
+            if _ACTIVE_RUNTIME is self:
+                _ACTIVE_RUNTIME = None
+        if cancelled:
+            raise asyncio.CancelledError
         if failures:
-            raise RuntimeError("停止 MaiBot Lite 时出错：" + "；".join(failures))
-
+            error = TimeoutError if timed_out else RuntimeError
+            raise error("停止 MaiBot Lite 时出错：" + "；".join(failures))
 
 
 class LiteRuntimeBridge:
@@ -332,6 +436,8 @@ class LiteRuntimeBridge:
         user_name: str = "你",
         nickname: str = "麦麦",
     ) -> None:
+        _check_retired_threads()
+        self._on_error = on_error
         self._runtime = LiteRuntime(
             Path(instance_dir),
             on_message=on_message,
@@ -340,26 +446,127 @@ class LiteRuntimeBridge:
             nickname=nickname,
         )
         self._ready = threading.Event()
+        self._startup_guard = threading.Lock()
+        self._startup_state = "starting"
         self._failure: Optional[BaseException] = None
-        self._loop = asyncio.new_event_loop()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread = threading.Thread(target=self._run, name="MaiBotLite", daemon=True)
+        self._runtime._bridge_thread = self._thread
         self._thread.start()
-        self._ready.wait()
+        if not self._ready.wait(_STARTUP_TIMEOUT_SECONDS):
+            state, failure = self._abandon_startup()
+            if state == "ready":
+                return
+            if state == "failed" and failure is not None:
+                raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+            raise TimeoutError(
+                f"MaiBot Lite 事件循环启动超时（预算 {_STARTUP_TIMEOUT_SECONDS:g} 秒）"
+            )
+        with self._startup_guard:
+            state = self._startup_state
+            failure = self._failure
+        if state == "failed" and failure is not None:
+            raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+        if state != "ready":
+            # The event can only be signalled by a terminal state. Keep this branch
+            # defensive so a future change cannot expose an uninitialized loop.
+            state, failure = self._abandon_startup()
+            if state == "failed" and failure is not None:
+                raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+            raise TimeoutError("MaiBot Lite 事件循环启动未完成")
+
+    def _request_startup_stop(self) -> None:
+        # A timeout can happen before Runner.get_loop() publishes a loop. Never
+        # dereference an unset loop; the late starter checks the state itself.
+        with self._startup_guard:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            # Runner may have closed the loop while the timeout was requesting stop.
+            return
+
+    def _abandon_startup(self) -> tuple[str, Optional[BaseException]]:
+        with self._startup_guard:
+            if self._startup_state == "starting":
+                self._startup_state = "abandoned"
+            state = self._startup_state
+            failure = self._failure
+        if state == "abandoned":
+            # Keep the thread in the retirement barrier until it has really exited.
+            _begin_retirement(self._thread)
+            self._request_startup_stop()
+        return state, failure
+
+    def _mark_ready(self) -> None:
+        with self._startup_guard:
+            if self._startup_state != "starting":
+                abandoned = self._startup_state == "abandoned"
+            else:
+                self._startup_state = "ready"
+                abandoned = False
+                self._ready.set()
+        if abandoned:
+            # The callback arrived after the caller abandoned construction. It must
+            # stop its own loop rather than entering an orphaned run_forever.
+            loop = self._loop
+            if loop is not None:
+                loop.stop()
+
+    def _publish_failure(self, failure: BaseException) -> None:
+        with self._startup_guard:
+            self._failure = failure
+            if self._startup_state == "starting":
+                self._startup_state = "failed"
+                signal = True
+            else:
+                signal = False
+        if signal:
+            self._ready.set()
 
     def _run(self) -> None:
-        asyncio.set_event_loop(self._loop)
-        self._ready.set()
         try:
-            self._loop.run_forever()
+            # 超时后仍需让在途协程执行取消清理（包括释放交接锁），不能直接丢弃任务。
+            # Runner 等待默认执行器有时限。由守护线程在 Runner 退出后等到所有
+            # to_thread 工作真正结束，再开放交接；调用方的 join 仍然有超时。
+            with ThreadPoolExecutor(thread_name_prefix="asyncio") as executor, asyncio.Runner() as runner:
+                loop = runner.get_loop()
+                with self._startup_guard:
+                    self._loop = loop
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    return
+                loop.set_default_executor(executor)
+                with self._startup_guard:
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    return
+                loop.call_soon(self._mark_ready)
+                with self._startup_guard:
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    self._request_startup_stop()
+                    return
+                loop.run_forever()
         except BaseException as exc:
-            self._failure = exc
-        finally:
-            self._loop.close()
+            self._publish_failure(exc)
+
+    def _ensure_running(self) -> None:
+        with _LIFECYCLE_GUARD:
+            loop = self._loop
+            if (
+                self._thread in _RETIRING_THREADS
+                or self._failure is not None
+                or loop is None
+                or not loop.is_running()
+            ):
+                raise RuntimeError("MaiBot Lite 事件循环已停止") from self._failure
 
     def send(self, text: str, reply_to: str = "", message_id: str = "") -> str:
         """提交一条消息；reply_to 非空时按标准 reply 段引用原消息。"""
-        if self._failure is not None:
-            raise RuntimeError("MaiBot Lite 事件循环已停止") from self._failure
+        self._ensure_running()
         future = asyncio.run_coroutine_threadsafe(
             self._runtime.send(
                 text,
@@ -373,23 +580,37 @@ class LiteRuntimeBridge:
 
     def notify_event(self, text: str) -> str:
         """宿主事件走 proactive 轮次，不经过消息门控。"""
-        if self._failure is not None:
-            raise RuntimeError("MaiBot Lite 事件循环已停止") from self._failure
+        self._ensure_running()
         future = asyncio.run_coroutine_threadsafe(self._runtime.notify_event(text), self._loop)
         future.add_done_callback(self._report_failure)
         return "accepted"
 
-    def _report_failure(self, future: "asyncio.Future[None]") -> None:
+    def _report_failure(self, future: Future[None]) -> None:
         if future.cancelled() or self._on_error is None:
             return
         error = future.exception()
         if error is not None:
             self._on_error(str(error))
 
+    def is_terminated(self) -> bool:
+        return not self._thread.is_alive()
+
+    async def _shutdown(self) -> None:
+        async with asyncio.timeout(_STOP_TIMEOUT_SECONDS):
+            await self._runtime.stop()
+
     def close(self) -> None:
-        if self._loop.is_closed():
+        if self.is_terminated():
             return
-        future = asyncio.run_coroutine_threadsafe(self._runtime.stop(), self._loop)
-        future.result(timeout=30)
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(timeout=30)
+        with self._startup_guard:
+            loop = self._loop
+        try:
+            if _begin_retirement(self._thread) and loop is not None and loop.is_running():
+                # 同步等待超时不能直接停循环：先让所属循环执行清理，再由它自己退出。
+                future = asyncio.run_coroutine_threadsafe(self._shutdown(), loop)
+                future.add_done_callback(lambda _: loop.call_soon_threadsafe(loop.stop))
+                future.result(timeout=_STOP_TIMEOUT_SECONDS)
+        finally:
+            self._thread.join(timeout=_STOP_TIMEOUT_SECONDS)
+            if not self.is_terminated():
+                raise TimeoutError("MaiBot Lite 事件循环未能按时退出")

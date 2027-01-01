@@ -45,7 +45,7 @@ class LinuxEnv(
          */
         private val ROOTFS_ASSETS = listOf("$ASSET_ROOT/rootfs.tar", "$ASSET_ROOT/rootfs.tar.gz")
 
-        private const val MARKER = ".installed"
+        internal const val MARKER = ".installed"
         private const val LOCK = ".installing"
         private const val LINK2SYMLINK_MARK = ".link2symlink"
         private const val MINIMAL_BINDS_MARK = ".minimalbinds"
@@ -113,7 +113,6 @@ class LinuxEnv(
             )
 
         /** 权限常量：Kotlin 没有八进制字面量，这里写十进制并在注释里标出八进制。 */
-        private const val MODE_EXEC = 493 // 0755
         private const val MODE_FILE = 420 // 0644
         private const val MODE_PRIVATE = 384 // 0600
 
@@ -177,8 +176,14 @@ class LinuxEnv(
                     .normalize()
                     .toString()
             if (rebased == base || !rebased.startsWith("$base/")) return null
-            val parent = File(dest, relative).parentFile?.toPath() ?: java.nio.file.Paths.get(base)
-            return parent.relativize(java.nio.file.Paths.get(rebased)).toString()
+            val parent =
+                File(dest, relative).parentFile?.toPath() ?: java.nio.file.Paths
+                    .get(base)
+            return parent
+                .relativize(
+                    java.nio.file.Paths
+                        .get(rebased),
+                ).toString()
         }
     }
 
@@ -192,6 +197,13 @@ class LinuxEnv(
 
     private val binDir: File = File(home, "bin")
     private val marker: File = File(home, MARKER)
+
+    // .installed 是备份协议中的成功探测标记。探测失败不应抹掉已经完成的解包。
+    private val extracted = File(home, ".rootfs-version")
+    private val binaries = CorePayload(home, { ctx.assets.open("$ASSET_ROOT/$it") }, { AppLog.i("LinuxEnv", it) }, ".bootstrap")
+    private val bootstrapManifest by lazy {
+        BOOTSTRAP.associate { (asset, relative) -> relative to ctx.assets.open(asset).use { it.payloadFingerprint() } }
+    }
     private val lockDir: File = File(home, LOCK)
     private val link2symlinkMark: File = File(home, LINK2SYMLINK_MARK)
     private val minimalBindsMark: File = File(home, MINIMAL_BINDS_MARK)
@@ -213,10 +225,14 @@ class LinuxEnv(
     /** 环境是否已装配就绪。 */
     fun isReady(): Boolean =
         try {
-            marker.isFile && rootfs.isDirectory && File(prootPath).isFile
+            marker.isFile && rootfs.isDirectory && BOOTSTRAP.all { File(home, it.second).isFile }
         } catch (_: Throwable) {
             false
         }
+
+    private fun File.matchesVersion(version: String) = runCatching { readText().trim() == version }.getOrDefault(false)
+
+    private fun isReadyFor(wanted: String): Boolean = isReady() && marker.matchesVersion(wanted)
 
     /**
      * 装配环境；已装配且资产版本一致时直接返回。
@@ -225,13 +241,36 @@ class LinuxEnv(
      * 装配完成后会做一次真实的 proot 启动探测，探测失败也照样返回结果，
      * 由调用方决定要不要退回其他终端。
      */
-    fun ensureReady(onProgress: (String) -> Unit = {}): Boolean {
+    fun ensureReady(onProgress: (String) -> Unit = {}): Boolean = install(onProgress, ::extractRootfs, ::probe)
+
+    /**
+     * 工作台可能先于核心启动。只在独立入口取恢复门，直到同步解包和探测全部结束。
+     * 核心走 [ensureReady]：父线程已经持门并 join 装配线程，子线程不可再次取门。
+     */
+    internal fun ensureWorkspaceReady(
+        onProgress: (String) -> Unit,
+        extract: () -> Unit = ::extractRootfs,
+        probe: (LaunchPlan) -> Boolean = ::probe,
+    ): Boolean {
+        var ready = false
+        BackupRollback.withRecoveredSettings(ctx) {
+            ready = install(onProgress, extract, probe)
+        }
+        return ready
+    }
+
+    internal fun install(
+        onProgress: (String) -> Unit,
+        extract: () -> Unit,
+        probe: (LaunchPlan) -> Boolean,
+    ): Boolean {
         val wanted =
             assetVersion() ?: run {
                 AppLog.e("LinuxEnv", "读取不到版本资产，无法判断环境版本")
                 return false
             }
-        if (isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted) return true
+        // version.txt 版本化的是 rootfs。小引导集另行核对，更新 loader 不需要换掉用户目录。
+        if (isReadyFor(wanted) && runCatching { binaries.isCurrent(bootstrapManifest) }.getOrDefault(false)) return true
         AppLog.i("LinuxEnv", "开始装配环境：wanted=$wanted，已有根文件系统=${rootfs.isDirectory}")
 
         home.mkdirs()
@@ -265,19 +304,26 @@ class LinuxEnv(
             if (!locked) {
                 // 等到的环境必须正是本次要的版本：并发装配时对方可能装的是旧资产，
                 // 只看 isReady 会启动到过期 rootfs，随后所有依赖新版本的操作都会莫名失败。
-                return isReady() && runCatching { marker.readText().trim() }.getOrNull() == wanted
+                return isReadyFor(wanted) && runCatching { binaries.isCurrent(bootstrapManifest) }.getOrDefault(false)
             }
         }
 
         return try {
             tmpDir.mkdirs()
             onProgress("释放 Linux 引导程序…")
-            releaseBootstrap()
-            // 解包与四档探测是装配里耗时最长的两段：每段开始前刷新锁的时间戳，
-            // 免得等待方把还在正常跑的装配误判成失效锁收回。
-            touchLock()
-            onProgress("装配 Linux 环境（首次约需数十秒）…")
-            extractRootfs()
+            if (!binaries.install(bootstrapManifest, verifyAll = !marker.isFile)) return false
+            // 兼容只有 .installed 的同版备份；不要因补齐宿主引导文件而覆盖已恢复的用户目录。
+            if (isReadyFor(wanted)) return true
+            val shell = File(rootfs, "bin/sh")
+            if (!extracted.matchesVersion(wanted) || !shell.isFile) {
+                touchLock()
+                onProgress("装配 Linux 环境（首次约需数十秒）…")
+                check(!marker.exists() || marker.delete())
+                check(!extracted.exists() || extracted.delete())
+                extract()
+                check(shell.isFile) { "Linux 环境缺少 /bin/sh" }
+                extracted.writeText(wanted)
+            }
             touchLock()
             // 分级探测：从功能最全到最保守依次试，第一档能起来就按它启动。
             // 组合是 --link2symlink 有无乘绑定集完整与否，共四档。任一档通过即可，
@@ -670,23 +716,12 @@ class LinuxEnv(
 
     // ---------------------------------------------------------------- 装配
 
-    private fun assetVersion(): String? =
+    internal fun assetVersion(): String? =
         try {
             ctx.assets.open(VERSION_ASSET).use { it.readBytes().decodeToString().trim() }
         } catch (_: Throwable) {
             null
         }
-
-    private fun releaseBootstrap() {
-        for ((asset, relative) in BOOTSTRAP) {
-            val target = File(home, relative)
-            target.parentFile?.mkdirs()
-            ctx.assets.open(asset).use { input ->
-                FileOutputStream(target).use { out -> input.copyTo(out, 256 * 1024) }
-            }
-            Os.chmod(target.absolutePath, MODE_EXEC)
-        }
-    }
 
     /**
      * 解归档到临时目录再整体就位。
@@ -1007,7 +1042,7 @@ class LinuxEnv(
     // ---------------------------------------------------------------- 探测
 
     /** 一类启动组合：是否带 --link2symlink、绑定集用完整还是最小。 */
-    private data class LaunchPlan(
+    internal data class LaunchPlan(
         val link2symlink: Boolean,
         val minimalBinds: Boolean,
     )

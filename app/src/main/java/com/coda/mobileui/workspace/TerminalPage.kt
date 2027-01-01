@@ -1,39 +1,134 @@
 package com.coda.mobileui.workspace
 
-import android.content.Context
-import android.graphics.Typeface
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.text.InputType
-import android.util.TypedValue
-import android.view.Gravity
+import android.os.PersistableBundle
 import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.platform.SoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.coda.mobileui.R
+import com.coda.mobileui.ui.rememberSystemReducedMotion
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStream
+import java.util.regex.Pattern
 import kotlin.concurrent.thread
 
 /**
  * 终端标签页。
  *
- * 界面按 Termux 的口径组织：黑底浅字、整屏终端区、底部一行附加键区，不自建标题栏。
+ * 黑底浅字、可选择的输出和两行 Termux 附加键。状态与反馈收在工具栏，避免挡住命令。
  * 容器里没有伪终端，会话是常驻 shell，输入直接写入它的标准输入，输出按行渲染，
  * 并自绘一个闪烁块光标，因为管道没有 tty，系统不会给光标。
  * 多会话沿用容器原有标签页系统，本页不自建标签条。
+ *
+ * #1136 起界面是 Compose：输出区是可选中文本，输入法输入由一个 1×1 的隐藏输入框承接，
+ * 会话、回显、转录这些逻辑仍是本类的方法。
  */
 class TerminalPage(
     host: WorkspaceActivity,
@@ -46,295 +141,752 @@ class TerminalPage(
     override val kind: String = WorkspaceTabs.TERMINAL
     override val title: String = "终端"
 
-    private lateinit var content: LinearLayout
-    private lateinit var transcript: TextView
-    private lateinit var scroll: ScrollView
-    private lateinit var status: TextView
-    private lateinit var input: TerminalInput
-
+    // 同一目录可以有多个终端；编号跟随标签，而不是随重开会话改变。恢复工作区时启动的是新进程。
+    private val sessionLabel = "bash #${++lastSessionNumber}"
     private val main = Handler(Looper.getMainLooper())
     private val lines = StringBuilder()
     private val pending = StringBuilder()
-
-    /** reader 线程先攒到这里，主线程一次取走：避免每个读块都 post 一个任务。 */
-    private val incoming = StringBuilder()
-    private val incomingLock = Any()
-    private val pumpScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val echo = StringBuilder()
-    private val modifierKeys = mutableListOf<Pair<TextView, String>>()
+    private var queuedLineLength = 0
+    private var historyVersion = 0
 
-    // OCR r12：reader 线程要按会话身份决定是否追加缓冲，process 在主线程写、
-    // reader 线程读，必须 @Volatile 保证可见。
+    // 每次启动用独立的所有者，异步回调只认当前这一个。
+    private val lifecycle = TerminalLifecycle()
+    private var attached: TerminalSession? = null
+    private var restartRequest by mutableStateOf<TerminalSession?>(null)
+
+    // 只在主线程记账：flush 已成功但回显还在消息队列里的写入也算在内。
+    private var pendingWrites = 0
+    private var readerEnded = false
+
     @Volatile
-    private var process: Process? = null
-    private var writer: OutputStream? = null
-    private var started = false
-
-    /**
-     * 启动代次：start() 与 stop() 都会自增。
-     *
-     * ensureEnv/background 都是异步的，回调可能晚于 stop() 才回来。发起时记下
-     * 代次，回调开头比对，不一致就丢弃，避免页面已关或已换新会话时还去
-     * attach 一个没人管的 shell（OCR r1 high）。
-     */
-    private var generation = 0
+    private var visible = true
     private var refreshScheduled = false
-    private var follow = true
-    private var ctrlArmed = false
-    private var altArmed = false
-    private var keyboardShown = false
-    private var cursorOn = true
-    private var keyDownY = 0f
-    private var touchDownX = 0f
-    private var touchDownY = 0f
-    private var touchDownAt = 0L
-
-    private val blink =
-        object : Runnable {
-            override fun run() {
-                cursorOn = !cursorOn
-                // 闪烁只改尾行，不重建 120k 字符的正文（#565）。
-                renderTail()
-                main.postDelayed(this, BLINK_MS)
-            }
+    private val refresh =
+        Runnable {
+            refreshScheduled = false
+            render()
         }
 
-    override fun build(): View {
-        content =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(terminalBackground)
-            }
-        content.addView(terminalArea(), LinearLayout.LayoutParams(MATCH, 0, 1f))
-        content.addView(keyArea())
-        content.viewTreeObserver.addOnGlobalLayoutListener { syncBottomInset() }
-        syncBottomInset()
-        return content
-    }
+    /** 是否跟随输出滚动到底部；用户往上翻时关掉。 */
+    private var follow by mutableStateOf(true)
+    private var ctrlArmed by mutableStateOf(false)
+    private var altArmed by mutableStateOf(false)
+    private var keyboardShown by mutableStateOf(false)
+    private var cursorOn by mutableStateOf(true)
 
-    /** 底部操作栏是浮层，这里留出它的高度，附加键区才不会被压住。 */
-    private fun syncBottomInset() {
-        if (!::content.isInitialized) return
-        val padding = host.bottomBarHeight()
-        if (content.paddingBottom != padding) content.setPadding(0, 0, 0, padding)
-    }
+    /** 转录（正文 + 尾部）的版本号：逻辑改内容后自增，界面据此重组。 */
+    private var transcriptVersion by mutableIntStateOf(0)
+
+    /** null 表示会话可写。短暂的操作反馈不进转录，也不改变会话状态。 */
+    private var statusText by mutableStateOf<String?>(STARTING)
+    private var feedback by mutableStateOf<String?>(null)
+    private val dismissFeedback = Runnable { feedback = null }
+
+    /** 每次需要把焦点还给输入框并弹出键盘时自增。 */
+    private var focusTick by mutableIntStateOf(0)
+
+    private val scroll = ScrollState(0)
+
+    /** 由 Composable 注入：请求输入框焦点、控制软键盘。 */
+    private var requestFocus: () -> Unit = {}
+
+    /** 由 Composable 注入的软键盘控制器。 */
+    private var keyboardController: SoftwareKeyboardController? = null
 
     override fun onShown() {
-        syncBottomInset()
+        if (lifecycle.closed) return
+        visible = true
         start()
+        resync()
         // 打开终端就直接把焦点与键盘备好，不必先点一下屏幕才开始能打字。
-        input.post {
-            refocusInput()
-            val manager = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            manager?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-        }
-        main.removeCallbacks(blink)
-        main.post(blink)
+        focusTick++
     }
 
     override fun onHidden() {
-        main.removeCallbacks(blink)
+        visible = false
+        restartRequest = null
+        main.removeCallbacks(refresh)
+        refreshScheduled = false
     }
 
     override fun onClosed() {
-        main.removeCallbacks(blink)
-        stop()
+        onHidden()
+        lifecycle.close()
+        attached = null
+        // 本页独有的 Handler：清理输出泵和延迟渲染。
+        main.removeCallbacksAndMessages(null)
     }
 
-    override fun subtitle(): String? = runCatching { host.env.guestPath(host.root.absolutePath) }.getOrNull()
+    override fun subtitle(): String {
+        val path = runCatching { host.env.guestPath(host.root.absolutePath) }.getOrNull()
+        val state = if (lifecycle.current == null) "未启动" else statusText ?: "运行中"
+        return listOfNotNull("$sessionLabel · $state", path).joinToString("\n")
+    }
 
     override fun saveState(): JSONObject =
         JSONObject()
             .put("cwd", runCatching { host.env.guestPath(host.root.absolutePath) }.getOrDefault(""))
 
-    override fun menuItems(): List<String> = listOf("清屏", "重开会话", "发送中断")
+    override fun menuItems(): List<String> = listOf("清屏", "清空输入", "重开会话", "发送中断")
 
     override fun onMenuItem(label: String) {
+        // 切根后旧菜单的回调仍可能到达。
+        if (lifecycle.closed) return
         when (label) {
-            "清屏" -> clear()
-            "重开会话", "刷新" -> restart()
-            "发送中断" -> writeRaw("\u0003")
+            "刷新" -> {
+                resync()
+            }
+
+            "清屏" -> {
+                clearHistory()
+                notifyAction("已清屏")
+            }
+
+            "清空输入" -> {
+                // 不是本地清空：连尚未确认的字符一起，通过同一 FIFO 按码点退格。
+                if (queuedLineLength > 0) submitText(BACKSPACE.repeat(queuedLineLength))
+            }
+
+            "重开会话" -> {
+                val current = lifecycle.current
+                if (current != null && (attached != null || statusText == STARTING)) {
+                    restartRequest = current
+                } else {
+                    start(restart = true)
+                }
+            }
+
+            "发送中断" -> {
+                writeRaw("\u0003")
+            }
         }
     }
 
-    // ---------------------------------------------------------------- 视图
+    /** 工作区的「刷新当前标签」只追上已有输出，不启动、重开或清空会话。 */
+    private fun resync() {
+        attached?.let { drainOutput(it) }
+        render()
+    }
 
-    private fun terminalArea(): View {
-        transcript =
-            TextView(host).apply {
-                typeface = Typeface.MONOSPACE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(terminalForeground)
-                setBackgroundColor(terminalBackground)
-                setTextIsSelectable(true)
-                // 只保留长按选择，不让它在触摸模式下拿焦点：否则手指一按输出区就把输入法
-                // 拽到自己身上，隐藏的输入视图再也收不到字符。
-                isFocusableInTouchMode = false
-                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
-                setOnTouchListener { _, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            touchDownX = event.x
-                            touchDownY = event.y
-                            touchDownAt = SystemClock.uptimeMillis()
-                            false
-                        }
+    // ---------------------------------------------------------------- 界面（Compose）
 
-                        MotionEvent.ACTION_UP -> {
-                            val moved = kotlin.math.abs(event.x - touchDownX) + kotlin.math.abs(event.y - touchDownY)
-                            val quick = SystemClock.uptimeMillis() - touchDownAt < 300
-                            val tap = moved < dp(10f).toFloat() && quick
-                            if (tap) toggleKeyboard()
-                            // 轻点必须消费掉：这个输出区是可选中文本，按下时它会把焦点抢过去，
-                            // 若把抬手继续交给它，输入法就会绑在输出区上，键盘输入再也进不了会话。
-                            tap
-                        }
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) = TerminalContent()
 
-                        else -> {
-                            false
+    @Composable
+    @Suppress("FunctionName")
+    internal fun TerminalContent() {
+        // 工作区底栏在终端页固定为黑色；浅色主题下也用深色表面，强调色仍取当前色板。
+        val parent = MaterialTheme.colorScheme
+        val colors =
+            remember(parent) {
+                if (parent.surface.luminance() < 0.5f) parent else darkColorScheme(primary = parent.inversePrimary)
+            }
+        MaterialTheme(colorScheme = colors) {
+            restartRequest?.let { owner ->
+                AlertDialog(
+                    onDismissRequest = { restartRequest = null },
+                    title = { Text("确认重开会话？") },
+                    text = { Text("当前进程将被终止，终端输出和未完成的输入将被清空。") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (restartRequest === owner && lifecycle.current === owner) {
+                                restartRequest = null
+                                start(restart = true)
+                            }
+                        }) { Text("重开会话") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { restartRequest = null }) { Text("取消") }
+                    },
+                )
+            }
+            BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+                // 横屏弹出键盘后只留一条可横滑的工具带，不挤掉输出与输入法节点。
+                val compact = maxHeight < 224.dp
+                val narrowToolbar = maxWidth < 328.dp
+                val narrowKeys = maxWidth < 344.dp
+                Column(Modifier.fillMaxSize()) {
+                    TerminalToolbar(compact, narrowToolbar)
+                    Box(Modifier.fillMaxWidth().weight(1f)) {
+                        Transcript()
+                        TerminalInput()
+                        FollowOutput(Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                    }
+                    if (!compact) KeyBar(narrowKeys)
+                }
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun TerminalToolbar(
+        compact: Boolean,
+        narrow: Boolean,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val status = statusText
+        val scrollable = compact || narrow
+        val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
+        // 只在用户点粘贴时读取剪贴板。切换、重开或退出会话会丢弃尚未确认的内容。
+        var awaitingPaste by remember(status) { mutableStateOf<String?>(null) }
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .background(scheme.surfaceContainerLow)
+                    .then(if (scrollable) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
+                    .padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val tint =
+                when (status) {
+                    ENDED -> scheme.onSurfaceVariant
+                    STARTING, null -> scheme.primary
+                    else -> scheme.error
+                }
+            if (status == STARTING) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = tint, strokeWidth = 2.dp)
+            } else {
+                Icon(painterResource(R.drawable.ic_terminal), null, Modifier.size(20.dp), tint = tint)
+            }
+            Spacer(Modifier.width(8.dp))
+            Column(if (scrollable) Modifier.width(100.dp) else Modifier.weight(1f)) {
+                Text(sessionLabel, style = MaterialTheme.typography.labelLarge, color = scheme.onSurface, maxLines = 1)
+                AnimatedContent(
+                    targetState = feedback ?: status ?: "运行中",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    transitionSpec = {
+                        (
+                            fadeIn(tween(Motion.SETTLE_MS.toInt(), easing = standard)) +
+                                slideInVertically(tween(Motion.SETTLE_MS.toInt(), easing = standard)) { it / 4 }
+                        ) togetherWith
+                            fadeOut(tween(Motion.TAP_MS.toInt()))
+                    },
+                    label = "terminalStatus",
+                ) { text ->
+                    Text(text, color = tint, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            IconButton(onClick = { copyTranscript(clipboard) }) {
+                Icon(painterResource(R.drawable.ic_terminal_copy), "复制全部输出", tint = scheme.onSurfaceVariant)
+            }
+            if (status != null && status != STARTING) {
+                IconButton(onClick = { onMenuItem("重开会话") }) {
+                    Icon(painterResource(R.drawable.ic_refresh), "重开会话", tint = scheme.primary)
+                }
+            } else {
+                IconButton(
+                    enabled = status == null,
+                    onClick = { readPaste(clipboard) { awaitingPaste = it } },
+                ) {
+                    Icon(painterResource(R.drawable.ic_terminal_paste), "粘贴")
+                }
+            }
+            IconButton(onClick = { onMenuItem("清屏") }) {
+                Icon(painterResource(R.drawable.ic_terminal_clear), "清屏", tint = scheme.onSurfaceVariant)
+            }
+            IconToggleButton(checked = keyboardShown, onCheckedChange = { toggleKeyboard() }) {
+                Icon(painterResource(R.drawable.ic_keyboard), if (keyboardShown) "收起键盘" else "显示键盘")
+            }
+            if (compact) {
+                for (key in firstRow + secondRow) KeyCell(key, Modifier.size(48.dp))
+            }
+        }
+        awaitingPaste?.let { text ->
+            AlertDialog(
+                onDismissRequest = { awaitingPaste = null },
+                title = { Text("确认粘贴到终端？") },
+                text = { Text("剪贴板包含换行或控制字符，粘贴后可能立即执行命令。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        awaitingPaste = null
+                        paste(text)
+                    }) { Text("继续粘贴") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { awaitingPaste = null }) { Text("取消") }
+                },
+            )
+        }
+    }
+
+    private fun notifyAction(text: String) {
+        feedback = text
+        main.removeCallbacks(dismissFeedback)
+        main.postDelayed(dismissFeedback, FEEDBACK_MS)
+    }
+
+    private fun copyTranscript(clipboard: ClipboardManager?) {
+        val text = bodyText() + transcriptTail()
+        if (text.isEmpty()) return notifyAction("暂无输出")
+        val copied =
+            runCatching {
+                val clip = ClipData.newPlainText("终端", text)
+                // 命令及输出可能包含凭据，不在系统剪贴板浮层里预览明文。
+                clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+                checkNotNull(clipboard).setPrimaryClip(clip)
+            }.isSuccess
+        notifyAction(if (copied) "已复制输出" else "复制失败")
+    }
+
+    private fun readPaste(
+        clipboard: ClipboardManager?,
+        confirm: (String) -> Unit,
+    ) {
+        val text =
+            runCatching {
+                checkNotNull(clipboard)
+                    .primaryClip
+                    ?.getItemAt(0)
+                    ?.text
+                    ?.toString()
+            }.getOrElse { return notifyAction("无法读取剪贴板") }
+        when {
+            text.isNullOrEmpty() -> notifyAction("剪贴板无文本")
+
+            text.length > TerminalSession.MAX_INPUT_BYTES ||
+                text.toByteArray().size > TerminalSession.MAX_INPUT_BYTES -> notifyAction("粘贴内容过长")
+
+            text.any { it.isISOControl() } -> confirm(text)
+
+            else -> paste(text)
+        }
+    }
+
+    private fun paste(text: String) {
+        if (lifecycle.closed || statusText != null) return
+        // 工具栏粘贴的是整段原文，不把单字符误当作 CTRL/ALT 组合键。仍走唯一的输入队列。
+        consumeModifiers()
+        refocusInput()
+        val accepted = submitText(text) { notifyAction("已粘贴") }
+        notifyAction(if (accepted) "正在粘贴" else "粘贴未发送")
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun CursorBlinkEffect() {
+        val reduced = rememberSystemReducedMotion()
+        LaunchedEffect(reduced) {
+            cursorOn = true
+            if (reduced) return@LaunchedEffect
+            while (true) {
+                delay(BLINK_MS)
+                cursorOn = !cursorOn
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun Transcript() {
+        val style =
+            MaterialTheme.typography.bodySmall.copy(
+                color = MaterialTheme.colorScheme.onSurface,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                letterSpacing = 0.sp,
+            )
+        // 轻点切换键盘：不消费按下，长按选择与拖动照常工作。
+        Box(
+            Modifier.fillMaxSize().pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                    val moved = (up.position - down.position).getDistance()
+                    if (moved < 10.dp.toPx() && up.uptimeMillis - down.uptimeMillis < 300) {
+                        up.consume()
+                        toggleKeyboard()
+                    }
+                }
+            },
+        ) {
+            SelectionContainer {
+                Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    val body = remember(transcriptVersion) { bodyText() }
+                    if (body.isNotEmpty()) Text(text = body, style = style)
+                    InputLine(style)
+                }
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun InputLine(style: TextStyle) {
+        // 闪烁只重组尾行。不可写时保留最后的输出和已确认的回显，不显示假提示符。
+        if (statusText != null) {
+            val tail = remember(transcriptVersion) { transcriptTail() }
+            if (tail.isNotEmpty()) Text(tail, style = style)
+            return
+        }
+        CursorBlinkEffect()
+        val tail = remember(transcriptVersion, cursorOn) { tailText() }
+        Text(text = tail, style = style)
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun FollowOutput(modifier: Modifier) {
+        val threshold = with(LocalDensity.current) { 8.dp.toPx() }
+        LaunchedEffect(scroll, threshold) {
+            var previous = scroll.value
+            // 滚动范围增大既可能来自新输出，也可能是输入法改变了视口；两者都不是用户上翻。
+            // 按布局后的范围跟随，不为每一批输出另开延迟滚动，也不抢正在进行的拖动。
+            snapshotFlow { Triple(scroll.value, scroll.maxValue, scroll.isScrollInProgress) }
+                .collectLatest { (offset, end, moving) ->
+                    if (end == Int.MAX_VALUE) return@collectLatest
+                    if (end - offset <= threshold) {
+                        follow = true
+                    } else if (offset < previous) {
+                        follow = false
+                    }
+                    previous = offset
+                    if (follow && !moving && offset < end) scroll.scrollTo(end)
+                }
+        }
+        val scope = rememberCoroutineScope()
+        AnimatedVisibility(
+            visible = !follow,
+            modifier = modifier,
+            enter = fadeIn(tween(Motion.SETTLE_MS.toInt(), easing = standard)),
+            exit = fadeOut(tween(Motion.TAP_MS.toInt())),
+        ) {
+            FilledTonalButton(onClick = {
+                scope.launch {
+                    scroll.scrollTo(Int.MAX_VALUE)
+                    follow = true
+                }
+            }) {
+                Icon(painterResource(R.drawable.ic_arrow_up), null, Modifier.size(16.dp).rotate(180f))
+                Spacer(Modifier.width(6.dp))
+                Text("回到底部")
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun KeyBar(narrow: Boolean) {
+        // 窄窗也保留 48dp 按键与两排方向键的相对位置，两行一起横滑。
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .then(if (narrow) Modifier.horizontalScroll(rememberScrollState()).width(344.dp) else Modifier)
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+            for (keys in listOf(firstRow, secondRow)) {
+                Row(Modifier.fillMaxWidth().height(48.dp)) {
+                    keys.forEach { spec -> KeyCell(spec, Modifier.weight(1f).fillMaxHeight()) }
+                }
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun KeyCell(
+        spec: KeySpec,
+        modifier: Modifier,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val special = spec.special
+        val armed =
+            when (special) {
+                "ctrl" -> ctrlArmed
+                "alt" -> altArmed
+                else -> false
+            }
+        // 仅两个修饰键有持续状态；其余键使用 Material 按压水波纹。
+        val background =
+            if (special == null) {
+                scheme.surfaceContainerHigh
+            } else {
+                animateColorAsState(
+                    targetValue = if (armed) scheme.primary else scheme.surfaceContainerHigh,
+                    animationSpec = tween(Motion.SETTLE_MS.toInt(), easing = standard),
+                    label = "keyBackground",
+                ).value
+            }
+        val interaction =
+            when {
+                special != null -> Modifier.toggleable(armed, role = Role.Button) { toggleModifier(special) }
+                spec.popup != null -> Modifier.popupKey(spec.bytes, spec.popup)
+                else -> Modifier.clickable(role = Role.Button) { sendKey(spec.bytes) }
+            }
+        Box(
+            modifier =
+                modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .then(interaction)
+                    .padding(2.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(background),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = spec.label,
+                color = if (armed) scheme.onPrimary else scheme.onSurface,
+                style = MaterialTheme.typography.labelMedium,
+                fontSize = if (spec.label.length == 1) 18.sp else 12.sp,
+                maxLines = 1,
+            )
+            spec.popup?.let {
+                Text(
+                    text = it,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 6.dp),
+                    color = scheme.primary,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+        }
+    }
+
+    /** 保留减号上滑输入竖线的手势，读屏用户可以直接执行第二动作。 */
+    @Composable
+    private fun Modifier.popupKey(
+        bytes: String,
+        popup: String,
+    ): Modifier {
+        var pressed by remember { mutableStateOf(false) }
+        val pressedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+        return this
+            .drawWithContent {
+                drawContent()
+                if (pressed) drawRect(pressedColor)
+            }.semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick {
+                    sendKey(bytes)
+                    true
+                }
+                customActions =
+                    listOf(
+                        CustomAccessibilityAction("输入 $popup") {
+                            sendKey(popup)
+                            true
+                        },
+                    )
+            }.pointerInput(bytes, popup) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    pressed = true
+                    val up =
+                        try {
+                            waitForUpOrCancellation()
+                        } finally {
+                            pressed = false
                         }
+                    if (up != null) {
+                        sendKey(if (down.position.y - up.position.y > 18.dp.toPx()) popup else bytes)
+                        up.consume()
                     }
                 }
             }
-        scroll =
-            ScrollView(host).apply {
-                isFillViewport = true
-                setBackgroundColor(terminalBackground)
-                addView(transcript, ViewGroup.LayoutParams(MATCH, WRAP))
-                setOnScrollChangeListener { _, _, _, _, _ -> follow = atBottom() }
-            }
-        input =
-            TerminalInput(host).apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-                    keyboardShown = insets.isVisible(WindowInsetsCompat.Type.ime())
-                    insets
-                }
-            }
-        status =
-            label("正在启动会话", 12.5f, terminalMuted).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
-                background = pill(0xFF141414.toInt())
-            }
-        val area = FrameLayout(host)
-        area.setBackgroundColor(terminalBackground)
-        area.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
-        area.addView(input, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
-        area.addView(status, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER))
-        return area
     }
 
-    /** Termux 的默认键位：上一行功能键，下一行修饰键与方向键。 */
-    private fun keyArea(): View {
-        val bar =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(terminalBackground)
-                setPadding(dp(4f), dp(2f), dp(4f), dp(4f))
+    @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
+    @Composable
+    @Suppress("FunctionName")
+    private fun TerminalInput() {
+        val focusRequester = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        DisposableEffect(focusRequester, keyboard) {
+            requestFocus = {
+                runCatching { focusRequester.requestFocus() }
             }
-        bar.addView(keyRow(firstRow))
-        bar.addView(keyRow(secondRow))
-        return bar
-    }
-
-    private fun keyRow(keys: List<KeySpec>): View {
-        val row = LinearLayout(host).apply { orientation = LinearLayout.HORIZONTAL }
-        for (spec in keys) {
-            row.addView(keyCell(spec), LinearLayout.LayoutParams(0, dp(34f), 1f))
+            keyboardController = keyboard
+            onDispose {
+                requestFocus = {}
+                keyboardController = null
+            }
         }
-        return row
+        val imeVisible = WindowInsets.isImeVisible
+        LaunchedEffect(imeVisible) {
+            keyboardShown = imeVisible
+        }
+        // 输入框是否真正拿到焦点：LocalSoftwareKeyboardController.show() 在节点还没有
+        // 输入法焦点时是空操作（OCR medium），旧版 onShown 是直接 showSoftInput。
+        var inputFocused by remember { mutableStateOf(false) }
+        LaunchedEffect(focusTick) {
+            if (focusTick > 0 && !lifecycle.closed) {
+                requestFocus()
+                // 等焦点落到输入框（onFocusChanged 回调）再弹键盘，打开/切回终端就能直接打字。
+                // 加超时兜底：焦点始终落不下来（窗口未聚焦/被别的节点抢走）时不能永远挂起，
+                // 否则 keyboardController?.show() 永远到不了，键盘再也弹不出来（OCR medium）。
+                withTimeoutOrNull(FOCUS_WAIT_MS) { snapshotFlow { inputFocused }.first { it } }
+                withFrameNanos { }
+                if (lifecycle.closed) return@LaunchedEffect
+                keyboardController?.show()
+                keyboardShown = true
+            }
+        }
+        // 1×1 的可见输入框：完全不可见的节点拿不到输入法焦点。
+        // 里面始终留一个哨兵空格，输入法插入/删除都能从文本变化里看出来。
+        var imeValue by remember { mutableStateOf(imeSentinelValue()) }
+        InterceptPlatformTextInput(terminalImeInterceptor) {
+            BasicTextField(
+                value = imeValue,
+                onValueChange = { next ->
+                    imeValue =
+                        handleTerminalImeEdit(
+                            imeValue,
+                            next,
+                            onBackspace = {
+                                typeText(BACKSPACE)
+                                consumeModifiers()
+                            },
+                            onCommit = { inserted -> commitImeText(inserted) },
+                        )
+                },
+                modifier =
+                    Modifier
+                        .size(1.dp)
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { inputFocused = it.isFocused }
+                        .onPreviewKeyEvent { handleHardwareKey(it.nativeKeyEvent) },
+                textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                cursorBrush = SolidColor(Color.Transparent),
+                keyboardOptions =
+                    KeyboardOptions(
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.None,
+                        autoCorrectEnabled = false,
+                    ),
+            )
+        }
     }
 
-    private fun keyCell(spec: KeySpec): TextView {
-        val cell =
-            TextView(host).apply {
-                text = spec.label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(terminalForeground)
-                gravity = Gravity.CENTER
-                isClickable = true
-            }
-        when (spec.special) {
-            "ctrl" -> {
-                modifierKeys += cell to "ctrl"
-                cell.setOnClickListener { toggleModifier("ctrl") }
+    // ---------------------------------------------------------------- 输入
+
+    /**
+     * 点终端区弹出或收起软键盘，按键直接进会话，不再有独立输入框。
+     */
+    private fun toggleKeyboard() {
+        if (keyboardShown) {
+            keyboardController?.hide()
+            keyboardShown = false
+        } else {
+            // 输入法节点还没拿到焦点时 show() 是空操作（与本页 onShown 的 OCR medium 同因）：
+            // 走 focusTick 流程，等 onFocusChanged 确认焦点落到输入框后再弹键盘；
+            // keyboardShown 也等真正 show() 之后再由 LaunchedEffect 置位（OCR low）。
+            refocusInput()
+            focusTick++
+        }
+        cursorOn = true
+    }
+
+    /**
+     * 把焦点还给输入框（就是 [focusRequester] 的 requestFocus）。
+     *
+     * 点过输出区（它可以拖动选择文本）或键盘收起之后，焦点可能已经跑掉，
+     * 下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
+     */
+    private fun refocusInput() {
+        requestFocus()
+    }
+
+    /** 与 [handleHardwareKey] 的按下分支同一判据：这些键才归终端消费。 */
+    private fun isHandledHardwareKey(event: KeyEvent): Boolean =
+        event.keyCode == KeyEvent.KEYCODE_ENTER ||
+            event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+            event.keyCode == KeyEvent.KEYCODE_DEL ||
+            event.unicodeChar != 0
+
+    /**
+     * 硬件键盘按键：走与旧 InputConnection.sendKeyEvent 同一套语义。
+     *
+     * 回车提交、退格删除、其余按 unicodeChar 送字符；Ctrl/Alt 只作用一次。
+     */
+    private fun handleHardwareKey(event: KeyEvent): Boolean {
+        // 只吞自己真正处理过的键：BACK 等未处理键必须放行给系统（OCR medium），
+        // 否则终端页拿到焦点后返回键被吞掉。抬起事件与按下同判，保持成对。
+        if (event.action != KeyEvent.ACTION_DOWN) {
+            return event.action == KeyEvent.ACTION_UP && isHandledHardwareKey(event)
+        }
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                typeText("\n")
+                // 修饰键只作用一次（OCR low #828）：回车也要消费，
+                // 否则键位一直亮着，并且会悄悄改掉下一次输入。
+                consumeModifiers()
             }
 
-            "alt" -> {
-                modifierKeys += cell to "alt"
-                cell.setOnClickListener { toggleModifier("alt") }
+            KeyEvent.KEYCODE_DEL -> {
+                typeText(BACKSPACE)
+                consumeModifiers()
             }
 
             else -> {
-                cell.setOnTouchListener { view, event ->
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            keyDownY = event.y
-                            // 按下即时压暗：功能键区没有背景，只靠颜色变化能立刻确认按到了。
-                            view.animate().cancel()
-                            view
-                                .animate()
-                                .alpha(0.55f)
-                                .setDuration(Motion.TAP_MS)
-                                .setInterpolator(Motion.standard)
-                                .start()
-                            false
-                        }
+                val code = event.unicodeChar
+                if (code == 0) return false
+                val char = code.toChar()
+                val ctrl = event.isCtrlPressed || ctrlArmed
+                val alt = event.isAltPressed || altArmed
+                val mapped = controlCode(char)
+                // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
+                // （OCR r10）：可打印字节进了 shell 却不进回显，
+                // 退格 DEL 数量错位。按普通字符走 typeText。
+                val realCtrl = ctrl && mapped != char
+                var out = if (realCtrl) mapped.toString() else char.toString()
+                // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
+                if (alt) out = "\u001b$out"
+                if (realCtrl || alt) {
+                    // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
+                    // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
+                    // 转录显示原始转义符且退格 DEL 数量错位。
+                    writeRaw(out)
+                } else {
+                    typeText(out)
+                }
+                // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
+                consumeModifiers()
+            }
+        }
+        return true
+    }
 
-                        MotionEvent.ACTION_UP -> {
-                            view
-                                .animate()
-                                .alpha(1f)
-                                .setDuration(Motion.SETTLE_MS)
-                                .setInterpolator(Motion.settle)
-                                .start()
-                            view.performClick()
-                            val popup = spec.popup
-                            if (popup != null && keyDownY - event.y > dp(18f).toFloat()) sendKey(popup) else sendKey(spec.bytes)
-                            true
-                        }
-
-                        MotionEvent.ACTION_CANCEL -> {
-                            view
-                                .animate()
-                                .alpha(1f)
-                                .setDuration(Motion.SETTLE_MS)
-                                .setInterpolator(Motion.settle)
-                                .start()
-                            false
-                        }
-
-                        else -> {
-                            false
-                        }
-                    }
+    /**
+     * IME commitText 路径的修饰键语义（与旧 TerminalInput.commitText 一致）。
+     *
+     * 单字符在 Ctrl/Alt 武装时转换控制码或前置 ESC 直发；多字符只消费状态后按普通
+     * 文本输入，不能把整串当一次组合键。未映射的 Ctrl 组合仍按普通字符走 typeText，
+     * 保持本地回显与 shell 的 DEL 数量一致。
+     */
+    private fun commitImeText(body: String) {
+        if (body.isEmpty()) return
+        val hadCtrl = ctrlArmed
+        val hadAlt = altArmed
+        if (hadCtrl || hadAlt) {
+            setModifiers(false, false)
+            if (body.length == 1) {
+                val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
+                if (hadAlt || mapped != body[0]) {
+                    writeRaw(if (hadAlt) "\u001b$mapped" else mapped.toString())
+                    return
                 }
             }
         }
-        return cell
+        typeText(body)
     }
 
-    private fun paintModifiers() {
-        for ((cell, name) in modifierKeys) {
-            val armed = if (name == "ctrl") ctrlArmed else altArmed
-            cell.setTextColor(if (armed) terminalAccent else terminalForeground)
-            // 文字颜色本身无法做属性动画，用轻微缩放表达状态切换：激活时放大一点，取消时回位。
-            cell.animate().cancel()
-            cell
-                .animate()
-                .scaleX(if (armed) 1.08f else 1f)
-                .scaleY(if (armed) 1.08f else 1f)
-                .setDuration(Motion.TAP_MS)
-                .setInterpolator(Motion.standard)
-                .start()
-        }
+    /**
+     * 消费一次性的修饰键状态。
+     *
+     * 所有「键已经发出去了」的路径都要调它（OCR low #828）：可打印字符、回车、
+     * 退格、输入法提交。漏掉任何一条都会让键位常亮，并悄悄改写下一次输入。
+     */
+    private fun consumeModifiers() {
+        if (!ctrlArmed && !altArmed) return
+        setModifiers(false, false)
     }
 
     private fun toggleModifier(name: String) {
         if (name == "ctrl") ctrlArmed = !ctrlArmed else altArmed = !altArmed
-        paintModifiers()
     }
 
     private fun setModifiers(
@@ -343,7 +895,6 @@ class TerminalPage(
     ) {
         ctrlArmed = ctrl
         altArmed = alt
-        paintModifiers()
     }
 
     /** 附加键发出的内容：单字符在 CTRL 生效时转成控制码，ALT 生效时前置 ESC。 */
@@ -373,213 +924,88 @@ class TerminalPage(
         if (ctrlArmed || altArmed) setModifiers(false, false)
     }
 
-    // ---------------------------------------------------------------- 输入
+    /** 一次 IME 提交只入队一次。按包含待写入内容的行长判断退格，不能等回显才接收下一个键。 */
+    private fun typeText(text: String) {
+        submitText(text)
+    }
 
-    /**
-     * 点终端区弹出或收起软键盘，按键直接进会话，不再有独立输入框。
-     *
-     * 输入视图留在 1×1 的可见位置（不能是 GONE）：完全不可见的视图拿不到输入法焦点。
-     */
-    private fun toggleKeyboard() {
-        val manager = host.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        if (keyboardShown) {
-            manager.hideSoftInputFromWindow(input.windowToken, 0)
-            keyboardShown = false
-        } else {
-            refocusInput()
-            manager.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-            keyboardShown = true
+    private fun submitText(
+        text: String,
+        onConfirmed: (() -> Unit)? = null,
+    ): Boolean {
+        if (text.length > TerminalSession.MAX_INPUT_BYTES) {
+            appendNote("输入过长，这次输入没有发送。")
+            return false
         }
-        cursorOn = true
-        render()
-    }
-
-    /**
-     * 把焦点还给输入视图。点过输出区（它可以拖动选择文本）或键盘收起之后，
-     * 焦点可能已经跑掉，下一次点终端区必须先把焦点拉回来，输入法才会重新挂上。
-     */
-    private fun refocusInput() {
-        if (!input.hasFocus()) input.requestFocus()
-    }
-
-    /** 终端区的 IME 目标：把键盘输入按字节送进 shell。 */
-    private inner class TerminalInput(
-        context: Context,
-    ) : View(context) {
-        override fun onCheckIsTextEditor(): Boolean = true
-
-        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-            // 不能声明 TYPE_NULL：那在多数输入法里等于"这里不接收文本"，键盘会切成无输入
-            // 状态并且不再回调 commitText，于是敲什么都不会有反应。这里按普通多行文本声
-            // 明，同时关掉联想，避免候选词与自动更正来抢输入。
-            //
-            // 也绝不能用任何 VARIATION_PASSWORD 变体（包括 VISIBLE_PASSWORD）：输入法看
-            // 到 PASSWORD 就切到密码键盘——空格式键盘、禁用剪贴板、回车键变成"完成"，
-            // 而终端需要的是完整的符号键盘与真正的换行。改用默认变体，隐私需求靠
-            // imeOptions 的 NO_PERSONALIZED_LEARNING 满足。
-            outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
-                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-                EditorInfo.IME_FLAG_NO_ENTER_ACTION or
-                EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            outAttrs.initialCapsMode = 0
-            return object : BaseInputConnection(this@TerminalInput, false) {
-                override fun commitText(
-                    text: CharSequence?,
-                    newCursorPosition: Int,
-                ): Boolean {
-                    val body = text?.toString().orEmpty()
-                    if (body.isEmpty()) return true
-                    // 输入法提交同样要消费修饰键（OCR low #828）：单字符按当前组合键
-                    // 转换后直发，多字符只清状态，不能把整串当一次组合键输入。
-                    val hadCtrl = ctrlArmed
-                    val hadAlt = altArmed
-                    if (hadCtrl || hadAlt) {
-                        setModifiers(false, false)
-                        if (body.length == 1) {
-                            val mapped = if (hadCtrl) controlCode(body[0]) else body[0]
-                            // 未映射的 Ctrl 组合按普通字符走 typeText（OCR r1 high）：
-                            // 直发会绕过本地回显，退格 DEL 与转录对不上。
-                            if (hadAlt || mapped != body[0]) {
-                                val out = if (hadAlt) "\u001b$mapped" else mapped.toString()
-                                writeRaw(out)
-                                return true
+        var lineLength = queuedLineLength
+        val input =
+            buildString(text.length) {
+                var i = 0
+                while (i < text.length) {
+                    val code = text.codePointAt(i)
+                    i += Character.charCount(code)
+                    when (code) {
+                        '\u007f'.code -> {
+                            if (lineLength > 0) {
+                                append(BACKSPACE)
+                                lineLength--
                             }
                         }
-                    }
-                    typeText(body)
-                    return true
-                }
 
-                override fun setComposingText(
-                    text: CharSequence?,
-                    newCursorPosition: Int,
-                ): Boolean {
-                    // 输入法的候选串只是中间态，这里不做处理，等它 commit 时统一送进会话。
-                    return true
-                }
-
-                override fun finishComposingText(): Boolean = true
-
-                override fun deleteSurroundingText(
-                    beforeLength: Int,
-                    afterLength: Int,
-                ): Boolean {
-                    repeat(beforeLength) { typeText(BACKSPACE) }
-                    consumeModifiers()
-                    return true
-                }
-
-                override fun deleteSurroundingTextInCodePoints(
-                    beforeLength: Int,
-                    afterLength: Int,
-                ): Boolean {
-                    repeat(beforeLength) { typeText(BACKSPACE) }
-                    return true
-                }
-
-                override fun sendKeyEvent(event: KeyEvent): Boolean {
-                    if (event.action != KeyEvent.ACTION_DOWN) return true
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                            submitLine()
-                            // 修饰键只作用一次（OCR low #828）：回车也要消费，
-                            // 否则键位一直亮着，并且会悄悄改掉下一次输入。
-                            consumeModifiers()
-                        }
-
-                        KeyEvent.KEYCODE_DEL -> {
-                            typeText(BACKSPACE)
-                            consumeModifiers()
+                        '\n'.code, '\r'.code -> {
+                            append('\n')
+                            lineLength = 0
                         }
 
                         else -> {
-                            val code = event.unicodeChar
-                            if (code != 0) {
-                                val char = code.toChar()
-                                val ctrl = event.isCtrlPressed || ctrlArmed
-                                val alt = event.isAltPressed || altArmed
-                                val mapped = controlCode(char)
-                                // 未映射的 Ctrl 组合（Ctrl+1 等）不能当控制码直发
-                                // （OCR r10）：可打印字节进了 shell 却不进回显，
-                                // 退格 DEL 数量错位。按普通字符走 typeText。
-                                val realCtrl = ctrl && mapped != char
-                                var out = if (realCtrl) mapped.toString() else char.toString()
-                                // ALT 语义是 ESC 前缀，软键盘路径原先完全不看 altArmed（#564）。
-                                if (alt) out = "\u001b$out"
-                                if (realCtrl || alt) {
-                                    // 控制码/ESC 序列直发会话（OCR #821）：typeText 是
-                                    // 本地回显 API，会把 \u001b 与控制字节追加进 echo，
-                                    // 转录显示原始转义符且退格 DEL 数量错位。
-                                    writeRaw(out)
-                                } else {
-                                    typeText(out)
-                                }
-                                // 点亮一次只作用一次：不复位的话后续每次按键都还是组合键（#564）。
-                                consumeModifiers()
+                            appendCodePoint(code)
+                            if (code >= ' '.code) lineLength++
+                            // 即使分批输入也限制单行长度，保证可以整行入队退格。
+                            if (lineLength > TerminalSession.MAX_INPUT_BYTES) {
+                                appendNote("输入行过长，这次输入没有发送。")
+                                return false
                             }
                         }
                     }
-                    return true
                 }
             }
-        }
+        if (input.isEmpty()) return false
+        val version = historyVersion
+        val accepted =
+            writeRaw(input) {
+                // 清屏只丢弃旧历史和过期的粘贴提示。未换行的输入仍在 shell 中，必须照常结算。
+                val current = version == historyVersion
+                confirmInput(input, keepHistory = current)
+                if (current) onConfirmed?.invoke()
+            }
+        if (accepted) queuedLineLength = lineLength
+        return accepted
     }
 
-    /**
-     * 消费一次性的修饰键状态。
-     *
-     * 所有「键已经发出去了」的路径都要调它（OCR low #828）：可打印字符、回车、
-     * 退格、输入法提交。漏掉任何一条都会让键位常亮，并悄悄改写下一次输入。
-     */
-    private fun consumeModifiers() {
-        if (!ctrlArmed && !altArmed) return
-        setModifiers(false, false)
-    }
-
-    /** 键入字符：写进会话，同时在本地回显，没有伪终端时才看得到自己打了什么。 */
-    private fun typeText(text: String) {
+    /** 只有写成功才更新回显和转录（OCR #821），控制字符不进回显，退格按完整码点删除。 */
+    private fun confirmInput(
+        text: String,
+        keepHistory: Boolean,
+    ) {
         for (char in text) {
             when (char) {
                 '\u007f' -> {
-                    // 送达确认后才缩回显（OCR r10）：写失败时 shell 没收到 DEL，
-                    // 本地先删会让回显与行缓冲错位。
-                    if (echo.isNotEmpty() && writeRaw("\u007f")) {
-                        echo.deleteCharAt(echo.length - 1)
-                    }
+                    if (echo.isNotEmpty()) echo.setLength(Character.offsetByCodePoints(echo, echo.length, -1))
                 }
 
-                '\n', '\r' -> {
-                    submitLine()
+                '\n' -> {
+                    if (keepHistory) {
+                        lines.append(PROMPT).append(echo).append('\n')
+                        bodyDirty = true
+                    }
+                    echo.setLength(0)
                 }
 
                 else -> {
-                    // 送达失败不进回显（OCR #821）：否则转录显示打过的字，
-                    // 实际没人收，退格还会按错误的长度发 DEL。
-                    // 控制字符只送会话、不进回显（OCR r1 high）：typeText 是本地回显
-                    // API，把 TAB/ESC 追进 echo 后，退格 DEL 数量与转录就对不上。
-                    if (writeRaw(char.toString()) && char >= ' ') echo.append(char)
+                    if (char >= ' ') echo.append(char)
                 }
             }
         }
-        cursorOn = true
-        render()
-    }
-
-    private fun submitLine() {
-        val command = echo.toString()
-        // 先确认能送达再提交转录（OCR #821）：writer 为 null 时旧实现
-        // 已把 PROMPT+echo 写进 lines 并清空 echo，幻影命令行留在转录里，
-        // 用户输入不可恢复也无法重试。
-        if (!writeRaw("\n")) {
-            // 保留 echo 原样，用户可继续编辑或重发。
-            return
-        }
-        lines.append(PROMPT).append(command).append('\n')
-        bodyDirty = true
-        echo.setLength(0)
         cursorOn = true
         render()
     }
@@ -593,18 +1019,23 @@ class TerminalPage(
 
     // ---------------------------------------------------------------- 会话
 
-    private fun start() {
-        if (started) return
-        started = true
-        status.text = "正在启动会话"
-        status.visibility = View.VISIBLE
-        // 记下本次启动的代次（OCR r1 high）：stop() 自增后，这里迟到的回调
-        // 一律作废，不会在页面已关或已重启后仍去 attach 旧会话。
-        val token = ++generation
+    private fun start(restart: Boolean = false) {
+        val owner = lifecycle.open(restart) ?: return
+        if (restart) {
+            attached = null
+            pendingWrites = 0
+            readerEnded = false
+            queuedLineLength = 0
+            echo.setLength(0)
+            consumeModifiers()
+            clearHistory()
+        }
+        feedback = null
+        statusText = STARTING
         host.ensureEnv { ready ->
-            if (token != generation) return@ensureEnv
+            if (lifecycle.current !== owner) return@ensureEnv
             if (!ready) {
-                status.text = "环境未就绪"
+                statusText = "环境未就绪"
                 appendNote("环境未就绪，无法启动会话。")
                 return@ensureEnv
             }
@@ -620,106 +1051,80 @@ class TerminalPage(
                             ),
                         )
                     builder.redirectErrorStream(true)
-                    builder.start()
+                    // 在工作线程就交给 owner；Activity 结束时 background 可能不再投递 then。
+                    owner.start { builder.start() }
                 },
-                then = { session ->
-                    if (token != generation) {
-                        // 页面已关/已重启：这个会话没人要了，收掉它（OCR r1 high）。
-                        runCatching { session.destroy() }
-                        return@background
-                    }
-                    attach(session, token)
-                },
+                then = { if (lifecycle.current === owner) attach(owner) },
                 onError = {
-                    if (token != generation) return@background
-                    status.text = "会话启动失败"
+                    if (lifecycle.current !== owner) return@background
+                    statusText = "会话启动失败"
                     appendNote("会话启动失败。")
                 },
             )
         }
     }
 
-    private fun attach(
-        session: Process,
-        token: Int,
-    ) {
-        // 回调到达时页面已关或已重开（OCR r1 high）：不能再挂会话，否则会把
-        // 新会话当成 stale 销毁。这次起出来的进程没人要，直接收掉。
-        if (token != generation) {
-            runCatching { session.destroy() }
-            return
-        }
-        // 上一个会话如果还没退干净，先把它的引用换下来并收尾，避免重启时泄漏。
-        val stale = process
-        if (stale != null && stale !== session) {
-            process = null
-            runCatching { stale.destroy() }
-        }
-        process = session
-        writer = session.outputStream
-        status.visibility = View.GONE
+    private fun attach(owner: TerminalSession) {
+        val shell = owner.process ?: return
+        attached = owner
+        pendingWrites = 0
+        readerEnded = false
+        statusText = null
         appendNote("会话已启动：" + host.root.absolutePath)
         primeDirectory()
         thread(name = "coda-terminal-reader", isDaemon = true) {
-            val buffer = CharArray(2048)
-            try {
-                // OCR low #567：reader 随会话结束关闭，避免每个终端会话漏一个
-                // 文件描述符（use 在 EOF/异常/主动关闭时都会释放）。
-                InputStreamReader(session.inputStream, Charsets.UTF_8).use { reader ->
+            readOutput(owner, shell)
+            main.post {
+                if (attached !== owner || owner.process !== shell) return@post
+                readerEnded = true
+                drainOutput(owner)
+            }
+        }
+    }
+
+    private fun readOutput(
+        owner: TerminalSession,
+        shell: Process,
+    ) {
+        val buffer = CharArray(2048)
+        try {
+            // OCR low #567：reader 随会话结束关闭，避免每个终端会话漏一个
+            // 文件描述符（use 在 EOF/异常/主动关闭时都会释放）。
+            InputStreamReader(shell.inputStream, Charsets.UTF_8).use { reader ->
                 while (true) {
                     val read = reader.read(buffer)
                     if (read <= 0) break
-                    val chunk = String(buffer, 0, read)
-                    // OCR r12：stop()/attach() 换会话后，旧 reader 已读到的块
-                    // 仍可能迟到——共享缓冲被它污染后，新会话的 pump（守卫通过）
-                    // 会把旧输出渲染进新终端。追加前核对会话身份，不是当前
-                    // 会话就丢弃并退出读循环。
-                    if (process !== session) break
-                    // 背压：只标记一次「待取」，主线程取走之前不再重复排队；
-                    // 否则 cat 大文件或 yes 时会把主线程消息队列堆满。
-                    synchronized(incomingLock) {
-                        if (process !== session) break
-                        incoming.append(chunk)
-                        // 缓冲限长（OCR #821）：主线程忙时 yes/大 cat 会把
-                        // StringBuilder 灌到几 MB。丢最旧内容，保最新输出。
-                        if (incoming.length > MAX_PENDING * 2) {
-                            var cut = incoming.length - MAX_PENDING * 2
-                            // 不切代理对（OCR r10）：截断点落在高代理后会让
-                            // 保留区以孤儿低代理开头，emoji/CJK 扩展渲染损坏。
-                            if (cut > 0 && cut < incoming.length && Character.isHighSurrogate(incoming[cut - 1])) cut++
-                            incoming.delete(0, cut)
-                        }
-                    }
-                    if (pumpScheduled.compareAndSet(false, true)) {
-                        val mySession = session
-                        main.post {
-                            pumpScheduled.set(false)
-                            // 守卫必须在排空之前（OCR r10 high）：旧 reader 的
-                            // 迟到 pump 若先 drain 再判会话，会把新会话刚缓冲的
-                            // 首批输出吞掉。不是自己的会话就一个字节都不动。
-                            if (process !== mySession) return@post
-                            val text = synchronized(incomingLock) {
-                                val buffered = incoming.toString()
-                                incoming.setLength(0)
-                                buffered
-                            }
-                            if (text.isNotEmpty()) appendChunk(text)
-                        }
+                    if (owner.process !== shell) break
+                    if (owner.bufferOutput(String(buffer, 0, read))) {
+                        // 后台标签合批消费，切回时 resync 主动提取，不等延迟任务。
+                        main.postDelayed({
+                            if (attached === owner && owner.process === shell) drainOutput(owner)
+                        }, if (visible) 0L else 250L)
                     }
                 }
-                }
-            } catch (_: Throwable) {
             }
-            main.post {
-                // restart() 会先建立新会话；旧 reader 的 EOF 回调如果无条件清空
-                // process/writer，会把刚启动的新会话引用抹掉。只处理自己那一个。
-                if (process !== session) return@post
-                appendNote("会话已结束。")
-                status.text = "会话已结束"
-                status.visibility = View.VISIBLE
-                process = null
-                writer = null
+        } catch (_: IOException) {
+            // 主动关闭管道也会让阻塞中的 read 抛异常，和 EOF 一样按会话身份收尾。
+        }
+    }
+
+    /** 回显或失败提示先于命令输出。等待时沿用会话的有界缓冲，不阻塞 reader。 */
+    private fun drainOutput(owner: TerminalSession) {
+        if (pendingWrites != 0) return
+        val chunk = owner.takeOutput()
+        if (chunk.isNotEmpty()) appendChunk(chunk)
+        // 自然 EOF 要等最后一次写入结算；重开和关页仍由 lifecycle 立即作废旧回调。
+        if (readerEnded) {
+            // 没有换行的最后一段输出也要排在结束提示之前，而不是留在尾部。
+            if (pending.isNotEmpty()) {
+                pending.append('\n')
+                commitLines()
             }
+            appendNote("会话已结束。")
+            feedback = null
+            statusText = ENDED
+            owner.close()
+            attached = null
         }
     }
 
@@ -728,97 +1133,88 @@ class TerminalPage(
         writeRaw("cd '" + guest.replace("'", "'\\''") + "'\n")
     }
 
-    private fun stop() {
-        started = false
-        // 递增启动代次（OCR r1 high）：在途的 ensureEnv/background 回调据此作废，
-        // 页面关闭或重开会话后不会再 attach 一个没人管的 shell。
-        generation++
-        // 先作废旧会话身份，再在同一把锁里清空缓冲（OCR r1 high）：顺序反了时，
-        // 已通过外层身份检查的 reader 会抢在清空与置 null 之间拿到锁，把迟到块
-        // 留在 incoming 里，被新会话的 pump 渲染出来。
-        // 先取出引用再置 null：顺序反了（先置 null 再读）会让 destroy 永远走不到。
-        val alive = process
-        process = null
-        writer = null
-        synchronized(incomingLock) { incoming.setLength(0) }
-        // 复位调度旗标（OCR r10 high）：旧 pump 还占着 true 时，新 reader 的
-        // compareAndSet 会失败，新会话的首批输出永远没人排泵。
-        pumpScheduled.set(false)
-        if (alive == null) return
-        // 关流 + destroy + destroyForcibly：bash 卡在读写上时，单靠 destroy 不一定
-        // 能让它退出，留着会一直占着一个进程和一条 pipe。
-        runCatching { alive.outputStream.close() }
-        runCatching { alive.inputStream.close() }
-        runCatching { alive.errorStream?.close() }
-        runCatching { alive.destroy() }
-        if (runCatching { alive.isAlive }.getOrDefault(false)) {
-            runCatching { alive.destroyForcibly() }
-        }
-    }
-
-    private fun restart() {
-        stop()
-        clear()
-        start()
-    }
-
-    private fun clear() {
+    private fun clearHistory() {
+        follow = true
+        historyVersion++
+        attached?.discardOutput()
         lines.setLength(0)
         bodyDirty = true
         pending.setLength(0)
-        echo.setLength(0)
+        truncatedNoticeShown = false
         render()
     }
 
-    /** 写入会话；返回是否真正送达（OCR #821）：调用方据此决定要不要提交回显。 */
-    private fun writeRaw(text: String): Boolean {
-        val stream = writer
-        if (stream == null) {
+    /** 所有输入共用同一个 FIFO。返回是否入队，实际写成功后才在主线程提交回显。 */
+    private fun writeRaw(
+        text: String,
+        onSuccess: (() -> Unit)? = null,
+    ): Boolean {
+        val owner = attached
+        if (owner == null || readerEnded) {
             // 会话没起来或已结束时，输入仍会回显但根本没人收，用户以为命令发出去了（#568）。
             appendNote("会话尚未就绪或已结束，这次输入没有发送。")
             return false
         }
-        return try {
-            stream.write(text.toByteArray(Charsets.UTF_8))
-            stream.flush()
-            true
-        } catch (_: Throwable) {
-            appendNote("写入失败，会话可能已经结束。")
-            false
-        }
+        val accepted =
+            owner.enqueue(text) { sent ->
+                main.post {
+                    if (attached !== owner || owner.process == null) return@post
+                    if (sent) {
+                        pendingWrites--
+                        onSuccess?.invoke()
+                    } else {
+                        // 写线程失败时一次清空整个 FIFO，不再逐个回调。
+                        pendingWrites = 0
+                        feedback = null
+                        statusText = "写入失败"
+                        appendNote("写入失败，已取消排队中的输入，请重开会话。")
+                    }
+                    drainOutput(owner)
+                }
+            }
+        if (accepted) pendingWrites++ else appendNote("输入过长、队列已满或会话不可写，这次输入没有发送。")
+        return accepted
     }
 
     // ---------------------------------------------------------------- 输出
 
     private fun appendChunk(chunk: String) {
-        pending.append(chunk)
-        // 一直不出现换行（例如二进制输出）时 pending 会无限长，先截断再继续。
+        // 只对末尾未成行的部分限长。多行短输出即使合批超过 MAX_PENDING 也不能提前丢掉。
+        val tail = chunk.lastIndexOf('\n') + 1
+        if (tail > 0) {
+            pending.append(chunk, 0, tail)
+            commitLines()
+        }
+        pending.append(chunk, tail, chunk.length)
         if (pending.length > MAX_PENDING) {
+            // 未换行的输出只保留后缀；截断点不能拆开 UTF-16 代理对。
             var cut = pending.length - MAX_PENDING
-            // 不切代理对（OCR r1）：截断点落在高代理后会让保留区以孤儿低代理开头，
-            // 与 reader 侧清 incoming 时的截断口径保持一致。
-            if (cut > 0 && cut < pending.length && Character.isHighSurrogate(pending[cut - 1])) cut++
+            if (pending[cut].isLowSurrogate()) cut++
             pending.delete(0, cut)
-            // 提示只加一次（OCR low #828）：二进制输出每泵一次都会超限，逐次追加会把
-            // 转录刷满同一句话。等有正常行流过（消费到换行）再允许下一次提示。
             if (!truncatedNoticeShown) {
                 lines.append("…（输出过多，已丢弃较早内容）\n")
                 truncatedNoticeShown = true
                 bodyDirty = true
             }
         }
-        var index = pending.indexOf("\n")
-        while (index >= 0) {
-            val lineText = pending.substring(0, index)
-            pending.delete(0, index + 1)
-            if (!noise(lineText)) {
-                lines.append(lineText).append('\n')
-                bodyDirty = true
-            }
-            truncatedNoticeShown = false
-            index = pending.indexOf("\n")
-        }
         schedule()
+    }
+
+    /** pending 此时以换行结尾。仅在遇到 shell 启动告警时切段，正常整批只追加一次。 */
+    private fun commitLines() {
+        val warnings = SHELL_WARNING.matcher(pending)
+        var cursor = 0
+        while (warnings.find()) {
+            if (warnings.start() < cursor) continue
+            var start = warnings.start()
+            while (start > cursor && pending[start - 1] != '\n') start--
+            lines.append(pending, cursor, start)
+            cursor = pending.indexOf("\n", warnings.end()) + 1
+        }
+        lines.append(pending, cursor, pending.length)
+        pending.setLength(0)
+        bodyDirty = true
+        truncatedNoticeShown = false
     }
 
     /** 上一次「输出过多」提示之后还没有正常行流过，避免重复刷屏。 */
@@ -830,28 +1226,11 @@ class TerminalPage(
         schedule()
     }
 
-    /** 无伪终端时 shell 会打出的启动告警，不展示。 */
-    private fun noise(lineText: String): Boolean {
-        val text = lineText.trim()
-        if (text.isEmpty()) return false
-        return text.contains("job control") ||
-            text.contains("terminal process group") ||
-            text.contains("can't access tty") ||
-            text.contains("Inappropriate ioctl")
-    }
-
     private fun schedule() {
-        if (refreshScheduled) return
+        trimHistory()
+        if (!visible || refreshScheduled) return
         refreshScheduled = true
-        main.postDelayed({
-            refreshScheduled = false
-            render()
-        }, 50)
-    }
-
-    private fun atBottom(): Boolean {
-        val child = scroll.getChildAt(0) ?: return true
-        return scroll.scrollY + scroll.height >= child.height - dp(8f)
+        main.postDelayed(refresh, 50)
     }
 
     /**
@@ -859,57 +1238,52 @@ class TerminalPage(
      *
      * render() 原先每次都 lines.toString() 重建最多 120k 字符再 setText，
      * 而 blink 每 530ms 就调一次 render——光标闪烁根本不改正文（#565）。
-     * 现在正文只在 lines 真的变化时重建，blink 走 renderTail 只拼尾部。
+     * 现在正文只在 lines 真的变化时重建，blink 只改尾部。
      */
     private var bodyCache: String = ""
     private var bodyDirty = true
 
+    /** 内容变了：自增版本号让 Compose 重组；跟随滚动由界面侧负责。 */
     private fun render() {
-        if (!::transcript.isInitialized) return
+        trimHistory()
+        if (!visible) return
         refreshBodyCache()
-        transcript.text = bodyCache + tailText()
-        if (follow) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        transcriptVersion++
     }
 
-    /**
-     * 按需重建正文缓存。
-     *
-     * blink 走 [renderTail] 时也必须调用它（OCR low #828）：appendChunk 刚定稿的行
-     * 只置脏不重建，若这 50ms 窗口里正好有一次闪烁，尾部会配上一份过期的正文，
-     * 新定稿的行在下一帧前看起来像是丢了，MAX_CHARS 的裁剪也会被跳过。
-     */
+    /** 隐藏的标签也要裁剪模型，但不重建正文快照、不触发重组。 */
+    private fun trimHistory() {
+        if (lines.length <= MAX_CHARS) return
+        var cut = lines.length - MAX_CHARS + 2 // 为省略号和换行留位
+        if (lines[cut].isLowSurrogate()) cut++
+        lines.replace(0, cut, "…\n")
+        bodyDirty = true
+    }
+
     private fun refreshBodyCache() {
-        if (lines.length > MAX_CHARS) {
-            lines.delete(0, lines.length - MAX_CHARS)
-            lines.insert(0, "…\n")
-            bodyDirty = true
-        }
         if (bodyDirty) {
             bodyCache = lines.toString()
             bodyDirty = false
         }
     }
 
-    /** 只重拼提示行与光标；blink 用这条路径，不触碰正文。 */
-    private fun renderTail() {
-        if (!::transcript.isInitialized) return
-        // 正文脏时必须先重建，否则尾部配的是过期正文。
+    /** 已定稿正文（不含尾部提示行）；按 transcriptVersion 缓存，光标闪烁不重建。 */
+    private fun bodyText(): String {
         refreshBodyCache()
-        transcript.text = bodyCache + tailText()
+        return bodyCache
     }
+
+    private fun transcriptTail(): String =
+        buildString {
+            append(pending)
+            if (echo.isNotEmpty()) append(PROMPT).append(echo)
+        }
 
     private fun tailText(): String =
         buildString {
             append(pending)
             append(PROMPT).append(echo)
             append(if (cursorOn) CURSOR else ' ')
-        }
-
-    private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
-        android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(8f).toFloat()
-            setColor(fill)
         }
 
     private class KeySpec(
@@ -919,16 +1293,20 @@ class TerminalPage(
         val special: String? = null,
     )
 
-    private val terminalBackground = 0xFF000000.toInt()
-    private val terminalForeground = 0xFFE0E0E0.toInt()
-    private val terminalMuted = 0xFF7A7A7A.toInt()
-    private val terminalAccent = 0xFF8AB4F8.toInt()
-
     private companion object {
+        var lastSessionNumber = 0
+        const val STARTING = "正在启动会话"
+        const val ENDED = "会话已结束"
+        const val FEEDBACK_MS = 2_000L
+        val standard = Easing { Motion.standard.getInterpolation(it) }
         const val PROMPT = "\u203a "
         const val CURSOR = "\u2588"
         const val BLINK_MS = 530L
         const val MAX_CHARS = 120_000
+        val SHELL_WARNING: Pattern = Pattern.compile("job control|terminal process group|can't access tty|Inappropriate ioctl")
+
+        /** 等输入框拿到焦点的上限（毫秒）：超时后仍尝试弹键盘，不能永远挂起（OCR medium）。 */
+        const val FOCUS_WAIT_MS = 500L
 
         /** 未换行的待显示内容上限：超出就丢弃较早部分，避免无穷增长。 */
         const val MAX_PENDING = 32_768
@@ -958,4 +1336,54 @@ class TerminalPage(
                 KeySpec("PGDN", "\u001b[6~"),
             )
     }
+}
+
+/** IME 隐藏输入框里的哨兵空格（完全不可见节点拿不到输入法焦点，靠它感知插入/删除）。 */
+private const val IME_SENTINEL = " "
+
+// 只拦截终端的输入连接，保留 Compose 填入的属性，同时像旧 TerminalInput 一样禁止个性化学习。
+@OptIn(ExperimentalComposeUiApi::class)
+private val terminalImeInterceptor =
+    PlatformTextInputInterceptor { request, session ->
+        session.startInputMethod { info ->
+            request.createInputConnection(info).also {
+                info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            }
+        }
+    }
+
+/** 每次复位都把光标放在哨兵之后，否则粘贴的内部空格会被当作哨兵。 */
+internal fun imeSentinelValue(): TextFieldValue = TextFieldValue(IME_SENTINEL, TextRange(1))
+
+/**
+ * IME 提交后文本里「真正插入的部分」：哨兵空格还在头部就取其后；否则把旧串从新文本里
+ * 字面量移除（实测删除/替换中间字符的输入法会这样回报）。
+ *
+ * 不能用 `String.replaceFirst(old, "")`：那会把 IME 控制的 `old` 当正则，含 `(` 等
+ * 元字符会抛 PatternSyntaxException 崩溃，或误删别处的正则匹配（OCR critical）。
+ */
+internal fun imeInserted(
+    old: String,
+    text: String,
+): String {
+    if (text.startsWith(IME_SENTINEL)) return text.substring(IME_SENTINEL.length)
+    val at = if (old.isEmpty()) -1 else text.indexOf(old)
+    return if (at >= 0) text.removeRange(at, at + old.length) else text
+}
+
+/** 组词中的候选串从未发给终端，提交串比它短并不表示退格。 */
+internal fun handleTerminalImeEdit(
+    previous: TextFieldValue,
+    next: TextFieldValue,
+    onBackspace: () -> Unit,
+    onCommit: (String) -> Unit,
+): TextFieldValue {
+    if (next.composition != null) return next
+    if (next.text.isEmpty()) {
+        onBackspace()
+    } else {
+        val inserted = imeInserted(previous.text, next.text)
+        if (inserted.isNotEmpty()) onCommit(inserted)
+    }
+    return imeSentinelValue()
 }

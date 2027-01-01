@@ -113,7 +113,7 @@ object BrowserControl {
         enabled: Boolean,
     ) {
         prefs(ctx).edit().putBoolean("enabled", enabled).apply()
-        if (enabled) ensureEngine() else destroyEngine()
+        if (!enabled) destroyEngine()
     }
 
     /**
@@ -130,8 +130,7 @@ object BrowserControl {
      *
      * 注意这是**当前**存活状态，不是「曾经起来过」：`detachActivity()` 与
      * `setEnabled(false)` 都会经 `destroyEngine()` 把 web 置空——旋转屏幕也是。
-     * 而引擎是**懒启动**的：进设置页不会重建它（只有 `attachActivity()` 与
-     * 运行中的命令会），所以副标题在「当前没有实例」时可能一直停在那里，
+     * 而引擎是**懒启动**的：进设置页不会重建它（只有访问页面的命令会），所以副标题在「当前没有实例」时可能一直停在那里，
      * 而下一条命令照样能起来。因此调用方不该把 false 说成故障。
      */
     fun hasEngineInstance(): Boolean = web != null
@@ -159,11 +158,12 @@ object BrowserControl {
     fun attachActivity(activity: Activity) {
         // activityRef/web 均为 @Volatile：主线程同步写，worker 立即可见，
         // 与在途命令的 engineOrNull/activityRef 读取保持一致（OCR high）。
+        if (activityRef != null && activityRef?.get() !== activity) destroyEngine()
         activityRef = WeakReference(activity)
-        if (isEnabled(activity)) ensureEngine()
     }
 
-    fun detachActivity() {
+    fun detachActivity(activity: Activity? = null) {
+        if (activity != null && activityRef?.get() !== activity) return
         // 引擎挂在旧 Activity 的 android.R.id.content 上，只清引用不销毁
         // 会把整棵旧视图树泄漏掉（旋转必现），后续命令还会操作死 Activity 上的
         // WebView（#18）。这里一并销毁，下次 ensureEngineOn 会按新 Activity 重建。
@@ -185,6 +185,8 @@ object BrowserControl {
     ): Boolean {
         if (method != "interaction/browserList" && method != "interaction/browserExecute") return false
         // 串行执行：浏览器同一时刻只能处理一个动作，并发请求会互相覆盖导航状态。
+        // 旧协议不一定携带 generation，在排队前固定代际，防止旧命令为新 Activity 创建引擎。
+        val queuedGeneration = generation
         worker.execute {
             val started = System.currentTimeMillis()
             val body =
@@ -192,6 +194,7 @@ object BrowserControl {
                     if (method == "interaction/browserList") {
                         JSONObject().put("browsers", listBackends())
                     } else {
+                        if (!params.has("browserGeneration")) params.put("browserGeneration", queuedGeneration)
                         execute(params, started)
                     }
                 } catch (t: Throwable) {
@@ -239,8 +242,9 @@ object BrowserControl {
     ): JSONObject {
         val cmd = params.optJSONObject("command") ?: JSONObject()
         val method = cmd.optString("method")
+        val expected = params.optInt("browserGeneration", generation)
         val ctx = activityRef?.get()
-        if (ctx == null || !isEnabled(ctx)) {
+        if (ctx == null || !isEnabled(ctx) || generation != expected) {
             return errorResult(params, "backend_unavailable", "内置浏览器未就绪，请先打开应用", started)
         }
         if (method.isEmpty()) {
@@ -249,7 +253,7 @@ object BrowserControl {
         // 会阻塞等待页面的三条命令必须留在当前（后台）线程执行：
         // 放进 onMain 里等 onPageFinished，等于让主线程等自己，20 秒后必然 ANR。
         if (method == "navigate" || method == "reload" || method == "waitFor") {
-            return executeBlocking(ctx, method, cmd, params, started)
+            return executeBlocking(ctx, expected, method, cmd, params, started)
         }
         // runCommand 全程留在 worker 线程执行（OCR critical）：jsRaw 要同步等
         // evaluateJavascript 的回调，回调派发在主线程——若整条命令被搬上主线程，
@@ -257,7 +261,7 @@ object BrowserControl {
         // 命令内部需要主线程的视图操作（pageState/capture/goBack 等）经
         // onMain/onMainGet 派发；JS 经 jsRaw 投递到主线程、在 worker 上等待。
         return try {
-            runCommand(ctx, method, cmd, params, started)
+            runCommand(ctx, expected, method, cmd, params, started)
         } catch (t: Throwable) {
             errorResult(params, "execution_error", t.message ?: "浏览器执行失败", started)
         }
@@ -266,6 +270,7 @@ object BrowserControl {
     /** navigate / reload / waitFor：只在主线程做视图操作，等待部分留在后台线程。 */
     private fun executeBlocking(
         ctx: Activity,
+        expected: Int,
         method: String,
         cmd: JSONObject,
         params: JSONObject,
@@ -276,7 +281,7 @@ object BrowserControl {
                 val url = cmd.optString("url")
                 if (url.isEmpty()) return errorResult(params, "execution_error", "缺少 url", started)
                 val view =
-                    onMainGet { ensureEngineOn(ctx) }
+                    engineOrNull(ctx, expected)
                         ?: return errorResult(params, "backend_unavailable", "无法创建内置浏览器", started)
                 val latch = CountDownLatch(1)
                 val dispatched =
@@ -298,7 +303,7 @@ object BrowserControl {
 
             "reload" -> {
                 val view =
-                    onMainGet { ensureEngineOn(ctx) }
+                    engineOrNull(ctx, expected)
                         ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val latch = CountDownLatch(1)
                 val dispatched =
@@ -321,14 +326,14 @@ object BrowserControl {
                 val text = cmd.optString("text")
                 val timeout = cmd.optInt("timeoutMs", 10000).coerceIn(200, 60000)
                 val view =
-                    onMainGet { ensureEngineOn(ctx) }
+                    engineOrNull(ctx, expected)
                         ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val deadline = System.currentTimeMillis() + timeout
                 var found = false
                 while (System.currentTimeMillis() < deadline) {
                     // 宿主已 detach 就停止轮询（OCR high）：引擎已销毁，
                     // 继续探测只会对着死 WebView 空转到超时。
-                    if (activityRef?.get() == null || web == null) break
+                    if (activityRef?.get() !== ctx || web !== view) break
                     val probe =
                         when {
                             selector.isNotEmpty() -> "!!document.querySelector(${jsString(selector)})"
@@ -353,6 +358,7 @@ object BrowserControl {
 
     private fun runCommand(
         ctx: Activity,
+        expected: Int,
         method: String,
         cmd: JSONObject,
         params: JSONObject,
@@ -367,7 +373,7 @@ object BrowserControl {
             }
 
             "back" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 // WebView 的导航/URL/title 必须在主线程读写：runCommand 现在留在
                 // worker（OCR critical），这些调用统一经 onMain/onMainGet 派发。
                 val state =
@@ -379,7 +385,7 @@ object BrowserControl {
             }
 
             "forward" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val state =
                     onMainGet {
                         if (view.canGoForward()) view.goForward()
@@ -389,7 +395,7 @@ object BrowserControl {
             }
 
             "snapshot" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val max = cmd.optInt("maxElements", 200).coerceAtLeast(1)
                 val includeHidden = cmd.optBoolean("includeHidden", false)
                 val raw = js(view, snapshotScript(max, includeHidden))
@@ -401,7 +407,7 @@ object BrowserControl {
             }
 
             "click" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
                 if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val script =
@@ -421,7 +427,7 @@ object BrowserControl {
             }
 
             "fill", "type" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
                 if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val text = if (method == "fill") cmd.optString("value") else cmd.optString("text")
@@ -443,7 +449,7 @@ object BrowserControl {
             }
 
             "press" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val key = cmd.optString("key")
                 val script =
                     "(function(){var el=document.activeElement||document.body;" +
@@ -456,7 +462,7 @@ object BrowserControl {
             }
 
             "scroll" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val ref = cmd.optString("ref")
                 if (!isSafeRefValue(ref)) return errorResult(params, "invalid_ref", "ref 参数不合法", started)
                 val script =
@@ -472,12 +478,12 @@ object BrowserControl {
             }
 
             "getState" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 okState(params, started, view)
             }
 
             "elementInfo" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val x = cmd.optDouble("x", 0.0)
                 val y = cmd.optDouble("y", 0.0)
                 val raw = js(view, elementInfoScript(x, y))
@@ -489,7 +495,7 @@ object BrowserControl {
             }
 
             "evaluate" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 val expr = cmd.optString("expression")
                 if (expr.isEmpty()) {
                     errorResult(params, "execution_error", "缺少 expression", started)
@@ -508,7 +514,7 @@ object BrowserControl {
             }
 
             "screenshot" -> {
-                val view = engineOrNull(params, started) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
+                val view = engineOrNull(ctx, expected) ?: return errorResult(params, "backend_unavailable", "内置浏览器未就绪", started)
                 // capture 里 view.draw/width/height 必须在主线程调（runCommand 在 worker，
                 // OCR critical），经 onMainGet 派发；失败仍报 capability_unsupported。
                 val png = onMainGet { capture(view) }
@@ -769,39 +775,21 @@ object BrowserControl {
      */
     private fun isSafeRefValue(ref: String): Boolean = ref.isEmpty() || REF_PATTERN.matches(ref)
 
-    /**
-     * 取可用的引擎；不可用时返回 null，让调用方的「未就绪」分支真正可达（#229）。
-     *
-     * 旧实现是恒真转发 `= web`，两个参数都没用上，于是所有
-     * `engineOrNull(...) ?: return errorResult(...)` 的错误分支永远走不到。
-     * 现在校验 WebView 存在且宿主 Activity 仍在。
-     */
+    /** 列举、能力查询和 attach 不创建引擎。排队期间可能已旋转屏幕或关闭后重新开启。 */
     private fun engineOrNull(
-        params: JSONObject,
-        started: Long,
-    ): WebView? {
-        val view = web ?: return null
-        if (activityRef?.get() == null) {
-            AppLog.w("BrowserControl", "引擎存在但宿主已销毁，视为未就绪（method=${params.optJSONObject("command")?.optString("method")}）")
-            return null
+        ctx: Activity,
+        expected: Int,
+    ): WebView? =
+        onMainGet {
+            if (activityRef?.get() !== ctx || generation != expected || ctx.isFinishing || ctx.isDestroyed || !isEnabled(ctx)) {
+                null
+            } else {
+                web ?: ensureEngineOn(ctx)
+            }
         }
-        return view
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun ensureEngine(): WebView? {
-        val ctx = activityRef?.get() ?: return web
-        return ensureEngineOn(ctx)
-    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureEngineOn(ctx: Activity): WebView? {
-        web?.let { return it }
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            var created: WebView? = null
-            onMain { created = ensureEngineOn(ctx) }
-            return created
-        }
         return try {
             val view = WebView(ctx)
             view.settings.apply {
@@ -837,6 +825,7 @@ object BrowserControl {
                         url: String,
                         favicon: Bitmap?,
                     ) {
+                        if (web !== w) return
                         // 记下本次开始加载时的导航 token：完成回调据此判断归属。
                         startedToken = navToken
                     }
@@ -845,6 +834,7 @@ object BrowserControl {
                         w: WebView,
                         url: String,
                     ) {
+                        if (web !== w) return
                         // pageLoaded 是共享 latch（OCR high）：上一页迟到的完成回调
                         // 不能提前放行新换上的 latch，也不能污染缓存。只认两种完成事件：
                         // 1) 本次导航发起后才开始加载的页面（startedToken == navToken，
@@ -890,6 +880,11 @@ object BrowserControl {
             } catch (_: Throwable) {
             }
             web = null
+            cachedTitle = ""
+            cachedUrl = ""
+            navToken++
+            startedToken = -1L
+            pendingUrl = ""
             // 引擎没了，旧 generation 下的元素引用/页面状态一并作废（OCR medium）：
             // 递增后 browserList/meta 报出新值，内核据此识别旧 ref 已失效，
             // 不再把上个引擎的快照 ref 当成新引擎的来点击。

@@ -168,7 +168,7 @@ export function httpFailureMessage(prefix, r, j) {
 }
 
 /**
- * 发送器。成功才清空输入框；失败保留原文并给出可诊断的原因。
+ * 发送器。成功且提交后未编辑才清空输入框；失败保留原文并给出可诊断的原因。
  * 在途时拒绝第二次发送，避免服务端回「Agent 正在运行中，请先停止」。
  *
  * 分类与副作用分两步（#862）：先在 try 里只判定网络/HTTP 结果，成功副作用
@@ -178,6 +178,9 @@ export function httpFailureMessage(prefix, r, j) {
  */
 export function createSender({ post, alert, clearInput, refresh, setBusy, isRunning }) {
   let busy = false;
+  // 按 input 事件计数，改完又改回相同内容也算新草稿（#1155）。
+  let inputRevision = 0;
+  function onInput() { inputRevision++; }
   const busyTo = (v) => {
     busy = v;
     // 与 alert/clearInput/refresh 一致：注入的 setBusy 抛错不能让 busy 卡死，
@@ -197,6 +200,7 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
     } catch (_) {}
     if (running) return { sent: false, reason: 'running' };
     if (busy) return { sent: false, reason: 'busy' };
+    const submittedRevision = inputRevision;
     busyTo(true);
     try {
       // 内层 try 只做「请求 + 分类」（#862）：成功副作用留在它之外，DOM 回调
@@ -227,7 +231,9 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
       // 分类已定：只有确认送达才跑成功副作用，且两个回调各自兜一层——
       // 一个抛错既不能反转分类，也不能把另一个一起跳过（#862）。
       if (outcome.sent) {
-        try { clearInput(); } catch (_) {}
+        if (inputRevision === submittedRevision) {
+          try { clearInput(); } catch (_) {}
+        }
         try { refresh(); } catch (_) {}
       }
       return outcome;
@@ -236,7 +242,7 @@ export function createSender({ post, alert, clearInput, refresh, setBusy, isRunn
       busyTo(false);
     }
   }
-  return { send, busy: () => busy };
+  return { send, onInput, busy: () => busy };
 }
 
 /**

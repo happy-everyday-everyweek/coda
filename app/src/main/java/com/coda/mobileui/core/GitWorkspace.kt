@@ -124,6 +124,29 @@ object GitWorkspace {
     )
 
     /**
+     * 不走工作区信息缓存：每次操作前都要能看到刚 init 的仓库或新建的嵌套仓库。
+     * 仅用于只读识别；gitfile 可以跨目录，不能拿这个结果直接做写入或修复。
+     */
+    internal fun commonDir(start: File): File? {
+        val gitDir = findRepo(start)?.gitDir ?: return null
+        return readDirectoryLink(File(gitDir, "commondir")) ?: gitDir
+    }
+
+    /** gitfile 和 commondir 的相对路径都以标记文件所在目录为基准。 */
+    private fun readDirectoryLink(
+        marker: File,
+        prefix: String = "",
+    ): File? {
+        // 只需要一个路径，避免把损坏的超大文件整个读进内存。
+        if (!marker.isFile || marker.length() !in 1L..8192L) return null
+        val text = runCatching { marker.readText().trimEnd('\r', '\n') }.getOrNull() ?: return null
+        if (!text.startsWith(prefix)) return null
+        val path = text.removePrefix(prefix)
+        if (path.isEmpty()) return null
+        return marker.parentFile?.resolve(path)?.takeIf { it.isDirectory }
+    }
+
+    /**
      * 向上找到最近的 `.git`。
      *
      * worktree 与 submodule 的 `.git` 是文件（内容 `gitdir: <路径>`），此时工作树根是
@@ -135,25 +158,9 @@ object GitWorkspace {
         while (cur != null) {
             val dot = File(cur, ".git")
             if (dot.isDirectory) return Repo(dot, cur)
-            if (dot.isFile) {
-                // 损坏/无关的 .git 文件只说明这一层不是仓库：继续向上找，
-                // 直接 return null 会把上层真实仓库也判成「无仓库」。
-                val text = runCatching { dot.readText() }.getOrNull()
-                val target =
-                    text
-                        ?.lineSequence()
-                        ?.firstOrNull { it.trim().startsWith("gitdir:") }
-                        ?.substringAfter("gitdir:")
-                        ?.trim()
-                if (!target.isNullOrEmpty()) {
-                    val resolved = File(target)
-                    val gitDir = if (resolved.isAbsolute) resolved else File(cur, target)
-                    // 目标必须真的存在（OCR low #827）：失效的 worktree gitfile 会让
-                    // Repo 指向不存在的 gitDir，Info 里分支/远端全为 null，还会被整个
-                    // TTL 缓存住。继续向上找，与「损坏的 .git 文件」同一套处理。
-                    if (gitDir.isDirectory) return Repo(gitDir, cur)
-                }
-            }
+            // 损坏的 .git 文件或失效的 worktree 指针不应遮住上层仓库（#827）。
+            val gitDir = readDirectoryLink(dot, "gitdir: ")
+            if (gitDir != null) return Repo(gitDir, cur)
             cur = cur.parentFile
         }
         return null
@@ -188,13 +195,7 @@ object GitWorkspace {
      * worktree 的 gitdir 里没有 config：真正的远端挂在 `commondir` 指向的主仓库。
      * submodule 的 gitdir 自己有 config，第一步就能取到。
      */
-    private fun readRemoteUrl(gitDir: File): String? {
-        readConfig(gitDir)?.let { return it }
-        val common = runCatching { File(gitDir, "commondir").readText().trim() }.getOrNull() ?: return null
-        if (common.isEmpty()) return null
-        val main = File(common).let { if (it.isAbsolute) it else File(gitDir, common) }
-        return readConfig(main)
-    }
+    private fun readRemoteUrl(gitDir: File): String? = readConfig(gitDir) ?: readDirectoryLink(File(gitDir, "commondir"))?.let(::readConfig)
 
     /**
      * 读 config 里的 remote url：origin 优先，其次第一个非空 url。

@@ -1,13 +1,67 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+
+enum class ImportSessionOutcome { CREATED, FAILED_NOT_SENT, OUTCOME_UNKNOWN }
+
+/** 一批导入共用；取消与领取写许可互斥，不等待管道 IO。 */
+class ImportCancelToken {
+    @Volatile
+    private var cancelled = false
+    val isCancelled: Boolean get() = cancelled
+    private val waiters = mutableSetOf<CountDownLatch>()
+
+    fun cancel() {
+        synchronized(waiters) {
+            cancelled = true
+            waiters.forEach { it.countDown() }
+            waiters.clear()
+        }
+    }
+
+    /** 仅由写线程在 startLock 内调用；锁内只复核截止时间并标记已尝试。 */
+    internal fun tryClaim(claim: () -> Boolean): Boolean = synchronized(waiters) { !cancelled && claim() }
+
+    internal fun attach(latch: CountDownLatch) {
+        synchronized(waiters) {
+            if (isCancelled) latch.countDown() else waiters.add(latch)
+        }
+    }
+
+    internal fun detach(latch: CountDownLatch) {
+        synchronized(waiters) { waiters.remove(latch) }
+    }
+}
 
 /**
  * 会话与消息状态控制器：把协议能力封装成 UI 可直接调用的一组操作。
@@ -94,6 +148,15 @@ class ZController private constructor(
         private set
     var currentSessionId: String? = null
         private set
+
+    // 改绑确认是目录的权威来源，不依赖下一页列表一定存在。只在主线程读写，列表确认后释放。
+    private val pendingBindings = mutableMapOf<String, String>()
+    private val rebinding = mutableSetOf<String>()
+
+    @Volatile
+    private var bindingVersion = 0L
+
+    internal fun sessionWorkspace(id: String): String? = pendingBindings[id] ?: sessions.firstOrNull { it.id == id }?.workspacePath
 
     /** 会话切换代际：旧会话的迟到回调据此丢弃，避免把界面切回上一个会话。 */
     private val switchGuard = SessionSwitchGuard()
@@ -207,6 +270,110 @@ class ZController private constructor(
     /** 子工具调用 id → 父 Agent 工具调用 id。 */
     private val toolCallToParentCall = lru<String, String>(CALL_CACHE_LIMIT)
 
+    /**
+     * v1 的 session/subscribe 永久 pin resident，没有 unsubscribe。session/read 同样设置
+     * desktop-continuous（内核由 deliveryKind 投递事件），但不设 legacyStreamSubscribed。
+     * 因而只有 UI 需要的临时状态属于这个 owner；任务、审批、Bot 的生命周期由内核管理。
+     * 所有 owner 操作都在 CoreRuntime 回调所在的主线程执行。
+     */
+    private class SubscriptionLease(
+        val sessionId: String,
+        val token: Long,
+        val generation: Long,
+    ) {
+        var scheduled: Runnable? = null
+        var refreshing = false
+        var refreshAgain = false
+        var sequence = 0L
+        var rosterSequence = 0L
+        var reboundWorkspace: String? = null
+        var workspace: String? = null
+        val live = linkedMapOf<String, ZMessage>()
+        val stream = StreamProjection()
+        var malformedTurn = -1L
+        var ready = false
+        var eventSeq = -1L
+        var turnVersion = 0L
+        var pending: EventBuffer? = EventBuffer()
+    }
+
+    /** 快照用 runtime.eventSeq，通知用 seq；同一 resident 内二者共用一个水位。 */
+    private class EventBuffer(
+        var highWater: Long = -1L,
+        var gap: Boolean = false,
+    ) {
+        val events = mutableListOf<JSONObject>()
+        var turn: JSONObject? = null
+
+        fun add(event: JSONObject) {
+            val seq = event.optLong("seq", -1L)
+            if (seq >= 0) {
+                if (seq <= highWater) return
+                highWater = seq
+            }
+            when (event.optString("type")) {
+                "turn.started", "turn.completed", "turn.failed" -> turn = event
+            }
+            if (gap) return
+            val delta = event.optJSONObject("payload")?.optString("delta").orEmpty()
+            if (events.size < 128 && delta.length <= 8192) {
+                events += event
+            } else {
+                // 不能重播残缺前缀。单独保留最后一次回合变化，直到带状态快照对账。
+                events.clear()
+                gap = true
+            }
+        }
+    }
+
+    /** 从 A 切往 B/C 时不复活 A 的请求和定时器，只记 A 的水位和回合边界。 */
+    private class InterruptedSession(
+        owner: SubscriptionLease,
+    ) {
+        val sessionId = owner.sessionId
+        val generation = owner.generation
+        val missed = EventBuffer(owner.eventSeq, gap = true)
+
+        init {
+            // 切走时原会话也可能正在解析终态快照。
+            owner.pending?.let {
+                missed.turn = it.turn
+                missed.highWater = maxOf(missed.highWater, it.highWater)
+            }
+        }
+    }
+
+    private var interruptedSession: InterruptedSession? = null
+
+    @Volatile
+    private var subscriptionLease: SubscriptionLease? = null
+
+    private fun owns(owner: SubscriptionLease): Boolean =
+        owner.generation == runtime.generation && subscriptionLease === owner && switchGuard.accepts(owner.token, owner.sessionId)
+
+    private fun liveOwner(sid: String?): SubscriptionLease? =
+        subscriptionLease?.takeIf { !cacheOnly && it.ready && it.sessionId == sid && sid == currentSessionId && owns(it) }
+
+    internal val hasLiveOwner: Boolean get() = liveOwner(currentSessionId) != null
+
+    /** 仅供主线程按当前租约读取；Activity 重建不重订阅、不二次投递增量。 */
+    internal val liveStream: StreamProjection? get() = liveOwner(currentSessionId)?.stream
+
+    private class AttachmentFlight {
+        val waiters = mutableListOf<(Boolean, ByteArray?) -> Unit>()
+        lateinit var handle: AttachmentReader.ReadHandle
+        lateinit var timeout: Runnable
+    }
+
+    /** 主线程持有的图片预览单飞表。解码/拼接在后台，完成后按 flight 身份发布。 */
+    private val attachmentFlights = HashMap<Pair<String, String>, AttachmentFlight>()
+    private var attachmentCache = AttachmentByteCache(IMAGE_CACHE_BYTES)
+    private val previewSlots = Semaphore(2)
+    private val previewDecoder = Mutex()
+
+    @Volatile
+    private var previewEpoch = 0L
+
     private val listeners = CopyOnWriteArrayList<Listener>()
 
     /** 待应答的权限请求参数（requestId → requestPermission 的原始 params），只保留最近 10 条。 */
@@ -231,8 +398,6 @@ class ZController private constructor(
         }
     }
 
-    /** 无监听者时确认请求的最长挂起时间；超时按拒绝收尾并落日志（#464）。 */
-
     /**
      * 会话 id → 模式。
      *
@@ -247,8 +412,7 @@ class ZController private constructor(
     private val stateLock = Any()
 
     @Volatile
-    private var started = false
-    private val startWaiters = mutableListOf<(Boolean, String) -> Unit>()
+    private var startedGeneration = -1L
 
     /** 连续意外退出计数（稳定运行超 2 分钟后重置）。 */
     @Volatile
@@ -258,18 +422,8 @@ class ZController private constructor(
     @Volatile
     private var lastStartAt = 0L
 
-    /** 是否已安排自动重启（防重复安排）。 */
-    @Volatile
-    private var autoRestartScheduled = false
-
-    @Volatile
-    private var refreshScheduled = false
-
-    @Volatile
-    private var refreshing = false
-
-    @Volatile
-    private var refreshAgain = false
+    /** 已安排自动重启的退出代际。旧代任务不得阻止新一轮恢复。 */
+    private var autoRestartGeneration = -1L
 
     fun addListener(l: Listener) {
         if (!listeners.contains(l)) listeners += l
@@ -351,6 +505,7 @@ class ZController private constructor(
                 copy
             }
         for (d in pending) {
+            if (!runtime.isReversePending(d.requestId)) continue
             if (d.method == "interaction/requestUserInput") {
                 notif { onUserInputRequest(d.requestId, d.params) }
             } else {
@@ -376,47 +531,41 @@ class ZController private constructor(
     // ---------------------------------------------------------------- 启动
 
     fun ensureStarted(cb: (Boolean, String) -> Unit) {
-        if (started && runtime.isRunning) {
-            cb(true, "ok")
-            return
-        }
-        synchronized(stateLock) { startWaiters += cb }
+        // 只有 CoreRuntime 持有启动等待者。控制器再合并一次会把重启后的请求并入已取消的一代。
         runtime.events = runtimeEvents()
         runtime.start { ok, msg ->
-            started = ok
-            if (ok) lastStartAt = System.currentTimeMillis()
+            val generation = runtime.generation
             post {
-                val ws =
-                    synchronized(stateLock) {
-                        val snapshot = startWaiters.toList()
-                        startWaiters.clear()
-                        snapshot
-                    }
-                ws.forEach { it(ok, msg) }
-            }
-            if (ok) {
-                refreshSessions { ok2 -> if (ok2) refreshModelOptions() }
-                AutomationScheduler.start(this)
+                val ready = ok && generation == runtime.generation && runtime.isRunning
+                val initialize = ready && startedGeneration != generation
+                if (initialize) {
+                    startedGeneration = generation
+                    lastStartAt = System.currentTimeMillis()
+                }
+                cb(ready, if (ok && !ready) "核心已停止" else msg)
+                if (initialize && generation == runtime.generation) {
+                    // 缓存转在线的完整读取已带全量模型，不再竞争恢复同一冷会话。
+                    refreshSessions { ok2 -> if (ok2 && !cacheOnly) refreshModelOptions() }
+                    AutomationScheduler.start(this)
+                }
             }
         }
     }
 
     fun restartCore(cb: (Boolean, String) -> Unit) {
         runtime.stopCore()
-        started = false
         running = false
         exitCount = 0
-        // 稍等旧进程完全退出，避免新旧进程短暂共存后再启动。
-        main.postDelayed({
-            ensureStarted { ok, msg ->
-                if (ok) {
-                    currentSessionId?.let { openSession(it, null) }
-                    // 配置变更后立即可见：刷新可用模型列表（无会话时读最近快照）。
-                    refreshModelOptions()
-                }
-                cb(ok, msg)
+        switchGuard.begin(null)
+        releaseSubscriptionOwner()
+        // 启动线程按实际的子进程退出与装配门排队，不再猜测停止需要多少毫秒。
+        ensureStarted { ok, msg ->
+            if (ok) {
+                currentSessionId?.let { openSession(it, null) }
+                refreshModelOptions()
             }
-        }, 600)
+            cb(ok, msg)
+        }
     }
 
     private fun runtimeEvents(): CoreRuntime.Events =
@@ -440,14 +589,8 @@ class ZController private constructor(
             }
 
             override fun onExit(code: Int) {
-                started = false
                 running = false
-                // 进程退出后这些在途标志不会再有回调来复位；不重置会让刷新
-                // 与子会话加载永久卡在“加载中”。
-                refreshing = false
-                refreshAgain = false
-                snapshotRefreshing = false
-                refreshScheduled = false
+                switchGuard.begin(null)
                 childLoading.clear()
                 childLoadTokens.clear()
                 // 在途读取不会再有回调（或回调已作废），必须把合并等待者以失败收尾，
@@ -457,6 +600,7 @@ class ZController private constructor(
                     val copy = synchronized(waiters) { waiters.toList() }
                     for (w in copy) runCatching { w(null) }
                 }
+                releaseSubscriptionOwner()
                 val now = System.currentTimeMillis()
                 val ranFor = if (lastStartAt > 0L) now - lastStartAt else -1L
                 // 自增与重置放在同一把锁里：两个退出回调同时进来时不能各加一次。
@@ -471,11 +615,12 @@ class ZController private constructor(
                 // 刚拉起就被信号带走的进程，重启只会把同样的退出再演一遍，几秒里刷出十几次相同记录，
                 // 真正的原因反被淹没。第二次起不再自动重启，把原因留在提示与日志里。
                 val hopeless = ranFor >= 0L && ranFor <= 10_000L && code > 128 && attempt >= 2
-                if (attempt <= 5 && !autoRestartScheduled && !hopeless) {
-                    autoRestartScheduled = true
+                val exitGeneration = runtime.generation
+                if (attempt <= 5 && autoRestartGeneration != exitGeneration && !hopeless) {
+                    autoRestartGeneration = exitGeneration
                     notif { onNotice("核心进程意外退出：$reason，正在自动重启…") }
                     main.postDelayed({
-                        autoRestartScheduled = false
+                        if (exitGeneration != runtime.generation) return@postDelayed
                         ensureStarted { ok, msg ->
                             if (ok) {
                                 notif { onNotice("核心已自动重启") }
@@ -593,13 +738,16 @@ class ZController private constructor(
 
     // ---------------------------------------------------------------- 状态应用
 
-    private fun applySnapshot(rawRoot: JSONObject) {
+    private fun applySnapshot(
+        rawRoot: JSONObject,
+        history: MutableList<ZMessage>? = null,
+    ) {
         // 有的响应是 { snapshot: {...} }，有的直接是快照本体（或只带变更字段的增量），
         // 统一在这里解包，调用方不必各自记得先取 snapshot 再传进来。
         val root = rawRoot.optJSONObject("snapshot") ?: rawRoot
         val session = root.optJSONObject("session")
         val parsedSid = ZParse.parseSessionIdFromSnapshot(root)
-        // 迟到/别会话快照只更新列表信息（OCR #819）：newSession/setMode 等
+        // 迟到/别会话快照只更新列表信息（OCR #819）：setMode 等
         // 响应可能带着旧会话 id 回来，无条件切 currentSessionId/mode/messages
         // 会把用户刚切到的会话顶掉。
         val foreign = parsedSid != null && currentSessionId != null && parsedSid != currentSessionId
@@ -628,8 +776,11 @@ class ZController private constructor(
             // 显式 null 与「没有这个键」同样处理：内核序列化时会用 null 表示该字段不参与本次更新。
             // null=本次快照没有标题，跳过更新；判定收口在 ZParse.parseTitleFromSnapshot。
             val title = ZParse.parseTitleFromSnapshot(root)
+            // 模型/模式确认也附带旧状态，不能把已收到终态的回合重新置为 running。
+            val seq = root.eventSeq()
+            val staleStatus = seq >= 0 && seq < (liveOwner(sid)?.eventSeq ?: -1L)
             val status =
-                if (session != null && session.has("status") &&
+                if (!staleStatus && session != null && session.has("status") &&
                     !session.isNull("status")
                 ) {
                     ZParse.parseStatusFromSnapshot(root)
@@ -637,11 +788,19 @@ class ZController private constructor(
                     ""
                 }
             val m = ZParse.parseModeFromSnapshot(root)
+            // 读盘和解析可能跨过改绑；即使新列表已确认，旧租约携带的快照仍不能反写旧根。
+            val owner = subscriptionLease?.takeIf { it.sessionId == sid }
+            val idx = sessions.indexOfFirst { it.id == sid }
+            val workspace =
+                pendingBindings[sid] ?: owner?.reboundWorkspace
+                    ?: (session?.optJSONObject("workspace")?.opt("workspacePath") as? String)?.takeIf(String::isNotBlank)
+                    ?: sessions.getOrNull(idx)?.workspacePath?.takeIf(String::isNotBlank)
+                    ?: owner?.workspace
+            owner?.workspace = workspace
             // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
             // 容器里拿到的旧快照不会被原地改掉。
-            val idx = sessions.indexOfFirst { it.id == sid }
             if (idx < 0) {
-                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), null, null))
+                sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), workspace, null))
             } else {
                 val info = sessions[idx]
                 sessions[idx] =
@@ -649,6 +808,7 @@ class ZController private constructor(
                         title = title ?: info.title,
                         status = if (status.isNotEmpty()) status else info.status,
                         mode = if (m.isNotEmpty()) m else info.mode,
+                        workspacePath = workspace,
                         updatedAt = System.currentTimeMillis(),
                     )
             }
@@ -658,15 +818,15 @@ class ZController private constructor(
             }
             if (status.isNotEmpty()) running = (status == "running" || status == "waiting")
         }
-        // messages 缺失或为 null 表示这次响应不携带会话记录；只有真拿到数组才替换，
-        // 否则切换模式/模型的增量响应会把界面上的消息清空。
-        if (root.optJSONArray("messages") != null) messages = ZParse.parseMessages(root).toMutableList()
-        // 顺手把消息落到本地缓存，内核退出后还能只读回看。
-        // 只在拿到真实数据时写，避免把缓存内容又写回缓存。
-        // sid 在这里是可空的（拿不到会话 id 就没有归属，不落盘）。
-        val cacheSessionId = sid
-        if (!cacheOnly && cacheSessionId != null) {
-            SessionCache.saveMessages(app, cacheSessionId, messages)
+        // 设置类 ACK 只更新设置，不能用随附的旧历史覆盖更新过的流式消息。
+        if (history != null) {
+            // 只有同代、已应用的运行中快照可续接。终态历史替换占位和缓冲，不能变成下一轮前缀。
+            liveOwner(sid)?.let { owner ->
+                owner.live.clear()
+                if (running) owner.stream.reset(history, root.eventSeq()) else owner.stream.reset()
+            }
+            messages = history
+            if (!cacheOnly && sid != null) SessionCache.saveMessages(app, sid, history)
         }
         val mo = ZParse.parseModelOptions(root)
         // 快照里的 model.available 只含当前模型（内核省流），不能拿它覆盖清单：
@@ -681,23 +841,32 @@ class ZController private constructor(
         if (sc.isNotEmpty()) slashCommands = sc
         todos = ZParse.parseTodos(root)
         notif { onStateChanged() }
-        // 子代理与工作流运行态是独立查询面（不在会话快照里），打开/恢复会话后各拉一次。
-        refreshSubagents()
-        refreshWorkflowRuns()
     }
 
     /**
-     * 导入会话的快照应用（#816）：只插列表，不切当前会话。
+     * 创建或导入会话的快照（#816）：只插列表，不切当前会话。
      *
      * applySnapshot 会设置 currentSessionId/mode/running、替换 messages、
      * 写 SessionCache——导入路径一样都不该做。这里只取 id/title/status/mode
      * 建一条 ZSessionInfo 插到列表头，再通知刷新；消息缓存等用户真正打开
      * 该会话时由 openSession 落。
      */
-    private fun applyImportedSession(rawRoot: JSONObject) {
+    private fun addSessionToList(
+        rawRoot: JSONObject,
+        workspacePath: String,
+    ) {
         val root = rawRoot.optJSONObject("snapshot") ?: rawRoot
         val sid = ZParse.parseSessionIdFromSnapshot(root) ?: return
-        if (sessions.any { it.id == sid }) return
+        // create/subscribe 的快照可能都不带 workspace，直接记下本次 create 实际使用的目录。
+        val index = sessions.indexOfFirst { it.id == sid }
+        if (index >= 0) {
+            val existing = sessions[index]
+            if (sid != currentSessionId && existing.workspacePath.isNullOrBlank()) {
+                sessions[index] = existing.copy(workspacePath = workspacePath)
+                notif { onStateChanged() }
+            }
+            return
+        }
         val session = root.optJSONObject("session")
         val title = ZParse.parseTitleFromSnapshot(root) ?: ""
         val status =
@@ -707,7 +876,7 @@ class ZController private constructor(
                 ""
             }
         val m = ZParse.parseModeFromSnapshot(root)
-        sessions.add(0, ZSessionInfo(sid, title, status, m, System.currentTimeMillis(), null, null))
+        sessions.add(0, ZSessionInfo(sid, title, status, m, System.currentTimeMillis(), workspacePath, null))
         notif { onStateChanged() }
     }
 
@@ -719,7 +888,7 @@ class ZController private constructor(
         // 后台/自动化会话 running→idle 会把聊天页的 running 翻成 false，
         // 它的 mode/模型切换也会顶掉当前可见选择。外来会话只记 sessionModes，
         // 供审批按归属判定 mode。
-        val foreign = rawSid.isNotEmpty() && rawSid != currentSessionId
+        val foreign = rawSid.isNotEmpty() && liveOwner(rawSid) == null
         val st = patch.optString("status")
         if (st.isNotEmpty() && !foreign) running = (st == "running" || st == "waiting")
         patch
@@ -730,13 +899,13 @@ class ZController private constructor(
                 if (!foreign) mode = it
                 if (stateSid.isNotEmpty()) sessionModes[stateSid] = it
             }
+        if (foreign) return
         patch.optJSONObject("model")?.let { mo ->
             val root = JSONObject().put("settings", JSONObject().put("model", mo))
             val list = ZParse.parseModelOptions(root)
             // 同上：状态 patch 也只带当前模型，不能覆盖全量清单。
             if (list.isNotEmpty() && modelOptions.isEmpty()) modelOptions = list
             mo.optJSONObject("current")?.let { cur ->
-                if (foreign) return@let
                 val p = cur.optString("providerId")
                 val m = cur.optString("modelId")
                 if (p.isNotEmpty() && m.isNotEmpty()) {
@@ -748,45 +917,81 @@ class ZController private constructor(
             val root = JSONObject().put("settings", JSONObject().put("thoughtLevel", tl))
             val list = ZParse.parseThoughtLevels(root)
             if (list.isNotEmpty()) thoughtLevels = list
-            if (!foreign) ZParse.parseCurrentThoughtLevel(root)?.let { currentThoughtLevel = it }
+            ZParse.parseCurrentThoughtLevel(root)?.let { currentThoughtLevel = it }
         }
         notif { onStateChanged() }
     }
 
-    private fun handleSessionEvent(params: JSONObject) {
+    private fun releaseSubscriptionOwner(owner: SubscriptionLease? = subscriptionLease) {
+        // 空白草稿也可能有默认工作区的摘要，不得带到下一个订阅。
+        if (owner == null) {
+            resetImagePreviews()
+            return clearWorkflowRequest()
+        }
+        owner.scheduled?.let(main::removeCallbacks)
+        owner.pending = null
+        owner.live.clear()
+        owner.stream.reset()
+        if (subscriptionLease !== owner) return
+        subscriptionLease = null
+        clearWorkflowRequest()
+        resetImagePreviews()
+    }
+
+    private fun resetImagePreviews() {
+        // 重新订阅可能复用 sid、runtime.generation 甚至 switch token；缓存也必须跟着租约换代。
+        previewEpoch++
+        attachmentCache = AttachmentByteCache(IMAGE_CACHE_BYTES)
+        val flights = attachmentFlights.values.toList()
+        attachmentFlights.clear()
+        for (flight in flights) {
+            main.removeCallbacks(flight.timeout)
+            flight.handle.cancel()
+            flight.waiters.forEach { cb -> runCatching { cb(false, null) } }
+            flight.waiters.clear()
+        }
+    }
+
+    private fun handleSessionEvent(
+        params: JSONObject,
+        replay: Boolean = false,
+    ) {
         val sid = params.optString("sessionId")
         val type = params.optString("type")
         val payload = params.optJSONObject("payload") ?: JSONObject()
-        if (type == "turn.completed" || type == "turn.failed") {
-            // 先广播给所有监听者，再决定是否继续处理当前会话的 UI 状态。
-            notif { onSessionTurnFinished(sid, type) }
+        val seq = params.optLong("seq", -1L)
+        val owner = subscriptionLease?.takeIf { owns(it) && (sid.isEmpty() || sid == it.sessionId) }
+        if (seq >= 0 && owner != null && seq <= owner.eventSeq) return
+        if (!replay) {
+            val missed = interruptedSession?.takeIf { it.generation == runtime.generation && sid == it.sessionId }?.missed
+            val buffer = owner?.pending ?: missed
+            if (seq >= 0 && buffer != null && seq <= buffer.highWater) return
+            missed?.add(params)
+            if (type == "turn.completed" || type == "turn.failed") {
+                // 回放只更新可见会话；Bot 等全局监听者只接收一次真实终态。
+                notif { onSessionTurnFinished(sid, type) }
+            }
         }
         // 没有打开会话时，任何带 sessionId 的事件都属于别的会话：
         // 旧条件要求 currentSessionId != null 才过滤，于是「未打开会话」这个窗口期里
         // 后台会话的 turn.started/streaming 会翻转全局 running 并把增量灌进聊天 UI（#461）。
-        if (sid.isNotEmpty() && sid != currentSessionId) return
+        if (owner == null || !owns(owner)) return
+        owner.pending?.let {
+            it.add(params)
+            return
+        }
+        if (seq >= 0) owner.eventSeq = seq
         when (type) {
             "turn.started" -> {
+                owner.turnVersion++
                 running = true
                 scheduleRefreshSoon()
                 notif { onStateChanged() }
             }
 
-            "turn.completed" -> {
-                running = false
-                doRefreshMessages()
-                refreshSnapshotQuiet()
-                notif { onStateChanged() }
-            }
-
-            "turn.failed" -> {
-                running = false
-                val msg = payload.optJSONObject("error")?.optString("message") ?: "未知错误"
-                doRefreshMessages()
-                notif {
-                    onNotice("回合失败: $msg")
-                    onStateChanged()
-                }
+            "turn.completed", "turn.failed" -> {
+                applyTurnBoundary(owner, params)
+                refreshSnapshotQuiet(owner)
             }
 
             "session.titleUpdated" -> {
@@ -807,36 +1012,45 @@ class ZController private constructor(
                 refreshSessions(null)
             }
 
-            "session.updated" -> {
-                if (running) scheduleRefreshSoon()
-            }
-
+            // session.updated 也会伴随每笔流式增量；仅在结构变化、终态或失步时对账。
             "model.streaming" -> {
                 val kind = payload.optString("kind")
-                val delta = payload.optString("delta")
-                val mid = payload.optString("assistantMessageId")
                 if (kind == "tool_input_delta") linkParentToolUse(payload)
-                when (kind) {
-                    "text_delta" -> {
-                        if (delta.isNotEmpty()) {
-                            notif { onDelta(mid, delta) }
-                            scheduleRefreshSoon()
-                        }
+                if (kind != "text_delta" && kind != "reasoning_delta") return
+                val delta = payload.opt("delta") as? String ?: return
+                if (delta.isEmpty()) return
+                val mid = payload.opt("assistantMessageId") as? String
+                if (owner.stream.exhausted) return
+                if (mid.isNullOrBlank() || mid.length > MAX_STREAM_ID_LENGTH) {
+                    // 坏帧不占字节预算。同一轮最多为它合并一次尾窗读取，不阻塞后续合法增量。
+                    if (owner.malformedTurn != owner.turnVersion) {
+                        owner.malformedTurn = owner.turnVersion
+                        scheduleRefreshSoon()
                     }
-
-                    "reasoning_delta" -> {
-                        if (delta.isNotEmpty()) {
-                            notif { onReasoningDelta(mid, delta) }
-                        }
+                    return
+                }
+                if (!owner.stream.append(mid, delta, kind == "reasoning_delta", seq)) {
+                    refreshSnapshotQuiet(owner)
+                    return
+                }
+                // 第一笔增量可能早于持久化消息。先建稳定占位，不为取得消息 id 重拉历史。
+                if (mid !in owner.live) {
+                    val existing = messages.lastOrNull { it.id == mid }
+                    val row = existing ?: ZMessage(mid, "assistant")
+                    owner.live[mid] = row
+                    if (existing == null) {
+                        messages = messages.toMutableList().apply { add(row) }
+                        notif { onStateChanged() }
                     }
                 }
+                if (!owns(owner)) return
+                if (kind == "text_delta") notif { onDelta(mid, delta) } else notif { onReasoningDelta(mid, delta) }
             }
 
             "tool.updated" -> {
                 linkParentToolUse(payload)
-                val kind = payload.optString("kind")
-                if (kind == "result" || kind == "error" || kind == "batch") {
-                    scheduleRefreshSoon()
+                when (payload.optString("kind")) {
+                    "scheduled", "started", "result", "error", "batch" -> scheduleRefreshSoon()
                 }
             }
 
@@ -894,76 +1108,183 @@ class ZController private constructor(
         if (childSessionId.isNotEmpty()) parentCallToChild[parent] = childSessionId
     }
 
-    /** 回合结束后的静默快照刷新（同步待办等快照级状态），不切换会话、不触发打开回调。 */
-    @Volatile
-    private var snapshotRefreshing = false
-
-    private fun refreshSnapshotQuiet() {
-        val sid = currentSessionId ?: return
-        // check-then-set 必须原子，否则并发的两次回调会各发一次订阅。
-        synchronized(stateLock) {
-            if (snapshotRefreshing) return
-            snapshotRefreshing = true
-        }
-        val params =
-            JSONObject()
-                .put("sessionId", sid)
-                .put("deliveryKind", "desktop-continuous")
-                .put("includeSnapshot", true)
-        runtime.call("session/subscribe", params) { ok, body ->
-            snapshotRefreshing = false
-            if (!ok) return@call
-            val snap = body.optJSONObject("snapshot") ?: return@call
-            post {
-                if (currentSessionId == sid) applySnapshot(snap)
+    /** 非空历史只在后台解析。发布前仍需校验 owner 和请求序号；空历史无需调度。 */
+    private fun parseHistory(
+        root: JSONObject,
+        sessionId: String,
+        prior: List<ZMessage>? = null,
+        done: (MutableList<ZMessage>?) -> Unit,
+    ) {
+        val generation = runtime.generation
+        val array = root.optJSONArray("messages") ?: return done(null)
+        if (array.length() == 0) return done(mutableListOf())
+        if (!Bg.tryRun {
+                val parsed =
+                    runCatching {
+                        val rows = ZParse.parseMessages(root, sessionId)
+                        if (rows.size != array.length()) {
+                            null
+                        } else if (prior == null) {
+                            rows.toMutableList()
+                        } else {
+                            mergeMessageTail(prior, rows, TAIL_ROWS)
+                        }
+                    }.getOrNull()
+                post { done(parsed.takeIf { generation == runtime.generation }) }
             }
+        ) {
+            done(null)
         }
     }
 
-    // ---------------------------------------------------------------- 刷新
+    private fun applyTurnBoundary(
+        owner: SubscriptionLease,
+        turn: JSONObject,
+    ) {
+        owner.turnVersion++
+        val type = turn.optString("type")
+        running = type == "turn.started"
+        if (type == "turn.failed") {
+            val error = turn.optJSONObject("payload")?.optJSONObject("error")
+            val message = error?.optString("message").orEmpty().ifBlank { "未知错误" }
+            notif { onNotice("回合失败: $message") }
+        }
+        notif { onStateChanged() }
+    }
+
+    /** 完整队列按水位回放；缺口只认回合边界，正文和状态交给新的完整读取。 */
+    private fun drainEvents(
+        owner: SubscriptionLease,
+        pending: EventBuffer,
+    ) {
+        if (!owns(owner)) return
+        if (pending.gap) {
+            val turn = pending.turn
+            val seq = turn?.optLong("seq", -1L) ?: -1L
+            if (turn != null && (seq < 0 || seq > owner.eventSeq)) applyTurnBoundary(owner, turn)
+            owner.eventSeq = maxOf(owner.eventSeq, pending.highWater)
+            refreshSnapshotQuiet(owner)
+            return
+        }
+        for (event in pending.events) {
+            if (!owns(owner)) break
+            handleSessionEvent(event, replay = true)
+        }
+    }
+
+    private fun JSONObject.eventSeq(): Long = optJSONObject("runtime")?.optLong("eventSeq", -1L) ?: -1L
+
+    private fun readParams(sid: String): JSONObject = JSONObject().put("sessionId", sid).put("deliveryKind", DESKTOP_DELIVERY)
+
+    /** 终态/失步读带状态快照，不并发再读 session/messages；过期快照最多补读一次。 */
+    private fun refreshSnapshotQuiet(
+        owner: SubscriptionLease,
+        retryStatus: Boolean = true,
+    ) {
+        if (!owns(owner)) return
+        owner.scheduled?.let(main::removeCallbacks)
+        owner.scheduled = null
+        owner.refreshAgain = false
+        owner.refreshing = true
+        val serial = ++owner.sequence
+        runtime.call("session/read", readParams(owner.sessionId), 30_000L) { ok, body ->
+            if (!owns(owner) || serial != owner.sequence) return@call
+            val root = body.optJSONObject("snapshot") ?: body
+            val seq = root.eventSeq()
+            if (!ok && errMsg(body).contains("not active", ignoreCase = true)) {
+                // 切换超时期间旧会话可能已完成并被回收。先恢复投递，再接收新 resident 的水位。
+                resumeWithDelivery(owner.sessionId, owner) { ready, _ ->
+                    if (!ready && owns(owner) && serial == owner.sequence) owner.refreshing = false
+                }
+                return@call
+            }
+            if (!ok || ZParse.parseSessionIdFromSnapshot(root) != owner.sessionId ||
+                body.optString("sessionId", owner.sessionId) != owner.sessionId
+            ) {
+                refreshMessages(owner, full = true)
+                return@call
+            }
+            if (ZParse.parseStatusFromSnapshot(root).isBlank() || (seq >= 0 && seq < owner.eventSeq)) {
+                if (retryStatus) refreshSnapshotQuiet(owner, retryStatus = false) else refreshMessages(owner, full = true)
+                return@call
+            }
+            // 解析也可能跨过下一轮的 started / terminal；旧快照不能最后写回 running。
+            val pending = EventBuffer(maxOf(owner.eventSeq, seq))
+            owner.pending = pending
+            parseHistory(root, sessionId = owner.sessionId) { list ->
+                if (!owns(owner) || serial != owner.sequence) return@parseHistory
+                owner.pending = null
+                owner.refreshing = false
+                owner.eventSeq = maxOf(owner.eventSeq, seq)
+                val wasRunning = running
+                applySnapshot(root, list)
+                if (!owns(owner)) return@parseHistory
+                if (wasRunning && !running) {
+                    val error = root.optJSONObject("projection")?.optJSONObject("lastError")?.optString("message")
+                    if (!error.isNullOrBlank()) notif { onNotice("回合失败: $error") }
+                }
+                drainEvents(owner, pending)
+                if (!owns(owner) || serial != owner.sequence) return@parseHistory
+                refreshSubagents(owner.token)
+                if (list == null) {
+                    refreshMessages(owner, full = true)
+                } else if (owner.refreshAgain) {
+                    owner.refreshAgain = false
+                    scheduleRefreshSoon()
+                }
+            }
+        }
+    }
 
     private fun scheduleRefreshSoon() {
-        synchronized(stateLock) {
-            if (refreshScheduled) return
-            refreshScheduled = true
+        val owner = subscriptionLease ?: return
+        if (!owns(owner) || owner.scheduled != null) return
+        if (owner.refreshing) {
+            owner.refreshAgain = true
+            return
         }
-        main.postDelayed({
-            refreshScheduled = false
-            doRefreshMessages()
-        }, 400)
+        val task =
+            Runnable {
+                owner.scheduled = null
+                if (owns(owner)) refreshMessages(owner)
+            }
+        owner.scheduled = task
+        main.postDelayed(task, 400L)
     }
 
-    private fun doRefreshMessages() {
-        val sid = currentSessionId ?: return
-        // 带着「这次是替哪一轮打开拉消息」的代际去问：只比会话号的话，
-        // A→B→A 之后旧 A 的迟到回调与重新打开的 A 分不开，旧消息照样落地（#857）。
-        val token = switchGuard.currentToken()
-        synchronized(stateLock) {
-            if (refreshing) {
-                refreshAgain = true
-                return
-            }
-            refreshing = true
-        }
-        runtime.call("session/messages", JSONObject().put("sessionId", sid)) { ok, body ->
-            refreshing = false
-            if (ok) {
-                val list = ZParse.parseMessages(body)
-                // 缓存按会话分开存：旧会话的消息写进自己的 key 是安全的，也要写，
-                // 否则切回去还得重新拉一次。
-                if (!cacheOnly) SessionCache.saveMessages(app, sid, list)
-                post {
-                    // 界面只接受仍属最新意图的数据：旧一轮打开（或旧会话）的回调晚到就丢弃。
-                    if (!switchGuard.accepts(token, sid)) return@post
-                    messages = list.toMutableList()
-                    for (l in listeners) l.onStateChanged()
+    private fun refreshMessages(
+        owner: SubscriptionLease,
+        full: Boolean = false,
+    ) {
+        owner.refreshing = true
+        val serial = ++owner.sequence
+        val params = JSONObject().put("sessionId", owner.sessionId)
+        if (!full) params.put("limit", TAIL_ROWS)
+        runtime.call("session/messages", params, 30_000L) { ok, body ->
+            if (!owns(owner) || owner.sequence != serial) return@call
+            // 已发布的 messages 不原地修改，后台可以安全复用旧前缀。
+            parseHistory(if (ok) body else JSONObject(), owner.sessionId, if (full) null else messages) { merged ->
+                if (!owns(owner) || owner.sequence != serial) return@parseHistory
+                owner.refreshing = false
+                if (merged == null && !full) {
+                    refreshMessages(owner, full = true)
+                    return@parseHistory
                 }
-                // 工具结果变化往往意味着子代理起停，顺手对齐一次花名册。
-                if (switchGuard.accepts(token, sid)) refreshSubagents(token)
-            }
-            if (refreshAgain) {
-                refreshAgain = false
-                scheduleRefreshSoon()
+                if (merged != null) {
+                    // 持久化尾窗可能尚未包含最新流式占位；不能吞掉它，也不能重复添加。
+                    if (owner.live.isNotEmpty()) {
+                        val remaining = owner.live.toMutableMap()
+                        merged.forEach { remaining.remove(it.id) }
+                        merged.addAll(remaining.values)
+                    }
+                    messages = merged
+                    if (!cacheOnly && full) SessionCache.saveMessages(app, owner.sessionId, merged)
+                    notif { onStateChanged() }
+                }
+                if (owns(owner) && owner.refreshAgain) {
+                    owner.refreshAgain = false
+                    scheduleRefreshSoon()
+                }
             }
         }
     }
@@ -980,38 +1301,83 @@ class ZController private constructor(
 
     /** 带代际版本：调用方已经在某一轮打开里，回调落地前要确认仍是那一轮（#857）。 */
     private fun refreshSubagents(token: Long) {
-        val sid = currentSessionId ?: return
+        val owner = subscriptionLease ?: return
+        if (!owns(owner) || token != owner.token) return
+        val sid = owner.sessionId
+        val serial = ++owner.rosterSequence
         val params =
             JSONObject()
                 .put("sessionId", sid)
                 .put("endedLimit", 20)
-        runtime.call("session/subagents", params) { ok, body ->
-            if (ok) {
+        runtime.call("session/subagents", params, 30_000L) { ok, body ->
+            if (!ok || !owns(owner) || serial != owner.rosterSequence) return@call
+            Bg.tryRun {
                 val list = ZWorkflowKit.parseSubagents(body)
                 post {
-                    // 花名册同样按「会话 + 代际」归属：旧会话、或旧一轮打开的回调不能覆盖当前清单。
-                    if (!switchGuard.accepts(token, sid)) return@post
+                    if (!owns(owner) || serial != owner.rosterSequence) return@post
                     subagents = list
-                    for (l in listeners) l.onStateChanged()
+                    notif { onStateChanged() }
                 }
             }
         }
     }
 
-    /** 拉取当前工作区的工作流运行摘要（workflows/runs）。 */
+    // 主线程换票；只保留最新一份准备/请求，取消 RPC 不会取消其他调用共享的根目录迁移。
+    private val workflowScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var workflowRequest: Job? = null
+    private var workflowSequence = 0L
+
+    private fun clearWorkflowRequest() {
+        workflowSequence++
+        workflowRequest?.cancel()
+        workflowRequest = null
+        workflowRuns = emptyList()
+    }
+
+    /** 所有调用点（包括订阅回调和重启恢复）都不能同步探测目录或等迁移锁。 */
     fun refreshWorkflowRuns() {
-        val params =
-            JSONObject()
-                .put("workspace", workspaceRef())
-                .put("limit", 20)
-        runtime.call("workflows/runs", params) { ok, body ->
-            if (ok) {
-                val list = ZWorkflowKit.parseWorkflowRuns(body)
-                post {
-                    workflowRuns = list
-                    for (l in listeners) l.onStateChanged()
+        post {
+            val owner = subscriptionLease
+            if (owner != null && (!owner.ready || !owns(owner))) return@post
+            val token = switchGuard.currentToken()
+            val generation = runtime.generation
+            val rootGeneration = Workspaces.rootGeneration
+            val serial = ++workflowSequence
+            workflowRequest?.cancel()
+
+            fun boundRoot() = owner?.let { sessionWorkspace(it.sessionId)?.takeIf(String::isNotBlank) ?: it.workspace }
+            val bound = boundRoot()
+
+            fun current() =
+                serial == workflowSequence && generation == runtime.generation && switchGuard.isCurrent(token) &&
+                    subscriptionLease === owner && bound == boundRoot() && rootGeneration == Workspaces.rootGeneration
+
+            workflowRequest =
+                workflowScope.launch {
+                    try {
+                        val params =
+                            withContext(Dispatchers.Default) {
+                                val path = bound ?: Workspaces.resolve(app).absolutePath
+                                val workspace = JSONObject().put("workspacePath", path).put("workspaceKey", path)
+                                JSONObject().put("workspace", workspace).put("limit", 20)
+                            }
+                        if (!current() || (bound == null && Workspaces.storageError != null)) return@launch
+                        val body =
+                            suspendCancellableCoroutine<JSONObject?> { result ->
+                                val handle = runtime.call("workflows/runs", params) { ok, reply -> result.resume(reply.takeIf { ok }) }
+                                result.invokeOnCancellation { handle.cancel() }
+                            } ?: return@launch
+                        if (!current()) return@launch
+                        val list = withContext(Dispatchers.Default) { ZWorkflowKit.parseWorkflowRuns(body) }
+                        if (!current()) return@launch
+                        workflowRuns = list
+                        notif { onStateChanged() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.w("Workflow", "运行摘要刷新失败：${e.message}")
+                    }
                 }
-            }
         }
     }
 
@@ -1066,6 +1432,7 @@ class ZController private constructor(
         // 被合并的调用方必须登记回调，否则它永远收不到结果、UI 停在「加载中」（#468）。
         // 登记与排空必须互斥（OCR #819）：后台线程过 add 检查后、真正 add
         // 回调前，settle 可能已在主线程 remove 掉整组——该回调永远没人调。
+        val generation = runtime.generation
         val token = childLoadSeq.incrementAndGet()
         synchronized(childLoading) {
             if (!childLoading.add(childSessionId)) {
@@ -1092,6 +1459,11 @@ class ZController private constructor(
                             null
                         }
                     }
+                if (generation != runtime.generation || childLoadTokens.containsKey(childSessionId)) {
+                    drained?.toList()?.forEach { waiter -> runCatching { waiter(null) } }
+                    cb?.invoke(null)
+                    return@post
+                }
                 drained?.let { waiters ->
                     val copy = synchronized(waiters) { waiters.toList() }
                     for (w in copy) runCatching { w(msgs) }
@@ -1106,6 +1478,7 @@ class ZController private constructor(
             }
         }
         readChildMessages(childSessionId) { msgs ->
+            if (generation != runtime.generation) return@readChildMessages settle(null)
             if (msgs != null) {
                 settle(msgs)
                 return@readChildMessages
@@ -1129,7 +1502,7 @@ class ZController private constructor(
         cb: (List<ZMessage>?) -> Unit,
     ) {
         runtime.call("session/messages", JSONObject().put("sessionId", childSessionId)) { ok, body ->
-            cb(if (ok) ZParse.parseMessages(body) else null)
+            if (ok) parseHistory(body, sessionId = childSessionId, done = cb) else cb(null)
         }
     }
 
@@ -1177,6 +1550,10 @@ class ZController private constructor(
      */
     fun enterReadOnly() {
         post {
+            onlineGeneration = -1L
+            val token = switchGuard.currentToken()
+            if (cachedSelection == null) cachedSelection = currentSessionId?.takeIf { switchGuard.accepts(token, it) }
+            releaseSubscriptionOwner()
             cacheOnly = true
             for (l in listeners) l.onStateChanged()
         }
@@ -1190,6 +1567,10 @@ class ZController private constructor(
      */
     @Volatile
     private var liveSessionsLoaded = false
+
+    // 列表上线 ≠ 当前缓存会话已订阅。目标在读盘前登记，允许列表先于磁盘回调到达。
+    private var cachedSelection: String? = null
+    private var onlineGeneration = -1L
 
     /**
      * [sessions] 是否是内核刚给出的实时列表（[refreshSessions] 成功回填后为真）。
@@ -1209,7 +1590,7 @@ class ZController private constructor(
      * 免得三处条件在后续编辑里各自漂移（OCR low #856）。读盘前的复查只是省一次
      * 冗余读盘，`post` 里的那次才是权威判定。
      */
-    private fun hasLiveSessions(): Boolean = liveSessionsLoaded || sessions.isNotEmpty()
+    private fun hasLiveSessions(): Boolean = liveSessionsLoaded || sessions.isNotEmpty() || subscriptionLease != null
 
     fun restoreFromCache(): Boolean {
         if (hasLiveSessions()) return false
@@ -1251,6 +1632,7 @@ class ZController private constructor(
         // 未命中是完全正常的结果，但 begin() 会推进代际，把另一个会话在途的
         // open/refresh 全部作废——用户会停在陈旧内容上。
         if (!SessionCache.hasMessages(app, sessionId)) return false
+        releaseSubscriptionOwner()
         return openCachedSession(sessionId, switchGuard.begin(sessionId))
     }
 
@@ -1260,6 +1642,8 @@ class ZController private constructor(
         token: Long,
     ): Boolean {
         if (!SessionCache.hasMessages(app, sessionId)) return false
+        cachedSelection = sessionId
+        cacheOnly = true
         // 与 [restoreFromCache] 共用 [SessionCache.readIo]（#856）：不各自起裸线程，
         // 快速连点会话时读取串行化，工作线程数恒为一，也不再互相竞争翻转 cacheOnly。
         // 同享窄类型与进程级生命周期，提交点无需 runCatching。
@@ -1274,14 +1658,14 @@ class ZController private constructor(
             // 只有真读不出来才放弃，并且要通知界面刷新，别留在「正在打开」的假象里。
             val cached = read.messages
             post {
-                if (!switchGuard.isCurrent(token)) return@post
+                if (!switchGuard.accepts(token, sessionId) || cachedSelection != sessionId) return@post
                 if (cached == null) {
                     AppLog.w("ZController", "缓存消息读取失败：$sessionId")
                     for (l in listeners) l.onStateChanged()
                     return@post
                 }
-                cacheOnly = true
                 currentSessionId = sessionId
+                running = false
                 messages = cached.toMutableList()
                 for (l in listeners) l.onStateChanged()
             }
@@ -1289,24 +1673,57 @@ class ZController private constructor(
         return true
     }
 
+    // 列表和改绑共用一个保存入口；目录创建、序列化留在后台，排队期间只保留最后一份。
+    private val cacheSnapshot = AtomicReference<List<ZSessionInfo>?>()
+
+    private fun cacheSessions(list: List<ZSessionInfo>) {
+        if (cacheSnapshot.getAndSet(list) == null) {
+            SessionCache.readIo.execute {
+                cacheSnapshot.getAndSet(null)?.let { SessionCache.saveSessions(app, it) }
+            }
+        }
+    }
+
     fun refreshSessions(cb: ((Boolean) -> Unit)?) {
-        val params =
-            JSONObject()
-                .put("workspace", workspaceRef())
-                .put("includeArchived", false)
+        // session/list 的 workspace 是精确过滤器，传默认目录会排除自选和临时工作区。
+        val generation = runtime.generation
+        val version = bindingVersion
+        val params = JSONObject().put("includeArchived", false)
         runtime.call("session/list", params) { ok, body ->
+            if (generation != runtime.generation || version != bindingVersion) {
+                cb?.invoke(false)
+                return@call
+            }
             if (ok) {
-                val list = ZParse.parseSessionInfos(body)
-                // 拿到了真实列表：说明内核在线，退出只读态，并把这份快照存下来
-                // 供下次内核没起来时展示。
-                SessionCache.saveSessions(app, list)
+                val parsed = ZParse.parseSessionInfos(body)
                 post {
+                    if (generation != runtime.generation || version != bindingVersion) return@post
+                    val list =
+                        parsed.map { info ->
+                            val bound = pendingBindings[info.id] ?: return@map info
+                            if (bound == info.workspacePath) {
+                                pendingBindings.remove(info.id)
+                                bindingVersion++
+                                info
+                            } else {
+                                info.copy(workspacePath = bound)
+                            }
+                        }
+                    cacheSessions(list)
                     // 实时数据已到（哪怕是合法的空列表）：晚到的缓存不得再覆盖（#775）。
                     liveSessionsLoaded = true
-                    cacheOnly = false
+                    val firstOnline = onlineGeneration != generation
+                    onlineGeneration = generation
                     sessions = CopyOnWriteArrayList(list)
                     sessionModes.clear()
                     for (s in list) if (s.mode.isNotEmpty()) sessionModes[s.id] = s.mode
+                    val target = cachedSelection?.takeIf { switchGuard.accepts(switchGuard.currentToken(), it) }
+                    if (target == null) {
+                        cacheOnly = false
+                    } else if (firstOnline) {
+                        // 换代作废晚到的缓存消息；重复列表、旋转、模型清单都不重复打开。
+                        openSession(target, null)
+                    }
                     for (l in listeners) l.onStateChanged()
                 }
             } else {
@@ -1410,12 +1827,13 @@ class ZController private constructor(
         sessionId: String,
         cb: ((Boolean) -> Unit)?,
     ) {
-        resumeSession(sessionId) { rok, _ ->
-            if (!rok) {
-                cb?.invoke(false)
-                return@resumeSession
-            }
-            readModelOptions(sessionId, cb)
+        // 只读探测不替正在打开/等待重试的会话另起一次 resume。
+        if (cacheOnly || subscriptionLease?.let { it.sessionId == sessionId && !it.ready } == true) {
+            cb?.invoke(false)
+            return
+        }
+        resumeWithDelivery(sessionId, liveOwner(sessionId)) { ready, _ ->
+            if (ready) readModelOptions(sessionId, cb) else cb?.invoke(false)
         }
     }
 
@@ -1429,6 +1847,7 @@ class ZController private constructor(
                 .put("deliveryKind", "desktop-continuous")
                 // 要全量模型清单：模型选择面板按它构建列表。内核默认只回当前模型一个
                 // （快照省流），这里必须显式声明 "all"，否则面板永远只有一个可选。
+                .put("messageLimit", 1)
                 .put("modelAvailability", "all")
         runtime.call("session/read", params) { ok, body ->
             var changed = false
@@ -1699,7 +2118,9 @@ class ZController private constructor(
             cb?.invoke(false, "会话 id 为空")
             return
         }
-        doSend(sessionId, text, null, retried = false, cb = cb)
+        // 内核会把显式 modelSelection 持久化到目标会话。后台任务没有选模意图，
+        // 省略该字段才能沿用目标会话自己的模型，而不是可见会话或本地偏好。
+        doSend(sessionId, text, null, null, modelSelection = null, retried = false, cb = cb)
     }
 
     /** 终止指定会话的生成；与 stop 的区别是作用于任意会话。 */
@@ -1711,15 +2132,17 @@ class ZController private constructor(
             cb?.invoke(false, "会话 id 为空")
             return
         }
-        runtime.call("session/stop", JSONObject().put("sessionId", sessionId)) { ok, body ->
-            if (ok) {
-                post {
-                    if (currentSessionId == sessionId) running = false
+        // Bot 可从后台发起；在主线程一起捕获当前租约、回合并提交 RPC。
+        // 非前台会话也能停止，但迟到的 ACK 只回给调用方，不能刷新已换租约或换回合的页面。
+        post {
+            val owner = liveOwner(sessionId)
+            val turn = owner?.turnVersion
+            runtime.call("session/stop", JSONObject().put("sessionId", sessionId)) { ok, body ->
+                if (ok && owner != null && liveOwner(sessionId) === owner && owner.turnVersion == turn) {
+                    running = false
                     notif { onStateChanged() }
                 }
-                cb?.invoke(true, "ok")
-            } else {
-                cb?.invoke(false, errMsg(body))
+                cb?.invoke(ok, if (ok) "ok" else errMsg(body))
             }
         }
     }
@@ -1737,6 +2160,7 @@ class ZController private constructor(
             JSONObject()
                 .put("sessionId", sessionId)
                 .put("deliveryKind", "desktop-continuous")
+                .put("messageLimit", 1)
                 .put("modelAvailability", "all")
         runtime.call("session/read", params) { ok, body ->
             cb(if (ok) ZParse.parseModelOptions(body) else emptyList())
@@ -1782,56 +2206,71 @@ class ZController private constructor(
         }
     }
 
+    /** 空白草稿也是一次切换，不能让之前尚未完成的订阅覆盖它。 */
+    internal fun beginNewChat() {
+        switchGuard.begin(null)
+        cachedSelection = null
+        interruptedSession = null
+        if (onlineGeneration == runtime.generation) cacheOnly = false
+        releaseSubscriptionOwner()
+    }
+
+    internal fun prepareNewSession(protocolMode: String = defaultMode()) = NewSessionRequest(protocolMode, switchGuard)
+
     /**
-     * 新建会话。
+     * 新建会话。仅在已订阅并切换到新会话后才报告成功，调用方可直接发首条消息。
      *
      * [workspaceOverride] 非空时用它当工作区，否则落到默认工作区。
      * 客户端的新会话页允许用户先选/建一个工作区再发第一条消息，
      * 那个选择只能从这条口子进来——会话一旦建立，工作区就由内核绑定，
      * 不该再由这个选择器改动。
      */
-    fun newSession(
+    internal fun newSession(
         workspaceOverride: String? = null,
-        cb: ((Boolean, String) -> Unit)? = null,
-    ) {
+        request: NewSessionRequest = prepareNewSession(),
+        deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + 120_000L,
+        cb: (Boolean, String) -> Unit,
+    ): RpcHandle {
         val wp = workspaceOverride?.takeIf { it.isNotBlank() } ?: workspacePath()
         val params =
             JSONObject()
                 .put("workspace", JSONObject().put("workspacePath", wp).put("workspaceKey", wp))
-                .put("mode", prefs.getString("default_mode", "build"))
+                .put("mode", request.mode)
                 .put("titleGenerationEnabled", false)
         val sel = buildModelSelection()
         if (sel != null) params.put("model", sel)
-        runtime.call("session/create", params) { ok, body ->
+        return runtime.call("session/create", params, deadlineElapsedRealtimeMs = deadlineElapsedRealtimeMs) { ok, body ->
             if (ok) {
                 post {
-                    applySnapshot(body)
-                    // 订阅并载入消息；主线程、且 currentSessionId 就绪后再触发回调
-                    val sid = ZParse.parseSessionIdFromSnapshot(body)
-                    if (sid != null) openSession(sid, null)
-                    cb?.invoke(true, "ok")
+                    addSessionToList(body, wp)
+                    request.openCreated(body, { if (cacheOnly) null else currentSessionId }, ::openSession, cb)
                 }
             } else {
-                post { cb?.invoke(false, errMsg(body)) }
+                post { cb(false, errMsg(body)) }
                 notif { onNotice("新建会话失败: ${errMsg(body)}") }
             }
         }
     }
 
-    /**
-     * 用一份导入历史建会话（#733）。
-     *
-     * 内核 `session/create` 支持 `importedHistory`，会话会带上这段历史真实落地，
-     * 出现在会话列表里且可继续对话——不是写只读的 SessionCache。
-     *
-     * 同步阻塞等结果：导入是逐会话串行的后台流程，调用方已在后台线程。
-     * [timeoutMs] 到点仍未返回就判失败，不让整批卡死在一个会话上。
-     */
+    /** 兼容旧导入器。只有收到确认成功才返回 true；false 不保证未落库。 */
     fun createImportedSession(
         history: JSONObject,
         workspaceOverride: String? = null,
         timeoutMs: Long = 30_000,
-    ): Boolean {
+    ): Boolean = createImportedSessionDetailed(history, workspaceOverride, timeoutMs) == ImportSessionOutcome.CREATED
+
+    /** 仅在导入后台线程调用。等待与写队列共用同一个截止时间，结果未知时不能自动重试。 */
+    fun createImportedSessionDetailed(
+        history: JSONObject,
+        workspaceOverride: String? = null,
+        timeoutMs: Long = 30_000,
+        cancelToken: ImportCancelToken? = null,
+    ): ImportSessionOutcome {
+        val now = SystemClock.elapsedRealtime()
+        if (timeoutMs <= 0L || cancelToken?.isCancelled == true || Thread.currentThread().isInterrupted) {
+            return ImportSessionOutcome.FAILED_NOT_SENT
+        }
+        val deadline = now + timeoutMs.coerceAtMost(Long.MAX_VALUE - now)
         val wp = workspaceOverride?.takeIf { it.isNotBlank() } ?: workspacePath()
         val params =
             JSONObject()
@@ -1840,35 +2279,37 @@ class ZController private constructor(
                 .put("titleGenerationEnabled", false)
                 .put("importedHistory", history)
         buildModelSelection()?.let { params.put("model", it) }
-        val latch = java.util.concurrent.CountDownLatch(1)
-        var ok = false
-        // 超时后 RPC 仍在途（OCR #819）：迟到成功不能再 applyImportedSession，
-        // 否则导入已按失败计数继续跑，列表却中途多出一条、快照被改。
-        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
-        runtime.call("session/create", params) { success, body ->
-            if (!settled.compareAndSet(false, true)) {
-                if (success) AppLog.w("ChatImport", "导入会话创建迟到成功，已按超时丢弃")
-                return@call
+        val latch = CountDownLatch(1)
+        var outcome: ImportSessionOutcome? = null
+        val handle =
+            runtime.call("session/create", params, deadlineElapsedRealtimeMs = deadline, cancelToken = cancelToken) { success, body ->
+                synchronized(latch) {
+                    if (outcome != null) return@call
+                    outcome =
+                        when {
+                            success -> ImportSessionOutcome.CREATED
+                            body is RpcFailure && !body.attempted -> ImportSessionOutcome.FAILED_NOT_SENT
+                            else -> ImportSessionOutcome.OUTCOME_UNKNOWN
+                        }
+                    latch.countDown()
+                }
+                // 成功只插入列表，不切换用户当前打开的会话。运行时已在主线程复核代际。
+                if (success) addSessionToList(body, wp)
             }
-            ok = success
-            if (success) {
-                // 只把新会话插进列表，不动 currentSessionId/mode/running/messages
-                // （#816）：applySnapshot 会无条件切当前会话，批量导入后
-                // 用户的「当前会话」变成最后一个导入项，后续发送/刷新全打错地方。
-                post { applyImportedSession(body) }
-            } else {
-                AppLog.w("ChatImport", "建导入会话失败：${errMsg(body)}")
-            }
-            latch.countDown()
-        }
-        return try {
-            val awaited = latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-            if (!awaited) settled.set(true)
-            awaited && ok
-        } catch (e: InterruptedException) {
+        cancelToken?.attach(latch)
+        try {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining > 0) latch.await(remaining, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            settled.set(true)
-            false
+        } finally {
+            cancelToken?.detach(latch)
+        }
+        return synchronized(latch) {
+            outcome ?: when (handle.cancelIfUnattempted()) {
+                CancelResult.CANCELLED_NOT_SENT -> ImportSessionOutcome.FAILED_NOT_SENT
+                CancelResult.ALREADY_ATTEMPTED -> ImportSessionOutcome.OUTCOME_UNKNOWN
+            }.also { outcome = it }
         }
     }
 
@@ -1876,42 +2317,64 @@ class ZController private constructor(
         sessionId: String,
         cb: ((Boolean) -> Unit)?,
     ) {
-        // 每次打开都领一个新代际：旧请求（订阅、恢复、拉消息）返回时据此丢弃，
-        // 否则用户点 C 之后还会被 B 的迟到回调切回去。
+        // 每次打开都领一个新代际：旧请求（订阅、恢复、拉消息）返回时据此丢弃。
         val token = switchGuard.begin(sessionId)
-        // 只读态直接读缓存：内核没起来，订阅请求必然失败，
-        // 先发一次再回退只会白等一轮超时，还会闪一下错误提示。
-        if (cacheOnly && openCachedSession(sessionId, token)) {
-            cb?.invoke(true)
-            return
+        openSession(sessionId, token, cb)
+    }
+
+    private fun openSession(
+        sessionId: String,
+        token: Long,
+        cb: ((Boolean) -> Unit)?,
+    ) {
+        val generation = runtime.generation
+        subscriptionLease?.takeIf { it.ready && it.generation == generation }?.let { owner ->
+            interruptedSession = InterruptedSession(owner)
         }
-        subscribeSession(sessionId, token) { ok, msg ->
-            if (ok) {
+        releaseSubscriptionOwner()
+        if (cacheOnly) {
+            cachedSelection = sessionId
+            if (onlineGeneration != generation && openCachedSession(sessionId, token)) {
                 cb?.invoke(true)
-                return@subscribeSession
+                return
             }
-            // 冷会话（内核要求先恢复才能订阅）：按桌面端流程先 session/resume 再订阅
-            if (msg != null && msg.contains("not active", ignoreCase = true)) {
-                resumeSession(sessionId) { rok, rmsg ->
-                    if (rok) {
-                        subscribeSession(sessionId, token) { ok2, msg2 ->
-                            if (!ok2 && msg2 != null) notif { onNotice("打开会话失败: $msg2") }
-                            cb?.invoke(ok2)
-                        }
-                    } else {
-                        notif { onNotice("恢复会话失败: ${rmsg ?: "未知错误"}") }
-                        cb?.invoke(false)
-                    }
+        }
+
+        fun current() = generation == runtime.generation && switchGuard.accepts(token, sessionId)
+
+        fun finish(
+            opened: Boolean,
+            error: String?,
+        ) {
+            if (!opened && current()) {
+                releaseSubscriptionOwner()
+                val previous = interruptedSession
+                interruptedSession = null
+                // 列表先到会作废原读盘代际；补读也只能落到这次仍被选中的只读目标。
+                if (cacheOnly && currentSessionId != sessionId) openCachedSession(sessionId, token)
+                if (error != null) notif { onNotice("打开会话失败: $error") }
+                if (current() && !cacheOnly && previous != null && previous.generation == generation &&
+                    currentSessionId == previous.sessionId
+                ) {
+                    // 失败仍显示 A；为它换代，旧计时器、附件和读请求绝不能复活。
+                    val sid = previous.sessionId
+                    val owner = SubscriptionLease(sid, switchGuard.begin(sid), generation)
+                    owner.pending = null
+                    owner.ready = true
+                    subscriptionLease = owner
+                    drainEvents(owner, previous.missed)
+                }
+            }
+            cb?.invoke(opened)
+        }
+
+        subscribeSession(sessionId, token) { ok, msg ->
+            if (!ok && current() && msg?.contains("not active", ignoreCase = true) == true) {
+                resumeSession(sessionId) { resumed, reason ->
+                    if (resumed && current()) subscribeSession(sessionId, token, true, ::finish) else finish(false, reason)
                 }
             } else {
-                // 只读态下的会话本来就不能订阅（内核没起来），直接读缓存展示，
-                // 不要在这里弹一个用户无法处理的错误。
-                if (cacheOnly && openCachedSession(sessionId, token)) {
-                    cb?.invoke(true)
-                    return@subscribeSession
-                }
-                if (msg != null) notif { onNotice("打开会话失败: $msg") }
-                cb?.invoke(false)
+                finish(ok, msg)
             }
         }
     }
@@ -1920,33 +2383,84 @@ class ZController private constructor(
     private fun subscribeSession(
         sessionId: String,
         token: Long,
+        requireDelivery: Boolean = cacheOnly,
         cb: ((Boolean, String?) -> Unit)?,
     ) {
-        val params =
-            JSONObject()
-                .put("sessionId", sessionId)
-                .put("deliveryKind", "desktop-continuous")
-                .put("includeSnapshot", true)
-        runtime.call("session/subscribe", params) { ok, body ->
-            if (ok) {
-                post {
-                    // 旧代际：期间用户已经点开别的会话，这次结果只属于历史，不能再落地。
-                    if (!switchGuard.isCurrent(token)) {
-                        cb?.invoke(false, null)
-                        return@post
-                    }
-                    currentSessionId = sessionId
-                    body.optJSONObject("snapshot")?.let { applySnapshot(it) }
-                    notif {
-                        onSessionOpened(sessionId)
-                        onStateChanged()
-                    }
-                    // 主线程、且 currentSessionId 已就绪后再拉消息、再触发回调
-                    doRefreshMessages()
-                    cb?.invoke(true, null)
-                }
+        if (!switchGuard.accepts(token, sessionId)) {
+            cb?.invoke(false, null)
+            return
+        }
+        val owner = SubscriptionLease(sessionId, token, runtime.generation)
+        owner.reboundWorkspace = pendingBindings[sessionId]
+        // create/read 可能均省略目录，且旧列表可能在 read 返回前移除新会话。
+        owner.workspace = sessionWorkspace(sessionId)?.takeIf(String::isNotBlank)
+        // read 可能先开启事件投递、后应答；解析完再按响应的水位消费这段事件。
+        subscriptionLease = owner
+        val params = readParams(sessionId)
+        if (cacheOnly) params.put("modelAvailability", "all")
+        runtime.call("session/read", params, 30_000L) { ok, body ->
+            val snapshot = body.optJSONObject("snapshot") ?: body
+            if (!owns(owner)) {
+                releaseSubscriptionOwner(owner)
+                cb?.invoke(false, null)
+            } else if (!ok) {
+                releaseSubscriptionOwner(owner)
+                cb?.invoke(false, errMsg(body))
+            } else if (ZParse.parseSessionIdFromSnapshot(snapshot) != sessionId ||
+                body.optString("sessionId", sessionId) != sessionId ||
+                (requireDelivery && snapshot.optJSONObject("runtime")?.optString("deliveryKind") != DESKTOP_DELIVERY)
+            ) {
+                releaseSubscriptionOwner(owner)
+                cb?.invoke(false, "订阅返回的会话或投递方式不匹配")
             } else {
-                post { cb?.invoke(false, errMsg(body)) }
+                owner.eventSeq = snapshot.eventSeq()
+                parseHistory(snapshot, sessionId = sessionId) { history ->
+                    if (!owns(owner)) {
+                        releaseSubscriptionOwner(owner)
+                        cb?.invoke(false, null)
+                        return@parseHistory
+                    }
+                    val pending = requireNotNull(owner.pending)
+                    owner.pending = null
+                    owner.ready = true
+                    interruptedSession = null
+                    cachedSelection = null
+                    cacheOnly = false
+                    currentSessionId = sessionId
+                    subagents = emptyList()
+                    if (history == null) messages = mutableListOf()
+                    applySnapshot(snapshot, history)
+                    if (owns(owner)) {
+                        notif { onSessionOpened(sessionId) }
+                        refreshSubagents(token)
+                        refreshWorkflowRuns()
+                        drainEvents(owner, pending)
+                        if (history == null && owns(owner) && !owner.refreshing) refreshMessages(owner, full = true)
+                    }
+                    cb?.invoke(owns(owner), null)
+                }
+            }
+        }
+    }
+
+    /** TTL/水位回收会重置 resident 的 deliveryKind 和事件序号；resume 本身不恢复投递。 */
+    private fun resumeWithDelivery(
+        sid: String,
+        owner: SubscriptionLease?,
+        allowDetachedSend: Boolean = false,
+        cb: (Boolean, String) -> Unit,
+    ) {
+        val generation = runtime.generation
+        resumeSession(sid) { resumed, reason ->
+            if (!resumed || generation != runtime.generation) return@resumeSession cb(false, reason)
+            // sendTo 或已切走的定向发送：沿用原选择，不给后台目标安装前台 owner。
+            if (owner == null || (allowDetachedSend && sid != currentSessionId)) return@resumeSession cb(true, "ok")
+            if (!owns(owner)) return@resumeSession cb(false, "已切换会话")
+            releaseSubscriptionOwner(owner)
+            // 沿用用户的切换意图，但换一个 owner，拒绝旧 resident 的刷新和附件回调。
+            subscribeSession(sid, owner.token, requireDelivery = true) { ok, error ->
+                if (!ok && switchGuard.accepts(owner.token, sid)) notif { onStateChanged() }
+                cb(ok, error ?: if (ok) "ok" else "已切换会话")
             }
         }
     }
@@ -1959,10 +2473,8 @@ class ZController private constructor(
         sessionId: String,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
-        val params =
-            JSONObject()
-                .put("sessionId", sessionId)
-                .put("workspace", workspaceRef())
+        // 由内核使用该会话持久化的 workspace；传当前默认目录反而会覆盖它。
+        val params = JSONObject().put("sessionId", sessionId)
         runtime.call("session/resume", params) { ok, body ->
             if (ok) {
                 post { cb?.invoke(true, "ok") }
@@ -1970,12 +2482,6 @@ class ZController private constructor(
                 post { cb?.invoke(false, errMsg(body)) }
             }
         }
-    }
-
-    /** 统一的 workspace 引用（对齐桌面端 buildWorkspaceRef）。 */
-    private fun workspaceRef(): JSONObject {
-        val wp = workspacePath()
-        return JSONObject().put("workspacePath", wp).put("workspaceKey", wp)
     }
 
     /**
@@ -1995,18 +2501,47 @@ class ZController private constructor(
             cb?.invoke(false, "工作区路径为空")
             return
         }
+        if (sessionId !in pendingBindings && pendingBindings.size + rebinding.size >= 128) {
+            cb?.invoke(false, "尚有过多工作区改绑未获列表确认，请刷新后重试")
+            return
+        }
         val params =
             JSONObject()
                 .put("sessionId", sessionId)
                 .put("workspace", JSONObject().put("workspacePath", path).put("workspaceKey", path))
+        if (!rebinding.add(sessionId)) {
+            cb?.invoke(false, "该会话正在改绑，请稍后重试")
+            return
+        }
         runtime.call("session/rebindWorkspace", params) { ok, body ->
+            rebinding.remove(sessionId)
             if (!ok) {
                 post { cb?.invoke(false, errMsg(body)) }
                 return@call
             }
             val closedActive = body.optBoolean("closedActiveSession", false)
+            val session = body.optJSONObject("session")
+            if (session != null && session.optString("sessionId", sessionId) != sessionId) {
+                post { cb?.invoke(false, "改绑返回的会话不匹配") }
+                return@call
+            }
             post {
-                if (closedActive && currentSessionId == sessionId) currentSessionId = null
+                bindingVersion++
+                pendingBindings[sessionId] = path
+                subscriptionLease?.takeIf { it.sessionId == sessionId }?.let { owner ->
+                    owner.reboundWorkspace = path
+                    owner.workspace = path
+                    clearWorkflowRequest()
+                }
+                val index = sessions.indexOfFirst { it.id == sessionId }
+                if (index >= 0) sessions[index] = sessions[index].copy(workspacePath = path)
+                cacheSessions(sessionSnapshot())
+                if (closedActive) {
+                    subscriptionLease?.takeIf { it.sessionId == sessionId }?.let(::releaseSubscriptionOwner)
+                    if (interruptedSession?.sessionId == sessionId) interruptedSession = null
+                    if (currentSessionId == sessionId) currentSessionId = null
+                }
+                notif { onStateChanged() }
                 refreshSessions(null)
                 cb?.invoke(true, if (closedActive) "closed" else "ok")
             }
@@ -2023,7 +2558,10 @@ class ZController private constructor(
                 cb?.invoke(false)
                 return@call
             }
-            if (currentSessionId == sessionId) currentSessionId = null
+            if (currentSessionId == sessionId) {
+                releaseSubscriptionOwner()
+                currentSessionId = null
+            }
             refreshSessions(null)
             cb?.invoke(true)
         }
@@ -2032,11 +2570,17 @@ class ZController private constructor(
     fun send(
         text: String,
         attachments: JSONArray? = null,
+        expectedSessionId: String? = currentSessionId,
+        expectedRevision: Long? = null,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
-        val sid = currentSessionId
+        val sid = expectedSessionId
         if (sid == null) {
             cb?.invoke(false, "没有打开的会话")
+            return
+        }
+        if (liveOwner(sid) == null) {
+            cb?.invoke(false, "会话未就绪或已切换")
             return
         }
         val trimmed = text.trim()
@@ -2045,12 +2589,17 @@ class ZController private constructor(
             return
         }
         if (trimmed == "/compact" || trimmed.startsWith("/compact ")) {
+            if (attachments != null && attachments.length() > 0) {
+                cb?.invoke(false, "/compact 不支持附件")
+                return
+            }
             // compact 是异步 RPC（可能「无会话」或 RPC 失败），必须把真实结果回传，
             // 不能在请求发出时就回报成功（OCR #854）。
-            compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, cb)
+            compact(trimmed.removePrefix("/compact").trim().takeIf { it.isNotEmpty() }, expectedRevision, cb)
             return
         }
-        doSend(sid, text, attachments, retried = false, cb = cb)
+        // 只在前台提交时读取一次选择；冷恢复期间用户可能已经切到另一会话。
+        doSend(sid, text, attachments, expectedRevision, buildModelSelection(), retried = false, cb = cb)
     }
 
     /** 发送请求（对齐桌面端：inputId/queryId/modelSelection/attachments）；冷会话失败时自动恢复一次后重试。 */
@@ -2058,64 +2607,194 @@ class ZController private constructor(
         sid: String,
         text: String,
         attachments: JSONArray?,
+        expectedRevision: Long?,
+        modelSelection: JSONObject?,
         retried: Boolean,
         cb: ((Boolean, String) -> Unit)?,
     ) {
+        val owner = liveOwner(sid)
+        val turnVersion = owner?.turnVersion
+        val generation = runtime.generation
         val params = JSONObject().put("sessionId", sid).put("content", text)
+        if (expectedRevision != null) params.put("expectedRevision", expectedRevision)
         params.put("inputId", UUID.randomUUID().toString())
         params.put("queryId", UUID.randomUUID().toString())
         if (attachments != null && attachments.length() > 0) {
             params.put("attachments", attachments)
         }
-        val sel = buildModelSelection()
-        if (sel != null) params.put("modelSelection", sel)
+        if (modelSelection != null) params.put("modelSelection", modelSelection)
         runtime.call("session/send", params) { ok, body ->
             if (ok) {
                 post {
-                    running = true
-                    scheduleRefreshSoon()
-                    notif { onStateChanged() }
+                    if (owner != null && owns(owner) && owner.turnVersion == turnVersion) {
+                        running = true
+                        scheduleRefreshSoon()
+                        notif { onStateChanged() }
+                    }
                     cb?.invoke(true, "ok")
                 }
             } else {
                 val msg = errMsg(body)
-                // 冷会话被回收：恢复一次后重试（与桌面端 resume 语义一致）
-                if (!retried && msg.contains("not active", ignoreCase = true)) {
-                    resumeSession(sid) { rok, _ ->
-                        if (rok) {
-                            doSend(sid, text, attachments, retried = true, cb = cb)
+                // 已确认的模式只对原 runtime 的版本有效；恢复后必须由用户重新确认发送。
+                if (generation == runtime.generation && expectedRevision == null && !retried &&
+                    msg.contains("not active", ignoreCase = true)
+                ) {
+                    resumeWithDelivery(sid, owner, allowDetachedSend = true) { ready, error ->
+                        if (ready) {
+                            doSend(sid, text, attachments, null, modelSelection, retried = true, cb = cb)
                         } else {
-                            notif { onNotice("发送失败: $msg") }
-                            cb?.invoke(false, msg)
+                            cb?.invoke(false, error)
                         }
                     }
                 } else {
-                    notif { onNotice("发送失败: $msg") }
+                    if (owner != null && owns(owner)) notif { onNotice("发送失败: $msg") }
                     cb?.invoke(false, msg)
                 }
             }
         }
     }
 
+    /** 两个预览入口共同使用的轻量 UI 身份。不能只按 sid/url remember：同路径多轮、离线转在线都会命中旧值。 */
+    @androidx.annotation.MainThread
+    internal fun imagePreviewKey(file: ZPart.FilePart): ImagePreviewKey? {
+        val sid = currentSessionId ?: return null
+        val token = switchGuard.currentToken()
+        if (file.sessionId != sid || !switchGuard.accepts(token, sid) || (!cacheOnly && liveOwner(sid) == null)) return null
+        val source = file.imageSource ?: return null
+        val identity =
+            when (source) {
+                is ImageSource.Artifact -> source.ref
+                is ImageSource.Inline -> source.id
+                is ImageSource.Local -> source.path
+            }
+        val fallback = (source as? ImageSource.Artifact)?.fallback?.id
+        return ImagePreviewKey(sid, runtime.generation, token, previewEpoch, cacheOnly, file.messageId, file.partIndex, identity, fallback)
+    }
+
+    /** 在主线程 LaunchedEffect 中调用。页面退出即取消；分页和完整解码后都要复核租约。 */
+    @androidx.annotation.MainThread
+    internal suspend fun loadImagePreview(
+        file: ZPart.FilePart,
+        key: ImagePreviewKey,
+        targetPx: Int,
+    ): Bitmap? =
+        previewSlots.withPermit {
+            currentCoroutineContext().ensureActive()
+            if (targetPx <= 0 || key != imagePreviewKey(file)) return@withPermit null
+            val source = file.imageSource ?: return@withPermit null
+            if (!containsImage(key, source)) return@withPermit null
+            val artifact =
+                if (source is ImageSource.Artifact && !key.cacheOnly) {
+                    suspendCancellableCoroutine<ByteArray?> { continuation ->
+                        val cancel = readAttachment(source.ref) { ok, bytes -> continuation.resume(bytes.takeIf { ok }) }
+                        continuation.invokeOnCancellation { cancel() }
+                    }
+                } else {
+                    null
+                }
+            // 两个在途请求共享 artifact 单飞；解码串行，避免两份大图和内联 base64 临时数组同时分配。
+            previewDecoder.withLock {
+                currentCoroutineContext().ensureActive()
+                if (key != imagePreviewKey(file)) return@withLock null
+                val inline =
+                    when (source) {
+                        is ImageSource.Inline -> source
+                        is ImageSource.Artifact -> source.fallback
+                        is ImageSource.Local -> null
+                    }
+                val cacheKey = inline?.let { key.sid to it.id }
+                val cached = cacheKey?.let { attachmentCache[it] }
+                var decoded: ByteArray? = null
+                val bitmap =
+                    withContext(Dispatchers.IO) {
+                        // 同会话 artifact 也可能已清理或损坏；只回退快照内容，不重读可能被覆盖的原路径。
+                        if (artifact != null) decodeImagePreview(artifact, null, targetPx)?.let { return@withContext it }
+                        if (source is ImageSource.Local) return@withContext decodeImagePreview(null, source.path, targetPx)
+                        if (inline == null) return@withContext null
+                        val bytes =
+                            cached ?: decodeInlineImage(inline) {
+                                key.epoch == previewEpoch && key.generation == runtime.generation && switchGuard.isCurrent(key.token)
+                            }?.also { decoded = it } ?: return@withContext null
+                        decodeImagePreview(bytes, null, targetPx)
+                    } ?: return@withLock null
+                currentCoroutineContext().ensureActive()
+                if (key != imagePreviewKey(file) || !containsImage(key, source)) {
+                    bitmap.recycle()
+                    return@withLock null
+                }
+                if (cacheKey != null) decoded?.let { attachmentCache[cacheKey] = it }
+                bitmap
+            }
+        }
+
+    // 同一租约内全量/尾窗也可能替换同一条消息；只发布仍在展示的来源。
+    private fun containsImage(
+        key: ImagePreviewKey,
+        source: ImageSource,
+    ): Boolean =
+        messages.asReversed().any { row ->
+            row.id == key.messageId && row.parts.any { it is ZPart.FilePart && it.partIndex == key.partIndex && it.imageSource == source }
+        }
+
     /**
      * 读取会话附件内容（v4/attachment/read 分块拼接）。
      * 用于消息里图片附件的预览；回调在主线程，bytes 为 null 表示失败。
      */
+    @androidx.annotation.MainThread
     fun readAttachment(
         ref: String,
         cb: (Boolean, ByteArray?) -> Unit,
-    ) {
+    ): () -> Unit {
         val sid = currentSessionId
-        if (sid == null) {
-            post { cb(false, null) }
-            return
+        val owner = liveOwner(sid)
+        // 保留旧的不带路径的 opaque ref；带 authority/path 的必须精确匹配当前 sid。
+        if (sid == null || owner == null || !ref.isArtifactUrl() ||
+            (ref.substringAfter("://").contains("/") && !ref.isSessionArtifact(sid))
+        ) {
+            cb(false, null)
+            return {}
         }
-        // 分页循环本身在 AttachmentReader 里：它只依赖一个取块的闭包，边界（正好等于
-        // 上限）才能在 JVM 单测里用假内核钉住（#854）。
-        AttachmentReader.read(
-            fetch = { offset, limit, onPage -> fetchAttachmentPage(sid, ref, offset, limit, onPage) },
-            done = { bytes -> post { cb(bytes != null, bytes) } },
-        )
+        val key = sid to ref
+        attachmentCache[key]?.let { cached ->
+            cb(true, cached)
+            return {}
+        }
+        val waiter = { ok: Boolean, data: ByteArray? -> cb(ok, data) }
+        val flight = attachmentFlights.getOrPut(key) { AttachmentFlight() }
+        flight.waiters += waiter
+        if (flight.waiters.size == 1) {
+            flight.timeout = Runnable { flight.handle.cancel() }
+            main.postDelayed(flight.timeout, ATTACHMENT_READ_TIMEOUT_MS)
+            flight.handle =
+                AttachmentReader.read(
+                    fetch = { offset, limit, onPage ->
+                        if (owns(owner)) fetchAttachmentPage(sid, ref, offset, limit, onPage) else onPage(AttachmentPage.Failed)
+                    },
+                    done = { bytes ->
+                        post {
+                            if (attachmentFlights[key] !== flight) return@post
+                            attachmentFlights.remove(key)
+                            main.removeCallbacks(flight.timeout)
+                            if (bytes != null && liveOwner(sid) === owner) attachmentCache[key] = bytes
+                            for (callback in flight.waiters) {
+                                val data = bytes?.takeIf { liveOwner(sid) === owner }
+                                runCatching { callback(data != null, data) }
+                            }
+                            flight.waiters.clear()
+                        }
+                    },
+                )
+        }
+        // 缩略图与全屏预览可独立取消；最后一位消费者离开立即释放累计块。
+        return {
+            post {
+                if (attachmentFlights[key] === flight && flight.waiters.remove(waiter) && flight.waiters.isEmpty()) {
+                    attachmentFlights.remove(key)
+                    main.removeCallbacks(flight.timeout)
+                    flight.handle.cancel()
+                }
+            }
+        }
     }
 
     /**
@@ -2137,7 +2816,7 @@ class ZController private constructor(
                 .put("ref", ref)
                 .put("offset", offset)
                 .put("limit", limit)
-        runtime.call("v4/attachment/read", params) { ok, body ->
+        runtime.call("v4/attachment/read", params, ATTACHMENT_READ_TIMEOUT_MS) { ok, body ->
             if (!ok) {
                 onPage(AttachmentPage.Failed)
                 return@call
@@ -2148,34 +2827,52 @@ class ZController private constructor(
             // 主块路径把它当「这一块没数据」继续走，一旦 nextOffset 恰好也是 null 就以
             // `finish(out.toByteArray())` 报成功，把截断内容当成完整回复返回（正是 #854 要防的
             // 失败类；重构前这里是 `bytes == null -> cb(false, null)` 直接失败）。
-            if (!body.has("dataBase64") || body.isNull("dataBase64")) {
-                return@call onPage(AttachmentPage.Failed)
+            val encoded = body.opt("dataBase64") as? String
+            if (encoded == null || encoded.length > ((limit + 2) / 3) * 4) return@call onPage(AttachmentPage.Failed)
+            val next =
+                when (val raw = body.opt("nextOffset")) {
+                    null, JSONObject.NULL -> null
+                    is Int -> raw.toLong()
+                    is Long -> raw
+                    else -> return@call onPage(AttachmentPage.Failed)
+                }
+            if (!Bg.tryRun {
+                    val payload = runCatching { android.util.Base64.decode(encoded, android.util.Base64.DEFAULT) }.getOrNull()
+                    onPage(if (payload == null) AttachmentPage.Failed else AttachmentPage.Read(payload, next))
+                }
+            ) {
+                onPage(AttachmentPage.Failed)
             }
-            val payload =
-                runCatching {
-                    android.util.Base64.decode(body.optString("dataBase64"), android.util.Base64.DEFAULT)
-                }.getOrNull() ?: return@call onPage(AttachmentPage.Failed)
-            // nextOffset 为 null 是协议里「读到尾」的表示，与「偏移不前进」不是一回事。
-            val nextRaw = body.opt("nextOffset")
-            val next = if (nextRaw == null || nextRaw == JSONObject.NULL) null else body.optLong("nextOffset", -1L)
-            onPage(AttachmentPage.Read(payload, next))
         }
     }
 
     fun stop(cb: ((Boolean, String) -> Unit)? = null) {
         val sid = currentSessionId
-        if (sid == null) {
-            cb?.invoke(false, "无会话")
+        val owner = liveOwner(sid)
+        if (sid == null || owner == null) {
+            cb?.invoke(false, "会话未就绪或已切换")
             return
         }
-        // 终止：优先 legacy session/stop（内核对该命令有越队处理），失败再回退 v4/command
+        val turn = owner.turnVersion
+
+        fun current() = liveOwner(sid) === owner && owner.turnVersion == turn
+
+        fun finish(
+            ok: Boolean,
+            body: JSONObject,
+        ) {
+            // RPC 结果仍要交给发起方，但旧会话、旧 resident 或上一轮的 ACK 不能刷新当前页。
+            if (ok && current()) {
+                running = false
+                notif { onStateChanged() }
+            }
+            cb?.invoke(ok, if (ok) "ok" else errMsg(body))
+        }
+
+        // legacy session/stop 有越队处理；仅在原回合仍有效时才降级，避免补停下一轮。
         runtime.call("session/stop", JSONObject().put("sessionId", sid)) { ok, body ->
-            if (ok) {
-                post {
-                    running = false
-                    notif { onStateChanged() }
-                }
-                cb?.invoke(true, "ok")
+            if (ok || !current()) {
+                finish(ok, body)
             } else {
                 val cmd =
                     JSONObject()
@@ -2185,31 +2882,24 @@ class ZController private constructor(
                         .put("type", "stop")
                         .put("payload", JSONObject())
                         .put("issuedAt", System.currentTimeMillis())
-                runtime.call("v4/command", cmd) { ok2, body2 ->
-                    // 降级路径成功后也必须落状态：只回传 cb 会让界面停在「生成中」，
-                    // 与主路径的副作用不一致（#467）。
-                    if (ok2) {
-                        post {
-                            if (currentSessionId == sid) running = false
-                            notif { onStateChanged() }
-                        }
-                    }
-                    cb?.invoke(ok2, if (ok2) "ok" else errMsg(body2))
-                }
+                runtime.call("v4/command", cmd, cb = ::finish)
             }
         }
     }
 
     fun compact(
         instructions: String? = null,
+        expectedRevision: Long? = null,
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
         val sid = currentSessionId
-        if (sid == null) {
-            cb?.invoke(false, "无会话")
+        val owner = liveOwner(sid)
+        if (sid == null || owner == null) {
+            cb?.invoke(false, "会话未就绪或已切换")
             return
         }
         val params = JSONObject().put("sessionId", sid)
+        if (expectedRevision != null) params.put("expectedRevision", expectedRevision)
         params.put("inputId", UUID.randomUUID().toString())
         if (!instructions.isNullOrEmpty()) params.put("instructions", instructions)
         runtime.call("session/compact", params) { ok, body ->
@@ -2295,48 +2985,83 @@ class ZController private constructor(
 
     // ---------------------------------------------------------------- 会话设置
 
-    fun setMode(
+    internal fun setMode(
+        sessionId: String,
         protocolMode: String,
-        cb: ((Boolean, String) -> Unit)? = null,
+        cb: (Long?, String) -> Unit,
     ) {
-        val sid = currentSessionId
-        if (sid == null) {
-            mode = protocolMode
-            cb?.invoke(true, "ok")
-            return
-        }
-        doSetMode(sid, protocolMode, retried = false, cb = cb)
-    }
+        val token = switchGuard.currentToken()
 
-    /** 设置发送模式；冷会话失败时自动恢复一次后重试（与发送同策略）。 */
-    private fun doSetMode(
-        sid: String,
-        protocolMode: String,
-        retried: Boolean,
-        cb: ((Boolean, String) -> Unit)?,
-    ) {
-        runtime.call("session/setMode", JSONObject().put("sessionId", sid).put("mode", protocolMode)) { ok, body ->
-            if (ok) {
-                post {
-                    mode = protocolMode
-                    applySnapshot(body)
+        // legacy 的 plan 只打开 planEnabled，保留原权限（包括 yolo）。先切换到安全的
+        // build，再按已确认的版本打开 plan。显式选 yolo 时也从 build 切换：刚创建的
+        // yolo 会话直接重设 yolo 不产生变更事件，projection 仍可能是默认的 build。
+        fun request(
+            retried: Boolean,
+            buildRevision: Long? = null,
+        ) {
+            val owner = liveOwner(sessionId)
+            if (owner == null || owner.token != token) {
+                cb(null, "已切换会话")
+                return
+            }
+            val prepareBuild = protocolMode != "build" && buildRevision == null
+            val requested = if (prepareBuild) "build" else protocolMode
+            val params = JSONObject().put("sessionId", sessionId).put("mode", requested)
+            if (buildRevision != null) params.put("expectedRevision", buildRevision)
+            runtime.call("session/setMode", params, timeoutMs = 30_000L) { ok, body ->
+                if (!owns(owner)) {
+                    cb(null, "已切换会话")
+                    return@call
                 }
-                cb?.invoke(true, "ok")
-            } else {
-                val msg = errMsg(body)
-                if (!retried && msg.contains("not active", ignoreCase = true)) {
-                    resumeSession(sid) { rok, _ ->
-                        if (rok) {
-                            doSetMode(sid, protocolMode, retried = true, cb = cb)
-                        } else {
-                            cb?.invoke(false, msg)
+                if (!ok) {
+                    val msg = errMsg(body)
+                    if (!retried && msg.contains("not active", ignoreCase = true)) {
+                        resumeWithDelivery(sessionId, owner) { ready, error ->
+                            if (ready) request(retried = true) else cb(null, error)
                         }
+                    } else {
+                        cb(null, msg)
                     }
-                } else {
-                    cb?.invoke(false, msg)
+                    return@call
                 }
+                val revision = confirmedModeRevision(body, sessionId, requested)
+                if (revision == null || (buildRevision != null && revision <= buildRevision) ||
+                    sessionId != currentSessionId || !switchGuard.isCurrent(token)
+                ) {
+                    cb(null, "返回的会话或发送模式不匹配")
+                    return@call
+                }
+                applySnapshot(body)
+                if (prepareBuild) request(retried, revision) else cb(revision, "ok")
             }
         }
+        request(retried = false)
+    }
+
+    /**
+     * session/setMode 直接返回快照，不是 subscribe 的 {snapshot: ...}。协议 v1 没有
+     * planEnabled 回显：plan 成功由该请求的响应确认，快照各处的权限仍必须都是 build。
+     * CoreRuntime 只按 id 分发并判 error；空载荷、标量和不完整的快照都不是确认。
+     */
+    private fun confirmedModeRevision(
+        snapshot: JSONObject,
+        sid: String,
+        requested: String,
+    ): Long? {
+        val permission = if (requested == "plan") "build" else requested
+        val session = snapshot.optJSONObject("session") ?: return null
+        val projection = snapshot.optJSONObject("projection") ?: return null
+        val settings = snapshot.optJSONObject("settings") ?: return null
+        if (snapshot.has("snapshot") || snapshot.has("sessionId") ||
+            session.opt("sessionId") != sid || projection.opt("sessionId") != sid ||
+            session.opt("mode") != permission || projection.opt("mode") != permission ||
+            settings.optJSONObject("mode")?.opt("current") != permission ||
+            settings.optJSONObject("permission")?.opt("mode") != permission
+        ) {
+            return null
+        }
+        val revision = snapshot.optJSONObject("runtime")?.opt("stateRevision")
+        return (revision as? Number)?.takeIf { it is Int || it is Long }?.toLong()?.takeIf { it >= 0 }
     }
 
     fun setThoughtLevel(
@@ -2344,8 +3069,9 @@ class ZController private constructor(
         cb: ((Boolean, String) -> Unit)? = null,
     ) {
         val sid = currentSessionId
-        if (sid == null) {
-            cb?.invoke(false, "无会话")
+        val owner = liveOwner(sid)
+        if (sid == null || owner == null) {
+            cb?.invoke(false, "会话未就绪或已切换")
             return
         }
         val params =
@@ -2354,7 +3080,9 @@ class ZController private constructor(
                 .put("thoughtLevel", value)
                 .put("persistAsWorkspaceLastUsed", true)
         runtime.call("session/setThoughtLevel", params) { ok, body ->
-            if (ok) {
+            if (!owns(owner)) {
+                cb?.invoke(false, "已切换会话")
+            } else if (ok) {
                 currentThoughtLevel = value
                 post { applySnapshot(body) }
                 cb?.invoke(true, "ok")
@@ -2375,6 +3103,11 @@ class ZController private constructor(
         if (sid == null) {
             selectModelLocally(providerId, modelId, level)
             cb?.invoke(true, "ok")
+            return
+        }
+        val owner = liveOwner(sid)
+        if (owner == null) {
+            cb?.invoke(false, "会话未就绪或已切换")
             return
         }
         val lv =
@@ -2398,7 +3131,9 @@ class ZController private constructor(
                 .put("model", model)
                 .put("persistAsWorkspaceLastUsed", true)
         runtime.call("session/setModel", params) { ok, body ->
-            if (ok) {
+            if (!owns(owner)) {
+                cb?.invoke(false, "已切换会话")
+            } else if (ok) {
                 rememberSelection(providerId, modelId, lv)
                 post { applySnapshot(body) }
                 cb?.invoke(true, "ok")
@@ -2501,10 +3236,15 @@ class ZController private constructor(
     private fun errMsg(body: JSONObject): String = body.optString("message").ifEmpty { body.toString().take(200) }
 
     companion object {
+        private const val DESKTOP_DELIVERY = "desktop-continuous"
+
         /** 会话/调用维度 LRU 的上限与确认请求的挂起上限（OCR low #827）：编译期常量。 */
+        private const val ATTACHMENT_READ_TIMEOUT_MS = 20_000L
         private const val CHILD_CACHE_LIMIT = 64
         private const val CALL_CACHE_LIMIT = 512
         private const val WORKFLOW_CACHE_LIMIT = 256
+
+        /** 无监听者时确认请求的最长挂起时间；超时按拒绝收尾并落日志（#464）。 */
         private const val DEFERRED_TIMEOUT_MS = 60_000L
 
         @Volatile
@@ -2534,4 +3274,237 @@ object SendModes {
             "plan" -> 2
             else -> 1
         }
+}
+
+internal data class ImagePreviewKey(
+    val sid: String,
+    val generation: Long,
+    val token: Long,
+    val epoch: Long,
+    val cacheOnly: Boolean,
+    val messageId: String,
+    val partIndex: Int,
+    val identity: String,
+    val fallback: String?,
+)
+
+private const val IMAGE_CACHE_BYTES = 24 * 1024 * 1024
+private const val MAX_INLINE_BYTES = 15 * 1024 * 1024
+private const val MAX_PREVIEW_EDGE = 2048
+private const val MAX_PREVIEW_PIXELS = MAX_PREVIEW_EDGE * MAX_PREVIEW_EDGE
+
+/** 拒绝非法字符、段中 padding、截断与超限。分块解码，避免对整个 url 做 substring/toByteArray。 */
+private suspend fun decodeInlineImage(
+    source: ImageSource.Inline,
+    current: () -> Boolean,
+): ByteArray? {
+    val url = source.url
+    val count = url.length - source.offset
+    if (count <= 0 || count % 4 != 0) return null
+    val padding =
+        if (url.endsWith("==")) {
+            2
+        } else if (url.endsWith("=")) {
+            1
+        } else {
+            0
+        }
+    val size = count / 4 * 3 - padding
+    if (size !in 1..MAX_INLINE_BYTES) return null
+    if (!current()) return null
+    val result =
+        try {
+            ByteArray(size)
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
+    var written = 0
+    val decoder = Base64.getDecoder()
+    for (start in source.offset until url.length step IMAGE_CHUNK_CHARS) {
+        currentCoroutineContext().ensureActive()
+        if (!current()) return null
+        val end = minOf(start + IMAGE_CHUNK_CHARS, url.length)
+        val chunk =
+            try {
+                decoder.decode(url.substring(start, end))
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+        if (chunk.size != minOf(IMAGE_CHUNK_CHARS / 4 * 3, size - written)) return null
+        chunk.copyInto(result, written)
+        written += chunk.size
+    }
+    return result.takeIf { written == size }
+}
+
+/** 以实际图片头为准，先卡源图（64 Mi 像素）再卡目标；长条图、取整和乘法溢出都要考虑。 */
+internal fun previewSampleSize(
+    width: Int,
+    height: Int,
+    targetPx: Int,
+): Int? {
+    if (targetPx <= 0 || width !in 1..32768 || height !in 1..32768 || width.toLong() * height > 64L * 1024 * 1024) return null
+    val edge = (targetPx.coerceAtMost(MAX_PREVIEW_EDGE) * 2).coerceAtMost(MAX_PREVIEW_EDGE)
+    var sample = 1
+    while (maxOf(width, height) > edge * sample) sample *= 2
+    return sample
+}
+
+private suspend fun decodeImagePreview(
+    bytes: ByteArray?,
+    path: String?,
+    targetPx: Int,
+): Bitmap? {
+    currentCoroutineContext().ensureActive()
+    if (bytes == null && path == null) return null
+
+    fun decode(options: BitmapFactory.Options): Bitmap? =
+        if (bytes != null) {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } else {
+            BitmapFactory.decodeFile(path, options)
+        }
+    return try {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        decode(options)
+        options.inSampleSize = previewSampleSize(options.outWidth, options.outHeight, targetPx) ?: return null
+        options.inJustDecodeBounds = false
+        options.inScaled = false
+        options.inPreferredConfig = Bitmap.Config.ARGB_8888
+        options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        currentCoroutineContext().ensureActive()
+        val bitmap = decode(options) ?: return null
+        if (bitmap.allocationByteCount > MAX_PREVIEW_PIXELS * 4) {
+            bitmap.recycle()
+            null
+        } else {
+            bitmap
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: RuntimeException) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
+}
+
+private const val TAIL_ROWS = 32
+private const val MAX_STREAM_ID_LENGTH = 1024
+
+/**
+ * 主线程持有，一份租约一份投影。只有带水位的 read 能作前缀；session/messages 不带水位，
+ * 可能领先也可能落后于通知，仅更新持久化行，不能覆盖或再追加到这里。
+ */
+internal class StreamProjection(
+    private val budget: StreamBudget = StreamBudget(),
+) {
+    val text = HashMap<String, StringBuilder>()
+    val reasoning = HashMap<String, StringBuilder>()
+    private var prefixes = emptyList<ZMessage>()
+    private var watermark = -1L
+    val exhausted: Boolean get() = budget.exhausted
+
+    fun reset(
+        history: List<ZMessage> = emptyList(),
+        seq: Long = -1L,
+    ) {
+        text.clear()
+        reasoning.clear()
+        watermark = seq
+        // 只借用当前回合的快照尾窗。首个增量到达时才按通道复制并计入共享预算。
+        prefixes = if (seq < 0) emptyList() else history.takeLast(TAIL_ROWS).takeLastWhile { it.role != "user" }
+    }
+
+    fun append(
+        id: String,
+        delta: String,
+        isReasoning: Boolean,
+        seq: Long,
+    ): Boolean {
+        val channel = if (isReasoning) reasoning else text
+        var buffer = channel[id]
+        if (!budget.accept(delta, id, id !in text && id !in reasoning)) return false
+        if (buffer == null) {
+            buffer = StringBuilder()
+            if (watermark >= 0 && seq > watermark) {
+                val prefix = prefixes.lastOrNull { it.role == "assistant" && it.id == id }
+                for (part in prefix?.parts.orEmpty()) {
+                    val value =
+                        when {
+                            isReasoning && part is ZPart.Reasoning -> part.text
+                            !isReasoning && part is ZPart.Text -> part.text
+                            else -> continue
+                        }
+                    if (!budget.accept(value, id, false)) return false
+                    buffer.append(value)
+                }
+            }
+            channel[id] = buffer
+        }
+        buffer.append(delta)
+        return true
+    }
+}
+
+/** 文本和推理共享 UI owner 字节预算，换 messageId 也不能绕过。整笔接受或拒绝，不切坏 UTF-8。 */
+internal class StreamBudget(
+    private val limit: Int = 8 * 1024 * 1024,
+) {
+    private var used = 0
+    var exhausted = false
+        private set
+
+    private fun exhaust(): Boolean {
+        exhausted = true
+        return false
+    }
+
+    fun accept(
+        text: String,
+        id: String,
+        newRow: Boolean,
+    ): Boolean {
+        if (exhausted || id.length > MAX_STREAM_ID_LENGTH) return false
+        if (text.length > limit - used) return exhaust()
+        var bytes = if (newRow) 256 + id.toByteArray().size else 0
+        var index = 0
+        while (index < text.length) {
+            val point = text.codePointAt(index)
+            bytes +=
+                when {
+                    point < 0x80 -> 1
+                    point < 0x800 -> 2
+                    point < 0x10000 -> 3
+                    else -> 4
+                }
+            if (bytes > limit - used) return exhaust()
+            index += Character.charCount(point)
+        }
+        used += bytes
+        return true
+    }
+}
+
+/** 短页是完整历史；满页须有稳定重叠点，否则由调用者回退重建，绝不猜测消息顺序。 */
+internal fun mergeMessageTail(
+    previous: List<ZMessage>,
+    tail: List<ZMessage>,
+    limit: Int,
+): MutableList<ZMessage>? {
+    if (tail.size < limit) return tail.toMutableList()
+    if (tail.size != limit || tail.any { it.id.startsWith("synthetic-") }) return null
+    val anchor = previous.indexOfLast { it.id == tail.first().id }
+    if (anchor < 0) return null
+    val overlap = previous.size - anchor
+    if (overlap > tail.size || (0 until overlap).any { previous[anchor + it].id != tail[it].id }) return null
+    val ids = tail.mapTo(hashSetOf()) { it.id }
+    if (ids.size != tail.size) return null
+    val result = ArrayList<ZMessage>(anchor + tail.size)
+    for (index in 0 until anchor) {
+        if (previous[index].id in ids) return null
+        result += previous[index]
+    }
+    result.addAll(tail)
+    return result
 }

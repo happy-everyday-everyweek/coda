@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,49 @@ import org.junit.Test
  * 给出推进后的偏移」的应答——修复要能同时扛住这两种应答。
  */
 class AttachmentReadTest {
+    @Test
+    fun tinyAttachmentNeverAllocatesTheMaximumBuffer() {
+        // 用真实的 20 MiB 上限读取单页小文件。直接交付原始页，不经过按上限分配的
+        // ByteArrayOutputStream 或额外拼接缓冲；旧实现即使内容正确也会返回副本。
+        val page = ByteArray(8) { it.toByte() }
+        var result: ByteArray? = null
+        AttachmentReader.read(
+            fetch = { offset, limit, reply ->
+                assertEquals(0L, offset)
+                assertEquals(AttachmentReader.CHUNK_BYTES, limit)
+                reply(AttachmentPage.Read(page, null))
+            },
+            done = { result = it },
+        )
+        assertSame("单页附件应复用原始缓冲区", page, result)
+    }
+
+    @Test
+    fun rejectsGapsAndOversizedPagesWithoutReadingAgain() {
+        for (page in listOf(AttachmentPage.Read(byteArrayOf(1), 3), AttachmentPage.Read(ByteArray(5), null))) {
+            var calls = 0
+            AttachmentReader.read(10, 4, fetch = { _, _, reply ->
+                calls++
+                reply(page)
+            }, done = { assertNull(it) })
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test
+    fun cancellingPagedReadDropsLateResponsesAndCompletesOnce() {
+        val pages = mutableListOf<(AttachmentPage) -> Unit>()
+        val results = mutableListOf<ByteArray?>()
+        val handle = AttachmentReader.read(16, 4, fetch = { _, _, reply -> pages += reply }, done = { results += it })
+        pages.first()(AttachmentPage.Read(ByteArray(4), 4))
+        handle.cancel()
+        handle.cancel()
+        pages.last()(AttachmentPage.Read(ByteArray(4), 8))
+        assertEquals(2, pages.size)
+        assertEquals(1, results.size)
+        assertNull(results.single())
+    }
+
     /** 假内核：按 [totalBytes] 切块。 */
     private class FakeKernel(
         private val totalBytes: Int,

@@ -66,11 +66,14 @@ export class NodeExecutionAdapterProcess extends NodeExecutionAdapterResults {
       platform: this.platform,
       processEnv: this.processEnv,
     });
-    const resolvedCommand = resolveExecutionCommand(request.command, {
+    // 命令的 base/set/unset 只影响子进程，不能替换或移除会话选中的宿主启动器。
+    const commandOptions = {
       cwd: request.cwd,
       env,
       platform: this.platform,
-    });
+      shellSelectionEnv: this.processEnv,
+    };
+    const resolvedCommand = resolveExecutionCommand(request.command, commandOptions);
     const rootDir =
       this.options.outputRootDir ?? resolveDefaultOutputRootDir(this.options.processEnv);
     const sessionId = sanitizePathSegment(String(request.trace?.sessionId ?? "unknown-session"));
@@ -81,6 +84,7 @@ export class NodeExecutionAdapterProcess extends NodeExecutionAdapterResults {
       request.command.mode === "shell" &&
       request.command.shellProfile === "posix-bash" &&
       resolvedCommand.shell === false &&
+      resolvedCommand.shellLaunch?.login !== false &&
       // 启动器包裹的 shell（PRoot 之类）不能用 file + ["-c", ...] 直接跑，快照会失败。
       !isLauncherShell(resolvedCommand) &&
       supportsShellInitSnapshot(resolvedCommand.cwdDialect)
@@ -93,8 +97,10 @@ export class NodeExecutionAdapterProcess extends NodeExecutionAdapterResults {
             }),
           )
         : undefined;
-    const useLoginShell = shellInitSnapshot ? false : true;
-    const resolvedShell = setResolvedShellLoginMode(resolvedCommand, useLoginShell);
+    // 没有初始化快照时保留宿主的登录模式，不能给明确禁用登录的扩展强加 -l。
+    const resolvedShell = shellInitSnapshot
+      ? setResolvedShellLoginMode(resolvedCommand, false)
+      : resolvedCommand;
     const requestWithSources = applyBashSourcesToExecutionRequest(request, {
       leadingSources: shellInitSnapshot
         ? [
@@ -118,12 +124,7 @@ export class NodeExecutionAdapterProcess extends NodeExecutionAdapterResults {
         ? requestWithSources.command.mode === "shell"
           ? applyResolvedShellCommand(resolvedShell, requestWithSources.command.command)
           : resolvedShell
-        : resolveExecutionCommand(capturePlan.command, {
-            cwd: request.cwd,
-            env,
-            platform: this.platform,
-            resolvedShell,
-          });
+        : resolveExecutionCommand(capturePlan.command, { ...commandOptions, resolvedShell });
     const spawnEnv = command.envOverlay ? { ...env, ...command.envOverlay } : env;
     const baseOptions = {
       cwd: request.cwd,

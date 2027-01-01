@@ -35,6 +35,9 @@ internal class SettingsMemoryCache(
         def: Int,
     ): Int = values[key] as? Int ?: def
 
+    /** 快照里是否显式存过这个键（区分「用户显式覆盖」与「跟随默认」）。 */
+    fun contains(key: String): Boolean = values.containsKey(key)
+
     fun put(
         key: String,
         value: Any,

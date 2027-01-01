@@ -173,6 +173,7 @@ async function stop() {
 
 $('btnSend').onclick = () => sender.send(input.value);
 $('btnStop').onclick = stop;
+input.addEventListener('input', sender.onInput);
 input.addEventListener('keydown', (e) => {
   // 中文输入法里 Enter 是“上屏候选词”，此时不能当成发送。
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {

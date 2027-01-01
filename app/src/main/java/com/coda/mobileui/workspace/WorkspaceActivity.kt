@@ -1,59 +1,172 @@
 package com.coda.mobileui.workspace
 
-import android.animation.ValueAnimator
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.ImageButton
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.view.ViewConfiguration
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
-import androidx.core.content.ContextCompat
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.lifecycleScope
 import com.coda.mobileui.BaseActivity
-import com.coda.mobileui.CodaSheet
 import com.coda.mobileui.R
-import com.coda.mobileui.applyBottomInsetWithIme
-import com.coda.mobileui.applyTopSystemBarInset
+import com.coda.mobileui.bottomSafeInsetPx
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
-import com.coda.mobileui.padForBottomSafeInset
 import com.coda.mobileui.setupEdgeToEdge
 import com.coda.mobileui.topSafeInsetPx
+import com.coda.mobileui.ui.ComposeCodaSheet
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
-import kotlin.math.roundToInt
+
+/**
+ * 整个工作区只在这里避让一次底部系统栏和输入法。两者重叠取并集，输入法隐藏时
+ * 丢弃个别设备残留的高度。页面占用底栏之外的剩余空间，不用各自估算或叠加留白。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+@Suppress("FunctionName")
+internal fun WorkspaceLayout(
+    barBackground: Color,
+    barDivider: Color,
+    page: @Composable () -> Unit,
+    tools: @Composable RowScope.() -> Unit,
+    modifier: Modifier = Modifier,
+    overlay: @Composable BoxScope.() -> Unit = {},
+) {
+    val bars = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+    val nav =
+        if (bars.getBottom(LocalDensity.current) > 0) {
+            bars
+        } else {
+            WindowInsets(bottom = LocalContext.current.bottomSafeInsetPx())
+        }
+    val safe = if (WindowInsets.isImeVisible) nav.union(WindowInsets.ime) else nav
+    Box(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .background(barBackground)
+                .windowInsetsPadding(safe.only(WindowInsetsSides.Bottom)),
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().weight(1f)) { page() }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(barDivider))
+            Row(
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = tools,
+            )
+        }
+        overlay()
+    }
+}
+
+/** 同进程重建免读磁盘；只缓存与系统索引匹配的内容，绝不持有旧页面或其保存回调。 */
+internal class WorkspaceRecreation : ViewModel() {
+    var largeSnapshot: Pair<String, Bundle>? = null
+}
 
 /**
  * 标签页容器。
  *
- * 页面内容由各标签自行渲染，容器负责装配、切换、历史前进后退与状态存取。
+ * 页面内容由各标签自行渲染（#1136 起是 Compose），容器负责装配、切换、历史前进后退与
+ * 状态存取。底栏、标签总览、状态提示与弹出卡片也都在 Compose 里绘制，容器只保留
+ * 标签集合、历史与持久化这些状态。
  */
 class WorkspaceActivity : BaseActivity() {
     private val tag = "WorkspaceActivity"
 
     companion object {
-        /** 底栏内容高度；构建与名义回退共用，避免两处数字漂移（OCR low #828）。 */
-        private const val BOTTOM_BAR_DP = 52f
-
-        /** 底栏上方的分隔线高度：名义高度要把这条算进去。 */
-        private const val BOTTOM_BAR_DIVIDER_DP = 1f
-
-        /** 编辑器上限：与文件页保持一致，入口统一把关。 */
+        // 编辑器上限：与文件页保持一致，入口统一把关。
         // 与文件页同一常量（OCR #821）：2_000_000 与 2MiB 不一致，
         // 两层闸门之间的文件列表放行、打开被拒。
         private const val MAX_EDITOR_BYTES = FilesPage.MAX_EDIT_BYTES
@@ -63,9 +176,6 @@ class WorkspaceActivity : BaseActivity() {
         private val terminalBarForeground = 0xFFE0E0E0.toInt()
         private val terminalBarDivider = 0xFF2A2A2A.toInt()
         private val terminalBarPill = 0xFF1F1F1F.toInt()
-
-        /** 编辑器高亮的合并窗口：输入停顿这么久之后才重扫一遍。 */
-        private const val HIGHLIGHT_DEBOUNCE_MS = 120L
 
         /**
          * 打开工作区。
@@ -78,12 +188,18 @@ class WorkspaceActivity : BaseActivity() {
             rootPath: String?,
             startFraction: Float = 0f,
         ): Intent =
-            Intent(context, WorkspaceActivity::class.java)
-                .putExtra(EXTRA_ROOT, rootPath)
-                .putExtra(EXTRA_START_FRACTION, startFraction.coerceIn(0f, 1f))
+            Intent(context, WorkspaceActivity::class.java).apply {
+                if (rootPath != null) putExtra(EXTRA_ROOT, rootPath)
+                putExtra(EXTRA_START_FRACTION, startFraction.coerceIn(0f, 1f))
+            }
 
-        /** 入口传入的根目录；空或不是目录时回落到全局默认。 */
+        /** 只有未传入会话目录时才使用全局默认。 */
         const val EXTRA_ROOT = "workspace_root"
+
+        private const val STATE_ACTIVE = "workspace_active"
+        private const val STATE_SNAPSHOT = "workspace_snapshot"
+        private const val STATE_RECOVERY = "workspace_recovery"
+        private const val MAX_SNAPSHOT_CHARS = 96_000L
 
         /** 跟手进度：0 表示没有拖过（比如从工具栏按钮进入），走完整的 0 → 全宽。 */
         const val EXTRA_START_FRACTION = "workspace_start_fraction"
@@ -98,92 +214,144 @@ class WorkspaceActivity : BaseActivity() {
     lateinit var root: File
         private set
 
+    private var tabOwner: WorkspaceTabs.Owner? = null
+
     /** 容器内命令执行环境。 */
     lateinit var env: LinuxEnv
         private set
 
-    private val tabs = mutableListOf<OpenTab>()
+    private val tabs = mutableStateListOf<OpenTab>()
+    private val recreation by viewModels<WorkspaceRecreation>()
+    private val recovery by lazy { WorkspaceRecovery(File(noBackupFilesDir, BackupCategory.WORKSPACE_RECOVERY_DIR)) }
+    internal var readRecovery: (String) -> Bundle = { recovery.read(it) }
+    private var recoveryIndex: String? = null
     private val history = ArrayDeque<String>()
     private val ahead = ArrayDeque<String>()
     private val worker = Executors.newFixedThreadPool(3)
     private val main = Handler(Looper.getMainLooper())
 
-    /** 底部工具条，标签页用它避让底部区域。 */
-    lateinit var bottomBar: View
-        private set
+    /** 底栏状态版本：历史/前进/标签数变化时自增，驱动 Compose 重组。 */
+    private var barTick by mutableIntStateOf(0)
 
-    /**
-     * 底栏实测高度；首次布局前 height 还是 0，回退到名义高度（#559）。
-     *
-     * restoreTabs 期间页面在 onShown 里就要拿它算底部留白，
-     * 那时布局还没发生，返回 0 会让最后一行被底栏盖住。
-     */
-    fun bottomBarHeight(): Int {
-        val nominal = dp(BOTTOM_BAR_DP + BOTTOM_BAR_DIVIDER_DP)
-        return if (::bottomBar.isInitialized) bottomBar.height.takeIf { it > 0 } ?: nominal else nominal
-    }
+    /** 当前标签 id。 */
+    private var activeId by mutableStateOf<String?>(null)
 
-    /**
-     * 把一次重活推迟到输入停顿后再做，期间重复请求只保留最后一次。
-     *
-     * 编辑器用它在改动后合并重扫：每敲一个字都整篇上色没有必要，合并到一次更省。
-     */
-    fun scheduleHighlight(task: Runnable) {
-        main.removeCallbacks(task)
-        main.postDelayed(task, HIGHLIGHT_DEBOUNCE_MS)
-    }
+    /** 标签总览是否展开。 */
+    private var overviewVisible by mutableStateOf(false)
 
-    private lateinit var container: FrameLayout
-    private lateinit var pageHost: FrameLayout
-    private lateinit var backButton: ImageButton
-    private lateinit var aheadButton: ImageButton
-    private lateinit var countButton: TextView
-    private lateinit var statusView: TextView
-    private lateinit var dividerLine: View
+    /** 顶部状态提示；null 表示不显示。 */
+    private var statusText by mutableStateOf<String?>(null)
 
-    /** 底栏里的图标按钮，切页换配色时统一改它们的着色。 */
-    private val toolButtons = mutableListOf<ImageButton>()
+    /** 边缘右滑退出中的状态：Compose 侧据此播放滑出动画并结束页面。 */
+    private var exiting by mutableStateOf(false)
 
-    private var activeId: String? = null
-    private var overview: View? = null
-    private var overviewGrid: LinearLayout? = null
+    /** 「刷新当前标签」的压暗回亮：自增触发一次闪动。 */
+    private var refreshTick by mutableIntStateOf(0)
+
+    /** 进入时的跟手比例（0 = 没拖过，走完整展开）。 */
+    private val startFraction by lazy { intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f) }
 
     private var envState = 0
+    private var deliveringEnv = false
     private val envWaiters = mutableListOf<(Boolean) -> Unit>()
 
-    private var swipeStartX = 0f
-    private var swipeStartY = 0f
-    private var swipeArmed = false
+    private data class BackTarget(
+        val page: WorkspacePage?,
+        val overview: Boolean,
+        val previous: String?,
+    )
 
-    /** 返回手势已在 MOVE 阶段接管（发过 CANCEL），UP 时直接 slideOut（#788）。 */
-    private var swipeTaken = false
+    private var edge: Pair<BackTarget, WorkspaceBackDrag>? = null
+
+    // 发过 CANCEL 就必须独占到序列结束，即使其间已经撤销导航。
+    private var edgeExclusive = false
+
+    private var pendingState: Bundle? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setupEdgeToEdge()
-        env = LinuxEnv(this)
-        // 入口带了会话工作区就用它：否则从会话点工作区会打开全局默认目录，
-        // 用户在错的目录里提交、删除、跑命令。
-        val requestedRoot =
-            intent
-                .getStringExtra(EXTRA_ROOT)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { File(it) }
-                ?.takeIf { it.isDirectory }
-        root = requestedRoot ?: Workspaces.root(this)
-        // 存储彻底不可写时给出可见说明而不是崩溃（#764）：root() 不再硬抛，
-        // 但用户必须知道文件读写会失败，否则看到的是「操作没反应」。
-        Workspaces.storageError?.let {
-            android.widget.Toast
-                .makeText(this, it, android.widget.Toast.LENGTH_LONG)
-                .show()
-        }
-        setContentView(buildContainer())
-        restoreTabs()
-        // 入场完全由上面的 translationX 负责：关掉平台默认的 Activity 转场，
+        // 入场完全由 Compose 侧按跟手比例平移负责：关掉平台默认的 Activity 转场，
         // 否则淡入/缩放会和手动平移同时播放，三层动效互相干扰。
         overridePendingTransition(0, 0)
-        enterFromDrawerShape()
+        pendingState = savedInstanceState
+        // 上次可能已切根。直接重建也必须先等恢复，不能先挂概览页触发终端或安装。
+        val savedRoot = savedInstanceState?.getString(EXTRA_ROOT)
+        val explicit = savedRoot != null || intent.hasExtra(EXTRA_ROOT)
+        val requested = savedRoot ?: intent.getStringExtra(EXTRA_ROOT)
+        lifecycleScope.launch {
+            val target =
+                try {
+                    if (explicit) {
+                        Workspaces.awaitRecovery(this@WorkspaceActivity)
+                        val directory =
+                            withContext(Dispatchers.IO) {
+                                requested?.let(::File)?.takeIf { it.isAbsolute && it.isDirectory }
+                            }
+                        BackupTransaction.checkActive()
+                        directory
+                    } else {
+                        val directory = Workspaces.resolve(this@WorkspaceActivity)
+                        Workspaces.storageError?.let { error(it) }
+                        directory
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!isFinishing && !isDestroyed) {
+                        toast("工作区不可用：${e.message}")
+                        finish()
+                    }
+                    return@launch
+                }
+            if (isFinishing || isDestroyed) return@launch
+            if (target == null) {
+                toast("工作区目录无效或无法访问，请重新选择")
+                finish()
+                return@launch
+            }
+            openRoot(target, savedInstanceState)
+        }
+    }
+
+    private suspend fun openRoot(
+        target: File,
+        savedInstanceState: Bundle?,
+    ) {
+        root = target
+        tabOwner = WorkspaceTabs.claim(root)
+        env = LinuxEnv(this)
+        recoveryIndex = savedInstanceState?.getString(STATE_RECOVERY)
+        val keep = recoveryIndex
+        workspaceIo.execute { runCatching { recovery.prune(keep, ::workspaceTaskIds) } }
+        val generation = ++restoreGeneration
+
+        fun current() = !isFinishing && !isDestroyed && target == root && generation == restoreGeneration && keep == recoveryIndex
+
+        val restored =
+            try {
+                val snapshot = readSnapshot(target, savedInstanceState, keep)
+                if (!current()) return
+                if (snapshot != null) attachSnapshot(snapshot)
+                snapshot != null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!current()) return
+                closeAllTabs()
+                AppLog.w(tag, "恢复草稿失败：${e.javaClass.simpleName}")
+                toast("无法恢复草稿，尝试读取上次保存的标签")
+                false
+            }
+        showWorkspace()
+        if (!restored) restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
+    }
+
+    /** 快照交付前不展示可操作的空标签栏，也不消费系统交接的索引或大正文。 */
+    private fun showWorkspace() {
+        pendingState = null
+        recreation.largeSnapshot = null
+        setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -192,35 +360,174 @@ class WorkspaceActivity : BaseActivity() {
         )
     }
 
-    /**
-     * 统一的返回语义（#86）：先关总览，再退页内层级，再走标签历史，最后退出。
-     *
-     * 底栏箭头与系统返回都走这里。之前底栏只做 stepBack()，
-     * 在 Git 详情或压缩包子目录里点它会直接跳到别的标签、把页内层级留在后台，
-     * 与手势返回的行为不一致。
-     */
+    /** Sheet 自带优先级更高的返回回调，退场未脱离窗口前仍拦住下一层。 */
+    private fun backTarget(): BackTarget? {
+        if (exiting || isFinishing || isDestroyed || ComposeCodaSheet.hasAttachedOverlay(this)) return null
+        return BackTarget(activePage(), overviewVisible, history.lastOrNull { it != activeId })
+    }
+
+    /** 标题栏、系统返回、左缘松手共用一条路径：总览 → 页内 → 历史 → 确认所有脏页后退场。 */
     private fun handleBack() {
-        if (overview != null) {
-            hideOverview()
-            return
+        edge = null
+        val target = backTarget() ?: return
+        when {
+            target.overview -> hideOverview()
+            target.page?.onBack() == true -> return
+            target.previous != null -> stepBack()
+            else -> guardDirtyEditor { exiting = true }
         }
-        val page = activePage()
-        if (page != null && page.onBack()) return
-        if (history.isNotEmpty()) {
-            stepBack()
-            return
-        }
-        // 与 slideOut 同口径（OCR #821）：page.onBack 只问活动页的编辑器，
-        // 后台标签的未保存编辑在 finish 时会被静默丢弃。
-        guardDirtyEditor { finish() }
     }
 
     override fun onPause() {
+        edge = null
         super.onPause()
-        persist()
+        if (::root.isInitialized) persist()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // 等待恢复期间还可能需要 ViewModel 中的大正文。
+        if (::root.isInitialized && pendingState == null) recreation.largeSnapshot = null
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (!::root.isInitialized || pendingState != null) {
+            // 连续旋转时只转交尚未消费的工作台字段，不覆盖系统刚保存的新状态。
+            pendingState?.let { saved ->
+                for (key in listOf(EXTRA_ROOT, STATE_RECOVERY, STATE_ACTIVE)) {
+                    saved.getString(key)?.let { outState.putString(key, it) }
+                }
+                saved.getBundle(STATE_SNAPSHOT)?.let { outState.putBundle(STATE_SNAPSHOT, it) }
+            }
+            return
+        }
+        outState.putString(EXTRA_ROOT, root.absolutePath)
+        recreation.largeSnapshot = null
+        // 只有占位时没有增量；有真实操作则连同「仍需合并」的标志存入快照。
+        if (restorePending && closedDuringRestore.isEmpty() && tabs.singleOrNull()?.data?.kind == WorkspaceTabs.OVERVIEW) {
+            replaceRecovery(null)
+            return
+        }
+        outState.putString(STATE_ACTIVE, activeId)
+        val snapshot = Bundle()
+        if (restorePending) snapshot.putBoolean("pending", true)
+        var chars = 0L
+        for ((tab, page) in tabs) {
+            if (page !is FilesPage) continue
+            val draft = Bundle()
+            chars += page.saveEditorDraft(draft)
+            if (!draft.isEmpty) {
+                snapshot.putBundle("draft:${tab.id}", draft)
+                chars += 512 // 预留每页的 Bundle 键、文件版本和编码等开销。
+            }
+            editorBuffers[tab.state.optString("bufferKey")]?.let { buffer ->
+                snapshot.putString("buffer:${tab.id}", buffer)
+                chars += buffer.length
+            }
+        }
+        // saveEditorDraft 会同步最后一帧输入，可能把预览转为常驻；此后再快照标签状态。
+        val data = tabs.map { it.data.copy(state = it.page.saveState()) }
+        val encoded = WorkspaceTabs.encode(root, data, activeId)
+        if (closedDuringRestore.isNotEmpty()) encoded.put("closed", JSONArray(closedDuringRestore))
+        val metadata = encoded.toString()
+        snapshot.putString("tabs", metadata)
+        chars += metadata.length
+        // 多个 2 MiB 编辑器不能直接塞进同一次 Binder 调用，也不能截断正文或混入磁盘标签。
+        if (chars <= MAX_SNAPSHOT_CHARS) {
+            outState.putBundle(STATE_SNAPSHOT, snapshot)
+            replaceRecovery(null)
+            return
+        }
+        val index = UUID.randomUUID().toString()
+        recreation.largeSnapshot = index to snapshot
+        outState.putString(STATE_RECOVERY, index)
+        try {
+            // 这里是进程被回收前最后的同步交接点。排在普通 workspace.json 后面会留下空索引。
+            recovery.write(index, snapshot, taskId)
+            replaceRecovery(index)
+        } catch (e: Exception) {
+            AppLog.w(tag, "草稿恢复文件保存失败：${e.javaClass.simpleName}")
+            toast("草稿未能保存到恢复文件，进程终止后可能丢失，请手动保存")
+        }
+    }
+
+    // 只在后台发现过期快照时查询。即使进程被杀，最近任务仍可能分别持有各自的 Bundle。
+    @Suppress("DEPRECATION")
+    private fun workspaceTaskIds(): Set<Int> {
+        val manager = checkNotNull(getSystemService(ActivityManager::class.java))
+        val tasks =
+            manager.appTasks.mapTo(mutableSetOf()) {
+                val info = it.taskInfo
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.taskId else info.persistentId
+            }
+        check(taskId in tasks && tasks.all { it >= 0 })
+        return tasks
+    }
+
+    private fun replaceRecovery(index: String?) {
+        val previous = recoveryIndex
+        recoveryIndex = index
+        if (previous != null && previous != index) {
+            workspaceIo.execute { runCatching { recovery.delete(previous) } }
+        }
+    }
+
+    private data class SnapshotTab(
+        val data: WorkspaceTab,
+        val buffer: String?,
+        val draft: Bundle?,
+    )
+
+    private data class Snapshot(
+        val tabs: List<SnapshotTab>,
+        val active: String,
+        val pending: Boolean,
+        val closed: List<String>,
+    )
+
+    private suspend fun readSnapshot(
+        target: File,
+        saved: Bundle?,
+        index: String?,
+    ): Snapshot? {
+        // ViewModel 只在主线程访问。内联 Bundle 留给连续旋转时转交，另取副本在后台解包。
+        val cached = saved?.getBundle(STATE_SNAPSHOT)?.let(::Bundle) ?: recreation.largeSnapshot?.takeIf { it.first == index }?.second
+        if (cached == null && index == null) return null
+        return withContext(Dispatchers.IO) {
+            val state = cached ?: readRecovery(checkNotNull(index))
+            ensureActive()
+            val metadata = JSONObject(checkNotNull(state.getString("tabs")))
+            val (restored, active) = WorkspaceTabs.decode(target, metadata)
+            check(restored.isNotEmpty())
+            val closed = metadata.optJSONArray("closed")?.let { ids -> List(ids.length()) { ids.getString(it) } }.orEmpty()
+            val entries =
+                restored.map { data ->
+                    SnapshotTab(data, state.getString("buffer:${data.id}"), state.getBundle("draft:${data.id}"))
+                }
+            Snapshot(entries, active ?: restored.first().id, state.getBoolean("pending"), closed)
+        }
+    }
+
+    /** 先重建所有后台页的脏状态，再激活当前页；不等普通标签写盘。 */
+    private fun attachSnapshot(snapshot: Snapshot) {
+        restorePending = snapshot.pending
+        closedDuringRestore.addAll(snapshot.closed)
+        for ((data, buffer, draft) in snapshot.tabs) {
+            val entry = attach(data)
+            tabs += entry
+            if (buffer != null) editorBuffers[data.state.optString("bufferKey")] = buffer
+            if (draft != null) (entry.page as? FilesPage)?.restoreEditorDraft(draft)
+        }
+        setActive(snapshot.active)
+        if (restorePending) restoreTabs()
     }
 
     override fun onDestroy() {
+        tabOwner?.release()
+        if (isFinishing) replaceRecovery(null)
+        closeAllTabs()
+        envWaiters.clear()
         super.onDestroy()
         // shutdown 而不是 shutdownNow：后者会中断在途的 ensureReady/background，
         // 并与仍在提交的 worker.execute 抢出 RejectedExecutionException（#556）。
@@ -244,9 +551,12 @@ class WorkspaceActivity : BaseActivity() {
         // onDestroy 之后线程池已 shutdown：迟到的提交直接丢弃，不能崩在主线程。
         // runCatching 必须包住真正的提交本身——先探测再提交是 TOCTOU，
         // shutdown 可能正好落在两次调用之间（OCR 复核 medium）。
+        // ensureEnv 回调会把实际的终端启动 / Git 操作提交到这里。排队期间可能又开始
+        // 备份或决定重启；只让这批子任务在后台重新取门，普通文件和 UI 任务不受影响。
+        val usesEnvironment = deliveringEnv
         runCatching {
             worker.execute {
-                val outcome = runCatching(work)
+                val outcome = runCatching { if (usesEnvironment) BackupTransaction.withActiveProcess(work) else work() }
                 main.post {
                     if (isFinishing || isDestroyed) return@post
                     outcome
@@ -257,12 +567,23 @@ class WorkspaceActivity : BaseActivity() {
         }
     }
 
+    // 主线程只尝试取门，不等锁。缓存命中和后台装配结果投递都不能越过正在进行的备份。
+    private fun deliverReady(waiters: List<(Boolean) -> Unit>): Boolean =
+        BackupTransaction.tryRun {
+            envState = 2
+            deliveringEnv = true
+            try {
+                for (waiter in waiters) waiter(true)
+            } finally {
+                deliveringEnv = false
+            }
+        }
+
     /** 确认容器环境可用；同一时刻只准备一次，其余调用排队等待。 */
     fun ensureEnv(then: (Boolean) -> Unit) {
         when (envState) {
             2 -> {
-                then(true)
-                return
+                if (deliverReady(listOf(then))) return
             }
 
             -1 -> {
@@ -285,18 +606,19 @@ class WorkspaceActivity : BaseActivity() {
             runCatching {
                 worker.execute {
                     val ok =
-                        runCatching { env.ensureReady { text -> main.post { showStatus(text) } } }
+                        runCatching { env.ensureWorkspaceReady({ text -> main.post { showStatus(text) } }) }
                             .getOrDefault(false)
                     main.post {
                         // destroy 后 worker 任务仍可能跑完（shutdown 不中断在途任务）：
-                        // 这里若照常回调，waiter 们会去碰已 detach 的视图。
+                        // 这里若照常回调，waiter 们会去碰已销毁的页面。
                         if (isFinishing || isDestroyed) return@post
-                        envState = if (ok) 2 else -1
                         hideStatus()
                         val waiters = envWaiters.toList()
                         envWaiters.clear()
-                        for (waiter in waiters) waiter(ok)
-                        if (!ok) toast("环境未就绪")
+                        if (ok && deliverReady(waiters)) return@post
+                        envState = -1
+                        for (waiter in waiters) waiter(false)
+                        toast("环境未就绪")
                     }
                 }
             }.isSuccess
@@ -344,303 +666,119 @@ class WorkspaceActivity : BaseActivity() {
         }
         persist()
         Workspaces.select(this, target)
-        for (entry in tabs) {
-            pageHost.removeView(entry.page.view)
-            entry.page.onClosed()
-            releaseEditorBuffer(entry.data.state)
-        }
-        tabs.clear()
-        activeId = null
-        history.clear()
-        ahead.clear()
+        closeAllTabs()
+        tabOwner?.release()
         root = file
+        tabOwner = WorkspaceTabs.claim(root)
+        if (pendingState != null) showWorkspace()
         restoreTabs()
         activePage()?.onShown()
         updateBar()
     }
 
+    private fun closeAllTabs() {
+        editorOpenGeneration++
+        for (entry in tabs.toList()) {
+            entry.page.onClosed()
+            releaseEditorBuffer(entry.data.state)
+        }
+        tabs.clear()
+        closedDuringRestore.clear()
+        activeId = null
+        history.clear()
+        ahead.clear()
+    }
+
     // ---------------------------------------------------------------- 装配
 
-    /**
-     * 进入工作区的动画：页面从右侧推入，与跟手预览完全同一侧、同一尺寸。
-     *
-     * 容器始终全宽、只布局一次，用平移来展开：从手指已经拖出的比例接着滑到 0。
-     * 松手时预览占的是屏幕右侧 [fraction] 宽度，这里也从右侧同一位置起步，
-     * 两块矩形重合，才谈得上「接着展开」。时长与缓动统一取 [Motion]。
-     */
-    private fun enterFromDrawerShape() {
-        val screenWidth = resources.displayMetrics.widthPixels
-        if (screenWidth <= 0) return
-        // 跟手比例由入口通过 Intent 传入；没有再回落到完整展开。
-        val fraction = intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f)
-        container.layoutParams = container.layoutParams.apply { width = MATCH }
-        container.requestLayout()
-        if (fraction >= 1f) {
-            container.translationX = 0f
-            return
-        }
-        container.translationX = screenWidth * (1f - fraction)
-        container
-            .animate()
-            .translationX(0f)
-            .setDuration((Motion.LARGE_MS * (1f - fraction)).toLong().coerceAtLeast(Motion.SETTLE_MS))
-            .setInterpolator(Motion.standard)
-            .start()
-    }
-
-    private fun buildContainer(): View {
-        container =
-            FrameLayout(this).apply {
-                // 底色由 applyChromePalette 按当前页面决定，这里先不留默认色。
-            }
-
-        pageHost =
-            FrameLayout(this).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-            }
-        // 状态栏避让。不能用 applyTopSystemBarInset：沉浸式下 WindowInsets 会返回 0，
-        // 那样页面内容会顶到屏幕最上面、被状态栏与挖孔压住（这是工作区之前的实际情况）。
-        // 这里改用固定高度（状态栏与挖孔取较大者），与聊天页顶栏同一套口径。
-        // 内边距加在 pageHost 而不是各页面里，所有页面一次性都避让到。
-        pageHost.setPadding(0, topSafeInsetPx(), 0, 0)
-        container.addView(pageHost)
-
-        val bottom =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
-            }
-        dividerLine = line()
-        bottom.addView(dividerLine)
-        bottom.addView(toolRow())
-        // 底部工具栏也要让开系统导航栏：否则最下面一行按钮会被手势条压住。
-        bottom.padForBottomSafeInset()
-        bottomBar = bottom
-        container.addView(bottom)
-        applyChromePalette()
-
-        statusView =
-            TextView(this).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(onSurfaceVariant)
-                setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_tool_card)
-                visibility = View.GONE
-                layoutParams =
-                    FrameLayout
-                        .LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                        // container 没有顶部安全区，状态芯片要自己让开状态栏/挖孔（#558）。
-                        .apply { topMargin = dp(16f) + topSafeInsetPx() }
-            }
-        container.addView(statusView)
-        container.applyBottomInsetWithIme()
-        return container
-    }
-
-    private fun toolRow(): View {
-        val row =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MATCH, dp(BOTTOM_BAR_DP))
-            }
-        backButton = toolButton(R.drawable.ic_arrow_back, "返回") { handleBack() }
-        aheadButton = toolButton(R.drawable.ic_arrow_forward, "前进") { if (ahead.isNotEmpty()) stepAhead() }
-        row.addView(slot(backButton))
-        row.addView(slot(aheadButton))
-        val addButton = toolButton(R.drawable.ic_add, "新建标签页") { showNewTabSheet() }
-        val moreButton = toolButton(R.drawable.ic_more_vert, "更多操作") { showMenu() }
-        row.addView(slot(addButton))
-        countButton =
-            TextView(this).apply {
-                text = "1"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                gravity = Gravity.CENTER
-                isClickable = true
-                setOnClickListener { toggleOverview() }
-                setOnLongClickListener {
-                    activeId?.let { showTabActions(it) }
-                    true
-                }
-                layoutParams = FrameLayout.LayoutParams(dp(40f), dp(28f), Gravity.CENTER)
-            }
-        row.addView(slot(countButton))
-        row.addView(slot(moreButton))
-        // 只登记底栏自己的按钮：toolButton 也被标签总览的头部用到，在那里换色会把
-        // 总览面板里的关闭图标改成深灰，在面板底色上看不见。
-        toolButtons += listOf(backButton, aheadButton, addButton, moreButton)
-        return row
-    }
-
-    /**
-     * 顶栏（状态栏区域）与底栏的配色跟随当前页面。
-     *
-     * 状态栏是隐藏的，顶部那条安全区露出的是容器底色：终端页必须一起转黑，否则会在
-     * 终端顶上留一条白色，与整片黑色割裂。其余页面用主题的 surface 与卡片色。
-     */
-    private fun applyChromePalette() {
-        if (!::bottomBar.isInitialized) return
-        val terminal = tabs.firstOrNull { it.data.id == activeId }?.page?.kind == WorkspaceTabs.TERMINAL
-        val background = if (terminal) terminalBarBackground else surfaceContainerLow
-        val foreground = if (terminal) terminalBarForeground else onSurfaceVariant
-        container.setBackgroundColor(if (terminal) terminalBarBackground else surface)
-        bottomBar.setBackgroundColor(background)
-        dividerLine.setBackgroundColor(if (terminal) terminalBarDivider else outline)
-        countButton.setTextColor(foreground)
-        countButton.background = pill(if (terminal) terminalBarPill else surfaceContainerHigh)
-        for (button in toolButtons) button.setColorFilter(foreground)
-    }
-
-    private fun slot(child: View): View =
-        FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, MATCH, 1f)
-            addView(child)
-        }
-
-    private fun toolButton(
-        iconRes: Int,
-        /** 读屏名称（#87）：纯图标按钮必须有，否则 TalkBack 只报「按钮」。 */
-        label: String,
-        click: () -> Unit,
-    ): ImageButton =
-        ImageButton(this).apply {
-            setImageResource(iconRes)
-            contentDescription = label
-            // 默认按主题前景着色：底栏会在切页时再覆盖，标签总览头部的图标则用这个默认值。
-            setColorFilter(onSurface)
-            background = null
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            // 触控区 48dp、图标视觉仍靠 padding 收在中间（#87）：
-            // 扩大可点区域而不是放大图标。
-            val size = dp(48f)
-            layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
-            minimumWidth = size
-            minimumHeight = size
-            setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
-            setOnClickListener { click() }
-            // 底栏图标很密，按下只做轻微缩放、不做透明度：缩放在 40dp 的方块里最清楚。
-            setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v
-                            .animate()
-                            .scaleX(0.88f)
-                            .scaleY(0.88f)
-                            .setDuration(Motion.TAP_MS)
-                            .setInterpolator(Motion.standard)
-                            .start()
-                    }
-
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v
-                            .animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(Motion.SETTLE_MS)
-                            .setInterpolator(Motion.settle)
-                            .start()
-                    }
-                }
-                false
-            }
-        }
-
-    private fun line(): View =
-        View(this).apply {
-            // OCR low #561：dp() 是 toInt() 截断，0.7dp 在 1x 密度下变 0px，
-            // 发丝分割线直接消失。四舍五入并保底 1px。
-            val hairline = (0.7f * resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
-            layoutParams = LinearLayout.LayoutParams(MATCH, hairline)
-        }
-
-    private fun pill(fill: Int): android.graphics.drawable.GradientDrawable =
-        android.graphics.drawable.GradientDrawable().apply {
-            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-            cornerRadius = dp(8f).toFloat()
-            setColor(fill)
-        }
-
-    // ---------------------------------------------------------------- 标签
-
-    private fun restoreTabs() {
+    private fun restoreTabs(previousActive: String? = null) {
         // 路径回落与迁移失败必须让用户看到（#93）：否则文件「消失」了却没有任何解释。
         val pathNote = Workspaces.migrationWarning ?: Workspaces.fallbackReason
         if (pathNote != null) showStatus(pathNote)
-        // 先立刻建一个概览页，界面不至于空着等磁盘。
-        val fallback = WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject())
-        tabs += attach(fallback)
-        setActive(fallback.id)
-        updateBar()
-        // 恢复完成前禁止写盘（#786）：此刻 tabs 里只有占位页，
-        // 冷启动后用户立刻切后台/锁屏会触发 onPause → persist，
-        // 把占位页无条件写进 workspace.json，真实标签不可逆丢失。
+        // 系统快照也可能拍在读盘完成前。此时 tabs 是上一代尚未写回的增量，不能另立占位页。
         restorePending = true
-        // 代际号：切根目录会再跑一次 restoreTabs，旧根的回调可能后到。
-        // 不带代际就清标志，会在新根仍在恢复、tabs 只有占位页时放开写盘闸门，
-        // 一次 onPause 就把新工作区的 workspace.json 覆盖成占位页（#786 复发）。
-        val myRestore = ++restoreGeneration
-        // 标签状态是阻塞磁盘读，不能压在 Activity 创建的主线程上（#572）。
+        persistDroppedDuringRestore = tabs.isNotEmpty()
+        if (tabs.isEmpty()) {
+            val fallback = WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject())
+            tabs += attach(fallback)
+            setActive(fallback.id)
+        }
+        val generation = ++restoreGeneration
         val target = root
         background(
-            work = { WorkspaceTabs.load(target) },
-            then = then@{ restored ->
-                // 只有本次恢复的回调才能放开写盘闸门；旧根的迟到回调不算。
-                val currentRestore = myRestore == restoreGeneration
-                if (currentRestore) restorePending = false
-                val saved = restored.first
-                val savedActive = restored.second
-                // 期间用户可能已切换根目录或手动开过标签：那就不再回填，避免覆盖。
-                if (target != root || tabs.size > 1 || tabs.firstOrNull()?.data?.id != fallback.id) {
-                    // 恢复期间用户的真实操作（开/关标签）触发的 persist 全被闸门丢弃，
-                    // 不回填时内存里的 tabs 已是唯一事实，必须补写一次，
-                    // 否则冷启动后立刻开的标签会在切后台时丢失（OCR medium）。
-                    // 脏标志的清除也必须在代际守卫内：旧根的迟到回调不得
-                    // 抹掉仍在进行的新恢复的脏标志（OCR 复审 high）。
-                    if (currentRestore) {
-                        if (persistDroppedDuringRestore && target == root) persist()
-                        persistDroppedDuringRestore = false
-                    }
-                    return@then
+            work = { WorkspaceTabs.loadForRestore(target) },
+            then = then@{ (saved, active) ->
+                if (generation != restoreGeneration || target != root) return@then
+                if (saved.isNotEmpty()) {
+                    val selected = previousActive?.takeIf { id -> saved.any { it.id == id } } ?: active
+                    mergeTabs(saved, selected)
                 }
-                if (currentRestore) persistDroppedDuringRestore = false
-                if (saved.isEmpty()) return@then
-                if (saved.none { it.kind == WorkspaceTabs.OVERVIEW }) {
-                    saved.add(0, WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject()))
-                }
-                // 用恢复出来的集合替换占位页。
-                val placeholder = tabs.firstOrNull()
-                tabs.clear()
-                placeholder?.let {
-                    pageHost.removeView(it.page.view)
-                    // 占位页 onShown 时把 stateListener 挂上了进程级 ZController，
-                    // 不调 onClosed 摘掉就强引用 OverviewPage→Activity，
-                    // 每次带存档冷启动/切根都泄漏整个 Activity（#802）。
-                    it.page.onClosed()
-                }
-                for (data in saved) tabs += attach(data)
-                val initial = savedActive?.takeIf { id -> tabs.any { it.data.id == id } } ?: tabs.first().data.id
-                setActive(initial)
-                updateBar()
+                restorePending = false
+                closedDuringRestore.clear()
+                if (persistDroppedDuringRestore) persist()
+                persistDroppedDuringRestore = false
             },
             onError = {
-                if (myRestore == restoreGeneration) {
-                    restorePending = false
-                    // 读失败时同样可能已有用户操作被丢弃；tabs 里的现状就是事实，补写。
-                    if (persistDroppedDuringRestore && target == root) persist()
-                    // 清除同样在守卫内：旧根的迟到 onError 不得抹新恢复的脏标志。
-                    persistDroppedDuringRestore = false
+                if (generation == restoreGeneration && target == root) {
+                    // 暂时读不到不等于磁盘为空；保留写闸和增量，重建时再试。
+                    toast("无法读取已有标签，本次不覆盖原工作区记录")
                 }
-                com.coda.mobileui.core.AppLog
-                    .w("WorkspaceTabs", "恢复标签失败，保留概览页")
             },
         )
     }
 
+    /** 保留用户刚打开的页面实例（含编辑器队列），已关闭或已替换的增量不会出现在 tabs 里。 */
+    private fun mergeTabs(
+        saved: List<WorkspaceTab>,
+        savedActive: String?,
+    ) {
+        val placeholder = tabs.firstOrNull { it.data.kind == WorkspaceTabs.OVERVIEW }
+        val additions = tabs.filterNot { it === placeholder }
+        val ids = additions.mapTo(closedDuringRestore.toMutableSet()) { it.data.id }
+        val editorKeys = additions.mapNotNullTo(mutableSetOf()) { it.data.editorKey() }
+        val newPreview = additions.any { it.data.preview }
+        val restored =
+            saved
+                .mapNotNull { data ->
+                    // 旧实例可能在保存系统快照后才完成合并。同一 id/编辑目标只保留一次，以活页为准。
+                    if (data.id in ids || data.editorKey() in editorKeys) return@mapNotNull null
+                    if (newPreview) data.preview = false
+                    attach(data)
+                }.toMutableList()
+        val home = restored.firstOrNull { it.data.kind == WorkspaceTabs.OVERVIEW }
+        if (home == null) {
+            restored.add(0, placeholder ?: attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.OVERVIEW, JSONObject())))
+        } else if (placeholder != null) {
+            // 占位页持有进程级状态监听，替换时要释放；历史不得再指向它。
+            placeholder.page.onClosed()
+            history.replaceId(placeholder.data.id, home.data.id)
+            ahead.replaceId(placeholder.data.id, home.data.id)
+            if (activeId == placeholder.data.id) activeId = null
+        }
+        tabs.clear()
+        tabs.addAll(restored)
+        tabs.addAll(additions)
+        val initial =
+            when {
+                additions.isNotEmpty() -> activeId ?: home?.data?.id
+                restored.any { it.data.id == savedActive } -> savedActive
+                else -> null
+            }
+        setActive(initial ?: tabs.first().data.id)
+    }
+
+    private fun ArrayDeque<String>.replaceId(
+        old: String,
+        new: String,
+    ) {
+        for (i in indices) if (this[i] == old) this[i] = new
+    }
+
+    private fun WorkspaceTab.editorKey(): String? =
+        if (kind == WorkspaceTabs.EDITOR) state.optString("bufferKey").ifEmpty { state.optString("path") }.ifEmpty { null } else null
+
     private fun attach(data: WorkspaceTab): OpenTab {
         val page = createPage(data)
-        val view = page.view
-        view.visibility = View.GONE
-        pageHost.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
         return OpenTab(data, page)
     }
 
@@ -668,24 +806,25 @@ class WorkspaceActivity : BaseActivity() {
         return null
     }
 
+    /** 在途预览替换确认只授权这次打开；切根或新请求都作废旧确认。 */
+    private var editorOpenGeneration = 0L
+
     /**
      * 打开一个文件到编辑器标签页。
      *
      * 浏览与编辑是两种页面：文件页只负责列表，编辑器单独成页。单点文件给的是预览标签，
      * 同一时间只留一个，再点别的文件就在原位置换掉；改动或保存后转成常驻。
      */
-    fun openEditor(
+    internal fun openEditor(
         path: String,
         preview: Boolean = true,
         markdown: Boolean = false,
-        prefetchedText: String? = null,
-        prefetchedCharset: java.nio.charset.Charset = Charsets.UTF_8,
+        prefetched: EditorContent? = null,
     ) {
+        val token = ++editorOpenGeneration
         // 入口统一把关：文件页的「以文本打开」也会走到这里，不能只在列表层限制。
         blockedEditorReason(File(path))?.let {
-            android.widget.Toast
-                .makeText(this, it, android.widget.Toast.LENGTH_SHORT)
-                .show()
+            Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
             return
         }
         val existing =
@@ -705,38 +844,38 @@ class WorkspaceActivity : BaseActivity() {
             hideOverview()
             return
         }
-        // 文件页读过的正文先留给编辑器页：同一文件不再读第二遍。
-        if (prefetchedText != null) {
-            prefetchedPath = path
-            prefetchedBody = prefetchedText to prefetchedCharset
-        }
         val state = JSONObject().put("path", path).put("markdown", markdown)
         // 预览标签在原位置替换，标签顺序不跳。
         val slot = if (preview) tabs.indexOfFirst { it.data.preview } else -1
-        if (slot >= 0) {
-            val old = tabs[slot]
+        val old = tabs.getOrNull(slot)
+        // hasUnsavedEditor 会同步尚未交给 snapshotFlow 的输入。若旧页因此转为常驻，就另开标签。
+        val dirtyPage = (old?.page as? FilesPage)?.takeIf { it.hasUnsavedEditor() }
+        if (old != null && old.data.preview) {
             // 被顶替的预览标签可能有未保存编辑（改动即转常驻，但 200ms 判脏去抖
             // 与在途保存都没承诺转成功）：同 closeTab 一致先问过再扔（OCR medium）。
             // 移除必须放进确认后的路径：先 remove 再问的话，用户一拒绝
-            // 标签就从 tabs 里消失了而视图还挂在 pageHost 上，状态对不上。
-            val oldPage = old.page as? FilesPage
-            if (oldPage != null && oldPage.hasUnsavedEditor()) {
-                oldPage.requestLeaveEditor { canLeave ->
-                    if (!canLeave) return@requestLeaveEditor
-                    // 询问期间标签集合可能已变：按 id 重新定位，不能沿用旧 slot。
-                    val index = tabs.indexOfFirst { it.data.id == old.data.id }
+            // 标签就从 tabs 里消失了，状态对不上。
+            if (dirtyPage != null) {
+                // 保存期间文件页可能已关闭、切走，或开始了尚未交付给宿主的新预读。
+                val source = activePage()
+                val sourceGeneration = (source as? FilesPage)?.openGeneration
+                dirtyPage.requestLeaveEditor { canLeave ->
+                    if (!canLeave || token != editorOpenGeneration || source !== activePage()) return@requestLeaveEditor
+                    if (source is FilesPage && sourceGeneration != source.openGeneration) return@requestLeaveEditor
+                    // 重新定位原标签实例，不能沿用旧 slot 或命中恢复后复用的 id。
+                    val index = tabs.indexOfFirst { it === old }
                     if (index < 0) return@requestLeaveEditor
                     tabs.removeAt(index)
-                    replacePreviewSlot(index, old, state, preview, path)
+                    replacePreviewSlot(index, old, state, preview, prefetched)
                 }
                 return
             }
             tabs.removeAt(slot)
-            replacePreviewSlot(slot, old, state, preview, path)
+            replacePreviewSlot(slot, old, state, preview, prefetched)
         } else {
             val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
             tabs += entry
-            selectTab(entry.data.id)
+            selectTab(entry.data.id, prefetched)
             hideOverview()
         }
     }
@@ -747,23 +886,14 @@ class WorkspaceActivity : BaseActivity() {
         old: OpenTab,
         state: JSONObject,
         preview: Boolean,
-        path: String,
+        prefetched: EditorContent?,
     ) {
-        pageHost.removeView(old.page.view)
-        old.page.onClosed()
-        releaseEditorBuffer(old.data.state)
-        history.remove(old.data.id)
-        ahead.remove(old.data.id)
+        releaseTab(old)
         // 被顶替的就是当前页：先把 activeId 清掉，免得历史里留一个不存在的 id。
         if (activeId == old.data.id) activeId = null
-        // 询问期间用户可能开过别的预读正文：旧的一定要让位，不能让新文件读到旧内容。
-        if (prefetchedPath != null && prefetchedPath != path) {
-            prefetchedPath = null
-            prefetchedBody = null
-        }
         val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview))
         tabs.add(slot, entry)
-        selectTab(entry.data.id)
+        selectTab(entry.data.id, prefetched)
         updateBar()
         persist()
         hideOverview()
@@ -819,28 +949,12 @@ class WorkspaceActivity : BaseActivity() {
     /** 只读预览的正文不进 JSON 状态，按标签 key 暂存在内存里。 */
     private val editorBuffers = mutableMapOf<String, String>()
 
-    /**
-     * 文件页刚读出来的正文，等编辑器页来取。
-     *
-     * 只留一份：同一时间只会有一次「点开文件」在途，留一份足够，也不会把多个 2 MB 正文攒在内存里。
-     */
-    private var prefetchedPath: String? = null
-    private var prefetchedBody: Pair<String, java.nio.charset.Charset>? = null
-
-    /** 取走预读正文：读一次就删，避免下次打开同名旧内容。 */
-    fun takePrefetched(path: String): Pair<String, java.nio.charset.Charset>? {
-        if (prefetchedPath != path) return null
-        val body = prefetchedBody
-        prefetchedPath = null
-        prefetchedBody = null
-        return body
-    }
-
     /** 打开一段只读文本（压缩包内预览等），同样占一个编辑器标签。 */
     fun openReadOnlyEditor(
         name: String,
         content: String,
     ) {
+        editorOpenGeneration++
         // 键里带上内容指纹：只按「文件名 + 长度」会让不同目录的同名同长文件
         // 命中同一个标签，第二次打开看到的是上一个文件的内容。
         val key = "ro:$name:${content.length}:${content.hashCode()}"
@@ -866,11 +980,7 @@ class WorkspaceActivity : BaseActivity() {
         val slot = tabs.indexOfFirst { it.data.preview }
         if (slot >= 0) {
             val old = tabs.removeAt(slot)
-            pageHost.removeView(old.page.view)
-            old.page.onClosed()
-            releaseEditorBuffer(old.data.state)
-            history.remove(old.data.id)
-            ahead.remove(old.data.id)
+            releaseTab(old)
             if (activeId == old.data.id) activeId = null
             val entry = attach(WorkspaceTab(WorkspaceTabs.newId(), WorkspaceTabs.EDITOR, state, preview = true))
             tabs.add(slot, entry)
@@ -900,7 +1010,6 @@ class WorkspaceActivity : BaseActivity() {
         val entry = tabs.firstOrNull { it.data.id == id } ?: return false
         if (!PreviewPromotion.promote(entry.data)) return false
         updateBar()
-        if (overview != null) fillGrid()
         persist()
         return true
     }
@@ -911,8 +1020,7 @@ class WorkspaceActivity : BaseActivity() {
      * 与 [promotePage] 配合使用（OCR low #828）：promote 对「本来就是常驻」也返回
      * false，而这种情况不会自己变好，调用方必须能区分它，否则每次改动都要重扫一遍标签。
      */
-    fun isPagePinned(page: WorkspacePage): Boolean =
-        tabs.firstOrNull { it.page === page }?.let { !it.data.preview } ?: false
+    fun isPagePinned(page: WorkspacePage): Boolean = tabs.firstOrNull { it.page === page }?.let { !it.data.preview } ?: false
 
     /** 页面用：把自己从预览转成常驻。找不到标签时返回 false，调用方还能再试。 */
     fun promotePage(page: WorkspacePage): Boolean {
@@ -935,46 +1043,40 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     /** 记入历史的一次切换。 */
-    private fun selectTab(id: String) {
+    private fun selectTab(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         if (id == activeId) {
             hideOverview()
             return
         }
         activeId?.let { history.addLast(it) }
         ahead.clear()
-        setActive(id)
+        setActive(id, prefetched)
         persist()
-        if (overview != null) fillGrid()
     }
 
     /** 不记历史的切换。 */
-    private fun setActive(id: String) {
+    private fun setActive(
+        id: String,
+        prefetched: EditorContent? = null,
+    ) {
         val next = tabs.firstOrNull { it.data.id == id } ?: return
         if (activeId != id) {
+            edge = null
             tabs.firstOrNull { it.data.id == activeId }?.let { previous ->
-                previous.page.view.visibility = View.GONE
                 previous.page.onHidden()
             }
-            next.page.view.visibility = View.VISIBLE
-            // 轻量淡入：切页时给一次明确的"内容换了"的反馈，不做位移动画以免与
-            // 各页自身的滚动位置打架。
-            next.page.view
-                .animate()
-                .cancel()
-            next.page.view.alpha = 0f
-            next.page.view
-                .animate()
-                .alpha(1f)
-                .setDuration(Motion.SETTLE_MS)
-                .setInterpolator(Motion.standard)
-                .start()
             activeId = id
-            next.page.onShown()
+            // 预读正文只随本次激活交给目标编辑器。即使开页失败，也不会留给复用同一路径的标签。
+            if (next.page is EditorPage) next.page.onShown(prefetched) else next.page.onShown()
         }
         updateBar()
     }
 
     private fun stepBack() {
+        while (activeId != null && history.lastOrNull() == activeId) history.removeLast()
         val previous = history.removeLastOrNull() ?: return
         activeId?.let { ahead.addLast(it) }
         setActive(previous)
@@ -1001,18 +1103,21 @@ class WorkspaceActivity : BaseActivity() {
         closeTabNow(id)
     }
 
+    private fun releaseTab(entry: OpenTab) {
+        val id = entry.data.id
+        // 上一代可能已把系统快照里的增量合并写盘。记录关闭/替换，防止迟到的读盘重新打开它。
+        if (restorePending) closedDuringRestore.add(id)
+        entry.page.onClosed()
+        releaseEditorBuffer(entry.data.state)
+        history.removeAll { it == id }
+        ahead.removeAll { it == id }
+    }
+
     private fun closeTabNow(id: String) {
         val index = tabs.indexOfFirst { it.data.id == id }
         if (index < 0) return
         val entry = tabs.removeAt(index)
-        entry.page.view
-            .animate()
-            .cancel()
-        pageHost.removeView(entry.page.view)
-        entry.page.onClosed()
-        releaseEditorBuffer(entry.data.state)
-        history.remove(id)
-        ahead.remove(id)
+        releaseTab(entry)
         if (activeId == id) {
             activeId = null
             val neighbour = tabs.getOrNull(index) ?: tabs.getOrNull(index - 1)
@@ -1025,9 +1130,6 @@ class WorkspaceActivity : BaseActivity() {
         }
         updateBar()
         persist()
-        // 总览就是标签管理页：关掉标签后必须重建网格，否则卡片仍停在原处，
-        // 点关闭看起来像没反应。
-        if (overview != null) fillGrid()
     }
 
     private fun closeOthers(keep: String) {
@@ -1056,59 +1158,33 @@ class WorkspaceActivity : BaseActivity() {
         exceptId: String? = null,
         action: () -> Unit,
     ) {
-        val dirty =
-            tabs
-                .filter { it.data.id != exceptId }
-                .mapNotNull { it.page as? FilesPage }
-                .filter { it.hasUnsavedEditor() }
-        if (dirty.isEmpty()) {
-            action()
-            return
+        // 逐页保存可能很慢。前面已获准关闭的页若又有编辑，需要按新版本再问一次。
+        val approved = mutableMapOf<FilesPage, Long>()
+
+        fun next() {
+            val page =
+                tabs
+                    .asSequence()
+                    .filter { it.data.id != exceptId }
+                    .mapNotNull { it.page as? FilesPage }
+                    .firstOrNull { approved[it] != it.editorEditRevision && it.hasUnsavedEditor() }
+            if (page == null) {
+                action()
+                return
+            }
+            page.requestLeaveEditor { ok ->
+                if (ok) {
+                    approved[page] = page.editorEditRevision
+                    next()
+                }
+            }
         }
-        askDirty(dirty, 0, action)
+        next()
     }
 
-    /** 依次询问每一张脏页面；全部同意后才执行 [action]。 */
-    private fun askDirty(
-        dirty: List<FilesPage>,
-        index: Int,
-        action: () -> Unit,
-    ) {
-        if (index >= dirty.size) {
-            action()
-            return
-        }
-        dirty[index].requestLeaveEditor { ok ->
-            if (ok) askDirty(dirty, index + 1, action)
-            // 拒绝即中止：已经处理过的页面保持原样，后续一个都不动
-        }
-    }
-
+    /** 底栏状态变化：自增版本号驱动 Compose 重组。 */
     private fun updateBar() {
-        val canBack = history.isNotEmpty()
-        backButton.isEnabled = canBack
-        // 可用/禁用不再直接跳到目标值：淡一下，眼睛能看出"能点了"这件事发生了变化。
-        fadeToolButton(backButton, if (canBack) 1f else 0.35f)
-        val canAhead = ahead.isNotEmpty()
-        aheadButton.isEnabled = canAhead
-        fadeToolButton(aheadButton, if (canAhead) 1f else 0.35f)
-        countButton.crossFadeText(tabs.size.toString())
-        applyChromePalette()
-    }
-
-    /** 底栏图标的状态切换：透明度过渡，避免一下子跳过去。 */
-    private fun fadeToolButton(
-        button: ImageButton,
-        target: Float,
-    ) {
-        if (button.alpha == target) return
-        button.animate().cancel()
-        button
-            .animate()
-            .alpha(target)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .start()
+        barTick++
     }
 
     // 单线程：连续切标签会连发多次 persist，串行写才不会互相覆盖
@@ -1125,17 +1201,19 @@ class WorkspaceActivity : BaseActivity() {
      * 覆盖掉用户真实的标签集合，且不可逆。
      */
     private var restorePending = false
+    private val closedDuringRestore = mutableSetOf<String>()
 
     /** 恢复代际：切根目录时递增，旧回调不得放开新恢复的写盘闸门。 */
     private var restoreGeneration = 0
 
-    /** 恢复期间是否有 persist 被闸门丢弃：不回填时要在恢复结束后补写一次。 */
+    /** 恢复期间是否需要在合并后补写一次。 */
     private var persistDroppedDuringRestore = false
 
     private fun persist() {
-        // 恢复未完成时一律不写：宁可丢这一次状态更新，也不能覆盖真实标签。
-        // 但要记下「丢过」：如果恢复结果最终不回填（用户已手动开标签），
-        // 这些被丢弃的更新就是唯一事实，恢复结束时要补写。
+        // 根目录已确定但私有快照仍在 IO：onPause 或切根不能用空页覆盖磁盘记录。
+        if (pendingState != null) return
+        val owner = tabOwner?.takeIf { it.isCurrent } ?: return
+        // 回填期间只记录有增量，等当前根和代际合并后统一补写。
         if (restorePending) {
             persistDroppedDuringRestore = true
             return
@@ -1174,296 +1252,25 @@ class WorkspaceActivity : BaseActivity() {
                     }
                 tab.data.copy(state = copy)
             }
-        val active = activeId
         // root 必须在排队时就取快照：switchRootNow 会先 persist() 再改 root，
         // 后台任务真正执行时 root 可能已经是新目录，于是「新 root + 旧 tabs」
         // 把上一个工作区的标签写进新工作区的 .coda/workspace.json（#61）。
-        val rootForSave = root
-        // onDestroy 后 workspaceIo 已 shutdown：放弃这次写盘，不能崩在主线程。
-        runCatching { workspaceIo.execute { runCatching { WorkspaceTabs.save(rootForSave, snapshot, active) } } }
+        if (!workspaceIo.isShutdown) owner.enqueueSave(workspaceIo, snapshot, activeId)
     }
 
     // ------------------------------------------------------------ 标签总览
 
     private fun toggleOverview() {
-        if (overview != null) hideOverview() else showOverview()
+        if (overviewVisible) hideOverview() else showOverview()
     }
 
     private fun showOverview() {
-        val scrim =
-            FrameLayout(this).apply {
-                setBackgroundColor(0x99000000.toInt())
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                alpha = 0f
-                // OCR low #560：面板以 MATCH/MATCH 铺满整个 scrim 且可点击，
-                // 点击背景永远命中面板，这里的监听器不可能触发，已删除。
-                // 「关闭总览」走标题栏关闭按钮或返回键。
-            }
-        val panel =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(surface)
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                isClickable = true
-            }
-        val header =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                // 概览是覆盖整屏的面板，标题栏必须自己让开状态栏与挖孔
-                setPadding(dp(16f), dp(14f) + topSafeInsetPx(), dp(10f), dp(8f))
-            }
-        header.addView(
-            TextView(this).apply {
-                text = "标签页"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                setTextColor(onSurface)
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            },
-        )
-        header.addView(toolButton(R.drawable.ic_close_lucide, "关闭标签总览") { hideOverview() })
-        panel.addView(header)
-
-        val scroll =
-            ScrollView(this).apply {
-                isFillViewport = true
-                layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
-            }
-        val grid =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12f), 0, dp(12f), dp(16f))
-            }
-        overviewGrid = grid
-        scroll.addView(grid, ViewGroup.LayoutParams(MATCH, WRAP))
-        panel.addView(scroll)
-
-        val footer =
-            FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(MATCH, WRAP)
-                setPadding(0, dp(8f), 0, dp(20f))
-            }
-        footer.addView(
-            ImageView(this).apply {
-                setImageResource(R.drawable.ic_add)
-                setColorFilter(onPrimary)
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_circle_button)
-                val size = dp(52f)
-                layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
-                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-                setOnClickListener {
-                    hideOverview()
-                    showNewTabSheet()
-                }
-            },
-        )
-        panel.addView(footer)
-
-        fillGrid()
-        scrim.addView(panel)
-        container.addView(scrim)
-        overview = scrim
-        // 遮罩淡入 + 面板轻微上移，给"管理页被拉起"的方向感。
-        panel.translationY = dp(24f).toFloat()
-        scrim
-            .animate()
-            .alpha(1f)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-        panel
-            .animate()
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-    }
-
-    private fun fillGrid() {
-        val grid = overviewGrid ?: return
-        grid.removeAllViews()
-        var index = 0
-        var rowIndex = 0
-        while (index < tabs.size) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (slot in 0 until 2) {
-                val params =
-                    LinearLayout.LayoutParams(0, WRAP, 1f).apply {
-                        if (slot == 0) rightMargin = dp(5f) else leftMargin = dp(5f)
-                    }
-                val entry = tabs.getOrNull(index + slot)
-                if (entry == null) {
-                    row.addView(View(this), params)
-                } else {
-                    row.addView(tabCard(entry), params)
-                }
-            }
-            grid.addView(
-                row,
-                LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10f) },
-            )
-            // 逐行错开入场：网格整体重建时如果一起出现，看着像闪了一下；
-            // 每行晚 24ms 出来，读起来是"卡片一张张落位"。
-            row.alpha = 0f
-            row.translationY = dp(10f).toFloat()
-            row
-                .animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay((rowIndex * 24L).coerceAtMost(180L))
-                .setDuration(Motion.PANEL_MS)
-                .setInterpolator(Motion.standard)
-                .start()
-            rowIndex++
-            index += 2
-        }
-    }
-
-    private fun tabCard(entry: OpenTab): View {
-        val selected = entry.data.id == activeId
-        val card =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14f), dp(12f), dp(10f), dp(14f))
-                background = ContextCompat.getDrawable(this@WorkspaceActivity, R.drawable.bg_tab_card)
-                isClickable = true
-                setOnClickListener {
-                    selectTab(entry.data.id)
-                    hideOverview()
-                }
-            }
-        // 按下轻微缩放：卡片是管理页里唯一的可点对象，给一次即时反馈。
-        // 返回 false 让点击与关闭按钮继续照常派发。
-        card.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v
-                        .animate()
-                        .scaleX(0.97f)
-                        .scaleY(0.97f)
-                        .setDuration(Motion.TAP_MS)
-                        .setInterpolator(Motion.standard)
-                        .start()
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v
-                        .animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(Motion.SETTLE_MS)
-                        .setInterpolator(Motion.settle)
-                        .start()
-                }
-            }
-            false
-        }
-        val head =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-        head.addView(
-            ImageView(this).apply {
-                setImageResource(iconFor(entry.data.kind))
-                setColorFilter(if (selected) primary else onSurfaceVariant)
-                layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { rightMargin = dp(8f) }
-            },
-        )
-        head.addView(
-            TextView(this).apply {
-                text = WorkspaceTabs.labelOf(entry.data)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(if (selected) primary else onSurface)
-                // 预览标签用斜体区分：它会被下一个打开的文件顶替，名字不是"固定"的。
-                if (entry.data.preview) typeface = Typeface.create("sans-serif", Typeface.ITALIC)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            },
-        )
-        head.addView(
-            ImageView(this).apply {
-                setImageResource(R.drawable.ic_close_lucide)
-                contentDescription = "关闭标签"
-                setColorFilter(onSurfaceVariant)
-                // 48dp 触控区（#87）：30dp 的关闭图标很容易误触相邻卡片。
-                val size = dp(48f)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                minimumWidth = size
-                minimumHeight = size
-                setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
-                setOnClickListener {
-                    // 淡出动画放到关闭确认之后（OCR #821）：脏编辑器会先弹确认，
-                    // 用户取消时卡片若已淡出就永远留在总览里不可见。
-                    // 干净标签立即淡出；脏标签等 canClose 通过再淡出并关闭。
-                    val page = entry.page
-                    if (page is FilesPage && page.hasUnsavedEditor()) {
-                        page.requestLeaveEditor { canClose ->
-                            if (canClose) {
-                                // 保存回调可能晚于总览被收起（OCR r10）：卡片已
-                                // detach 时动画只排队不执行，withEndAction 永远
-                                // 不跑，标签关不掉。detach 就直接关。
-                                if (!card.isAttachedToWindow) {
-                                    closeTabNow(entry.data.id)
-                                    return@requestLeaveEditor
-                                }
-                                card
-                                    .animate()
-                                    .scaleX(0.92f)
-                                    .scaleY(0.92f)
-                                    .alpha(0f)
-                                    .setDuration(Motion.SETTLE_MS)
-                                    .setInterpolator(Motion.standard)
-                                    .withEndAction { closeTabNow(entry.data.id) }
-                                    .start()
-                            }
-                        }
-                        return@setOnClickListener
-                    }
-                    // 先让这张卡缩一下再真正关掉，避免网格里"凭空少一格"
-                    card
-                        .animate()
-                        .scaleX(0.92f)
-                        .scaleY(0.92f)
-                        .alpha(0f)
-                        .setDuration(Motion.SETTLE_MS)
-                        .setInterpolator(Motion.standard)
-                        .withEndAction { closeTab(entry.data.id) }
-                        .start()
-                }
-            },
-        )
-        card.addView(head)
-        val detail = entry.page.subtitle()
-        card.addView(
-            TextView(this).apply {
-                text = if (detail.isNullOrEmpty()) entry.page.title else detail
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(onSurfaceVariant)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-                setPadding(0, dp(8f), 0, 0)
-                minLines = 2
-            },
-        )
-        return card
+        edge = null
+        overviewVisible = true
     }
 
     private fun hideOverview() {
-        val view = overview ?: return
-        overview = null
-        overviewGrid = null
-        // 淡出后再摘除；期间新开的遮罩以 alpha 动画覆盖，不做等待。
-        view
-            .animate()
-            .alpha(0f)
-            .setDuration(Motion.SETTLE_MS)
-            .setInterpolator(Motion.standard)
-            .withEndAction {
-                if (view.parent === container) container.removeView(view)
-            }.start()
-        view.isClickable = false
+        overviewVisible = false
     }
 
     // -------------------------------------------------------------- 弹出面板
@@ -1473,7 +1280,7 @@ class WorkspaceActivity : BaseActivity() {
      *
      * [into] 非空表示就地换页（从标签菜单点"新建标签页"进来），复用那张卡片。
      */
-    private fun showNewTabSheet(into: CodaSheet? = null) {
+    private fun showNewTabSheet(into: ComposeCodaSheet? = null) {
         val kinds =
             listOf(
                 WorkspaceTabs.OVERVIEW,
@@ -1481,75 +1288,55 @@ class WorkspaceActivity : BaseActivity() {
                 WorkspaceTabs.GIT,
                 WorkspaceTabs.TERMINAL,
             )
-        // 真正承载这一页的卡片：就地换页时是宿主，否则是稍后新建的那张。
-        // 用一个容器持有，闭包在构建时就能拿到正确的引用。
-        val holder = arrayOfNulls<CodaSheet>(1)
-
-        fun fill(column: LinearLayout) {
-            column.removeAllViews()
+        val sheet = into ?: ComposeCodaSheet(this).title("新建标签页")
+        val rows: @Composable ColumnScope.() -> Unit = {
             for (kind in kinds) {
-                column.addView(
-                    sheetRow(iconFor(kind), WorkspaceTabs.label(kind), describeKind(kind)) {
-                        holder[0]?.dismiss()
-                        createTab(kind, null)
-                    },
-                )
+                WsSheetRow(iconFor(kind), WorkspaceTabs.label(kind), describeKind(kind)) {
+                    sheet.dismiss()
+                    createTab(kind, null)
+                }
             }
         }
         if (into != null) {
-            holder[0] = into
             into.navigate {
                 title("新建标签页")
-                content { column -> fill(column) }
+                content { rows() }
                 primaryAction("关闭") { it.dismiss() }
             }
             return
         }
-        val sheet = CodaSheet(this).title("新建标签页")
-        holder[0] = sheet
-        sheet.content { column -> fill(column) }
+        sheet.content { rows() }
         sheet.show()
     }
 
     private fun showTabActions(
         id: String,
-        into: CodaSheet? = null,
+        into: ComposeCodaSheet? = null,
     ) {
         val label = tabs.firstOrNull { it.data.id == id }?.let { WorkspaceTabs.labelOf(it.data) } ?: "标签"
         // 菜单页就地换到"标签操作"时，宿主是那张已经打开的卡；否则自己新建一张。
-        val holder = arrayOfNulls<CodaSheet>(1)
-
-        fun fill(column: LinearLayout) {
-            column.removeAllViews()
-            column.addView(
-                sheetRow(R.drawable.ic_close_lucide, "关闭标签", null) {
-                    holder[0]?.dismiss()
-                    closeTab(id)
-                },
-            )
-            column.addView(
-                sheetRow(R.drawable.ic_close_lucide, "关闭其他标签", null) {
-                    holder[0]?.dismiss()
-                    closeOthers(id)
-                },
-            )
-            column.addView(
-                sheetRow(R.drawable.ic_add, "新建标签页", null) {
-                    holder[0]?.let { showNewTabSheet(it) }
-                },
-            )
+        val sheet = into ?: ComposeCodaSheet(this).title(label)
+        val rows: @Composable ColumnScope.() -> Unit = {
+            WsSheetRow(R.drawable.ic_close_lucide, "关闭标签", null) {
+                sheet.dismiss()
+                closeTab(id)
+            }
+            WsSheetRow(R.drawable.ic_close_lucide, "关闭其他标签", null) {
+                sheet.dismiss()
+                closeOthers(id)
+            }
+            WsSheetRow(R.drawable.ic_add, "新建标签页", null) {
+                showNewTabSheet(sheet)
+            }
         }
         if (into != null) {
-            holder[0] = into
             into.navigate {
                 title(label)
-                content { column -> fill(column) }
+                content { rows() }
             }
             return
         }
-        val sheet = CodaSheet(this).title(label)
-        holder[0] = sheet
-        sheet.content { column -> fill(column) }
+        sheet.content { rows() }
         sheet.show()
     }
 
@@ -1569,36 +1356,38 @@ class WorkspaceActivity : BaseActivity() {
         // 页面自己的菜单（Git 的提交/分支/拉取/推送、文件页的新建等）之前从未被渲染，
         // 这些动作只能靠控制卡，入口等于不存在。这里合并进同一个菜单。
         val items = baseItems + pageItems.filter { it !in baseItems }
-        val sheet = CodaSheet(this).title(root.name.ifEmpty { "工作区" }).subtitle(root.absolutePath)
-        sheet.content { column ->
-            column.removeAllViews()
+        val sheet = ComposeCodaSheet(this).title(root.name.ifEmpty { "工作区" }).subtitle(root.absolutePath)
+        sheet.content {
             for (item in items) {
-                column.addView(
-                    sheetRow(null, item, null) {
-                        when (item) {
-                            // 这两项原本"关掉菜单再开新卡"，改成同一张卡就地换页
-                            "新建标签页" -> {
-                                showNewTabSheet(sheet)
-                            }
+                WsSheetRow(null, item, null) {
+                    // 异步切根可能在菜单打开后才完成，不能把旧菜单的操作发给新工作区。
+                    if (page !== activePage()) {
+                        sheet.dismiss()
+                        return@WsSheetRow
+                    }
+                    when (item) {
+                        // 这两项原本"关掉菜单再开新卡"，改成同一张卡就地换页
+                        "新建标签页" -> {
+                            showNewTabSheet(sheet)
+                        }
 
-                            "切换工作区目录" -> {
-                                pickRoot(sheet)
-                            }
+                        "切换工作区目录" -> {
+                            pickRoot(sheet)
+                        }
 
-                            else -> {
-                                sheet.dismiss()
-                                when (item) {
-                                    "标签总览" -> showOverview()
-                                    "刷新当前标签" -> refreshActivePage()
-                                    "关闭当前标签" -> activeId?.let { closeTab(it) }
-                                    "关闭其他标签" -> activeId?.let { closeOthers(it) }
-                                    "关闭全部标签" -> closeAll()
-                                    else -> page?.onMenuItem(item)
-                                }
+                        else -> {
+                            sheet.dismiss()
+                            when (item) {
+                                "标签总览" -> showOverview()
+                                "刷新当前标签" -> refreshActivePage()
+                                "关闭当前标签" -> activeId?.let { closeTab(it) }
+                                "关闭其他标签" -> activeId?.let { closeOthers(it) }
+                                "关闭全部标签" -> closeAll()
+                                else -> page?.onMenuItem(item)
                             }
                         }
-                    },
-                )
+                    }
+                }
             }
         }
         sheet.show()
@@ -1607,83 +1396,21 @@ class WorkspaceActivity : BaseActivity() {
     /** 刷新当前标签：先压暗再回亮，给一次看得见的确认。 */
     private fun refreshActivePage() {
         val page = activePage() ?: return
+        // 刷新动作直接调页面，不放在 LaunchedEffect 里等 refreshTick：屏幕未组合或
+        // 后台时 tick 可能丢，刷新就成了静默空操作（OCR medium）；tick 只管压暗回亮。
+        page.onMenuItem("刷新")
         // 刷新大多很快，内容原样重画时用户看不出发生过什么。
         // 先轻微压暗再回亮，给一次"确实刷新了"的确认感。
-        val view = page.view
-        view.animate().cancel()
-        view
-            .animate()
-            .alpha(0.55f)
-            .setDuration(Motion.TAP_MS)
-            .setInterpolator(Motion.standard)
-            .withEndAction {
-                page.onMenuItem("刷新")
-                view
-                    .animate()
-                    .alpha(1f)
-                    .setDuration(Motion.PANEL_MS)
-                    .setInterpolator(Motion.standard)
-                    .start()
-            }.start()
+        refreshTick++
     }
 
     /** 选择工作区目录；[into] 非空时就地换页，不再关菜单另开一张。 */
-    private fun pickRoot(into: CodaSheet? = null) {
+    private fun pickRoot(into: ComposeCodaSheet? = null) {
         if (into != null) {
             DirectoryPicker.attachTo(into, this, "选择工作区目录", root) { switchRoot(it) }
         } else {
             DirectoryPicker.show(this, "选择工作区目录", root) { switchRoot(it) }
         }
-    }
-
-    private fun sheetRow(
-        iconRes: Int?,
-        text: String,
-        detail: String?,
-        click: () -> Unit,
-    ): View {
-        val row =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(12f), 0, dp(12f))
-                isClickable = true
-                setOnClickListener { click() }
-                pressFeedback(pressedAlpha = 0.6f)
-            }
-        if (iconRes != null) {
-            row.addView(
-                ImageView(this).apply {
-                    setImageResource(iconRes)
-                    setColorFilter(onSurfaceVariant)
-                    layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { rightMargin = dp(14f) }
-                },
-            )
-        }
-        val texts =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-            }
-        texts.addView(
-            TextView(this).apply {
-                this.text = text
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(onSurface)
-            },
-        )
-        if (!detail.isNullOrEmpty()) {
-            texts.addView(
-                TextView(this).apply {
-                    this.text = detail
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(2f), 0, 0)
-                },
-            )
-        }
-        row.addView(texts)
-        return row
     }
 
     private fun describeKind(kind: String): String =
@@ -1706,67 +1433,405 @@ class WorkspaceActivity : BaseActivity() {
 
     // ---------------------------------------------------------------- 手势
 
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                swipeStartX = ev.x
-                swipeStartY = ev.y
-                swipeArmed = ev.x <= dp(28f).toFloat()
-                swipeTaken = false
-            }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) edge = null
+    }
 
-            MotionEvent.ACTION_MOVE -> {
-                // MOVE 阶段过阈值即接管（#788）：UP 的返回值只说明有子视图
-                // 消费过 DOWN——ScrollView/可点击行/终端几乎恒真，靠它判
-                // 「没人要这个手势」等于返回手势永不触发。横向位移明确压过
-                // 纵向时给子视图发 CANCEL 收回序列，自己接管；纵向滚动先过
-                // 阈值则解除武装，列表滚动不受影响（#557 语义保留）。
-                if (swipeArmed && !swipeTaken) {
-                    val dx = ev.x - swipeStartX
-                    val dy = kotlin.math.abs(ev.y - swipeStartY)
-                    if (dy > dp(12f) && dy > dx) {
-                        swipeArmed = false
-                    } else if (dx > dp(72f) && dx > dy * 2) {
-                        swipeTaken = true
-                        val cancel =
-                            MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
-                        super.dispatchTouchEvent(cancel)
-                        cancel.recycle()
+    private fun startEdge(ev: MotionEvent): Pair<BackTarget, WorkspaceBackDrag>? {
+        if (ev.pointerCount != 1 || ev.x !in 0f..dp(28f).toFloat()) return null
+        val target = backTarget() ?: return null
+        // 只在明确没有页内手势的概览页竞争。Git 画布/详情、双栏文件/压缩包、编辑器
+        // 选择与终端均有自己的横向或多指操作，不能先给子树 CANCEL 再问它是否消费。
+        if (target.overview || target.page !is OverviewPage) return null
+        val config = ViewConfiguration.get(this)
+        return target to
+            WorkspaceBackDrag(
+                ev.getPointerId(0),
+                ev.x,
+                ev.y,
+                config.scaledTouchSlop,
+                dp(72f),
+                config.scaledMinimumFlingVelocity,
+                config.scaledMaximumFlingVelocity,
+            )
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            edgeExclusive = false
+            edge = startEdge(ev)
+            return super.dispatchTouchEvent(ev)
+        }
+        val up = action == MotionEvent.ACTION_UP
+        try {
+            val candidate = edge
+            if (candidate != null) {
+                val (target, drag) = candidate
+                if ((!up && action != MotionEvent.ACTION_MOVE) || ev.pointerCount != 1 ||
+                    ev.getPointerId(0) != drag.pointer || target != backTarget()
+                ) {
+                    edge = null
+                } else {
+                    when (drag.update(ev.x, ev.y, ev.eventTime, up)) {
+                        WorkspaceBackDrag.Result.Cancel -> {
+                            edge = null
+                        }
+
+                        WorkspaceBackDrag.Result.Pass -> {
+                            Unit
+                        }
+
+                        WorkspaceBackDrag.Result.Take -> {
+                            if (!edgeExclusive) {
+                                edgeExclusive = true
+                                val cancel = MotionEvent.obtain(ev).apply { this.action = MotionEvent.ACTION_CANCEL }
+                                try {
+                                    super.dispatchTouchEvent(cancel)
+                                } finally {
+                                    cancel.recycle()
+                                }
+                            }
+                        }
+
+                        WorkspaceBackDrag.Result.Commit -> {
+                            if (edgeExclusive) handleBack()
+                        }
                     }
                 }
             }
-
-            MotionEvent.ACTION_UP -> {
-                if (swipeTaken) {
-                    swipeArmed = false
-                    swipeTaken = false
-                    slideOut()
-                    // 序列已被 CANCEL 收走，UP 不再发给子视图。
-                    return true
-                }
-                swipeArmed = false
-            }
-
-            MotionEvent.ACTION_CANCEL -> {
-                swipeArmed = false
-                swipeTaken = false
+            return edgeExclusive || super.dispatchTouchEvent(ev)
+        } finally {
+            if (up || action == MotionEvent.ACTION_CANCEL) {
+                edge = null
+                edgeExclusive = false
             }
         }
-        return super.dispatchTouchEvent(ev)
     }
 
-    private fun slideOut() {
-        // 边缘右滑是容器侧的退出路径：先归位再询问，避免取消后界面停在半滑出状态。
-        container.translationX = 0f
-        guardDirtyEditor {
-            container
-                .animate()
-                .translationX(container.width.toFloat())
-                .setDuration(com.coda.mobileui.Motion.STANDARD)
-                .withEndAction {
-                    container.translationX = 0f
-                    finish()
-                }.start()
+    // ---------------------------------------------------------------- 界面（Compose）
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    @Suppress("FunctionName")
+    internal fun WorkspaceScreen(backdrop: LayerBackdrop) {
+        val context = LocalContext.current
+        val density = LocalDensity.current
+        val scheme = MaterialTheme.colorScheme
+        val topInset = with(density) { context.topSafeInsetPx().toDp() }
+        val screenWidth = context.resources.displayMetrics.widthPixels
+        val terminal = activePage()?.kind == WorkspaceTabs.TERMINAL
+        val pageBackground = if (terminal) Color(terminalBarBackground) else scheme.surface
+        val barBackground = if (terminal) Color(terminalBarBackground) else scheme.surfaceContainerLow
+        val barForeground = if (terminal) Color(terminalBarForeground) else scheme.onSurfaceVariant
+        val barDivider = if (terminal) Color(terminalBarDivider) else scheme.outlineVariant
+        val barPill = if (terminal) Color(terminalBarPill) else scheme.surfaceContainerHigh
+
+        // 入场：从手指已经拖出的比例接着滑到 0；退场：整体滑到屏幕右侧再结束页面。
+        val offset = remember { Animatable(1f - startFraction) }
+        LaunchedEffect(exiting) {
+            if (exiting) {
+                // 等实际动画（含系统倍率）跑到终点。入场中返回从当前值衔接，效果取消不 finish。
+                val duration = com.coda.mobileui.Motion.STANDARD
+                offset.animateTo(1f, tween(duration.toInt()))
+                if (!isFinishing && !isDestroyed) finish()
+            } else {
+                val duration = (Motion.LARGE_MS * (1f - startFraction)).toLong().coerceAtLeast(Motion.SETTLE_MS)
+                offset.animateTo(0f, tween(duration.toInt()))
+            }
+        }
+
+        // 「刷新当前标签」的压暗回亮。
+        var flash by remember { mutableStateOf(false) }
+        LaunchedEffect(refreshTick) {
+            if (refreshTick > 0) {
+                flash = true
+                delay(Motion.TAP_MS)
+                flash = false
+            }
+        }
+        val pageAlpha by animateFloatAsState(
+            targetValue = if (flash) 0.55f else 1f,
+            animationSpec = tween(durationMillis = if (flash) Motion.TAP_MS.toInt() else Motion.PANEL_MS.toInt()),
+            label = "refreshFlash",
+        )
+
+        // 读一下底栏版本号：历史/前进/标签数变化时让底栏与总览重组。
+        // barTick 只增不减（从 0 起），读它本身就会订阅，不必再和 0 比较（OCR low）。
+        val bar = barTick
+        val active = tabs.firstOrNull { it.data.id == activeId }
+        val canBack = history.any { it != activeId }
+        val canAhead = ahead.isNotEmpty()
+
+        WorkspaceLayout(
+            modifier = Modifier.graphicsLayer { translationX = offset.value * screenWidth },
+            barBackground = barBackground,
+            barDivider = barDivider,
+            page = {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .background(pageBackground)
+                            .padding(top = topInset)
+                            .graphicsLayer { alpha = pageAlpha },
+                ) {
+                    if (active != null) {
+                        key(active.data.id) { active.page.Content(backdrop) }
+                    }
+                }
+            },
+            tools = {
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_arrow_back, "返回", barForeground, enabled = canBack) { handleBack() }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_arrow_forward, "前进", barForeground, enabled = canAhead) {
+                        if (ahead.isNotEmpty()) stepAhead()
+                    }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_add, "新建标签页", barForeground) { showNewTabSheet() }
+                }
+                ToolSlot {
+                    Box(
+                        modifier =
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(barPill)
+                                .combinedClickable(
+                                    onClick = { toggleOverview() },
+                                    onLongClick = { activeId?.let { showTabActions(it) } },
+                                ).padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text(text = tabs.size.toString(), color = barForeground, fontSize = 13.sp)
+                    }
+                }
+                ToolSlot {
+                    ToolIcon(R.drawable.ic_more_vert, "更多操作", barForeground) { showMenu() }
+                }
+            },
+        ) {
+            // 顶部状态提示：从上方轻轻落下。
+            AnimatedVisibility(
+                visible = statusText != null,
+                enter = fadeIn() + slideInVertically { -it },
+                exit = fadeOut() + slideOutVertically { -it },
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = topInset + 16.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = scheme.surfaceContainerLow,
+                ) {
+                    Text(
+                        text = statusText.orEmpty(),
+                        color = scheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            // 标签总览：覆盖整屏，标题栏自己让开状态栏与挖孔。
+            if (overviewVisible) {
+                OverviewPanel(topInset = topInset, barTick = bar)
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun RowScope.ToolSlot(content: @Composable () -> Unit) {
+        Box(
+            modifier = Modifier.weight(1f).fillMaxHeight(),
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun ToolIcon(
+        iconRes: Int,
+        label: String,
+        tint: Color,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = label,
+                tint = tint.copy(alpha = if (enabled) 1f else 0.35f),
+            )
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    @Suppress("FunctionName")
+    private fun OverviewPanel(
+        topInset: androidx.compose.ui.unit.Dp,
+        barTick: Int,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val scroll = rememberScrollState()
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    // 总览空白处也要拦住点击，不能穿透到下层页面或底栏；卡片和滚动仍由子项处理。
+                    .pointerInput(Unit) { detectTapGestures { } },
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize().background(scheme.surface),
+            ) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, top = topInset + 14.dp, end = 10.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "标签页",
+                        color = scheme.onSurface,
+                        fontSize = 18.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = { hideOverview() }, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close_lucide),
+                            contentDescription = "关闭标签总览",
+                            tint = scheme.onSurface,
+                        )
+                    }
+                }
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(scroll)
+                            .padding(horizontal = 12.dp),
+                ) {
+                    // 读一下版本号：预览标签转常驻、切换选中后卡片要跟着刷新。
+                    // barTick 只增不减（从 0 起），直接以它为 remember 键即可订阅，
+                    // 不必再写恒真的 if (barTick >= 0)（OCR low）。
+                    val tabList =
+                        remember(barTick) {
+                            tabs.toList()
+                        }
+                    tabList.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEach { entry ->
+                                TabCard(entry, Modifier.weight(1f))
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(scheme.primary)
+                                .clickable {
+                                    hideOverview()
+                                    showNewTabSheet()
+                                },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = "新建标签页",
+                            tint = scheme.onPrimary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    @Suppress("FunctionName")
+    private fun TabCard(
+        entry: OpenTab,
+        modifier: Modifier = Modifier,
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        val selected = entry.data.id == activeId
+        val detail = entry.page.subtitle()
+        Surface(
+            modifier =
+                modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable {
+                        selectTab(entry.data.id)
+                        hideOverview()
+                    },
+            shape = RoundedCornerShape(16.dp),
+            color = scheme.surfaceContainerLow,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, top = 12.dp, end = 10.dp, bottom = 14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(iconFor(entry.data.kind)),
+                        contentDescription = null,
+                        tint = if (selected) scheme.primary else scheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = WorkspaceTabs.labelOf(entry.data),
+                        color = if (selected) scheme.primary else scheme.onSurface,
+                        fontSize = 15.sp,
+                        fontStyle = if (entry.data.preview) FontStyle.Italic else FontStyle.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(48.dp)
+                                .clickable { closeTab(entry.data.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close_lucide),
+                            contentDescription = "关闭标签",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = if (detail.isNullOrEmpty()) entry.page.title else detail,
+                    color = scheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    minLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
         }
     }
 
@@ -1774,18 +1839,12 @@ class WorkspaceActivity : BaseActivity() {
 
     private fun showStatus(text: String) {
         if (isFinishing || isDestroyed) return
-        val wasVisible = statusView.visibility == View.VISIBLE
-        statusView.text = text
-        if (wasVisible) return
-        // 从上方轻轻落下：状态条是"浮在上面的一行提示"，给它一个来源方向。
-        statusView.visibility = View.VISIBLE
-        statusView.enterFrom(-dp(8f).toFloat(), Motion.SETTLE_MS)
+        statusText = text
     }
 
     private fun hideStatus() {
         if (isFinishing || isDestroyed) return
-        if (statusView.visibility != View.VISIBLE) return
-        statusView.exitTo(-dp(6f).toFloat()) { statusView.visibility = View.GONE }
+        statusText = null
     }
 
     private fun toast(text: String) {
@@ -1794,57 +1853,4 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
-
-    /**
-     * 主题属性解析缓存（#563）。
-     *
-     * 之前每次 color(attr) 都新建 TypedValue 并重新解析：applyChromePalette 一次约 9 个，
-     * 而它在每次标签切换/关闭时都跑；tabCard/sheetRow/fillGrid 还逐行解析。
-     * 主题或配置变化时由 [invalidateThemeCache] 清空。
-     */
-    private val colorCache = HashMap<Int, Int>()
-
-    private fun color(attr: Int): Int =
-        colorCache.getOrPut(attr) {
-            val value = TypedValue()
-            if (theme.resolveAttribute(attr, value, true)) {
-                if (value.resourceId != 0) ContextCompat.getColor(this, value.resourceId) else value.data
-            } else {
-                0xFF808080.toInt()
-            }
-        }
-
-    /** 主题/配置变了：丢掉解析结果，下次访问重新解析。 */
-    private fun invalidateThemeCache() {
-        colorCache.clear()
-    }
-
-    /**
-     * 深色模式切换、字体缩放等配置变化会换掉主题属性值，
-     * 缓存必须在这里失效，否则界面会留着旧配色（#563）。
-     */
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
-        super.onConfigurationChanged(newConfig)
-        invalidateThemeCache()
-        applyChromePalette()
-    }
-
-    private val surface: Int get() = color(com.google.android.material.R.attr.colorSurface)
-
-    private val onSurface: Int get() = color(com.google.android.material.R.attr.colorOnSurface)
-
-    private val onSurfaceVariant: Int
-        get() = color(com.google.android.material.R.attr.colorOnSurfaceVariant)
-
-    private val surfaceContainerLow: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerLow)
-
-    private val surfaceContainerHigh: Int
-        get() = color(com.google.android.material.R.attr.colorSurfaceContainerHigh)
-
-    private val onPrimary: Int get() = color(com.google.android.material.R.attr.colorOnPrimary)
-
-    private val primary: Int get() = color(androidx.appcompat.R.attr.colorPrimary)
-
-    private val outline: Int get() = color(com.google.android.material.R.attr.colorOutlineVariant)
 }

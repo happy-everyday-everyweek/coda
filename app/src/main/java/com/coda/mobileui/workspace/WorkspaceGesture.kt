@@ -37,6 +37,31 @@ internal enum class WorkspaceGestureAction {
  * 设置页、搜索结果页这类非会话页永远不进入工作区。
  */
 internal object WorkspaceGesturePolicy {
+    /** 只有从窗口物理边缘向内起划才参与竞争。位移阈值不是命中区。 */
+    const val START_ZONE_DP = 24
+
+    enum class Edge { Left, Right }
+
+    fun startEdge(
+        x: Float,
+        width: Int,
+        zone: Int,
+    ): Edge? =
+        when {
+            width <= 2 * zone || x < 0f || x >= width -> null
+            x < zone -> Edge.Left
+            x >= width - zone -> Edge.Right
+            else -> null
+        }
+
+    /** 首次明确的纵向或反向移动永久让出手势，不能在 UP 时重新认领。 */
+    fun rejected(
+        edge: Edge,
+        dx: Float,
+        dy: Float,
+        slop: Int,
+    ): Boolean = (abs(dy) > slop && abs(dy) >= abs(dx)) || (if (edge == Edge.Left) dx < -slop else dx > slop)
+
     /** 抽屉开合与工作区提交共用的边缘阈值（dp）。 */
     const val EDGE_DP = 48
 
@@ -188,4 +213,49 @@ internal object WorkspaceGesturePolicy {
         dy: Float,
         context: Context,
     ): Boolean = dx < -context.edgePx.toFloat() && abs(dx) > abs(dy)
+}
+
+/** 左缘返回是可撤销的候选；MOVE 只接管触摸，不授权导航。 */
+internal class WorkspaceBackDrag(
+    val pointer: Int,
+    private val x: Float,
+    private val y: Float,
+    private val slop: Int,
+    private val distance: Int,
+    private val minVelocity: Int,
+    private val maxVelocity: Int,
+) {
+    private var peak = x
+    private var previous = x
+    private var previousTime = 0L
+    private var lastHorizontalTime = 0L
+    private var velocity = 0f
+
+    enum class Result { Pass, Cancel, Take, Commit }
+
+    fun update(
+        nowX: Float,
+        nowY: Float,
+        time: Long,
+        up: Boolean,
+    ): Result {
+        val dx = nowX - x
+        val dy = nowY - y
+        if (WorkspaceGesturePolicy.rejected(WorkspaceGesturePolicy.Edge.Left, dx, dy, slop)) return Result.Cancel
+        // 最后一次 MOVE → UP 也可能反向；不能沿用只统计到 MOVE 的整段平均速度。
+        // 纯纵向抖动仍是下次测速的起点，但不能给上一次横向速度续期。
+        if (previous != nowX) {
+            val speed = 1000f * (nowX - previous) / (time - previousTime).coerceAtLeast(1L)
+            velocity = speed.coerceIn(-maxVelocity.toFloat(), maxVelocity.toFloat())
+            lastHorizontalTime = time
+        } else if (time - lastHorizontalTime > 100L) {
+            velocity = 0f
+        }
+        previous = nowX
+        previousTime = time
+        peak = maxOf(peak, nowX)
+        if (dx <= distance || dx <= abs(dy) * 2) return Result.Pass
+        if (!up) return Result.Take
+        return if (peak - nowX > slop || velocity <= -minVelocity) Result.Cancel else Result.Commit
+    }
 }

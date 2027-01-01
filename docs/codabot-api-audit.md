@@ -4,9 +4,12 @@ This is by an automated agent, not a human.
 
 审计对象：`app/src/main/java/com/coda/mobileui/personal/*`（Kotlin 宿主侧，下称「前端」）与 `kernel/maibot-lite/src/lite_android_bridge.py`、`lite_coding_tool.py`、`lite_runtime.py`、`src/config/**`（Python 内核侧，下称「后端」）。
 
-架构前提（后文所有结论都建立在这一条上）：**Coda 的 App 与内核之间没有 HTTP**。桥只有两条路——Kotlin 用 Chaquopy 直接 `getModule("src.lite_android_bridge")` 并 `callAttr`（`CodaBotRuntime.kt:136-138`），Python 反向通过 `_controller` 全局对象回调 Kotlin 实现的 `Listener`（`lite_coding_tool.py:17`）。因此「API 不一致」在本文里的含义是**跨语言调用约定不一致**，而不是路由缺失。纯只读审计，未修改任何源码或配置。
+本文审计的 **CodaBot 本地 Chaquopy 桥**不走 HTTP。Kotlin 通过 `getModule("src.lite_android_bridge")` 和 `callAttr` 建桥（`CodaBotRuntime.kt:122–128`），Python 侧的工具通过注入的 `_controller` 调用 Kotlin `Listener`（`lite_coding_tool.py:19,366–376,600–747`），消息和错误则直接回调同一个宿主对象（`lite_android_bridge.py:185–190,349–350`）。这里的 API 一致性指跨语言调用约定；另有实验性 Android WebUI 的 HTTP 服务和 ZCode 的 `app-server --stdio` 通道，不适用这个结论。原审计为只读静态核对。
 
 ---
+
+> **历史口径说明**：第 1–8 节保留为 #1102 修复前的审计快照，其中的计数与“待修复”状态
+> 不代表当前代码；其中的行号也对应当时的源码。当前前端与桥接计数、后续处置见第 9 节。
 
 ## 1. 三类缺陷总表（可直接贴回 #1102）
 
@@ -134,13 +137,13 @@ This is by an automated agent, not a human.
 
 ---
 
-## 5. 配置项对照：后端 63 段 vs 前端 6 个设置页
+## 5. 配置项对照（修复前快照：后端 63 段 vs 前端 6 个设置页；当前 5 页见第 9 节）
 
 后端 `kernel/maibot-lite/config/bot_config.toml` 共 **63 个 section**、**340 个唯一键**（389 处叶子赋值）。模型侧 `model_config.toml` 另有 `[inner]`、`[web]`、`[[models]]`、`[[api_providers]]`、`[model_task_config.*]` 5 类段。
 
-前端 CodaBot 设置入口：`SettingsData.kt:117-147` 六个分类（外观/人设/提示词/记忆/模型/聊天），实际落到 `CodaBotProfile` 的 **15 个偏好键**（`CodaBotStore.kt:100-112`）：名称、头像皮肤、头像图、人设、系统提示词、用户称呼、用户背景、规划供应商/模型、回复供应商/模型、气泡样式、动画形象、转发 Coding 事件。
+前端 CodaBot 设置入口（**修复前快照**）：`SettingsData.kt:117-147` 六个分类（外观/人设/提示词/记忆/模型/聊天），实际落到 `CodaBotProfile` 的 **15 个偏好键**（`CodaBotStore.kt:100-112`）：名称、头像皮肤、头像图、人设、系统提示词、用户称呼、用户背景、规划供应商/模型、回复供应商/模型、气泡样式、动画形象、转发 Coding 事件。
 
-即：**后端 340 个键，前端暴露 15 个**。其中桥真正写进内核的只有 3 个——`bot.nickname`、`personality.personality`、`personality.behavior_style`（`lite_android_bridge.py:261-274`）；其余 12 个是纯 UI 偏好。
+即（**修复前快照**）：**后端 340 个键，前端暴露 15 个**。其中桥真正写进内核的只有 3 个——`bot.nickname`、`personality.personality`、`personality.behavior_style`（`lite_android_bridge.py:261-274`）；其余 12 个是纯 UI 偏好。当前字段与桥接键见第 9 节。
 
 ### 未暴露但用户需要调（分 3 批）
 
@@ -249,27 +252,40 @@ Python 侧类型转换风险：
 4. **`params.toolName` 的真实形态未验证**：`CodaBotRuntime.kt:93` 的 `params` 来自 `ZController.Listener.onSessionPermissionRequest`，其上游是内核 bundle（`app/src/main/assets/core/zcode.cjs`），未反查该 JSON 是否会带 `null`。C2 因此标为「缺陷」而非「现网故障」，需抓一次真实审批事件确认。
 5. **未覆盖 `app/src/main/java/com/coda/mobileui/core/` 全量**：`ZController.kt`、`ZCodeModels.kt`、`ProviderStore.kt`、`WebUiHost.kt` 只审了与 CodaBot 桥接相关的部分；其余 `opt*` 用法（`ZCodeModels` 有 30+ 处）未逐条核对。
 6. **模板漂移的 6 处只做了值比较**，未确认是否有 `legacy_migration.py` 覆盖（该文件存在 `keyword_reaction` 迁移逻辑，`:320-321`），可能有未读到的迁移路径。
-7. **本文引用的计数**：WebUI 路由 376；`bot_config.toml` 63 段 / 340 唯一键；pydantic schema 字段 388；前端 CodaBot 偏好 15 个、设置页 6 个；Listener 方法 11 个（7 个被调用 / 2 个回调 / 2 个死接口）；`personal` 包 `opt*` 用法 10 处；缺陷 14 项。
+7. **本文引用的计数（修复前快照）**：WebUI 路由 376；`bot_config.toml` 63 段 / 340 唯一键；pydantic schema 字段 388；前端 CodaBot 偏好 15 个、设置页 6 个；Listener 方法 11 个（7 个被调用 / 2 个回调 / 2 个死接口）；`personal` 包 `opt*` 用法 10 处；缺陷 14 项。当前前端与桥接计数见第 9 节。
 8. **未验证 `a_memorix` 是否真的完全不工作**：`maisaka/memory/heuristic_injector.py:64,176,296` 等确实读 `global_config.a_memorix.integration`，若这些路径在插件关闭时仍被调用，行为是「读了配置但功能不可用」，需要运行期确认。
 
 ---
 
 ## 9. 修复状态（#1102 收尾）
 
-审计的 14 项已按第 7 节的批次全部处理，分三个 PR：
+### 当前前端与桥接计数
+
+以下只按当前源码复核设置入口、个人配置与本地桥，不更新第 1–8 节中的后端路由、模板或 schema 统计：
+
+- `SettingsData.kt:116–148` 的 Coda Bot 一级设置页为 **5 个**：形象与名称、人设与提示词、了解你、规划与回复模型、聊天与数据；系统提示词已并入“人设与提示词”（`SettingsData.kt:1642–1664`），内核调试日志在通用“日志”页（`SettingsData.kt:1799–1812`）。
+- `CodaBotProfile`（`CodaBotStore.kt:19–52,80–83`）有 **17 个字段**（`name`、`avatarSkinId`、`avatarUri`、`persona`、`systemPrompt`、`userName`、`userAbout`、`plannerProviderId`、`plannerModel`、`replyProviderId`、`replyModel`、`bubbleStyle`、`petAnimation`、`privateContextSize`、`replyStyle`、`privateReplyPaused`、`kernelDebugLog`）；`forward_coding_events` 仍是独立偏好，不是 profile 字段。
+- `create_android_bridge` 除 `instance_dir` 和 `host` 外接收 **10 个**由 profile 派生的参数（`lite_android_bridge.py:354–367`）。建桥时写入 **9 个**独立的 `global_config` 键（`:237–260,283–298,328–348`，不计另写的模型配置文件）：`bot.nickname`、`personality.personality`、`personality.behavior_style`、`chat.max_private_context_size`、`personality.reply_style`、`chat.reply_timing.private_reply_paused`、`log.log_level`、`log.console_log_level`、`log.file_log_level`。
+- `CodaBotRuntime.Listener`（`CodaBotRuntime.kt:21–31,122–177`）有 **9 个方法**：7 个工具调用（session、model、审批、文件、终端）与 2 个回调（`onMessage`、`onError`）；`sendToSession` / `stopSession` 已不在接口内。
+
+### 分批处置
+
+原审计的 14 项分三批处置。B 类只选取适合私聊的设置与排障开关，并非所有相关字段均已可配置；下表也不代表端到端验证通过。
 
 | 批次 | 项 | PR |
 | --- | --- | --- |
 | 第一批（C 类 + A 类真 bug） | C1、C2、C3、C4、A1、A4 | #1124 |
-| 第二批（B 类设置暴露） | B1、B2、B3（合进「人设与提示词」页） | #1129 |
+| 第二批（私聊设置） | B1 私聊上下文条数、B2 暂停私聊回复、B3 单一回复口吻 | #1129 |
 | 第三批（清理） | A2、A3、A5、A6、B4 | #1130 |
+
+第二批接入 `chat.max_private_context_size`、`chat.reply_timing.private_reply_paused` 与 `personality.reply_style`；未开放群聊 `chat.max_context_size`、`talk_value` / `private_talk_value` 或多口吻选择。
 
 第三批各条的落地方式：
 
-- **A2**：删掉 `_model_capability_lines` 死分支（宿主从不发 `max_output_tokens`，`max_tokens` 永远写不进去）。要恢复输出上限，应在 `ProviderStore.Provider` 上加字段并真正下发，而不是复活这段读不到键的代码。
-- **A3**：`providerConfig()` 不再传 `task`（Python 全仓无读取）。
+- **A2**：删掉 `_model_capability_lines` 死分支（CodaBot 的 `providerConfig()` 不下发 `max_output_tokens`，原分支无法据此设置 `max_tokens`）。要恢复输出上限，应在 `ProviderStore.Provider` 上加字段并真正下发，而不是复活这段读不到键的代码。
+- **A3**：`providerConfig()` 不再传 `task`（这条桥接路径未读取该字段）。
 - **A5**：删掉 `Listener.sendToSession` / `Listener.stopSession` 及两个只服务于它们的私有 helper（`coding_agent` 的发送/停止走 `controlSession`）。
-- **A6**：`WebUiHost` 的 4 个多会话路由（`/api/session/new`、`/api/session/open/{id}`、`/api/sessions`、`/api/messages`）标注为「已实现、未接线的预留能力」，随包前端只用 `/api/state`、`/api/send`、`/api/stop`。
-- **B4**：新增「内核调试日志」开关（设置 → 日志 → 排障），开 = 内核 `log.log_level` / `console_log_level` 调到 DEBUG，关 = INFO；只在建桥时写入，改完重开 Bot 页生效。单独调 `log.log_level` 不生效——`console_log_level` / `file_log_level` 存在时它只是兜底值。
+- **A6**：实验性 Android `WebUiHost` 的 4 个多会话路由（`/api/session/new`、`/api/session/open/{id}`、`/api/sessions`、`/api/messages`）为保留能力（`WebUiHost.kt:704–798`）。仓内 `webui/index.html:125,142,159` 只调用 `/api/state`、`/api/send`、`/api/stop`。前端不打进 APK，而是按需从 Release 下载 `coda-webui.zip`（`WebUiHost.kt:20–38,145–164`）；设备实际下载版本的调用范围须另核。这与 Python 内核 WebUI 路由统计无关。
+- **B4**：设置 → 日志 → 排障中的「内核调试日志」在建桥时生效，修改后需重新打开 Bot 页。`log.log_level`、`log.console_log_level`、`log.file_log_level` 同步设为 DEBUG（开）或 INFO（关）；内核日志模块可用时也更新 `LOG_CONFIG` 和控制台、文件两个 handler（`lite_android_bridge.py:271–298,345–346`）。调试日志可能含敏感信息，请在排障后关闭并重建桥，共享前先脱敏。
 
-**仍未处理（第 5 节第二批 / 第三批的其余项）**：`multiple_reply_style`、`expression.*`、`emoji.*`、`response_splitter.*`、`chinese_typo.*`、`visual.*`、`keyword_reaction.*`、`chat.enable_reply_at`、`debug.show_maisaka_thinking` —— 需要新 UI 控件或属于小众偏好，留待后续按需接入。**不建议暴露**的那些（`a_memorix.*`、`webui.*`、`mcp.*`、`plugin_runtime.*` 等）仍按第 7 节第 5 条不做。
+**仍未开放的示例（见第 5 节）**：`multiple_reply_style`、`expression.*`、`emoji.*`、`response_splitter.*`、`chinese_typo.*`、`visual.*`、`keyword_reaction.*`、`chat.enable_reply_at`、`debug.show_maisaka_thinking` —— 需要新 UI 控件或属于小众偏好，留待后续按需接入。**不建议暴露**的那些（`a_memorix.*`、`webui.*`、`mcp.*`、`plugin_runtime.*` 等）仍按第 7 节第 5 条不做。

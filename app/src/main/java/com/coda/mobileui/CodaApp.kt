@@ -2,7 +2,9 @@ package com.coda.mobileui
 import android.app.Application
 import androidx.appcompat.app.AppCompatDelegate
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.Bg
+import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
 import com.coda.mobileui.core.UpdateInstaller
 import com.coda.mobileui.ext.Extensions
@@ -33,6 +35,9 @@ class CodaApp : Application() {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         }
         if (!isMainProcess()) return
+        // 皮肤库预热（#922）：all()/resolve() 要读 7 份内置资产与自定义 manifest，
+        // 以前是 UI 线程按需读。启动时在后台读一次，之后所有 UI 路径都只读内存。
+        PetSkins.prime(this)
         // 种子色色板预热：自定义主色的整套色板在后台线程先算出来，首个页面就能命中
         // 缓存，主线程不用等。明暗两套都算——这里读到的 configuration 未必已经反映
         // 用户刚切的主题模式，两套都备着最稳。计算失败不影响启动，页面会走回落色板。
@@ -48,12 +53,13 @@ class CodaApp : Application() {
                 AppLog.e(TAG, "色板预热失败", e)
             }
         }
+
         // 手机控制：开关开启时恢复本地 MCP 服务器（供内核连接）。
         // 启动含 socket 绑定、token 落盘等 IO，与下面的扩展装载一样放进后台线程，
         // 不能挂在 onCreate 上拖慢冷启动。
         Bg.run {
             try {
-                PhoneControl.startIfEnabled(this)
+                startPhoneControl()
             } catch (e: Exception) {
                 // 只吞可恢复异常，并留下线索；OOM、栈溢出这类 Error 交给崩溃防护
                 AppLog.e(TAG, "手机控制启动失败", e)
@@ -74,6 +80,11 @@ class CodaApp : Application() {
                 AppLog.e(TAG, "更新包清理失败", e)
             }
         }
+    }
+
+    internal fun startPhoneControl() {
+        // 临时导入的开关可能是关闭的；只有回滚完成后才能判断是否需要启动。
+        BackupRollback.withRecoveredSettings(this) { PhoneControl.startIfEnabled(this) }
     }
 
     /**

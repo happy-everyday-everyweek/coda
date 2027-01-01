@@ -1,6 +1,8 @@
 package com.coda.mobileui.workspace
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,5 +33,14 @@ class FilesActionAreaTest {
     fun `unmeasured width does not flip the layout`() {
         // 未测量时 MeasureSpec 可能给 0；不能因为一次 0 宽就把操作区改成竖排并留下状态。
         assertFalse(actionAreaStacks(availablePx = 0, stackBelowPx = 780))
+    }
+
+    @Test
+    fun `empty copy appears only after the directory finishes loading`() {
+        assertNull(filesEmptyMessage(fileCount = null, loading = true))
+        assertNull(filesEmptyMessage(fileCount = null, loading = false))
+        assertNull(filesEmptyMessage(fileCount = 0, loading = true))
+        assertNull(filesEmptyMessage(fileCount = 2, loading = false))
+        assertEquals("此目录下没有文件", filesEmptyMessage(fileCount = 0, loading = false))
     }
 }

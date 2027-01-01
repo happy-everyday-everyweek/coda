@@ -1,6 +1,12 @@
 """Android 宿主桥把聊天偏好写进内核配置的边界（#1102 B1/B3/B2）。"""
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import sys
+
+import pytest
 
 from src.lite_android_bridge import _apply_chat_preferences, _apply_log_level, _default_reply_style
 
@@ -92,3 +98,23 @@ def test_debug_log_switch_off_restores_info() -> None:
     assert config.log.log_level == "INFO"
     assert config.log.console_log_level == "INFO"
     assert config.log.file_log_level == "INFO"
+
+
+def test_constructor_failure_does_not_publish_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import lite_android_bridge, lite_coding_tool
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAIBOT_INSTANCE_DIR", str(tmp_path))
+    config = _config()
+    config.bot = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "src.config.config", SimpleNamespace(global_config=config))
+    monkeypatch.setattr(lite_android_bridge, "_write_model_config", Mock())
+    monkeypatch.setattr(lite_android_bridge, "_apply_log_level", Mock())
+    monkeypatch.setattr(lite_android_bridge, "_AndroidBotBridge", Mock(side_effect=RuntimeError("startup failed")))
+    publish = Mock()
+    monkeypatch.setattr(lite_coding_tool, "configure_host_controller", publish)
+
+    with pytest.raises(RuntimeError, match="startup failed"):
+        lite_android_bridge.create_bridge(str(tmp_path), object(), "bot", "user", "persona", "", "{}", "{}")
+
+    publish.assert_not_called()

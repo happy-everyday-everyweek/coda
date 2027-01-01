@@ -17,7 +17,7 @@
   但不会再有透底的那一瞬间。
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:interpolator/fast_out_slow_in">
+    android:interpolator="@interpolator/coda_standard_decelerate">
     <translate
         android:duration="@integer/motion_standard"
         android:fromXDelta="12%"

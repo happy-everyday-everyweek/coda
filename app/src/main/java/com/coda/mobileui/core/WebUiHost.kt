@@ -1,6 +1,8 @@
 package com.coda.mobileui.core
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -451,22 +453,7 @@ object WebUiHost {
 
     // ---------------------------------------------------------------- 请求处理
 
-    /** HTTP 线程里执行 ZController 动作前的公共前提：内核必须已启动。 */
-    private fun withKernel(
-        appCtx: Context,
-        action: () -> Unit,
-    ) {
-        val zc = ZController.get(appCtx)
-        if (zc.runtime.isRunning) {
-            action()
-            return
-        }
-        // 冷启动时 runtime.call 的 writer 还是 null，请求会被静默丢弃；
-        // 先拉起内核，回调在主线程触发，动作本身已切换到不依赖当前线程的形式。
-        zc.ensureStarted { ok, msg ->
-            if (ok) action() else AppLog.w("WebUi", "内核未就绪，动作被丢弃：$msg")
-        }
-    }
+    private val main by lazy { Handler(Looper.getMainLooper()) }
 
     private fun handle(
         socket: java.net.Socket,
@@ -582,23 +569,9 @@ object WebUiHost {
                     // 否则回调写回必然落在已关闭的流上（#774）。
                     // 旗标只在所有权真正移交时置位（见下）：校验早退路径
                     // 仍由 finally 统一关闭，否则每个被拒请求都泄漏 fd（OCR r9）。
-                    val zc = ZController.get(appCtx)
                     val msg = runCatching { JSONObject(body).optString("text") }.getOrDefault("")
                     if (msg.isBlank()) {
                         respondJson(output, JSONObject().put("error", "text 不能为空"))
-                        return
-                    }
-                    if (zc.running) {
-                        respondJson(output, JSONObject().put("error", "Agent 正在运行中，请先停止"))
-                        return
-                    }
-                    // 内核未就绪时不要假装成功：调用方拿到 503 才能等待或重试。
-                    if (!zc.runtime.isRunning) {
-                        respondJson(
-                            output,
-                            JSONObject().put("error", "内核未就绪").put("kernelReady", false),
-                            503,
-                        )
                         return
                     }
                     // OCR r12：stop() 之后进来的请求不能走异步移交——工厂会新建
@@ -614,7 +587,7 @@ object WebUiHost {
                     // worker。一次性旗标、超时与写回细节统一在 DeferredResponder。
                     val responder =
                         DeferredResponder(this, s, output, "coda-webui-send-write", "发送响应写回失败")
-                    // 校验全部通过，所有权此刻移交给回调/定时器。
+                    // 控制器校验也在主线程异步完成，此刻就移交给回调/定时器。
                     deferredSocket = true
                     responder.begin()
                     // stop() 可能恰好在此刻关掉调度器（OCR r11）：无法安排超时就直接回
@@ -624,8 +597,20 @@ object WebUiHost {
                             { respondJson(output, JSONObject().put("error", "发送超时"), 504) },
                         )
                     if (!armed) return
-                    try {
-                        zc.send(msg) { ok, err ->
+                    responder.onController(appCtx, "发送失败") { zc ->
+                        if (zc.running) {
+                            responder.respond { respondJson(output, JSONObject().put("error", "Agent 正在运行中，请先停止")) }
+                            return@onController
+                        }
+                        if (!zc.runtime.isRunning) {
+                            responder.respond {
+                                respondJson(output, JSONObject().put("error", "内核未就绪").put("kernelReady", false), 503)
+                            }
+                            return@onController
+                        }
+                        // 同一个主线程任务固定目标；send 内同步校验、解析模型并提交，重试沿用该快照。
+                        val sid = zc.currentSessionId
+                        zc.send(msg, expectedSessionId = sid) { ok, err ->
                             responder.respond {
                                 if (ok) {
                                     respondJson(output, JSONObject().put("ok", true))
@@ -634,22 +619,10 @@ object WebUiHost {
                                 }
                             }
                         }
-                    } catch (t: Throwable) {
-                        responder.respond {
-                            respondJson(output, JSONObject().put("error", t.message ?: "发送失败"), 502)
-                        }
                     }
                 }
 
                 method == "POST" && path == "/api/stop" -> {
-                    val zc = ZController.get(appCtx)
-                    // 内核没起、或本来没有进行中的回合：终态已满足，按成功回（stopped=false），
-                    // 别让界面把「无事可做」当成失败。zc.running 才是「有没有可停的东西」的
-                    // 权威标志（与 /api/send 的早退判断一致）。
-                    if (!zc.runtime.isRunning || !zc.running) {
-                        respondJson(output, JSONObject().put("ok", true).put("stopped", false))
-                        return
-                    }
                     // 停止结果异步回写：stop 回调（经 mainHandler 派发）带回 ok=false
                     // 与原因，必须直接回传，否则客户端拿不到失败、界面会以为已经停了
                     // （此前丢弃回调、恒回 ok，正是本分支被审查指出的问题）。
@@ -664,7 +637,12 @@ object WebUiHost {
                             { respondJson(output, JSONObject().put("error", "停止超时"), 504) },
                         )
                     if (!armed) return
-                    try {
+                    responder.onController(appCtx, "停止失败") { zc ->
+                        // 检查与停止同一个主线程步骤；没有进行中的回合视为已停止。
+                        if (!zc.runtime.isRunning || !zc.running) {
+                            responder.respond { respondJson(output, JSONObject().put("ok", true).put("stopped", false)) }
+                            return@onController
+                        }
                         zc.stop { ok, err ->
                             responder.respond {
                                 when {
@@ -694,10 +672,6 @@ object WebUiHost {
                                 }
                             }
                         }
-                    } catch (t: Throwable) {
-                        responder.respond {
-                            respondJson(output, JSONObject().put("error", t.message ?: "停止失败"), 502)
-                        }
                     }
                 }
 
@@ -718,13 +692,27 @@ object WebUiHost {
                             { respondJson(output, JSONObject().put("error", "操作超时"), 504) },
                         )
                     if (!armed) return
-                    withKernel(appCtx) {
-                        ZController.get(appCtx).newSession { ok, err ->
-                            responder.respond {
-                                if (ok) {
-                                    respondJson(output, JSONObject().put("ok", true))
-                                } else {
-                                    respondJson(output, JSONObject().put("error", err.ifEmpty { "新建会话失败" }), 502)
+                    responder.onController(appCtx, "新建会话失败", startKernel = true) { zc ->
+                        // 先固定切换代际；慢盘解析期间 UI 的新选择不能被迟到的 create 覆盖。
+                        val request = zc.prepareNewSession()
+                        val generation = zc.runtime.generation
+                        val pool = checkNotNull(connPool) { "服务已停止" }
+                        pool.execute {
+                            val workspace =
+                                runCatching { zc.workspacePath() }.getOrElse {
+                                    responder.fail(it, "新建会话失败")
+                                    return@execute
+                                }
+                            responder.onController(appCtx, "新建会话失败") { controller ->
+                                check(controller.runtime.generation == generation && controller.runtime.isRunning) { "内核未就绪" }
+                                controller.newSession(workspaceOverride = workspace, request = request) { ok, err ->
+                                    responder.respond {
+                                        if (ok) {
+                                            respondJson(output, JSONObject().put("ok", true))
+                                        } else {
+                                            respondJson(output, JSONObject().put("error", err.ifEmpty { "新建会话失败" }), 502)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -743,8 +731,8 @@ object WebUiHost {
                             { respondJson(output, JSONObject().put("error", "操作超时"), 504) },
                         )
                     if (!armed) return
-                    withKernel(appCtx) {
-                        ZController.get(appCtx).openSession(sid) { ok ->
+                    responder.onController(appCtx, "打开会话失败", startKernel = true) { zc ->
+                        zc.openSession(sid) { ok ->
                             responder.respond {
                                 if (ok) {
                                     respondJson(output, JSONObject().put("ok", true))
@@ -819,7 +807,7 @@ object WebUiHost {
         val out = JSONObject()
         // 与其它读接口一致：快照拷贝隔离主线程的并发写。
         val snapshot = zc.messages.toList()
-        // 内核还没起来时 send/newSession 会被 withKernel 延后，网页端必须能看见，
+        // 内核还没起来时 send 会返回 503、newSession 会等待启动，网页端必须能看见，
         // 否则用户点发送后没反应会以为坏了。
         out.put("kernelReady", zc.runtime.isRunning)
         out.put("running", zc.running)
@@ -1129,6 +1117,45 @@ object WebUiHost {
                     return false
                 }
             return true
+        }
+
+        fun fail(
+            t: Throwable,
+            fallback: String,
+        ) {
+            respond { host.respondJson(output, JSONObject().put("error", t.message ?: fallback), 502) }
+        }
+
+        /** 热核也必须排入主线程；超时或服务关闭后，不补做尚未执行的操作。 */
+        fun onController(
+            appCtx: Context,
+            failure: String,
+            startKernel: Boolean = false,
+            action: (ZController) -> Unit,
+        ) {
+            fun dispatch() {
+                if (responded.get() || socket.isClosed) return
+                try {
+                    val zc = ZController.get(appCtx)
+                    if (startKernel && !zc.runtime.isRunning) {
+                        zc.ensureStarted { ok, msg ->
+                            if (ok) {
+                                onController(appCtx, failure, action = action)
+                            } else {
+                                // 已知启动失败，不等超时，也不把内部路径等启动细节写回 HTTP。
+                                AppLog.w("WebUi", "内核启动失败：$msg")
+                                respond { host.respondJson(output, JSONObject().put("error", failure), 503) }
+                            }
+                        }
+                    } else {
+                        action(zc)
+                    }
+                } catch (t: Throwable) {
+                    fail(t, failure)
+                }
+            }
+            // ensureStarted 的主线程回调直接继续，不再跨一次消息队列让 UI 切换插队。
+            if (Looper.myLooper() == Looper.getMainLooper()) dispatch() else host.main.post { dispatch() }
         }
 
         /** 独占一次写回：与超时竞态时只生效一次。 */

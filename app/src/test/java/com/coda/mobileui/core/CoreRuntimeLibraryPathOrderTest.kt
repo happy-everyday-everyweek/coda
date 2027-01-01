@@ -1,5 +1,6 @@
 package com.coda.mobileui.core
 
+import com.coda.mobileui.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -106,6 +107,23 @@ class CoreRuntimeLibraryPathOrderTest {
     }
 
     @Test
+    fun `only the real app server starts SEA and it uses the app storage and data roots`() {
+        val code = code(requireNotNull(source("app/src/main/java/com/coda/mobileui/core/CoreRuntime.kt")))
+        assertTrue("--version also unpacks the SEA tools", !code.contains("\"--version\""))
+        val body = code.substring(requireNotNull(functionBody(code, "fun start(")))
+        assertTrue(body.contains("\"app-server\", \"--stdio\""))
+        for ((name, path) in mapOf(
+            "ZCODE_STORAGE_DIR" to "storageDir",
+            "ZCODE_DATA_BASE_DIR" to "dataDir",
+            "HOME" to "homeDir",
+            "TMPDIR" to "tmpDir",
+        )) {
+            val assignment = body.indexOf("env[\"$name\"] = $path.absolutePath")
+            assertTrue(name, assignment in 0 until body.indexOf("pb.start()"))
+        }
+    }
+
+    @Test
     fun `LD_LIBRARY_PATH 在合并终端环境之后设置`() {
         val text = source("app/src/main/java/com/coda/mobileui/core/CoreRuntime.kt")
         assumeTrue("找不到 CoreRuntime.kt 源码，跳过源码级守卫", text != null)
@@ -153,7 +171,7 @@ class CoreRuntimeLibraryPathOrderTest {
     fun `合并会覆盖先设置的值，所以顺序就是修复本身`() {
         // 用 Map 语义重放两种顺序，说明「先设置、后合并」为什么必然丢掉 core/lib：
         // LinuxEnv.env() 里的空字符串会盖掉先前写入的路径。
-        val coreLib = "/data/user/0/com.coda.mobileui/files/core/lib"
+        val coreLib = "/data/user/0/${BuildConfig.APPLICATION_ID}/files/core/lib"
         val terminalPatch = mapOf("LD_LIBRARY_PATH" to "")
 
         val preFix = LinkedHashMap<String, String>()

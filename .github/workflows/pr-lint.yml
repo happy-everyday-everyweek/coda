@@ -1,6 +1,7 @@
 name: PR lint review
 
 # 非 LLM 审查：ktlint（格式）+ detekt（静态规则），结果以 reviewdog 行内评论发到 PR。
+# 超大 PR 可能超出 GitHub 的 diff API 或注解数量限制；行内评论失败时，按本地 diff 过滤后输出到任务日志。
 # 只报「本次改动新增的行」，避免仓库既有上千条历史违规刷屏；不阻塞合并（fail-level=none）。
 
 on:
@@ -20,6 +21,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The local diff fallback needs both exact PR endpoints; shallow
+          # checkout cannot reliably resolve the base SHA for large PRs.
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - uses: actions/setup-java@v4
         with:
@@ -66,6 +72,20 @@ jobs:
           fi
           exit 0
 
+      - name: 生成 PR 本地 diff
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Do not ask GitHub to materialise the PR patch: very large PRs can
+          # make that API return 422.  The checkout contains both exact SHAs.
+          # Diff from the merge base so base-only changes are not attributed to
+          # the PR when its head branch diverged before the pull request opened.
+          PR_MERGE_BASE="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")"
+          git diff --no-ext-diff --find-renames --unified=0 \
+            "$PR_MERGE_BASE" "$PR_HEAD_SHA" > build/lint/pr.diff
+
       - uses: reviewdog/action-setup@v1
         with:
           reviewdog_version: latest
@@ -75,18 +95,44 @@ jobs:
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
           reviewdog -f=checkstyle -name=ktlint \
             -reporter=github-pr-review -filter-mode=added \
             -level=warning -fail-level=none < build/lint/ktlint.xml
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          echo "::warning::reviewdog PR review failed (exit=$status); logging changed-line findings here to avoid GitHub diff and annotation limits"
+          python3 tools/filter_checkstyle_diff.py \
+            --diff build/lint/pr.diff \
+            --input build/lint/ktlint.xml \
+            --output build/lint/ktlint-filtered.xml
+          reviewdog -f=checkstyle -name=ktlint \
+            -reporter=local -filter-mode=nofilter \
+            -level=warning -fail-level=none < build/lint/ktlint-filtered.xml
 
       - name: reviewdog 发布 detekt 结果
         if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set +e
           reviewdog -f=checkstyle -name=detekt \
             -reporter=github-pr-review -filter-mode=added \
             -level=warning -fail-level=none < build/lint/detekt.xml
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          echo "::warning::reviewdog PR review failed (exit=$status); logging changed-line findings here to avoid GitHub diff and annotation limits"
+          python3 tools/filter_checkstyle_diff.py \
+            --diff build/lint/pr.diff \
+            --input build/lint/detekt.xml \
+            --output build/lint/detekt-filtered.xml
+          reviewdog -f=checkstyle -name=detekt \
+            -reporter=local -filter-mode=nofilter \
+            -level=warning -fail-level=none < build/lint/detekt-filtered.xml
 
       - name: 汇总
         if: always()

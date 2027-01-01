@@ -103,6 +103,68 @@ class SilentUpdaterRetryGateTest {
     }
 
     @Test
+    fun `应用未重启时新清单不能复用旧版本或同版本不同渠道和摘要的包`() {
+        val file = File(tempDir(), "coda-2.apk").apply { writeText("apk") }
+        val cached = result().copy(channel = "release", sha256 = "ab".repeat(32))
+        val ready = SilentUpdater.Ready(cached, file)
+        setGate(started = true, inFlight = false, retryPending = false, ready = ready)
+
+        assertEquals(file, SilentUpdater.readyFor(cached)?.file)
+        assertNull(SilentUpdater.readyFor(cached.copy(versionCode = 3)))
+        assertNull(SilentUpdater.readyFor(cached.copy(channel = "dev")))
+        assertNull(SilentUpdater.readyFor(cached.copy(sha256 = "cd".repeat(32))))
+        assertNull(SilentUpdater.readyFor(cached.copy(sha256 = null)))
+        assertEquals(ready, readyRef().get())
+        assertEquals(file, SilentUpdater.readyFor(cached.copy(sha256 = "AB".repeat(32)))?.file)
+    }
+
+    @Test
+    fun `同版本重发不覆盖旧卡片且同路径换包过不了交付前校验`() {
+        val dir = tempDir()
+        val source = File(dir, "source.apk")
+
+        fun publish(content: String): Pair<UpdateChecker.Result, UpdateInstaller.Apk> {
+            source.writeText(content)
+            val candidate = result().copy(channel = UpdateChecker.channel, sha256 = AssetFetcher.sha256(source))
+            val apk =
+                UpdateInstaller.fetchApk(dir, candidate) { target, spec ->
+                    source.copyTo(target, overwrite = true)
+                    AssetFetcher.verify(target, spec)
+                }
+            return candidate to requireNotNull(apk)
+        }
+
+        val (first, a) = publish("apk A")
+        readyRef().set(SilentUpdater.Ready(first, a.file))
+        val snapshot = requireNotNull(SilentUpdater.readyFor(first))
+        val (second, b) = publish("apk B")
+        assertNull(SilentUpdater.readyFor(second))
+        assertEquals(a, snapshot)
+        assertTrue(a.file != b.file)
+        assertTrue(a.file.name.contains(a.sha256))
+        assertTrue(UpdateInstaller.shouldKeepApk(a.file.name, first.versionCode))
+        assertEquals("apk A", a.file.readText())
+
+        // 元数据与文件名都没变，甚至长度相同；不能只靠签名者决定是否交付。
+        assertTrue(a.file.delete())
+        b.file.copyTo(a.file)
+        assertNull(UpdateInstaller.prepareForInstall(snapshot) { true })
+        assertNull(SilentUpdater.readyFor(first))
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun `无摘要清单在下载前提示并返回（源码守卫）`() {
+        val body = checkAndFetchBody()
+        assumeTrue("找不到 SilentUpdater.kt，跳过源码守卫", body != null)
+        val norm = requireNotNull(body).replace(Regex("\\s+"), " ")
+        val guard = norm.indexOf("if (r.sha256.isNullOrBlank())")
+        val download = norm.indexOf("UpdateInstaller.download(")
+        assertTrue("无摘要判断应先于预下载", guard >= 0 && guard < download)
+        assertTrue(norm.substring(guard, download).contains("deliver(onReady, r, file = null) return"))
+    }
+
+    @Test
     fun `流程结束无就绪包时按欠账复位闸门（源码守卫）`() {
         val body = checkAndFetchBody()
         assumeTrue("找不到 SilentUpdater.kt，跳过源码守卫", body != null)

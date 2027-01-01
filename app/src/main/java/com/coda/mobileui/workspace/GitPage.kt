@@ -1,18 +1,55 @@
 package com.coda.mobileui.workspace
 
-import android.graphics.drawable.GradientDrawable
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.coda.mobileui.R
 import com.coda.mobileui.SettingRow
+import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
+import com.coda.mobileui.ui.MotionM3
+import com.kyant.backdrop.backdrops.LayerBackdrop
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -20,12 +57,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Git 页：自由画布的提交图 + 底部控制卡。
+ * Git 页：自由画布的提交图 + 底部控制卡（#1136 起全部 Compose）。
  *
  * Git 是工作区的一个标签页，它的下一级内容（分支、提交、改动、diff）都在这**同一页**里
- * 换内容（[GitDetailView]），不新开标签、也不另开界面；顶栏给返回，底栏还是工作区那条。
+ * 换内容（[GitDetailState]），不新开标签、也不另开界面；顶栏给返回，底栏还是工作区那条。
  *
- * 列表一律交给设置页那套 MD3 组件渲染（[GitDetailView] 内部走 SettingsViewBuilder），
+ * 列表交给 [GitDetailPane] 按需组合，短操作组复用设置页的 MD3 卡片，
  * 本页只负责画布、控制卡与数据。
  *
  * 控制卡的按钮由「当前选中了什么」决定：没初始化给初始化，选中分支最新提交给切分支，
@@ -59,62 +96,52 @@ class GitPage(
         val stateIgnored: Boolean,
         /** 关键读（status/branch/remote）任一失败（OCR #825）：不得展示成「干净」。 */
         val readFailed: Boolean = false,
+        val merge: Git.MergeState = Git.MergeState(),
     )
 
-    /** 控制卡要展示的一组文案与按钮。 */
-    private class Control(
+    /** 控制卡要展示的一组文案与按钮（data class：内容相同则 AnimatedContent 不重播过渡）。 */
+    private data class Control(
         val title: String,
         val subtitle: String?,
         val actions: List<Pair<String, () -> Unit>>,
-        val filled: Boolean = true,
+        val icon: Int = R.drawable.ic_pull_request,
+        val badge: String = "",
+        val error: Boolean = false,
+        val selected: Boolean = false,
     )
 
-    private lateinit var stage: FrameLayout
-    private lateinit var base: FrameLayout
-    private lateinit var detail: GitDetailView
-    private lateinit var canvas: GitCanvasView
-    private var control: View? = null
-    private var detailOpen = false
+    private val pages = GitDetailPages()
+    private val detail = pages.state
+    private val canvas = GitCanvasState()
+    private var control by mutableStateOf<Control?>(null)
 
     private var snapshot: Snapshot? = null
     private var picked: Git.Commit? = null
-    private var busy = false
 
     /** 整次读失败（环境未就绪或读抛错）：卡片据此显示失败与「重试」，而不是一直「正在读取」。 */
-    private var loadFailed = false
+    private var loadFailed by mutableStateOf(false)
+    private var refreshing by mutableStateOf(false)
+    private var pendingWrites by mutableIntStateOf(0)
+    private val writing: Boolean get() = pendingWrites > 0
 
-    /** 一次只跑一个 Git 写操作：拉取/提交/切分支同时跑会撞 index.lock。 */
-    private data class WriteOp(
-        val label: String,
-        val action: () -> Git.Result,
-        val done: (Git.Result) -> Unit,
-    )
-
-    private val writeQueue = ArrayDeque<WriteOp>()
-    private var writing = false
-
-    /** 写操作进行期间被挂起的刷新；队列排空后补跑，避免读到写了一半的状态（#533）。 */
-    private var refreshPending = false
+    private val queue =
+        GitWorkQueue<Git.Result>(
+            root = host.root,
+            submit = { work, complete -> host.background(work, complete, onError = { complete(null) }) },
+            refresh = ::refresh,
+        )
 
     /**
      * 页面代际：每次隐藏/关闭/切根都自增。
      *
      * 异步 Git 回调只在 Activity destroy 时才被丢弃，页面切走后仍会回来写共享的
-     * detail 视图、甚至给用户已经离开的标签弹 sheet（#534）。发起时记下代际，
+     * detail 状态、甚至给用户已经离开的标签弹 sheet（#534）。发起时记下代际，
      * 回调开头比对，不一致就直接丢弃。
      */
     private var generation = 0
 
-
     /** 提交图一次取多少条（#89）：点「加载更多」时翻倍。 */
     private var graphLimit = GRAPH_PAGE
-
-    /** 当前是否仍是活动页且未离开；迟到回调据此判断要不要落地。 */
-    private fun stale(token: Int): Boolean = token != generation || !detailAttached()
-
-    private fun detailAttached(): Boolean = ::detail.isInitialized && detail.isAttachedToWindow
-
-    // OCR low #536：原 pendingConflicts 声明后从未被读写，已删除。
 
     /** 画布上的操作步骤。合并是"选源 → 选目标 → 确认"三段，状态就放在这里。 */
     private var pickingTarget = false
@@ -125,58 +152,37 @@ class GitPage(
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
-    override fun build(): View {
-        stage = FrameLayout(host)
-        // 工作区底栏叠在内容上，Git 画布与底部控制卡要给它留出高度，
-        // 否则靠底的内容会落在底栏下面看不见。
-        stage.setPadding(0, 0, 0, host.bottomBarHeight())
-        base =
-            FrameLayout(host).apply {
-                setBackgroundColor(surface)
-            }
-        canvas =
-            GitCanvasView(host).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                onPick = { commit -> pick(commit) }
-                onClearPick = {
-                    picked = null
-                    selected = null
-                    rebuildControl()
-                }
-            }
-        base.addView(canvas)
-        stage.addView(base, FrameLayout.LayoutParams(MATCH, MATCH))
-
-        detail =
-            GitDetailView(host).apply {
-                layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
-                visibility = View.GONE
-                onBack = { backPage() }
-            }
-        stage.addView(detail)
-        rebuildControl()
-        return stage
+    init {
+        canvas.onPick = { commit -> pick(commit) }
+        canvas.onClearPick = {
+            picked = null
+            canvas.selected = null
+            rebuildControl()
+        }
     }
 
     override fun onShown() {
-        stage.setPadding(0, 0, 0, host.bottomBarHeight())
-        if (detailOpen) return
+        pages.onShown()
+        // 隐藏期间可能有本页排队的写或外部 git 操作，详情打开时也要更新底层快照。
         refresh()
     }
 
     // 离开页面就让在途回调作废：它们回来时不能再写 detail、也不能弹 sheet（#534）。
     override fun onHidden() {
+        pages.onHidden()
         generation++
     }
 
     override fun onClosed() {
+        pages.close()
+        queue.close()
         generation++
     }
 
     /** 返回键先退页内一层，再交回容器处理标签历史。 */
     override fun onBack(): Boolean {
-        if (!detailOpen) return false
-        backPage()
+        if (!pages.isOpen) return false
+        pages.back()
         return true
     }
 
@@ -188,7 +194,7 @@ class GitPage(
         val items = mutableListOf("刷新")
         val current = snapshot
         if (current != null && current.repo) {
-            items += "提交变更"
+            if (!current.merge.pending) items += "提交变更"
             items += "分支管理"
             // 没有远端就没有可拉取/推送的对象，菜单不该给出空动作。
             // 按 remote 配置判断而不是 branch -r：刚 remote add 还没 fetch 时后者是空的（#96）。
@@ -202,110 +208,64 @@ class GitPage(
     }
 
     override fun onMenuItem(label: String) {
+        // 菜单在详情页也能打开；不能用另一个详情直接覆盖尚未确认的输入。
+        if (pages.isEditing && (label == "提交变更" || label == "分支管理")) {
+            toast("请先确认输入或返回取消")
+            return
+        }
+        if (label == "刷新" && pages.conflict != null) pages.reload()
         when (label) {
             "刷新" -> refresh()
             "提交变更" -> commitDialog()
             "分支管理" -> showBranches()
-            "拉取" -> operate("拉取") { Git.pull(host.env, host.root) }
-            "推送" -> operate("推送") { Git.push(host.env, host.root) }
+            "拉取" -> operate("拉取") { root -> Git.pull(host.env, root) }
+            "推送" -> operate("推送") { root -> Git.push(host.env, root) }
             else -> if (label.startsWith("忽略")) ignoreStateDir()
         }
     }
 
     // ---------------------------------------------------------------- 页内下一级
 
-    /** 页内的一层：标题与重放方式。返回时重新执行 [render] 即可回到上一层。 */
-    private class Page(
-        val title: String,
-        val subtitle: String?,
-        val render: () -> Unit,
-    )
-
-    private val pages = ArrayDeque<Page>()
-
-    /** 进入一级页（清空更深的层级）。 */
-    private fun openDetail(
+    /** 仅详情读可重放；写队列和画布仍用标签页自己的代际。 */
+    private fun <T> loadDetail(
         title: String,
         subtitle: String? = null,
-    ): GitDetailView {
-        pages.clear()
-        return pushPage(title, subtitle) { }
-    }
-
-    /** 压一层并发起渲染。用于冲突处理这种需要多级返回的地方。 */
-    private fun pushPage(
-        title: String,
-        subtitle: String? = null,
-        render: () -> Unit,
-    ): GitDetailView {
-        detailOpen = true
-        detail.setPage(title, subtitle)
-        detail.onRowClick = null
-        pages.addLast(Page(title, subtitle, render))
-        base.visibility = View.GONE
-        if (detail.visibility != View.VISIBLE) {
-            detail.visibility = View.VISIBLE
-            detail.alpha = 0f
-            detail
-                .animate()
-                .alpha(1f)
-                .setDuration(Motion.PANEL_MS)
-                .setInterpolator(Motion.standard)
-                .start()
+        push: Boolean = false,
+        conflict: GitDetailPages.Conflict? = null,
+        loading: String,
+        failure: String,
+        work: () -> T,
+        then: (T) -> Unit,
+    ) {
+        val read = Git.serialized(queue.root, work)
+        val render = {
+            pages.load(loading, failure, { success, error -> host.background(read, success, error) }, then)
         }
-        render()
-        detail.playPageEnter(forward = true)
-        return detail
-    }
-
-    /** 返回一层；已经在最外层就直接回画布。 */
-    private fun backPage() {
-        if (pages.size <= 1) {
-            closeDetail()
-            return
-        }
-        pages.removeLast()
-        val previous = pages.last()
-        detail.setPage(previous.title, previous.subtitle)
-        previous.render()
-        detail.playPageEnter(forward = false)
-    }
-
-    private fun closeDetail() {
-        if (!detailOpen) return
-        detailOpen = false
-        pages.clear()
-        detail.visibility = View.GONE
-        base.visibility = View.VISIBLE
+        if (push) pages.push(title, subtitle, conflict, render) else pages.open(title, subtitle, render)
     }
 
     private fun bindRows(
         rows: List<SettingRow>,
         keys: Map<String, () -> Unit>,
+        groups: List<GitDetailBlock.Group> = emptyList(),
     ) {
-        detail.showRows(rows)
-        detail.onRowClick = { key -> keys[key]?.invoke() }
+        detail.showRows(rows, groups)
+        detail.keys = keys
     }
 
     // ---------------------------------------------------------------- 刷新
 
     private fun refresh() {
-        // 写队列还没排空时不能读：会读到写了一半的 index/引用，甚至撞 index.lock。
-        // 记一个待刷新标记，等最后一个写操作结束后补跑，而不是静默丢弃（#533）。
-        if (writing || writeQueue.isNotEmpty()) {
-            refreshPending = true
-            return
-        }
-        if (busy) return
-        busy = true
+        if (!queue.beginRead()) return
         // 发起读时记下代际：回调回来时页面已切走/关闭就丢弃这次结果（#534）。
         val token = generation
-        loadFailed = false
+        refreshing = true
+        if (snapshot == null) loadFailed = false
         host.ensureEnv { ready ->
+            if (queue.closed) return@ensureEnv
             if (!ready) {
-                busy = false
-                // 读期间入队的写不能就此搁死（OCR #825 配套）。
-                if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                refreshing = false
+                queue.endRead()
                 // 环境没就绪也是读失败：卡片要能看出失败并重试，而不是一直「正在读取」。
                 if (token == generation) {
                     loadFailed = true
@@ -314,36 +274,49 @@ class GitPage(
                 return@ensureEnv
             }
             host.background(
-                work = {
-                    val env = host.env
-                    val root = host.root
-                    if (!Git.isRepo(env, root)) {
-                        Snapshot(false, "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), true)
-                    } else {
-                        val changes = Git.changesOrNull(env, root)
-                        val remoteNames = Git.remotesOrNull(env, root)
-                        val branchName = Git.branchOrNull(env, root)
-                        Snapshot(
-                            repo = true,
-                            branch = branchName ?: Git.branch(env, root),
-                            repoRoot = Git.repoRoot(env, root),
-                            changes = changes ?: emptyList(),
-                            commits = Git.graph(env, root, graphLimit),
-                            locals = Git.localBranches(env, root),
-                            remotes = Git.remoteBranches(env, root),
-                            remoteNames = remoteNames ?: emptyList(),
-                            stateIgnored = Git.ignoresState(env, root),
-                            readFailed = changes == null || remoteNames == null,
-                        )
-                    }
-                },
+                work =
+                    Git.serialized(queue.root) {
+                        val env = host.env
+                        val root = queue.root
+                        if (!Git.isRepo(env, root)) {
+                            // 已有 .git 时探测失败（如损坏的配置）不能引导用户再 init。
+                            check(GitWorkspace.commonDir(root) == null)
+                            Snapshot(false, "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), true)
+                        } else {
+                            // 无法检查索引时保留上一次的冲突卡，绝不以空列表覆盖。
+                            val merge = checkNotNull(Git.mergeStateOrNull(env, root))
+                            val changes = Git.changesOrNull(env, root)
+                            val remoteNames = Git.remotesOrNull(env, root)
+                            val branch = Git.branch(env, root)
+                            val commits = Git.graphOrNull(env, root, graphLimit)
+                            val locals = Git.branchesOrNull(env, root, remote = false)
+                            val remotes = Git.branchesOrNull(env, root, remote = true)
+                            Snapshot(
+                                repo = true,
+                                branch = branch,
+                                repoRoot = Git.repoRoot(env, root),
+                                changes = changes.orEmpty(),
+                                commits = commits.orEmpty(),
+                                locals = locals.orEmpty(),
+                                remotes = remotes.orEmpty(),
+                                remoteNames = remoteNames.orEmpty(),
+                                stateIgnored = Git.ignoresState(env, root),
+                                readFailed =
+                                    changes == null || remoteNames == null || branch.isEmpty() ||
+                                        commits == null || locals == null || remotes == null,
+                                merge = merge,
+                            )
+                        }
+                    },
                 then = then@{ result ->
-                    busy = false
-                    // 读期间入队的写现在可以启动（OCR #825 配套）。
-                    if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    refreshing = false
+                    queue.endRead()
                     // 页面已切走/关闭：这次读的结果属于上一个页面，丢弃（#534）。
                     if (token != generation) return@then
+                    loadFailed = false
                     val firstLoad = snapshot == null
+                    val previous = snapshot?.merge
+                    if (previous?.head != result.merge.head || previous?.pending != result.merge.pending) resetMerge()
                     snapshot = result
                     // 选中项按哈希在新列表里重新认领，刷新不该把用户的选中丢掉。
                     picked = picked?.hash?.let { hash -> result.commits.firstOrNull { it.hash == hash } }
@@ -368,8 +341,8 @@ class GitPage(
                     rebuildControl()
                 },
                 onError = onError@{
-                    busy = false
-                    if (!writing && writeQueue.isNotEmpty()) drainWrites()
+                    refreshing = false
+                    queue.endRead()
                     if (token != generation) return@onError
                     // 读彻底失败：区分于「正在读取」，卡片给出重试入口。
                     loadFailed = true
@@ -392,53 +365,11 @@ class GitPage(
     // ---------------------------------------------------------------- 控制卡
 
     private fun rebuildControl() {
-        val previous = control
-        val card =
-            groupCard().apply {
-                layoutParams =
-                    FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
-                        leftMargin = dp(12f)
-                        rightMargin = dp(12f)
-                        bottomMargin = dp(12f)
-                    }
-                radius = host.resources.getDimension(R.dimen.settings_card_corner)
-            }
-        card.addView(controlBody(controlState()), ViewGroup.LayoutParams(MATCH, WRAP))
-        // 新卡从下方 8dp 淡入，旧卡同时淡出：状态切换不该是一下子换掉内容。
-        card.alpha = 0f
-        card.translationY = dp(8f).toFloat()
-        base.addView(card)
-        card
-            .animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(Motion.PANEL_MS)
-            .setInterpolator(Motion.standard)
-            .start()
-        if (previous != null) {
-            // 过渡期间旧卡不能再点，否则会点到已经作废的按钮。
-            // 只置 ViewGroup.isEnabled 不够：它不影响子 View 的点击监听，
-            // 淡出中的 pill 按钮照样能触发过期操作、重复弹对话框（#535）。
-            previous.isEnabled = false
-            disableClicks(previous)
-            previous
-                .animate()
-                .alpha(0f)
-                .translationY(dp(6f).toFloat())
-                .setDuration(Motion.SETTLE_MS)
-                .setInterpolator(Motion.standard)
-                .withEndAction { base.removeView(previous) }
-                .start()
-        }
-        control = card
-        // 卡片会挡住画布底部，把遮挡高度告诉画布，它才知道视口下边界在哪。
-        card.addOnLayoutChangeListener { _, _, top, _, _, _, _, _, _ ->
-            canvas.bottomInset = (base.height - top + dp(10f)).toFloat()
-        }
+        control = controlState()
     }
 
-    private fun controlState(): Control {
-        val current = snapshot
+    private fun controlState(): Control? {
+        val current = snapshot ?: return null
         val selected = picked
         // 选择步骤优先：这时候画布上只该点候选，控制卡只讲这一件事。
         if (merging) {
@@ -448,6 +379,33 @@ class GitPage(
                 actions = emptyList(),
             )
         }
+        // 冲突来自索引，不依赖本页是否发起过 merge、是否保留了那一次的命令输出。
+        if (current.merge.pending) {
+            val merge = current.merge
+            val actions = mutableListOf("手动处理" to { showConflict() })
+            if (merge.head != null) {
+                if (!merge.canFinish) actions += "让 Agent 解决" to { handOffToAgent() }
+                // 把控制卡读到的完整合并身份带进写操作；只检查本页对象身份和 writing
+                // 不够，外部中止后重新发起的同源合并也必须被拒绝。
+                actions += "中止合并" to { abortMerge(merge) }
+            }
+            return Control(
+                title =
+                    when {
+                        merge.canFinish -> "合并待完成"
+                        merge.head != null -> "合并有冲突"
+                        else -> "存在未合并的文件"
+                    },
+                error = !merge.canFinish,
+                subtitle =
+                    if (merge.canFinish) {
+                        "冲突已标记解决，请确认后完成合并。"
+                    } else {
+                        "${current.branch} · ${merge.files.size} 个文件待处理"
+                    },
+                actions = actions,
+            )
+        }
         if (pickingTarget) {
             return Control(
                 title = "选择合并目标",
@@ -455,9 +413,7 @@ class GitPage(
                 actions = listOf("取消" to { cancelMerge() }),
             )
         }
-        // 有冲突时 mergeTarget 仍保留（冲突卡要显示源→目标），必须让冲突分支优先，
-        // 否则会退回「确认合并」——再点一次只会重复冲突。
-        if (mergeTarget != null && conflictText.isEmpty()) {
+        if (mergeTarget != null) {
             return Control(
                 title = "确认合并",
                 subtitle = "$mergeSource 合并到 $mergeTarget",
@@ -471,33 +427,13 @@ class GitPage(
                     ),
             )
         }
-        if (conflictText.isNotEmpty()) {
-            return Control(
-                title = "合并有冲突",
-                subtitle = "把 $mergeSource 合并到 $mergeTarget 时冲突。可以自己处理，也可以交给 Agent。",
-                actions =
-                    listOf(
-                        "手动处理" to { showConflict() },
-                        "让 Agent 解决" to { handOffToAgent() },
-                        "中止合并" to { abortMerge() },
-                    ),
-            )
-        }
         return when {
-            current == null -> {
-                if (loadFailed) {
-                    // 读失败不能一直停在「正在读取」：明确告诉用户失败，并给出重试入口。
-                    Control("读取仓库失败", "没能读到仓库状态，可以重试", listOf("重试" to { refresh() }))
-                } else {
-                    Control("正在读取仓库", host.root.absolutePath, emptyList())
-                }
-            }
-
             !current.repo -> {
                 Control(
                     "这个目录还不是 Git 仓库",
-                    "初始化之后就能看到提交画布",
-                    listOf("初始化仓库" to { operate("初始化") { Git.init(host.env, host.root) } }),
+                    queue.root.absolutePath,
+                    icon = R.drawable.ic_folder,
+                    actions = listOf("初始化仓库" to { operate("初始化") { root -> Git.init(host.env, root) } }),
                 )
             }
 
@@ -505,21 +441,14 @@ class GitPage(
                 val changes = current.changes.size
                 val summary =
                     buildString {
-                        append("本地 ${current.locals.size} 个分支 · 远端 ${current.remotes.size} 个分支")
-                        append(
-                            when {
-                                current.readFailed -> " · 状态读取失败，请刷新重试"
-                                changes == 0 -> " · 工作区干净"
-                                else -> " · $changes 个未提交变更"
-                            },
-                        )
+                        append("本地分支 ${current.locals.size} · 远端分支 ${current.remotes.size}")
                         // 工作区只是父仓库的子目录时明确说出来：提交范围按本目录收窄，
                         // 但分支与远端仍是整个仓库的，用户需要知道这一点。
                         val repoRoot = current.repoRoot.trimEnd('/')
                         // rev-parse 输出的是 guest 路径（/sdcard/...），宿主路径
                         // （/storage/emulated/0/...）必须先映射再比（OCR #825），
                         // 否则非恒等映射下每个仓库都被误报成「父仓库的子目录」。
-                        val workspacePath = host.env.guestPath(host.root.absolutePath).trimEnd('/')
+                        val workspacePath = host.env.guestPath(queue.root.absolutePath).trimEnd('/')
                         if (repoRoot.isNotEmpty() && repoRoot != workspacePath) {
                             append(" · 父仓库的子目录，提交只包含本目录")
                         }
@@ -527,6 +456,8 @@ class GitPage(
                         // 老分支的尖端不在这几百条里时会看起来像分支丢了。
                         if (current.commits.size >= graphLimit) {
                             append(" · 仅显示最近 ${current.commits.size} 条，更早历史未加载")
+                        } else if (current.commits.isNotEmpty()) {
+                            append(" · ${current.commits.size} 条提交")
                         }
                     }
                 val baseActions =
@@ -542,6 +473,14 @@ class GitPage(
                 Control(
                     title = current.branch.ifEmpty { "游离的 HEAD" },
                     subtitle = summary,
+                    icon = R.drawable.ic_branch,
+                    error = current.readFailed,
+                    badge =
+                        when {
+                            current.readFailed -> "状态读取失败"
+                            changes > 0 -> "$changes 项改动"
+                            else -> "工作区干净"
+                        },
                     actions =
                         if (current.commits.size >= graphLimit) {
                             baseActions + ("加载更多历史" to { loadMoreHistory() })
@@ -561,13 +500,18 @@ class GitPage(
                     actions.add("查看详情" to { showCommit(selected) })
                     if (current.changes.isNotEmpty()) actions.add("未提交改动" to { showChanges() })
                     Control(
-                        title = "$tip 的最新提交",
+                        title = tip,
+                        icon = R.drawable.ic_branch,
+                        badge = if (isCurrent) "当前分支" else "最新提交",
+                        selected = true,
                         subtitle = selected.subject.ifEmpty { selected.hash.take(7) },
                         actions = actions,
                     )
                 } else {
                     Control(
                         title = "提交 ${selected.hash.take(7)}",
+                        icon = R.drawable.ic_commit,
+                        selected = true,
                         subtitle = "${selected.subject.ifEmpty { "没有提交说明" }} · ${selected.author}",
                         actions =
                             listOf(
@@ -580,92 +524,6 @@ class GitPage(
             }
         }
     }
-
-    private fun controlBody(state: Control): View {
-        val column =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-            }
-        column.addView(
-            TextView(host).apply {
-                text = state.title
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setTextColor(onSurface)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            },
-        )
-        if (!state.subtitle.isNullOrEmpty()) {
-            column.addView(
-                TextView(host).apply {
-                    text = state.subtitle
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(onSurfaceVariant)
-                    setPadding(0, dp(3f), 0, 0)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-            )
-        }
-        if (state.actions.isNotEmpty()) {
-            column.addView(
-                actionRow(state),
-                LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(12f) },
-            )
-        }
-        return column
-    }
-
-    private fun actionRow(state: Control): View {
-        val row =
-            LinearLayout(host).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-        // 三个按钮时字号收一档，否则中文标签会被截成省略号。
-        val size = if (state.actions.size >= 3) 12.5f else 13.5f
-        state.actions.forEachIndexed { index, action ->
-            if (index > 0) row.addView(View(host), LinearLayout.LayoutParams(dp(8f), 1))
-            row.addView(
-                pillButton(action.first, index == 0 && state.filled, size) { action.second() },
-                LinearLayout.LayoutParams(0, dp(42f), 1f),
-            )
-        }
-        return row
-    }
-
-    private fun pillButton(
-        text: String,
-        filled: Boolean,
-        textSize: Float,
-        click: () -> Unit,
-    ): TextView =
-        TextView(host).apply {
-            this.text = text
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSize)
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            val corner = dp(21f).toFloat()
-            if (filled) {
-                setTextColor(color(com.google.android.material.R.attr.colorOnPrimary))
-                background =
-                    GradientDrawable().apply {
-                        this.cornerRadius = corner
-                        setColor(primary)
-                    }
-            } else {
-                setTextColor(onSurface)
-                background =
-                    GradientDrawable().apply {
-                        this.cornerRadius = corner
-                        setStroke(dp(1f), withAlpha(onSurface, 0.25f))
-                    }
-            }
-            setOnClickListener { click() }
-            pressFeedback(pressedScale = 0.97f)
-        }
 
     // ---------------------------------------------------------------- 画布选择流
 
@@ -715,21 +573,28 @@ class GitPage(
         // 立刻切到"正在合并"：合并可能要几秒，期间按钮不该还能点。
         merging = true
         rebuildControl()
-        var conflicts: List<String> = emptyList()
+        var merge: Git.MergeState? = null
+
+        fun rememberConflict(result: Git.Result) {
+            val state = merge?.takeIf { it.pending } ?: return
+            snapshot = snapshot?.copy(merge = state, branch = target)
+            conflictText = result.output
+        }
+
         enqueueWrite(
-            "合并",
-            action = {
-                val result = Git.mergeInto(host.env, host.root, target, source)
-                // 只有真的产生冲突时才进冲突流程；其它失败（切分支失败、钩子失败等）不是冲突。
-                conflicts =
-                    if (result.ok) {
-                        emptyList()
-                    } else {
-                        runCatching { Git.conflicts(host.env, host.root) }.getOrDefault(emptyList())
-                    }
+            action = { root ->
+                val result = Git.mergeInto(host.env, root, target, source)
+                if (!result.ok) merge = Git.mergeStateOrNull(host.env, root)
                 result
             },
-        ) { result ->
+            onStale = { result ->
+                // 切页只撤回导航权。保留结果供 onShown 的快照核对，不触碰详情栈。
+                merging = false
+                mergeTarget = null
+                rememberConflict(result)
+                rebuildControl()
+            },
+        ) { result, mayNavigate ->
             merging = false
             when {
                 result.ok -> {
@@ -744,19 +609,14 @@ class GitPage(
                     if (tip != null) canvas.pulse(tip)
                 }
 
-                conflicts.isEmpty() -> {
+                merge?.pending != true -> {
                     resetMerge()
                     toast("合并失败")
-                    showResult("合并失败", result)
+                    if (mayNavigate) showResult("合并失败", result)
                 }
 
                 else -> {
-                    conflictText = result.output.ifEmpty { "合并失败，没有输出" }
-                    pickingTarget = false
-                    // 保留 mergeTarget：冲突卡片要显示「源 → 目标」，"让 Agent 解决"
-                    // 也靠它定位分支；清空只会让文案出现 null、按钮点了没反应。
-                    canvas.candidates = emptySet()
-                    canvas.dimOthers = false
+                    rememberConflict(result)
                 }
             }
             rebuildControl()
@@ -779,14 +639,14 @@ class GitPage(
         canvas.dimOthers = false
     }
 
-    private fun abortMerge() {
+    private fun abortMerge(expected: Git.MergeState) {
         // 合并前已经切到了目标分支，中止只撤销合并本身；分支留在目标上，
         // 这是 git 的正常结果，不额外切回去（切回去会额外改一次工作区）。
         // 走写队列：git merge --abort 会改写 index，必须与其它写串行，避免撞 index.lock；
         // 队列顺带用入队时的代际判断页面是否已切走（#534）。
-        enqueueWrite("中止合并", { Git.mergeAbort(host.env, host.root) }) { result ->
+        enqueueWrite({ root -> Git.mergeAbort(host.env, root, expected) }) { result, mayNavigate ->
             if (!result.ok) {
-                showResult("中止合并", result)
+                if (mayNavigate) showResult("中止合并", result) else toast("中止合并失败")
                 return@enqueueWrite
             }
             toast("已中止合并")
@@ -798,20 +658,22 @@ class GitPage(
 
     /** 冲突交给 Agent：在工作区里新开一个会话，把上下文写清楚再发过去。 */
     private fun handOffToAgent() {
-        val source = mergeSource ?: return
-        val target = mergeTarget ?: return
+        val current = snapshot ?: return
+        val source = current.merge.head ?: return
+        val target = current.branch
         val prompt =
-            "工作区仓库 ${host.root.absolutePath} 正在把分支 $source 合并到 $target，" +
+            "工作区仓库 ${queue.root.absolutePath} 正在把提交 $source 合并到 $target，" +
                 "产生了冲突。请先跑 git status 看冲突文件，逐个解决并保留两边的意图，" +
                 "然后 git add 并用原来的合并提交信息完成这次 merge。解决完告诉我结果。"
         val zc = ZController.get(host)
         toast("正在交给 Agent")
-        zc.newSession(host.root.absolutePath) { ok, message ->
+        val request = zc.prepareNewSession()
+        zc.newSession(queue.root.absolutePath, request) { ok, message ->
             if (!ok) {
                 toast("创建会话失败：$message")
                 return@newSession
             }
-            zc.send(prompt) { sent, error ->
+            zc.send(prompt, expectedSessionId = request.sessionId) { sent, error ->
                 toast(if (sent) "已交给 Agent，切到会话可看进度" else "发送失败：$error")
             }
         }
@@ -819,19 +681,13 @@ class GitPage(
 
     /** 任意提交与当前分支的差异。 */
     private fun compareWithHead(commit: Git.Commit) {
-        val view = openDetail("与 ${snapshot?.branch.orEmpty()} 的差异", commit.hash.take(8))
-        view.showLoading("正在计算差异…")
-        val token = generation
-        host.background(
-            work = { Git.diffRange(host.env, host.root, commit.hash, "HEAD") },
-            then = { diff ->
-                // 页面已切走/关闭：结果属于上一个页面，丢弃而不是写进共享 detail（#534）。
-                if (!stale(token)) {
-                    val text = if (diff.truncated) diff.text + "\n\n（内容过长，已截断）" else diff.text
-                    view.showDiff(text)
-                }
-            },
-            onError = { if (!stale(token)) view.showLoading("计算差异失败，返回重试") },
+        loadDetail(
+            title = "与 ${snapshot?.branch.orEmpty()} 的差异",
+            subtitle = commit.hash.take(8),
+            loading = "正在计算差异…",
+            failure = "计算差异失败",
+            work = { Git.diffRange(host.env, queue.root, commit.hash, "HEAD") },
+            then = { diff -> detail.showDiff(diff, pages::reload) },
         )
     }
 
@@ -840,79 +696,87 @@ class GitPage(
         text: String,
     ) {
         // 压一层而不是清栈：从冲突页点进来时，返回要能回到冲突文件清单。
-        pushPage(title) { detail.showCode(text) }
+        pages.push(title) { detail.showCode(text) }
     }
 
     // ---------------------------------------------------------------- 手动处理冲突
 
     /** 冲突处理的第一层：文件清单 + 能做的收尾动作。 */
     private fun showConflict() {
-        pushPage("合并冲突", "手动处理") { renderConflict() }
-    }
-
-    private fun renderConflict() {
-        detail.showLoading("正在读取冲突…")
-        val token = generation
-        host.background(
-            work = { Git.conflicts(host.env, host.root) },
-            then = then@{ files ->
-                if (stale(token)) return@then
+        loadDetail(
+            title = "合并冲突",
+            subtitle = "手动处理",
+            push = true,
+            conflict = GitDetailPages.Conflict.LIST,
+            loading = "正在读取冲突…",
+            failure = "读取冲突失败",
+            work = { checkNotNull(Git.mergeStateOrNull(host.env, queue.root)) },
+            then = then@{ merge ->
+                if (!merge.pending) {
+                    detail.showEmpty("当前没有进行中的合并或待处理的冲突")
+                    return@then
+                }
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
                 rows.add(SettingRow.Header("冲突文件"))
-                if (files.isEmpty()) {
-                    rows.add(SettingRow.Value("没有冲突文件了", "可以直接完成合并", ""))
-                }
-                for (file in files) {
+                for (file in merge.files) {
+                    if (file.startsWith("../")) {
+                        rows.add(SettingRow.Value(file, "请在父仓库中处理此文件", ""))
+                        continue
+                    }
                     rows.add(SettingRow.Value(file, "点开选择保留哪一边", "f:$file"))
                     keys["f:$file"] = { openConflictFile(file) }
                 }
-                rows.add(SettingRow.Header("操作"))
-                rows.add(SettingRow.Value("标记全部已解决", "不改内容，只把改动放进暂存区", "add"))
-                keys["add"] = {
-                    conflictOp("标记已解决") {
-                        val files = Git.conflicts(host.env, host.root)
-                        if (files.isEmpty()) {
-                            Git.Result(false, "没有冲突文件")
-                        } else {
-                            // 只 stage 冲突文件：add -A 会把无关改动一起带进这次合并提交。
-                            // 批量 pathspec（OCR #825）：逐文件每个起一次 proot+git，
-                            // 几十个冲突要跑几分钟。
-                            Git.addFiles(host.env, host.root, files)
+                if (merge.canFinish) {
+                    rows.add(SettingRow.Value("已无未合并文件", "请确认暂存内容后再完成合并", ""))
+                    rows.add(SettingRow.Value("完成合并", "用 merge 已经写好的信息提交整个仓库的合并", "commit"))
+                    keys["commit"] = {
+                        conflictOp("完成合并", finish = true) {
+                            root -> Git.commitMerge(host.env, root, expectedMerge = merge)
+                        }
+                    }
+                } else if (merge.localFiles.isNotEmpty()) {
+                    rows.add(SettingRow.Value("标记全部已解决", "仅暂存本目录的冲突文件，请先手动解决内容", "add"))
+                    keys["add"] = {
+                        resolveConflict("标记已解决", merge) {
+                            root -> Git.addFiles(host.env, root, merge.localFiles, merge)
                         }
                     }
                 }
-                rows.add(SettingRow.Value("完成合并", "用 merge 已经写好的信息提交", "commit"))
-                keys["commit"] = {
-                    conflictOp("完成合并", finish = true) { Git.commitMerge(host.env, host.root) }
+                if (conflictText.isNotEmpty()) {
+                    rows.add(SettingRow.Value("查看合并输出", "git merge 的原始输出", "out"))
+                    keys["out"] = { showText("合并输出", conflictText) }
                 }
-                rows.add(SettingRow.Value("查看合并输出", "git merge 的原始输出", "out"))
-                keys["out"] = { showText("合并输出", conflictText) }
                 bindRows(rows, keys)
             },
-            onError = { if (!stale(token)) detail.showLoading("读取冲突失败，返回重试") },
         )
     }
 
     /** 第二层：单个冲突文件，整段取一边或直接标记解决。 */
     private fun openConflictFile(file: String) {
-        pushPage(file, "选择要保留的版本") { renderConflictFile(file) }
-    }
-
-    private fun renderConflictFile(file: String) {
-        detail.showLoading("正在读取冲突内容…")
-        val source = mergeSource.orEmpty()
-        val token = generation
-        host.background(
-            work = { Git.conflictSnippet(host.root, file) },
-            then = then@{ text ->
-                if (stale(token)) return@then
+        loadDetail(
+            title = file,
+            subtitle = "选择要保留的版本",
+            push = true,
+            conflict = GitDetailPages.Conflict.FILE,
+            loading = "正在读取冲突内容…",
+            failure = "读取冲突内容失败",
+            work = {
+                val merge = checkNotNull(Git.mergeStateOrNull(host.env, queue.root))
+                if (file in merge.localFiles) merge to checkNotNull(Git.conflictSnippetOrNull(queue.root, file)) else null
+            },
+            then = then@{ payload ->
+                if (payload == null) {
+                    detail.showEmpty("此文件已不在冲突列表中")
+                    return@then
+                }
+                val (merge, text) = payload
                 val rows =
                     listOf(
                         SettingRow.Value("保留当前分支的版本", "ours", "ours"),
                         SettingRow.Value(
                             "保留被合并分支的版本",
-                            source.ifEmpty { "theirs" },
+                            "theirs",
                             "theirs",
                         ),
                         SettingRow.Value("只标记已解决", "内容我已在别处改好", "add"),
@@ -920,40 +784,67 @@ class GitPage(
                 val keys =
                     mapOf<String, () -> Unit>(
                         "ours" to {
-                            conflictOp("保留当前分支版本") { Git.takeSide(host.env, host.root, file, true) }
+                            resolveConflict("保留当前分支版本", merge) {
+                                root -> Git.takeSide(host.env, root, file, true, merge)
+                            }
                         },
                         "theirs" to {
-                            conflictOp("保留被合并分支版本") { Git.takeSide(host.env, host.root, file, false) }
+                            resolveConflict("保留被合并分支版本", merge) {
+                                root -> Git.takeSide(host.env, root, file, false, merge)
+                            }
                         },
-                        "add" to { conflictOp("标记已解决") { Git.addFile(host.env, host.root, file) } },
+                        "add" to {
+                            resolveConflict("标记已解决", merge) {
+                                root -> Git.addFile(host.env, root, file, merge)
+                            }
+                        },
                     )
                 bindRows(rows, keys)
-                detail.showDiff(text, DiffView.Mode.CONFLICT, clear = false)
+                detail.showDiff(text, DiffMode.CONFLICT, clear = false)
             },
-            onError = { if (!stale(token)) detail.showLoading("读取冲突内容失败，返回重试") },
         )
+    }
+
+    /** 写入前在仓库锁内重新核对。冲突已消失时 checkout --ours 仍会覆盖普通工作区文件。 */
+    private fun resolveConflict(
+        label: String,
+        expected: Git.MergeState,
+        action: (File) -> Git.Result,
+    ) {
+        conflictOp(label) { root ->
+            val current = Git.mergeStateOrNull(host.env, root)
+            when {
+                current == null -> Git.Result(false, "读取冲突失败")
+                !current.sameMergeIdentity(expected) || current.files != expected.files ->
+                    Git.Result(false, "合并或冲突列表已变化，请刷新后重试")
+                else -> action(root)
+            }
+        }
     }
 
     /** 冲突页里的写操作：成功就刷新当前层（或收尾回画布），失败把输出摊开。 */
     private fun conflictOp(
         label: String,
         finish: Boolean = false,
-        action: () -> Git.Result,
+        action: (File) -> Git.Result,
     ) {
-        enqueueWrite(label, action) { result ->
+        enqueueWrite(action) { result, mayNavigate ->
             if (result.ok) {
                 toast("$label 完成")
                 if (finish) {
                     resetMerge()
-                    closeDetail()
-                    refresh()
-                } else {
-                    pages.lastOrNull()?.render?.invoke()
+                    if (mayNavigate) pages.close()
+                } else if (mayNavigate) {
+                    // 单文件解决后回到清单，避免留在已失效的 ours/theirs 操作页。
+                    if (pages.conflict == GitDetailPages.Conflict.FILE) pages.back() else pages.reload()
                 }
-            } else {
-                pushPage(label, "未能完成") {
+                refresh()
+            } else if (mayNavigate) {
+                pages.push(label, "未能完成") {
                     detail.showCode(result.output.ifEmpty { "没有输出" })
                 }
+            } else {
+                toast("$label 失败")
             }
         }
     }
@@ -976,44 +867,35 @@ class GitPage(
         current: Snapshot,
     ): List<String> = parseRefs(commit.refs).filter { current.locals.contains(it) }
 
-    private fun checkoutBranch(name: String) {
-        operate("切换到 $name") { Git.checkout(host.env, host.root, name) }
-    }
-
     /**
      * 远端管理（#96）：查看已配置的远端与 URL，添加或改写。
      *
      * 之前页面完全没有这个入口，新建仓库只能去终端手敲 git remote add。
      */
     private fun showRemotes() {
-        val view = openDetail("远端仓库")
-        view.showLoading("正在读取远端…")
-        val token = generation
-        host.background(
+        loadDetail(
+            title = "远端仓库",
+            push = true,
+            loading = "正在读取远端…",
+            failure = "读取远端失败",
             work = {
-                val names = Git.remotes(host.env, host.root)
-                names.map { it to Git.remoteUrl(host.env, host.root, it) }
+                val names = checkNotNull(Git.remotesOrNull(host.env, queue.root))
+                names.map { it to Git.remoteUrl(host.env, queue.root, it) }
             },
-            then = then@{ list ->
-                if (stale(token)) return@then
+            then = { list ->
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                if (list.isEmpty()) {
-                    rows.add(SettingRow.Header("尚未配置远端"))
-                    rows.add(SettingRow.Value("没有远端仓库", "添加 origin 后才能拉取与推送"))
-                } else {
-                    rows.add(SettingRow.Header("已配置"))
-                    list.forEach { (name, url) ->
-                        rows.add(SettingRow.Value(name, url.ifEmpty { "读取地址失败" }, "edit:$name"))
+                val remotes =
+                    list.map { (name, url) ->
                         keys["edit:$name"] = { editRemote(name, url) }
+                        GitEntry(name, "edit:$name", url.ifEmpty { "读取地址失败" })
                     }
-                }
+                val group = GitDetailBlock.Group("已配置", remotes, R.drawable.ic_globe, "没有远端仓库，添加后才能拉取与推送")
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("添加远端", "通常填 origin", "add"))
                 keys["add"] = { editRemote("origin", "") }
-                bindRows(rows, keys)
+                bindRows(rows, keys, listOf(group))
             },
-            onError = { if (!stale(token)) view.showLoading("读取远端失败，返回重试") },
         )
     }
 
@@ -1023,7 +905,7 @@ class GitPage(
         currentUrl: String,
     ) {
         showInput("远端 $name 的地址", currentUrl.ifEmpty { "https://github.com/" }) { url ->
-            operate("保存远端") { Git.setRemote(host.env, host.root, name, url) }
+            operate("保存远端") { root -> Git.setRemote(host.env, root, name, url) }
         }
     }
 
@@ -1037,7 +919,7 @@ class GitPage(
         // 只有刷新真正能开始才推进上限（OCR #825）：busy 时 refresh 静默返回，
         // 先翻倍会让截断提示与「加载更多」按钮凭空消失；无界翻倍还会让
         // git log 解析与泳道重建膨胀到几万条。封顶 6400。
-        if (busy || writing || writeQueue.isNotEmpty()) {
+        if (queue.busy) {
             toast("正在刷新，稍后再试")
             return
         }
@@ -1056,29 +938,35 @@ class GitPage(
             toast("当前目录不是 Git 仓库")
             return
         }
-        val view = openDetail("分支", "当前 ${current.branch}")
-        view.showLoading("正在读取分支…")
-        val token = generation
-        host.background(
-            work = { Git.localBranches(host.env, host.root) to Git.remoteBranches(host.env, host.root) },
-            then = then@{ pair ->
-                if (stale(token)) return@then
+        loadDetail(
+            title = "分支",
+            subtitle = "当前 ${current.branch}",
+            loading = "正在读取分支…",
+            failure = "读取分支失败",
+            work = {
+                checkNotNull(Git.branchesOrNull(host.env, queue.root, remote = false)) to
+                    checkNotNull(Git.branchesOrNull(host.env, queue.root, remote = true))
+            },
+            then = { pair ->
                 val (locals, remotes) = pair
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                rows.add(SettingRow.Header("本地"))
-                for (name in locals) {
-                    val isCurrent = name == current.branch
-                    rows.add(SettingRow.Value(name, if (isCurrent) "当前分支" else "", "b:$name"))
-                    keys["b:$name"] = { showBranch(name, isCurrent) }
-                }
-                if (remotes.isNotEmpty()) {
-                    rows.add(SettingRow.Header("远端"))
-                    for (name in remotes) {
-                        rows.add(SettingRow.Value(name, "", "r:$name"))
-                        keys["r:$name"] = { showBranch(name, false, remote = true) }
+                val branches =
+                    locals.map { name ->
+                        val isCurrent = name == current.branch
+                        keys["b:$name"] = { showBranch(name, isCurrent) }
+                        GitEntry(name, "b:$name", badge = if (isCurrent) "当前分支" else "")
                     }
-                }
+                val tracking =
+                    remotes.map { name ->
+                        keys["r:$name"] = { showBranch(name, false, remote = true) }
+                        GitEntry(name, "r:$name")
+                    }
+                val groups =
+                    listOf(
+                        GitDetailBlock.Group("本地分支", branches, R.drawable.ic_branch, "暂无本地分支"),
+                        GitDetailBlock.Group("远端分支", tracking, R.drawable.ic_globe, "暂无远端分支"),
+                    )
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("远端仓库", "查看 / 添加 / 修改 origin 地址", "remotes"))
                 keys["remotes"] = { showRemotes() }
@@ -1086,18 +974,17 @@ class GitPage(
                 keys["new"] = {
                     showInput("新建分支（不切换）", "feature") { name ->
                         // checkout = false：只建引用，不静默把 HEAD 切走（#88）。
-                        operate("新建分支") { Git.createBranch(host.env, host.root, name, null, checkout = false) }
+                        operate("新建分支") { root -> Git.createBranch(host.env, root, name, null, checkout = false) }
                     }
                 }
                 rows.add(SettingRow.Value("新建并切换", "创建后立即切到新分支", "new_switch"))
                 keys["new_switch"] = {
                     showInput("新建并切换", "feature") { name ->
-                        operate("新建并切换") { Git.createBranch(host.env, host.root, name, null, checkout = true) }
+                        operate("新建并切换") { root -> Git.createBranch(host.env, root, name, null, checkout = true) }
                     }
                 }
-                bindRows(rows, keys)
+                bindRows(rows, keys, groups)
             },
-            onError = { if (!stale(token)) view.showLoading("读取分支失败，返回重试") },
         )
     }
 
@@ -1106,14 +993,21 @@ class GitPage(
         isCurrent: Boolean,
         remote: Boolean = false,
     ) {
-        openDetail(
+        pages.push(
             name,
             when {
                 isCurrent -> "当前分支"
                 remote -> "远端分支"
                 else -> "本地分支"
             },
-        )
+        ) { bindBranch(name, isCurrent, remote) }
+    }
+
+    private fun bindBranch(
+        name: String,
+        isCurrent: Boolean,
+        remote: Boolean,
+    ) {
         if (isCurrent) {
             val rows = listOf(SettingRow.Value("这是当前分支", "检出与删除都不可用", ""))
             bindRows(rows, emptyMap())
@@ -1131,9 +1025,9 @@ class GitPage(
                 rows,
                 mapOf(
                     "checkout" to {
-                        operate("检出 $name") { Git.checkoutTracking(host.env, host.root, name) }
+                        operate("检出 $name") { root -> Git.checkoutTracking(host.env, root, name) }
                     },
-                    "merge" to { operate("合并 $name") { Git.merge(host.env, host.root, name, false) } },
+                    "merge" to { operate("合并 $name") { root -> Git.merge(host.env, root, name, false) } },
                 ),
             )
             return
@@ -1147,77 +1041,73 @@ class GitPage(
         bindRows(
             rows,
             mapOf(
-                "checkout" to { operate("切换到 $name") { Git.checkout(host.env, host.root, name) } },
-                "merge" to { operate("合并 $name") { Git.merge(host.env, host.root, name, false) } },
+                "checkout" to { operate("切换到 $name") { root -> Git.checkout(host.env, root, name) } },
+                "merge" to { operate("合并 $name") { root -> Git.merge(host.env, root, name, false) } },
                 "delete" to { showDeleteBranch(name) },
             ),
         )
     }
 
     private fun showDeleteBranch(name: String) {
-        openDetail("删除分支", name)
-        val rows =
-            listOf(
-                SettingRow.Value("删除", "已合并时才成功", "delete"),
-                SettingRow.Value("强制删除", "未合并的提交会丢掉", "force"),
+        pages.push("删除分支", name) {
+            val rows =
+                listOf(
+                    SettingRow.Value("删除", "已合并时才成功", "delete"),
+                    SettingRow.Value("强制删除", "未合并的提交会丢掉", "force"),
+                )
+            bindRows(
+                rows,
+                mapOf(
+                    "delete" to { runDelete(name, false) },
+                    "force" to { runDelete(name, true) },
+                ),
             )
-        bindRows(
-            rows,
-            mapOf(
-                "delete" to { runDelete(name, false) },
-                "force" to { runDelete(name, true) },
-            ),
-        )
+        }
     }
 
     private fun runDelete(
         name: String,
         force: Boolean,
     ) {
-        operate(if (force) "强制删除" else "删除分支") { Git.deleteBranch(host.env, host.root, name, force) }
+        operate(if (force) "强制删除" else "删除分支") { root -> Git.deleteBranch(host.env, root, name, force) }
     }
 
     // ---------------------------------------------------------------- 变更
 
     private fun showChanges() {
-        val view = openDetail("未提交改动", host.root.absolutePath)
-        view.showLoading("正在读取改动…")
-        val token = generation
-        host.background(
-            work = { Git.changes(host.env, host.root) },
+        loadDetail(
+            title = "未提交改动",
+            subtitle = queue.root.absolutePath,
+            loading = "正在读取改动…",
+            failure = "读取改动失败",
+            work = { checkNotNull(Git.changesOrNull(host.env, queue.root)) },
             then = then@{ lines ->
-                if (stale(token)) return@then
                 if (lines.isEmpty()) {
-                    view.showLoading("工作区是干净的，没有未提交的改动。")
+                    detail.showEmpty("工作区干净，没有未提交的改动")
                     return@then
                 }
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
-                rows.add(SettingRow.Header("变更文件"))
-                for (line in lines) rows.add(SettingRow.Value(line, "", ""))
+                val changes = GitDetailBlock.Group("变更文件", lines.map(::gitChangeEntry), R.drawable.ic_file)
                 rows.add(SettingRow.Header("操作"))
                 rows.add(SettingRow.Value("查看完整 diff", "未跟踪的文件不在 diff 里", "diff"))
                 keys["diff"] = { showDiff() }
                 rows.add(SettingRow.Value("提交这些变更", "", "commit"))
                 keys["commit"] = { commitDialog() }
-                bindRows(rows, keys)
+                bindRows(rows, keys, listOf(changes))
             },
-            onError = { if (!stale(token)) view.showLoading("读取改动失败，返回重试") },
         )
     }
 
     private fun showDiff() {
-        val view = openDetail("未提交改动", "git diff")
-        view.showLoading("正在读取改动…")
-        val token = generation
-        host.background(
-            work = { Git.diffUncommitted(host.env, host.root) },
-            then = then@{ diff ->
-                if (stale(token)) return@then
-                val text = if (diff.truncated) diff.text + "\n\n（内容过长，已截断）" else diff.text
-                view.showDiff(text)
-            },
-            onError = { if (!stale(token)) view.showLoading("读取改动失败，返回重试") },
+        loadDetail(
+            title = "未提交改动",
+            subtitle = "git diff",
+            push = true,
+            loading = "正在读取改动…",
+            failure = "读取改动失败",
+            work = { Git.diffUncommitted(host.env, queue.root) },
+            then = { diff -> detail.showDiff(diff, pages::reload) },
         )
     }
 
@@ -1227,31 +1117,39 @@ class GitPage(
             toast("当前目录不是 Git 仓库")
             return
         }
+        if (current.merge.pending) {
+            toast("请先处理冲突或完成当前合并")
+            return
+        }
         if (current.changes.isEmpty()) {
-            toast("没有可提交的变更")
+            toast(if (current.readFailed || loadFailed) "变更读取失败，请刷新后重试" else "没有可提交的变更")
             return
         }
         showInput("提交变更", "更新") { message ->
-            operate("提交") { Git.commitAll(host.env, host.root, message) }
+            operate("提交") { root -> Git.commitAll(host.env, root, message) }
         }
     }
 
     // ---------------------------------------------------------------- 提交
 
     private fun showCommit(commit: Git.Commit) {
-        val view = openDetail(commit.hash.take(8), commit.subject)
-        view.showLoading("正在读取提交内容…")
-        val token = generation
-        host.background(
-            work = { Git.show(host.env, host.root, commit.hash).output to Git.headHash(host.env, host.root) },
+        loadDetail(
+            title = commit.hash.take(8),
+            subtitle = commit.subject,
+            loading = "正在读取提交内容…",
+            failure = "读取提交失败",
+            work = { Git.show(host.env, queue.root, commit.hash) to Git.headHash(host.env, queue.root) },
             then = then@{ payload ->
-                if (stale(token)) return@then
-                val output = payload.first
+                if (!payload.first.ok || payload.second.isEmpty()) {
+                    detail.showFailure("读取提交失败", pages::reload)
+                    return@then
+                }
+                val output = payload.first.output
                 val head = payload.second
                 val rows = mutableListOf<SettingRow>()
                 val keys = HashMap<String, () -> Unit>()
                 rows.add(SettingRow.Header("提交"))
-                rows.add(SettingRow.Value(commit.hash.take(12), commit.subject, ""))
+                rows.add(SettingRow.Value(commit.hash.take(12), commit.refs.ifEmpty { commit.subject }))
                 rows.add(
                     SettingRow.Value(
                         commit.author,
@@ -1263,23 +1161,22 @@ class GitPage(
                 rows.add(SettingRow.Value("从此刻建分支", "", "branch"))
                 keys["branch"] = { branchFrom(commit.hash) }
                 rows.add(SettingRow.Value("检出此提交", "", "checkout"))
-                keys["checkout"] = { operate("检出") { Git.checkout(host.env, host.root, commit.hash) } }
+                keys["checkout"] = { operate("检出") { root -> Git.checkout(host.env, root, commit.hash) } }
                 val isHead = head.isNotEmpty() && commit.hash == head
                 if (!isHead) {
                     rows.add(SettingRow.Value("合并到当前分支", "", "merge"))
-                    keys["merge"] = { operate("合并") { Git.merge(host.env, host.root, commit.hash, false) } }
+                    keys["merge"] = { operate("合并") { root -> Git.merge(host.env, root, commit.hash, false) } }
                 }
                 bindRows(rows, keys)
-                view.appendCode(output)
+                detail.appendCode(output)
             },
-            onError = { if (!stale(token)) view.showLoading("读取提交失败，返回重试") },
         )
     }
 
     private fun branchFrom(start: String) {
         showInput("从此刻建分支（不切换）", "branch-" + start.take(6)) { name ->
             // 从旧提交建分支时尤其不能静默切换：工作区的未提交改动会被带过去（#88）。
-            operate("新建分支") { Git.createBranch(host.env, host.root, name, start, checkout = false) }
+            operate("新建分支") { root -> Git.createBranch(host.env, root, name, start, checkout = false) }
         }
     }
 
@@ -1287,14 +1184,16 @@ class GitPage(
 
     private fun operate(
         label: String,
-        action: () -> Git.Result,
+        action: (File) -> Git.Result,
     ) {
-        enqueueWrite(label, action) { result ->
+        enqueueWrite(action) { result, mayNavigate ->
             if (result.ok) {
                 toast("$label 完成")
-                closeDetail()
-            } else {
+                if (mayNavigate) pages.close()
+            } else if (mayNavigate) {
                 showResult(label, result)
+            } else {
+                toast("$label 失败")
             }
             refresh()
         }
@@ -1302,85 +1201,33 @@ class GitPage(
 
     /** 所有写操作都从这里排队：同一时刻只有一个 git 进程能改仓库。 */
     private fun enqueueWrite(
-        label: String,
-        action: () -> Git.Result,
-        done: (Git.Result) -> Unit,
+        action: (File) -> Git.Result,
+        onStale: (Git.Result) -> Unit = {},
+        done: (result: Git.Result, mayNavigate: Boolean) -> Unit,
     ) {
-        // 代际在入队时捕获（OCR #825）：写完成时页面已切走/关闭的话，
-        // done 里的 closeDetail/showResult/pushPage 不得再动本页详情栈。
         val token = generation
-        writeQueue.addLast(
-            WriteOp(label, action) { result ->
-                if (token == generation) {
-                    done(result)
-                } else {
-                    // 页面已切走：UI 不再更新，但本页的瞬时状态必须复位，
-                    // 否则回来时仍停在「正在合并…」、没有可点的按钮，画布也一直变暗（#534）。
-                    resetMerge()
-                }
-            },
-        )
-        // 读还在途时不启动写（OCR #825）：git status 自己也拿 index.lock，
-        // 单向串行化挡不住读写相撞。读完成后 refreshPending 补跑 drain。
-        if (!writing && !busy) drainWrites()
-    }
-
-    /**
-     * 递归禁掉一棵视图里所有可点的东西。
-     *
-     * ViewGroup.isEnabled=false 只影响容器自身，子按钮的 OnClickListener 照常分发，
-     * 淡出动画期间用户仍能点到过期按钮（#535）。
-     */
-    private fun disableClicks(view: View) {
-        view.isEnabled = false
-        view.isClickable = false
-        view.setOnClickListener(null)
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) disableClicks(view.getChildAt(i))
-        }
-    }
-
-    private fun drainWrites() {
-        val op = writeQueue.removeFirstOrNull()
-        if (op == null) {
-            writing = false
-            // 队列排空即代表没有在途写，busy 必须一起清掉：否则之后所有 refresh()
-            // 都会在 `if (busy) return` 处静默返回，写过一次之后页面就永久陈旧（#533）。
-            busy = false
-            // 写期间被挂起的刷新在这里补跑：此时仓库已静止，读到的才是一致状态（#533）。
-            if (refreshPending) {
-                refreshPending = false
-                refresh()
+        // 入队时就固定发起页。换层不撤销写入或画布刷新，只收回操作详情栈的权限。
+        val mayNavigate = pages.captureWriteTarget()
+        pendingWrites++
+        queue.enqueue(action) { result ->
+            pendingWrites--
+            if (token == generation) {
+                // 失败也必须回调 done，复位正在合并等瞬时状态。
+                done(result ?: Git.Result(false, "执行失败"), mayNavigate())
+                if (result == null) rebuildControl()
+            } else {
+                onStale(result ?: Git.Result(false, "执行失败"))
             }
-            return
         }
-        writing = true
-        busy = true
-        host.background(
-            work = op.action,
-            then = { result ->
-                // busy 交给 drainWrites 统一管理：这里提前置 false 会让 done 里的
-                // refresh 与下一个写操作并发（#533）。
-                op.done(result)
-                drainWrites()
-            },
-            onError = {
-                // 失败也必须回调 done：调用方靠它复位 merging/busy 这类状态，
-                // 少一次回调界面就永久停在「正在合并…」上，按钮再也点不动。
-                op.done(Git.Result(false, "执行失败"))
-                rebuildControl()
-                drainWrites()
-            },
-        )
     }
 
     private fun showResult(
         label: String,
         result: Git.Result,
     ) {
-        val view = openDetail(label, if (result.ok) "完成" else "未能完成")
+        val view = pages.open(label, if (result.ok) "完成" else "未能完成")
         view.showRows(emptyList())
-        view.onRowClick = null
+        view.keys = emptyMap()
         view.appendCode(result.output.ifEmpty { if (result.ok) "完成" else "没有输出" })
     }
 
@@ -1389,23 +1236,19 @@ class GitPage(
         initial: String,
         onDone: (String) -> Unit,
     ) {
-        val view = openDetail(title)
+        val view = pages.open(title)
         view.showInput(initial) { value ->
-            // 空值由 GitDetailView.showInput 就地提示（OCR low #831），能到这里的一定非空。
-            closeDetail()
+            // 空值由 GitDetailPane 就地提示（OCR low #831），能到这里的一定非空。
+            pages.close()
             onDone(value)
         }
     }
 
     private fun ignoreStateDir() {
-        val file = File(host.root, ".gitignore")
-        host.background(
-            work = { runCatching { appendIgnore(file) }.getOrDefault(false) },
-            then = { ok ->
-                toast(if (ok) "已加入忽略" else "写入失败")
-                refresh()
-            },
-        )
+        enqueueWrite({ root -> Git.Result(appendIgnore(File(root, ".gitignore")), "") }) { result, _ ->
+            toast(if (result.ok) "已加入忽略" else "写入失败")
+            refresh()
+        }
     }
 
     private fun appendIgnore(file: File): Boolean {
@@ -1417,19 +1260,283 @@ class GitPage(
         return true
     }
 
-    // ---------------------------------------------------------------- 工具
+    // ---------------------------------------------------------------- 界面（Compose）
 
-    private fun withAlpha(
-        color: Int,
-        factor: Float,
-    ): Int {
-        val alpha = ((color ushr 24 and 0xFF) * factor).toInt().coerceIn(0, 255)
-        return (color and 0x00FFFFFF) or (alpha shl 24)
+    @Composable
+    override fun Content(backdrop: LayerBackdrop) {
+        val scheme = MaterialTheme.colorScheme
+        val current = control
+        when {
+            pages.isOpen -> {
+                GitDetailPane(detail, pages::back, writing = writing)
+            }
+
+            current == null -> {
+                Box(
+                    Modifier.fillMaxSize().background(scheme.surface).verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (loadFailed) {
+                        GitMessage("读取仓库失败", retry = ::refresh)
+                    } else {
+                        GitMessage("正在读取仓库", loading = true)
+                    }
+                }
+            }
+
+            else -> {
+                BoxWithConstraints(Modifier.fillMaxSize().background(scheme.surface)) {
+                    // 常驻底部面板单独参与测量，不盖住末行，也不让触摸穿到后面的提交。
+                    val panelLimit = maxHeight * 0.60f
+                    Column(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                            if (canvas.commits.isEmpty()) {
+                                if (loadFailed || snapshot?.readFailed == true) {
+                                    GitMessage("未能读取完整的仓库状态", icon = R.drawable.ic_state_error)
+                                } else if (snapshot?.repo == true) {
+                                    GitMessage("暂无提交，首次提交后会在这里显示历史", icon = R.drawable.ic_commit)
+                                } else {
+                                    GitMessage("初始化仓库后即可查看提交历史", icon = R.drawable.ic_folder)
+                                }
+                            } else {
+                                GitCanvas(canvas, Modifier.fillMaxSize())
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = panelLimit),
+                            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            color = scheme.surfaceContainer,
+                        ) {
+                            AnimatedContent(
+                                targetState = current,
+                                // 闭包随刷新重建，仅按可见内容切换。旧面板淡出时不再接收点击。
+                                contentKey = { it.copy(actions = emptyList()) to it.actions.map { action -> action.first } },
+                                transitionSpec = {
+                                    val enter =
+                                        fadeIn(tween(Motion.PANEL_MS.toInt(), easing = MotionM3)) +
+                                            slideInVertically(tween(Motion.PANEL_MS.toInt(), easing = MotionM3)) { it / 8 }
+                                    val exit =
+                                        fadeOut(tween(Motion.SETTLE_MS.toInt(), easing = MotionM3)) +
+                                            slideOutVertically(tween(Motion.SETTLE_MS.toInt(), easing = MotionM3)) { -it / 12 }
+                                    (enter togetherWith exit).using(
+                                        SizeTransform { _, _ ->
+                                            tween(Motion.PANEL_MS.toInt(), easing = MotionM3)
+                                        },
+                                    )
+                                },
+                                label = "gitControl",
+                            ) { state -> ControlCard(state) }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    private fun toast(text: String) {
-        android.widget.Toast
-            .makeText(host, text, android.widget.Toast.LENGTH_SHORT)
-            .show()
+    @Composable
+    @Suppress("FunctionName")
+    private fun ControlCard(state: Control) {
+        val scheme = MaterialTheme.colorScheme
+        val enabled = state === control && !writing
+        val retry = loadFailed || snapshot?.readFailed == true
+        val busy = refreshing || writing
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(
+                        painterResource(state.icon),
+                        contentDescription = null,
+                        tint = if (state.error) scheme.error else scheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Text(
+                    state.title,
+                    modifier = Modifier.weight(1f),
+                    color = if (state.error) scheme.error else scheme.onSurface,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!retry) GitBadge(state.badge)
+                if (canvas.transformed && canvas.commits.isNotEmpty()) {
+                    IconButton(onClick = { canvas.fitTo(canvas.selected) }, enabled = enabled) {
+                        Icon(painterResource(R.drawable.ic_anchor), "复位提交图")
+                    }
+                }
+                if (state.selected) {
+                    IconButton(onClick = { if (state === control) canvas.onClearPick?.invoke() }, enabled = enabled) {
+                        Icon(painterResource(R.drawable.ic_close_lucide), "取消选择")
+                    }
+                }
+            }
+            if (retry) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (loadFailed) "刷新失败，显示上次读取的结果" else "仓库状态读取不完整",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = ::refresh, enabled = enabled && !busy) { Text("重试") }
+                }
+            }
+            if (!state.subtitle.isNullOrEmpty()) {
+                Text(state.subtitle, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (state.actions.isNotEmpty()) ControlActions(state, enabled)
+        }
+    }
+
+    /** 字号变大或分屏时换行，而非把「从此刻建分支」「加载更多历史」截成相同的省略号。 */
+    @Composable
+    @Suppress("FunctionName")
+    private fun ControlActions(
+        state: Control,
+        enabled: Boolean,
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            val longest = state.actions.maxOf { it.first.length }
+            val cell = (longest * 14f * LocalDensity.current.fontScale + 24f).dp
+            val columns = ((maxWidth + 8.dp) / (cell + 8.dp)).toInt().coerceIn(1, state.actions.size)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.actions.chunked(columns).forEachIndexed { row, actions ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        actions.forEachIndexed { index, (label, perform) ->
+                            GitButton(label, Modifier.weight(1f), primary = row == 0 && index == 0, enabled = enabled) {
+                                if (state === control && !writing) perform()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 同一 Git 标签里的所有详情共用一份 [state]。换层、重读或隐藏都要让旧读失效，
+ * 否则迟到的结果不只会换掉正文，还会把检出、合并等按钮绑到另一个提交。
+ * 主线程持有；[load] 的成功和失败都从 WorkspaceActivity.background 回主线程交付。
+ */
+internal class GitDetailPages {
+    enum class Conflict { LIST, FILE }
+
+    val state = GitDetailState()
+    var isOpen by mutableStateOf(false)
+        private set
+
+    private class Page(
+        val title: String,
+        val subtitle: String?,
+        val conflict: Conflict?,
+        val render: () -> Unit,
+    )
+
+    private val stack = ArrayDeque<Page>()
+    private var generation = 0L
+    private var pending = false
+    private var hidden = false
+
+    val isEditing: Boolean get() = state.blocks.singleOrNull() is GitDetailBlock.Input
+    val conflict: Conflict? get() = stack.lastOrNull()?.conflict
+
+    // 同一标题甚至同一层（压栈再返回）也可能已经换代。输入页中从菜单发起的写
+    // 同样不能关闭表单，只有用户确认或返回才结束输入。
+    fun captureWriteTarget(): () -> Boolean {
+        val token = generation
+        return { !hidden && token == generation && !isEditing }
+    }
+
+    fun open(
+        title: String,
+        subtitle: String? = null,
+        render: () -> Unit = {},
+    ): GitDetailState {
+        stack.clear()
+        push(title, subtitle, render = render)
+        return state
+    }
+
+    fun push(
+        title: String,
+        subtitle: String? = null,
+        conflict: Conflict? = null,
+        render: () -> Unit,
+    ) {
+        stack.addLast(Page(title, subtitle, conflict, render))
+        isOpen = true
+        reload()
+        state.playPageEnter(forward = true)
+    }
+
+    fun back() {
+        if (stack.size <= 1) {
+            close()
+            return
+        }
+        stack.removeLast()
+        reload()
+        state.playPageEnter(forward = false)
+    }
+
+    fun close() {
+        invalidate()
+        stack.clear()
+        isOpen = false
+    }
+
+    private fun invalidate() {
+        generation++
+        pending = false
+        state.keys = emptyMap()
+        state.blocks.clear()
+    }
+
+    fun reload() {
+        val page = stack.lastOrNull() ?: return
+        invalidate()
+        state.setPage(page.title, page.subtitle)
+        page.render()
+    }
+
+    fun onHidden() {
+        hidden = true
+        generation++
+    }
+
+    fun onShown() {
+        if (!hidden) return
+        hidden = false
+        // 冲突可能已在另一标签解决或中止；普通已完成详情、表单和草稿仍保持原样。
+        if (pending || conflict != null) reload()
+    }
+
+    fun <T> load(
+        loading: String,
+        failure: String,
+        submit: (success: (T) -> Unit, error: () -> Unit) -> Unit,
+        then: (T) -> Unit,
+    ) {
+        state.showLoading(loading)
+        pending = true
+        if (hidden) return
+        val token = generation
+
+        fun complete(apply: () -> Unit) {
+            if (token != generation || !pending) return
+            pending = false
+            apply()
+        }
+        submit({ value -> complete { then(value) } }, { complete { state.showFailure(failure, ::reload) } })
     }
 }

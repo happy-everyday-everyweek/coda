@@ -39,11 +39,15 @@ class ToolException(
  */
 object PhoneControl {
     const val PORT = 39217
-    private const val PREFS = "coda_phone_control"
+    internal const val CONFIG_PATH = "home/.zcode/cli/config.json"
+    internal const val PREFS = "coda_phone_control"
     private const val SERVER_NAME = "coda-mobile"
 
     @Volatile
     private var server: PhoneControlServer? = null
+
+    @Volatile
+    private var pairingRetryPending = false
 
     private val HEX = "0123456789abcdef".toCharArray()
 
@@ -73,7 +77,21 @@ object PhoneControl {
         when {
             !isEnabled(ctx) -> "已停用"
             isServerRunning() -> "运行中 · 127.0.0.1:$PORT"
+            pairingRetryPending -> "已停止 · 暂无法验证配对，请稍后重试"
             else -> "已停止"
+        }
+
+    /** 启动时配对校验的三态；读不到配置不能冒充「明确失配」。 */
+    internal enum class PairingCheck { MATCH, MISMATCH, UNVERIFIABLE }
+
+    internal fun classifyPairedConfig(
+        root: JSONObject?,
+        token: String?,
+    ): PairingCheck =
+        when {
+            root == null -> PairingCheck.UNVERIFIABLE
+            isPairedMcpConfig(root, token) -> PairingCheck.MATCH
+            else -> PairingCheck.MISMATCH
         }
 
     /**
@@ -85,11 +103,44 @@ object PhoneControl {
      */
     @Synchronized
     fun startIfEnabled(ctx: Context) {
-        if (isEnabled(ctx)) startServer(ctx)
+        if (!isEnabled(ctx)) return
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val savedToken = prefs.getString("token", null)
+        val config =
+            try {
+                configFile(ctx).takeIf { it.isFile }?.let { JSONObject(it.readText()) }
+            } catch (_: Exception) {
+                // 包括路径查询、读文件和解析异常。异常消息可能含配置原文，不能写入日志。
+                null
+            }
+        when (classifyPairedConfig(config, savedToken)) {
+            PairingCheck.MATCH -> {
+                startServer(ctx)
+            }
+
+            PairingCheck.UNVERIFIABLE -> {
+                // 不进入会留档并重建配置的同步路径。下次补启重新读取并完整校验两端。
+                stopServer()
+                pairingRetryPending = true
+                AppLog.w("PhoneControl", "MCP 配置暂不可验证，已停服，保留配对信息并等待重试")
+            }
+
+            PairingCheck.MISMATCH -> {
+                // Do not start a local server with a token that the CLI is not configured to use.
+                stopServer()
+                prefs
+                    .edit()
+                    .remove("enabled")
+                    .remove("token")
+                    .commit()
+                syncMcpConfig(ctx, false)
+            }
+        }
     }
 
     @Synchronized
     fun startServer(ctx: Context): String? {
+        pairingRetryPending = false
         val old = server
         // 用 isAlive() 而不是 isRunning 判断：acceptLoop 意外结束后 isRunning 已复位，
         // 但旧实例还占着引用——必须先 stop() 它（关 socket、关线程池）再建新的，
@@ -105,6 +156,7 @@ object PhoneControl {
 
     @Synchronized
     fun stopServer() {
+        pairingRetryPending = false
         server?.stop()
         server = null
     }
@@ -142,7 +194,7 @@ object PhoneControl {
     /**
      * 增删 MCP 配置里的手机控制条目。
      *
-     * 配置读取失败时直接返回 false：把损坏文件当成空对象会把用户其它 MCP 配置一起覆盖掉。
+     * 损坏文件会留档后重建；启动时若无法验证配对，不得调用此写入路径。
      * 写入走临时文件再替换，避免中断留下半个 JSON。
      */
     @Synchronized
@@ -204,7 +256,32 @@ object PhoneControl {
             false
         }
 
-    fun configFile(ctx: Context): File = File(File(ctx.filesDir, "home"), ".zcode/cli/config.json")
+    fun configFile(ctx: Context): File = File(ctx.filesDir, CONFIG_PATH)
+
+    /**
+     * coda-mobile 的 CLI 条目必须是 PhoneControl 写出的 HTTP MCP 形状，且 Authorization
+     * 里的 Bearer token 必须与 SharedPreferences 中保存的会话 token 完全一致。
+     */
+    internal fun isPairedMcpConfig(
+        root: JSONObject?,
+        token: String?,
+    ): Boolean {
+        if (root == null || token.isNullOrEmpty()) return false
+        val server =
+            root.optJSONObject("mcp")
+                ?.optJSONObject("servers")
+                ?.optJSONObject(SERVER_NAME)
+                ?: return false
+        if (server.optString("type") != "http" ||
+            server.optString("url") != "http://127.0.0.1:$PORT/mcp" ||
+            !server.optBoolean("enabled", false)
+        ) {
+            return false
+        }
+        val headers = server.optJSONObject("headers") ?: return false
+        val authorization = headers.opt("Authorization") as? String ?: return false
+        return constantTimeEquals(authorization, "Bearer $token")
+    }
 
     /** 恒定时间字符串比较：长度不同直接判否，等长时始终比较全部字节。 */
     internal fun constantTimeEquals(a: String, b: String): Boolean =
@@ -297,7 +374,7 @@ class PhoneControlServer(
                     // 满员：回 503 让客户端拿到明确可重试的信号，而不是裸 EOF
                     // （裸 EOF 会被当成服务崩溃而非背压）。
                     runCatching {
-                        writeEmpty(socket.getOutputStream(), 503)
+                        Response(socket.getOutputStream()).writeEmpty(503)
                     }
                     runCatching { socket.close() }
                 }
@@ -314,16 +391,15 @@ class PhoneControlServer(
         }
     }
 
-    private fun handleConnection(socket: Socket) {
+    internal fun handleConnection(socket: Socket) {
         // 诊断需要的字段必须在 try 之外声明：catch 里看不到 try 内的局部变量。
-        var errOutput: OutputStream? = null
+        var reply: Response? = null
         var method = "?"
         var path = "?"
         try {
             socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream())
-            val output = BufferedOutputStream(socket.getOutputStream())
-            errOutput = output
+            reply = Response(BufferedOutputStream(socket.getOutputStream()))
             val requestLine = readLine(input) ?: return
             val parts = requestLine.trim().split(" ")
             if (parts.size < 2) return
@@ -341,7 +417,7 @@ class PhoneControlServer(
                 headerCount++
                 headerBytes += line.length
                 if (headerCount > MAX_HEADER_COUNT || headerBytes > MAX_HEADER_TOTAL) {
-                    writeEmpty(output, 431)
+                    reply.writeEmpty(431)
                     return
                 }
                 val idx = line.indexOf(':')
@@ -354,7 +430,7 @@ class PhoneControlServer(
                         // 非法或重复的 Content-Length 是畸形帧头：明确回 400，
                         // 不能静默当成 0（等于把坏请求当作无 body 接受）。
                         if (parsed == null || sawContentLength) {
-                            writeEmpty(output, 400)
+                            reply.writeEmpty(400)
                             return
                         }
                         sawContentLength = true
@@ -366,25 +442,23 @@ class PhoneControlServer(
             }
             // 不实现 chunked：明确回 411，而不是把空 body 当完整请求解析。
             if (chunked) {
-                writeEmpty(output, 411)
+                reply.writeEmpty(411)
                 return
             }
             if (contentLength < 0 || contentLength > MAX_BODY_BYTES) {
-                writeEmpty(output, 413)
+                reply.writeEmpty(413)
                 return
             }
             val body = if (contentLength > 0) readExactly(input, contentLength) else ByteArray(0)
             if (body == null) {
-                writeEmpty(output, 400)
+                reply.writeEmpty(400)
                 return
             }
-            route(output, method, path, auth, body)
+            route(reply, method, path, auth, body)
         } catch (e: Exception) {
             // 空 catch 会把任何异常都变成「连接被静默丢弃」，客户端只看到空响应（#369）。
             AppLog.w("PhoneControl", "处理请求失败 $method $path：${e.javaClass.simpleName}: ${e.message}")
-            errOutput?.let { out ->
-                runCatching { writeEmpty(out, 500) }
-            }
+            runCatching { reply?.writeEmpty(500) }
         } finally {
             try {
                 socket.close()
@@ -394,7 +468,7 @@ class PhoneControlServer(
     }
 
     private fun route(
-        output: OutputStream,
+        reply: Response,
         method: String,
         path: String,
         auth: String?,
@@ -404,7 +478,7 @@ class PhoneControlServer(
             method == "POST" && path == "/mcp" -> {
                 // OCR low #364：Bearer 令牌用恒定时间比较，避免逐字节比较的时序侧信道。
                 if (!PhoneControl.constantTimeEquals(auth.orEmpty(), "Bearer $token")) {
-                    writeEmpty(output, 401)
+                    reply.writeEmpty(401)
                     return
                 }
                 val text = String(body, Charsets.UTF_8)
@@ -415,49 +489,60 @@ class PhoneControlServer(
                         PhoneMcp.protocolError(text, e)
                     }
                 if (response == null) {
-                    writeEmpty(output, 202)
+                    reply.writeEmpty(202)
                 } else {
-                    writeJson(output, 200, response)
+                    reply.writeJson(200, response)
                 }
             }
 
             method == "GET" && path == "/mcp" -> {
-                writeEmpty(output, 405)
+                reply.writeEmpty(405)
             }
 
             method == "GET" && path == "/ping" -> {
-                writeJson(output, 200, """{"ok":true,"name":"coda-mobile"}""")
+                reply.writeJson(200, """{"ok":true,"name":"coda-mobile"}""")
             }
 
             else -> {
-                writeEmpty(output, 404)
+                reply.writeEmpty(404)
             }
         }
     }
 
-    private fun writeJson(
-        output: OutputStream,
-        code: Int,
-        body: String,
+    private class Response(
+        private val output: OutputStream,
     ) {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val head =
-            "HTTP/1.1 $code OK\r\n" +
-                "Content-Type: application/json; charset=utf-8\r\n" +
-                "Content-Length: ${bytes.size}\r\n" +
-                "Connection: close\r\n\r\n"
-        output.write(head.toByteArray(Charsets.US_ASCII))
-        output.write(bytes)
-        output.flush()
-    }
+        private var committed = false
 
-    private fun writeEmpty(
-        output: OutputStream,
-        code: Int,
-    ) {
-        val head = "HTTP/1.1 $code\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        output.write(head.toByteArray(Charsets.US_ASCII))
-        output.flush()
+        fun writeJson(
+            code: Int,
+            body: String,
+        ) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val head =
+                "HTTP/1.1 $code OK\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Content-Length: ${bytes.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+            write(head, bytes)
+        }
+
+        fun writeEmpty(code: Int) {
+            write("HTTP/1.1 $code\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+
+        private fun write(
+            head: String,
+            body: ByteArray? = null,
+        ) {
+            if (committed) return
+            val header = head.toByteArray(Charsets.US_ASCII)
+            // write 或 flush 抛错时可能已发送部分数据，首次写入前就要标记提交，禁止再补 500（#871）。
+            committed = true
+            output.write(header)
+            if (body != null) output.write(body)
+            output.flush()
+        }
     }
 
     private fun readLine(input: InputStream): String? {

@@ -62,7 +62,9 @@ object AgentPrompt {
     fun globalFile(ctx: Context): File = File(File(ctx.filesDir, "home"), ".zcode/AGENTS.md")
 
     /** 工作区级提示词文件。 */
-    fun workspaceFile(ctx: Context): File = File(Workspaces.root(ctx), "AGENTS.md")
+    fun workspaceFile(ctx: Context): File = workspaceFile(Workspaces.root(ctx))
+
+    internal fun workspaceFile(root: File): File = File(root, "AGENTS.md")
 
     /**
      * 读取文本；文件不存在时返回空串。
