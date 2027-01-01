@@ -79,17 +79,41 @@ class OcrPartialRoundGuardTest {
         assertTrue(code.contains("remember(transcriptVersion, cursorOn) { tailText() }"))
     }
 
+    private fun String.blockFrom(marker: String): String {
+        val start = indexOf(marker)
+        assertTrue("找不到 $marker", start >= 0)
+        var depth = 0
+        for (i in start until length) {
+            when (this[i]) {
+                '{' -> depth++
+                '}' -> if (--depth == 0) return substring(start, i + 1)
+            }
+        }
+        error("代码块未闭合：$marker")
+    }
+
     @Test
     fun chatImageDecodeOffMainThread() {
-        val code = require("app/src/main/java/com/coda/mobileui/ui/MainChatPage.kt")
-        assertTrue(
-            "附件缩略图解码要在 IO 线程",
-            code.contains("withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) }"),
-        )
-        assertTrue(
-            "全屏预览解码要在 IO 线程",
-            code.contains("withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }"),
-        )
+        val ui = require("app/src/main/java/com/coda/mobileui/ui/MainChatPage.kt")
+        for (entry in listOf("MainAttachmentRow", "MainImagePreview")) {
+            val surface = ui.blockFrom("fun $entry(")
+            assertTrue("$entry 默认要委托控制器加载", surface.contains("host.zc::loadImagePreview"))
+            assertTrue("$entry 要使用共享预览逻辑", surface.contains("rememberImagePreview("))
+        }
+        val effect = ui.blockFrom("fun rememberImagePreview(").blockFrom("LaunchedEffect(")
+        assertTrue("要直接从主线程的 LaunchedEffect 调用加载器", effect.contains("load(") && !effect.contains("withContext("))
+        for (api in listOf("readAttachment", "readBytes(", "decodeSampled", "BitmapFactory", "ImageDecoder", "Base64.decode")) {
+            assertFalse("聊天页不能绕过控制器自行读取或解码图片：$api", ui.contains(api))
+        }
+
+        // Compose 测试校验 load 在主线程调用；真正的解码必须全部留在控制器的 IO 块内。
+        val controller = require("app/src/main/java/com/coda/mobileui/core/ZController.kt")
+        val load = controller.blockFrom("suspend fun loadImagePreview(")
+        val io = load.blockFrom("withContext(Dispatchers.IO)")
+        for (decode in listOf("decodeImagePreview(", "decodeInlineImage(")) {
+            assertTrue("$decode 要在 IO 线程执行", io.contains(decode))
+            assertFalse("不能在 IO 块外调用 $decode", load.replace(io, "").contains(decode))
+        }
     }
 
     @Test
