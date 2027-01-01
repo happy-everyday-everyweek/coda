@@ -359,13 +359,17 @@ class ImagePreviewTest {
         val files = open("A", file(ref), file("${ref}2"), file("${ref}3"), file(data))
         val first = load(files[0])
         val second = load(files[1])
+        // Keep both preview permits held by suspended attachment reads before queueing the
+        // cancellation and inline work; otherwise cancelling the reads can let the inline
+        // decode finish before the lease is invalidated.
+        until { calls("v4/attachment/read").size == 2 }
         val third = load(files[2])
         third.cancel()
-        first.cancel()
-        second.cancel()
         val inline = load(files[3])
         assertFalse(inline.isCompleted)
         controller.enterReadOnly()
+        first.cancel()
+        second.cancel()
         assertNull(inline.result())
         assertEquals(2, calls("v4/attachment/read").size)
     }
