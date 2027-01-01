@@ -238,10 +238,12 @@ internal object ChatImportSources {
         // JSON 树，再叠一整份 Document 列表，移动端 256MB 堆很容易 OOM。
         // 同一段循环里上报进度，也就不会有「收集期报到 N/N、导入期又从 1 开始」
         // 的倒跳。
-        val emit: (Interchange.Document, Int, Int) -> Unit = { doc, total, index ->
-            // index 是该文档在本次导入中的序号（1 起），用于进度。
+        val progress: (Int, Int) -> Unit = { index, total ->
+            // 即使界面回调失败，取消时也要按实际尝试过的条目数计算剩余数。
             done = index
             runCatching { onProgress(done, total) }
+        }
+        val emit: (Interchange.Document) -> Unit = { doc ->
             // 降级计数必须在 toMessages 里累加：stepText 才是真正产出
             // 占位文本的地方，只看解析阶段会少报。
             val messages = Interchange.toMessages(doc, degradations)
@@ -275,12 +277,12 @@ internal object ChatImportSources {
             if (isZip(file)) {
                 val streamSkipped =
                     ZipFile(file).use { zip ->
-                        streamFromZip(zip, adapterId, limit, reasons, degradations, isCancelled, emit, cancel)
+                        streamFromZip(zip, adapterId, limit, reasons, degradations, progress, isCancelled, emit, cancel)
                     }
                 skipped += streamSkipped
             } else {
                 val streamSkipped =
-                    streamBare(file, adapterId, limit, reasons, degradations, onProgress, isCancelled, emit, cancel)
+                    streamBare(file, adapterId, limit, reasons, degradations, progress, isCancelled, emit, cancel)
                 skipped += streamSkipped
             }
             if (imported == 0 && skipped == 0) {
@@ -331,8 +333,9 @@ internal object ChatImportSources {
         conversations: List<JSONObject>,
         limit: Int,
         degradations: Interchange.Degradations,
+        progress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
-        emit: (Interchange.Document, Int, Int) -> Unit,
+        emit: (Interchange.Document) -> Unit,
         cancel: (Int) -> Unit,
     ) {
         val total = minOf(conversations.size, limit)
@@ -341,7 +344,9 @@ internal object ChatImportSources {
                 cancel(total)
                 return
             }
-            emit(ChatSourceParsers.chatgpt(c, degradations), total, i + 1)
+            val doc = ChatSourceParsers.chatgpt(c, degradations)
+            progress(i + 1, total)
+            emit(doc)
         }
     }
 
@@ -356,8 +361,9 @@ internal object ChatImportSources {
         limit: Int,
         reasons: MutableList<String>,
         degradations: Interchange.Degradations,
+        progress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
-        emit: (Interchange.Document, Int, Int) -> Unit,
+        emit: (Interchange.Document) -> Unit,
         cancel: (Int) -> Unit,
     ): Int {
         val names =
@@ -374,13 +380,13 @@ internal object ChatImportSources {
                         // 计入跳过，避免 import() 的兜底再追加一条误导的「没有可导入的会话」。
                         return 1
                     }
-                streamConversations(conversations, limit, degradations, isCancelled, emit, cancel)
+                streamConversations(conversations, limit, degradations, progress, isCancelled, emit, cancel)
                 return 0
             }
 
             else -> {
                 // 三个按条目走的来源共用同一段循环：过滤 → 截断 → 取消检查
-                // → 有界读取 → 解析 → 可用性检查 → emit（含进度）。原先每个来源
+                // → 上报进度 → 有界读取 → 解析 → 可用性检查 → emit。原先每个来源
                 // 抄一份，差别只在解析函数与读取上限上；分开写会各自漂移（例如
                 // 新加的取消检查漏了一半），也容易把「显示 N 条、导进 0 条」这种
                 // 识别/收集不一致的坑重新挖出来。
@@ -400,7 +406,7 @@ internal object ChatImportSources {
                     }
                     // 进度按「尝试到的位置」计：读取失败/解析失败也占一个位置，
                     // 否则跳过若干条后进度永远到不了 total。
-                    val position = i + 1
+                    progress(i + 1, total)
                     val text =
                         zip.readEntryText(name, parse.budget) ?: run {
                             skipped++
@@ -418,7 +424,7 @@ internal object ChatImportSources {
                             return@forEachIndexed
                         }
                     if (Interchange.usable(doc)) {
-                        emit(doc, total, position)
+                        emit(doc)
                     } else {
                         skipped++
                         reasons.add("$name：没有可导入的内容")
@@ -477,9 +483,9 @@ internal object ChatImportSources {
         limit: Int,
         reasons: MutableList<String>,
         degradations: Interchange.Degradations,
-        onProgress: (done: Int, total: Int) -> Unit,
+        progress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
-        emit: (Interchange.Document, Int, Int) -> Unit,
+        emit: (Interchange.Document) -> Unit,
         cancel: (Int) -> Unit,
     ): Int {
         // 先解析「怎么读、怎么解析」：不支持的来源在读取之前就拒绝——否则
@@ -496,7 +502,7 @@ internal object ChatImportSources {
             // 回调，用户看不到任何动静。先报一次 0/1 让界面知道在干活。chatgpt 的
             // 裸 conversations.json 是数组、条数解析前未知，报 0/1 会与随后的 1/N
             // 对不上，故跳过它。
-            runCatching { onProgress(0, 1) }
+            progress(0, 1)
         }
         val budget = parser?.budget ?: MAX_AGGREGATE_BYTES
         val text =
@@ -506,7 +512,7 @@ internal object ChatImportSources {
             }
         if (chatGptArray) {
             // 裸 conversations.json：整个数组都是会话。
-            streamConversations(ChatSourceParsers.conversations(text), limit, degradations, isCancelled, emit, cancel)
+            streamConversations(ChatSourceParsers.conversations(text), limit, degradations, progress, isCancelled, emit, cancel)
             return 0
         }
         if (runCatching { isCancelled() }.getOrDefault(true)) {
@@ -516,7 +522,8 @@ internal object ChatImportSources {
         val doc = parser?.parse?.invoke(text, file.name)
         if (doc != null) {
             if (Interchange.usable(doc)) {
-                emit(doc, 1, 1)
+                progress(1, 1)
+                emit(doc)
                 return 0
             }
             reasons.add("${file.name}：没有可导入的内容")
