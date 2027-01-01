@@ -91,11 +91,13 @@ class ChatImportSourcesTest {
         assertEquals(1, detected.count)
 
         val created = mutableListOf<JSONObject>()
+        val progress = mutableListOf<Pair<Int, Int>>()
         val report =
-            ChatImportSources.import(file, "codex") { history ->
+            ChatImportSources.import(file, "codex", onProgress = { done, total -> progress.add(done to total) }) { history ->
                 created.add(history)
                 true
             }
+        assertEquals(listOf(0 to 1, 1 to 1), progress)
         assertEquals(1, report.imported)
         assertEquals("Codex 会话", created[0].optString("title"))
         assertEquals(2, created[0].getJSONArray("messages").length())
@@ -206,9 +208,88 @@ class ChatImportSourcesTest {
     }
 
     @Test
+    fun `ZIP 尾项读取超限仍报到截断后的总数`() {
+        val zip =
+            zipOf(
+                "rollout-1.jsonl" to codexJsonl(),
+                "rollout-2.jsonl" to "x".repeat(DeepSeekImport.MAX_HEAP_ENTRY_BYTES.toInt() + 1),
+                "rollout-3.jsonl" to codexJsonl(),
+            )
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val report =
+            ChatImportSources.import(zip, "codex", limit = 2, onProgress = { done, total -> progress.add(done to total) }) { true }
+        assertEquals(1, report.imported)
+        assertEquals(1, report.skipped)
+        assertEquals(listOf("rollout-2.jsonl：条目过大或读取失败"), report.reasons)
+        assertEquals(listOf(1 to 2, 2 to 2), progress)
+    }
+
+    @Test
+    fun `ZIP 全部跳过时坏 JSON 和空文档各上报一次进度`() {
+        val zip =
+            zipOf(
+                "bad.interchange.json" to "{",
+                "empty.interchange.json" to interchangeDoc("空").put("turns", JSONArray()).toString(),
+            )
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val report =
+            ChatImportSources.import(zip, "interchange", onProgress = { done, total -> progress.add(done to total) }) { true }
+        assertEquals(0, report.imported)
+        assertEquals(2, report.skipped)
+        assertEquals(listOf("bad.interchange.json：JSON 无法解析", "empty.interchange.json：没有可导入的内容"), report.reasons)
+        assertEquals(listOf(1 to 2, 2 to 2), progress)
+    }
+
+    @Test
+    fun `ZIP 跳过后取消只统计尚未尝试的条目`() {
+        val zip =
+            zipOf(
+                "ok.interchange.json" to interchangeDoc("已导入").toString(),
+                "bad.interchange.json" to "{",
+                "last.interchange.json" to interchangeDoc("未尝试").toString(),
+            )
+        val progress = mutableListOf<Pair<Int, Int>>()
+        var checks = 0
+        val report =
+            ChatImportSources.import(
+                zip,
+                "interchange",
+                onProgress = { done, total ->
+                    progress.add(done to total)
+                    if (done == 2) error("进度回调异常不应影响剩余数")
+                },
+                isCancelled = { ++checks == 3 },
+            ) { true }
+        assertEquals(1, report.imported)
+        assertEquals(1, report.skipped)
+        assertEquals(listOf("bad.interchange.json：JSON 无法解析", "已取消，剩余 1 个未导入"), report.reasons)
+        assertEquals(listOf(1 to 3, 2 to 3), progress)
+    }
+
+    @Test
+    fun `ZIP 首项之前取消不计进度也不算跳过`() {
+        val zip = zipOf("bad.interchange.json" to "{")
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val report =
+            ChatImportSources.import(
+                zip,
+                "interchange",
+                onProgress = { done, total -> progress.add(done to total) },
+                isCancelled = { true },
+            ) { true }
+        assertEquals(0, report.imported)
+        assertEquals(0, report.skipped)
+        assertEquals(listOf("已取消"), report.reasons)
+        assertTrue(progress.isEmpty())
+    }
+
+    @Test
     fun `建会话失败时计入跳过而不是导入`() {
         val zip = zipOf("conversations.json" to conversationsJson(2).toString())
-        val report = ChatImportSources.import(zip, "chatgpt") { false }
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val report =
+            ChatImportSources.import(zip, "chatgpt", onProgress = { done, total -> progress.add(done to total) }) { false }
+        assertEquals(listOf(1 to 2, 2 to 2), progress)
         assertEquals(0, report.imported)
         assertEquals(2, report.skipped)
     }
@@ -241,11 +322,13 @@ class ChatImportSourcesTest {
         assertEquals(3, detected.count)
 
         val created = mutableListOf<JSONObject>()
+        val progress = mutableListOf<Pair<Int, Int>>()
         val report =
-            ChatImportSources.import(file, "chatgpt") { history ->
+            ChatImportSources.import(file, "chatgpt", onProgress = { done, total -> progress.add(done to total) }) { history ->
                 created.add(history)
                 true
             }
+        assertEquals(listOf(1 to 3, 2 to 3, 3 to 3), progress)
         assertEquals(3, report.imported)
         assertEquals(3, created.size)
     }
