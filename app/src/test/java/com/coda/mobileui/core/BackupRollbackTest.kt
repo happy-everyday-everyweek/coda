@@ -240,6 +240,131 @@ class BackupRollbackTest {
         get() = "files/linux/.installed" to ctx.assets.open("linux/version.txt").use { it.readBytes().decodeToString().trim() }
 
     @Test
+    fun `failed Linux probes prevent export before truncation but not rollback or export without Linux`() {
+        val linux = LinuxEnv(ctx)
+        val shell = File(linux.rootfs, "bin/sh")
+        var probes = 0
+        val installed =
+            linux.install({}, {
+                shell.parentFile!!.mkdirs()
+                shell.writeText("shell")
+            }) {
+                probes++
+                false
+            }
+        assertFalse(installed)
+        assertEquals(4, probes)
+        val marker = File(linux.home, LinuxEnv.MARKER)
+        assertFalse(marker.exists())
+        val user = File(linux.rootfs, "user").apply { writeText("local") }
+        val out = File(ctx.cacheDir, "export.zip").apply { writeText("previous backup") }
+        val uri = Uri.fromFile(out)
+        val error = assertThrows(IllegalStateException::class.java) { DataBackup.export(ctx, uri) }
+        assertTrue(error.message.orEmpty().contains("Linux"))
+        assertTrue(error.message.orEmpty().contains("取消勾选"))
+        assertEquals("previous backup", out.readText())
+        assertFalse(marker.exists())
+        DataBackup.export(ctx, uri, BackupCategory.DEFAULT - BackupCategory.ROOTFS)
+        BackupTransaction.withActiveProcess { DataBackup.stage(ctx, uri) }.use {
+            assertNull(DataBackup.validateStaged(ctx, it))
+            assertFalse(BackupCategory.ROOTFS in DataBackup.categoriesInStaged(it))
+        }
+        assertTrue(BackupRollback.create(ctx, setOf(BackupCategory.ROOTFS)) is BackupRollback.Outcome.Created)
+        staged(linuxMarker, "files/linux/rootfs/user" to "overwritten").use { DataBackup.importStaged(ctx, it) }
+        assertTrue(marker.isFile)
+        assertEquals("overwritten", user.readText())
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("local", user.readText())
+        assertFalse(marker.exists())
+        assertTrue(linux.install({}, { error("must not extract twice") }) { true })
+        DataBackup.export(ctx, uri)
+        BackupTransaction.withActiveProcess { DataBackup.stage(ctx, uri) }.use {
+            assertNull(DataBackup.validateStaged(ctx, it))
+            assertTrue(BackupCategory.ROOTFS in DataBackup.categoriesInStaged(it))
+        }
+    }
+
+    @Test
+    fun `ordinary Linux export requires a bounded regular matching marker and packages the checked bytes`() {
+        val linux = LinuxEnv(ctx)
+        linux.home.mkdirs()
+        val (name, version) = linuxMarker
+        val marker = File(linux.home, LinuxEnv.MARKER)
+        val other = File(linux.home, "other").apply { writeText(version) }
+        val out = File(ctx.cacheDir, "export.zip").apply { writeText("keep") }
+        val uri = Uri.fromFile(out)
+
+        fun reject() {
+            assertThrows(IllegalStateException::class.java) { DataBackup.export(ctx, uri, setOf(BackupCategory.ROOTFS)) }
+            assertEquals("keep", out.readText())
+        }
+        for (text in listOf("", "old-$version", version + " ".repeat(4096))) {
+            marker.writeText(text)
+            reject()
+        }
+        marker.delete()
+        Files.createSymbolicLink(marker.toPath(), other.toPath().fileName)
+        reject()
+        marker.delete()
+        marker.writeText("$version\n")
+        DataBackup.export(ctx, uri) { marker.writeText("changed") }
+        ZipFile(out).use { assertEquals("$version\n", it.getInputStream(it.getEntry(name)).reader().readText()) }
+        BackupTransaction.withActiveProcess { DataBackup.stage(ctx, uri) }.use { assertNull(DataBackup.validateStaged(ctx, it)) }
+    }
+
+    @Test
+    fun `workspace recovery and its unfinished writes stay private across backups and restores`() {
+        val dir = File(ctx.noBackupFilesDir, "workspace-recovery").apply { mkdirs() }
+        val secret = "deleted-file-body-7d0b5e"
+        val body = JSONObject().put("text", secret + "x".repeat(600_000)).toString()
+        val active = File(dir, "${java.util.UUID.randomUUID()}.json").apply { writeText(body) }
+        val temp = File.createTempFile("draft-", ".tmp", dir).apply { writeText(secret) }
+        File(dir, "nested/body").apply {
+            parentFile!!.mkdirs()
+            writeText(secret)
+        }
+        val kept = File(ctx.noBackupFilesDir, "workspace-recovery-other").apply { writeText("allowed") }
+        val category = setOf(BackupCategory.NO_BACKUP)
+        val (sizes, totals) = DataBackup.scanTotals(ctx, category)
+        assertEquals(kept.length(), sizes[BackupCategory.NO_BACKUP])
+        assertEquals(kept.length(), totals.bytes)
+        assertEquals(1, totals.entries)
+
+        fun checkArchive(file: File) {
+            ZipFile(file).use { zip ->
+                assertEquals("allowed", zip.getInputStream(zip.getEntry("no-backup/${kept.name}")).reader().readText())
+                for (entry in zip.entries()) {
+                    assertFalse(entry.name.startsWith("no-backup/workspace-recovery/"))
+                    assertFalse(entry.name.contains(temp.name))
+                    assertFalse(zip.getInputStream(entry).use { it.readBytes().decodeToString() }.contains(secret))
+                }
+            }
+        }
+        val out = File(ctx.cacheDir, "export.zip")
+        DataBackup.export(ctx, Uri.fromFile(out))
+        checkArchive(out)
+        DataBackup.export(ctx, Uri.fromFile(out), category)
+        checkArchive(out)
+        assertTrue(BackupRollback.create(ctx, category) is BackupRollback.Outcome.Created)
+        checkArchive(File(ctx.noBackupFilesDir, "${BackupRollback.DIR_NAME}/rollback-point.zip"))
+        kept.writeText("changed")
+        assertTrue(BackupRollback.recoverPending(ctx))
+        assertEquals("allowed", kept.readText())
+        val path = "no-backup/workspace-recovery/${active.name}"
+        staged(path to "stale", "no-backup/${kept.name}" to "restored").use {
+            DataBackup.importStaged(ctx, it)
+        }
+        assertEquals("restored", kept.readText())
+        // 另一活跃任务仍可读回原快照和正在原子写入的临时文件；不可通过清理磁盘来防泄漏。
+        assertEquals(body, active.readText())
+        assertEquals(secret, temp.readText())
+        staged(path to "stale").use { assertTrue(DataBackup.categoriesInStaged(it).isEmpty()) }
+        staged(BackupCategory.ENTRY_SYMLINKS to "$path\t../${kept.name}", "no-backup/${kept.name}" to "ok").use {
+            assertNotNull(DataBackup.validateStaged(ctx, it))
+        }
+    }
+
+    @Test
     fun `rootfs version mismatch is rejected before stopping writers and leaves the local snapshot intact`() {
         val linux = LinuxEnv(ctx)
         val sentinel =

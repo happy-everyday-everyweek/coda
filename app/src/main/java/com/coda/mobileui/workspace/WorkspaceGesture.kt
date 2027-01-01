@@ -214,3 +214,48 @@ internal object WorkspaceGesturePolicy {
         context: Context,
     ): Boolean = dx < -context.edgePx.toFloat() && abs(dx) > abs(dy)
 }
+
+/** 左缘返回是可撤销的候选；MOVE 只接管触摸，不授权导航。 */
+internal class WorkspaceBackDrag(
+    val pointer: Int,
+    private val x: Float,
+    private val y: Float,
+    private val slop: Int,
+    private val distance: Int,
+    private val minVelocity: Int,
+    private val maxVelocity: Int,
+) {
+    private var peak = x
+    private var previous = x
+    private var previousTime = 0L
+    private var lastHorizontalTime = 0L
+    private var velocity = 0f
+
+    enum class Result { Pass, Cancel, Take, Commit }
+
+    fun update(
+        nowX: Float,
+        nowY: Float,
+        time: Long,
+        up: Boolean,
+    ): Result {
+        val dx = nowX - x
+        val dy = nowY - y
+        if (WorkspaceGesturePolicy.rejected(WorkspaceGesturePolicy.Edge.Left, dx, dy, slop)) return Result.Cancel
+        // 最后一次 MOVE → UP 也可能反向；不能沿用只统计到 MOVE 的整段平均速度。
+        // 纯纵向抖动仍是下次测速的起点，但不能给上一次横向速度续期。
+        if (previous != nowX) {
+            val speed = 1000f * (nowX - previous) / (time - previousTime).coerceAtLeast(1L)
+            velocity = speed.coerceIn(-maxVelocity.toFloat(), maxVelocity.toFloat())
+            lastHorizontalTime = time
+        } else if (time - lastHorizontalTime > 100L) {
+            velocity = 0f
+        }
+        previous = nowX
+        previousTime = time
+        peak = maxOf(peak, nowX)
+        if (dx <= distance || dx <= abs(dy) * 2) return Result.Pass
+        if (!up) return Result.Take
+        return if (peak - nowX > slop || velocity <= -minVelocity) Result.Cancel else Result.Commit
+    }
+}
