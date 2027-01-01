@@ -85,6 +85,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
@@ -123,6 +124,7 @@ import com.coda.mobileui.R
 import com.coda.mobileui.SettingsStore
 import com.coda.mobileui.ToolCall
 import com.coda.mobileui.ToolState
+import com.coda.mobileui.core.ImagePreviewKey
 import com.coda.mobileui.core.StreamProjection
 import com.coda.mobileui.core.ZMessage
 import com.coda.mobileui.core.ZPart
@@ -130,16 +132,10 @@ import com.coda.mobileui.core.ZWorkflowKit
 import com.coda.mobileui.core.ZWorkflowPhase
 import com.coda.mobileui.formatCharCount
 import com.kyant.backdrop.backdrops.LayerBackdrop
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.WeakHashMap
 
@@ -679,7 +675,7 @@ private fun MainRealMessage(
     if (display.isEmpty() && tools.isEmpty() && displayReasoning.isEmpty() && files.isEmpty()) return
     if (message.role == "user") {
         MainUserBubble(display)
-        files.forEach { f -> MainAttachmentRow(host, f) }
+        files.forEach { f -> MainAttachmentRow(host, f, revision) }
         return
     }
     if (displayReasoning.isNotEmpty()) {
@@ -1287,65 +1283,46 @@ private fun MainTodoText(
 
 // ---------------------------------------------------------------- 附件 / 变更卡
 
-// AttachmentReader 每次读取都预分配 20 MiB。所有消息共用限额，直到缩略图解码完成才归还。
-private val thumbnailReadSlots = Semaphore(2)
+internal typealias ImagePreviewLoader = suspend (ZPart.FilePart, ImagePreviewKey, Int) -> Bitmap?
 
-/** 等控制器回调的上限（毫秒）：回调丢失时释放名额，避免缩略图永久停摆（OCR high）。 */
-private const val THUMBNAIL_READ_TIMEOUT_MS = 15_000L
+/** null 结果也要结束加载；不能把它和还没收到结果混为一谈。 */
+private class LoadedPreview(
+    val bitmap: Bitmap?,
+)
 
-internal suspend fun loadAttachmentThumbnail(
-    isImage: Boolean,
-    url: String,
-    readAttachment: (String, (Boolean, ByteArray?) -> Unit) -> (() -> Unit),
-    decodeFile: suspend (String) -> Bitmap?,
-    decodeBytes: suspend (ByteArray) -> Bitmap?,
-): Bitmap? {
-    if (!isImage || url.isEmpty()) return null
-    return thumbnailReadSlots.withPermit {
-        val row = currentCoroutineContext()
-        row.ensureActive()
-        if (!url.startsWith("zcode-artifact://")) return@withPermit decodeFile(url)
-        val bytes =
-            withTimeoutOrNull(THUMBNAIL_READ_TIMEOUT_MS) {
-                val result = CompletableDeferred<ByteArray?>()
-                val cancel = readAttachment(url) { ok, data -> result.complete(if (ok) data else null) }
-                try {
-                    result.await()
-                } finally {
-                    cancel()
-                }
-            }
-        row.ensureActive()
-        bytes?.let { decodeBytes(it) }
+/** 控制器统一处理 IO、采样和单飞；离屏、关闭或换租约/尺寸时取消当前消费者。 */
+@Composable
+private fun rememberImagePreview(
+    host: MainActivity,
+    file: ZPart.FilePart,
+    key: ImagePreviewKey,
+    targetPx: Int,
+    load: ImagePreviewLoader,
+): LoadedPreview? {
+    var result by remember(key, targetPx) { mutableStateOf<LoadedPreview?>(null) }
+    LaunchedEffect(key, targetPx) {
+        val bitmap = load(file, key, targetPx)
+        currentCoroutineContext().ensureActive()
+        // 租约可能已变，但新 revision 还没触发重组。
+        if (host.zc.imagePreviewKey(file) == key) result = LoadedPreview(bitmap)
     }
+    return result
 }
 
 /** 用户消息里的附件行：缩略图/图标 + 文件名 + 大小；图片点击全屏预览。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun MainAttachmentRow(
+internal fun MainAttachmentRow(
     host: MainActivity,
     f: ZPart.FilePart,
+    revision: Int,
+    load: ImagePreviewLoader = host.zc::loadImagePreview,
 ) {
     val scheme = MaterialTheme.colorScheme
     val neutral = scheme.onSurfaceVariant
     val isImage = f.mime.startsWith("image/")
-    val sid = host.zc.currentSessionId
-    var bitmap by remember(sid, f.url, isImage) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(sid, f.url, isImage) {
-        bitmap =
-            loadAttachmentThumbnail(
-                isImage = isImage,
-                url = f.url,
-                readAttachment = host.zc::readAttachment,
-                decodeFile = { path ->
-                    withContext(Dispatchers.IO) {
-                        if (java.io.File(path).exists()) host.decodeSampledFile(path, 128) else null
-                    }
-                },
-                decodeBytes = { bytes -> withContext(Dispatchers.IO) { host.decodeSampledBytes(bytes, 128) } },
-            )
-    }
+    val key = remember(f, revision) { if (isImage) host.zc.imagePreviewKey(f) else null }
+    val preview = key?.let { rememberImagePreview(host, f, it, 128, load) }
     Row(
         modifier =
             Modifier
@@ -1359,7 +1336,7 @@ private fun MainAttachmentRow(
                     .padding(end = 16.dp)
                     .background(scheme.surfaceContainerLow, RoundedCornerShape(16.dp))
                     .then(
-                        if (isImage) {
+                        if (key != null) {
                             Modifier.clickable { host.openImagePreview(f) }
                         } else {
                             Modifier
@@ -1367,8 +1344,8 @@ private fun MainAttachmentRow(
                     ).padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val bmp = bitmap
-            if (isImage && bmp != null) {
+            val bmp = preview?.bitmap
+            if (bmp != null) {
                 androidx.compose.foundation.Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
@@ -1393,8 +1370,9 @@ private fun MainAttachmentRow(
                     modifier = Modifier.widthIn(max = 180.dp),
                 )
                 val dims = if (isImage && f.width > 0) " · ${f.width}×${f.height}" else ""
+                val status = if (preview != null && bmp == null) " · 图片不可用" else ""
                 Text(
-                    text = host.fmtSize(f.sizeBytes) + dims,
+                    text = host.fmtSize(f.sizeBytes) + dims + status,
                     fontSize = 11.sp,
                     color = neutral,
                 )
@@ -2024,34 +2002,55 @@ private fun SlashCommandRow(
 
 // ---------------------------------------------------------------- 图片预览
 
+/** 同会话刷新会整体替换部件；重复消息 id 优先匹配点击的原部件，无法消歧时不猜。 */
+private fun currentPreviewFile(
+    selected: ZPart.FilePart,
+    sid: String?,
+    messages: List<ZMessage>,
+): ZPart.FilePart? {
+    if (sid == null || selected.sessionId != sid) return null
+    var match: ZPart.FilePart? = null
+    var ambiguous = false
+    for (message in messages.asReversed()) {
+        if (message.id != selected.messageId) continue
+        for (part in message.parts) {
+            if (part !is ZPart.FilePart || part.partIndex != selected.partIndex || part.sessionId != sid ||
+                part.messageId != message.id
+            ) {
+                continue
+            }
+            if (part === selected) return part
+            if (match != null) ambiguous = true
+            match = part
+        }
+    }
+    return match.takeUnless { ambiguous }
+}
+
 /** 图片预览：全屏黑底、点按关闭；按屏幕尺寸采样解码（#676）。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
-private fun MainImagePreview(
+internal fun MainImagePreview(
     host: MainActivity,
     state: MainUiState,
     f: ZPart.FilePart,
+    load: ImagePreviewLoader = host.zc::loadImagePreview,
 ) {
+    val revision = state.revision
     val sid = host.zc.currentSessionId
-    var bitmap by remember(sid, f.url) { mutableStateOf<Bitmap?>(null) }
-    var message by remember(sid, f.url) { mutableStateOf("正在加载图片…") }
-    LaunchedEffect(sid, f.url) {
-        val target = maxOf(host.resources.displayMetrics.widthPixels, host.resources.displayMetrics.heightPixels)
-        bitmap =
-            loadAttachmentThumbnail(
-                isImage = true,
-                url = f.url,
-                readAttachment = host.zc::readAttachment,
-                decodeFile = { path ->
-                    // 本地文件直接采样，不在主线程读取原图或先分配整份字节数组。
-                    withContext(Dispatchers.IO) { runCatching { host.decodeSampledFile(path, target) }.getOrNull() }
-                },
-                decodeBytes = { bytes ->
-                    withContext(Dispatchers.IO) { runCatching { host.decodeSampledBytes(bytes, target) }.getOrNull() }
-                },
-            )
-        if (bitmap == null) message = "图片不可用，可能已过期或未妥善保存"
+    val file = remember(f, sid, revision) { currentPreviewFile(f, sid, host.zc.messages) }
+    val key = remember(file, revision) { file?.takeIf { it.mime.startsWith("image/") }?.let(host.zc::imagePreviewKey) }
+    if (file == null || key == null) {
+        SideEffect { if (state.previewImage === f) host.closeImagePreview() }
+        return
     }
+    if (file != f) {
+        // 及时释放已被替换的快照（可能包含很长的内联图片）。
+        SideEffect { if (state.previewImage === f) host.openImagePreview(file) }
+    }
+    val metrics = LocalResources.current.displayMetrics
+    val targetPx = maxOf(metrics.widthPixels, metrics.heightPixels)
+    val preview = rememberImagePreview(host, file, key, targetPx, load)
     Dialog(
         onDismissRequest = { host.closeImagePreview() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -2064,15 +2063,16 @@ private fun MainImagePreview(
                     .clickable { host.closeImagePreview() },
             contentAlignment = Alignment.Center,
         ) {
-            val bmp = bitmap
+            val bmp = preview?.bitmap
             if (bmp != null) {
                 androidx.compose.foundation.Image(
                     bitmap = bmp.asImageBitmap(),
-                    contentDescription = null,
+                    contentDescription = file.filename,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
+                val message = if (preview == null) "正在加载图片…" else "图片不可用，可能已过期或未妥善保存"
                 Text(text = message, color = Color.White, textAlign = TextAlign.Center)
             }
         }
