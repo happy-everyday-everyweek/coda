@@ -163,12 +163,13 @@ class MainUiState internal constructor(
         get() {
             val draft = composerDraft
             val runtime = sendRuntime
+            val send = if (draft.omittedAttachmentCount > 0) MainSendAction.Disabled else MainSendAction.Send
             return when {
                 draft.isSending -> MainSendAction.Sending
                 draft.isImporting -> MainSendAction.Importing
                 runtime.readOnly -> MainSendAction.Disabled
                 !draft.pendingNewSession && draft.sessionId != runtime.sessionId -> MainSendAction.Disabled
-                draft.text.isNotBlank() || draft.attachments.isNotEmpty() -> MainSendAction.Send
+                draft.text.isNotBlank() || draft.attachments.isNotEmpty() -> send
                 !draft.pendingNewSession && runtime.running -> MainSendAction.Stop
                 else -> MainSendAction.Disabled
             }

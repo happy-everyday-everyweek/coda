@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -43,6 +44,7 @@ import com.coda.mobileui.core.ZPart
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.CodaTheme
 import com.coda.mobileui.ui.ComposeCodaSheet
+import com.coda.mobileui.ui.MainAttachChips
 import com.coda.mobileui.ui.MainChatList
 import com.coda.mobileui.ui.MainPage
 import com.coda.mobileui.ui.MainSendButton
@@ -1926,6 +1928,48 @@ class MainSessionTest {
         host.sendMessage("Chat")
         confirmChat()
         assertEquals(1, calls("session/send").size)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN")
+    fun oversizedDraftNeedsConfirmationOnlyAfterProcessRestore() {
+        host.onInputChange("see attached")
+        val live = host.ui.composerDraft
+        live.attachments += ComposerDraft.Attachment("big", "/safe", "长".repeat(64_000), "text/plain", 1)
+        addFile()
+        activity.recreate()
+        assertSame(live, host.ui.composerDraft)
+        assertEquals(2, live.attachments.size)
+        assertTrue(host.ui.sendEnabled)
+
+        recreate(cold = true)
+        recreate(cold = true)
+        refresh(snapshot("A"))
+        subscribe("A")
+        rule.setContent {
+            CodaTheme {
+                Column {
+                    MainAttachChips(host, host.ui)
+                    MainSendButton(host.ui, host::defaultSendModeIndex, host::sendMessage)
+                }
+            }
+        }
+        val warning = rule.onNodeWithText("2 个附件未恢复", substring = true)
+        warning.assertIsDisplayed()
+        rule.onNodeWithContentDescription(host.getString(R.string.send)).assertIsNotEnabled()
+        host.sendMessage("Chat")
+        rule.runOnIdle { addFile() }
+        host.sendMessage("Chat")
+        assertTrue(calls("session/setMode").isEmpty())
+        assertTrue(calls("session/send").isEmpty())
+
+        rule.onNodeWithText("确认继续").performClick()
+        warning.assertDoesNotExist()
+        assertTrue(calls("session/setMode").isEmpty())
+        host.sendMessage("Chat")
+        confirmChat()
+        assertEquals("see attached", params("session/send").getString("content"))
+        assertEquals("/file", params("session/send").getJSONArray("attachments").getJSONObject(0).getString("localPath"))
     }
 
     @Test
