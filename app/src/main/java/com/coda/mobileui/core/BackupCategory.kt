@@ -68,6 +68,13 @@ enum class BackupCategory(
         const val DATABASES_PREFIX = "$DATABASES_DIR/"
         const val NO_BACKUP_PREFIX = "$NO_BACKUP_DIR/"
 
+        // 仅供系统恢复活跃的工作台实例，不是凭据或缓存；目录里的临时件也包含完整正文。
+        internal const val WORKSPACE_RECOVERY_DIR = "workspace-recovery"
+        private const val WORKSPACE_RECOVERY_PATH = "$NO_BACKUP_PREFIX$WORKSPACE_RECOVERY_DIR"
+
+        internal fun isWorkspaceRecovery(name: String): Boolean =
+            name == WORKSPACE_RECOVERY_PATH || name.startsWith("$WORKSPACE_RECOVERY_PATH/")
+
         /** Linux rootfs 在包内的路径前缀；它落在 `files/` 之下，判定时必须先于 USER_FILES。 */
         const val ROOTFS_PREFIX = "${FILES_PREFIX}linux/"
 
@@ -140,7 +147,7 @@ enum class BackupCategory(
                 entryName.startsWith(ROOTFS_PREFIX) -> ROOTFS
                 entryName.startsWith(FILES_PREFIX) -> if (isPrivateAlias(entryName)) null else USER_FILES
                 entryName.startsWith(DATABASES_PREFIX) -> DATABASES
-                entryName.startsWith(NO_BACKUP_PREFIX) -> NO_BACKUP
+                entryName.startsWith(NO_BACKUP_PREFIX) -> if (isWorkspaceRecovery(entryName)) null else NO_BACKUP
                 else -> null
             }
 

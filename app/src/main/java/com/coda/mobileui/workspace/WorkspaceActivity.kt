@@ -84,6 +84,7 @@ import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.bottomSafeInsetPx
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.setupEdgeToEdge
@@ -239,6 +240,7 @@ class WorkspaceActivity : BaseActivity() {
     private val startFraction by lazy { intent.getFloatExtra(EXTRA_START_FRACTION, 0f).coerceIn(0f, 1f) }
 
     private var envState = 0
+    private var deliveringEnv = false
     private val envWaiters = mutableListOf<(Boolean) -> Unit>()
 
     private data class BackTarget(
@@ -441,9 +443,12 @@ class WorkspaceActivity : BaseActivity() {
         // onDestroy 之后线程池已 shutdown：迟到的提交直接丢弃，不能崩在主线程。
         // runCatching 必须包住真正的提交本身——先探测再提交是 TOCTOU，
         // shutdown 可能正好落在两次调用之间（OCR 复核 medium）。
+        // ensureEnv 回调会把实际的终端启动 / Git 操作提交到这里。排队期间可能又开始
+        // 备份或决定重启；只让这批子任务在后台重新取门，普通文件和 UI 任务不受影响。
+        val usesEnvironment = deliveringEnv
         runCatching {
             worker.execute {
-                val outcome = runCatching(work)
+                val outcome = runCatching { if (usesEnvironment) BackupTransaction.withActiveProcess(work) else work() }
                 main.post {
                     if (isFinishing || isDestroyed) return@post
                     outcome
@@ -454,12 +459,23 @@ class WorkspaceActivity : BaseActivity() {
         }
     }
 
+    // 主线程只尝试取门，不等锁。缓存命中和后台装配结果投递都不能越过正在进行的备份。
+    private fun deliverReady(waiters: List<(Boolean) -> Unit>): Boolean =
+        BackupTransaction.tryRun {
+            envState = 2
+            deliveringEnv = true
+            try {
+                for (waiter in waiters) waiter(true)
+            } finally {
+                deliveringEnv = false
+            }
+        }
+
     /** 确认容器环境可用；同一时刻只准备一次，其余调用排队等待。 */
     fun ensureEnv(then: (Boolean) -> Unit) {
         when (envState) {
             2 -> {
-                then(true)
-                return
+                if (deliverReady(listOf(then))) return
             }
 
             -1 -> {
@@ -482,18 +498,19 @@ class WorkspaceActivity : BaseActivity() {
             runCatching {
                 worker.execute {
                     val ok =
-                        runCatching { env.ensureReady { text -> main.post { showStatus(text) } } }
+                        runCatching { env.ensureWorkspaceReady({ text -> main.post { showStatus(text) } }) }
                             .getOrDefault(false)
                     main.post {
                         // destroy 后 worker 任务仍可能跑完（shutdown 不中断在途任务）：
                         // 这里若照常回调，waiter 们会去碰已销毁的页面。
                         if (isFinishing || isDestroyed) return@post
-                        envState = if (ok) 2 else -1
                         hideStatus()
                         val waiters = envWaiters.toList()
                         envWaiters.clear()
-                        for (waiter in waiters) waiter(ok)
-                        if (!ok) toast("环境未就绪")
+                        if (ok && deliverReady(waiters)) return@post
+                        envState = -1
+                        for (waiter in waiters) waiter(false)
+                        toast("环境未就绪")
                     }
                 }
             }.isSuccess

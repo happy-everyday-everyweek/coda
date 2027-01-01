@@ -187,6 +187,7 @@ object DataBackup {
         totals: Lazy<Totals>,
         onProgress: ProgressListener,
         workspacePrompt: File? = null,
+        rollback: Boolean = false,
         openOutput: () -> java.io.OutputStream,
     ): Int {
         var count = 0
@@ -250,6 +251,11 @@ object DataBackup {
             }
         validatePhoneBackupPairing(phonePrefs, cliBytes?.let { parseObject(ENTRY_CLI_CONFIG, it) }, allowMissingCli = false)
 
+        // 只要会带出 Linux 文件或链接，就必须在截断 URI 前通过正向导入的同一检查。
+        // 本机回滚点不是可移植备份，必须能原样记录未装配完或探测失败的现场。
+        val linuxMarker =
+            if (!rollback && BackupCategory.ROOTFS in selected && totals.value.hasLinux) exportLinuxMarker(ctx) else null
+
         ZipOutputStream(openOutput()).use { zip ->
             fun putText(
                 name: String,
@@ -310,6 +316,10 @@ object DataBackup {
                 file: File,
             ) {
                 if (entry == privatePrompt || entry == BackupCategory.CLI_CONFIG_ALIAS) return
+                if (!rollback && entry.startsWith(BackupCategory.ROOTFS_PREFIX)) {
+                    // 只用打开输出前校验过的标记；预扫时没有 Linux 数据也不能中途夹带。
+                    if (linuxMarker == null || entry == ENTRY_LINUX_MARKER) return
+                }
                 checkExportPath(entry, selected)
                 // zip 不保留符号链接：把链接当普通文件读会把目标内容复制一份。
                 // Linux 根文件系统里大量工具是链接，复制会让备份膨胀且丢语义，
@@ -349,6 +359,7 @@ object DataBackup {
             putTextFile(ENTRY_PROVIDER_META, ProviderStore.metaFileFor(ctx))
             putTextFile(ENTRY_ASR_PROVIDERS, ProviderStore.asrFileFor(ctx))
 
+            linuxMarker?.let { putText(ENTRY_LINUX_MARKER, it) }
             // 用户状态目录：除可重新释放的内核载荷外全带走，linux 根文件系统也在内。
             ctx.filesDir.listFiles()?.forEach { top ->
                 if (top.name !in SKIP_FILES_TOP) addTree("${BackupCategory.FILES_PREFIX}${top.name}", top)
@@ -598,6 +609,7 @@ object DataBackup {
             lazy(LazyThreadSafetyMode.NONE) { totals ?: estimateTotals(ctx, selected) },
             onProgress,
             workspacePrompt,
+            rollback = true,
         ) { out }
 
     /**
@@ -615,6 +627,7 @@ object DataBackup {
         val privatePrompt = workspaceAlias(ctx)
         var entries = 0
         var bytes = 0L
+        var hasLinux = false
 
         fun record(
             name: String,
@@ -636,9 +649,10 @@ object DataBackup {
             // 与导出侧一致：符号链接在包里只是一行清单，不占条目也不占字节。
             if (entry == privatePrompt) return
             checkExportPath(entry, selected)
-            if (isSymlink(file)) return
-            if (file.isFile) {
-                record(if (entry == BackupCategory.CLI_CONFIG_ALIAS) ENTRY_CLI_CONFIG else entry, file.length())
+            val link = isSymlink(file)
+            if (link || file.isFile) {
+                if (entry.startsWith(BackupCategory.ROOTFS_PREFIX)) hasLinux = true
+                if (!link) record(if (entry == BackupCategory.CLI_CONFIG_ALIAS) ENTRY_CLI_CONFIG else entry, file.length())
                 return
             }
             file.listFiles()?.forEach { child -> walk("$entry/${child.name}", child) }
@@ -680,7 +694,7 @@ object DataBackup {
             ENTRY_GLOBAL_PROMPT to AgentPrompt.globalFile(ctx),
             ENTRY_WORKSPACE_PROMPT to AgentPrompt.workspaceFile(ctx),
         ).forEach { (entry, file) -> if (file.isFile) record(entry, file.length()) }
-        return BackupCategory.entries.associateWith { perCat[it] ?: 0L } to Totals(entries, bytes)
+        return BackupCategory.entries.associateWith { perCat[it] ?: 0L } to Totals(entries, bytes, hasLinux)
     }
 
     /** 导入已暂存且预检通过的包。校验放在导入路径内部，不能只依赖调用方先 validateStaged。 */
@@ -820,10 +834,29 @@ object DataBackup {
                 ?: error("备份缺少 Linux 环境版本标记或标记重复，无法安全恢复")
         check(marker.size in 1L..MAX_LINUX_MARKER_BYTES.toLong()) { "备份中的 Linux 环境版本标记无效" }
         val bytes = zip.getInputStream(marker).use { it.readLimited(MAX_LINUX_MARKER_BYTES) }
-        val version = bytes.decodeToString().trim()
+        checkedLinuxMarker(ctx, bytes)
+    }
+
+    private fun exportLinuxMarker(ctx: Context): String =
+        try {
+            val path = restoreTarget(ctx, ENTRY_LINUX_MARKER).path
+            check(Files.isRegularFile(path, NOFOLLOW_LINKS))
+            val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readLimited(MAX_LINUX_MARKER_BYTES) }
+            checkedLinuxMarker(ctx, bytes)
+        } catch (e: Exception) {
+            throw IllegalStateException("Linux 环境未就绪或版本不兼容，请先完成装配，或取消勾选「Linux 环境」再导出", e)
+        }
+
+    private fun checkedLinuxMarker(
+        ctx: Context,
+        bytes: ByteArray,
+    ): String {
+        check(bytes.size in 1..MAX_LINUX_MARKER_BYTES) { "备份中的 Linux 环境版本标记无效" }
+        val marker = bytes.decodeToString()
         val wanted = LinuxEnv(ctx).assetVersion()
         check(!wanted.isNullOrBlank()) { "无法读取当前应用的 Linux 环境版本" }
-        check(version == wanted) { "备份中的 Linux 环境版本与当前应用不兼容，请使用匹配的应用版本恢复" }
+        check(marker.trim() == wanted) { "备份中的 Linux 环境版本与当前应用不兼容，请使用匹配的应用版本恢复" }
+        return marker
     }
 
     private fun isRollbackPath(name: String): Boolean = name == ROLLBACK_PATH || name.startsWith("$ROLLBACK_PATH/")
@@ -846,7 +879,11 @@ object DataBackup {
             name.startsWith(BackupCategory.NO_BACKUP_PREFIX) -> {
                 // 回滚点目录不可写（#1107）：validatePackage 已拦，这里再守一道，
                 // 免得将来有人绕过预检直接调导入时把回滚点覆盖掉或被伪造标记。
-                if (isRollbackPath(name)) null else ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                if (isRollbackPath(name) || BackupCategory.isWorkspaceRecovery(name)) {
+                    null
+                } else {
+                    ctx.noBackupFilesDir to name.removePrefix(BackupCategory.NO_BACKUP_PREFIX)
+                }
             }
 
             else -> {
@@ -872,7 +909,7 @@ object DataBackup {
         }
         val files =
             names.asSequence().filterNot { it.isDirectory }.map { it.name }.filter {
-                isFileEntry(it) && !BackupCategory.isPrivateAlias(it) && it != privatePrompt
+                isFileEntry(it) && !BackupCategory.isPrivateAlias(it) && !BackupCategory.isWorkspaceRecovery(it) && it != privatePrompt
             }
         // 预检不能提前删文件。只记下会妨碍消解 .. 的本地链接，逐个确认它们在新建清单中；
         // 不把整个 journal 载入内存，也不能把带 NUL 的「还原旧链接」当作删除。
@@ -915,6 +952,7 @@ object DataBackup {
     ): String? {
         if (target.length !in 1..MAX_LINK_CHARS || entry.length > MAX_LINK_CHARS) return null
         if (target.any { Character.isISOControl(it) } || entry.any { Character.isISOControl(it) }) return null
+        if (BackupCategory.isWorkspaceRecovery(entry)) return null
         if (!isFileEntry(entry) || isRollbackPath(entry) || safeRelative(entry.substringAfter('/')) == null) return null
         val root = linkRoot(entry)
         if (target.startsWith("/")) {
@@ -942,7 +980,7 @@ object DataBackup {
                 path = "$path/$part"
             }
         }
-        return path.takeIf { linkRoot("$it/") == root }
+        return path.takeIf { !BackupCategory.isWorkspaceRecovery(it) && linkRoot("$it/") == root }
     }
 
     /** 以普通文件、合法绝对链接和它们的父目录为起点，按反向引用逐层放行。断链不会使上游误入选。 */
@@ -1557,6 +1595,8 @@ object DataBackup {
         DataInputStream(journal.inputStream().buffered()).use { input ->
             while (true) {
                 val entry = input.nextJournalEntry() ?: break
+                // 旧包的回滚清单也不能删除另一个任务正在使用的草稿或恢复旧链接。
+                if (BackupCategory.isWorkspaceRecovery(entry.substringBefore('\u0000'))) continue
                 if (isFileEntry(entry) && '\u0000' in entry) {
                     val name = entry.substringBefore('\u0000')
                     val link = entry.substringAfter('\u0000')
@@ -1696,6 +1736,7 @@ object DataBackup {
     internal data class Totals(
         val entries: Int,
         val bytes: Long,
+        val hasLinux: Boolean,
     )
 
     internal fun estimateTotals(
@@ -1713,7 +1754,8 @@ object DataBackup {
         ctx.noBackupFilesDir
             .takeIf { it.exists() }
             ?.listFiles()
-            ?.filter { it.name != BackupRollback.DIR_NAME }
+            // 不遍历工作台恢复目录，包括正在写入、尚未原子改名的 draft-*.tmp。
+            ?.filter { it.name != BackupRollback.DIR_NAME && it.name != BackupCategory.WORKSPACE_RECOVERY_DIR }
             ?: emptyList()
 
     private fun encode(value: Any?): JSONObject =
