@@ -258,7 +258,8 @@ class ZController private constructor(
         var sequence = 0L
         var rosterSequence = 0L
         val live = linkedMapOf<String, ZMessage>()
-        val budget = StreamBudget()
+        val stream = StreamProjection()
+        var malformedTurn = -1L
         var ready = false
         var eventSeq = -1L
         var turnVersion = 0L
@@ -323,6 +324,9 @@ class ZController private constructor(
         subscriptionLease?.takeIf { !cacheOnly && it.ready && it.sessionId == sid && sid == currentSessionId && owns(it) }
 
     internal val hasLiveOwner: Boolean get() = liveOwner(currentSessionId) != null
+
+    /** 仅供主线程按当前租约读取；Activity 重建不重订阅、不二次投递增量。 */
+    internal val liveStream: StreamProjection? get() = liveOwner(currentSessionId)?.stream
 
     private class AttachmentFlight {
         val waiters = mutableListOf<(Boolean, ByteArray?) -> Unit>()
@@ -773,6 +777,11 @@ class ZController private constructor(
         }
         // 设置类 ACK 只更新设置，不能用随附的旧历史覆盖更新过的流式消息。
         if (history != null) {
+            // 只有同代、已应用的运行中快照可续接。终态历史替换占位和缓冲，不能变成下一轮前缀。
+            liveOwner(sid)?.let { owner ->
+                owner.live.clear()
+                if (running) owner.stream.reset(history, root.eventSeq()) else owner.stream.reset()
+            }
             messages = history
             if (!cacheOnly && sid != null) SessionCache.saveMessages(app, sid, history)
         }
@@ -875,6 +884,7 @@ class ZController private constructor(
         owner.scheduled?.let(main::removeCallbacks)
         owner.pending = null
         owner.live.clear()
+        owner.stream.reset()
         if (subscriptionLease !== owner) return
         subscriptionLease = null
         failAttachmentFlights()
@@ -959,9 +969,16 @@ class ZController private constructor(
                 val delta = payload.opt("delta") as? String ?: return
                 if (delta.isEmpty()) return
                 val mid = payload.opt("assistantMessageId") as? String
-                if (owner.budget.exhausted) return
-                if (mid.isNullOrBlank() || !owner.budget.accept(delta, mid, mid !in owner.live)) {
-                    owner.budget.exhausted = true
+                if (owner.stream.exhausted) return
+                if (mid.isNullOrBlank() || mid.length > MAX_STREAM_ID_LENGTH) {
+                    // 坏帧不占字节预算。同一轮最多为它合并一次尾窗读取，不阻塞后续合法增量。
+                    if (owner.malformedTurn != owner.turnVersion) {
+                        owner.malformedTurn = owner.turnVersion
+                        scheduleRefreshSoon()
+                    }
+                    return
+                }
+                if (!owner.stream.append(mid, delta, kind == "reasoning_delta", seq)) {
                     refreshSnapshotQuiet(owner)
                     return
                 }
@@ -981,9 +998,8 @@ class ZController private constructor(
 
             "tool.updated" -> {
                 linkParentToolUse(payload)
-                val kind = payload.optString("kind")
-                if (kind == "result" || kind == "error" || kind == "batch") {
-                    scheduleRefreshSoon()
+                when (payload.optString("kind")) {
+                    "scheduled", "started", "result", "error", "batch" -> scheduleRefreshSoon()
                 }
             }
 
@@ -1147,7 +1163,6 @@ class ZController private constructor(
                 if (!owns(owner) || serial != owner.sequence) return@parseHistory
                 owner.pending = null
                 owner.refreshing = false
-                if (list != null) owner.live.clear()
                 owner.eventSeq = maxOf(owner.eventSeq, seq)
                 val wasRunning = running
                 applySnapshot(root, list)
@@ -2609,14 +2624,26 @@ class ZController private constructor(
             cb?.invoke(false, "会话未就绪或已切换")
             return
         }
-        // 终止：优先 legacy session/stop（内核对该命令有越队处理），失败再回退 v4/command
+        val turn = owner.turnVersion
+
+        fun current() = liveOwner(sid) === owner && owner.turnVersion == turn
+
+        fun finish(
+            ok: Boolean,
+            body: JSONObject,
+        ) {
+            // RPC 结果仍要交给发起方，但旧会话、旧 resident 或上一轮的 ACK 不能刷新当前页。
+            if (ok && current()) {
+                running = false
+                notif { onStateChanged() }
+            }
+            cb?.invoke(ok, if (ok) "ok" else errMsg(body))
+        }
+
+        // legacy session/stop 有越队处理；仅在原回合仍有效时才降级，避免补停下一轮。
         runtime.call("session/stop", JSONObject().put("sessionId", sid)) { ok, body ->
-            if (ok) {
-                post {
-                    if (owns(owner)) running = false
-                    notif { onStateChanged() }
-                }
-                cb?.invoke(true, "ok")
+            if (ok || !current()) {
+                finish(ok, body)
             } else {
                 val cmd =
                     JSONObject()
@@ -2626,17 +2653,7 @@ class ZController private constructor(
                         .put("type", "stop")
                         .put("payload", JSONObject())
                         .put("issuedAt", System.currentTimeMillis())
-                runtime.call("v4/command", cmd) { ok2, body2 ->
-                    // 降级路径成功后也必须落状态：只回传 cb 会让界面停在「生成中」，
-                    // 与主路径的副作用不一致（#467）。
-                    if (ok2) {
-                        post {
-                            if (owns(owner)) running = false
-                            notif { onStateChanged() }
-                        }
-                    }
-                    cb?.invoke(ok2, if (ok2) "ok" else errMsg(body2))
-                }
+                runtime.call("v4/command", cmd, cb = ::finish)
             }
         }
     }
@@ -2994,7 +3011,6 @@ class ZController private constructor(
 
         /** 会话/调用维度 LRU 的上限与确认请求的挂起上限（OCR low #827）：编译期常量。 */
         private const val ATTACHMENT_READ_TIMEOUT_MS = 20_000L
-        private const val TAIL_ROWS = 32
         private const val CHILD_CACHE_LIMIT = 64
         private const val CALL_CACHE_LIMIT = 512
         private const val WORKFLOW_CACHE_LIMIT = 256
@@ -3031,19 +3047,84 @@ object SendModes {
         }
 }
 
+private const val TAIL_ROWS = 32
+private const val MAX_STREAM_ID_LENGTH = 1024
+
+/**
+ * 主线程持有，一份租约一份投影。只有带水位的 read 能作前缀；session/messages 不带水位，
+ * 可能领先也可能落后于通知，仅更新持久化行，不能覆盖或再追加到这里。
+ */
+internal class StreamProjection(
+    private val budget: StreamBudget = StreamBudget(),
+) {
+    val text = HashMap<String, StringBuilder>()
+    val reasoning = HashMap<String, StringBuilder>()
+    private var prefixes = emptyList<ZMessage>()
+    private var watermark = -1L
+    val exhausted: Boolean get() = budget.exhausted
+
+    fun reset(
+        history: List<ZMessage> = emptyList(),
+        seq: Long = -1L,
+    ) {
+        text.clear()
+        reasoning.clear()
+        watermark = seq
+        // 只借用当前回合的快照尾窗。首个增量到达时才按通道复制并计入共享预算。
+        prefixes = if (seq < 0) emptyList() else history.takeLast(TAIL_ROWS).takeLastWhile { it.role != "user" }
+    }
+
+    fun append(
+        id: String,
+        delta: String,
+        isReasoning: Boolean,
+        seq: Long,
+    ): Boolean {
+        val channel = if (isReasoning) reasoning else text
+        var buffer = channel[id]
+        if (!budget.accept(delta, id, id !in text && id !in reasoning)) return false
+        if (buffer == null) {
+            buffer = StringBuilder()
+            if (watermark >= 0 && seq > watermark) {
+                val prefix = prefixes.lastOrNull { it.role == "assistant" && it.id == id }
+                for (part in prefix?.parts.orEmpty()) {
+                    val value =
+                        when {
+                            isReasoning && part is ZPart.Reasoning -> part.text
+                            !isReasoning && part is ZPart.Text -> part.text
+                            else -> continue
+                        }
+                    if (!budget.accept(value, id, false)) return false
+                    buffer.append(value)
+                }
+            }
+            channel[id] = buffer
+        }
+        buffer.append(delta)
+        return true
+    }
+}
+
 /** 文本和推理共享 UI owner 字节预算，换 messageId 也不能绕过。整笔接受或拒绝，不切坏 UTF-8。 */
 internal class StreamBudget(
     private val limit: Int = 8 * 1024 * 1024,
 ) {
     private var used = 0
     var exhausted = false
+        private set
+
+    private fun exhaust(): Boolean {
+        exhausted = true
+        return false
+    }
 
     fun accept(
         text: String,
         id: String,
         newRow: Boolean,
     ): Boolean {
-        if (exhausted || text.length > limit - used || id.length > 1024) return false
+        if (exhausted || id.length > MAX_STREAM_ID_LENGTH) return false
+        if (text.length > limit - used) return exhaust()
         var bytes = if (newRow) 256 + id.toByteArray().size else 0
         var index = 0
         while (index < text.length) {
@@ -3055,7 +3136,7 @@ internal class StreamBudget(
                     point < 0x10000 -> 3
                     else -> 4
                 }
-            if (bytes > limit - used) return false
+            if (bytes > limit - used) return exhaust()
             index += Character.charCount(point)
         }
         used += bytes

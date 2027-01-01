@@ -39,6 +39,7 @@ import com.coda.mobileui.core.ZPart
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.CodaTheme
 import com.coda.mobileui.ui.ComposeCodaSheet
+import com.coda.mobileui.ui.MainChatList
 import com.coda.mobileui.ui.MainPage
 import com.coda.mobileui.ui.MainSendButton
 import com.coda.mobileui.workspace.WorkspaceActivity
@@ -186,8 +187,10 @@ class MainSessionTest {
         seq: Int,
         id: String = "A",
         delta: String = "x",
+        kind: String = "text_delta",
+        messageId: String? = "answer",
     ) {
-        val payload = JSONObject().put("kind", "text_delta").put("delta", delta).put("assistantMessageId", "answer")
+        val payload = JSONObject().put("kind", kind).put("delta", delta).put("assistantMessageId", messageId)
         if (type == "turn.failed") payload.put("error", JSONObject().put("message", "failed-$id"))
         val params =
             JSONObject()
@@ -669,6 +672,17 @@ class MainSessionTest {
 
     @Test
     fun leaseHistoryReplaysOnlyFreshDeltasOnce() {
+        val deltas = mutableListOf<String>()
+        host.zc.addListener(
+            object : ZController.Listener {
+                override fun onDelta(
+                    assistantMessageId: String,
+                    text: String,
+                ) {
+                    deltas += text
+                }
+            },
+        )
         duringHistory {
             leaseEvent("model.streaming", 10, delta = "old")
             leaseEvent("model.streaming", 11, delta = "new")
@@ -676,8 +690,222 @@ class MainSessionTest {
         }
         awaitText("initial")
         assertTrue(host.zc.running)
-        assertEquals("new", host.liveText["answer"].toString())
+        assertEquals(listOf("new"), deltas)
+        assertEquals("initialnew", host.liveText["answer"].toString())
         assertEquals(2, calls("session/read").size)
+    }
+
+    @Test
+    fun streamRotationReattachesBothChannelsBeforeTheNextDelta() {
+        leaseEvent("turn.started", 1)
+        leaseEvent("model.streaming", 2, delta = "abc")
+        leaseEvent("model.streaming", 3, delta = "思", kind = "reasoning_delta")
+        val reads = calls("session/read").size
+        activity.recreate()
+        assertEquals(reads, calls("session/read").size)
+        assertEquals("abc", host.liveText["answer"].toString())
+        assertEquals("思", host.liveReasoning["answer"].toString())
+        leaseEvent("model.streaming", 4, delta = "defg")
+        leaseEvent("model.streaming", 5, delta = "考", kind = "reasoning_delta")
+        assertEquals("abcdefg", host.liveText["answer"].toString())
+        assertEquals("思考", host.liveReasoning["answer"].toString())
+        assertTrue(host.ui.chatVisible)
+        host.ui.reasoningCollapsed["answer"] = false
+        // CornerDots 持续动画不能等自然 idle；按 Compose 的测试帧时钟推进。
+        rule.mainClock.autoAdvance = false
+        rule.setContent { CodaTheme { MainChatList(host, host.ui) } }
+        rule.mainClock.advanceTimeBy(240)
+        rule.onNodeWithText("abcdefg").assertExists()
+        rule.onNodeWithText("思考").assertExists()
+    }
+
+    @Test
+    fun streamReentryContinuesBothSnapshotChannelsAndSkipsCoveredEvents() {
+        leaseEvent("model.streaming", 1, delta = "stale")
+        open("B")
+        leaseEvent("model.streaming", 1, "B", "foreign")
+        select("A")
+        // 开启投递早于 read 响应：前两笔已包含在快照；后一笔即使和前缀相同也必须保留。
+        leaseEvent("model.streaming", 4, delta = "abc")
+        leaseEvent("model.streaming", 5, delta = "思", kind = "reasoning_delta")
+        leaseEvent("model.streaming", 6, delta = "abc")
+        val root = history(5, "abc", "running")
+        root
+            .getJSONArray("messages")
+            .getJSONObject(0)
+            .getJSONArray("parts")
+            .put(JSONObject().put("type", "reasoning").put("text", "思"))
+        reply("session/read", root)
+        awaitText("abc")
+        leaseEvent("model.streaming", 6, delta = "abc")
+        leaseEvent("model.streaming", 7, delta = "考", kind = "reasoning_delta")
+        leaseEvent("model.streaming", 8, delta = "defg")
+        assertEquals("abcabcdefg", host.liveText["answer"].toString())
+        assertEquals("思考", host.liveReasoning["answer"].toString())
+    }
+
+    @Test
+    fun streamTerminalSnapshotReplacesBothChannelsAndIsNotANewTurnPrefix() {
+        leaseEvent("turn.started", 1)
+        leaseEvent("model.streaming", 2, delta = "unfinished")
+        leaseEvent("model.streaming", 3, delta = "thought", kind = "reasoning_delta")
+        leaseEvent("turn.completed", 4)
+        reply("session/read", history(4, "final"))
+        awaitText("final")
+        assertNull(host.liveText["answer"])
+        assertNull(host.liveReasoning["answer"])
+        leaseEvent("turn.started", 5)
+        leaseEvent("model.streaming", 6, delta = "next")
+        assertEquals("next", host.liveText["answer"].toString())
+    }
+
+    @Test
+    fun streamUnsequencedTailIsNotAnExtraPrefixBeforeOrAfterDeltas() {
+        leaseEvent("turn.started", 1)
+        main.idleFor(Duration.ofMillis(400))
+        reply("session/messages", JSONObject().put("messages", JSONArray().put(answer("abc"))))
+        awaitText("abc")
+        leaseEvent("model.streaming", 2, delta = "abc")
+        leaseEvent("model.streaming", 3, delta = "de")
+        leaseEvent("tool.updated", 4, kind = "result")
+        main.idleFor(Duration.ofMillis(400))
+        reply("session/messages", JSONObject().put("messages", JSONArray().put(answer("abcde"))))
+        awaitText("abcde")
+        activity.recreate()
+        leaseEvent("model.streaming", 5, delta = "fg")
+        assertEquals("abcdefg", host.liveText["answer"].toString())
+    }
+
+    @Test
+    fun streamMalformedIdsReconcileOnceAndNeverPoisonValidDeltas() {
+        val reads = calls("session/read").size
+        repeat(20) { seq ->
+            leaseEvent("model.streaming", seq + 1, messageId = if (seq % 2 == 0) null else "  ")
+        }
+        leaseEvent("model.streaming", 21, delta = "ok")
+        leaseEvent("model.streaming", 22, delta = "thought", kind = "reasoning_delta")
+        main.idleFor(Duration.ofSeconds(1))
+        assertEquals("ok", host.liveText["answer"].toString())
+        assertEquals("thought", host.liveReasoning["answer"].toString())
+        assertEquals(listOf("answer"), host.zc.messages.map { it.id })
+        assertEquals(reads, calls("session/read").size)
+        assertEquals(1, calls("session/messages").size)
+        reply("session/messages", JSONObject().put("messages", JSONArray()))
+        leaseEvent("model.streaming", 23, messageId = "")
+        leaseEvent("model.streaming", 24, delta = "!")
+        main.idleFor(Duration.ofSeconds(1))
+        assertEquals("ok!", host.liveText["answer"].toString())
+        assertEquals(1, calls("session/messages").size)
+    }
+
+    @Test
+    fun streamLongToolRefreshesAfterStartupAndCoalescesWhileInFlight() {
+        leaseEvent("turn.started", 1)
+        main.idleFor(Duration.ofMillis(400))
+        reply("session/messages", JSONObject().put("messages", JSONArray()))
+        leaseEvent("tool.updated", 2, kind = "scheduled")
+        main.idleFor(Duration.ofMillis(399))
+        assertEquals(1, calls("session/messages").size)
+        main.idleFor(Duration.ofMillis(1))
+        assertEquals(2, calls("session/messages").size)
+        repeat(10) { leaseEvent("tool.updated", it + 3, kind = "started") }
+        main.idleFor(Duration.ofSeconds(1))
+        assertEquals(2, calls("session/messages").size)
+        reply("session/messages", JSONObject().put("messages", JSONArray()))
+        main.idleFor(Duration.ofMillis(400))
+        assertEquals(3, calls("session/messages").size)
+        val row = answer("thinking")
+        row.getJSONArray("parts").put(
+            JSONObject()
+                .put("type", "tool")
+                .put("tool", "Read")
+                .put("callID", "long")
+                .put("state", JSONObject().put("status", "running")),
+        )
+        reply("session/messages", JSONObject().put("messages", JSONArray().put(row)))
+        awaitText("thinking")
+        val parts =
+            host.zc.messages
+                .single()
+                .parts
+        val tool = parts.filterIsInstance<ZPart.ToolPart>().single()
+        assertEquals("running", tool.status)
+        assertTrue(host.zc.running)
+    }
+
+    @Test
+    fun streamStopAckForACannotInvalidateOrStopRunningB() {
+        leaseEvent("turn.started", 1)
+        host.zc.stop()
+        open("B")
+        leaseEvent("turn.started", 1, "B")
+        val revision = host.ui.revision
+        reply("session/stop", JSONObject())
+        assertTrue(host.zc.running)
+        assertEquals("B", host.zc.currentSessionId)
+        assertEquals(revision, host.ui.revision)
+    }
+
+    @Test
+    fun streamStopFailureAfterNextTurnDoesNotDispatchFallback() {
+        leaseEvent("turn.started", 1)
+        host.zc.stop()
+        leaseEvent("turn.completed", 2)
+        leaseEvent("turn.started", 3)
+        reply("session/stop", JSONObject(), error = true)
+        assertTrue(calls("v4/command").isEmpty())
+        assertTrue(host.zc.running)
+        host.zc.stop()
+        reply("session/stop", JSONObject(), error = true)
+        reply("v4/command", JSONObject())
+        assertFalse(host.zc.running)
+    }
+
+    @Test
+    fun streamStopFallbackAckCannotStopTheNextTurn() {
+        leaseEvent("turn.started", 1)
+        host.zc.stop()
+        reply("session/stop", JSONObject(), error = true)
+        leaseEvent("turn.completed", 2)
+        leaseEvent("turn.started", 3)
+        reply("v4/command", JSONObject())
+        assertTrue(host.zc.running)
+    }
+
+    private fun publishSentRow() {
+        val row = answer("hello").apply { getJSONObject("info").put("role", "user").put("id", "user") }
+        reply("session/messages", JSONObject().put("messages", JSONArray().put(row)))
+        awaitText("hello")
+    }
+
+    @Test
+    fun streamForceScrollWaitsForAcceptedUserRowRatherThanOldLayout() {
+        val initial = host.ui.scrollToBottom
+        host.onInputChange("hello")
+        host.sendMessage("Build")
+        reply("session/setMode", snapshot("A", revision = 2))
+        assertEquals(initial, host.ui.scrollToBottom)
+        reply("session/send", JSONObject().put("accepted", true))
+        assertEquals(initial, host.ui.scrollToBottom)
+        main.idleFor(Duration.ofMillis(400))
+        publishSentRow()
+        assertEquals(initial + 1, host.ui.scrollToBottom)
+        leaseEvent("model.streaming", 1)
+        assertEquals(initial + 1, host.ui.scrollToBottom)
+    }
+
+    @Test
+    fun streamForceScrollAlsoWaitsForAckWhenRowArrivesFirst() {
+        val initial = host.ui.scrollToBottom
+        host.onInputChange("hello")
+        host.sendMessage("Build")
+        reply("session/setMode", snapshot("A", revision = 2))
+        leaseEvent("turn.started", 1)
+        main.idleFor(Duration.ofMillis(400))
+        publishSentRow()
+        assertEquals(initial, host.ui.scrollToBottom)
+        reply("session/send", JSONObject().put("accepted", true))
+        assertEquals(initial + 1, host.ui.scrollToBottom)
     }
 
     @Test

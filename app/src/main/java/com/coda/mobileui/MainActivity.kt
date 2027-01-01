@@ -42,6 +42,7 @@ import com.coda.mobileui.core.GitWorkspace
 import com.coda.mobileui.core.OAuthLogin
 import com.coda.mobileui.core.SendModes
 import com.coda.mobileui.core.SilentUpdater
+import com.coda.mobileui.core.StreamProjection
 import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.UpdateChecker
 import com.coda.mobileui.core.UpdateInstaller
@@ -246,11 +247,10 @@ class MainActivity : BaseActivity() {
     /** 尚未收到半屏关闭回调的工作流监听器，销毁时必须从进程级控制器摘除。 */
     private val workflowWatchers = mutableSetOf<ZController.WorkflowWatcher>()
 
-    /** 流式文本缓冲：assistantMessageId → 累计文本。 */
-    internal val liveText = HashMap<String, StringBuilder>()
-
-    /** 流式思考缓冲：assistantMessageId → 累计思考文本。 */
-    internal val liveReasoning = HashMap<String, StringBuilder>()
+    /** 只读当前租约的完整缓冲；重建和监听空窗都不会重置或重复追加前缀。 */
+    private val detachedStream = StreamProjection()
+    internal val liveText get() = (zc.liveStream ?: detachedStream).text
+    internal val liveReasoning get() = (zc.liveStream ?: detachedStream).reasoning
 
     /** 思考开始时间：messageId → 首个思考增量到达的毫秒时间戳。 */
     internal val reasoningStart = HashMap<String, Long>()
@@ -952,14 +952,17 @@ class MainActivity : BaseActivity() {
                 state.fail(submission, "切换发送模式失败，消息未发送: $msg")
                 return@setMode
             }
-            if (!isDestroyed && !isFinishing) {
-                lastSendAt = System.currentTimeMillis()
-                maybeAutoScrollToBottom(true)
-            }
+            val owner = zc.liveStream
+            val lastUserId = zc.messages.lastOrNull { it.role == "user" }?.id
+            if (!isDestroyed && !isFinishing) lastSendAt = System.currentTimeMillis()
             zc.send(submission.text, submission.files, expectedSessionId = sid, expectedRevision = revision) { ok, error ->
                 if (!ok) {
                     state.fail(submission, "发送失败: $error")
                 } else if (state.current.value.finish(submission, true) && !isDestroyed && !isFinishing) {
+                    if (owner != null && owner === zc.liveStream && submission.text.substringBefore(' ') != "/compact") {
+                        pendingScroll = SentRow(owner, lastUserId)
+                        scrollToSentRow()
+                    }
                     updateSendAvailability()
                 }
             }
@@ -1219,8 +1222,6 @@ class MainActivity : BaseActivity() {
                     assistantMessageId: String,
                     text: String,
                 ) {
-                    val buf = liveText.getOrPut(assistantMessageId) { StringBuilder() }
-                    buf.append(text)
                     scheduleStreamFlush()
                 }
 
@@ -1228,20 +1229,11 @@ class MainActivity : BaseActivity() {
                     assistantMessageId: String,
                     text: String,
                 ) {
-                    val existing = liveReasoning[assistantMessageId]
+                    // 行和缓冲已由控制器发布。首笔立即展示思考块，后续仍按 120ms 合并。
+                    val existing = reasoningStart.putIfAbsent(assistantMessageId, reasoningStartFallback())
                     val firstDelta = existing == null
-                    val buf = existing ?: StringBuilder().also { liveReasoning[assistantMessageId] = it }
-                    buf.append(text)
-                    reasoningStart.getOrPut(assistantMessageId) { reasoningStartFallback() }
-                    // 消息已在列表中：让聊天流重组把思考块画出来，并安排增量刷新；
-                    // 消息还没进列表时等常规刷新即可（liveReasoning 已记下文本）。
-                    // 只有第一笔增量才 bump revision 让非懒加载的聊天列整列重组（对应旧版
-                    // reasoningViews 还没有时的 renderChat，OCR medium）；后续增量由 120ms 的
-                    // streamFlush（streamRevision++）驱动，不再每个 token 重建整个列表。
-                    if (zc.messages.any { it.id == assistantMessageId }) {
-                        if (firstDelta) ui.revision++
-                        scheduleStreamFlush()
-                    }
+                    if (firstDelta) ui.revision++
+                    scheduleStreamFlush()
                 }
 
                 override fun onNotice(text: String) {
@@ -1268,9 +1260,6 @@ class MainActivity : BaseActivity() {
                 override fun onSessionOpened(sessionId: String) {
                     // 核心重连会自动重新订阅原会话，这不算用户放弃空白草稿。
                     if (pendingNewSession && sessionId == ui.composerDraft.origin) return
-                    // 同一 sid 的冷恢复也换了 resident，不能把旧 owner 的增量追加到新流。
-                    liveText.clear()
-                    liveReasoning.clear()
                     selectComposerSession(sessionId)
                     pendingPermissionName = null
                     renderFromController()
@@ -1278,6 +1267,8 @@ class MainActivity : BaseActivity() {
             }
         zListener = listener
         zc.addListener(listener)
+        // 重建时同一 owner 可能很久没有新事件，不能等下一笔增量才显示已有内容。
+        if (zc.hasLiveOwner) renderFromController()
         // 列表也可能恰好在前一个 Activity 销毁后、当前监听注册前到达。
         restorePendingSession()
         if (!File(filesDir, "core/.ready").exists()) {
@@ -1385,6 +1376,7 @@ class MainActivity : BaseActivity() {
         if (!pendingNewSession && zc.currentSessionId != null) {
             ui.chatVisible = true
             ui.demoConversation = null
+            scrollToSentRow()
         }
         ui.revision++
     }
@@ -1399,10 +1391,24 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    /** 自动滚动到底部（发送与生成时跟随；可在设置中关闭）。 */
-    private fun maybeAutoScrollToBottom(force: Boolean) {
-        if (!SettingsStore.get(this).chatAutoScroll) return
-        if (force) ui.scrollToBottom++
+    private class SentRow(
+        val owner: StreamProjection,
+        val previousUserId: String?,
+    )
+
+    private var pendingScroll: SentRow? = null
+
+    /** ACK 和新行可按任意次序到达。旧布局、占位和发送失败都不应提前消耗强制滚动。 */
+    private fun scrollToSentRow() {
+        val pending = pendingScroll ?: return
+        if (pending.owner !== zc.liveStream || !SettingsStore.get(this).chatAutoScroll) {
+            pendingScroll = null
+            return
+        }
+        val user = zc.messages.lastOrNull { it.role == "user" } ?: return
+        if (user.id == pending.previousUserId) return
+        pendingScroll = null
+        ui.scrollToBottom++
         ui.followRevision++
     }
 
@@ -1792,8 +1798,7 @@ class MainActivity : BaseActivity() {
     }
 
     private fun clearSessionStream() {
-        liveText.clear()
-        liveReasoning.clear()
+        pendingScroll = null
         reasoningStart.clear()
         reasoningDone.clear()
         ui.reasoningCollapsed.clear()

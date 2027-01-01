@@ -35,6 +35,24 @@ class StreamHistoryTest {
     }
 
     @Test
+    fun projectionChargesUtf8SnapshotPrefixesAndNeverPublishesPartialChannels() {
+        val row = ZMessage("x", "assistant")
+        row.parts += ZPart.Text("a")
+        row.parts += ZPart.Reasoning("想")
+        row.parts += ZPart.Text("🤖")
+        // 行 257，正文前缀 5 + 增量 1，思考增量 1；剩下 2 字节装不下思考前缀。
+        val stream = StreamProjection(StreamBudget(266))
+        stream.reset(listOf(row), 10)
+        assertTrue(stream.append("x", "b", isReasoning = false, seq = 11))
+        assertEquals("a🤖b", stream.text["x"].toString())
+        assertFalse(stream.append("x", "!", isReasoning = true, seq = 12))
+        assertTrue(stream.exhausted)
+        assertNull(stream.reasoning["x"])
+        assertFalse(stream.append("x", "c", isReasoning = false, seq = 13))
+        assertEquals("a🤖b", stream.text["x"].toString())
+    }
+
+    @Test
     fun byteCacheEvictsLeastRecentlyUsedAcrossSessions() {
         val cache = AttachmentByteCache(5)
         val a = "one" to "ref"
