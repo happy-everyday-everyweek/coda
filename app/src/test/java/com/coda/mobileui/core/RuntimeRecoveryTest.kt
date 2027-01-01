@@ -74,13 +74,22 @@ class RuntimeRecoveryTest {
                 }
             }
         val startup = workers.submit<OAuthLogin.GatewayStatus?> { OAuthLogin.reconcileStoredGateways(watched) }
+        lateinit var concurrent: Future<OAuthLogin.GatewayStatus?>
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
+            concurrent = workers.submit<OAuthLogin.GatewayStatus?> { OAuthLogin.reconcileStoredGateways(ctx) }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!concurrent.isDone && !BackupTransaction.gate.hasQueuedThreads() && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1))
+            }
+            assertTrue(BackupTransaction.gate.hasQueuedThreads())
+            assertFalse(concurrent.isDone)
             assertFalse(BackupTransaction.tryRun { error("导入不能插进回滚和网关启动之间") })
         } finally {
             release.countDown()
         }
         assertEquals(OAuthLogin.GatewayStatus(false, false), startup.get(10, TimeUnit.SECONDS))
+        assertEquals(OAuthLogin.GatewayStatus(false, false), concurrent.get(10, TimeUnit.SECONDS))
         assertFalse(BackupRollback.isPendingRetryable(ctx))
         assertTrue(ProviderStore.load(ctx).none { it.isOAuthManaged })
     }
