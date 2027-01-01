@@ -403,11 +403,19 @@ class ImagePreviewTest {
     fun inlineCancellationDoesNotFillCacheAndStalePartCannotReadInNewLease() {
         val parts = open("A", file(data), file(ref))
         val source = parts[0].imageSource as ImageSource.Inline
+        // Occupy both preview slots with real attachment reads so inline work cannot
+        // start (and potentially finish) between load() and cancel().
+        val holder1 = load(parts[1])
+        val holder2 = load(parts[1], 2048)
+        assertEquals(1, calls("v4/attachment/read").size)
         val pending = load(parts[0])
+        assertFalse(pending.isCompleted)
         pending.cancel()
         until { pending.isCompleted }
         assertTrue(pending.isCancelled)
         assertNull(cached(source))
+        holder1.cancel()
+        holder2.cancel()
         open("A", file(data))
         assertNull(load(parts[1]).result())
         listOf(data, "zcode-artifact://B/photo").forEach { wrong ->
@@ -415,7 +423,7 @@ class ImagePreviewTest {
             controller.readAttachment(wrong) { ok, bytes -> called = !ok && bytes == null }
             assertTrue(called)
         }
-        assertTrue(calls("v4/attachment/read").isEmpty())
+        assertEquals(1, calls("v4/attachment/read").size)
     }
 
     @Test
