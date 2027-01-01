@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import asyncio
 import threading
+import time
 
 import pytest
 
@@ -390,6 +391,49 @@ def test_real_stop_runs_remaining_steps_after_shutdown_failure(
     bridge._runtime._plugin_manager._hook_dispatcher.stop.assert_awaited_once()
     assert bridge._runtime._driver is None
     assert lite_runtime._ACTIVE_RUNTIME is None
+
+
+@pytest.mark.filterwarnings("ignore:.*executor.*joining.*:RuntimeWarning")
+def test_stopped_loop_does_not_leave_retiring_thread_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block() -> None:
+        entered.set()
+        release.wait(5)
+
+    bridge = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+    replacement: Optional[lite_runtime.LiteRuntimeBridge] = None
+    monkeypatch.setattr(lite_runtime, "_STOP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(asyncio.constants, "THREAD_JOIN_TIMEOUT", 0.01)
+    try:
+        asyncio.run_coroutine_threadsafe(asyncio.to_thread(block), bridge._loop)
+        assert entered.wait(2)
+        bridge._loop.call_soon_threadsafe(bridge._loop.stop)
+        deadline = time.monotonic() + 2
+        while bridge._loop.is_running() and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        assert not bridge._loop.is_running()
+        assert bridge._thread.is_alive()
+
+        with pytest.raises(TimeoutError, match="事件循环未能按时退出"):
+            bridge.close()
+
+        assert bridge._thread.is_alive()
+        with lite_runtime._LIFECYCLE_GUARD:
+            assert bridge._thread not in lite_runtime._RETIRING_THREADS
+
+        replacement = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+        replacement.close()
+    finally:
+        release.set()
+        bridge._thread.join(2)
+        if replacement is not None and not replacement.is_terminated():
+            replacement.close()
+
+    assert bridge.is_terminated()
 
 
 @pytest.mark.parametrize("expire_runner_timeout", [False, True])

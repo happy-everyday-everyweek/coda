@@ -511,11 +511,17 @@ class LiteRuntimeBridge:
         if self.is_terminated():
             return
         try:
-            if _begin_retirement(self._thread) and self._loop.is_running():
+            retiring = _begin_retirement(self._thread)
+            if retiring and self._loop.is_running():
                 # 同步等待超时不能直接停循环：先让所属循环执行清理，再由它自己退出。
                 future = asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
                 future.add_done_callback(lambda _: self._loop.call_soon_threadsafe(self._loop.stop))
                 future.result(timeout=_STOP_TIMEOUT_SECONDS)
+            elif retiring:
+                # 循环已由 owner.stop 的回调停止，不能重复调度 shutdown/stop；
+                # Runner 仍会在 _run 中排空默认执行器，不能让 retiring 屏障永久挡住新启动。
+                with _LIFECYCLE_GUARD:
+                    _RETIRING_THREADS.discard(self._thread)
         finally:
             self._thread.join(timeout=_STOP_TIMEOUT_SECONDS)
             if not self.is_terminated():
