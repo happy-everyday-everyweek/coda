@@ -46,6 +46,9 @@ object PhoneControl {
     @Volatile
     private var server: PhoneControlServer? = null
 
+    @Volatile
+    private var pairingRetryPending = false
+
     private val HEX = "0123456789abcdef".toCharArray()
 
     fun isEnabled(ctx: Context): Boolean = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("enabled", false)
@@ -74,7 +77,21 @@ object PhoneControl {
         when {
             !isEnabled(ctx) -> "已停用"
             isServerRunning() -> "运行中 · 127.0.0.1:$PORT"
+            pairingRetryPending -> "已停止 · 暂无法验证配对，请稍后重试"
             else -> "已停止"
+        }
+
+    /** 启动时配对校验的三态；读不到配置不能冒充「明确失配」。 */
+    internal enum class PairingCheck { MATCH, MISMATCH, UNVERIFIABLE }
+
+    internal fun classifyPairedConfig(
+        root: JSONObject?,
+        token: String?,
+    ): PairingCheck =
+        when {
+            root == null -> PairingCheck.UNVERIFIABLE
+            isPairedMcpConfig(root, token) -> PairingCheck.MATCH
+            else -> PairingCheck.MISMATCH
         }
 
     /**
@@ -90,21 +107,40 @@ object PhoneControl {
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val savedToken = prefs.getString("token", null)
         val config =
-            configFile(ctx)
-                .takeIf { it.isFile }
-                ?.let { file -> runCatching { JSONObject(file.readText()) }.getOrNull() }
-        if (!isPairedMcpConfig(config, savedToken)) {
-            // Do not start a local server with a token that the CLI is not configured to use.
-            stopServer()
-            prefs.edit().remove("enabled").remove("token").commit()
-            syncMcpConfig(ctx, false)
-            return
+            try {
+                configFile(ctx).takeIf { it.isFile }?.let { JSONObject(it.readText()) }
+            } catch (_: Exception) {
+                // 包括路径查询、读文件和解析异常。异常消息可能含配置原文，不能写入日志。
+                null
+            }
+        when (classifyPairedConfig(config, savedToken)) {
+            PairingCheck.MATCH -> {
+                startServer(ctx)
+            }
+
+            PairingCheck.UNVERIFIABLE -> {
+                // 不进入会留档并重建配置的同步路径。下次补启重新读取并完整校验两端。
+                stopServer()
+                pairingRetryPending = true
+                AppLog.w("PhoneControl", "MCP 配置暂不可验证，已停服，保留配对信息并等待重试")
+            }
+
+            PairingCheck.MISMATCH -> {
+                // Do not start a local server with a token that the CLI is not configured to use.
+                stopServer()
+                prefs
+                    .edit()
+                    .remove("enabled")
+                    .remove("token")
+                    .commit()
+                syncMcpConfig(ctx, false)
+            }
         }
-        startServer(ctx)
     }
 
     @Synchronized
     fun startServer(ctx: Context): String? {
+        pairingRetryPending = false
         val old = server
         // 用 isAlive() 而不是 isRunning 判断：acceptLoop 意外结束后 isRunning 已复位，
         // 但旧实例还占着引用——必须先 stop() 它（关 socket、关线程池）再建新的，
@@ -120,6 +156,7 @@ object PhoneControl {
 
     @Synchronized
     fun stopServer() {
+        pairingRetryPending = false
         server?.stop()
         server = null
     }
@@ -157,7 +194,7 @@ object PhoneControl {
     /**
      * 增删 MCP 配置里的手机控制条目。
      *
-     * 配置读取失败时直接返回 false：把损坏文件当成空对象会把用户其它 MCP 配置一起覆盖掉。
+     * 损坏文件会留档后重建；启动时若无法验证配对，不得调用此写入路径。
      * 写入走临时文件再替换，避免中断留下半个 JSON。
      */
     @Synchronized
