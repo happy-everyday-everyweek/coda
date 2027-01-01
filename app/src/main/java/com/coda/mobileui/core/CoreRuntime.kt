@@ -333,21 +333,28 @@ class CoreRuntime internal constructor(
                 return pb.start()
             }
 
+            // 装配和失败记录都属于备份事务。放行后续恢复或下一代启动前，先记下本代被拒绝的原因。
+            val assembly =
+                BackupTransaction.gate.withLock {
+                    runCatching {
+                        BackupTransaction.checkActive()
+                        check(generation == gen) { "等待备份期间核心已停止" }
+                        val old = dying
+                        if (old != null && old.isAlive) {
+                            check(old.waitFor(12, TimeUnit.SECONDS) && !old.isAlive) { "核心进程尚未退出" }
+                        }
+                        check(generation == gen) { "已停止" }
+                        val child = processFactory?.invoke() ?: launch()
+                        publish(gen, child)
+                    }.onFailure { log("!! 启动失败: $it") }
+                }
+            val probe =
+                assembly.getOrElse {
+                    finishStart(gen, it)
+                    return@thread
+                }
             val failure =
                 runCatching {
-                    // 装配、恢复与发布同属一个备份事务。取消后由下一代重新排门，不复用旧观察者。
-                    val probe =
-                        BackupTransaction.gate.withLock {
-                            BackupTransaction.checkActive()
-                            check(generation == gen) { "等待备份期间核心已停止" }
-                            val old = dying
-                            if (old != null && old.isAlive) {
-                                check(old.waitFor(12, TimeUnit.SECONDS) && !old.isAlive) { "核心进程尚未退出" }
-                            }
-                            check(generation == gen) { "已停止" }
-                            val child = processFactory?.invoke() ?: launch()
-                            publish(gen, child)
-                        }
                     // 不持 startLock 或备份门、不依赖主线程计时器；由 reader / wait / stop 唤醒。
                     val remaining = probe.deadline - SystemClock.elapsedRealtime()
                     check(probe.done.await(remaining, TimeUnit.MILLISECONDS)) { "核心健康检查超时" }
