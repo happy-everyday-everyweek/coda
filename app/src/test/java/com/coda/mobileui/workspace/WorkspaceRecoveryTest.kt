@@ -5,16 +5,21 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.Parcel
+import androidx.lifecycle.lifecycleScope
 import com.coda.mobileui.core.BackupCategory
 import com.coda.mobileui.core.BackupRollback
 import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.Workspaces
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -40,14 +45,16 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
-internal fun WorkspaceActivity.awaitWorkspaceStart() {
+private fun idleUntil(ready: () -> Boolean) {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-    while (!isFinishing && activePage() == null) {
+    while (!ready()) {
         check(System.nanoTime() < deadline) { "工作台未交付启动结果" }
         shadowOf(Looper.getMainLooper()).idle()
         Thread.yield()
     }
 }
+
+internal fun WorkspaceActivity.awaitWorkspaceStart() = idleUntil { isFinishing || activePage() != null }
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -64,6 +71,7 @@ class WorkspaceRecoveryTest {
     private fun launch(
         state: Bundle? = null,
         waitForRoot: Boolean = true,
+        reader: ((String) -> Bundle)? = null,
     ) {
         val intent = WorkspaceActivity.intent(RuntimeEnvironment.getApplication(), folder.root.absolutePath)
         controller = Robolectric.buildActivity(WorkspaceActivity::class.java, intent)
@@ -72,6 +80,7 @@ class WorkspaceRecoveryTest {
         ReflectionHelpers.setField(host, "worker", worker)
         ReflectionHelpers.setField(host, "workspaceIo", writes)
         ReflectionHelpers.setField(host, "envState", 1)
+        if (reader != null) host.readRecovery = reader
         controller.create(state).start().resume()
         if (waitForRoot) host.awaitWorkspaceStart()
     }
@@ -94,6 +103,7 @@ class WorkspaceRecoveryTest {
         state: Bundle,
         deliverNow: Boolean = true,
         waitForRoot: Boolean = true,
+        reader: ((String) -> Bundle)? = null,
         beforeDelivery: () -> Unit = {},
     ) {
         val parcel = Parcel.obtain()
@@ -106,9 +116,142 @@ class WorkspaceRecoveryTest {
                 parcel.recycle()
             }
         destroy()
-        launch(restored, waitForRoot)
+        launch(restored, waitForRoot, reader)
         beforeDelivery()
         if (deliverNow) deliver()
+    }
+
+    /** 卡在真正的私有文件读取前，主线程仍可旋转、切根和结束。 */
+    private fun restartWithSlowRead(
+        saved: Bundle,
+        release: CountDownLatch,
+        read: (String) -> Bundle = WorkspaceRecovery(directory)::read,
+    ): Job {
+        val entered = CountDownLatch(1)
+        var readingThread: Thread? = null
+        restart(
+            saved,
+            deliverNow = false,
+            waitForRoot = false,
+            reader = { index ->
+                readingThread = Thread.currentThread()
+                entered.countDown()
+                // 回归时不要在主线程等自己放行。
+                if (readingThread !== Looper.getMainLooper().thread) check(release.await(30, TimeUnit.SECONDS))
+                read(index)
+            },
+        )
+        idleUntil { entered.count == 0L }
+        assertNotSame(Looper.getMainLooper().thread, readingThread)
+        assertNull(host.activePage())
+        assertFalse(worker.runNext())
+        return host.lifecycleScope.coroutineContext.job.children
+            .single()
+    }
+
+    @Test
+    fun coldMultiMiBSnapshotSurvivesTwoRotationsDuringReadWithoutAnEmptySaveOrDuplicateTabs() {
+        launch()
+        deliver()
+        val body = "abcd".repeat(600_000)
+        host.openReadOnlyEditor("large.txt", body)
+        val buffers = ReflectionHelpers.getField<Map<String, String>>(host, "editorBuffers")
+        val key = buffers.keys.single()
+        draft("active.txt", 100)
+        val saved = save()
+        writes.runAll()
+        val disk = Workspaces.stateFile(host.root)
+        val before = disk.readText()
+        val index = checkNotNull(saved.getString("workspace_recovery"))
+        val release = CountDownLatch(1)
+        val old = mutableListOf<Job>()
+        try {
+            var state = saved
+            repeat(2) {
+                old += restartWithSlowRead(state, release)
+                state = save()
+                assertEquals(index, state.getString("workspace_recovery"))
+                assertEquals(saved.getString("workspace_active"), state.getString("workspace_active"))
+                assertEquals(folder.root.absolutePath, state.getString(WorkspaceActivity.EXTRA_ROOT))
+                assertNull(state.getBundle("workspace_snapshot"))
+                controller.pause()
+                writes.runAll()
+                controller.resume()
+                assertEquals(before, disk.readText())
+                assertTrue(File(directory, "$index.json").isFile)
+            }
+            restart(state)
+        } finally {
+            release.countDown()
+        }
+        idleUntil { old.all { it.isCompleted } }
+        assertTrue(old.all { it.isCancelled })
+        assertEquals(body, host.editorBuffer(key))
+        assertEquals("active.txt", host.activePage()?.title)
+        val draft = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
+        assertEquals("改".repeat(100), draft.getString("text"))
+        assertEquals(3, ReflectionHelpers.getField<List<*>>(host, "tabs").size)
+    }
+
+    @Test
+    fun rootSwitchDuringColdReadRejectsLateDraftsEvenWhenReturningToSameRoot() {
+        launch()
+        deliver()
+        host.openReadOnlyEditor("old", "x".repeat(100_000))
+        val release = CountDownLatch(1)
+        val startup =
+            try {
+                restartWithSlowRead(save(), release).also {
+                    host.switchRoot(folder.newFolder("B"))
+                    host.switchRoot(folder.root)
+                    host.openReadOnlyEditor("new", "keep")
+                }
+            } finally {
+                release.countDown()
+            }
+        idleUntil { startup.isCompleted }
+        deliver()
+        assertEquals(folder.root, host.root)
+        assertEquals("new", host.activePage()?.title)
+        assertNull(save().getString("workspace_recovery"))
+        assertEquals(listOf("keep"), ReflectionHelpers.getField<Map<String, String>>(host, "editorBuffers").values.toList())
+    }
+
+    @Test
+    fun cancelledColdReadDoesNotWarnOrLoadOrdinaryTabs() {
+        launch()
+        deliver()
+        host.openReadOnlyEditor("old", "x".repeat(100_000))
+        ShadowToast.reset()
+        val release = CountDownLatch(1)
+        val startup =
+            try {
+                restartWithSlowRead(save(), release) { throw CancellationException("cancel") }
+            } finally {
+                release.countDown()
+            }
+        idleUntil { startup.isCompleted }
+        assertTrue(startup.isCancelled)
+        assertNull(ShadowToast.getTextOfLatestToast())
+        assertNull(host.activePage())
+        assertFalse(worker.runNext())
+    }
+
+    @Test
+    fun finishDuringColdReadDoesNotAttachPagesOrFallBack() {
+        launch()
+        deliver()
+        host.openReadOnlyEditor("old", "x".repeat(100_000))
+        val release = CountDownLatch(1)
+        val startup =
+            try {
+                restartWithSlowRead(save(), release).also { host.finish() }
+            } finally {
+                release.countDown()
+            }
+        idleUntil { startup.isCompleted }
+        assertNull(host.activePage())
+        assertFalse(worker.runNext())
     }
 
     private fun draft(

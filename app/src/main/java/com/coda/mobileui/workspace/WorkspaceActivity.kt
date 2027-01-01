@@ -98,6 +98,7 @@ import com.kyant.backdrop.backdrops.LayerBackdrop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -222,6 +223,7 @@ class WorkspaceActivity : BaseActivity() {
     private val tabs = mutableStateListOf<OpenTab>()
     private val recreation by viewModels<WorkspaceRecreation>()
     private val recovery by lazy { WorkspaceRecovery(File(noBackupFilesDir, BackupCategory.WORKSPACE_RECOVERY_DIR)) }
+    internal var readRecovery: (String) -> Bundle = { recovery.read(it) }
     private var recoveryIndex: String? = null
     private val history = ArrayDeque<String>()
     private val ahead = ArrayDeque<String>()
@@ -312,22 +314,44 @@ class WorkspaceActivity : BaseActivity() {
         }
     }
 
-    private fun openRoot(
+    private suspend fun openRoot(
         target: File,
         savedInstanceState: Bundle?,
     ) {
-        pendingState = null
         root = target
         tabOwner = WorkspaceTabs.claim(root)
         env = LinuxEnv(this)
-        setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         recoveryIndex = savedInstanceState?.getString(STATE_RECOVERY)
         val keep = recoveryIndex
         workspaceIo.execute { runCatching { recovery.prune(keep, ::workspaceTaskIds) } }
-        if (savedInstanceState == null || !restoreSnapshot(savedInstanceState)) {
-            restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
-        }
+        val generation = ++restoreGeneration
+
+        fun current() = !isFinishing && !isDestroyed && target == root && generation == restoreGeneration && keep == recoveryIndex
+
+        val restored =
+            try {
+                val snapshot = readSnapshot(target, savedInstanceState, keep)
+                if (!current()) return
+                if (snapshot != null) attachSnapshot(snapshot)
+                snapshot != null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!current()) return
+                closeAllTabs()
+                AppLog.w(tag, "恢复草稿失败：${e.javaClass.simpleName}")
+                toast("无法恢复草稿，尝试读取上次保存的标签")
+                false
+            }
+        showWorkspace()
+        if (!restored) restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
+    }
+
+    /** 快照交付前不展示可操作的空标签栏，也不消费系统交接的索引或大正文。 */
+    private fun showWorkspace() {
+        pendingState = null
         recreation.largeSnapshot = null
+        setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -363,12 +387,12 @@ class WorkspaceActivity : BaseActivity() {
     override fun onStart() {
         super.onStart()
         // 等待恢复期间还可能需要 ViewModel 中的大正文。
-        if (::root.isInitialized) recreation.largeSnapshot = null
+        if (::root.isInitialized && pendingState == null) recreation.largeSnapshot = null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (!::root.isInitialized) {
+        if (!::root.isInitialized || pendingState != null) {
             // 连续旋转时只转交尚未消费的工作台字段，不覆盖系统刚保存的新状态。
             pendingState?.let { saved ->
                 for (key in listOf(EXTRA_ROOT, STATE_RECOVERY, STATE_ACTIVE)) {
@@ -449,37 +473,54 @@ class WorkspaceActivity : BaseActivity() {
         }
     }
 
-    /** 先重建所有后台页的脏状态，再激活当前页；不等普通标签写盘。 */
-    private fun restoreSnapshot(saved: Bundle): Boolean {
-        val index = recoveryIndex
-        val snapshot = saved.getBundle(STATE_SNAPSHOT)
-        if (index == null && snapshot == null) return false
-        try {
-            val state =
-                snapshot ?: recreation.largeSnapshot?.takeIf { it.first == index }?.second
-                    ?: recovery.read(checkNotNull(index))
+    private data class SnapshotTab(
+        val data: WorkspaceTab,
+        val buffer: String?,
+        val draft: Bundle?,
+    )
+
+    private data class Snapshot(
+        val tabs: List<SnapshotTab>,
+        val active: String,
+        val pending: Boolean,
+        val closed: List<String>,
+    )
+
+    private suspend fun readSnapshot(
+        target: File,
+        saved: Bundle?,
+        index: String?,
+    ): Snapshot? {
+        // ViewModel 只在主线程访问。内联 Bundle 留给连续旋转时转交，另取副本在后台解包。
+        val cached = saved?.getBundle(STATE_SNAPSHOT)?.let(::Bundle) ?: recreation.largeSnapshot?.takeIf { it.first == index }?.second
+        if (cached == null && index == null) return null
+        return withContext(Dispatchers.IO) {
+            val state = cached ?: readRecovery(checkNotNull(index))
+            ensureActive()
             val metadata = JSONObject(checkNotNull(state.getString("tabs")))
-            val (restored, active) = WorkspaceTabs.decode(root, metadata)
+            val (restored, active) = WorkspaceTabs.decode(target, metadata)
             check(restored.isNotEmpty())
-            restorePending = state.getBoolean("pending")
-            metadata.optJSONArray("closed")?.let { ids ->
-                for (i in 0 until ids.length()) closedDuringRestore.add(ids.getString(i))
-            }
-            for (data in restored) {
-                val entry = attach(data)
-                tabs += entry
-                state.getString("buffer:${data.id}")?.let { editorBuffers[data.state.optString("bufferKey")] = it }
-                state.getBundle("draft:${data.id}")?.let { (entry.page as? FilesPage)?.restoreEditorDraft(it) }
-            }
-            setActive(active ?: restored.first().id)
-            if (restorePending) restoreTabs()
-            return true
-        } catch (e: Exception) {
-            closeAllTabs()
-            AppLog.w(tag, "恢复草稿失败：${e.javaClass.simpleName}")
-            toast("无法恢复草稿，尝试读取上次保存的标签")
-            return false
+            val closed = metadata.optJSONArray("closed")?.let { ids -> List(ids.length()) { ids.getString(it) } }.orEmpty()
+            val entries =
+                restored.map { data ->
+                    SnapshotTab(data, state.getString("buffer:${data.id}"), state.getBundle("draft:${data.id}"))
+                }
+            Snapshot(entries, active ?: restored.first().id, state.getBoolean("pending"), closed)
         }
+    }
+
+    /** 先重建所有后台页的脏状态，再激活当前页；不等普通标签写盘。 */
+    private fun attachSnapshot(snapshot: Snapshot) {
+        restorePending = snapshot.pending
+        closedDuringRestore.addAll(snapshot.closed)
+        for ((data, buffer, draft) in snapshot.tabs) {
+            val entry = attach(data)
+            tabs += entry
+            if (buffer != null) editorBuffers[data.state.optString("bufferKey")] = buffer
+            if (draft != null) (entry.page as? FilesPage)?.restoreEditorDraft(draft)
+        }
+        setActive(snapshot.active)
+        if (restorePending) restoreTabs()
     }
 
     override fun onDestroy() {
@@ -629,6 +670,7 @@ class WorkspaceActivity : BaseActivity() {
         tabOwner?.release()
         root = file
         tabOwner = WorkspaceTabs.claim(root)
+        if (pendingState != null) showWorkspace()
         restoreTabs()
         activePage()?.onShown()
         updateBar()
@@ -1168,6 +1210,8 @@ class WorkspaceActivity : BaseActivity() {
     private var persistDroppedDuringRestore = false
 
     private fun persist() {
+        // 根目录已确定但私有快照仍在 IO：onPause 或切根不能用空页覆盖磁盘记录。
+        if (pendingState != null) return
         val owner = tabOwner?.takeIf { it.isCurrent } ?: return
         // 回填期间只记录有增量，等当前根和代际合并后统一补写。
         if (restorePending) {
