@@ -90,6 +90,8 @@ export function resolveExecutionCommand(
     exists?: (path: string) => boolean;
     platform?: NodeJS.Platform;
     resolvedShell?: ResolvedSpawnCommand;
+    /** 注入的宿主终端声明，独立于单条命令的子进程环境。 */
+    shellSelectionEnv?: NodeJS.ProcessEnv;
   } = {},
 ): ResolvedSpawnCommand {
   const platform = options.platform ?? process.platform;
@@ -102,7 +104,7 @@ export function resolveExecutionCommand(
 
     if (command.shellProfile === "posix-bash") {
       const resolution = resolveEffectiveBashShellSelection({
-        env,
+        env: options.shellSelectionEnv ?? env,
         exists: options.exists,
         override: command.shellOverride,
         platform,

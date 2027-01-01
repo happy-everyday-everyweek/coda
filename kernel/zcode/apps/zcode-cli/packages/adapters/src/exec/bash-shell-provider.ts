@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { basename } from "node:path";
 import { type ExecutionShellDialect, type ExecutionShellSelection } from "@zcode/contracts";
@@ -66,7 +67,7 @@ interface EffectiveBashShellResolution {
 export function resolveEffectiveBashShellSelection(
   options: EffectiveBashShellResolveOptions,
 ): EffectiveBashShellResolution {
-  const snapshotResolution = resolveShellSnapshotSelection(options.override);
+  const snapshotResolution = resolveShellSnapshotSelection(options);
   if (snapshotResolution) {
     return snapshotResolution;
   }
@@ -152,8 +153,16 @@ function resolveExtensionShellSelection(
     return undefined;
   }
 
+  // 参数仍按项解析，但不能把没有有效参数的启动器当普通 shell；移动端的 SHELL 本身也可能是启动器。
+  const prefix = parseArgv(options.env[EXTENSION_LAUNCH_PREFIX]);
+  const entry = parseArgv(options.env[EXTENSION_LAUNCH_ENTRY]);
+  const file = options.env[EXTENSION_LAUNCH_EXEC]?.trim();
+  const wrapped = prefix.length > 0 || entry.length > 0;
+  if (file && !wrapped) return undefined;
+
   const dialect = options.env[EXTENSION_DIALECT]?.trim().toLowerCase();
   if (dialect === "cmd") {
+    if (wrapped) return undefined;
     const cmdPath = resolveWindowsCmdOverridePath(shellPath, options.exists);
     if (!cmdPath) {
       return undefined;
@@ -171,8 +180,8 @@ function resolveExtensionShellSelection(
     };
   }
 
-  const launcher = resolveExtensionLauncher(options.env, options.exists);
-  const execPath = launcher?.file ?? shellPath;
+  const execPath = file || shellPath;
+  const launcher = wrapped ? { entry, file: execPath, prefix } : undefined;
 
   if (!isExecutableCandidate(execPath, options.exists)) {
     return undefined;
@@ -182,6 +191,10 @@ function resolveExtensionShellSelection(
   const gitBash = dialect === "git-bash";
   const guestShell = launcher?.entry.at(-1);
   const name = basename(guestShell ?? shellPath) || (gitBash ? "bash" : "sh");
+  // 同一路径可能改作直接 shell，或切换容器/入口。只把启动配置的摘要放进选择 id，不持久化 argv。
+  const id = launcher
+    ? `extension:${name}:${hash("sha256", JSON.stringify([shellPath, prefix, entry, loginShell]))}`
+    : `extension:${name}`;
   return {
     provider: gitBash
       ? createGitBashProvider(shellPath, loginShell, launcher)
@@ -189,31 +202,12 @@ function resolveExtensionShellSelection(
     selection: shellSelection({
       dialect: gitBash ? "git-bash" : "posix",
       displayName: name,
-      id: `extension:${name}`,
+      id,
       label: `终端拓展：${execPath}`,
       path: execPath,
       source: "extension",
     }),
   };
-}
-
-/**
- * 宿主是否声明了启动器包裹。
- *
- * 只要前缀或 entry 有一个非空就按启动器形态处理：exec 取 LAUNCH_EXEC，缺失时退回
- * 拓展声明的 shell 路径。格式不对（不是字符串数组）时当作没声明，退回普通 shell 行为。
- */
-function resolveExtensionLauncher(
-  env: NodeJS.ProcessEnv,
-  exists?: ExecutableCheck,
-): ExtensionShellLauncher | undefined {
-  const prefix = parseArgv(env[EXTENSION_LAUNCH_PREFIX]);
-  const entry = parseArgv(env[EXTENSION_LAUNCH_ENTRY]);
-  if (prefix.length === 0 && entry.length === 0) return undefined;
-
-  const file = env[EXTENSION_LAUNCH_EXEC]?.trim() || env[EXTENSION_SHELL]?.trim() || "";
-  if (!file || !isExecutableCandidate(file, exists)) return undefined;
-  return { entry, file, prefix };
 }
 
 function parseArgv(raw: string | undefined): string[] {
@@ -230,10 +224,26 @@ function parseArgv(raw: string | undefined): string[] {
 }
 
 function resolveShellSnapshotSelection(
-  selection: ExecutionShellSelection | undefined,
+  options: EffectiveBashShellResolveOptions,
 ): EffectiveBashShellResolution | undefined {
+  const selection = options.override;
   if (!selection || selection.source === "user-config") {
     return undefined;
+  }
+  if (selection.source === "extension") {
+    // 快照不含启动参数。必须用初选的宿主环境和可执行性检查重建，不能从全局环境借用启动器。
+    const current = resolveExtensionShellSelection(options);
+    if (
+      !current ||
+      current.selection.path !== selection.path ||
+      current.selection.dialect !== selection.dialect ||
+      current.selection.id !== selection.id
+    ) {
+      throw new Error(
+        "Session terminal extension is unavailable or has changed. Start a new session.",
+      );
+    }
+    return { provider: current.provider, selection };
   }
   return {
     provider: createShellProviderFromSelection(selection),
@@ -245,18 +255,14 @@ function createShellProviderFromSelection(
   selection: ExecutionShellSelection,
 ): BashShellProvider | undefined {
   if (!selection.path) return undefined;
-  // 拓展声明的选择只记了方言与路径，容器化启动参数不在选择里；
-  // 这里重建 provider 时从进程环境重取一次启动器，避免丢掉前缀后直接 exec 启动器。
-  const launcher =
-    selection.source === "extension" ? resolveExtensionLauncher(process.env) : undefined;
   if (selection.dialect === "git-bash") {
-    return createGitBashProvider(selection.path, undefined, launcher);
+    return createGitBashProvider(selection.path);
   }
   if (selection.dialect === "cmd") {
     return createWindowsCmdProvider(selection.path);
   }
   if (selection.dialect === "posix") {
-    return createPosixShellProvider(selection.path, undefined, launcher);
+    return createPosixShellProvider(selection.path);
   }
   return undefined;
 }
