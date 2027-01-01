@@ -34307,7 +34307,7 @@ var init_zcode_protocol = __esm({
       session: zcodeSessionInfoSchema,
       /** 改绑前的 workspaceKey，供 Host 收敛旧工作区视图。 */
       previousWorkspaceKey: nonEmptyString4,
-      /** 已激活会话在改绑前被拆除：runtime 不允许继续留在旧工作区上。 */
+      /** 归属确认后是否拆除了旧 runtime；同工作区重入保留已匹配的会话。 */
       closedActiveSession: external_exports.boolean()
     }).strict();
     zcodeSessionSubagentBaseSchema = external_exports.object({
@@ -594206,6 +594206,8 @@ async function rebindSessionWorkspace2(context3, rawParams) {
   if (!store || !rebind) {
     throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session store does not support workspace rebind: ${params.sessionId}`);
   }
+  const live = context3.sessions.get(sessionId);
+  const expectedPersistence = live?.persistence;
   const persisted = await store.getSession(sessionId);
   if (!persisted) {
     throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session not found: ${params.sessionId}`);
@@ -594213,35 +594215,41 @@ async function rebindSessionWorkspace2(context3, rawParams) {
   const target = params.workspace;
   const targetKey = target.workspaceIdentity?.trim() || target.workspacePath;
   const previousWorkspaceKey = persisted.workspaceID?.trim() || persisted.path || persisted.directory;
-  const live = context3.sessions.get(sessionId);
   let closedActiveSession = false;
-  if (live) {
+  const needsRebind = previousWorkspaceKey !== targetKey;
+  if (needsRebind || live && live.workspace.workspaceKey !== targetKey) {
     const facts = context3.sessionResidentPool?.readResidencyFacts(sessionId);
-    if (facts?.hasResidencyBlockingWork || facts?.hasPendingInteractions) {
-      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session is busy: ${params.sessionId}`);
+    if (facts?.hasResidencyBlockingWork || facts?.hasPendingInteractions || facts?.hasQueuedCommands) {
+      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session is busy: ${sessionId}`);
     }
-    const closed = await closeSession(context3, {
-      sessionId: params.sessionId,
-      expectedPersistence: live.persistence
-    });
-    closedActiveSession = closed.closed;
-  }
-  if (previousWorkspaceKey !== targetKey) {
-    const updated = await rebind({
-      sessionID: sessionId,
-      expectedWorkspaceID: persisted.workspaceID ?? null,
-      expectedDirectory: persisted.directory,
-      expectedPath: persisted.path ?? null,
-      projectID: projectIdFromDirectory2(target.workspacePath),
-      workspaceID: targetKey,
-      workspacePath: target.workspacePath,
-      timeUpdated: Date.now()
-    });
-    if (!updated) {
-      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session workspace changed concurrently: ${params.sessionId}`);
+    if (live !== context3.sessions.get(sessionId) || live && !shouldCloseSessionForExpectedPersistence(live.persistence, expectedPersistence)) {
+      throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session runtime changed concurrently: ${sessionId}`);
+    }
+    if (needsRebind) {
+      const updated = await rebind({
+        sessionID: sessionId,
+        expectedWorkspaceID: persisted.workspaceID ?? null,
+        expectedDirectory: persisted.directory,
+        expectedPath: persisted.path ?? null,
+        projectID: projectIdFromDirectory2(target.workspacePath),
+        workspaceID: targetKey,
+        workspacePath: target.workspacePath,
+        timeUpdated: Date.now()
+      });
+      if (!updated) {
+        throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Session workspace changed concurrently: ${params.sessionId}`);
+      }
+    }
+    if (live) {
+      try {
+        await closeSessionRecord(context3, sessionId, live);
+        closedActiveSession = true;
+      } catch (error62) {
+        throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, `Workspace rebind committed but runtime cleanup failed: ${error62 instanceof Error ? error62.message : String(error62)}`);
+      }
     }
   }
-  const session = await store.getSession(sessionId) ?? persisted;
+  const session = needsRebind ? await store.getSession(sessionId) ?? persisted : persisted;
   return {
     session: mapSessionInfo({
       session,
@@ -595021,12 +595029,32 @@ async function closeSession(context3, rawParams) {
   if (!shouldCloseSessionForExpectedPersistence(record3.persistence, params.expectedPersistence)) {
     return { closed: false };
   }
-  record3.unsubscribe?.();
-  await record3.app.close?.();
-  context3.v4Gateway?.disposeSession(params.sessionId);
-  context3.sessions.delete(params.sessionId);
-  await record3.eventStore.deleteSession(params.sessionId);
+  await closeSessionRecord(context3, params.sessionId, record3);
   return { closed: true };
+}
+async function closeSessionRecord(context3, sessionId, record3) {
+  const failures = [];
+  try {
+    record3.unsubscribe?.();
+  } catch (error62) {
+    failures.push(error62);
+  }
+  try {
+    await record3.app.close?.();
+  } catch (error62) {
+    failures.push(error62);
+  }
+  if (context3.sessions.get(sessionId) === record3) {
+    try {
+      context3.v4Gateway?.disposeSession(sessionId);
+    } catch (error62) {
+      failures.push(error62);
+    }
+    context3.sessions.delete(sessionId);
+  }
+  await record3.eventStore.deleteSession(sessionId);
+  if (failures.length)
+    throw failures[0];
 }
 function shouldCloseSessionForExpectedPersistence(currentPersistence, expectedPersistence) {
   return expectedPersistence === void 0 || currentPersistence === expectedPersistence;
@@ -601607,6 +601635,7 @@ var init_session_resident_pool = __esm({
       targetCount;
       eligibleSinceAt = /* @__PURE__ */ new Map();
       lastTouchedAt = /* @__PURE__ */ new Map();
+      exclusiveOperations = /* @__PURE__ */ new Set();
       operationLeaseCounts = /* @__PURE__ */ new Map();
       inFlightDeactivations = /* @__PURE__ */ new Map();
       activeOperationCount = 0;
@@ -601634,12 +601663,20 @@ var init_session_resident_pool = __esm({
        * 获取协议请求租约。全进程计数防跨 session 的 async workspace 操作与 sampler
        * 回收并发；按 session 计数表达精确所有权并参与该 session 的 eligibility。
        */
-      async acquireOperation(sessionIdsInput) {
+      async acquireOperation(sessionIdsInput, mode = "shared") {
         const sessionIds = [
           ...new Set((typeof sessionIdsInput === "string" ? [sessionIdsInput] : sessionIdsInput ?? []).filter((sessionId) => sessionId.length > 0))
         ];
+        for (const id of sessionIds) {
+          if (this.exclusiveOperations.has(id))
+            return void 0;
+          if (mode === "exclusive" && this.operationLeaseCounts.has(id))
+            return void 0;
+        }
         this.activeOperationCount += 1;
         for (const sessionId of sessionIds) {
+          if (mode === "exclusive")
+            this.exclusiveOperations.add(sessionId);
           this.operationLeaseCounts.set(sessionId, (this.operationLeaseCounts.get(sessionId) ?? 0) + 1);
         }
         let released = false;
@@ -601649,6 +601686,8 @@ var init_session_resident_pool = __esm({
           released = true;
           for (const sessionId of sessionIds) {
             this.touch(sessionId);
+            if (mode === "exclusive")
+              this.exclusiveOperations.delete(sessionId);
             const next = (this.operationLeaseCounts.get(sessionId) ?? 1) - 1;
             if (next <= 0)
               this.operationLeaseCounts.delete(sessionId);
@@ -602079,7 +602118,13 @@ var init_server = __esm({
         this.postResponseOutbox.delete(request.id);
         let releaseResidencyOperation;
         try {
-          releaseResidencyOperation = await this.context.sessionResidentPool?.acquireOperation(collectResidencySessionIds(request.params));
+          const pool = this.context.sessionResidentPool;
+          if (pool) {
+            releaseResidencyOperation = await pool.acquireOperation(collectResidencySessionIds(request.params), request.method === zcodeProtocolMethods.sessionRebindWorkspace ? "exclusive" : "shared");
+            if (!releaseResidencyOperation) {
+              throw new ProtocolRequestError(zcodeProtocolErrorCodes.sessionUnavailable, "Session is busy during workspace rebind");
+            }
+          }
           const result = await this.dispatchRequest(request);
           return this.ok(request.id, result);
         } catch (error62) {
