@@ -23,6 +23,8 @@ PLATFORM = "android"
 ACCOUNT_ID = "assistant"
 USER_ID = "local_user"
 _STOP_TIMEOUT_SECONDS = 30
+# Bridge construction must never hold a Kotlin queue forever while Runner initializes.
+_STARTUP_TIMEOUT_SECONDS = 30
 
 
 class AndroidLiteDriver(PlatformIODriver):
@@ -444,14 +446,85 @@ class LiteRuntimeBridge:
             nickname=nickname,
         )
         self._ready = threading.Event()
+        self._startup_guard = threading.Lock()
+        self._startup_state = "starting"
         self._failure: Optional[BaseException] = None
-        self._loop: asyncio.AbstractEventLoop
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread = threading.Thread(target=self._run, name="MaiBotLite", daemon=True)
         self._runtime._bridge_thread = self._thread
         self._thread.start()
-        self._ready.wait()
-        if self._failure is not None:
-            raise RuntimeError("MaiBot Lite 事件循环启动失败") from self._failure
+        if not self._ready.wait(_STARTUP_TIMEOUT_SECONDS):
+            state, failure = self._abandon_startup()
+            if state == "ready":
+                return
+            if state == "failed" and failure is not None:
+                raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+            raise TimeoutError(
+                f"MaiBot Lite 事件循环启动超时（预算 {_STARTUP_TIMEOUT_SECONDS:g} 秒）"
+            )
+        with self._startup_guard:
+            state = self._startup_state
+            failure = self._failure
+        if state == "failed" and failure is not None:
+            raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+        if state != "ready":
+            # The event can only be signalled by a terminal state. Keep this branch
+            # defensive so a future change cannot expose an uninitialized loop.
+            state, failure = self._abandon_startup()
+            if state == "failed" and failure is not None:
+                raise RuntimeError("MaiBot Lite 事件循环启动失败") from failure
+            raise TimeoutError("MaiBot Lite 事件循环启动未完成")
+
+    def _request_startup_stop(self) -> None:
+        # A timeout can happen before Runner.get_loop() publishes a loop. Never
+        # dereference an unset loop; the late starter checks the state itself.
+        with self._startup_guard:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            # Runner may have closed the loop while the timeout was requesting stop.
+            return
+
+    def _abandon_startup(self) -> tuple[str, Optional[BaseException]]:
+        with self._startup_guard:
+            if self._startup_state == "starting":
+                self._startup_state = "abandoned"
+            state = self._startup_state
+            failure = self._failure
+        if state == "abandoned":
+            # Keep the thread in the retirement barrier until it has really exited.
+            _begin_retirement(self._thread)
+            self._request_startup_stop()
+        return state, failure
+
+    def _mark_ready(self) -> None:
+        with self._startup_guard:
+            if self._startup_state != "starting":
+                abandoned = self._startup_state == "abandoned"
+            else:
+                self._startup_state = "ready"
+                abandoned = False
+                self._ready.set()
+        if abandoned:
+            # The callback arrived after the caller abandoned construction. It must
+            # stop its own loop rather than entering an orphaned run_forever.
+            loop = self._loop
+            if loop is not None:
+                loop.stop()
+
+    def _publish_failure(self, failure: BaseException) -> None:
+        with self._startup_guard:
+            self._failure = failure
+            if self._startup_state == "starting":
+                self._startup_state = "failed"
+                signal = True
+            else:
+                signal = False
+        if signal:
+            self._ready.set()
 
     def _run(self) -> None:
         try:
@@ -459,17 +532,36 @@ class LiteRuntimeBridge:
             # Runner 等待默认执行器有时限。由守护线程在 Runner 退出后等到所有
             # to_thread 工作真正结束，再开放交接；调用方的 join 仍然有超时。
             with ThreadPoolExecutor(thread_name_prefix="asyncio") as executor, asyncio.Runner() as runner:
-                self._loop = runner.get_loop()
-                self._loop.set_default_executor(executor)
-                self._loop.call_soon(self._ready.set)
-                self._loop.run_forever()
+                loop = runner.get_loop()
+                with self._startup_guard:
+                    self._loop = loop
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    return
+                loop.set_default_executor(executor)
+                with self._startup_guard:
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    return
+                loop.call_soon(self._mark_ready)
+                with self._startup_guard:
+                    abandoned = self._startup_state == "abandoned"
+                if abandoned:
+                    self._request_startup_stop()
+                    return
+                loop.run_forever()
         except BaseException as exc:
-            self._failure = exc
-            self._ready.set()
+            self._publish_failure(exc)
 
     def _ensure_running(self) -> None:
         with _LIFECYCLE_GUARD:
-            if self._thread in _RETIRING_THREADS or self._failure is not None or not self._loop.is_running():
+            loop = self._loop
+            if (
+                self._thread in _RETIRING_THREADS
+                or self._failure is not None
+                or loop is None
+                or not loop.is_running()
+            ):
                 raise RuntimeError("MaiBot Lite 事件循环已停止") from self._failure
 
     def send(self, text: str, reply_to: str = "", message_id: str = "") -> str:
@@ -510,11 +602,13 @@ class LiteRuntimeBridge:
     def close(self) -> None:
         if self.is_terminated():
             return
+        with self._startup_guard:
+            loop = self._loop
         try:
-            if _begin_retirement(self._thread) and self._loop.is_running():
+            if _begin_retirement(self._thread) and loop is not None and loop.is_running():
                 # 同步等待超时不能直接停循环：先让所属循环执行清理，再由它自己退出。
-                future = asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
-                future.add_done_callback(lambda _: self._loop.call_soon_threadsafe(self._loop.stop))
+                future = asyncio.run_coroutine_threadsafe(self._shutdown(), loop)
+                future.add_done_callback(lambda _: loop.call_soon_threadsafe(loop.stop))
                 future.result(timeout=_STOP_TIMEOUT_SECONDS)
         finally:
             self._thread.join(timeout=_STOP_TIMEOUT_SECONDS)

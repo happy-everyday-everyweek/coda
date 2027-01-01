@@ -424,3 +424,136 @@ def test_live_executor_after_join_timeout_blocks_bridge_creation(
         bridge._thread.join(2)
     assert bridge.is_terminated()
     lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None).close()
+
+
+@pytest.mark.parametrize("startup_blocker", ["get_loop", "ready_callback"])
+def test_bridge_startup_timeout_retires_late_thread_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, startup_blocker: str
+) -> None:
+    """A stalled startup must not strand an event loop or block the caller forever."""
+    entered = threading.Event()
+    release = threading.Event()
+    created: List[lite_runtime.LiteRuntimeBridge] = []
+    outcome: List[Any] = []
+    monkeypatch.setattr(lite_runtime, "_STARTUP_TIMEOUT_SECONDS", 0.05)
+
+    original_run = lite_runtime.LiteRuntimeBridge._run
+
+    def capture_run(bridge: lite_runtime.LiteRuntimeBridge) -> None:
+        created.append(bridge)
+        original_run(bridge)
+
+    monkeypatch.setattr(lite_runtime.LiteRuntimeBridge, "_run", capture_run)
+    if startup_blocker == "get_loop":
+        original_get_loop = asyncio.Runner.get_loop
+
+        def blocked_get_loop(runner: asyncio.Runner) -> asyncio.AbstractEventLoop:
+            entered.set()
+            release.wait(2)
+            return original_get_loop(runner)
+
+        monkeypatch.setattr(asyncio.Runner, "get_loop", blocked_get_loop)
+    else:
+        original_ready = lite_runtime.LiteRuntimeBridge._mark_ready
+
+        def blocked_ready(bridge: lite_runtime.LiteRuntimeBridge) -> None:
+            entered.set()
+            release.wait(2)
+            original_ready(bridge)
+
+        monkeypatch.setattr(lite_runtime.LiteRuntimeBridge, "_mark_ready", blocked_ready)
+
+    def construct() -> None:
+        try:
+            outcome.append(lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None))
+        except BaseException as exc:  # noqa: BLE001 - assert the constructor's public failure
+            outcome.append(exc)
+
+    caller = threading.Thread(target=construct, name="bridge-constructor")
+    caller.start()
+    try:
+        assert entered.wait(1)
+        caller.join(1)
+        assert not caller.is_alive()
+        assert len(outcome) == 1
+        assert isinstance(outcome[0], TimeoutError)
+        assert len(created) == 1
+        late_thread = created[0]._thread
+        assert late_thread.is_alive()
+
+        with pytest.raises(RuntimeError, match="事件循环尚未退出"):
+            lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+
+        release.set()
+        late_thread.join(2)
+        assert not late_thread.is_alive()
+
+        recovered = lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+        recovered.close()
+    finally:
+        release.set()
+        caller.join(2)
+        for bridge in created:
+            bridge._thread.join(2)
+
+
+def test_bridge_startup_failure_preserves_initialization_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failure = RuntimeError("runner initialization failed")
+
+    def fail_get_loop(runner: asyncio.Runner) -> asyncio.AbstractEventLoop:
+        raise failure
+
+    monkeypatch.setattr(asyncio.Runner, "get_loop", fail_get_loop)
+
+    with pytest.raises(RuntimeError, match="事件循环启动失败") as raised:
+        lite_runtime.LiteRuntimeBridge(str(tmp_path), lambda _: None)
+
+    assert raised.value.__cause__ is failure
+
+
+def test_bridge_ready_and_timeout_race_has_one_terminal_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ready and abandonment contend under one lock and leave one terminal state."""
+    bridge = lite_runtime.LiteRuntimeBridge.__new__(lite_runtime.LiteRuntimeBridge)
+    bridge._ready = threading.Event()
+    bridge._startup_guard = threading.Lock()
+    bridge._startup_state = "starting"
+    bridge._failure = None
+    bridge._loop = None
+    bridge._thread = threading.Thread()
+    monkeypatch.setattr(lite_runtime, "_begin_retirement", lambda _: True)
+
+    start = threading.Barrier(3)
+    finished: List[str] = []
+
+    def mark_ready() -> None:
+        start.wait()
+        bridge._mark_ready()
+        finished.append("ready")
+
+    def abandon() -> None:
+        start.wait()
+        state, _ = bridge._abandon_startup()
+        finished.append(state)
+
+    ready_thread = threading.Thread(target=mark_ready)
+    abandon_thread = threading.Thread(target=abandon)
+    ready_thread.start()
+    abandon_thread.start()
+    start.wait()
+    ready_thread.join(1)
+    abandon_thread.join(1)
+
+    assert not ready_thread.is_alive()
+    assert not abandon_thread.is_alive()
+    assert len(finished) == 2
+    assert all(item in {"abandoned", "ready"} for item in finished)
+    assert bridge._startup_state in {"abandoned", "ready"}
+    if bridge._startup_state == "ready":
+        assert finished == ["ready", "ready"]
+    else:
+        assert sorted(finished) == ["abandoned", "ready"]
+    assert bridge._ready.is_set() is (bridge._startup_state == "ready")
