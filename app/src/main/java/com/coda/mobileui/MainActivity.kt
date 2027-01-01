@@ -1202,7 +1202,7 @@ class MainActivity : BaseActivity() {
         // 在发请求前消费意图，避免同步通知或再次旋转重复订阅。
         if (zc.cacheOnly || !zc.sessionsFresh) return
         composer.pendingRestoreId = null
-        if (zc.currentSessionId != id) openComposerSession(id, restoring = true)
+        if (zc.currentSessionId != id || !zc.hasLiveOwner) openComposerSession(id, restoring = true)
     }
 
     private fun attachZController() {
@@ -1268,6 +1268,9 @@ class MainActivity : BaseActivity() {
                 override fun onSessionOpened(sessionId: String) {
                     // 核心重连会自动重新订阅原会话，这不算用户放弃空白草稿。
                     if (pendingNewSession && sessionId == ui.composerDraft.origin) return
+                    // 同一 sid 的冷恢复也换了 resident，不能把旧 owner 的增量追加到新流。
+                    liveText.clear()
+                    liveReasoning.clear()
                     selectComposerSession(sessionId)
                     pendingPermissionName = null
                     renderFromController()
@@ -1282,7 +1285,7 @@ class MainActivity : BaseActivity() {
         }
         // 先把本地缓存里的上次会话摆出来：核心首次解包要 1-2 分钟，
         // 这期间如果界面全空，用户会以为应用挂了。缓存有内容时这里会顺带
-        // 把界面切到只读态，核心起来后 refreshSessions 会自然覆盖并退出只读。
+        // 把界面切到只读态；在线列表到达后由控制器补开仍选中的缓存会话。
         zc.restoreFromCache()
         zc.ensureStarted { ok, msg ->
             if (!ok) {
@@ -1816,12 +1819,14 @@ class MainActivity : BaseActivity() {
         clearSessionStream()
         val selected = ui.composerDraft
         zc.openSession(sessionId) { opened ->
-            if (!opened && !restoring && ui.composerDraft === selected && sessionId != zc.currentSessionId) {
+            if (!opened && !restoring && ui.composerDraft === selected && sessionId != zc.currentSessionId && zc.hasLiveOwner) {
                 // 切换失败仍停在旧会话；不能把为新目标选的文件带回来。
                 ui.composerDraft = ComposerDraft(zc.currentSessionId)
                 syncComposerWorkspace()
+                renderFromController()
             }
         }
+        updateSendAvailability()
     }
 
     /** 抽屉里的 Bot 入口：与会话、设置同级，只在内容区换页。 */
@@ -3045,7 +3050,8 @@ class MainActivity : BaseActivity() {
 
     /** 控制器不是 Compose 状态；草稿和这个快照一起决定发送按钮的唯一动作。 */
     private fun updateSendAvailability() {
-        ui.sendRuntime = SendRuntime(zc.currentSessionId, zc.cacheOnly, zc.running)
+        val readOnly = zc.cacheOnly || (!pendingNewSession && !zc.hasLiveOwner)
+        ui.sendRuntime = SendRuntime(zc.currentSessionId, readOnly, zc.running)
     }
 
     // ------------------------------------------------------------ 顶部胶囊 / 模型面板

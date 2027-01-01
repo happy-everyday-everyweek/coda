@@ -30,9 +30,12 @@ import com.coda.mobileui.core.AutomationScheduler
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.CoreRuntime
 import com.coda.mobileui.core.RpcFrame
+import com.coda.mobileui.core.SessionCache
 import com.coda.mobileui.core.TempWorkspace
 import com.coda.mobileui.core.Workspaces
 import com.coda.mobileui.core.ZController
+import com.coda.mobileui.core.ZMessage
+import com.coda.mobileui.core.ZPart
 import com.coda.mobileui.core.ZSessionInfo
 import com.coda.mobileui.ui.CodaTheme
 import com.coda.mobileui.ui.ComposeCodaSheet
@@ -62,6 +65,7 @@ import java.io.File
 import java.io.OutputStreamWriter
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -155,7 +159,7 @@ class MainSessionTest {
             .put("protocol", JSONObject().put("name", "ZCode Protocol").put("version", 1))
             .put("session", JSONObject().put("sessionId", id).put("mode", mode).put("workspace", workspace).put("status", "idle"))
             .put("projection", JSONObject().put("sessionId", id).put("mode", mode))
-            .put("runtime", JSONObject().put("stateRevision", revision))
+            .put("runtime", JSONObject().put("stateRevision", revision).put("deliveryKind", "desktop-continuous").put("eventSeq", 0))
             .put(
                 "settings",
                 JSONObject()
@@ -175,6 +179,505 @@ class MainSessionTest {
         host.openSession(session)
         subscribe(id, mode)
         assertEquals(id, host.zc.currentSessionId)
+    }
+
+    private fun leaseEvent(
+        type: String,
+        seq: Int,
+        id: String = "A",
+        delta: String = "x",
+    ) {
+        val payload = JSONObject().put("kind", "text_delta").put("delta", delta).put("assistantMessageId", "answer")
+        if (type == "turn.failed") payload.put("error", JSONObject().put("message", "failed-$id"))
+        val params =
+            JSONObject()
+                .put("sessionId", id)
+                .put("seq", seq)
+                .put("type", type)
+                .put("payload", payload)
+        receive(JSONObject().put("method", "session/event").put("params", params))
+    }
+
+    private fun answer(text: String) =
+        JSONObject()
+            .put("info", JSONObject().put("id", "answer").put("role", "assistant"))
+            .put("parts", JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+
+    private fun history(
+        seq: Int,
+        text: String,
+        status: String = "idle",
+    ) = snapshot("A").apply {
+        getJSONObject("session").put("status", status)
+        getJSONObject("runtime").put("eventSeq", seq)
+        getJSONArray("messages").put(answer(text))
+    }
+
+    private fun select(id: String) = host.openSession(ZSessionInfo(id, id, "idle", "build", 0, "/workspace/$id", null))
+
+    private fun awaitText(text: String) {
+        rule.waitUntil(5_000) {
+            main.idle()
+            host.zc.messages
+                .singleOrNull()
+                ?.text() == text
+        }
+    }
+
+    private fun failedSwitch(
+        terminal: String,
+        timeout: Boolean,
+    ) {
+        leaseEvent("turn.started", 1)
+        select("B")
+        val b = calls("session/read").last().get("id")
+        leaseEvent("model.streaming", 2)
+        leaseEvent(terminal, 3)
+        if (timeout) main.idleFor(Duration.ofSeconds(31)) else reply("session/read", JSONObject().put("message", "denied"), error = true)
+        assertEquals("A", host.ui.composerDraft.sessionId)
+        assertEquals("A", params("session/read").getString("sessionId"))
+        assertFalse(params("session/read").has("messageLimit"))
+        reply("session/read", history(3, "complete"))
+        awaitText("complete")
+        reply("session/read", snapshot("B"), id = b)
+        leaseEvent("turn.started", 1)
+        leaseEvent("model.streaming", 2)
+        assertNull(host.liveText["answer"])
+        assertFalse(host.zc.running)
+        if (terminal == "turn.failed") {
+            assertTrue(
+                host.ui.snack!!
+                    .text
+                    .contains("failed-A"),
+            )
+        }
+    }
+
+    @Test
+    fun leaseRejectedSwitchRecoversCompletedTurn() = failedSwitch("turn.completed", timeout = false)
+
+    @Test
+    fun leaseTimedOutSwitchRecoversTurnError() = failedSwitch("turn.failed", timeout = true)
+
+    @Test
+    fun leaseSwitchRollbackCanReadAnAlreadyReclaimedSession() {
+        leaseEvent("turn.started", 40)
+        select("B")
+        leaseEvent("turn.completed", 41)
+        reply("session/read", JSONObject().put("message", "denied"), error = true)
+        assertFalse(host.zc.running)
+        reply("session/read", JSONObject().put("message", "not active"), error = true)
+        assertEquals("A", params("session/resume").getString("sessionId"))
+        reply("session/resume", snapshot("A"))
+        assertEquals("desktop-continuous", params("session/read").getString("deliveryKind"))
+        reply("session/read", history(0, "resident reset"))
+        awaitText("resident reset")
+        assertFalse(host.zc.running)
+        leaseEvent("turn.started", 1)
+        assertTrue(host.zc.running)
+    }
+
+    @Test
+    fun leaseLateSettingsAndStaleReadCannotRestoreOldRunning() {
+        leaseEvent("turn.started", 1)
+        host.zc.setModel("p", "m", "high")
+        leaseEvent("turn.completed", 2)
+        reply("session/setModel", history(1, "not final", "running"))
+        assertFalse(host.zc.running)
+        reply("session/read", history(1, "not final", "running"))
+        assertEquals(3, calls("session/read").size)
+        assertTrue(calls("session/messages").isEmpty())
+        reply("session/read", history(2, "final"))
+        awaitText("final")
+        assertFalse(host.zc.running)
+    }
+
+    @Test
+    fun leaseSupersededFailureAndRecoveryCannotReachC() {
+        leaseEvent("turn.started", 1)
+        select("B")
+        leaseEvent("turn.failed", 2)
+        reply("session/read", JSONObject().put("message", "denied"), error = true)
+        val recovery = calls("session/read").last().get("id")
+        select("B")
+        val secondB = calls("session/read").last().get("id")
+        open("C")
+        leaseEvent("turn.started", 1, "C")
+        reply("session/read", history(2, "not-C"), id = recovery)
+        reply("session/read", JSONObject().put("message", "denied again"), error = true, id = secondB)
+        assertEquals("C", host.ui.composerDraft.sessionId)
+        assertEquals("C", host.zc.currentSessionId)
+        assertTrue(host.zc.running)
+        assertTrue(host.zc.messages.isEmpty())
+        assertFalse(
+            host.ui.snack
+                ?.text
+                .orEmpty()
+                .contains("denied again"),
+        )
+    }
+
+    private fun cacheA() {
+        val row = ZMessage("answer", "assistant").apply { parts += ZPart.Text("offline") }
+        SessionCache.saveSessions(host, host.zc.sessionSnapshot())
+        SessionCache.saveMessages(host, "A", listOf(row))
+        val io =
+            SessionCache::class.java
+                .getDeclaredField("io")
+                .apply { isAccessible = true }
+                .get(null) as ExecutorService
+        io.submit {}.get(5, TimeUnit.SECONDS)
+        assertTrue(SessionCache.hasMessages(host, "A"))
+        host.newChat()
+        recreate(cold = true)
+        rule.waitUntil(5_000) {
+            main.idle()
+            host.zc.cacheOnly && host.zc.sessions.any { it.id == "A" }
+        }
+    }
+
+    @Test
+    fun leaseCachedSelectionPromotesOnceAcrossRotationAndRequiresLiveOwner() {
+        cacheA()
+        select("A")
+        awaitText("offline")
+        activity.recreate()
+        host.onInputChange("send when live")
+        refresh(snapshot("A"))
+        refresh(snapshot("A"))
+        assertTrue(host.zc.cacheOnly)
+        host.sendMessage("Build")
+        assertTrue(calls("session/setMode").isEmpty())
+        assertEquals(1, calls("session/read").size)
+        reply("session/read", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        activity.recreate()
+        refresh(snapshot("A"))
+        assertEquals(2, calls("session/read").size)
+        subscribe("A")
+        assertFalse(host.zc.cacheOnly)
+        host.sendMessage("Build")
+        assertEquals("A", params("session/setMode").getString("sessionId"))
+        host.zc.readAttachment("zcode-artifact://photo") { _, _ -> }
+        assertEquals("A", params("v4/attachment/read").getString("sessionId"))
+        leaseEvent("model.streaming", 1)
+        assertEquals("x", host.liveText["answer"].toString())
+    }
+
+    @Test
+    fun leaseFailedPromotionStaysReadOnlyUntilExplicitRetry() {
+        cacheA()
+        select("A")
+        awaitText("offline")
+        refresh(snapshot("A"))
+        assertEquals(1, calls("session/read").size)
+        reply("session/read", JSONObject().put("message", "denied"), error = true)
+        refresh(snapshot("A"))
+        assertTrue(host.zc.cacheOnly)
+        assertEquals(
+            "offline",
+            host.zc.messages
+                .single()
+                .text(),
+        )
+        host.zc.send("forbidden")
+        host.zc.setModel("p", "m", "high")
+        assertTrue(calls("session/send").isEmpty())
+        assertTrue(calls("session/setModel").isEmpty())
+        select("A")
+        assertEquals(2, calls("session/read").size)
+        subscribe("A")
+        assertFalse(host.zc.cacheOnly)
+    }
+
+    @Test
+    fun leaseListBeforeDiskReadInvalidatesLateCacheAndSwitchWins() {
+        cacheA()
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        SessionCache.readIo.execute { release.await(10, TimeUnit.SECONDS) }
+        try {
+            select("A")
+            SessionCache.readIo.execute { drained.countDown() }
+            refresh(snapshot("A"))
+            val a = calls("session/read").single().get("id")
+            assertTrue(host.zc.cacheOnly)
+            open("B")
+            reply("session/read", snapshot("A"), id = a)
+        } finally {
+            release.countDown()
+        }
+        assertTrue(drained.await(5, TimeUnit.SECONDS))
+        main.idle()
+        assertFalse(host.zc.cacheOnly)
+        assertEquals("B", host.zc.currentSessionId)
+        assertEquals("B", host.ui.composerDraft.sessionId)
+        assertTrue(host.zc.messages.isEmpty())
+    }
+
+    @Test
+    fun leaseRejectedBeforeDiskCompletesCanStillShowAndRetrySelectedCache() {
+        cacheA()
+        val release = CountDownLatch(1)
+        SessionCache.readIo.execute { release.await(10, TimeUnit.SECONDS) }
+        try {
+            select("A")
+            refresh(snapshot("A"))
+            reply("session/read", JSONObject().put("message", "denied"), error = true)
+        } finally {
+            release.countDown()
+        }
+        awaitText("offline")
+        assertTrue(host.zc.cacheOnly)
+        assertFalse(host.zc.hasLiveOwner)
+        select("A")
+        subscribe("A")
+        assertTrue(host.zc.hasLiveOwner)
+        assertTrue(host.zc.messages.isEmpty())
+    }
+
+    @Test
+    fun leaseBlankDraftCancelsCachedIntentBeforeOnlineList() {
+        cacheA()
+        select("A")
+        awaitText("offline")
+        host.newChat()
+        refresh(snapshot("A"))
+        assertTrue(calls("session/read").isEmpty())
+        assertTrue(host.ui.composerDraft.pendingNewSession)
+        assertFalse(host.zc.cacheOnly)
+    }
+
+    @Test
+    fun leaseModelResultCannotPromoteCacheOrStartAnotherResume() {
+        cacheA()
+        select("A")
+        awaitText("offline")
+        refresh(snapshot("A"))
+        val liveRead = calls("session/read").single().get("id")
+        host.zc.refreshModelOptions()
+        assertEquals(1, params("session/read").getInt("messageLimit"))
+        reply("session/read", JSONObject().put("message", "not active"), error = true)
+        assertTrue(calls("session/resume").isEmpty())
+        assertTrue(host.zc.cacheOnly)
+        reply("session/read", JSONObject().put("message", "not active"), error = true, id = liveRead)
+        assertEquals(1, calls("session/resume").size)
+        host.newChat()
+        reply("session/resume", snapshot("A"))
+        refresh(snapshot("A"))
+        assertEquals(2, calls("session/read").size)
+        assertTrue(host.ui.composerDraft.pendingNewSession)
+        assertFalse(host.zc.cacheOnly)
+    }
+
+    @Test
+    fun leaseColdModeNeedsDeliveryBeforeRetryAndSlowTurnCompletes() {
+        host.onInputChange("hello")
+        host.sendMessage("Build")
+        reply("session/setMode", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        assertEquals(1, calls("session/setMode").size)
+        assertEquals("desktop-continuous", params("session/read").getString("deliveryKind"))
+        subscribe("A")
+        assertEquals(2, calls("session/setMode").size)
+        reply("session/setMode", snapshot("A"))
+        reply("session/send", JSONObject().put("accepted", true))
+        main.idleFor(Duration.ofMillis(600))
+        reply("session/messages", JSONObject().put("messages", JSONArray()))
+        leaseEvent("turn.started", 1)
+        leaseEvent("model.streaming", 2, delta = "slow")
+        assertEquals("slow", host.liveText["answer"].toString())
+        leaseEvent("turn.completed", 3)
+        reply("session/read", history(3, "slow answer"))
+        awaitText("slow answer")
+        assertFalse(host.zc.running)
+        assertTrue(calls("session/subscribe").isEmpty())
+    }
+
+    @Test
+    fun leaseColdResendResetsResidentSequenceAndRejectsWrongDelivery() {
+        leaseEvent("model.streaming", 40)
+        host.zc.send("retry me")
+        reply("session/send", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        assertEquals(1, calls("session/send").size)
+        assertEquals("desktop-continuous", params("session/read").getString("deliveryKind"))
+        subscribe("A")
+        assertEquals(2, calls("session/send").size)
+        reply("session/send", JSONObject().put("accepted", true))
+        main.idleFor(Duration.ofSeconds(1))
+        leaseEvent("turn.started", 1)
+        leaseEvent("model.streaming", 2, delta = "partial")
+        assertEquals("partial", host.liveText["answer"].toString())
+        leaseEvent("turn.failed", 3)
+        assertFalse(host.zc.running)
+        assertTrue(
+            host.ui.snack!!
+                .text
+                .contains("failed-A"),
+        )
+        reply("session/read", history(3, "partial answer"))
+        awaitText("partial answer")
+        host.zc.send("not delivered")
+        reply("session/send", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        val wrong = snapshot("A").apply { getJSONObject("runtime").put("deliveryKind", "web-remote-replayable") }
+        reply("session/read", wrong)
+        assertEquals(3, calls("session/send").size)
+    }
+
+    @Test
+    fun leaseColdModeSwitchWhileReadingCannotRetryOrInstallOwner() {
+        host.onInputChange("only A")
+        host.sendMessage("Build")
+        reply("session/setMode", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        val cold = calls("session/read").last().get("id")
+        open("B")
+        reply("session/read", snapshot("A"), id = cold)
+        leaseEvent("model.streaming", 1)
+        assertNull(host.liveText["answer"])
+        assertEquals(1, calls("session/setMode").size)
+        assertTrue(calls("session/send").isEmpty())
+        assertEquals("B", host.zc.currentSessionId)
+    }
+
+    @Test
+    fun leaseColdResendCannotCrossSwitchOrAcceptMissingDelivery() {
+        host.zc.send("first")
+        reply("session/send", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("A"))
+        val cold = calls("session/read").last().get("id")
+        open("B")
+        reply("session/read", snapshot("A"), id = cold)
+        assertEquals(1, calls("session/send").size)
+        host.zc.send("second")
+        reply("session/send", JSONObject().put("message", "not active"), error = true)
+        reply("session/resume", snapshot("B"))
+        reply("session/read", snapshot("B").apply { getJSONObject("runtime").remove("deliveryKind") })
+        assertEquals(2, calls("session/send").size)
+        assertFalse(host.zc.hasLiveOwner)
+        assertEquals("B", host.zc.currentSessionId)
+    }
+
+    /** 只阻塞历史解析，NDJSON 读线程和主线程仍可继续处理同一 owner 的事件。 */
+    private fun duringHistory(events: () -> Unit) {
+        select("A")
+        val parsing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val messages =
+            object : JSONArray() {
+                override fun optJSONObject(index: Int): JSONObject? {
+                    parsing.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return super.optJSONObject(index)
+                }
+            }.put(answer("initial"))
+        val frame =
+            JSONObject()
+                .put("id", calls("session/read").last().get("id"))
+                .put("result", history(10, "initial", "running").put("messages", messages))
+        try {
+            CoreRuntime::class.java.getDeclaredMethod("handleFrame", JSONObject::class.java).apply {
+                isAccessible = true
+                invoke(host.zc.runtime, frame)
+            }
+            main.idle()
+            assertTrue(parsing.await(5, TimeUnit.SECONDS))
+            events()
+        } finally {
+            release.countDown()
+        }
+    }
+
+    private fun overflow(terminal: String) {
+        val reads = calls("session/read").size
+        duringHistory {
+            repeat(128) { leaseEvent("model.streaming", it + 11) }
+            leaseEvent(terminal, 139)
+            leaseEvent("turn.started", 11)
+        }
+        rule.waitUntil(5_000) {
+            main.idle()
+            calls("session/read").size >= reads + 2 || calls("session/messages").isNotEmpty()
+        }
+        assertEquals(reads + 2, calls("session/read").size)
+        assertFalse(params("session/read").has("messageLimit"))
+        assertTrue(calls("session/messages").isEmpty())
+        reply("session/read", history(139, "final"))
+        awaitText("final")
+        assertFalse(host.zc.running)
+        assertNull(host.liveText["answer"])
+        if (terminal == "turn.failed") {
+            assertTrue(
+                host.ui.snack!!
+                    .text
+                    .contains("failed-A"),
+            )
+        }
+        leaseEvent("turn.started", 11)
+        leaseEvent(terminal, 139)
+        assertFalse(host.zc.running)
+        assertEquals(reads + 2, calls("session/read").size)
+    }
+
+    @Test
+    fun leaseOverflowReconcilesStatusNotJustMessages() = overflow("turn.completed")
+
+    @Test
+    fun leaseOverflowKeepsFailureAndIgnoresOldStarted() = overflow("turn.failed")
+
+    @Test
+    fun leaseOverflowStartedCannotOverrideNewerIdleSnapshot() {
+        duringHistory {
+            repeat(128) { leaseEvent("model.streaming", it + 11) }
+            leaseEvent("turn.started", 139)
+        }
+        rule.waitUntil(5_000) {
+            main.idle()
+            calls("session/read").size == 3
+        }
+        reply("session/read", history(140, "terminal"))
+        awaitText("terminal")
+        leaseEvent("turn.started", 139)
+        assertFalse(host.zc.running)
+        assertNull(host.liveText["answer"])
+    }
+
+    @Test
+    fun leaseTerminalBeforeSendAckIsNotReopenedOrBroadcastTwice() {
+        var finished = 0
+        host.zc.addListener(
+            object : ZController.Listener {
+                override fun onSessionTurnFinished(
+                    sessionId: String,
+                    status: String,
+                ) {
+                    finished++
+                }
+            },
+        )
+        host.zc.send("fast")
+        leaseEvent("turn.started", 1)
+        leaseEvent("turn.completed", 2)
+        reply("session/send", JSONObject().put("accepted", true))
+        leaseEvent("turn.completed", 2)
+        assertFalse(host.zc.running)
+        assertEquals(1, finished)
+        assertEquals(2, calls("session/read").size)
+    }
+
+    @Test
+    fun leaseHistoryReplaysOnlyFreshDeltasOnce() {
+        duringHistory {
+            leaseEvent("model.streaming", 10, delta = "old")
+            leaseEvent("model.streaming", 11, delta = "new")
+            leaseEvent("model.streaming", 11, delta = "new")
+        }
+        awaitText("initial")
+        assertTrue(host.zc.running)
+        assertEquals("new", host.liveText["answer"].toString())
+        assertEquals(2, calls("session/read").size)
     }
 
     @Test
@@ -700,6 +1203,8 @@ class MainSessionTest {
         reply("session/setMode", JSONObject().put("message", "not active"), error = true)
         assertFalse(params("session/resume").has("workspace"))
         reply("session/resume", snapshot("A", "yolo"))
+        assertEquals(2, calls("session/setMode").size)
+        subscribe("A", "yolo")
         assertEquals(3, calls("session/setMode").size)
         reply("session/setMode", JSONObject().put("message", "denied"), error = true)
         assertTrue(calls("session/send").isEmpty())
