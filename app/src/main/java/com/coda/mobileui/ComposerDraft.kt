@@ -81,10 +81,16 @@ internal class ComposerDraft(
     var workspace by tracked<String?>(null)
     var awaitingPicker by tracked(false)
     var attachments by tracked(emptyList<Attachment>())
+    var omittedAttachmentCount by tracked(0)
+        private set
     private var pendingImports by tracked(0)
     private var sending by tracked<Submission?>(null)
     val isSending: Boolean get() = sending != null
     val isImporting: Boolean get() = awaitingPicker || pendingImports > 0
+
+    fun confirmRestoredAttachments() {
+        omittedAttachmentCount = 0
+    }
 
     fun beginImports(count: Int) {
         pendingImports += count
@@ -116,6 +122,9 @@ internal class ComposerDraft(
                 handles += encoded
             }
             putStringArrayList("files", handles)
+            // 只标记存档，不改变旋转时沿用的完整草稿。再次存档时保留尚未确认的遗漏。
+            val omitted = omittedAttachmentCount + (attachments.size - handles.size)
+            if (omitted > 0) putInt("omittedAttachments", omitted)
         }
 
     companion object {
@@ -128,6 +137,8 @@ internal class ComposerDraft(
                 awaitingPicker = saved.getBoolean("picker")
                 val handles: List<*> = saved.getStringArrayList("files").orEmpty()
                 attachments = handles.mapNotNull(::restoreAttachment)
+                // 预算截断与逐项跳过的损坏句柄无关；旧存档没有该字段。
+                omittedAttachmentCount = saved.getInt("omittedAttachments").coerceAtLeast(0)
             }
 
         private fun restoreAttachment(encoded: Any?): Attachment? {
@@ -198,7 +209,7 @@ internal class ComposerDraft(
         text: String,
         newSession: NewSessionRequest?,
     ): Submission? {
-        if (isSending || isImporting) return null
+        if (isSending || isImporting || omittedAttachmentCount > 0) return null
         return Submission(text, textVersion, sessionId, newSession, attachments).also { sending = it }
     }
 

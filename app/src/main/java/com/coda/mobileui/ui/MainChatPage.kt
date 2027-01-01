@@ -45,6 +45,7 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -1602,7 +1603,28 @@ internal fun MainAttachChips(
     host: MainActivity,
     state: MainUiState,
 ) {
-    val attachments = state.composerDraft.attachments
+    val draft = state.composerDraft
+    val omitted = draft.omittedAttachmentCount
+    if (omitted > 0) {
+        val english = LocalConfiguration.current.locales[0].language == "en"
+        Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text =
+                    if (english) {
+                        "Draft size limit reached. Attachments not restored: $omitted. Add them again if needed, then confirm."
+                    } else {
+                        "草稿超出保存上限，$omitted 个附件未恢复。可先补选，再确认当前内容。"
+                    },
+                modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            TextButton(onClick = draft::confirmRestoredAttachments, enabled = !draft.isImporting) {
+                Text(if (english) "Confirm" else "确认继续")
+            }
+        }
+    }
+    val attachments = draft.attachments
     if (attachments.isNotEmpty()) {
         Row(
             Modifier
