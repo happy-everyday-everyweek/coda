@@ -11,7 +11,6 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 
@@ -180,30 +179,60 @@ object WorkspaceTabs {
         return payload
     }
 
-    // Activity 重建后，新旧实例各有一条写队列。按提交顺序给每个根目录换票，防止
-    // 旧实例 shutdown 后才排空的任务覆盖新实例已合并的关闭记录。主线程只换票，不等 I/O。
-    private val pendingWrites = ConcurrentHashMap<File, Any>()
-    private val writeLock = Any()
+    // 主线程只保留当前宿主的令牌（不引用 Activity）。旧实例即使最后才 onPause 也不能重新领票。
+    private val owners = mutableMapOf<File, Owner>()
 
-    internal fun enqueueSave(
-        executor: Executor,
-        root: File,
-        tabs: List<WorkspaceTab>,
-        active: String?,
+    internal fun claim(root: File): Owner = Owner(root).also { owners[root] = it }
+
+    internal class Owner(
+        private val root: File,
     ) {
-        val ticket = Any()
-        pendingWrites[root] = ticket
-        try {
-            executor.execute {
-                // 旧任务若已领票开写，新任务必须等它写完再原子替换。尚未领票的旧任务直接跳过。
-                synchronized(writeLock) {
-                    if (pendingWrites.remove(root, ticket)) save(root, tabs, active)
+        val isCurrent: Boolean get() = owners[root] === this
+
+        fun release() {
+            if (isCurrent) owners.remove(root)
+        }
+
+        fun enqueueSave(
+            executor: Executor,
+            tabs: List<WorkspaceTab>,
+            active: String?,
+        ) {
+            if (!isCurrent) return
+            // 同一宿主至多排队一份待写快照。切代后仍允许 drain 已提交的末次写入，直到新宿主提交。
+            val pending =
+                synchronized(pendingWrites) {
+                    val previous = pendingWrites[root]
+                    val write = { save(root, tabs, active) }
+                    if (previous?.owner === this) {
+                        previous.write = write
+                        return
+                    }
+                    Pending(this, write).also { pendingWrites[root] = it }
                 }
+            try {
+                executor.execute {
+                    synchronized(writeLock) {
+                        val write =
+                            synchronized(pendingWrites) {
+                                if (pendingWrites.remove(root, pending)) pending.write else null
+                            }
+                        write?.invoke()
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                synchronized(pendingWrites) { pendingWrites.remove(root, pending) }
             }
-        } catch (_: RejectedExecutionException) {
-            pendingWrites.remove(root, ticket)
         }
     }
+
+    private class Pending(
+        val owner: Owner,
+        var write: () -> Unit,
+    )
+
+    private val pendingWrites = mutableMapOf<File, Pending>()
+    private val writeLock = Any()
 
     /** 写回落盘；失败不抛出，标签页状态丢失不应影响正在进行的操作。 */
     fun save(

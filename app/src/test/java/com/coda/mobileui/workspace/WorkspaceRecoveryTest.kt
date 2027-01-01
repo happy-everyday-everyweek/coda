@@ -436,6 +436,26 @@ class WorkspaceRecoveryTest {
     }
 
     @Test
+    fun previousInstanceCannotResurrectClosedTabByPausingLast() {
+        seed(folder.root, "saved")
+        launch()
+        deliver()
+        val older = controller
+        val olderWrites = writes
+        launch()
+        try {
+            deliver()
+            host.closePage(checkNotNull(host.activePage()))
+            deliver()
+            older.pause()
+            olderWrites.runAll()
+            assertEquals(listOf("saved-home"), WorkspaceTabs.load(host.root).first.map { it.id })
+        } finally {
+            older.stop().destroy()
+        }
+    }
+
+    @Test
     fun previousInstanceCannotOverwriteMergedCloseWhenItsIoCompletesLast() {
         seed(folder.root, "saved")
         launch()

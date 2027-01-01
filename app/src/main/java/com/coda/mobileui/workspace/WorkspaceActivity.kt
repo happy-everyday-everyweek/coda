@@ -208,6 +208,8 @@ class WorkspaceActivity : BaseActivity() {
     lateinit var root: File
         private set
 
+    private var tabOwner: WorkspaceTabs.Owner? = null
+
     /** 容器内命令执行环境。 */
     lateinit var env: LinuxEnv
         private set
@@ -275,6 +277,7 @@ class WorkspaceActivity : BaseActivity() {
             // 存储彻底不可写时给出可见说明而不是崩溃（#764）。
             Workspaces.storageError?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         }
+        tabOwner = WorkspaceTabs.claim(root)
         setupEdgeToEdge()
         env = LinuxEnv(this)
         setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
@@ -433,6 +436,7 @@ class WorkspaceActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        tabOwner?.release()
         if (isFinishing) replaceRecovery(null)
         closeAllTabs()
         envWaiters.clear()
@@ -575,7 +579,9 @@ class WorkspaceActivity : BaseActivity() {
         persist()
         Workspaces.select(this, target)
         closeAllTabs()
+        tabOwner?.release()
         root = file
+        tabOwner = WorkspaceTabs.claim(root)
         restoreTabs()
         activePage()?.onShown()
         updateBar()
@@ -1115,6 +1121,7 @@ class WorkspaceActivity : BaseActivity() {
     private var persistDroppedDuringRestore = false
 
     private fun persist() {
+        val owner = tabOwner?.takeIf { it.isCurrent } ?: return
         // 回填期间只记录有增量，等当前根和代际合并后统一补写。
         if (restorePending) {
             persistDroppedDuringRestore = true
@@ -1157,7 +1164,7 @@ class WorkspaceActivity : BaseActivity() {
         // root 必须在排队时就取快照：switchRootNow 会先 persist() 再改 root，
         // 后台任务真正执行时 root 可能已经是新目录，于是「新 root + 旧 tabs」
         // 把上一个工作区的标签写进新工作区的 .coda/workspace.json（#61）。
-        if (!workspaceIo.isShutdown) WorkspaceTabs.enqueueSave(workspaceIo, root, snapshot, activeId)
+        if (!workspaceIo.isShutdown) owner.enqueueSave(workspaceIo, snapshot, activeId)
     }
 
     // ------------------------------------------------------------ 标签总览

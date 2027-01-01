@@ -1017,13 +1017,87 @@ class MainSessionTest {
         assertEquals(3, params("session/send").getInt("expectedRevision"))
     }
 
+    private fun withSlowWorkspace(whileChecking: () -> Unit) {
+        activity.resume()
+        host.newChat()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slow =
+            object : File(host.cacheDir, "slow") {
+                override fun isDirectory(): Boolean {
+                    check(Looper.myLooper() != Looper.getMainLooper())
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return true
+                }
+
+                override fun canWrite() = true
+            }
+        Workspaces::class.java.getDeclaredField("cachedRoot").apply {
+            isAccessible = true
+            set(Workspaces, slow)
+        }
+        val completed = CountDownLatch(1)
+        try {
+            host.openWorkspace()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            whileChecking()
+            // 等待者全都挂上后才登记哨兵，放行并等主线程投递入队。
+            val field = Workspaces::class.java.getDeclaredField("flight").apply { isAccessible = true }
+            (field.get(Workspaces) as kotlinx.coroutines.Job).invokeOnCompletion { completed.countDown() }
+        } finally {
+            release.countDown()
+        }
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        main.idle()
+    }
+
+    @Test
+    fun slowWorkspaceLaunchIsConsumedOnceUntilReturn() {
+        withSlowWorkspace { repeat(8) { host.openWorkspace() } }
+        val root = shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
+        assertEquals(File(host.cacheDir, "slow").absolutePath, root)
+        host.selectWorkspace(host.filesDir.absolutePath)
+        host.openWorkspace()
+        assertNull(shadowOf(host).nextStartedActivity)
+        activity.pause().resume()
+        host.openWorkspace()
+        host.openWorkspace()
+        assertEquals(host.filesDir.absolutePath, shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT))
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun pausedWorkspaceLaunchDoesNotReviveOnResume() {
+        withSlowWorkspace { activity.pause().resume() }
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun unfocusedWorkspaceLaunchDoesNotReviveOnFocus() {
+        withSlowWorkspace {
+            host.onWindowFocusChanged(false)
+            host.onWindowFocusChanged(true)
+        }
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
+    @Test
+    fun changedDraftDropsPendingWorkspaceLaunch() {
+        withSlowWorkspace { host.newChat() }
+        assertNull(shadowOf(host).nextStartedActivity)
+    }
+
     private fun workspaceRoot(): String? {
+        if (host.lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) activity.resume()
         host.openWorkspace()
         rule.waitUntil(5_000) {
             main.idle()
             shadowOf(host).peekNextStartedActivity() != null
         }
-        return shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
+        val root = shadowOf(host).nextStartedActivity.getStringExtra(WorkspaceActivity.EXTRA_ROOT)
+        activity.pause().resume()
+        return root
     }
 
     private fun addFile() {

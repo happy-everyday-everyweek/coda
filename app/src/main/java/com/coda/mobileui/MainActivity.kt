@@ -85,7 +85,10 @@ import com.coda.mobileui.workspace.DirectoryPicker
 import com.coda.mobileui.workspace.WorkspaceActivity
 import com.coda.mobileui.workspace.WorkspaceGestureAction
 import com.coda.mobileui.workspace.WorkspaceGesturePolicy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -1104,6 +1107,7 @@ class MainActivity : BaseActivity() {
     // ------------------------------------------------------------ 生命周期
 
     override fun onPause() {
+        workspaceLaunch?.cancel()
         cancelEdgeGesture()
         // OCR r12：计数必须与 onResume 成对——onStop 可能在从未 onResume 的实例上
         // 触发（onStart 后即被遮挡 / API 28+ onCreate 里 finish），在 onStop 减计数
@@ -1786,6 +1790,7 @@ class MainActivity : BaseActivity() {
 
     /** 新对话的公共收尾：清流式状态、回到空态、刷新胶囊。 */
     private fun startNewChatDraft() {
+        workspaceLaunch?.cancel()
         zc.beginNewChat()
         composer.pendingRestoreId = null
         ui.composerDraft = ComposerDraft(origin = zc.currentSessionId)
@@ -1815,6 +1820,7 @@ class MainActivity : BaseActivity() {
     }
 
     private fun selectComposerSession(sessionId: String) {
+        if (ui.composerDraft.sessionId != sessionId) workspaceLaunch?.cancel()
         ui.composerDraft = ui.composerDraft.forSession(sessionId)
         syncComposerWorkspace()
     }
@@ -2258,7 +2264,10 @@ class MainActivity : BaseActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) cancelEdgeGesture()
+        if (!hasFocus) {
+            workspaceLaunch?.cancel()
+            cancelEdgeGesture()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -2387,6 +2396,7 @@ class MainActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
+        workspaceAway = false
         // Bot 改名或改形象后，侧边栏名称刷新（抽屉读 CodaBotStore，revision 触发重组）
         ui.revision++
         // 回前台恢复定时轮询节奏（#222）。start 幂等（ensureRunning 已跑就返回）：
@@ -2420,25 +2430,43 @@ class MainActivity : BaseActivity() {
         }
     }
 
+    // 只在主线程换票。取消等待者不取消共享迁移；已消费的票到下一次 onResume 才释放。
+    private var workspaceLaunch: Job? = null
+    private var workspaceAway = false
+
     /** 进入工作台。[startFraction] 是左滑时已经拖出的比例，工具栏按钮进入时为 0。 */
     internal fun openWorkspace(startFraction: Float = 0f) {
+        if (workspaceAway || workspaceLaunch?.isActive == true || ui.page != MainPage.CHAT ||
+            lifecycle.currentState != Lifecycle.State.RESUMED || isFinishing
+        ) {
+            return
+        }
         // 新对话仍可能保留着上一次的核心订阅，不能把上一次的目录当作新草稿的工作区。
         syncComposerWorkspace()
         val owner = ui.composerDraft
+        val session = owner.sessionId
         val bound = owner.workspace
-        if (bound != null) {
-            startActivity(WorkspaceActivity.intent(this, bound, startFraction))
-            return
-        }
-        lifecycleScope.launch {
-            val root = Workspaces.resolve(this@MainActivity)
-            if (isFinishing || isDestroyed || ui.composerDraft !== owner || owner.workspace != null) return@launch
-            Workspaces.storageError?.let {
-                snack(it)
-                return@launch
+        val launch =
+            lifecycleScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val root = bound ?: Workspaces.resolve(this@MainActivity).absolutePath
+                    if (isFinishing || isDestroyed || ui.page != MainPage.CHAT || ui.composerDraft !== owner ||
+                        owner.sessionId != session || owner.workspace != bound
+                    ) {
+                        return@launch
+                    }
+                    if (bound == null) Workspaces.storageError?.let { return@launch snack(it) }
+                    workspaceAway = true
+                    startActivity(WorkspaceActivity.intent(this@MainActivity, root, startFraction))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    workspaceAway = false
+                    snack("工作台打开失败：${e.message}")
+                }
             }
-            startActivity(WorkspaceActivity.intent(this@MainActivity, root.absolutePath, startFraction))
-        }
+        workspaceLaunch = launch
+        launch.start()
     }
 
     // ------------------------------------------------------------ 页面切换
@@ -2456,6 +2484,7 @@ class MainActivity : BaseActivity() {
     /** 打开设置：主区域换页 + 抽屉收起（与新对话同一层级，不新开页面）。 */
     private fun openSettingsPage() {
         hideSearchPage()
+        workspaceLaunch?.cancel()
         ui.page = MainPage.SETTINGS
         ui.drawerOpen = false
         // 设置页不是会话页：手势必须按"设置页"那套判定（见 dispatchTouchEvent），
@@ -2659,6 +2688,7 @@ class MainActivity : BaseActivity() {
         if (ui.page == MainPage.SEARCH) return
         // 三个页共用内容区：进来之前先把另外两个收掉。
         hideSettingsPage()
+        workspaceLaunch?.cancel()
         ui.page = MainPage.SEARCH
         cancelEdgeGesture()
     }
@@ -2874,6 +2904,7 @@ class MainActivity : BaseActivity() {
         }
         hideSearchPage()
         ui.drawerOpen = false
+        workspaceLaunch?.cancel()
         ui.page = MainPage.BOT
         cancelEdgeGesture()
     }
@@ -3024,6 +3055,7 @@ class MainActivity : BaseActivity() {
             snack("这个路径不是目录，不能作为工作区")
             return
         }
+        if (composerWorkspace != path) workspaceLaunch?.cancel()
         composerWorkspace = path
         syncHeaderPill()
         updateSendAvailability()
