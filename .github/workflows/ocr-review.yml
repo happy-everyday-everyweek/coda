@@ -140,6 +140,12 @@ jobs:
           route_severity_below: 'medium'
           upload_artifacts: 'true'
 
+      # Full-history evidence for the gate below: pinned action SHA
+      # 30b060606ce57d6e4bf83348f18cf165ea5b2847 runs actions/checkout SHA
+      # 3d3c42e5aac5ba805825da76410c181273ba90b1 with fetch-depth: 0 in
+      # this same workspace, then fetches pull/<PR>/head. It checks out the
+      # trusted base and fetches PR objects without executing PR code, so do
+      # not add a second checkout that could materialize untrusted files.
       - name: Enforce severity gate
         # 不从 PR 的工作区加载脚本或 Python 模块；直接检查 zip，避免解压覆盖同名报告。
         shell: python3 -I {0}
