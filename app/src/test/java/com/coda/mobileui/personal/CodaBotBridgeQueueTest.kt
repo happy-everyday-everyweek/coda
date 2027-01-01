@@ -12,12 +12,14 @@ class CodaBotBridgeQueueTest {
     )
 
     // 手动推进 FIFO，不依赖线程调度和 sleep。
+    private val delayed = ArrayDeque<Runnable>()
     private val pending = ArrayDeque<Runnable>()
     private val events = mutableListOf<String>()
     private val errors = mutableListOf<Throwable>()
     private val queue =
         CodaBotBridgeQueue(
             executor = Executor { pending.addLast(it) },
+            scheduleRecheck = { delayed.addLast(it) },
             closeBridge = { bridge: Bridge ->
                 events += "close"
                 bridge.failure?.let { throw it }
@@ -87,5 +89,41 @@ class CodaBotBridgeQueueTest {
 
         assertEquals(listOf("send", "close", "create new", "event"), events)
         assertEquals(listOf(owner.failure), errors)
+    }
+
+    @Test
+    fun timeoutRechecksAndReleasesAfterExitEvenWithoutAnotherSubmit() {
+        val owner = Bridge()
+        var releases = 0
+        val old = queue.Generation(onReleased = { releases++ }) { owner }
+        old.submit(errors::add) {}
+        old.close(errors::add)
+        drain()
+        delayed.removeFirst().run()
+        assertEquals(0, releases)
+        assertEquals(1, errors.size)
+        owner.terminated = true
+        delayed.removeFirst().run()
+        assertEquals(1, releases)
+        assertTrue(delayed.isEmpty())
+        assertEquals(listOf("close"), events)
+    }
+
+    @Test
+    fun staleRecheckCannotReleaseReplacementOwner() {
+        val owner = Bridge()
+        val old = queue.Generation { owner }
+        old.submit(errors::add) {}
+        old.close(errors::add)
+        drain()
+        owner.terminated = true
+        nextGeneration().submit(errors::add) { events += "new send" }
+        drain()
+        delayed.removeFirst().run()
+        assertTrue(delayed.isEmpty())
+        nextGeneration().submit(errors::add) { events += "unsafe" }
+        drain()
+        assertEquals(listOf("close", "create new", "new send"), events)
+        assertEquals(2, errors.size)
     }
 }

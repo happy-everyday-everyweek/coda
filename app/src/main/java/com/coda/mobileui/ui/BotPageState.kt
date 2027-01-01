@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import com.coda.mobileui.core.AsrTester
 import com.coda.mobileui.core.Bg
 import com.coda.mobileui.core.ProviderStore
+import com.coda.mobileui.personal.CodaBotAttachments
 import com.coda.mobileui.personal.CodaBotHistoryBatch
 import com.coda.mobileui.personal.CodaBotMessage
 import com.coda.mobileui.personal.CodaBotProfile
@@ -41,6 +42,7 @@ internal class BotPageState(
     private val submitAsr: (() -> Unit) -> Boolean = Bg::tryRun,
     private val transcribe: (File) -> AsrTester.Result = ::transcribeRecording,
     private val recordingExecutor: Executor = recordingWorker,
+    private val submitBotIo: (() -> Unit) -> Boolean = Bg::tryRun,
 ) {
     /** 已启动的录音：结束时交出 WAV，取消时由录音器自行清理。 */
     class Recording(
@@ -66,8 +68,17 @@ internal class BotPageState(
     var systemHint by mutableStateOf<String?>(null)
         private set
 
-    /** 输入框内容。 */
-    var input by mutableStateOf("")
+    private val draftAttachments = CodaBotAttachments.References()
+    private val replyAttachments = CodaBotAttachments.References()
+    private var draft by mutableStateOf("")
+
+    /** 只更新内存中的引用；编辑框每次改动都不能访问磁盘。 */
+    var input: String
+        get() = draft
+        set(value) {
+            draftAttachments.replace(value)
+            draft = value
+        }
 
     /** 正在引用回复的消息；null 表示没有。 */
     var pendingReply by mutableStateOf<CodaBotMessage?>(null)
@@ -135,7 +146,7 @@ internal class BotPageState(
         // 重建即换代：上一轮页面在途的回复/转写/附件结果都不该落到这一轮（#150 #151 #152）。
         runtimeGeneration++
         pageGeneration++
-        pendingReply = null
+        clearReply()
         // 开页前先收掉上一轮可能还在跑的录音：旧运行时会在 ensureRuntime 里重建，
         // 但录音只有 close() 收，open() 不管就会一直占着麦克风。
         cancelVoiceInput()
@@ -164,7 +175,8 @@ internal class BotPageState(
         handler.removeCallbacksAndMessages(null)
         // 页面级状态一并复位：pendingReply 不清的话，重新进入后
         // 下一次 sendMessage 还会引用上次会话的那条消息（#156）。
-        pendingReply = null
+        clearReply()
+        draftAttachments.clear()
         olderRemaining = emptyList()
         rendered.clear()
     }
@@ -230,21 +242,18 @@ internal class BotPageState(
                     // 持久化先于渲染（#780）：addBubble 是回复唯一的落盘点，页面暂离
                     // （别的 Activity 盖住、relayout 瞬时 detach）时不能把消息整个丢掉。
                     // 落盘放后台：磁盘写不能卡主线程，写完再回主线程渲染。
-                    Bg.run {
-                        val saved = CodaBotStore.appendMessage(host, message)
-                        host.runOnUiThread {
-                            // 写盘期间页面换代：这条回复不再渲染进可能已重建的新页面。
-                            if (generation != runtimeGeneration) return@runOnUiThread
-                            if (!saved) toast("回复未能保存到本地历史")
-                            // 已单独落盘，addBubble 不再重复写。
-                            addBubble(message, persist = false)
-                            // 皮肤里没有 done 这个 clip，用 celebrate 播一次庆祝再回 idle。
-                            pet.setActivity("celebrate")
-                            handler.postDelayed(
-                                { if (generation == runtimeGeneration) pet.setActivity(null) },
-                                1_400L,
-                            )
-                        }
+                    saveMessage(message) { saved ->
+                        // 写盘期间页面换代：这条回复不再渲染进可能已重建的新页面。
+                        if (generation != runtimeGeneration) return@saveMessage
+                        if (!saved) toast("回复未能保存到本地历史")
+                        // 已单独落盘，addBubble 不再重复写。
+                        addBubble(message, persist = false)
+                        // 皮肤里没有 done 这个 clip，用 celebrate 播一次庆祝再回 idle。
+                        pet.setActivity("celebrate")
+                        handler.postDelayed(
+                            { if (generation == runtimeGeneration) pet.setActivity(null) },
+                            1_400L,
+                        )
                     }
                 }
             }
@@ -254,8 +263,8 @@ internal class BotPageState(
     private fun loadHistory() {
         // 捕获页面代际：读取期间关页/重开就丢弃这份历史，别画进新页面。
         val historyGen = pageGeneration
-        Bg.run {
-            val history = CodaBotStore.messages(host)
+        submitBotIo {
+            val history = CodaBotAttachments.loadHistory(host)
             host.runOnUiThread {
                 if (historyGen != pageGeneration) return@runOnUiThread
                 renderHistory(history)
@@ -311,11 +320,31 @@ internal class BotPageState(
         if (incoming && persist) {
             pet.showDone(profile.name + "：我在这儿")
             // 落盘放后台线程：与 sendMessage 同口径，不在主线程写磁盘；失败提示回主线程弹。
-            Bg.run {
-                if (!CodaBotStore.appendMessage(host, message)) {
-                    host.runOnUiThread { toast("回复未能保存到本地历史") }
-                }
+            saveMessage(message) { if (!it) toast("回复未能保存到本地历史") }
+        }
+    }
+
+    /** 保护清空草稿到后台追加历史之间的空窗，包括关页后仍在排队的写入。 */
+    private fun saveMessage(
+        message: CodaBotMessage,
+        onSaved: (Boolean) -> Unit,
+    ) {
+        val writing = CodaBotAttachments.References()
+        writing.replace(message.text)
+        writing.retain(message.replyToText)
+        val accepted =
+            submitBotIo {
+                val saved =
+                    try {
+                        CodaBotStore.appendMessage(host, message)
+                    } finally {
+                        writing.clear()
+                    }
+                host.runOnUiThread { onSaved(saved) }
             }
+        if (!accepted) {
+            writing.clear()
+            onSaved(false)
         }
     }
 
@@ -324,10 +353,8 @@ internal class BotPageState(
         val text = input.trim()
         if (text.isEmpty()) return
         val quoted = pendingReply
-        clearReply()
         // 发送即进入 think：这些 manifest 里的 clip 名是 think，不是 thinking。
         pet.setActivity("think")
-        input = ""
         val message =
             CodaBotMessage(
                 fromUser = true,
@@ -339,13 +366,9 @@ internal class BotPageState(
         // 写盘失败要让用户知道：气泡照样显示，但这条不会留在历史里（#142）。
         // 落盘放后台：保存历史不能卡主线程，失败提示回到主线程再弹。
         addBubble(message)
-        Bg.run {
-            if (!CodaBotStore.appendMessage(host, message)) {
-                host.runOnUiThread { toast("消息未能保存到本地历史") }
-            }
-        }
+        saveMessage(message) { if (!it) toast("消息未能保存到本地历史") }
         val generation = runtimeGeneration
-        runtime?.send(text, message.replyToId, message.id) { error ->
+        runtime?.send(text, message.replyToId, message.id, message.replyToText) { error ->
             host.runOnUiThread {
                 // 页面关闭/重开或运行时重建后，迟到的错误回调不能打到新一代页面（OCR medium）。
                 if (generation != runtimeGeneration) return@runOnUiThread
@@ -353,15 +376,19 @@ internal class BotPageState(
                 toast(error)
             }
         }
+        clearReply()
+        input = ""
     }
 
     /** 长按一条消息：把它设为下一条消息的引用回复。 */
     fun quoteReply(message: CodaBotMessage) {
+        replyAttachments.replace(message.text)
         pendingReply = message
     }
 
     /** 取消引用回复。 */
     fun clearReply() {
+        replyAttachments.clear()
         pendingReply = null
     }
 
@@ -547,58 +574,52 @@ internal class BotPageState(
             .onFailure { toast("无法打开文件选择器") }
     }
 
-    /**
-     * 导入附件：拷贝放后台、限制大小、失败删半成品（#152）。
-     *
-     * 之前整个 openInputStream + copyTo 都在主线程，选个大文件就卡住界面；
-     * 失败时只弹一个 Toast，写了一半的临时文件还留在磁盘上。
-     */
+    /** 附件与页面代际绑定，不因运行时配置变化作废（#152）。 */
     fun importAttachment(uri: Uri) {
-        val dir = File(host.filesDir, "coda-bot/attachments").apply { mkdirs() }
-        val name = (uri.lastPathSegment ?: "attachment").substringAfterLast('/')
-        val target = File(dir, "${System.currentTimeMillis()}-$name")
-        // 不用 runtimeGeneration（OCR #824）：改人设/模型/密钥都会递增它，
-        // 拷贝在途时配置一变，成功拷完的文件被静默丢弃且永远留在磁盘。
-        // 用页面代际：只有 open()/close() 才递增（#152）。
+        val name = (uri.lastPathSegment ?: "attachment").substringAfterLast("/")
         val targetPage = pageGeneration
         toast("正在读取附件…")
-        Bg.run {
-            val outcome =
-                runCatching {
-                    // 先按 provider 报告的尺寸挡一道；拿不到尺寸时在拷贝过程中计数兜底。
-                    val declared = declaredSize(uri)
-                    if (declared > ATTACHMENT_MAX_BYTES) error("附件过大（上限 ${ATTACHMENT_MAX_BYTES / 1024 / 1024}MB）")
-                    val stream = host.contentResolver.openInputStream(uri) ?: error("无法读取文件")
-                    stream.use { source ->
-                        target.outputStream().use { sink ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            var total = 0L
-                            while (true) {
-                                val read = source.read(buffer)
-                                if (read <= 0) break
-                                total += read
-                                if (total > ATTACHMENT_MAX_BYTES) error("附件过大（上限 ${ATTACHMENT_MAX_BYTES / 1024 / 1024}MB）")
-                                sink.write(buffer, 0, read)
-                            }
+        val accepted =
+            submitBotIo {
+                val outcome =
+                    runCatching {
+                        CodaBotAttachments.copy(host, name, declaredSize(uri)) {
+                            host.contentResolver.openInputStream(uri) ?: error("无法读取文件")
                         }
                     }
-                }.onFailure {
-                    // 半成品必须删掉，否则会被后续逻辑当成有效附件读取。
-                    runCatching { if (target.exists()) target.delete() }
+                host.runOnUiThread {
+                    if (targetPage != pageGeneration) {
+                        outcome.onSuccess { target ->
+                            CodaBotAttachments.delivered(target)
+                            submitBotIo { target.delete() }
+                        }
+                        return@runOnUiThread
+                    }
+                    outcome
+                        .onSuccess { target ->
+                            input = input + (if (input.isBlank()) "" else "\n") + "请读取附件文件：${target.absolutePath}"
+                            CodaBotAttachments.delivered(target)
+                            toast("已附加：$name")
+                        }.onFailure { toast(it.message ?: "附件读取失败") }
                 }
-            host.runOnUiThread {
-                // 页面代际变了（关页/重开）：结果丢弃，拷完的文件不能孤儿在 attachments 里。
-                if (targetPage != pageGeneration) {
-                    runCatching { if (target.exists()) target.delete() }
-                    return@runOnUiThread
-                }
-                outcome
-                    .onSuccess {
-                        input = input + (if (input.isBlank()) "" else "\n") + "请读取附件文件：${target.absolutePath}"
-                        toast("已附加：$name")
-                    }.onFailure { toast(it.message ?: "附件读取失败") }
             }
-        }
+        if (!accepted) toast("后台繁忙，请稍后重试")
+    }
+
+    /** 只从确认按钮进入，始终重新核对引用。 */
+    fun clearUnusedAttachments() {
+        val targetPage = pageGeneration
+        val accepted =
+            submitBotIo {
+                val result = runCatching { CodaBotAttachments.clean(host, confirmed = true) }
+                host.runOnUiThread {
+                    if (targetPage != pageGeneration) return@runOnUiThread
+                    result
+                        .onSuccess { toast("已清理 $it 个未使用的附件副本") }
+                        .onFailure { toast(it.message ?: "附件清理失败") }
+                }
+            }
+        if (!accepted) toast("后台繁忙，请稍后重试")
     }
 
     /** 向 provider 问文件尺寸；问不到返回 -1，由拷贝时的计数兜底。 */
@@ -634,13 +655,5 @@ internal class BotPageState(
 
         /** 单次录音上限，到点自动结束并转写。 */
         private const val RECORDING_LIMIT_MS = 60_000L
-
-        /**
-         * 附件大小上限（#152）。
-         *
-         * 附件是给模型读的文本/文档，不是媒体库；超过这个尺寸直接拒绝，
-         * 免得把几百 MB 的视频整份拷进应用私有目录。
-         */
-        private const val ATTACHMENT_MAX_BYTES = 20L * 1024 * 1024
     }
 }

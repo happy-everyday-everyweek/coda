@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -156,7 +157,7 @@ fun CodaBotPage(
 
     Box(modifier.fillMaxSize().background(scheme.surface)) {
         Column(Modifier.fillMaxSize()) {
-            BotTopBar(profile = state.profile, onBack = onClose)
+            BotTopBar(profile = state.profile, onBack = onClose, onCleanup = state::clearUnusedAttachments)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val listState = rememberLazyListState()
                 // 新消息到达（scrollTick 自增）时滚到底；加载更早不触发，LazyColumn 按 key
@@ -210,12 +211,13 @@ fun CodaBotPage(
     }
 }
 
-/** 聊天页顶栏：只有返回与头像，逐层关系与工作台一致（抽屉 → 本页 → 抽屉）。 */
+/** 聊天页顶栏；清理只涉及本机未引用的副本，需再次确认。 */
 @Suppress("FunctionName") // Compose 约定：@Composable 组件函数用大驼峰命名。
 @Composable
 private fun BotTopBar(
     profile: CodaBotProfile,
     onBack: () -> Unit,
+    onCleanup: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     Row(
@@ -244,7 +246,34 @@ private fun BotTopBar(
             textAlign = TextAlign.Center,
             modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
         )
+        BotAttachmentCleanupButton(onCleanup)
     }
+}
+
+@Suppress("FunctionName")
+@Composable
+internal fun BotAttachmentCleanupButton(onCleanup: () -> Unit) {
+    var confirmCleanup by remember { mutableStateOf(false) }
+    if (confirmCleanup) {
+        AlertDialog(
+            onDismissRequest = { confirmCleanup = false },
+            title = { Text("清理未使用的附件？") },
+            text = {
+                Text(
+                    "附件副本上限为 100 MB 或 256 个。导入满 7 天的闲置副本会自动清理。\n\n" +
+                        "立即清理也会删除不足 7 天的闲置副本，不影响原文件、当前输入、使用中或本机聊天记录中的附件。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmCleanup = false
+                    onCleanup()
+                }) { Text("立即清理") }
+            },
+            dismissButton = { TextButton(onClick = { confirmCleanup = false }) { Text("取消") } },
+        )
+    }
+    TextButton(onClick = { confirmCleanup = true }) { Text("清理附件") }
 }
 
 /** 一条消息气泡：用户内容原样显示，Bot 回复按 Markdown 渲染；长按设为引用回复。 */
