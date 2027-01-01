@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -918,9 +919,19 @@ class ComposeCodaSheet(
                 // 吃光高度，正文的 weight(1f) 只能分到 0。切换时保持正文在同一个组合位置。
                 val panelModifier =
                     when {
-                        shortScreen -> Modifier.fillMaxSize().padding(top = topSafeDp).verticalScroll(rememberScrollState())
-                        layoutCompact -> Modifier.fillMaxWidth()
-                        else -> Modifier.fillMaxSize()
+                        shortScreen -> {
+                            // 滚动区在 AnimatedContent 外，单独按页隔离滚动位置，同页刷新时保留。
+                            val scroll = key(spec.navKey) { rememberScrollState() }
+                            Modifier.fillMaxSize().padding(top = topSafeDp).verticalScroll(scroll)
+                        }
+
+                        layoutCompact -> {
+                            Modifier.fillMaxWidth()
+                        }
+
+                        else -> {
+                            Modifier.fillMaxSize()
+                        }
                     }
                 Column(panelModifier) {
                     // 拖拽区：把手行 + 可选头部操作行。

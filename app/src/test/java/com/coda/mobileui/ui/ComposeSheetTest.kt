@@ -23,6 +23,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -544,6 +545,45 @@ class ComposeSheetTest {
             ComposeCodaSheet.panelHeightDp(1000f, 0f, compact = true) ==
                 androidx.compose.ui.unit.Dp.Unspecified,
         )
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h410dp-notnight-440dpi")
+    fun shortRegularSheetResetsScrollOnNavigationButNotRefresh() {
+        checkShortSheetNavigation(compact = false)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w360dp-h410dp-notnight-440dpi")
+    fun shortCompactSheetResetsScrollOnNavigationButNotRefresh() {
+        checkShortSheetNavigation(compact = true)
+    }
+
+    private fun checkShortSheetNavigation(compact: Boolean) {
+        val activity = launch()
+        val sheet = ComposeCodaSheet(activity)
+        if (compact) sheet.compact()
+        sheet.content { repeat(40) { Text("A $it") } }.show()
+        layout(activity)
+
+        val panel = composeRule.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+        val handle = composeRule.onNodeWithContentDescription("面板把手")
+
+        fun offset() = panel.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+
+        composeRule.onNodeWithText("A 30").performScrollTo().assertIsDisplayed()
+        handle.assertIsNotDisplayed()
+        val scrolled = offset()
+        assertTrue(scrolled > 0f)
+
+        sheet.refreshContent { repeat(40) { Text("更新 $it") } }
+        composeRule.onNodeWithText("更新 30").assertIsDisplayed()
+        assertEquals("同页刷新应保留滚动位置", scrolled, offset(), 0f)
+
+        sheet.navigate { content { repeat(40) { Text("B $it") } } }
+        assertEquals("换页应从顶部开始", 0f, offset(), 0f)
+        handle.assertIsDisplayed()
+        composeRule.onNodeWithText("B 0").assertIsDisplayed()
     }
 
     @Test
