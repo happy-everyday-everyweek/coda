@@ -1,8 +1,14 @@
 package com.coda.mobileui.workspace
 
+import android.app.ActivityManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.Parcel
+import com.coda.mobileui.core.BackupCategory
+import com.coda.mobileui.core.BackupRollback
+import com.coda.mobileui.core.BackupTransaction
+import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.Workspaces
 import org.json.JSONObject
 import org.junit.After
@@ -23,10 +29,16 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.android.util.concurrent.PausedExecutorService
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAppTask
 import org.robolectric.shadows.ShadowToast
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -136,6 +148,142 @@ class WorkspaceRecoveryTest {
         assertEquals("GBK", restored.getString("charset"))
         assertEquals(2, restored.getInt("start"))
         assertEquals(9, restored.getInt("end"))
+    }
+
+    @Test
+    fun anotherWorkspaceWithoutSavedStateCannotPruneOrExportAnOlderLiveDraft() {
+        launch()
+        deliver()
+        draft("first.txt", 55_000)
+        val first = save()
+        val snapshot = File(directory, "${first.getString("workspace_recovery")}.json")
+        assertTrue(snapshot.setLastModified(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(8)))
+        val task = ShadowAppTask.newInstance()
+        shadowOf(task).setTaskInfo(ActivityManager.RecentTaskInfo().apply { taskId = host.taskId })
+        shadowOf(checkNotNull(host.getSystemService(ActivityManager::class.java))).setAppTasks(listOf(task))
+
+        // 第二个实例是全新入口，既没有第一个实例的 Bundle，也没有它的 ViewModel。
+        val peer = Robolectric.buildActivity(WorkspaceActivity::class.java, WorkspaceActivity.intent(host, folder.newFolder().absolutePath))
+        val io = PausedExecutorService()
+        ReflectionHelpers.setField(peer.get(), "workspaceIo", io)
+        ReflectionHelpers.setField(peer.get(), "worker", PausedExecutorService())
+        ReflectionHelpers.setField(peer.get(), "envState", 1)
+        peer.create().start().resume()
+        try {
+            io.runAll()
+            assertTrue(snapshot.isFile)
+            peer.get().openReadOnlyEditor("second", "second-private-body".repeat(6_000))
+            val second = Bundle().also { peer.saveInstanceState(it) }
+            val other = File(directory, "${second.getString("workspace_recovery")}.json")
+            assertTrue(other.isFile && other != snapshot)
+            val allowed = File(host.noBackupFilesDir, "allowed").apply { writeText("public") }
+            val archive = folder.newFile("peer.zip")
+            DataBackup.export(peer.get(), Uri.fromFile(archive), setOf(BackupCategory.NO_BACKUP))
+            ZipFile(archive).use { zip ->
+                assertNotNull(zip.getEntry("no-backup/${allowed.name}"))
+                for (entry in zip.entries()) {
+                    assertFalse(entry.name.contains("workspace-recovery"))
+                    val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                    assertFalse(text.contains("改改") || text.contains("second-private-body"))
+                }
+            }
+            peer.get().closePage(checkNotNull(peer.get().activePage()))
+            peer.saveInstanceState(Bundle())
+            io.runAll()
+            assertFalse(other.exists())
+            assertTrue(snapshot.isFile)
+            restart(first)
+            val restored = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
+            assertEquals("改".repeat(55_000), restored.getString("text"))
+        } finally {
+            peer.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun pruneRequiresEvidenceOfTaskRemovalAndStillReadsTheOriginalSnapshotFormat() {
+        launch()
+        val recovery = WorkspaceRecovery(folder.root)
+        val expired = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(8)
+        val index = UUID.randomUUID().toString()
+        val oldIndex = UUID.randomUUID().toString()
+        val file = File(folder.root, "$index.json")
+        recovery.write(index, Bundle().apply { putString("tabs", "[]") }, taskId = 28)
+        assertTrue(file.setLastModified(expired))
+        val legacy = File(folder.root, "$oldIndex.json")
+        legacy.writeText("""{"version":1,"snapshot":{"tabs":"[]"}}""")
+        assertTrue(legacy.setLastModified(expired))
+        val temp = File.createTempFile("draft-", ".tmp", folder.root)
+        assertTrue(temp.setLastModified(expired))
+        recovery.prune(null) { error("task service unavailable") }
+        assertFalse(temp.exists())
+        assertTrue(file.exists())
+        recovery.prune(null) { setOf(28, 33) }
+        assertTrue(file.exists())
+        recovery.prune(index) { setOf(33) }
+        assertTrue(file.exists())
+        recovery.prune(null) { setOf(33) }
+        assertFalse(file.exists())
+        assertEquals("[]", recovery.read(oldIndex).getString("tabs"))
+    }
+
+    @Test
+    fun draftRestorationDoesNotWaitForLinuxAndQueuedEnvironmentWorkSeesTheRollback() {
+        launch()
+        deliver()
+        draft("pending.txt", 55_000)
+        val saved = save()
+        assertTrue(
+            host.env.install({}, {
+                val shell = File(host.env.rootfs, "bin/sh")
+                shell.parentFile!!.mkdirs()
+                shell.writeText("shell")
+            }) { true },
+        )
+        val sentinel = File(host.noBackupFilesDir, "sentinel").apply { writeText("original") }
+        assertTrue(BackupRollback.create(host, setOf(BackupCategory.NO_BACKUP)) is BackupRollback.Outcome.Created)
+        sentinel.writeText("partial")
+        val lockHeld = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val blocker =
+                pool.submit {
+                    BackupTransaction.withActiveProcess {
+                        lockHeld.countDown()
+                        check(release.await(30, TimeUnit.SECONDS))
+                    }
+                }
+            assertTrue(lockHeld.await(30, TimeUnit.SECONDS))
+            restart(saved, deliverNow = false)
+            val restored = Bundle().also { (host.activePage() as EditorPage).saveEditorDraft(it) }
+            assertEquals("改".repeat(55_000), restored.getString("text"))
+            ReflectionHelpers.setField(host, "envState", 0)
+            var seen: String? = null
+            host.ensureEnv { ready ->
+                assertTrue(ready)
+                host.background({
+                    check(BackupTransaction.gate.isHeldByCurrentThread)
+                    sentinel.readText()
+                }, { seen = it })
+            }
+            val install = pool.submit { worker.runAll() }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (!BackupTransaction.gate.hasQueuedThreads() && !install.isDone && System.nanoTime() < deadline) Thread.yield()
+            assertTrue(BackupTransaction.gate.hasQueuedThreads())
+            assertEquals("partial", sentinel.readText())
+            release.countDown()
+            blocker.get(30, TimeUnit.SECONDS)
+            install.get(30, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            deliver()
+            assertEquals("original", seen)
+            assertFalse(BackupRollback.isPendingRetryable(host))
+            assertTrue(BackupTransaction.tryRun { })
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
     }
 
     @Test

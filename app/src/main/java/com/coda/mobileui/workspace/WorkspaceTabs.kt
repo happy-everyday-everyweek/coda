@@ -266,6 +266,7 @@ internal class WorkspaceRecovery(
     fun write(
         index: String,
         snapshot: Bundle,
+        taskId: Int,
     ) {
         check(directory.isDirectory || directory.mkdirs())
         val target = file(index)
@@ -277,6 +278,8 @@ internal class WorkspaceRecovery(
                     .beginObject()
                     .name("version")
                     .value(VERSION.toLong())
+                    .name("task")
+                    .value(taskId.toLong())
                     .name("snapshot")
                 writer.writeState(snapshot)
                 writer.endObject()
@@ -291,14 +294,24 @@ internal class WorkspaceRecovery(
 
     fun read(index: String): Bundle =
         JsonReader(file(index).bufferedReader()).use { reader ->
-            reader.beginObject()
-            require(reader.nextName() == "version" && reader.nextInt() == VERSION)
-            require(reader.nextName() == "snapshot")
+            reader.readHeader()
             val result = reader.readState()
             reader.endObject()
             require(reader.peek() == JsonToken.END_DOCUMENT)
             result
         }
+
+    // 旧快照没有 task，仍可正常恢复。清理时只需读文件头，不展开草稿正文。
+    private fun JsonReader.readHeader(): Int? {
+        beginObject()
+        require(nextName() == "version" && nextInt() == VERSION)
+        val name = nextName()
+        if (name == "snapshot") return null
+        require(name == "task")
+        val owner = nextInt()
+        require(nextName() == "snapshot")
+        return owner
+    }
 
     @Suppress("DEPRECATION")
     private fun JsonWriter.writeState(state: Bundle) {
@@ -355,11 +368,23 @@ internal class WorkspaceRecovery(
         file(index).delete()
     }
 
-    /** 用户直接划掉任务或写盘中进程被杀，不一定会有 finishing 回调。 */
-    fun prune(keep: String?) {
+    /** 单个新实例没有索引，不代表其他任务已消失。仅清理过期临时件和已知任务被移除的世代。 */
+    fun prune(
+        keep: String?,
+        liveTasks: () -> Set<Int>,
+    ) {
         val cutoff = System.currentTimeMillis() - MAX_AGE_MS
-        directory.listFiles()?.forEach {
-            if (it.name != "$keep.json" && it.lastModified() < cutoff) it.delete()
+        val tasks by lazy { runCatching(liveTasks).getOrNull() }
+        for (file in directory.listFiles().orEmpty()) {
+            if (file.name == "$keep.json" || file.lastModified() >= cutoff) continue
+            if (file.name.startsWith("draft-") && file.extension == "tmp") {
+                file.delete()
+                continue
+            }
+            if (file.extension != "json") continue
+            val owner = runCatching { JsonReader(file.bufferedReader()).use { it.readHeader() } }.getOrNull() ?: continue
+            val live = tasks ?: continue
+            if (owner >= 0 && live.isNotEmpty() && owner !in live) file.delete()
         }
     }
 }

@@ -1,7 +1,9 @@
 package com.coda.mobileui.workspace
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -84,6 +86,7 @@ import com.coda.mobileui.BaseActivity
 import com.coda.mobileui.R
 import com.coda.mobileui.bottomSafeInsetPx
 import com.coda.mobileui.core.AppLog
+import com.coda.mobileui.core.BackupCategory
 import com.coda.mobileui.core.BackupTransaction
 import com.coda.mobileui.core.LinuxEnv
 import com.coda.mobileui.core.Workspaces
@@ -211,7 +214,7 @@ class WorkspaceActivity : BaseActivity() {
 
     private val tabs = mutableStateListOf<OpenTab>()
     private val recreation by viewModels<WorkspaceRecreation>()
-    private val recovery by lazy { WorkspaceRecovery(File(noBackupFilesDir, "workspace-recovery")) }
+    private val recovery by lazy { WorkspaceRecovery(File(noBackupFilesDir, BackupCategory.WORKSPACE_RECOVERY_DIR)) }
     private var recoveryIndex: String? = null
     private val history = ArrayDeque<String>()
     private val ahead = ArrayDeque<String>()
@@ -277,7 +280,7 @@ class WorkspaceActivity : BaseActivity() {
         setCodaContent { backdrop -> WorkspaceScreen(backdrop) }
         recoveryIndex = savedInstanceState?.getString(STATE_RECOVERY)
         val keep = recoveryIndex
-        workspaceIo.execute { runCatching { recovery.prune(keep) } }
+        workspaceIo.execute { runCatching { recovery.prune(keep, ::workspaceTaskIds) } }
         if (savedInstanceState == null || !restoreSnapshot(savedInstanceState)) {
             restoreTabs(savedInstanceState?.getString(STATE_ACTIVE))
         }
@@ -367,12 +370,25 @@ class WorkspaceActivity : BaseActivity() {
         outState.putString(STATE_RECOVERY, index)
         try {
             // 这里是进程被回收前最后的同步交接点。排在普通 workspace.json 后面会留下空索引。
-            recovery.write(index, snapshot)
+            recovery.write(index, snapshot, taskId)
             replaceRecovery(index)
         } catch (e: Exception) {
             AppLog.w(tag, "草稿恢复文件保存失败：${e.javaClass.simpleName}")
             toast("草稿未能保存到恢复文件，进程终止后可能丢失，请手动保存")
         }
+    }
+
+    // 只在后台发现过期快照时查询。即使进程被杀，最近任务仍可能分别持有各自的 Bundle。
+    @Suppress("DEPRECATION")
+    private fun workspaceTaskIds(): Set<Int> {
+        val manager = checkNotNull(getSystemService(ActivityManager::class.java))
+        val tasks =
+            manager.appTasks.mapTo(mutableSetOf()) {
+                val info = it.taskInfo
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.taskId else info.persistentId
+            }
+        check(taskId in tasks && tasks.all { it >= 0 })
+        return tasks
     }
 
     private fun replaceRecovery(index: String?) {
