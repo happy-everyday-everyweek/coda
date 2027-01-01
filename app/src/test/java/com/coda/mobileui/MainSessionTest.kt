@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.Parcel
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -82,6 +83,8 @@ class MainSessionTest {
     val rule = createAndroidComposeRule<ComponentActivity>()
 
     private val singleton = ZController::class.java.getDeclaredField("instance").apply { isAccessible = true }
+    private val settings = SettingsStore::class.java.getDeclaredField("instance").apply { isAccessible = true }
+    private val cachedRoot = Workspaces::class.java.getDeclaredField("cachedRoot").apply { isAccessible = true }
     private var previous: Any? = null
     private lateinit var activity: ActivityController<MainActivity>
     private val host get() = activity.get()
@@ -120,6 +123,9 @@ class MainSessionTest {
     @After
     fun tearDown() {
         activity.close()
+        // Robolectric 会复用单例；慢盘替身和本用例选择的目录不能泄漏给下一个 Application。
+        settings.set(null, null)
+        cachedRoot.set(null, null)
         AutomationScheduler.stop()
         singleton.set(null, previous)
     }
@@ -1065,10 +1071,7 @@ class MainSessionTest {
         host.newChat()
         val app = host.applicationContext
         // Robolectric 会复用进程内单例，回滚点和冷启动快照必须来自本用例的 Application。
-        SettingsStore::class.java.getDeclaredField("instance").apply {
-            isAccessible = true
-            set(null, null)
-        }
+        settings.set(null, null)
         val original = File(app.cacheDir, "A").apply { mkdirs() }
         val transient = File(app.cacheDir, "B").apply { mkdirs() }
         val entered = CountDownLatch(1)
@@ -1115,6 +1118,173 @@ class MainSessionTest {
         return requireNotNull(shadowOf(host).nextStartedActivity)
     }
 
+    private fun withMigrationLocked(checkOpen: () -> Unit) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slow =
+            object : File(host.cacheDir, "migration") {
+                override fun isDirectory(): Boolean {
+                    entered.countDown()
+                    return release.await(10, TimeUnit.SECONDS)
+                }
+
+                override fun canWrite() = true
+            }
+        cachedRoot.set(Workspaces, slow)
+        val migration = java.util.concurrent.FutureTask { Workspaces.root(host.applicationContext) }
+        Thread(migration).start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            checkOpen()
+            var frame = false
+            Choreographer.getInstance().postFrameCallback { frame = true }
+            main.idleFor(Duration.ofMillis(32))
+            assertTrue(frame)
+            assertFalse(migration.isDone)
+        } finally {
+            release.countDown()
+            assertEquals(slow, migration.get(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun awaitRuns(
+        path: String,
+        previous: Int,
+    ): JSONObject {
+        rule.waitUntil(5_000) {
+            main.idle()
+            calls("workflows/runs").size > previous
+        }
+        val request = calls("workflows/runs").last()
+        assertEquals(20, request.getJSONObject("params").getInt("limit"))
+        val workspace = request.getJSONObject("params").getJSONObject("workspace")
+        assertEquals(path, workspace.getString("workspacePath"))
+        assertEquals(path, workspace.getString("workspaceKey"))
+        return request
+    }
+
+    private fun runs(id: String) = JSONObject().put("runs", JSONArray().put(JSONObject().put("runId", id)))
+
+    @Test
+    fun workflowExplicitOpenAndHistoryKeepMainResponsiveDuringMigration() {
+        withMigrationLocked {
+            for (nonempty in listOf(false, true)) {
+                val previous = calls("workflows/runs").size
+                var opened = false
+                host.zc.openSession("A") { opened = it }
+                reply("session/read", if (nonempty) history(1, "loaded") else snapshot("A"))
+                rule.waitUntil(5_000) {
+                    main.idle()
+                    opened
+                }
+                if (nonempty) awaitText("loaded")
+                awaitRuns("/workspace/A", previous)
+            }
+        }
+    }
+
+    @Test
+    fun workflowCreateKeepsOverrideWhenSnapshotsAndAnOlderListOmitTheNewWorkspace() {
+        host.newChat()
+        withMigrationLocked {
+            val previous = calls("workflows/runs").size
+            var opened = false
+            val target = "/workspace/override"
+            host.zc.refreshSessions(null)
+            val oldList = calls("session/list").last().get("id")
+            host.zc.newSession(workspaceOverride = target) { ok, _ -> opened = ok }
+            val sparse = snapshot("created").apply { getJSONObject("session").remove("workspace") }
+            reply("session/create", sparse)
+            reply("session/list", JSONObject().put("sessions", JSONArray()), id = oldList)
+            reply("session/read", sparse)
+            assertTrue(opened)
+            assertEquals(target, host.ui.composerWorkspace)
+            awaitRuns(target, previous)
+        }
+    }
+
+    @Test
+    fun workflowAutoReopenRejectsLateRunsAcrossSwitchAndNewerRefresh() {
+        val runtime = host.zc.runtime
+        val process =
+            object : Process() {
+                override fun isAlive() = true
+
+                override fun getOutputStream() = wire
+
+                override fun getInputStream() = byteArrayOf().inputStream()
+
+                override fun getErrorStream() = byteArrayOf().inputStream()
+
+                override fun waitFor() = 0
+
+                override fun exitValue() = 0
+
+                override fun destroy() = Unit
+            }
+        CoreRuntime::class.java.getDeclaredField("process").apply {
+            isAccessible = true
+            set(runtime, process)
+        }
+        CoreRuntime::class.java.getDeclaredField("starting").apply {
+            isAccessible = true
+            setBoolean(runtime, false)
+        }
+        withMigrationLocked {
+            val before = calls("workflows/runs").size
+            checkNotNull(runtime.events).onExit(1)
+            main.idleFor(Duration.ofMillis(1_200))
+            assertEquals("A", params("session/read").getString("sessionId"))
+            assertEquals("desktop-continuous", params("session/read").getString("deliveryKind"))
+            subscribe("A")
+            val a = awaitRuns("/workspace/A", before)
+            val count = calls("workflows/runs").size
+            open("B")
+            val b = awaitRuns("/workspace/B", count)
+            host.zc.refreshWorkflowRuns()
+            val latest = awaitRuns("/workspace/B", count + 1)
+            reply("workflows/runs", runs("new"), id = latest.get("id"))
+            rule.waitUntil(5_000) {
+                main.idle()
+                host.zc.workflowRuns.isNotEmpty()
+            }
+            reply("workflows/runs", runs("older"), id = b.get("id"))
+            reply("workflows/runs", runs("retired"), id = a.get("id"))
+            assertEquals(listOf("new"), host.zc.workflowRuns.map { it.runId })
+        }
+    }
+
+    @Test
+    fun workflowDefaultRefreshIsCoalescedAndSelectionFencesLateResponse() {
+        host.newChat()
+        val count = calls("workflows/runs").size
+        withMigrationLocked {
+            repeat(32) { host.zc.refreshWorkflowRuns() }
+            assertEquals(count, calls("workflows/runs").size)
+        }
+        val pending = awaitRuns(File(host.cacheDir, "migration").absolutePath, count)
+        assertEquals(count + 1, calls("workflows/runs").size)
+        val field = ZController::class.java.getDeclaredField("workflowRequest").apply { isAccessible = true }
+        val oldRequest = field.get(host.zc) as kotlinx.coroutines.Job
+        Workspaces.select(host, host.filesDir.absolutePath)
+        reply("workflows/runs", runs("old"), id = pending.get("id"))
+        rule.waitUntil(5_000) {
+            main.idle()
+            oldRequest.isCompleted
+        }
+        assertTrue(host.zc.workflowRuns.isEmpty())
+        host.zc.refreshWorkflowRuns()
+        val latest = awaitRuns(host.filesDir.absolutePath, count + 1)
+        reply("workflows/runs", runs("default"), id = latest.get("id"))
+        rule.waitUntil(5_000) {
+            main.idle()
+            val list = host.zc.workflowRuns
+            list.singleOrNull()?.runId == "default"
+        }
+        open("B")
+        assertTrue(host.zc.workflowRuns.isEmpty())
+    }
+
     private fun withSlowWorkspace(whileChecking: () -> Unit) {
         activity.resume()
         host.newChat()
@@ -1131,10 +1301,7 @@ class MainSessionTest {
 
                 override fun canWrite() = true
             }
-        Workspaces::class.java.getDeclaredField("cachedRoot").apply {
-            isAccessible = true
-            set(Workspaces, slow)
-        }
+        cachedRoot.set(Workspaces, slow)
         val completed = CountDownLatch(1)
         try {
             host.openWorkspace()

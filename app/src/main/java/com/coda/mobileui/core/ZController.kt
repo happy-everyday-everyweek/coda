@@ -4,6 +4,14 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -12,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 enum class ImportSessionOutcome { CREATED, FAILED_NOT_SENT, OUTCOME_UNKNOWN }
 
@@ -268,6 +277,7 @@ class ZController private constructor(
         var sequence = 0L
         var rosterSequence = 0L
         var reboundWorkspace: String? = null
+        var workspace: String? = null
         val live = linkedMapOf<String, ZMessage>()
         val stream = StreamProjection()
         var malformedTurn = -1L
@@ -764,12 +774,16 @@ class ZController private constructor(
                 }
             val m = ZParse.parseModeFromSnapshot(root)
             // 读盘和解析可能跨过改绑；即使新列表已确认，旧租约携带的快照仍不能反写旧根。
+            val owner = subscriptionLease?.takeIf { it.sessionId == sid }
+            val idx = sessions.indexOfFirst { it.id == sid }
             val workspace =
-                pendingBindings[sid] ?: subscriptionLease?.takeIf { it.sessionId == sid }?.reboundWorkspace
-                    ?: (session?.optJSONObject("workspace")?.opt("workspacePath") as? String)
+                pendingBindings[sid] ?: owner?.reboundWorkspace
+                    ?: (session?.optJSONObject("workspace")?.opt("workspacePath") as? String)?.takeIf(String::isNotBlank)
+                    ?: sessions.getOrNull(idx)?.workspacePath?.takeIf(String::isNotBlank)
+                    ?: owner?.workspace
+            owner?.workspace = workspace
             // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
             // 容器里拿到的旧快照不会被原地改掉。
-            val idx = sessions.indexOfFirst { it.id == sid }
             if (idx < 0) {
                 sessions.add(0, ZSessionInfo(sid, title ?: "", status, m, System.currentTimeMillis(), workspace, null))
             } else {
@@ -779,7 +793,7 @@ class ZController private constructor(
                         title = title ?: info.title,
                         status = if (status.isNotEmpty()) status else info.status,
                         mode = if (m.isNotEmpty()) m else info.mode,
-                        workspacePath = workspace?.takeIf { it.isNotBlank() } ?: info.workspacePath,
+                        workspacePath = workspace,
                         updatedAt = System.currentTimeMillis(),
                     )
             }
@@ -894,13 +908,15 @@ class ZController private constructor(
     }
 
     private fun releaseSubscriptionOwner(owner: SubscriptionLease? = subscriptionLease) {
-        if (owner == null) return
+        // 空白草稿也可能有默认工作区的摘要，不得带到下一个订阅。
+        if (owner == null) return clearWorkflowRequest()
         owner.scheduled?.let(main::removeCallbacks)
         owner.pending = null
         owner.live.clear()
         owner.stream.reset()
         if (subscriptionLease !== owner) return
         subscriptionLease = null
+        clearWorkflowRequest()
         failAttachmentFlights()
     }
 
@@ -1284,20 +1300,62 @@ class ZController private constructor(
         }
     }
 
-    /** 拉取当前工作区的工作流运行摘要（workflows/runs）。 */
+    // 主线程换票；只保留最新一份准备/请求，取消 RPC 不会取消其他调用共享的根目录迁移。
+    private val workflowScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var workflowRequest: Job? = null
+    private var workflowSequence = 0L
+
+    private fun clearWorkflowRequest() {
+        workflowSequence++
+        workflowRequest?.cancel()
+        workflowRequest = null
+        workflowRuns = emptyList()
+    }
+
+    /** 所有调用点（包括订阅回调和重启恢复）都不能同步探测目录或等迁移锁。 */
     fun refreshWorkflowRuns() {
-        val params =
-            JSONObject()
-                .put("workspace", workspaceRef())
-                .put("limit", 20)
-        runtime.call("workflows/runs", params) { ok, body ->
-            if (ok) {
-                val list = ZWorkflowKit.parseWorkflowRuns(body)
-                post {
-                    workflowRuns = list
-                    for (l in listeners) l.onStateChanged()
+        post {
+            val owner = subscriptionLease
+            if (owner != null && (!owner.ready || !owns(owner))) return@post
+            val token = switchGuard.currentToken()
+            val generation = runtime.generation
+            val rootGeneration = Workspaces.rootGeneration
+            val serial = ++workflowSequence
+            workflowRequest?.cancel()
+
+            fun boundRoot() = owner?.let { sessionWorkspace(it.sessionId)?.takeIf(String::isNotBlank) ?: it.workspace }
+            val bound = boundRoot()
+
+            fun current() =
+                serial == workflowSequence && generation == runtime.generation && switchGuard.isCurrent(token) &&
+                    subscriptionLease === owner && bound == boundRoot() && rootGeneration == Workspaces.rootGeneration
+
+            workflowRequest =
+                workflowScope.launch {
+                    try {
+                        val params =
+                            withContext(Dispatchers.Default) {
+                                val path = bound ?: Workspaces.resolve(app).absolutePath
+                                val workspace = JSONObject().put("workspacePath", path).put("workspaceKey", path)
+                                JSONObject().put("workspace", workspace).put("limit", 20)
+                            }
+                        if (!current() || (bound == null && Workspaces.storageError != null)) return@launch
+                        val body =
+                            suspendCancellableCoroutine<JSONObject?> { result ->
+                                val handle = runtime.call("workflows/runs", params) { ok, reply -> result.resume(reply.takeIf { ok }) }
+                                result.invokeOnCancellation { handle.cancel() }
+                            } ?: return@launch
+                        if (!current()) return@launch
+                        val list = withContext(Dispatchers.Default) { ZWorkflowKit.parseWorkflowRuns(body) }
+                        if (!current()) return@launch
+                        workflowRuns = list
+                        notif { onStateChanged() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.w("Workflow", "运行摘要刷新失败：${e.message}")
+                    }
                 }
-            }
         }
     }
 
@@ -2310,6 +2368,8 @@ class ZController private constructor(
         }
         val owner = SubscriptionLease(sessionId, token, runtime.generation)
         owner.reboundWorkspace = pendingBindings[sessionId]
+        // create/read 可能均省略目录，且旧列表可能在 read 返回前移除新会话。
+        owner.workspace = sessionWorkspace(sessionId)?.takeIf(String::isNotBlank)
         // read 可能先开启事件投递、后应答；解析完再按响应的水位消费这段事件。
         subscriptionLease = owner
         val params = readParams(sessionId)
@@ -2400,12 +2460,6 @@ class ZController private constructor(
         }
     }
 
-    /** 统一的 workspace 引用（对齐桌面端 buildWorkspaceRef）。 */
-    private fun workspaceRef(): JSONObject {
-        val wp = workspacePath()
-        return JSONObject().put("workspacePath", wp).put("workspaceKey", wp)
-    }
-
     /**
      * 变更会话所属的工作区。工作区是会话的附属产物，改绑只改会话的归属字段，不新建工作区实体。
      *
@@ -2450,7 +2504,11 @@ class ZController private constructor(
             post {
                 bindingVersion++
                 pendingBindings[sessionId] = path
-                subscriptionLease?.takeIf { it.sessionId == sessionId }?.reboundWorkspace = path
+                subscriptionLease?.takeIf { it.sessionId == sessionId }?.let { owner ->
+                    owner.reboundWorkspace = path
+                    owner.workspace = path
+                    clearWorkflowRequest()
+                }
                 val index = sessions.indexOfFirst { it.id == sessionId }
                 if (index >= 0) sessions[index] = sessions[index].copy(workspacePath = path)
                 cacheSessions(sessionSnapshot())

@@ -64,6 +64,7 @@ object Workspaces {
     private var flight: Deferred<File>? = null
     private var recovery: Deferred<Unit>? = null
     private var selection = 0L
+    internal val rootGeneration: Long get() = synchronized(flightLock) { selection }
     private var cachedRoot: File? = null
 
     // 复用核心和服务的恢复门。只允许后台等待，且必须先取门再取迁移锁；回滚自身会调用 root。

@@ -1574,7 +1574,7 @@ class MainActivity : BaseActivity() {
                 ZController.WorkflowWatcher { changed ->
                     if (changed == runId) {
                         // 阶段/子智能体是快照数据，需要重新取一次花名册；取回来由主流程重画卡片。
-                        Bg.run { zc.refreshWorkflowRuns() }
+                        zc.refreshWorkflowRuns()
                         revision.bump()
                     }
                 }
