@@ -11,6 +11,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ImportSessionOutcome { CREATED, FAILED_NOT_SENT, OUTCOME_UNKNOWN }
 
@@ -128,6 +129,15 @@ class ZController private constructor(
         private set
     var currentSessionId: String? = null
         private set
+
+    // 改绑确认是目录的权威来源，不依赖下一页列表一定存在。只在主线程读写，列表确认后释放。
+    private val pendingBindings = mutableMapOf<String, String>()
+    private val rebinding = mutableSetOf<String>()
+
+    @Volatile
+    private var bindingVersion = 0L
+
+    internal fun sessionWorkspace(id: String): String? = pendingBindings[id] ?: sessions.firstOrNull { it.id == id }?.workspacePath
 
     /** 会话切换代际：旧会话的迟到回调据此丢弃，避免把界面切回上一个会话。 */
     private val switchGuard = SessionSwitchGuard()
@@ -257,6 +267,7 @@ class ZController private constructor(
         var refreshAgain = false
         var sequence = 0L
         var rosterSequence = 0L
+        var reboundWorkspace: String? = null
         val live = linkedMapOf<String, ZMessage>()
         val stream = StreamProjection()
         var malformedTurn = -1L
@@ -752,7 +763,10 @@ class ZController private constructor(
                     ""
                 }
             val m = ZParse.parseModeFromSnapshot(root)
-            val workspace = session?.optJSONObject("workspace")?.opt("workspacePath") as? String
+            // 读盘和解析可能跨过改绑；即使新列表已确认，旧租约携带的快照仍不能反写旧根。
+            val workspace =
+                pendingBindings[sid] ?: subscriptionLease?.takeIf { it.sessionId == sid }?.reboundWorkspace
+                    ?: (session?.optJSONObject("workspace")?.opt("workspacePath") as? String)
             // 列表项不可变（OCR #948）：更新时用 copy 整体替换，读方在写时复制
             // 容器里拿到的旧快照不会被原地改掉。
             val idx = sessions.indexOfFirst { it.id == sid }
@@ -1579,20 +1593,43 @@ class ZController private constructor(
         return true
     }
 
+    // 列表和改绑共用一个保存入口；目录创建、序列化留在后台，排队期间只保留最后一份。
+    private val cacheSnapshot = AtomicReference<List<ZSessionInfo>?>()
+
+    private fun cacheSessions(list: List<ZSessionInfo>) {
+        if (cacheSnapshot.getAndSet(list) == null) {
+            SessionCache.readIo.execute {
+                cacheSnapshot.getAndSet(null)?.let { SessionCache.saveSessions(app, it) }
+            }
+        }
+    }
+
     fun refreshSessions(cb: ((Boolean) -> Unit)?) {
         // session/list 的 workspace 是精确过滤器，传默认目录会排除自选和临时工作区。
         val generation = runtime.generation
+        val version = bindingVersion
         val params = JSONObject().put("includeArchived", false)
         runtime.call("session/list", params) { ok, body ->
-            if (generation != runtime.generation) {
+            if (generation != runtime.generation || version != bindingVersion) {
                 cb?.invoke(false)
                 return@call
             }
             if (ok) {
-                val list = ZParse.parseSessionInfos(body)
-                // 列表只证明内核在线；当前缓存会话要等自己的 live read 成功才能写。
-                SessionCache.saveSessions(app, list)
+                val parsed = ZParse.parseSessionInfos(body)
                 post {
+                    if (generation != runtime.generation || version != bindingVersion) return@post
+                    val list =
+                        parsed.map { info ->
+                            val bound = pendingBindings[info.id] ?: return@map info
+                            if (bound == info.workspacePath) {
+                                pendingBindings.remove(info.id)
+                                bindingVersion++
+                                info
+                            } else {
+                                info.copy(workspacePath = bound)
+                            }
+                        }
+                    cacheSessions(list)
                     // 实时数据已到（哪怕是合法的空列表）：晚到的缓存不得再覆盖（#775）。
                     liveSessionsLoaded = true
                     val firstOnline = onlineGeneration != generation
@@ -2272,6 +2309,7 @@ class ZController private constructor(
             return
         }
         val owner = SubscriptionLease(sessionId, token, runtime.generation)
+        owner.reboundWorkspace = pendingBindings[sessionId]
         // read 可能先开启事件投递、后应答；解析完再按响应的水位消费这段事件。
         subscriptionLease = owner
         val params = readParams(sessionId)
@@ -2385,21 +2423,43 @@ class ZController private constructor(
             cb?.invoke(false, "工作区路径为空")
             return
         }
+        if (sessionId !in pendingBindings && pendingBindings.size + rebinding.size >= 128) {
+            cb?.invoke(false, "尚有过多工作区改绑未获列表确认，请刷新后重试")
+            return
+        }
         val params =
             JSONObject()
                 .put("sessionId", sessionId)
                 .put("workspace", JSONObject().put("workspacePath", path).put("workspaceKey", path))
+        if (!rebinding.add(sessionId)) {
+            cb?.invoke(false, "该会话正在改绑，请稍后重试")
+            return
+        }
         runtime.call("session/rebindWorkspace", params) { ok, body ->
+            rebinding.remove(sessionId)
             if (!ok) {
                 post { cb?.invoke(false, errMsg(body)) }
                 return@call
             }
             val closedActive = body.optBoolean("closedActiveSession", false)
+            val session = body.optJSONObject("session")
+            if (session != null && session.optString("sessionId", sessionId) != sessionId) {
+                post { cb?.invoke(false, "改绑返回的会话不匹配") }
+                return@call
+            }
             post {
-                if (closedActive && currentSessionId == sessionId) {
-                    releaseSubscriptionOwner()
-                    currentSessionId = null
+                bindingVersion++
+                pendingBindings[sessionId] = path
+                subscriptionLease?.takeIf { it.sessionId == sessionId }?.reboundWorkspace = path
+                val index = sessions.indexOfFirst { it.id == sessionId }
+                if (index >= 0) sessions[index] = sessions[index].copy(workspacePath = path)
+                cacheSessions(sessionSnapshot())
+                if (closedActive) {
+                    subscriptionLease?.takeIf { it.sessionId == sessionId }?.let(::releaseSubscriptionOwner)
+                    if (interruptedSession?.sessionId == sessionId) interruptedSession = null
+                    if (currentSessionId == sessionId) currentSessionId = null
                 }
+                notif { onStateChanged() }
                 refreshSessions(null)
                 cb?.invoke(true, if (closedActive) "closed" else "ok")
             }

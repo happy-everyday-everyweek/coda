@@ -1017,6 +1017,45 @@ class MainSessionTest {
         assertEquals(3, params("session/send").getInt("expectedRevision"))
     }
 
+    @Test
+    fun workspaceRebindUpdatesDraftBeforeSlowOrFailedRefreshAndRejectsOldFrames() {
+        host.zc.refreshSessions(null)
+        val oldList = calls("session/list").last().get("id")
+        host.zc.openSession("A", null)
+        val oldRead = calls("session/read").last().get("id")
+        var delivered: String? = null
+        host.zc.rebindSessionWorkspace("A", "/workspace/Y") { ok, _ ->
+            assertTrue(ok)
+            delivered = host.ui.composerWorkspace
+        }
+        reply("session/rebindWorkspace", snapshot("A", root = "/workspace/Y"))
+        assertEquals("/workspace/Y", delivered)
+        assertEquals("/workspace/Y", workspaceRoot())
+        reply("session/list", JSONObject().put("message", "timeout"), error = true)
+        reply("session/read", snapshot("A"), id = oldRead)
+        reply("session/list", JSONObject().put("sessions", JSONArray().put(snapshot("A").getJSONObject("session"))), id = oldList)
+        val rebound = host.zc.sessions.first { it.id == "A" }
+        assertEquals("/workspace/Y", rebound.workspacePath)
+        recreate()
+        assertEquals("/workspace/Y", workspaceRoot())
+        refresh(snapshot("B"))
+        recreate()
+        assertEquals("/workspace/Y", workspaceRoot())
+    }
+
+    @Test
+    fun workspaceRebindAfterSwitchDoesNotChangeTheOtherDraft() {
+        host.zc.rebindSessionWorkspace("A", "/workspace/Y")
+        open("B")
+        reply("session/rebindWorkspace", snapshot("A", root = "/workspace/Y").put("closedActiveSession", true))
+        assertEquals("B", host.zc.currentSessionId)
+        assertEquals("/workspace/B", workspaceRoot())
+        refresh(snapshot("A"), snapshot("B"))
+        val rebound = host.zc.sessions.first { it.id == "A" }
+        assertEquals("/workspace/Y", rebound.workspacePath)
+        assertEquals("/workspace/B", host.ui.composerWorkspace)
+    }
+
     private fun withSlowWorkspace(whileChecking: () -> Unit) {
         activity.resume()
         host.newChat()

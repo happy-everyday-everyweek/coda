@@ -1815,8 +1815,11 @@ class MainActivity : BaseActivity() {
     private fun syncComposerWorkspace() {
         val draft = ui.composerDraft
         val id = draft.sessionId ?: return
-        val path = zc.sessions.firstOrNull { it.id == id }?.workspacePath
-        if (!path.isNullOrBlank()) draft.workspace = path
+        val path = zc.sessionWorkspace(id)
+        if (!path.isNullOrBlank() && draft.workspace != path) {
+            workspaceLaunch?.cancel()
+            draft.workspace = path
+        }
     }
 
     private fun selectComposerSession(sessionId: String) {
@@ -1891,7 +1894,7 @@ class MainActivity : BaseActivity() {
         session: ZSessionInfo,
         current: String,
     ) {
-        val bound = session.workspacePath?.takeIf { it.isNotEmpty() }
+        val bound = (zc.sessionWorkspace(session.id) ?: session.workspacePath)?.takeIf { it.isNotEmpty() }
         val sheet =
             ComposeCodaSheet(this)
                 .compact()
@@ -1919,7 +1922,7 @@ class MainActivity : BaseActivity() {
         session: ZSessionInfo,
         targetPath: String,
     ) {
-        if (targetPath == session.workspacePath) {
+        if (targetPath == (zc.sessionWorkspace(session.id) ?: session.workspacePath)) {
             snack("该会话已在此工作区")
             return
         }
