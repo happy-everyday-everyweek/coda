@@ -5,12 +5,14 @@ import com.coda.mobileui.core.ImportCancelToken
 import com.coda.mobileui.core.ImportSessionOutcome
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -46,6 +48,23 @@ class SettingsChatImportTest {
         FutureTask { block() }.also { task ->
             Thread(task).apply { isDaemon = true }.start()
         }
+
+    @Test
+    fun materializedArchiveCleanupDeletesOffMainThread() {
+        val deleted = CountDownLatch(1)
+        var deleteThread: Thread? = null
+        val file =
+            object : File(prepared().absolutePath) {
+                override fun delete(): Boolean {
+                    deleteThread = Thread.currentThread()
+                    return super.delete().also { deleted.countDown() }
+                }
+            }
+        SettingsChatImports.deleteAsync(file)
+        assertTrue(deleted.await(5, TimeUnit.SECONDS))
+        assertFalse(file.exists())
+        assertNotSame(Thread.currentThread(), deleteThread)
+    }
 
     @Test
     fun cancelBeforeWorkerRegistrationDeletesPackageWithoutStarting() {

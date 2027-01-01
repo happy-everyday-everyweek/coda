@@ -5,6 +5,8 @@ import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
+import com.coda.mobileui.SettingsChatImports
+import com.coda.mobileui.SettingsStore
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -18,6 +20,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSystemClock
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStreamWriter
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
@@ -139,6 +142,53 @@ class RuntimeGenerationTest {
         while (!condition()) {
             check(System.nanoTime() < deadline) { "condition did not settle" }
             Thread.yield()
+        }
+    }
+
+    @Test
+    fun `import pins the confirmed workspace for every create even after a root switch`() {
+        val ctrl = controller()
+        val requests = LinkedBlockingQueue<String>()
+        val pipe =
+            object : ByteArrayOutputStream() {
+                override fun flush() {
+                    requests.add(toString())
+                    reset()
+                }
+            }
+        ctrl.runtime.install(pipe)
+        val store = SettingsStore.get(ctx)
+        val previousRoot = store.workspaceRoot
+        val rootA = File(ctx.cacheDir, "import-root-a").apply { mkdirs() }
+        val rootB = File(ctx.cacheDir, "import-root-b").apply { mkdirs() }
+        val token = ImportCancelToken()
+        try {
+            Workspaces.select(ctx, rootA.absolutePath)
+            val destination = SettingsChatImports.Destination(ctrl)
+            assertEquals(rootA.absolutePath, destination.workspacePath)
+            for (root in listOf(rootA, rootB)) {
+                Workspaces.select(ctx, root.absolutePath)
+                assertEquals(root.absolutePath, ctrl.workspacePath())
+                val task = FutureTask { destination.create(JSONObject(), token) }
+                Thread(task).start()
+                val request = JSONObject(checkNotNull(requests.poll(5, TimeUnit.SECONDS)))
+                assertEquals("session/create", request.getString("method"))
+                val workspace = request.getJSONObject("params").getJSONObject("workspace")
+                assertEquals(destination.workspacePath, workspace.getString("workspacePath"))
+                assertEquals(destination.workspacePath, workspace.getString("workspaceKey"))
+                val session = JSONObject().put("sessionId", "imported-${root.name}")
+                ctrl.runtime.receive(JSONObject().put("id", request.get("id")).put("result", JSONObject().put("session", session)))
+                main.idle()
+                assertEquals(ImportSessionOutcome.CREATED, task.get(5, TimeUnit.SECONDS))
+            }
+        } finally {
+            token.cancel()
+            store.workspaceRoot = previousRoot
+            Workspaces::class.java.getDeclaredField("cachedRoot").apply {
+                isAccessible = true
+                set(Workspaces, null)
+            }
+            ctrl.runtime.stopCore()
         }
     }
 

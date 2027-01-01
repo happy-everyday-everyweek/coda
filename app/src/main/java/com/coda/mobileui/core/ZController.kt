@@ -2132,15 +2132,17 @@ class ZController private constructor(
             cb?.invoke(false, "会话 id 为空")
             return
         }
-        runtime.call("session/stop", JSONObject().put("sessionId", sessionId)) { ok, body ->
-            if (ok) {
-                post {
-                    if (currentSessionId == sessionId) running = false
+        // Bot 可从后台发起；在主线程一起捕获当前租约、回合并提交 RPC。
+        // 非前台会话也能停止，但迟到的 ACK 只回给调用方，不能刷新已换租约或换回合的页面。
+        post {
+            val owner = liveOwner(sessionId)
+            val turn = owner?.turnVersion
+            runtime.call("session/stop", JSONObject().put("sessionId", sessionId)) { ok, body ->
+                if (ok && owner != null && liveOwner(sessionId) === owner && owner.turnVersion == turn) {
+                    running = false
                     notif { onStateChanged() }
                 }
-                cb?.invoke(true, "ok")
-            } else {
-                cb?.invoke(false, errMsg(body))
+                cb?.invoke(ok, if (ok) "ok" else errMsg(body))
             }
         }
     }

@@ -223,6 +223,32 @@ class WebUiHostControllerTest {
     }
 
     @Test
+    fun `startup failure settles new and open with safe 503s without session frames`() {
+        val runtime = controller.runtime
+        runtime.field("process").set(runtime, null)
+        runtime.field("starting").setBoolean(runtime, true)
+        val create = post("session/new")
+        val open = post("session/open/A")
+        main.idle()
+        assertEquals(2, (runtime.field("startObservers").get(runtime) as List<*>).size)
+        assertTrue(frames("session/create").isEmpty())
+        assertTrue(frames("session/read").isEmpty())
+        CoreRuntime::class.java.getDeclaredMethod("finishStart", Long::class.javaPrimitiveType, Throwable::class.java).apply {
+            isAccessible = true
+            invoke(runtime, runtime.generation, IllegalStateException("internal path /private/kernel failure"))
+        }
+        main.idle()
+        for ((response, expected) in listOf(create to "新建会话失败", open to "打开会话失败")) {
+            val body = response.get(5, TimeUnit.SECONDS)
+            assertTrue(body.startsWith("HTTP/1.1 503"))
+            assertEquals(expected, JSONObject(body.substringAfter("\r\n\r\n")).getString("error"))
+            assertFalse(body.contains("/private/kernel"))
+        }
+        assertTrue(frames("session/create").isEmpty())
+        assertTrue(frames("session/read").isEmpty())
+    }
+
+    @Test
     fun `stop queues on main and remains idempotent`() {
         controller.openSession("A", null)
         reply(frames("session/read").single(), "A", status = "running")

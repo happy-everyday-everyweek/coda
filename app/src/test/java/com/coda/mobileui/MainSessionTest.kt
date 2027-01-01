@@ -856,6 +856,51 @@ class MainSessionTest {
     }
 
     @Test
+    fun alternateStopAckClearsTheSameTurnAndReturnsItsResult() {
+        leaseEvent("turn.started", 1)
+        var result: Pair<Boolean, String>? = null
+        host.zc.stopSession("A") { ok, message -> result = ok to message }
+        reply("session/stop", JSONObject())
+        assertEquals(true to "ok", result)
+        assertFalse(host.zc.running)
+    }
+
+    @Test
+    fun alternateStopAckCannotStopTheNextTurnButStillReturnsItsResult() {
+        leaseEvent("turn.started", 1)
+        var result: Pair<Boolean, String>? = null
+        host.zc.stopSession("A") { ok, message -> result = ok to message }
+        leaseEvent("turn.completed", 2)
+        leaseEvent("turn.started", 3)
+        val revision = host.ui.revision
+        reply("session/stop", JSONObject())
+        assertEquals(true to "ok", result)
+        assertTrue(host.zc.running)
+        assertEquals(revision, host.ui.revision)
+    }
+
+    @Test
+    fun alternateStopAckCannotStopReopenedSessionWithSameTurnVersion() {
+        leaseEvent("turn.started", 1)
+        val controller = host.zc
+        var result: Pair<Boolean, String>? = null
+        val bot = Thread { controller.stopSession("A") { ok, message -> result = ok to message } }
+        bot.start()
+        bot.join(5_000)
+        assertFalse(bot.isAlive)
+        main.idle()
+        assertEquals("A", params("session/stop").getString("sessionId"))
+        open("B")
+        open("A")
+        leaseEvent("turn.started", 1)
+        val revision = host.ui.revision
+        reply("session/stop", JSONObject())
+        assertEquals(true to "ok", result)
+        assertTrue(controller.running)
+        assertEquals(revision, host.ui.revision)
+    }
+
+    @Test
     fun streamStopFailureAfterNextTurnDoesNotDispatchFallback() {
         leaseEvent("turn.started", 1)
         host.zc.stop()

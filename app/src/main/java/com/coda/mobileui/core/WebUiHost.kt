@@ -1142,7 +1142,9 @@ object WebUiHost {
                             if (ok) {
                                 onController(appCtx, failure, action = action)
                             } else {
-                                AppLog.w("WebUi", "内核未就绪，动作被丢弃：$msg")
+                                // 已知启动失败，不等超时，也不把内部路径等启动细节写回 HTTP。
+                                AppLog.w("WebUi", "内核启动失败：$msg")
+                                respond { host.respondJson(output, JSONObject().put("error", failure), 503) }
                             }
                         }
                     } else {

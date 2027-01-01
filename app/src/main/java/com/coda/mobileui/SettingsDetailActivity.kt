@@ -112,6 +112,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -355,6 +356,27 @@ internal fun ProviderFormFields(
 internal class SettingsChatImports(
     private val hostClosed: () -> Boolean,
 ) {
+    companion object {
+        // 识别失败、取消或宿主已销毁时也要清理，不能依赖已取消的页面 scope。
+        fun deleteAsync(file: File?) {
+            if (file == null) return
+            Dispatchers.IO.asExecutor().execute { runCatching { file.delete() } }
+        }
+    }
+
+    /** 识别时固定确认页显示的目录；其他任务切换工作区不能改变本批次的写入目标。 */
+    class Destination(
+        val controller: ZController,
+    ) {
+        val workspacePath = controller.workspacePath()
+
+        @WorkerThread
+        fun create(
+            history: JSONObject,
+            token: ImportCancelToken,
+        ): ImportSessionOutcome = controller.createImportedSessionDetailed(history, workspaceOverride = workspacePath, cancelToken = token)
+    }
+
     @Volatile private var current: Batch? = null
 
     @MainThread
@@ -2293,15 +2315,15 @@ class SettingsDetailActivity :
                         prepared?.let { ChatImportRunner.probePrepared(it) }
                             ?: ChatImportRunner.Probe(ChatImportRunner.Source.UNKNOWN, 0, 0)
                     if (!batch.isActive()) return@work null
-                    probe to ZController.get(this).workspacePath()
+                    probe to SettingsChatImports.Destination(ZController.get(this))
                 }
             runOnUiThread {
                 if (result == null || !batch.isActive()) {
-                    runCatching { prepared?.delete() }
+                    SettingsChatImports.deleteAsync(prepared)
                     if (batch.finish()) snack("无法识别导出包")
                     return@runOnUiThread
                 }
-                val (probe, wp) = result
+                val (probe, destination) = result
                 val source = probe.source
                 val count = probe.count
                 val file = prepared
@@ -2313,7 +2335,7 @@ class SettingsDetailActivity :
                         count == 0
                 if (file == null || notImportable) {
                     batch.finish()
-                    file?.delete()
+                    SettingsChatImports.deleteAsync(file)
                     val hint =
                         when {
                             // 读不了/太大的文件单独说一句：格式判定条件列表帮不上忙。
@@ -2379,7 +2401,7 @@ class SettingsDetailActivity :
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                         SettingsSheetText(
-                            text = "将写入工作区：$wp",
+                            text = "将写入工作区：${destination.workspacePath}",
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                         SettingsSheetBody(
@@ -2395,12 +2417,12 @@ class SettingsDetailActivity :
                         handedOff = true
                         // 确认页 → 进度页是同一张卡片换页，不再关一张开一张（#1097）。
                         // adapterId 沿用确认页的识别结果（#1107），避免导入时重读大包再识别。
-                        runChatImport(batch, file, sheet, probe.adapterId)
+                        runChatImport(batch, file, sheet, probe.adapterId, destination)
                     }.secondaryAction("取消") { it.dismiss() }
                     .onDismiss {
                         if (!handedOff) {
                             batch.finish()
-                            file.delete()
+                            SettingsChatImports.deleteAsync(file)
                         }
                     }.show()
             }
@@ -2413,8 +2435,8 @@ class SettingsDetailActivity :
         prepared: File,
         into: ComposeCodaSheet,
         adapterId: String?,
+        destination: SettingsChatImports.Destination,
     ) {
-        val controller = ZController.get(this)
         val progress = mutableStateOf("正在导入…")
         val progressPage: ComposeCodaSheet.() -> Unit = {
             title("导入聊天记录")
@@ -2447,11 +2469,11 @@ class SettingsDetailActivity :
                                 }
                             }
                         },
-                        createSession = { history, token -> controller.createImportedSessionDetailed(history, cancelToken = token) },
+                        createSession = destination::create,
                     )
             } finally {
                 runOnUiThread {
-                    val summary = batch.complete(report) { controller.refreshSessions(null) } ?: return@runOnUiThread
+                    val summary = batch.complete(report) { destination.controller.refreshSessions(null) } ?: return@runOnUiThread
                     if (!into.canReceiveResults) return@runOnUiThread
                     val resultPage: ComposeCodaSheet.() -> Unit = { bindImportResultPage(summary) }
                     into.navigate(resultPage)
