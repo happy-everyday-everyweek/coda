@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.widget.Toast
+import androidx.annotation.MainThread
 import androidx.annotation.WorkerThread
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.animation.AnimatedContent
@@ -72,6 +73,8 @@ import com.coda.mobileui.core.ChatImportRunner
 import com.coda.mobileui.core.CodaExtras
 import com.coda.mobileui.core.DataBackup
 import com.coda.mobileui.core.HooksCore
+import com.coda.mobileui.core.ImportCancelToken
+import com.coda.mobileui.core.ImportSessionOutcome
 import com.coda.mobileui.core.OAuthProviders
 import com.coda.mobileui.core.PetSkins
 import com.coda.mobileui.core.PhoneControl
@@ -111,6 +114,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 
 /** 可聚焦的供应商字段；提交失败时由表单把第一个错误项滚入视口。 */
@@ -347,6 +351,143 @@ internal fun ProviderFormFields(
     }
 }
 
+/** 从识别到最后一条创建只占一个批次（#813）。只有主线程能交接批次、交付结果。 */
+internal class SettingsChatImports(
+    private val hostClosed: () -> Boolean,
+) {
+    @Volatile private var current: Batch? = null
+
+    @MainThread
+    fun begin(): Batch? {
+        if (current != null || hostClosed()) return null
+        return Batch().also { current = it }
+    }
+
+    @MainThread
+    fun destroy() {
+        current?.cancel()
+        current = null
+    }
+
+    inner class Batch {
+        private val token = ImportCancelToken()
+
+        @Volatile private var worker: Thread? = null
+
+        // 结果未知也要停写，但与用户主动关闭不同：仍须展示核对提示。
+        private var dismissed = false
+        private var unknownTitle: String? = null
+
+        @MainThread
+        fun cancel() {
+            token.cancel()
+            dismissed = true
+            worker?.interrupt()
+        }
+
+        fun isActive(): Boolean = !token.isCancelled && current === this && !hostClosed()
+
+        private fun shouldStop(): Boolean = !isActive() || Thread.currentThread().isInterrupted
+
+        @WorkerThread
+        fun <T> work(block: () -> T): T? {
+            // 先登记再检查：提前取消由 token 兜底，稍后取消能中断已经开始的解析。
+            worker = Thread.currentThread()
+            return try {
+                if (shouldStop()) null else block()
+            } catch (e: Exception) {
+                token.cancel()
+                AppLog.w("ChatImport", "导入中断：${e.javaClass.simpleName}")
+                null
+            } finally {
+                worker = null
+            }
+        }
+
+        @WorkerThread
+        fun importPrepared(
+            prepared: File,
+            adapterId: String?,
+            onProgress: (Int, Int) -> Unit,
+            createSession: (JSONObject, ImportCancelToken) -> ImportSessionOutcome,
+        ): ChatImportRunner.Report? =
+            try {
+                work {
+                    ChatImportRunner.importPrepared(
+                        prepared = prepared,
+                        adapterId = adapterId,
+                        onProgress = onProgress,
+                        isCancelled = ::shouldStop,
+                        createSession = { history -> create(history, createSession) },
+                    )
+                }
+            } finally {
+                token.cancel()
+                runCatching { prepared.delete() }
+            }
+
+        @WorkerThread
+        private fun create(
+            history: JSONObject,
+            createSession: (JSONObject, ImportCancelToken) -> ImportSessionOutcome,
+        ): Boolean {
+            // 单条解析也可能耗时；提交前再查，之后由同一 token 守住内核写入。
+            if (shouldStop()) return false
+            val outcome =
+                try {
+                    createSession(history, token)
+                } catch (_: Exception) {
+                    // runner 会把回调异常吞成普通失败；此处不能假定未发送。
+                    ImportSessionOutcome.OUTCOME_UNKNOWN
+                }
+            return when (outcome) {
+                ImportSessionOutcome.CREATED -> {
+                    true
+                }
+
+                ImportSessionOutcome.FAILED_NOT_SENT -> {
+                    false
+                }
+
+                ImportSessionOutcome.OUTCOME_UNKNOWN -> {
+                    token.cancel()
+                    unknownTitle = history.optString("title")
+                    false
+                }
+            }
+        }
+
+        @MainThread
+        fun finish(): Boolean {
+            if (current !== this) return false
+            token.cancel()
+            current = null
+            return !hostClosed()
+        }
+
+        /** 只交付一次。已发出但未确认的创建只能刷新列表核对，不能沿用 runner 的失败摘要。 */
+        @MainThread
+        fun complete(
+            report: ChatImportRunner.Report?,
+            refresh: () -> Unit,
+        ): String? {
+            if (!finish()) return null
+            val title = unknownTitle
+            if (!dismissed || title != null) refresh()
+            if (dismissed) return null
+            if (title == null) return report?.summary() ?: "导入中断"
+            return buildString {
+                append("「$title」的创建结果未知，可能已导入。本批已停止，未重试。请先核对会话列表，避免重复导入。")
+                if (report != null) {
+                    // 布尔接口把结果未知的这一条也计入 skipped，不能把它算作确定跳过。
+                    append("\n此前已确认导入 ${report.imported} 个会话，跳过 ${report.skipped - 1} 个。")
+                    report.degradations?.let { append("\n$it") }
+                }
+            }
+        }
+    }
+}
+
 /**
  * 设置的二级页面（Compose 版，#1136）。
  *
@@ -423,13 +564,7 @@ class SettingsDetailActivity :
                 .OpenDocument(),
         ) { uri: Uri? -> if (uri != null) confirmChatImport(uri) }
 
-    /** 导入是否被用户取消：逐会话循环每轮看一次，已写入的会话保留。 */
-    @Volatile
-    private var chatImportCancelled = false
-
-    /** 导入进行中标志（#813）：入口重入直接拒绝，避免两批交错建会话。 */
-    @Volatile
-    private var chatImportRunning = false
+    private val chatImports = SettingsChatImports { isFinishing || isDestroyed }
 
     /** Coda Bot 本地图片：选图后写入 Bot 配置。 */
     private val codaBotAvatarLauncher =
@@ -764,14 +899,13 @@ class SettingsDetailActivity :
     }
 
     override fun onDestroy() {
+        // 先撤销尚未写出的创建请求，再中断识别或导入线程。已写入的会话保留。
+        chatImports.destroy()
         // 在途更新下载与检查随页面终止（#776，OCR r9 medium）。
         updateDownloadCancel?.cancel()
         updateDownloadCancel = null
         updateCheckCancel?.cancel()
         updateCheckCancel = null
-        // 聊天导入最长可跑 1000×30s（OCR #820）：页面销毁必须能停，
-        // 已写入的会话保留，runner 会在报告里如实说明剩余未导入。
-        chatImportCancelled = true
         // ASR 测试可能还在录音或挂着实时会话，页面退出时必须收干净，
         // 否则麦克风会一直被占用。取消 scope 会连带触发
         // transcribeStream 的 awaitClose，那里负责停录音与关会话。
@@ -2146,42 +2280,44 @@ class SettingsDetailActivity :
      * 不再只认 DeepSeek。来源不对就直说，不进导入流程；识别与计数都要落盘读包，放后台。
      */
     private fun confirmChatImport(uri: Uri) {
+        val batch = chatImports.begin() ?: return snack("导入正在进行，请等它结束")
         snack("正在识别导出包…")
         Thread {
-            // 一次物化（OCR #820）：detect/count/import 原先各拷一遍整包。
-            // 包文件保留给导入用；不可导入或用户取消时删除。
-            val prepared = ChatImportRunner.materialize(applicationContext, uri)
-            val probe =
-                if (prepared != null) {
-                    ChatImportRunner.probePrepared(prepared)
-                } else {
-                    // materialize 失败是「文件读不了或太大」，不是格式问题。
-                    // 合成 UNKNOWN 会让下面的提示列出全部来源的判定条件，误导排查。
-                    ChatImportRunner.Probe(
-                        ChatImportRunner.Source.UNKNOWN,
-                        0,
-                        0,
-                    )
+            // 一次物化（OCR #820）：包文件保留给导入用；不可导入、销毁或用户取消时删除。
+            var prepared: File? = null
+            val result =
+                batch.work {
+                    prepared = ChatImportRunner.materialize(applicationContext, uri)
+                    if (!batch.isActive()) return@work null
+                    val probe =
+                        prepared?.let { ChatImportRunner.probePrepared(it) }
+                            ?: ChatImportRunner.Probe(ChatImportRunner.Source.UNKNOWN, 0, 0)
+                    if (!batch.isActive()) return@work null
+                    probe to ZController.get(this).workspacePath()
                 }
-            val source = probe.source
-            val count = probe.count
-            val unreadable = prepared == null
-            val wp = ZController.get(this).workspacePath()
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result == null || !batch.isActive()) {
+                    runCatching { prepared?.delete() }
+                    if (batch.finish()) snack("无法识别导出包")
+                    return@runOnUiThread
+                }
+                val (probe, wp) = result
+                val source = probe.source
+                val count = probe.count
+                val file = prepared
                 // 来源不认识、是 Coda 备份（该走「导入数据」），或识别出 0 条会话：
                 // 三种都走「不能导入」分支。拆成具名变量，比一行串三个条件好读。
                 val notImportable =
                     source == ChatImportRunner.Source.UNKNOWN ||
                         source == ChatImportRunner.Source.CODA_BACKUP ||
                         count == 0
-                if (notImportable) {
-                    // 不可导入的包不留临时文件（OCR #820）。
-                    prepared?.delete()
+                if (file == null || notImportable) {
+                    batch.finish()
+                    file?.delete()
                     val hint =
                         when {
                             // 读不了/太大的文件单独说一句：格式判定条件列表帮不上忙。
-                            unreadable -> {
+                            file == null -> {
                                 "无法读取所选文件，或文件过大。"
                             }
 
@@ -2254,114 +2390,76 @@ class SettingsDetailActivity :
                             },
                         )
                     }.primaryAction("开始导入") { sheet ->
+                        if (handedOff || !sheet.canReceiveResults || !batch.isActive()) return@primaryAction
                         // 所有权移交导入线程后 dismiss 不得删包（OCR #820）。
                         handedOff = true
                         // 确认页 → 进度页是同一张卡片换页，不再关一张开一张（#1097）。
                         // adapterId 沿用确认页的识别结果（#1107），避免导入时重读大包再识别。
-                        runChatImport(prepared, sheet, probe.adapterId)
+                        runChatImport(batch, file, sheet, probe.adapterId)
                     }.secondaryAction("取消") { it.dismiss() }
-                    .onDismiss { if (!handedOff) prepared?.delete() }
-                    .show()
+                    .onDismiss {
+                        if (!handedOff) {
+                            batch.finish()
+                            file.delete()
+                        }
+                    }.show()
             }
         }.start()
     }
 
-    /**
-     * 执行导入：逐会话建会话，进度与结果都落到界面上。包由确认页物化并移交。
-     *
-     * [into] 是确认页那张已经打开的卡片：给了就地换页（确认 → 进度 → 结果全程一张卡），
-     * 为空则新开一张（目前没有这种入口，保留给以后直接调用的场景）。
-     * [adapterId] 是确认页识别出的来源适配器 id（#1107）：传给 [ChatImportRunner] 后
-     * 不再重新识别，避免把几十 MB 的聚合 JSON 再解析一遍。
-     */
+    /** 在确认卡片内换页，逐条创建；取消或销毁后不重新弹出结果卡片。 */
     private fun runChatImport(
-        prepared: File?,
-        into: ComposeCodaSheet? = null,
-        adapterId: String? = null,
+        batch: SettingsChatImports.Batch,
+        prepared: File,
+        into: ComposeCodaSheet,
+        adapterId: String?,
     ) {
-        // 进行中不得再开一批（#813）：两个线程交错 createImportedSession
-        // 会产出重复会话，第二批还会重置共享的取消标志。
-        if (chatImportRunning) {
-            snack("导入正在进行，请等它结束")
-            prepared?.delete()
-            // 确认页已经交出去了（handedOff 不再删包），这里不能让它停在「开始导入」上。
-            into?.dismiss()
-            return
-        }
-        if (prepared == null) {
-            snack("导入包已失效，请重新选择文件")
-            into?.dismiss()
-            return
-        }
-        chatImportRunning = true
-        chatImportCancelled = false
         val controller = ZController.get(this)
-        // 进度用一张可反复刷新的卡片（OCR #820）：每会话一条 Toast 会把
-        // 系统队列灌满，导入结束几分钟后还在弹「正在导入 x/y」。卡片同时提供
-        // 取消入口——chatImportCancelled 原先没有任何置 true 的路径，纯死代码。
         val progress = mutableStateOf("正在导入…")
-        val progressSheet = into ?: ComposeCodaSheet(this)
-        // 进度写成一行状态驱动的文本，只改这一行的字，不整页重建（#1097 要求 2）。
         val progressPage: ComposeCodaSheet.() -> Unit = {
             title("导入聊天记录")
             content { SettingsSheetText(text = progress.value) }
-            secondaryAction("取消导入") {
-                chatImportCancelled = true
-                it.dismiss()
-            }
+            secondaryAction("取消导入") { it.dismiss() }
         }
-        if (into != null) {
-            into.navigate(progressPage)
-        } else {
-            progressSheet.progressPage()
-            progressSheet.show()
+        into.navigate(progressPage)
+        // 按钮、遮罩、下拉和返回都走此处，不能等退出动画后的 onDismiss 才撤销。
+        into.onCloseRequest {
+            batch.cancel()
+            into.dismiss(force = true)
         }
-        var lastProgressAt = 0L
         Thread {
-            val report =
-                ChatImportRunner.importPrepared(
-                    prepared = prepared,
-                    onProgress = { done, total ->
-                        // 节流：≥500ms 或最后一条才刷卡片。
-                        val now = System.currentTimeMillis()
-                        if (done == total || now - lastProgressAt >= 500L) {
-                            lastProgressAt = now
-                            runOnUiThread {
-                                // 只改这一行的字，不重建内容列：进度条不会跳。
-                                if (!isFinishing && !isDestroyed && !chatImportCancelled) {
-                                    progress.value = "正在导入 $done/$total"
+            var lastProgressAt = 0L
+            var report: ChatImportRunner.Report? = null
+            try {
+                report =
+                    batch.importPrepared(
+                        prepared = prepared,
+                        adapterId = adapterId,
+                        onProgress = { done, total ->
+                            // 节流：≥500ms 或最后一条才刷卡片。
+                            val now = System.currentTimeMillis()
+                            if (done == total || now - lastProgressAt >= 500L) {
+                                lastProgressAt = now
+                                runOnUiThread {
+                                    if (batch.isActive() && into.canReceiveResults) {
+                                        progress.value = "正在导入 $done/$total"
+                                    }
                                 }
                             }
-                        }
-                    },
-                    isCancelled = { chatImportCancelled },
-                    adapterId = adapterId,
-                    createSession = { history -> controller.createImportedSession(history) },
-                )
-            // 包用完即删（所有权在本线程）。
-            runCatching { prepared.delete() }
-            // 无论成败都要清进行中标志；Activity 已销毁时也要清（字段随实例走，
-            // 但标志置位与清除必须配对，否则同一实例上再也开不了导入）。
-            chatImportRunning = false
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                controller.refreshSessions(null)
-                val summary = report.summary()
-                // 进度页 → 结果页：同一张卡片换页，不关掉再开一张（#1097）。
-                // 用户中途取消过的话卡片已经收了，那就照旧新开一张把结果交代清楚。
-                val resultPage: ComposeCodaSheet.() -> Unit = { bindImportResultPage(summary) }
-                if (progressSheet.isShowing) {
-                    progressSheet.navigate(resultPage)
-                } else {
-                    val fresh = ComposeCodaSheet(this@SettingsDetailActivity)
-                    fresh.resultPage()
-                    fresh.show()
+                        },
+                        createSession = { history, token -> controller.createImportedSessionDetailed(history, cancelToken = token) },
+                    )
+            } finally {
+                runOnUiThread {
+                    val summary = batch.complete(report) { controller.refreshSessions(null) } ?: return@runOnUiThread
+                    if (!into.canReceiveResults) return@runOnUiThread
+                    val resultPage: ComposeCodaSheet.() -> Unit = { bindImportResultPage(summary) }
+                    into.navigate(resultPage)
                 }
             }
         }.start()
     }
 
-    /** 导入结果页：进度页与（卡片被关后）新开页共用同一份描述。 */
     private fun ComposeCodaSheet.bindImportResultPage(summary: String) {
         title("导入结果")
         content {
